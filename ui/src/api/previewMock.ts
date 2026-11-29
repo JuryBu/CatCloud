@@ -805,7 +805,7 @@ let mockRuntime: CoreRuntimeInfo = {
   tun_service_status: initialPreviewTunServiceStatus,
   tun_service_available: initialPreviewTunServiceAvailable,
   tun_service_version: initialPreviewTunServiceVersion,
-  app_version: "0.1.5",
+  app_version: "0.1.6",
   os_label: "Windows 11 x64",
   autostart_enabled: true,
   portable_mode: true,

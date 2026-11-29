@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.1.6] - 2026-11-29
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.1.6-windows-x64-setup.exe`（安装版）或 `CatCloud-0.1.6-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.1.6-windows-arm64-setup.exe` 或 `CatCloud-0.1.6-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.1.6-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.1.6-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### Windows 一次性授权虚拟网卡后台服务（解决 Issue #5 与 #2）
+- **安装版与便携版统一「首次授权一次，后续免 UAC 免重启」**：新增极轻纯 Rust 独立 Windows 后台提权助手服务 `catcloud-service.exe`（`CatCloudHelperService`），在设置或首次开启虚拟网卡（TUN）时仅需确认一次 UAC 授权，后续日常启停 TUN、开机自启与热重载均在**普通用户权限主界面原地生效**，不再频繁弹窗或重启应用；同时在授权弹窗底部完整保留「本次临时管理员重启」退路。
+- **纵深本地提权（LPE）安全防线**：受保护 `%ProgramData%\CatCloud\service\`（`Administrators` 属主 + Protected DACL + 安装期预占位清扫）完全隔离托管 `mihomo.exe` 工作目录与 `runtime\`（仅流式白名单同步 GeoData，彻底杜绝用户目录 DLL 劫持与符号链接覆盖）；YAML AST 净化（合并锚点展开、拒绝高危外部控制/文件 provider/本地证书路径与系统时钟篡改）；服务端极轻 Tokio HTTP/WS 过滤代理（白名单放行、JSON 重编码防重复键绕过、`403` 拦死 `PUT /configs` 与 `POST /upgrade`）；Named Pipe 禁远程 + 剥离 `FILE_CREATE_PIPE_INSTANCE` + 32 字节常量时间鉴权 + 客户端 SCM PID 真身对账；最小权限令牌剥离 + 每核独立 `JobObject` + 事件驱动主进程看门狗确保桌面异常退出后毫秒级自动回收零孤儿核。
+- **普通权限 CLI 与卸载清理全闭环**：新增 `catcloud service status|install|uninstall --json` 子命令，`catcloud status`、`net doctor` 与诊断报告全面支持服务模式与跨完整性级别端口归属识别；普通权限 `catcloud config reload --allow-restart` 支持桌面在线 15 秒等待与离线经后台服务安全重载不断 TUN；NSIS 安装版卸载时自动同步清理后台服务（静默覆盖升级自动跳过以保留已有授权），便携版与设置页均提供一键卸载入口且取消 UAC 零副作用。
+
+### 国内提速中转测速体验精修与四语文档对齐
+- **中转直连延迟多测去抖与上下行对照节点持久化**：国内提速中转直连延迟改为最多 3 次独立采样取中位/较小值并带确定性快失败早停，显著降低首包偶抖误差；中转上下行测速对照的落地节点名（`last_speed_ref_node`）全栈持久化并在中转卡片速率下方克制展示（导出分享包自动脱敏清空）。
+- **四语界面与 AI 随装手册全面纠偏**：同步补齐中文 / 英文 / 日文 / 俄文全部 793 项界面词条零混语，并统一修正四语随装文档中的设置页路径与 Windows 后台服务模式说明。
+
 ## [0.1.5] - 2026-11-28
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
