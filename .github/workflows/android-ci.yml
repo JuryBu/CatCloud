@@ -90,7 +90,7 @@ jobs:
             echo "ANDROID_LLVM_NM=$NM_BIN"
           } >> "$GITHUB_ENV"
 
-      - name: Gate 3 - Enforce reproducible go.sum (-mod=readonly) and verify mihomo v1.19.16 API signatures
+      - name: Gate 3 - Enforce reproducible go.sum (-mod=readonly) and verify mihomo v1.19.34 API signatures
         id: go_deps
         working-directory: android/mihomo-bridge
         shell: bash
@@ -115,7 +115,7 @@ jobs:
           done
           go list -mod=readonly -m all >/dev/null
 
-          echo "=== mihomo v1.19.16 API diagnostic (go doc, GOOS=android GOARCH=arm64 GOFLAGS=-tags=cmfa) ==="
+          echo "=== mihomo v1.19.34 API diagnostic (go doc, GOOS=android GOARCH=arm64 GOFLAGS=-tags=cmfa) ==="
           export GOOS=android
           export GOARCH=arm64
           export CGO_ENABLED=1

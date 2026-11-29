@@ -83,6 +83,10 @@ class CatCloudVpnService : VpnService() {
     @Volatile
     private var mixedSecret = ""
     @Volatile
+    private var activeTunMtu = DEFAULT_TUN_MTU
+    @Volatile
+    private var currentRouteMode = "single"
+    @Volatile
     private var lastAllocatedRestPort = 0
     @Volatile
     private var startedAtMs = 0L
@@ -158,6 +162,8 @@ class CatCloudVpnService : VpnService() {
             activeNodeName: String?,
             controllerGroupName: String?,
             activeNodeCount: Int,
+            tunMtu: Int,
+            routeMode: String?,
         ): String {
             enforceSameUid()
             return startVpnInternal(
@@ -167,6 +173,8 @@ class CatCloudVpnService : VpnService() {
                 nodeName = activeNodeName.orEmpty(),
                 groupName = controllerGroupName.orEmpty(),
                 nodeCount = activeNodeCount,
+                tunMtu = clampTunMtu(tunMtu),
+                routeMode = routeMode?.trim()?.ifEmpty { "single" } ?: "single",
             )
         }
 
@@ -175,6 +183,8 @@ class CatCloudVpnService : VpnService() {
             activeNodeName: String?,
             controllerGroupName: String?,
             activeNodeCount: Int,
+            tunMtu: Int,
+            routeMode: String?,
         ): String {
             enforceSameUid()
             return reloadVpnInternal(
@@ -182,6 +192,8 @@ class CatCloudVpnService : VpnService() {
                 nodeName = activeNodeName.orEmpty(),
                 groupName = controllerGroupName.orEmpty(),
                 nodeCount = activeNodeCount,
+                tunMtu = clampTunMtu(tunMtu),
+                routeMode = routeMode?.trim()?.ifEmpty { currentRouteMode } ?: currentRouteMode,
             )
         }
 
@@ -287,10 +299,14 @@ class CatCloudVpnService : VpnService() {
         nodeName: String,
         groupName: String,
         nodeCount: Int,
+        tunMtu: Int = DEFAULT_TUN_MTU,
+        routeMode: String = "single",
     ): String = synchronized(serviceLock) {
         startForegroundCompat(buildNotification(getString(R.string.vpn_notification_title_starting), nodeName))
         stateText = "starting"
         lastError = null
+        val effectiveMtu = clampTunMtu(tunMtu)
+        val effectiveRouteMode = routeMode.trim().ifEmpty { "single" }
 
         val cfgFile = resolveSafeConfigFile(configPath)
             ?: return failAndReturn("ERR:INVALID_CONFIG_PATH")
@@ -328,8 +344,8 @@ class CatCloudVpnService : VpnService() {
             return failAndReturn("ERR:PREPARE_CONFIG:$prepErr")
         }
 
-        // Step 3: Build Android TUN interface (forced self-exclusion + per-app routing)
-        val pfd = establishTunInterface(perAppMode, perAppPackages)
+        // Step 3: Build Android TUN interface (forced self-exclusion + per-app routing + dynamic MTU)
+        val pfd = establishTunInterface(perAppMode, perAppPackages, effectiveMtu)
         if (pfd == null) {
             runCatching { MihomoBridge.nativeStopTun() }
             return failAndReturn("ERR:VPN_ESTABLISH_FAILED", stopService = true)
@@ -340,7 +356,7 @@ class CatCloudVpnService : VpnService() {
 
         // Step 4: Attach TUN FD to Go core (ownership transferred to Go tun.go / sing_tun;
         // never close tunFd again on Kotlin side to prevent double-close / fdsan SIGABRT).
-        val attachErr = MihomoBridge.nativeAttachTun(tunFd, VPN_MTU)
+        val attachErr = MihomoBridge.nativeAttachTun(tunFd, effectiveMtu)
         if (attachErr.isNotBlank()) {
             runCatching { MihomoBridge.nativeStopTun() }
             return failAndReturn("ERR:ATTACH_TUN:$attachErr", stopService = true)
@@ -357,15 +373,22 @@ class CatCloudVpnService : VpnService() {
         activeNodeCount = nodeCount
         mixedPort = parsedMixedPort
         mixedSecret = parsedMixedSecret
+        activeTunMtu = effectiveMtu
+        currentRouteMode = effectiveRouteMode
         startedAtMs = System.currentTimeMillis()
         running = true
         stateText = "running"
 
         registerRuntimeObservers()
-        watchdogRunner.start(port, secret) { controllerGroupName.ifBlank { activeNodeName } }
+        watchdogRunner.start(
+            restPort = port,
+            restSecret = secret,
+            groupNameProvider = { controllerGroupName.ifBlank { activeNodeName } },
+            routeModeProvider = { currentRouteMode },
+        )
         updateNotification(getString(R.string.vpn_notification_title_running), nodeName)
         requestTileRefresh()
-        logStore.append("VPN", "Tunnel started (nodes=$nodeCount, memLimitMiB=${memLimit / (1024 * 1024)}, perApp=$perAppMode, group=$resolvedGroupName)")
+        logStore.append("VPN", "Tunnel started (nodes=$nodeCount, memLimitMiB=${memLimit / (1024 * 1024)}, perApp=$perAppMode, group=$resolvedGroupName, mtu=$effectiveMtu, routeMode=$effectiveRouteMode)")
         "OK"
     }
 
@@ -374,9 +397,22 @@ class CatCloudVpnService : VpnService() {
         nodeName: String,
         groupName: String,
         nodeCount: Int,
+        tunMtu: Int = activeTunMtu,
+        routeMode: String = currentRouteMode,
     ): String = synchronized(serviceLock) {
+        val effectiveMtu = clampTunMtu(tunMtu)
+        val effectiveRouteMode = routeMode.trim().ifEmpty { currentRouteMode }
         if (!running) {
-            return startVpnInternal(configPath, lastPerAppMode, lastPerAppPackages, nodeName, groupName, nodeCount)
+            return startVpnInternal(
+                configPath = configPath,
+                perAppMode = lastPerAppMode,
+                perAppPackages = lastPerAppPackages,
+                nodeName = nodeName,
+                groupName = groupName,
+                nodeCount = nodeCount,
+                tunMtu = effectiveMtu,
+                routeMode = effectiveRouteMode,
+            )
         }
         val cfgFile = resolveSafeConfigFile(configPath) ?: run {
             lastError = "ERR:INVALID_CONFIG_PATH"
@@ -398,6 +434,28 @@ class CatCloudVpnService : VpnService() {
             logStore.append("VPN", "Reload error: $reloadErr")
             return "ERR:RELOAD:$reloadErr"
         }
+
+        currentRouteMode = effectiveRouteMode
+
+        // Seamlessly rebuild TUN FD when effective MTU toggles (e.g. 1400 <-> 1500)
+        if (effectiveMtu != activeTunMtu) {
+            val newPfd = establishTunInterface(lastPerAppMode, lastPerAppPackages, effectiveMtu)
+            if (newPfd == null) {
+                logStore.append("VPN", "MTU change ($activeTunMtu -> $effectiveMtu) skipped: establishTunInterface returned null; keeping active TUN")
+            } else {
+                // Transfer FD ownership to Go sing_tun (NEVER call newPfd.close() after detachFd)
+                val newFd = newPfd.detachFd()
+                val attachErr = MihomoBridge.nativeAttachTun(newFd, effectiveMtu)
+                if (attachErr.isNotBlank()) {
+                    runCatching { MihomoBridge.nativeStopTun() }
+                    return failAndReturn("ERR:REATTACH_TUN:$attachErr", stopService = true)
+                }
+                activeTunMtu = effectiveMtu
+                MihomoBridge.nativeResetNetwork()
+                logStore.append("VPN", "Rebuilt TUN interface with MTU=$effectiveMtu")
+            }
+        }
+
         val resolvedGroupName = groupName.trim().ifEmpty { nodeName.trim() }
         lastConfigPath = cfgFile.absolutePath
         activeNodeName = nodeName
@@ -407,7 +465,7 @@ class CatCloudVpnService : VpnService() {
         mixedSecret = parsedMixedSecret
         lastError = null
         updateNotification(getString(R.string.vpn_notification_title_running), nodeName)
-        logStore.append("VPN", "Hot-reloaded config (nodes=$nodeCount, group=$resolvedGroupName, mixedPort=$parsedMixedPort)")
+        logStore.append("VPN", "Hot-reloaded config (nodes=$nodeCount, group=$resolvedGroupName, mixedPort=$parsedMixedPort, mtu=$activeTunMtu, routeMode=$currentRouteMode)")
         "OK"
     }
 
@@ -418,12 +476,23 @@ class CatCloudVpnService : VpnService() {
         val prevNode = activeNodeName
         val prevGroup = controllerGroupName
         val prevCount = activeNodeCount
+        val prevMtu = activeTunMtu
+        val prevRouteMode = currentRouteMode
 
         stopVpnInternal(stopServiceAfter = false)
         if (prevConfig.isBlank()) {
             return startFromBootSnapshot()
         }
-        return startVpnInternal(prevConfig, prevMode, prevPkgs, prevNode, prevGroup, prevCount)
+        return startVpnInternal(
+            configPath = prevConfig,
+            perAppMode = prevMode,
+            perAppPackages = prevPkgs,
+            nodeName = prevNode,
+            groupName = prevGroup,
+            nodeCount = prevCount,
+            tunMtu = prevMtu,
+            routeMode = prevRouteMode,
+        )
     }
 
     private fun stopVpnInternal(stopServiceAfter: Boolean) = synchronized(serviceLock) {
@@ -467,16 +536,23 @@ class CatCloudVpnService : VpnService() {
         val nodeName = obj.optString("active_node_name", "")
         val groupName = obj.optString("controller_group_name", "").ifBlank { nodeName }
         val nodeCount = obj.optInt("active_node_count", 1)
-        return startVpnInternal(cfgPath, mode, pkgs.toTypedArray(), nodeName, groupName, nodeCount)
+        val tunMtu = clampTunMtu(obj.optInt("tun_mtu", DEFAULT_TUN_MTU))
+        val routeMode = obj.optString("route_mode", "single").trim().ifEmpty { "single" }
+        return startVpnInternal(cfgPath, mode, pkgs.toTypedArray(), nodeName, groupName, nodeCount, tunMtu, routeMode)
     }
 
-    private fun establishTunInterface(perAppMode: String, perAppPackages: Array<String>): ParcelFileDescriptor? {
+    private fun establishTunInterface(
+        perAppMode: String,
+        perAppPackages: Array<String>,
+        tunMtu: Int,
+    ): ParcelFileDescriptor? {
+        val effectiveMtu = clampTunMtu(tunMtu)
         val builder = Builder()
             .setSession("CatCloud")
             .addAddress(TUN_ADDR_V4, TUN_PREFIX_V4)
             .addRoute("0.0.0.0", 0)
             .addDnsServer(TUN_DNS_V4)
-            .setMtu(VPN_MTU)
+            .setMtu(effectiveMtu)
 
         // Iron rule: unconditionally exclude self packageName to prevent VPN routing loop.
         runCatching { builder.addDisallowedApplication(packageName) }
@@ -508,7 +584,7 @@ class CatCloudVpnService : VpnService() {
                     .addAddress(TUN_ADDR_V4, TUN_PREFIX_V4)
                     .addRoute("0.0.0.0", 0)
                     .addDnsServer(TUN_DNS_V4)
-                    .setMtu(VPN_MTU)
+                    .setMtu(effectiveMtu)
                 var addedAny = false
                 for (pkg in allowed) {
                     try {
@@ -691,6 +767,8 @@ class CatCloudVpnService : VpnService() {
             put("active_node_count", activeNodeCount)
             put("mixed_port", mixedPort)
             put("mixed_secret", mixedSecret)
+            put("tun_mtu", activeTunMtu)
+            put("route_mode", currentRouteMode)
             put("uptime_sec", uptimeSec)
             put("watchdog_status", watchdogStatus)
             put("last_error", lastError ?: "")
@@ -783,10 +861,12 @@ class CatCloudVpnService : VpnService() {
         const val TUN_ADDR_V4 = "172.19.0.1"
         const val TUN_PREFIX_V4 = 30
         const val TUN_DNS_V4 = "172.19.0.2"
-        const val VPN_MTU = 9000
+        const val DEFAULT_TUN_MTU = 1500
         private const val FALLBACK_PHYSICAL_DNS = "223.5.5.5,1.12.12.12"
         private const val NOTIFICATION_CHANNEL_ID = "catcloud_vpn_tunnel"
         private const val NOTIFICATION_ID = 10443
+
+        private fun clampTunMtu(mtu: Int): Int = if (mtu in 1280..9000) mtu else DEFAULT_TUN_MTU
 
         private val MIXED_PORT_LINE_RE = Regex("^mixed-port:\\s*['\"]?(\\d{1,5})['\"]?(?:\\s+#.*)?$")
         private val AUTH_INLINE_RE = Regex("catcloud:([^\\s'\",\\]]+)")

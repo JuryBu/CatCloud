@@ -64,5 +64,6 @@ fn sample_relay(id: &str, name: &str, server: &str, priority: i32) -> PreAccelRe
         last_mbps: None,
         last_up_mbps: None,
         last_down_mbps: None,
+        last_speed_ref_node: None,
     }
 }

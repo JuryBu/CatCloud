@@ -332,6 +332,35 @@ class ShareBundleCodecTest {
         assertNull(merged.mergedGroups.first { it.name == "SelfImported" }.fallbackPoolId)
     }
 
+    @Test
+    fun mmrelayRoundtripPreservesSupportsIpv6Flag() {
+        val v6Relay = demoRelay().copy(id = "relay-v6", name = "DualStack-CN", supportsIpv6 = true)
+        val v4Relay = demoRelay().copy(id = "relay-v4", name = "V4Only-CN", server = "198.51.100.11", supportsIpv6 = false)
+
+        val json = ShareBundleCodec.serializeMmRelayJson(listOf(v6Relay, v4Relay))
+        assertTrue(json.contains("\"supports_ipv6\": true"))
+        assertTrue(json.contains("\"supports_ipv6\": false"))
+
+        val parsedFromJson = ShareBundleCodec.parseMmRelayJson(json)
+        assertEquals(2, parsedFromJson.size)
+        assertTrue(parsedFromJson[0].supportsIpv6)
+        assertFalse(parsedFromJson[1].supportsIpv6)
+
+        val uri = ShareBundleCodec.encodeMmRelayUri(listOf(v6Relay, v4Relay))
+        val parsedFromUri = ShareBundleCodec.decodeMmRelayInput(uri)
+        assertEquals(2, parsedFromUri.size)
+        assertTrue(parsedFromUri[0].supportsIpv6)
+        assertFalse(parsedFromUri[1].supportsIpv6)
+
+        // Legacy payload missing `supports_ipv6` defaults cleanly to false
+        val legacyJson = """
+            {"schema":"mmrelay/v1","role":"domestic_pre_accel","relays":[{"id":"r-old","name":"Old","server":"198.51.100.12","port":443,"protocol":"anytls","password":"demo-password"}]}
+        """.trimIndent()
+        val parsedLegacy = ShareBundleCodec.parseMmRelayJson(legacyJson)
+        assertEquals(1, parsedLegacy.size)
+        assertFalse(parsedLegacy[0].supportsIpv6)
+    }
+
     private fun findEocdOffset(zipBytes: ByteArray): Int {
         for (i in (zipBytes.size - 22) downTo maxOf(0, zipBytes.size - 65557)) {
             if (zipBytes[i] == 0x50.toByte() &&

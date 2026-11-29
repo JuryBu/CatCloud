@@ -244,6 +244,8 @@ export const zhCN = {
     dispatchLbToast: "已切换为「多云均衡聚合」模式（{algo}）",
     pinPrimaryBtn: "固定优先此线",
     chainLatencyLabel: "经海外对比延迟",
+    speedViaNodeShort: "经 {node}",
+    speedViaNodeTooltip: "本速率经海外对照节点「{node}」整链实测，受该海外节点自身速度上限影响",
     emptyFriendlyTitle: "不开代理也能给原来的梯子提速",
     emptyFriendlyDesc: "添加或导入一条国内提速线路后，不用切换你习惯的梯子软件，也能直接拉满上传下载速度。",
     emptyPasteCodeBtn: "粘贴导入码",

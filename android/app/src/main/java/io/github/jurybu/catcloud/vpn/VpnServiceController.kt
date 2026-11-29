@@ -79,6 +79,8 @@ class VpnServiceController(private val appContext: Context) {
         activeNodeName: String,
         activeNodeCount: Int,
         controllerGroupName: String = activeNodeName,
+        tunMtu: Int = 1500,
+        routeMode: String = "single",
     ): String = withContext(Dispatchers.IO) {
         val intent = Intent(appContext, CatCloudVpnService::class.java)
         ContextCompat.startForegroundService(appContext, intent)
@@ -91,6 +93,8 @@ class VpnServiceController(private val appContext: Context) {
                 activeNodeName,
                 controllerGroupName,
                 activeNodeCount,
+                tunMtu,
+                routeMode,
             )
         }.getOrElse { "ERR:IPC:${it.message}" }
     }
@@ -100,11 +104,20 @@ class VpnServiceController(private val appContext: Context) {
         activeNodeName: String,
         activeNodeCount: Int,
         controllerGroupName: String = activeNodeName,
+        tunMtu: Int = 1500,
+        routeMode: String = "single",
     ): String = withContext(Dispatchers.IO) {
         val stub = service ?: if (isSystemVpnTransportActive()) bindExistingOnly() else null
         if (stub == null) return@withContext "OK_NOT_RUNNING"
         runCatching {
-            stub.reloadVpn(configPath, activeNodeName, controllerGroupName, activeNodeCount)
+            stub.reloadVpn(
+                configPath,
+                activeNodeName,
+                controllerGroupName,
+                activeNodeCount,
+                tunMtu,
+                routeMode,
+            )
         }.getOrElse { "ERR:IPC:${it.message}" }
     }
 
@@ -177,6 +190,8 @@ class VpnServiceController(private val appContext: Context) {
             controllerGroupName = o.optString("controller_group_name", ""),
             mixedPort = o.optInt("mixed_port", 0),
             mixedSecret = o.optString("mixed_secret", ""),
+            tunMtu = o.optInt("tun_mtu", 1500),
+            routeMode = o.optString("route_mode", "single"),
         )
     }
 

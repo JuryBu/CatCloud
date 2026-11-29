@@ -392,6 +392,7 @@ const MOCK_PREACCEL_RELAYS: PreAccelRelay[] = [
     last_mbps: 18.6,
     last_up_mbps: 18.6,
     last_down_mbps: 94.2,
+    last_speed_ref_node: "JP-Tokyo-01 · 1x",
   },
   {
     id: "relay-cn-south",
@@ -410,6 +411,7 @@ const MOCK_PREACCEL_RELAYS: PreAccelRelay[] = [
     last_mbps: null,
     last_up_mbps: null,
     last_down_mbps: null,
+    last_speed_ref_node: null,
   },
 ];
 
@@ -433,7 +435,7 @@ const MOCK_QUICK_SITES: SiteCheckItem[] = [
 const previewTunNeedsAdmin = !isTauriEnv() && hasPreviewTunNeedsAdminFlag();
 const previewUpdateModal = !isTauriEnv() && hasPreviewUpdateModalFlag();
 
-const MOCK_UPDATE_VERSION = "0.1.1";
+const MOCK_UPDATE_VERSION = "0.1.6";
 const MOCK_UPDATE_SHA256 =
   "8f4e2a91c6d07b3f5e1a84c29d0b7e63f1a24c8b9e0d3f5a7c1b2d4e6f8a9012";
 const MOCK_UPDATE_SIZE_BYTES = 28_521_267;
@@ -486,7 +488,7 @@ function buildMockPendingUpdateDto(
 }
 
 let mockPendingUpdate: PendingUpdatePromptDto | null = previewUpdateModal
-  ? buildMockPendingUpdateDto("0.1.0", DEFAULT_APP_CONFIG.update.repo)
+  ? buildMockPendingUpdateDto("0.1.5", DEFAULT_APP_CONFIG.update.repo)
   : null;
 let mockPowerOffTakeoverMemory: [boolean, boolean] | null = null;
 const mockUpdateReadyListeners = new Set<(payload: PendingUpdatePromptDto) => void>();
@@ -712,7 +714,7 @@ let mockRuntime: CoreRuntimeInfo = {
   running: true,
   status: "preaccel",
   core_name: "Mihomo Meta",
-  core_version: "v1.19.12-alpha",
+  core_version: "v1.19.34",
   proxy_mode: mockConfig.proxy_mode,
   mixed_port: mockConfig.mixed_port,
   controller_addr: `127.0.0.1:${mockConfig.controller_port}`,
@@ -756,7 +758,7 @@ let mockRuntime: CoreRuntimeInfo = {
   tun_configured: mockConfig.tun_enabled,
   tun_needs_elevation: mockConfig.tun_enabled && previewTunNeedsAdmin,
   tun_admin_ready: !previewTunNeedsAdmin,
-  app_version: "0.1.0",
+  app_version: "0.1.5",
   os_label: "Windows 11 x64",
   autostart_enabled: true,
   portable_mode: true,
@@ -2156,6 +2158,7 @@ export const previewApi = {
           r.last_up_mbps = upMbps;
           r.last_down_mbps = downMbps;
           r.last_mbps = upMbps;
+          r.last_speed_ref_node = chosenNode ? chosenNode.name : null;
           return {
             relay_id: r.id,
             relay_name: r.name,
@@ -2202,12 +2205,19 @@ export const previewApi = {
             fallbackReason = `首页当前节点「${activeRuntimeNode.name}」是纯 UDP 协议无法套 TCP 中转，已自动改测「${chosenNode.name}」`;
           }
         }
+    const refNodeName = chosenNode?.name ?? "JP-Tokyo-01 · 1x";
+    if (chosenRelay) {
+      chosenRelay.last_up_mbps = 28.4;
+      chosenRelay.last_down_mbps = 146.2;
+      chosenRelay.last_mbps = 28.4;
+      chosenRelay.last_speed_ref_node = refNodeName;
+    }
     return {
           ok: true,
           relay_id: chosenRelay?.id ?? "relay-cn-east",
           relay_name: chosenRelay?.name ?? "CN-East-443 Primary",
           node_id: chosenNode?.id ?? "node-jp-01",
-          node_name: chosenNode?.name ?? "JP-Tokyo-01 · 1x",
+          node_name: refNodeName,
           accelerated: {
             ok: true,
             latency_ms: 48,

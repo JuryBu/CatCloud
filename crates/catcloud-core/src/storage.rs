@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Current SQLite schema version tracked via `PRAGMA user_version`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 /// Strategy used by `Storage::update_subscription_nodes_with_mode` when updating an existing
 /// subscription group with newly fetched, captured, or imported nodes.
@@ -204,7 +204,9 @@ impl Storage {
                         last_probe_ms REAL,
                         last_mbps REAL,
                         last_up_mbps REAL,
-                        last_down_mbps REAL
+                        last_down_mbps REAL,
+                        supports_ipv6 INTEGER NOT NULL DEFAULT 0,
+                        last_speed_ref_node TEXT
                     );
                     ",
                 )?;
@@ -252,6 +254,40 @@ impl Storage {
                 ensure_column_exists(tx, "probe_results", "ip_risk_level", "TEXT")?;
                 ensure_column_exists(tx, "probe_results", "ip_asn", "TEXT")?;
                 ensure_column_exists(tx, "probe_results", "ip_risk_flags", "TEXT")?;
+            }
+            if current < 6 {
+                tx.execute_batch(
+                    "
+                    CREATE TABLE IF NOT EXISTS preaccel_relays (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        name TEXT NOT NULL,
+                        provider TEXT NOT NULL DEFAULT '',
+                        region TEXT NOT NULL DEFAULT '',
+                        server TEXT NOT NULL,
+                        port INTEGER NOT NULL DEFAULT 443,
+                        protocol TEXT NOT NULL,
+                        password TEXT NOT NULL DEFAULT '',
+                        sni TEXT,
+                        skip_cert_verify INTEGER NOT NULL DEFAULT 1,
+                        priority INTEGER NOT NULL DEFAULT 100,
+                        expires_at TEXT,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        last_probe_ms REAL,
+                        last_mbps REAL,
+                        last_up_mbps REAL,
+                        last_down_mbps REAL,
+                        supports_ipv6 INTEGER NOT NULL DEFAULT 0,
+                        last_speed_ref_node TEXT
+                    );
+                    ",
+                )?;
+                ensure_column_exists(
+                    tx,
+                    "preaccel_relays",
+                    "supports_ipv6",
+                    "INTEGER NOT NULL DEFAULT 0",
+                )?;
+                ensure_column_exists(tx, "preaccel_relays", "last_speed_ref_node", "TEXT")?;
             }
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION as i64)?;
             Ok(())
@@ -1570,7 +1606,7 @@ impl Storage {
             SELECT id, name, provider, region, server, port, protocol,
                    password, sni, skip_cert_verify, priority, expires_at,
                    enabled, last_probe_ms, last_mbps, last_up_mbps, last_down_mbps,
-                   supports_ipv6
+                   supports_ipv6, last_speed_ref_node
             FROM preaccel_relays
             WHERE id = ?1
             ",
@@ -1586,7 +1622,7 @@ impl Storage {
             SELECT id, name, provider, region, server, port, protocol,
                    password, sni, skip_cert_verify, priority, expires_at,
                    enabled, last_probe_ms, last_mbps, last_up_mbps, last_down_mbps,
-                   supports_ipv6
+                   supports_ipv6, last_speed_ref_node
             FROM preaccel_relays
             WHERE enabled = 1
             ORDER BY priority ASC, id ASC
@@ -1596,7 +1632,7 @@ impl Storage {
             SELECT id, name, provider, region, server, port, protocol,
                    password, sni, skip_cert_verify, priority, expires_at,
                    enabled, last_probe_ms, last_mbps, last_up_mbps, last_down_mbps,
-                   supports_ipv6
+                   supports_ipv6, last_speed_ref_node
             FROM preaccel_relays
             ORDER BY priority ASC, id ASC
             "
@@ -1642,16 +1678,53 @@ impl Storage {
         last_up_mbps: Option<f64>,
         last_down_mbps: Option<f64>,
     ) -> CatResult<bool> {
+        self.update_preaccel_speed_metrics_with_ref(
+            id,
+            last_probe_ms,
+            last_up_mbps,
+            last_down_mbps,
+            None,
+        )
+    }
+
+    /// Update cached RTT / throughput metrics and optionally update or clear `last_speed_ref_node`:
+    /// - `None`: preserve existing `last_speed_ref_node` unchanged (e.g. RTT-only probes);
+    /// - `Some(None)`: clear `last_speed_ref_node` to `NULL` (single-hop direct relay speed test);
+    /// - `Some(Some(name))`: persist trimmed reference node name (empty/whitespace clears to `NULL`).
+    pub fn update_preaccel_speed_metrics_with_ref(
+        &self,
+        id: &str,
+        last_probe_ms: Option<f64>,
+        last_up_mbps: Option<f64>,
+        last_down_mbps: Option<f64>,
+        last_speed_ref_node: Option<Option<&str>>,
+    ) -> CatResult<bool> {
+        let (update_ref_flag, ref_val): (i64, Option<&str>) = match last_speed_ref_node {
+            None => (0, None),
+            Some(None) => (1, None),
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                (1, if trimmed.is_empty() { None } else { Some(trimmed) })
+            }
+        };
         let changed = self.conn.execute(
             "
             UPDATE preaccel_relays
             SET last_probe_ms = COALESCE(?2, last_probe_ms),
                 last_up_mbps = COALESCE(?3, last_up_mbps),
                 last_down_mbps = COALESCE(?4, last_down_mbps),
-                last_mbps = COALESCE(?3, last_mbps)
+                last_mbps = COALESCE(?3, last_mbps),
+                last_speed_ref_node = CASE WHEN ?5 != 0 THEN ?6 ELSE last_speed_ref_node END
             WHERE id = ?1
             ",
-            params![id, last_probe_ms, last_up_mbps, last_down_mbps],
+            params![
+                id,
+                last_probe_ms,
+                last_up_mbps,
+                last_down_mbps,
+                update_ref_flag,
+                ref_val,
+            ],
         )?;
         Ok(changed > 0)
     }
@@ -1843,7 +1916,8 @@ CREATE TABLE IF NOT EXISTS preaccel_relays (
     last_mbps REAL,
     last_up_mbps REAL,
     last_down_mbps REAL,
-    supports_ipv6 INTEGER NOT NULL DEFAULT 0
+    supports_ipv6 INTEGER NOT NULL DEFAULT 0,
+    last_speed_ref_node TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_preaccel_priority ON preaccel_relays(enabled, priority ASC);
 "#;
@@ -2027,13 +2101,19 @@ fn upsert_preaccel_relay_with_conn(conn: &Connection, relay: &PreAccelRelay) -> 
             "preaccel_relay id cannot be empty".into(),
         ));
     }
+    let normalized_speed_ref = relay
+        .last_speed_ref_node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     conn.execute(
         "
         INSERT INTO preaccel_relays (
             id, name, provider, region, server, port, protocol,
             password, sni, skip_cert_verify, priority, expires_at,
-            enabled, last_probe_ms, last_mbps, last_up_mbps, last_down_mbps, supports_ipv6
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            enabled, last_probe_ms, last_mbps, last_up_mbps, last_down_mbps,
+            supports_ipv6, last_speed_ref_node
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             provider = excluded.provider,
@@ -2051,7 +2131,20 @@ fn upsert_preaccel_relay_with_conn(conn: &Connection, relay: &PreAccelRelay) -> 
             last_mbps = excluded.last_mbps,
             last_up_mbps = excluded.last_up_mbps,
             last_down_mbps = excluded.last_down_mbps,
-            supports_ipv6 = excluded.supports_ipv6
+            supports_ipv6 = excluded.supports_ipv6,
+            last_speed_ref_node = CASE
+                WHEN excluded.last_speed_ref_node IS NOT NULL THEN excluded.last_speed_ref_node
+                WHEN lower(trim(excluded.server)) = lower(trim(preaccel_relays.server))
+                 AND excluded.port = preaccel_relays.port
+                 AND lower(trim(excluded.protocol)) = lower(trim(preaccel_relays.protocol))
+                 AND (
+                    excluded.last_up_mbps IS NOT NULL
+                    OR excluded.last_down_mbps IS NOT NULL
+                    OR excluded.last_mbps IS NOT NULL
+                 )
+                THEN preaccel_relays.last_speed_ref_node
+                ELSE NULL
+            END
         ",
         params![
             relay.id,
@@ -2072,6 +2165,7 @@ fn upsert_preaccel_relay_with_conn(conn: &Connection, relay: &PreAccelRelay) -> 
             relay.last_up_mbps,
             relay.last_down_mbps,
             bool_to_int(relay.supports_ipv6),
+            normalized_speed_ref,
         ],
     )?;
     Ok(())
@@ -2516,6 +2610,7 @@ fn row_to_preaccel_relay(row: &Row<'_>) -> rusqlite::Result<PreAccelRelay> {
         last_up_mbps: row.get(15)?,
         last_down_mbps: row.get(16)?,
         supports_ipv6: supports_ipv6 != 0,
+        last_speed_ref_node: row.get(18)?,
     })
 }
 
@@ -3067,6 +3162,7 @@ mod tests {
             last_mbps: Some(92.0),
             last_up_mbps: Some(85.0),
             last_down_mbps: Some(180.0),
+            last_speed_ref_node: Some("TW-Ref-01".to_string()),
             supports_ipv6: false,
         };
         let relay2 = PreAccelRelay {
@@ -3087,6 +3183,7 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_speed_ref_node: None,
             supports_ipv6: true,
         };
         storage.upsert_preaccel_relay(&relay2).unwrap();
@@ -5322,6 +5419,225 @@ mod tests {
         );
 
         drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_v5_preaccel_relays_to_v6_and_supports_tristate_ref_node_and_upsert_preservation() {
+        let dir = std::env::temp_dir().join(format!("catcloud-db-mig-v6-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy-v5.sqlite");
+
+        // Seed a legacy v5 database whose `preaccel_relays` table lacks `last_speed_ref_node`.
+        {
+            let conn = Connection::open(&db_path).expect("create legacy v5 sqlite");
+            conn.execute_batch(
+                "
+                CREATE TABLE preaccel_relays (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT '',
+                    region TEXT NOT NULL DEFAULT '',
+                    server TEXT NOT NULL,
+                    port INTEGER NOT NULL DEFAULT 443,
+                    protocol TEXT NOT NULL,
+                    password TEXT NOT NULL DEFAULT '',
+                    sni TEXT,
+                    skip_cert_verify INTEGER NOT NULL DEFAULT 1,
+                    priority INTEGER NOT NULL DEFAULT 100,
+                    expires_at TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_probe_ms REAL,
+                    last_mbps REAL,
+                    last_up_mbps REAL,
+                    last_down_mbps REAL,
+                    supports_ipv6 INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO preaccel_relays (
+                    id, name, provider, region, server, port, protocol,
+                    password, sni, skip_cert_verify, priority, enabled,
+                    last_probe_ms, last_mbps, last_up_mbps, last_down_mbps, supports_ipv6
+                ) VALUES (
+                    'relay-v5-legacy', 'Legacy V5 Relay', 'cloud-v5', 'CN-East',
+                    '198.51.100.55', 443, 'anytls', 'placeholder-pass', NULL, 1, 10, 1,
+                    22.4, 88.0, 88.0, 175.0, 1
+                );
+                PRAGMA user_version = 5;
+                ",
+            )
+            .expect("seed legacy v5 schema");
+        }
+
+        // 1. Open and migrate v5 -> v6 losslessly; existing row defaults `last_speed_ref_node` to None.
+        {
+            let storage = Storage::open(&db_path).expect("open & migrate v5 db");
+            assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+            let relay = storage
+                .get_preaccel_relay("relay-v5-legacy")
+                .unwrap()
+                .expect("legacy v5 relay preserved");
+            assert_eq!(relay.last_probe_ms, Some(22.4));
+            assert_eq!(relay.last_up_mbps, Some(88.0));
+            assert_eq!(relay.last_down_mbps, Some(175.0));
+            assert!(relay.supports_ipv6);
+            assert_eq!(relay.last_speed_ref_node, None);
+
+            // 2. Tri-state `update_preaccel_speed_metrics_with_ref`:
+            //    a) Some(Some(name)) persists trimmed reference node name.
+            assert!(
+                storage
+                    .update_preaccel_speed_metrics_with_ref(
+                        "relay-v5-legacy",
+                        Some(21.2),
+                        Some(42.5),
+                        Some(120.0),
+                        Some(Some("  TW-Taipei-01  ")),
+                    )
+                    .unwrap()
+            );
+            let after_write = storage.get_preaccel_relay("relay-v5-legacy").unwrap().unwrap();
+            assert_eq!(after_write.last_probe_ms, Some(21.2));
+            assert_eq!(after_write.last_up_mbps, Some(42.5));
+            assert_eq!(after_write.last_down_mbps, Some(120.0));
+            assert_eq!(
+                after_write.last_speed_ref_node.as_deref(),
+                Some("TW-Taipei-01")
+            );
+
+            //    b) None (and legacy `update_preaccel_speed_metrics`) preserves existing reference node name.
+            assert!(
+                storage
+                    .update_preaccel_speed_metrics("relay-v5-legacy", Some(19.8), None, None)
+                    .unwrap()
+            );
+            let after_rtt = storage.get_preaccel_relay("relay-v5-legacy").unwrap().unwrap();
+            assert_eq!(after_rtt.last_probe_ms, Some(19.8));
+            assert_eq!(after_rtt.last_up_mbps, Some(42.5));
+            assert_eq!(
+                after_rtt.last_speed_ref_node.as_deref(),
+                Some("TW-Taipei-01")
+            );
+
+            //    c) `upsert_preaccel_relay` with `last_speed_ref_node: None` (e.g. priority/toggle edit)
+            //       preserves existing persisted `last_speed_ref_node` via COALESCE.
+            let mut edited = after_rtt.clone();
+            edited.priority = 5;
+            edited.enabled = false;
+            edited.last_speed_ref_node = None;
+            storage.upsert_preaccel_relay(&edited).unwrap();
+            let after_upsert = storage.get_preaccel_relay("relay-v5-legacy").unwrap().unwrap();
+            assert_eq!(after_upsert.priority, 5);
+            assert!(!after_upsert.enabled);
+            assert_eq!(
+                after_upsert.last_speed_ref_node.as_deref(),
+                Some("TW-Taipei-01")
+            );
+
+            //    c2) `upsert_preaccel_relay` clearing speed metrics OR changing endpoint must NOT resurrect
+            //        stale `last_speed_ref_node` in SQLite.
+            let mut cleared_speed_upsert = after_upsert.clone();
+            cleared_speed_upsert.last_up_mbps = None;
+            cleared_speed_upsert.last_down_mbps = None;
+            cleared_speed_upsert.last_mbps = None;
+            cleared_speed_upsert.last_speed_ref_node = None;
+            storage.upsert_preaccel_relay(&cleared_speed_upsert).unwrap();
+            assert_eq!(
+                storage
+                    .get_preaccel_relay("relay-v5-legacy")
+                    .unwrap()
+                    .unwrap()
+                    .last_speed_ref_node,
+                None
+            );
+
+            // Re-seed metrics + ref, then change server with `last_speed_ref_node: None`.
+            let mut reseeded = after_upsert.clone();
+            reseeded.last_speed_ref_node = Some("TW-Taipei-01".to_string());
+            storage.upsert_preaccel_relay(&reseeded).unwrap();
+            let mut changed_server = reseeded.clone();
+            changed_server.server = "203.0.113.88".to_string();
+            changed_server.last_speed_ref_node = None;
+            storage.upsert_preaccel_relay(&changed_server).unwrap();
+            assert_eq!(
+                storage
+                    .get_preaccel_relay("relay-v5-legacy")
+                    .unwrap()
+                    .unwrap()
+                    .last_speed_ref_node,
+                None
+            );
+            // Restore original server & ref before testing `Some(None)` explicit clear.
+            storage.upsert_preaccel_relay(&reseeded).unwrap();
+
+            //    d) Some(None) clears `last_speed_ref_node` to None (single-hop direct relay speed test).
+            assert!(
+                storage
+                    .update_preaccel_speed_metrics_with_ref(
+                        "relay-v5-legacy",
+                        None,
+                        Some(180.0),
+                        Some(195.0),
+                        Some(None),
+                    )
+                    .unwrap()
+            );
+            let after_clear = storage.get_preaccel_relay("relay-v5-legacy").unwrap().unwrap();
+            assert_eq!(after_clear.last_up_mbps, Some(180.0));
+            assert_eq!(after_clear.last_down_mbps, Some(195.0));
+            assert_eq!(after_clear.last_speed_ref_node, None);
+
+            //    e) Some(Some("   ")) normalizes blank input to None; valid name overwrites again.
+            assert!(
+                storage
+                    .update_preaccel_speed_metrics_with_ref(
+                        "relay-v5-legacy",
+                        None,
+                        None,
+                        None,
+                        Some(Some("JP-Tokyo-02")),
+                    )
+                    .unwrap()
+            );
+            assert_eq!(
+                storage
+                    .get_preaccel_relay("relay-v5-legacy")
+                    .unwrap()
+                    .unwrap()
+                    .last_speed_ref_node
+                    .as_deref(),
+                Some("JP-Tokyo-02")
+            );
+            assert!(
+                storage
+                    .update_preaccel_speed_metrics_with_ref(
+                        "relay-v5-legacy",
+                        None,
+                        None,
+                        None,
+                        Some(Some("   ")),
+                    )
+                    .unwrap()
+            );
+            assert_eq!(
+                storage
+                    .get_preaccel_relay("relay-v5-legacy")
+                    .unwrap()
+                    .unwrap()
+                    .last_speed_ref_node,
+                None
+            );
+        }
+
+        // 3. Re-opening migrated v6 database is idempotent.
+        {
+            let storage = Storage::open(&db_path).expect("reopen migrated v6 db");
+            assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+            let relays = storage.list_preaccel_relays(false).unwrap();
+            assert_eq!(relays.len(), 1);
+            assert_eq!(relays[0].id, "relay-v5-legacy");
+            assert_eq!(relays[0].last_speed_ref_node, None);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

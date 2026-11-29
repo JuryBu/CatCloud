@@ -194,13 +194,20 @@ async fn relay_real_rtt_probe_detects_tls_protocols_and_never_returns_zero() {
     };
     assert!(measure_relay_real_rtt_ms(&invalid).await.is_err());
 
-    // Local plain TCP listener should succeed and clamp to >= 0.1ms (never 0ms).
+    // Local plain TCP listener serves up to 3 independent probe rounds and clamps to >= 0.1ms.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback test listener");
     let port = listener.local_addr().expect("listener addr").port();
     let accept_task = tokio::spawn(async move {
-        let _ = listener.accept().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..3 {
+                if listener.accept().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
     });
 
     let local_plain = PreAccelRelay {
@@ -215,16 +222,24 @@ async fn relay_real_rtt_probe_detects_tls_protocols_and_never_returns_zero() {
     assert!(rtt >= 0.1, "measured RTT must never be 0ms, got {rtt}");
     let _ = accept_task.await;
 
-    // Local UDP listener simulates a QUIC Version Negotiation reply for Hysteria2/TUIC.
+    // Local UDP listener simulates up to 3 QUIC Version Negotiation replies for Hysteria2/TUIC.
     let udp_server = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("bind loopback udp listener");
     let udp_port = udp_server.local_addr().expect("udp addr").port();
     let udp_task = tokio::spawn(async move {
         let mut buf = [0u8; 2048];
-        if let Ok((_, peer)) = udp_server.recv_from(&mut buf).await {
-            let _ = udp_server.send_to(b"\x80\x00\x00\x00\x00", peer).await;
-        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..3 {
+                match udp_server.recv_from(&mut buf).await {
+                    Ok((_, peer)) => {
+                        let _ = udp_server.send_to(b"\x80\x00\x00\x00\x00", peer).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .await;
     });
     let local_hy2 = PreAccelRelay {
         protocol: "hysteria2".to_string(),
@@ -237,6 +252,94 @@ async fn relay_real_rtt_probe_detects_tls_protocols_and_never_returns_zero() {
         .expect("local udp/quic probe should succeed");
     assert!(udp_rtt >= 0.1, "measured UDP RTT must be >= 0.1ms, got {udp_rtt}");
     let _ = udp_task.await;
+}
+
+#[test]
+fn select_stable_relay_rtt_ms_handles_median_two_sample_min_filtering_and_floor() {
+    // 3 samples with cold first-packet spike -> median.
+    assert_eq!(select_stable_relay_rtt_ms(&[134.4, 22.9, 42.6]), Some(42.6));
+    // 4 samples -> sorted[len / 2].
+    assert_eq!(
+        select_stable_relay_rtt_ms(&[134.4, 22.9, 42.6, 36.7]),
+        Some(42.6)
+    );
+    // 2 samples -> smaller sample discards single spike.
+    assert_eq!(select_stable_relay_rtt_ms(&[127.0, 24.3]), Some(24.3));
+    // 1 sample -> rounded to 0.1 ms.
+    assert_eq!(select_stable_relay_rtt_ms(&[31.26]), Some(31.3));
+    // Empty or all invalid values -> None.
+    assert_eq!(select_stable_relay_rtt_ms(&[]), None);
+    assert_eq!(
+        select_stable_relay_rtt_ms(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -3.5]),
+        None
+    );
+    // Mixed invalid values filtered out cleanly before selection.
+    assert_eq!(
+        select_stable_relay_rtt_ms(&[f64::NAN, -1.0, 0.0, 127.0, 24.3, f64::INFINITY]),
+        Some(24.3)
+    );
+    // Tiny sub-0.1ms positive values clamp up to 0.1ms floor.
+    assert_eq!(select_stable_relay_rtt_ms(&[0.01, 0.02, 0.04]), Some(0.1));
+    assert_eq!(select_stable_relay_rtt_ms(&[0.001]), Some(0.1));
+}
+
+#[test]
+fn preserve_relay_speed_ref_on_edit_keeps_ref_only_when_endpoint_unchanged_and_metrics_present() {
+    let prev = PreAccelRelay {
+        id: "r-edit".to_string(),
+        name: "CN-SH".to_string(),
+        server: "198.51.100.10".to_string(),
+        port: 443,
+        protocol: "anytls".to_string(),
+        last_up_mbps: Some(82.5),
+        last_down_mbps: Some(168.0),
+        last_speed_ref_node: Some("TW-Ref-01".to_string()),
+        ..Default::default()
+    };
+
+    // Priority/toggle edit with unchanged endpoint preserves `last_speed_ref_node`.
+    let mut edited = prev.clone();
+    edited.priority = 1;
+    edited.enabled = false;
+    edited.last_speed_ref_node = None;
+    preserve_relay_speed_ref_on_edit(&mut edited, Some(&prev));
+    assert_eq!(edited.last_speed_ref_node.as_deref(), Some("TW-Ref-01"));
+
+    // Endpoint change clears stale cached probe/speed metrics and ref node (even if caller cloned them).
+    let mut changed_endpoint = prev.clone();
+    changed_endpoint.server = "203.0.113.20".to_string();
+    preserve_relay_speed_ref_on_edit(&mut changed_endpoint, Some(&prev));
+    assert_eq!(changed_endpoint.last_probe_ms, None);
+    assert_eq!(changed_endpoint.last_up_mbps, None);
+    assert_eq!(changed_endpoint.last_down_mbps, None);
+    assert_eq!(changed_endpoint.last_mbps, None);
+    assert_eq!(changed_endpoint.last_speed_ref_node, None);
+
+    // Cleared speed metrics clears stale ref node (even if caller passed old ref).
+    let mut cleared_metrics = prev.clone();
+    cleared_metrics.last_up_mbps = None;
+    cleared_metrics.last_down_mbps = None;
+    cleared_metrics.last_mbps = None;
+    preserve_relay_speed_ref_on_edit(&mut cleared_metrics, Some(&prev));
+    assert_eq!(cleared_metrics.last_speed_ref_node, None);
+
+    // End-to-end SQLite persistence verification: changing endpoint or clearing metrics must NOT resurrect old ref.
+    let db = Storage::open_in_memory().expect("open in-memory storage");
+    db.upsert_preaccel_relay(&prev).unwrap();
+    db.upsert_preaccel_relay(&edited).unwrap();
+    assert_eq!(
+        db.get_preaccel_relay("r-edit")
+            .unwrap()
+            .unwrap()
+            .last_speed_ref_node
+            .as_deref(),
+        Some("TW-Ref-01")
+    );
+    db.upsert_preaccel_relay(&changed_endpoint).unwrap();
+    let stored_changed = db.get_preaccel_relay("r-edit").unwrap().unwrap();
+    assert_eq!(stored_changed.server, "203.0.113.20");
+    assert_eq!(stored_changed.last_speed_ref_node, None);
+    assert_eq!(stored_changed.last_up_mbps, None);
 }
 
 #[test]

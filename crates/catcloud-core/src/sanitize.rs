@@ -382,6 +382,7 @@ pub fn redact_relay_for_readonly(relay: &PreAccelRelay) -> PreAccelRelay {
     if !out.password.is_empty() {
         out.password = "<REDACTED>".to_string();
     }
+    out.last_speed_ref_node = out.last_speed_ref_node.as_deref().map(sanitize_log_line);
     out
 }
 
@@ -2519,6 +2520,7 @@ mod tests {
             last_mbps: Some(220.0),
             last_up_mbps: Some(165.0),
             last_down_mbps: Some(220.0),
+            last_speed_ref_node: Some("TW-Ref 198.51.100.77 token=abc123".into()),
             ..Default::default()
         };
         let safe_relay = redact_relay_for_readonly(&relay);
@@ -2529,6 +2531,10 @@ mod tests {
         assert_eq!(safe_relay.password, "<REDACTED>");
         assert_eq!(safe_relay.last_up_mbps, Some(165.0));
         assert_eq!(safe_relay.last_down_mbps, Some(220.0));
+        assert_eq!(
+            safe_relay.last_speed_ref_node.as_deref(),
+            Some("TW-Ref 198.51.100.* token=<REDACTED>")
+        );
 
         let node = ProxyNode {
             id: "node-1".into(),

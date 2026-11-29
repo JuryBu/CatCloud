@@ -251,6 +251,8 @@ export const en: DeepStringDict<TranslationDict> = {
     dispatchLbToast: "Switched to Multi-Cloud Load Balance mode ({algo})",
     pinPrimaryBtn: "Pin as Primary",
     chainLatencyLabel: "Via-Overseas Latency",
+    speedViaNodeShort: "via {node}",
+    speedViaNodeTooltip: "Measured end-to-end via overseas reference node \"{node}\"; capped by that node's own speed limit",
     emptyFriendlyTitle: "Boost your current proxy without switching apps",
     emptyFriendlyDesc: "Add or import a domestic boost relay to maximize upload and download speeds while keeping your favorite proxy app.",
     emptyPasteCodeBtn: "Paste Import Code",

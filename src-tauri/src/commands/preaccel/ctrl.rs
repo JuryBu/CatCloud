@@ -97,6 +97,44 @@ pub(in crate::commands) fn converge_preaccel_after_relay_mutation(
 }
 
 
+/// Preserve persisted `last_speed_ref_node` when editing a relay whose endpoint (`server`, `port`,
+/// `protocol`) did not change and whose cached speed metrics are still present.
+pub(in crate::commands) fn preserve_relay_speed_ref_on_edit(
+    relay: &mut PreAccelRelay,
+    prev: Option<&PreAccelRelay>,
+) {
+    let Some(old_relay) = prev else {
+        return;
+    };
+    let endpoint_unchanged = old_relay.server.trim().eq_ignore_ascii_case(relay.server.trim())
+        && old_relay.port == relay.port
+        && old_relay
+            .protocol
+            .trim()
+            .eq_ignore_ascii_case(relay.protocol.trim());
+    let has_speed_metrics = relay.last_up_mbps.is_some()
+        || relay.last_down_mbps.is_some()
+        || relay.last_mbps.is_some();
+    let incoming_ref_empty = relay
+        .last_speed_ref_node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none();
+    if !endpoint_unchanged {
+        relay.last_probe_ms = None;
+        relay.last_mbps = None;
+        relay.last_up_mbps = None;
+        relay.last_down_mbps = None;
+        relay.last_speed_ref_node = None;
+    } else if !has_speed_metrics {
+        relay.last_speed_ref_node = None;
+    } else if incoming_ref_empty {
+        relay.last_speed_ref_node = old_relay.last_speed_ref_node.clone();
+    }
+}
+
+
 #[tauri::command]
 pub async fn upsert_preaccel_relay(
     app: AppHandle,
@@ -114,6 +152,7 @@ pub async fn upsert_preaccel_relay(
         let prev = db
             .get_preaccel_relay(&relay.id)
             .map_err(|e| e.to_string())?;
+        preserve_relay_speed_ref_on_edit(&mut relay, prev.as_ref());
         db.upsert_preaccel_relay(&relay).map_err(|e| e.to_string())?;
         let enabled_ids: HashSet<String> = db
             .list_preaccel_relays(true)
@@ -138,6 +177,15 @@ pub async fn upsert_preaccel_relay(
                 match prev_relay {
                     Some(ref old_relay) => {
                         let _ = db.upsert_preaccel_relay(old_relay);
+                        if old_relay.last_speed_ref_node.is_none() {
+                            let _ = db.update_preaccel_speed_metrics_with_ref(
+                                &old_relay.id,
+                                None,
+                                None,
+                                None,
+                                Some(None),
+                            );
+                        }
                     }
                     None => {
                         let _ = db.delete_preaccel_relay(&relay.id);

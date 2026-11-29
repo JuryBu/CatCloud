@@ -284,8 +284,10 @@ private fun CatCloudRootScreen(
                     onDeleteNode = viewModel::deleteNode,
                     onTestAllLatencies = viewModel::testAllLatencies,
                     onStartThroughputTest = viewModel::startSerialThroughputTest,
+                    onStartPurityTest = viewModel::startSerialPurityTest,
                     onStopSpeedTest = viewModel::stopSpeedTest,
                     onSelectActiveRelay = viewModel::selectActiveRelay,
+                    onSetPreAccelDispatchStrategy = viewModel::setPreAccelDispatchStrategy,
                     onTogglePreAccelAutoFailover = viewModel::togglePreAccelAutoFailover,
                     onDeleteRelay = viewModel::deleteRelay,
                     onProbeRelaysLatency = viewModel::probeAllRelaysLatency,
@@ -319,6 +321,13 @@ private fun CatCloudRootScreen(
                     onForceRestartCore = viewModel::forceRestartCore,
                     onRefreshLogs = viewModel::refreshLogs,
                     onCopyDiagnostics = viewModel::copyDiagnosticsToClipboard,
+                    onSetPreAccelDispatchStrategy = viewModel::setPreAccelDispatchStrategy,
+                    onSetPreAccelLbStrategy = viewModel::setPreAccelLbStrategy,
+                    onTogglePreAccelSkip443Native = viewModel::togglePreAccelSkip443Native,
+                    onToggleDomesticDirect = viewModel::toggleDomesticDirect,
+                    onToggleBlockQuicUdp443 = viewModel::toggleBlockQuicUdp443,
+                    onToggleCustomRulesOnly = viewModel::toggleCustomRulesOnly,
+                    onClearAllNodes = viewModel::clearAllNodes,
                 )
             }
         }

@@ -2,10 +2,18 @@ package io.github.jurybu.catcloud.data
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.TreeMap
+import kotlin.math.roundToLong
+
+data class PhysicalRelaySelection(
+    val primaryHostRelays: List<PreAccelRelayRecord>,
+    val secondaryProtocolRelays: List<PreAccelRelayRecord>,
+    val distinctHostCount: Int,
+)
 
 /**
  * Byte-for-byte port of desktop `catcloud-core::subscription::parser::node_dedup_fingerprint`
@@ -51,6 +59,296 @@ object NodeFingerprint {
     fun relayDedupKeyString(relay: PreAccelRelayRecord): String {
         val (p, s, port) = relayDedupFingerprint(relay)
         return "$p|$s|$port"
+    }
+
+    fun isTcpStreamRelayProtocol(protocol: String): Boolean = when (normalizeRelayProtocol(protocol)) {
+        "anytls", "trojan", "vless" -> true
+        else -> false
+    }
+
+    private fun parseLiteralIpv4Bytes(raw: String): ByteArray? {
+        val clean = raw.trim()
+        if (clean.isEmpty() || clean.length > 15) return null
+        val parts = clean.split('.')
+        if (parts.size != 4) return null
+        val bytes = ByteArray(4)
+        for (i in 0 until 4) {
+            val p = parts[i]
+            if (p.isEmpty() || p.length > 3 || !p.all { it in '0'..'9' }) return null
+            val v = p.toIntOrNull() ?: return null
+            if (v !in 0..255) return null
+            bytes[i] = v.toByte()
+        }
+        return bytes
+    }
+
+    /**
+     * Pure lexical RFC 4291 IPv6 literal parser (never calls InetAddress.getByName / DNS).
+     */
+    private fun parseLiteralIpv6Bytes(raw: String): ByteArray? {
+        val clean = raw.trim().removePrefix("[").removeSuffix("]").trimEnd('.')
+        if (clean.length < 2 || clean.length > 45 || !clean.contains(':')) return null
+        if (!clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
+            return null
+        }
+        val firstDouble = clean.indexOf("::")
+        if (firstDouble >= 0 && clean.indexOf("::", firstDouble + 2) >= 0) return null
+        if (clean.contains(":::")) return null
+
+        fun parseHexGroup(tok: String): Int? {
+            if (tok.isEmpty() || tok.length > 4) return null
+            if (!tok.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+            return tok.toIntOrNull(16)
+        }
+
+        fun parseSegmentList(seg: String, allowTrailingIpv4: Boolean): List<Int>? {
+            if (seg.isEmpty()) return emptyList()
+            if (seg.startsWith(':') || seg.endsWith(':')) return null
+            val parts = seg.split(':')
+            val out = ArrayList<Int>(parts.size + 1)
+            for (i in parts.indices) {
+                val part = parts[i]
+                if (part.contains('.')) {
+                    if (!allowTrailingIpv4 || i != parts.lastIndex) return null
+                    val v4 = parseLiteralIpv4Bytes(part) ?: return null
+                    out.add(((v4[0].toInt() and 0xFF) shl 8) or (v4[1].toInt() and 0xFF))
+                    out.add(((v4[2].toInt() and 0xFF) shl 8) or (v4[3].toInt() and 0xFF))
+                } else {
+                    val v = parseHexGroup(part) ?: return null
+                    out.add(v)
+                }
+            }
+            return out
+        }
+
+        val hextets = IntArray(8)
+        if (firstDouble >= 0) {
+            val left = parseSegmentList(clean.substring(0, firstDouble), allowTrailingIpv4 = false) ?: return null
+            val right = parseSegmentList(clean.substring(firstDouble + 2), allowTrailingIpv4 = true) ?: return null
+            val total = left.size + right.size
+            if (total >= 8) return null
+            for (i in left.indices) hextets[i] = left[i]
+            val rightStart = 8 - right.size
+            for (i in right.indices) hextets[rightStart + i] = right[i]
+        } else {
+            val all = parseSegmentList(clean, allowTrailingIpv4 = true) ?: return null
+            if (all.size != 8) return null
+            for (i in 0 until 8) hextets[i] = all[i]
+        }
+
+        val bytes = ByteArray(16)
+        for (i in 0 until 8) {
+            bytes[i * 2] = ((hextets[i] ushr 8) and 0xFF).toByte()
+            bytes[i * 2 + 1] = (hextets[i] and 0xFF).toByte()
+        }
+        return bytes
+    }
+
+    fun isLiteralIpv4(raw: String): Boolean = parseLiteralIpv4Bytes(raw) != null
+
+    fun isLiteralIpv6(raw: String): Boolean = parseLiteralIpv6Bytes(raw) != null
+
+    /**
+     * Normalize a domestic relay `server` into a canonical physical-host deduplication key
+     * (strictly by server host/IP, never `server:port`; purely local, zero DNS queries).
+     */
+    fun normalizeRelayHostKey(server: String): String {
+        val clean = server.trim().removePrefix("[").removeSuffix("]").trimEnd('.')
+        if (clean.isEmpty()) return ""
+        val ipBytes = parseLiteralIpv4Bytes(clean) ?: parseLiteralIpv6Bytes(clean)
+        if (ipBytes != null) {
+            val normalizedIp = runCatching { InetAddress.getByAddress(ipBytes).hostAddress }.getOrNull()
+            if (!normalizedIp.isNullOrBlank()) {
+                return normalizedIp.lowercase()
+            }
+        }
+        return clean.lowercase()
+    }
+
+    fun relaysSupportIpv6(relays: List<PreAccelRelayRecord>): Boolean {
+        val enabled = relays.filter { it.enabled }
+        return enabled.isNotEmpty() && enabled.all { it.supportsIpv6 }
+    }
+
+    /**
+     * Deduplicate enabled domestic relays by physical host (`normalizeRelayHostKey(server)`).
+     * Per physical host, prefers TCP-stream transports (`anytls`/`trojan`/`vless`) over UDP
+     * transports (`hysteria2`/`tuic`), tie-broken by `(priority ASC, id ASC)`.
+     */
+    fun selectPhysicalHostRelays(relays: List<PreAccelRelayRecord>): PhysicalRelaySelection {
+        val byHost = LinkedHashMap<String, MutableList<PreAccelRelayRecord>>()
+        for (relay in relays) {
+            if (!relay.enabled) continue
+            val rawKey = normalizeRelayHostKey(relay.server)
+            val hostKey = rawKey.ifEmpty { "__empty_host__:${relay.id}" }
+            byHost.getOrPut(hostKey) { ArrayList() }.add(relay)
+        }
+
+        val primaryHostRelays = ArrayList<PreAccelRelayRecord>(byHost.size)
+        val secondaryProtocolRelays = ArrayList<PreAccelRelayRecord>()
+
+        val inHostCmp = compareBy<PreAccelRelayRecord>(
+            { !isTcpStreamRelayProtocol(it.protocol) },
+            { it.priority },
+            { it.id },
+        )
+        for (group in byHost.values) {
+            group.sortWith(inHostCmp)
+            if (group.isNotEmpty()) {
+                primaryHostRelays.add(group[0])
+                for (i in 1 until group.size) {
+                    secondaryProtocolRelays.add(group[i])
+                }
+            }
+        }
+
+        val orderCmp = compareBy<PreAccelRelayRecord>({ it.priority }, { it.id })
+        primaryHostRelays.sortWith(orderCmp)
+        secondaryProtocolRelays.sortWith(orderCmp)
+
+        return PhysicalRelaySelection(
+            primaryHostRelays = primaryHostRelays,
+            secondaryProtocolRelays = secondaryProtocolRelays,
+            distinctHostCount = primaryHostRelays.size,
+        )
+    }
+
+    private val ZH_INFO_KEYWORDS = listOf(
+        "剩余流量", "到期", "官网", "公告", "维护", "重置", "教程", "过期",
+        "套餐", "客服", "通知", "交流群", "电报群", "通知群", "售后群",
+        "用户群", "群组", "tg群", "qq群", "官方群",
+    )
+
+    private val ASCII_INFO_EXACT_TOKENS = setOf(
+        "info", "notice", "website", "official", "maintenance", "reset", "renew",
+    )
+
+    private val EXCLUSIVE_V6_NAME_MARKERS = listOf(
+        "ipv6-only", "ipv6 only", "ipv6_only", "ipv6only",
+        "v6-only", "v6 only", "v6_only", "v6only",
+        "纯ipv6", "纯 ipv6", "纯v6", "纯 v6",
+        "仅ipv6", "仅 ipv6", "仅v6", "仅 v6",
+        "only-ipv6", "only ipv6", "only-v6", "only v6",
+    )
+
+    fun isInfoProxyNodeName(name: String): Boolean {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return false
+        val lower = trimmed.lowercase()
+        if (ZH_INFO_KEYWORDS.any { lower.contains(it) }) return true
+        if (lower.contains("群") && !lower.contains("集群")) return true
+
+        val sb = StringBuilder()
+        fun checkToken(tok: String): Boolean {
+            if (tok.isEmpty()) return false
+            return tok in ASCII_INFO_EXACT_TOKENS ||
+                tok.startsWith("expire") ||
+                tok.startsWith("traffic") ||
+                tok.startsWith("remaining")
+        }
+        for (ch in lower) {
+            if (ch in 'a'..'z' || ch in '0'..'9') {
+                sb.append(ch)
+            } else if (sb.isNotEmpty()) {
+                if (checkToken(sb.toString())) return true
+                sb.setLength(0)
+            }
+        }
+        if (sb.isNotEmpty() && checkToken(sb.toString())) return true
+        return false
+    }
+
+    fun isInfoProxyNode(node: ProxyNodeRecord): Boolean = isInfoProxyNodeName(node.name)
+
+    fun isIpv6OnlyNodeFields(server: String, rawIpVersion: String?): Boolean {
+        val cleanServer = server.trim().removePrefix("[").removeSuffix("]").trimEnd('.')
+        // 1. Literal IPv6 server address
+        if (isLiteralIpv6(cleanServer)) return true
+
+        // 2. Explicit Mihomo `ip-version: ipv6` / `ipv6-only`
+        val normVer = rawIpVersion?.trim()?.lowercase().orEmpty()
+        if (normVer == "ipv6" || normVer == "ipv6-only") return true
+
+        // 3. Dedicated IPv6-only DNS label in server hostname (excluding dual-stack / v4 markers)
+        val serverLower = cleanServer.lowercase()
+        return serverLower.isNotEmpty() &&
+            !serverLower.contains("dual") &&
+            !serverLower.contains("v4") &&
+            (serverLower.startsWith("ipv6.") ||
+                serverLower.startsWith("v6.") ||
+                serverLower.contains(".ipv6.") ||
+                serverLower.contains(".v6.") ||
+                serverLower.contains("-ipv6.") ||
+                serverLower.contains("-v6."))
+    }
+
+    private fun hasExclusiveIpv6OnlyName(name: String): Boolean {
+        val lower = name.trim().lowercase()
+        return EXCLUSIVE_V6_NAME_MARKERS.any { lower.contains(it) }
+    }
+
+    /**
+     * Conservatively classify whether `node` is an IPv6-only business proxy (4 heuristics aligned
+     * with desktop `crates/catcloud-core/src/models/node.rs:435-527`).
+     */
+    fun isIpv6OnlyNode(node: ProxyNodeRecord): Boolean {
+        val rawObj = parseJsonObjectOrNull(node.rawConfigJson)
+        val effectiveServer = node.server.trim().ifEmpty {
+            optNonEmptyStr(rawObj, "server") ?: ""
+        }
+        val rawIpVersion = optNonEmptyStr(rawObj, "ip-version")
+        return isIpv6OnlyNodeFields(effectiveServer, rawIpVersion) || hasExclusiveIpv6OnlyName(node.name)
+    }
+
+    private val PREFERRED_REGION_RANK = mapOf(
+        "TW" to 0, "HK" to 1, "SG" to 2, "JP" to 3, "US" to 4, "KR" to 5,
+    )
+
+    private val SECONDARY_MAINSTREAM_REGIONS = setOf(
+        "GB", "UK", "DE", "FR", "NL", "CA", "AU", "MY", "TH", "VN",
+        "PH", "ID", "IN", "CH", "SE", "NO", "FI", "IT", "ES",
+    )
+
+    /**
+     * Pick a sensible default proxy node ID, skipping disabled rows and subscription informational
+     * banner rows, and preferring mainstream low-multiplier regions.
+     */
+    fun pickSmartDefaultNodeId(nodes: List<ProxyNodeRecord>): String? {
+        val candidates = nodes.filter { it.enabled && it.id.isNotBlank() && !isInfoProxyNode(it) }
+        if (candidates.isEmpty()) return null
+
+        val cmp = compareBy<ProxyNodeRecord>(
+            { n ->
+                val code = n.regionCode.trim().uppercase()
+                when {
+                    code in PREFERRED_REGION_RANK -> 0
+                    code in SECONDARY_MAINSTREAM_REGIONS -> 1
+                    else -> 2
+                }
+            },
+            { n ->
+                val m = n.multiplier
+                when {
+                    !m.isFinite() || m < 0.0 -> 2
+                    m <= 1.5 + 1e-9 -> 0
+                    m < 3.0 - 1e-9 -> 1
+                    else -> 2
+                }
+            },
+            { n -> if (n.lastLatencyMs != null && n.lastLatencyMs > 0) 0 else 1 },
+            { n -> PREFERRED_REGION_RANK[n.regionCode.trim().uppercase()] ?: Int.MAX_VALUE },
+            { n -> n.lastLatencyMs?.takeIf { it > 0 } ?: Int.MAX_VALUE },
+            { n ->
+                if (n.multiplier.isFinite() && n.multiplier >= 0.0) {
+                    (n.multiplier * 1000.0).roundToLong()
+                } else {
+                    Long.MAX_VALUE
+                }
+            },
+            { n -> n.name.trim().lowercase() },
+            { n -> n.id },
+        )
+        return candidates.minWithOrNull(cmp)?.id
     }
 
     /**

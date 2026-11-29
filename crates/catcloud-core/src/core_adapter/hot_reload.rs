@@ -2451,6 +2451,7 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_speed_ref_node: None,
         };
         let mut non443_node = ProxyNode {
             id: "n-mtu-8443".to_string(),
@@ -2753,6 +2754,7 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_speed_ref_node: None,
             supports_ipv6: false,
         };
         let non443_node = ProxyNode {

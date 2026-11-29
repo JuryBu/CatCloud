@@ -463,6 +463,7 @@ export interface PreAccelRelay {
   last_mbps: number | null;
   last_up_mbps?: number | null;
   last_down_mbps?: number | null;
+  last_speed_ref_node?: string | null;
   supports_ipv6?: boolean;
 }
 

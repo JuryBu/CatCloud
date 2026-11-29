@@ -260,6 +260,9 @@ pub struct PreAccelRelay {
     pub last_mbps: Option<f64>,
     pub last_up_mbps: Option<f64>,
     pub last_down_mbps: Option<f64>,
+    /// Display name of the overseas reference node used in the last two-hop speed benchmark.
+    #[serde(default)]
+    pub last_speed_ref_node: Option<String>,
     /// Whether this domestic relay host has public IPv6 egress capable of chaining IPv6-only business nodes.
     #[serde(default)]
     pub supports_ipv6: bool,
@@ -285,6 +288,7 @@ impl Default for PreAccelRelay {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_speed_ref_node: None,
             supports_ipv6: false,
         }
     }
@@ -343,17 +347,20 @@ mod tests {
     fn preaccel_relay_supports_ipv6_defaults_false_and_deserializes_legacy_json() {
         let def = PreAccelRelay::default();
         assert!(!def.supports_ipv6);
+        assert_eq!(def.last_speed_ref_node, None);
 
         let legacy: PreAccelRelay = serde_json::from_str(
             r#"{"id":"relay-1","name":"CN-GZ","server":"203.0.113.10","port":443,"protocol":"anytls","password":"pw"}"#,
         )
         .unwrap();
         assert!(!legacy.supports_ipv6);
+        assert_eq!(legacy.last_speed_ref_node, None);
 
         let v6_enabled: PreAccelRelay = serde_json::from_str(
-            r#"{"id":"relay-v6","name":"CN-V6","server":"203.0.113.11","port":443,"protocol":"anytls","password":"pw","supports_ipv6":true}"#,
+            r#"{"id":"relay-v6","name":"CN-V6","server":"203.0.113.11","port":443,"protocol":"anytls","password":"pw","supports_ipv6":true,"last_speed_ref_node":"TW-Ref-01"}"#,
         )
         .unwrap();
         assert!(v6_enabled.supports_ipv6);
+        assert_eq!(v6_enabled.last_speed_ref_node.as_deref(), Some("TW-Ref-01"));
     }
 }

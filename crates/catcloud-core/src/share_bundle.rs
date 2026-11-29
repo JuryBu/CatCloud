@@ -226,7 +226,7 @@ pub struct ShareBundlePreview {
 /// - Subscription source URLs, local file paths, controller secrets, and logs are never included.
 /// - `dialer-proxy` / `dialer_proxy` keys are stripped from every exported node's `raw_config`
 ///   to avoid leaking private local relay group names.
-/// - Local probe caches (`last_probe_ms`, `last_mbps`, `last_up_mbps`, `last_down_mbps`) are cleared on every exported relay.
+/// - Local probe caches (`last_probe_ms`, `last_mbps`, `last_up_mbps`, `last_down_mbps`, `last_speed_ref_node`) are cleared on every exported relay.
 pub fn export_share_bundle_zip_bytes(
     req: &ShareBundleExportRequest,
 ) -> CatResult<(Vec<u8>, ShareBundleManifest)> {
@@ -295,6 +295,7 @@ pub fn export_share_bundle_zip_bytes_with_groups(
                 r.last_mbps = None;
                 r.last_up_mbps = None;
                 r.last_down_mbps = None;
+                r.last_speed_ref_node = None;
                 r
             })
             .collect();
@@ -1132,6 +1133,7 @@ mod tests {
             last_mbps: Some(180.0),
             last_up_mbps: Some(125.0),
             last_down_mbps: Some(180.0),
+            last_speed_ref_node: Some("TW-Ref-01".to_string()),
             supports_ipv6: false,
         }
     }
@@ -1211,6 +1213,7 @@ mod tests {
         assert_eq!(preview.relays[0].last_mbps, None);
         assert_eq!(preview.relays[0].last_up_mbps, None);
         assert_eq!(preview.relays[0].last_down_mbps, None);
+        assert_eq!(preview.relays[0].last_speed_ref_node, None);
         assert!(preview.warnings.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);

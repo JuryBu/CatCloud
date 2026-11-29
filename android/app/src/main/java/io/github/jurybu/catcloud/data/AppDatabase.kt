@@ -43,7 +43,11 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
                 fingerprint TEXT NOT NULL,
                 last_latency_ms INTEGER,
                 last_down_mbps REAL,
-                last_up_mbps REAL
+                last_up_mbps REAL,
+                windsurf_unlocked INTEGER,
+                ip_clean INTEGER,
+                ip_risk_level TEXT,
+                ip_asn TEXT
             )
             """.trimIndent()
         )
@@ -65,7 +69,8 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
                 priority INTEGER NOT NULL,
                 expires_at TEXT,
                 enabled INTEGER NOT NULL,
-                last_probe_ms INTEGER
+                last_probe_ms INTEGER,
+                supports_ipv6 INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
@@ -124,6 +129,29 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         onCreate(db)
+        if (oldVersion < 2) {
+            ensureColumnExists(db, "relays", "supports_ipv6", "INTEGER NOT NULL DEFAULT 0")
+            ensureColumnExists(db, "nodes", "windsurf_unlocked", "INTEGER")
+            ensureColumnExists(db, "nodes", "ip_clean", "INTEGER")
+            ensureColumnExists(db, "nodes", "ip_risk_level", "TEXT")
+            ensureColumnExists(db, "nodes", "ip_asn", "TEXT")
+        }
+    }
+
+    private fun ensureColumnExists(db: SQLiteDatabase, table: String, column: String, definition: String) {
+        var exists = false
+        db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            while (c.moveToNext()) {
+                if (nameIdx >= 0 && c.getString(nameIdx).equals(column, ignoreCase = true)) {
+                    exists = true
+                    break
+                }
+            }
+        }
+        if (!exists) {
+            db.execSQL("ALTER TABLE $table ADD COLUMN $column $definition")
+        }
     }
 
     // ---- Nodes ----
@@ -136,6 +164,10 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
                 val latIdx = c.getColumnIndexOrThrow("last_latency_ms")
                 val downIdx = c.getColumnIndexOrThrow("last_down_mbps")
                 val upIdx = c.getColumnIndexOrThrow("last_up_mbps")
+                val wsfIdx = c.getColumnIndex("windsurf_unlocked")
+                val ipCleanIdx = c.getColumnIndex("ip_clean")
+                val ipRiskIdx = c.getColumnIndex("ip_risk_level")
+                val ipAsnIdx = c.getColumnIndex("ip_asn")
                 out.add(
                     ProxyNodeRecord(
                         id = c.getString(c.getColumnIndexOrThrow("id")),
@@ -156,6 +188,10 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
                         lastLatencyMs = if (c.isNull(latIdx)) null else c.getInt(latIdx),
                         lastDownMbps = if (c.isNull(downIdx)) null else c.getDouble(downIdx),
                         lastUpMbps = if (c.isNull(upIdx)) null else c.getDouble(upIdx),
+                        windsurfUnlocked = if (wsfIdx < 0 || c.isNull(wsfIdx)) null else c.getInt(wsfIdx) != 0,
+                        ipClean = if (ipCleanIdx < 0 || c.isNull(ipCleanIdx)) null else c.getInt(ipCleanIdx) != 0,
+                        ipRiskLevel = if (ipRiskIdx < 0 || c.isNull(ipRiskIdx)) null else c.getString(ipRiskIdx),
+                        ipAsn = if (ipAsnIdx < 0 || c.isNull(ipAsnIdx)) null else c.getString(ipAsnIdx),
                     )
                 )
             }
@@ -190,6 +226,10 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
                         lastLatencyMs = prev.lastLatencyMs,
                         lastDownMbps = prev.lastDownMbps,
                         lastUpMbps = prev.lastUpMbps,
+                        windsurfUnlocked = prev.windsurfUnlocked,
+                        ipClean = prev.ipClean,
+                        ipRiskLevel = prev.ipRiskLevel,
+                        ipAsn = prev.ipAsn,
                     )
                 } else {
                     raw.copy(fingerprint = fp)
@@ -215,8 +255,27 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
         }
     }
 
+    fun updateNodePurityMetrics(
+        nodeId: String,
+        windsurfUnlocked: Boolean?,
+        ipClean: Boolean?,
+        ipRiskLevel: String?,
+        ipAsn: String?,
+    ) {
+        val cv = ContentValues()
+        if (windsurfUnlocked != null) cv.put("windsurf_unlocked", if (windsurfUnlocked) 1 else 0) else cv.putNull("windsurf_unlocked")
+        if (ipClean != null) cv.put("ip_clean", if (ipClean) 1 else 0) else cv.putNull("ip_clean")
+        if (!ipRiskLevel.isNullOrBlank()) cv.put("ip_risk_level", ipRiskLevel.trim()) else cv.putNull("ip_risk_level")
+        if (!ipAsn.isNullOrBlank()) cv.put("ip_asn", ipAsn.trim()) else cv.putNull("ip_asn")
+        writableDatabase.update("nodes", cv, "id = ?", arrayOf(nodeId))
+    }
+
     fun deleteNode(nodeId: String) {
         writableDatabase.delete("nodes", "id = ?", arrayOf(nodeId))
+    }
+
+    fun clearAllNodes() {
+        writableDatabase.delete("nodes", null, null)
     }
 
     // ---- Relays ----
@@ -228,6 +287,7 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
                 val sniIdx = c.getColumnIndexOrThrow("sni")
                 val expIdx = c.getColumnIndexOrThrow("expires_at")
                 val probeIdx = c.getColumnIndexOrThrow("last_probe_ms")
+                val ipv6Idx = c.getColumnIndex("supports_ipv6")
                 out.add(
                     PreAccelRelayRecord(
                         id = c.getString(c.getColumnIndexOrThrow("id")),
@@ -244,6 +304,7 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
                         expiresAt = if (c.isNull(expIdx)) null else c.getString(expIdx),
                         enabled = c.getInt(c.getColumnIndexOrThrow("enabled")) != 0,
                         lastProbeMs = if (c.isNull(probeIdx)) null else c.getInt(probeIdx),
+                        supportsIpv6 = ipv6Idx >= 0 && !c.isNull(ipv6Idx) && c.getInt(ipv6Idx) != 0,
                     )
                 )
             }
@@ -253,9 +314,9 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
 
     fun upsertRelaysDedup(incoming: List<PreAccelRelayRecord>): Int {
         val existing = listRelays()
-        val fpToId = HashMap<Triple<String, String, Int>, String>()
+        val fpToPrev = HashMap<Triple<String, String, Int>, PreAccelRelayRecord>()
         for (r in existing) {
-            fpToId[NodeFingerprint.relayDedupFingerprint(r)] = r.id
+            fpToPrev[NodeFingerprint.relayDedupFingerprint(r)] = r
         }
         val db = writableDatabase
         var count = 0
@@ -263,9 +324,17 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
         try {
             for (r in incoming) {
                 val fp = NodeFingerprint.relayDedupFingerprint(r)
-                val finalRelay = fpToId[fp]?.let { r.copy(id = it) } ?: r
+                val prev = fpToPrev[fp]
+                val finalRelay = if (prev != null) {
+                    r.copy(
+                        id = prev.id,
+                        lastProbeMs = r.lastProbeMs ?: prev.lastProbeMs,
+                    )
+                } else {
+                    r
+                }
                 db.insertWithOnConflict("relays", null, relayToContentValues(finalRelay), SQLiteDatabase.CONFLICT_REPLACE)
-                fpToId[fp] = finalRelay.id
+                fpToPrev[fp] = finalRelay
                 count++
             }
             db.setTransactionSuccessful()
@@ -366,6 +435,11 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
             autoStartOnBoot = o.optBoolean("auto_start_on_boot", false),
             lastVpnWasRunning = o.optBoolean("last_vpn_was_running", false),
             ignoredClipboardHash = o.optString("ignored_clipboard_hash", "").takeIf { it.isNotBlank() },
+            preaccelDispatchStrategy = PreAccelDispatchStrategy.fromWire(o.optString("preaccel_dispatch_strategy", "auto")),
+            preaccelLbStrategy = PreAccelLbStrategy.fromWire(o.optString("preaccel_lb_strategy", "consistent-hashing")),
+            customRulesOnly = o.optBoolean("custom_rules_only", false),
+            globalPrependRules = parseJsonStringList(o.optString("global_prepend_rules", "[]")),
+            globalAppendRules = parseJsonStringList(o.optString("global_append_rules", "[]")),
         )
     }
 
@@ -391,6 +465,11 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
             put("auto_start_on_boot", s.autoStartOnBoot)
             put("last_vpn_was_running", s.lastVpnWasRunning)
             put("ignored_clipboard_hash", s.ignoredClipboardHash ?: "")
+            put("preaccel_dispatch_strategy", s.preaccelDispatchStrategy.wireValue)
+            put("preaccel_lb_strategy", s.preaccelLbStrategy.wireValue)
+            put("custom_rules_only", s.customRulesOnly)
+            put("global_prepend_rules", JSONArray(s.globalPrependRules).toString())
+            put("global_append_rules", JSONArray(s.globalAppendRules).toString())
         }
         val cv = ContentValues().apply {
             put("k", SETTINGS_KEY)
@@ -497,6 +576,13 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
         return target
     }
 
+    fun clearBootSnapshotAndRuntimeConfig() {
+        runCatching { File(appContext.filesDir, BOOT_SNAPSHOT_FILENAME).delete() }
+        runCatching { File(appContext.filesDir, "$BOOT_SNAPSHOT_FILENAME.tmp").delete() }
+        runCatching { File(appContext.filesDir, RUNTIME_CONFIG_FILENAME).delete() }
+        runCatching { File(appContext.filesDir, "$RUNTIME_CONFIG_FILENAME.tmp").delete() }
+    }
+
     fun writeBootSnapshotAtomically(
         configPath: String,
         settings: AppSettings,
@@ -504,6 +590,8 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
         activeNodeCount: Int,
         wasRunning: Boolean,
         controllerGroupName: String = activeNodeName,
+        tunMtu: Int = 1500,
+        routeMode: String = settings.routeMode.wireValue,
     ): File {
         val obj = JSONObject().apply {
             put("config_path", configPath)
@@ -514,6 +602,8 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
             put("active_node_count", activeNodeCount)
             put("auto_start_on_boot", settings.autoStartOnBoot)
             put("was_running", wasRunning)
+            put("tun_mtu", tunMtu.coerceIn(1280, 9000))
+            put("route_mode", routeMode.trim().ifEmpty { settings.routeMode.wireValue })
         }
         val target = File(appContext.filesDir, BOOT_SNAPSHOT_FILENAME)
         atomicWritePrivate(target, obj.toString().toByteArray(Charsets.UTF_8))
@@ -557,6 +647,10 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
         if (n.lastLatencyMs != null) put("last_latency_ms", n.lastLatencyMs) else putNull("last_latency_ms")
         if (n.lastDownMbps != null) put("last_down_mbps", n.lastDownMbps) else putNull("last_down_mbps")
         if (n.lastUpMbps != null) put("last_up_mbps", n.lastUpMbps) else putNull("last_up_mbps")
+        if (n.windsurfUnlocked != null) put("windsurf_unlocked", if (n.windsurfUnlocked) 1 else 0) else putNull("windsurf_unlocked")
+        if (n.ipClean != null) put("ip_clean", if (n.ipClean) 1 else 0) else putNull("ip_clean")
+        if (n.ipRiskLevel != null) put("ip_risk_level", n.ipRiskLevel) else putNull("ip_risk_level")
+        if (n.ipAsn != null) put("ip_asn", n.ipAsn) else putNull("ip_asn")
     }
 
     private fun relayToContentValues(r: PreAccelRelayRecord) = ContentValues().apply {
@@ -574,6 +668,7 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
         if (r.expiresAt != null) put("expires_at", r.expiresAt) else putNull("expires_at")
         put("enabled", if (r.enabled) 1 else 0)
         if (r.lastProbeMs != null) put("last_probe_ms", r.lastProbeMs) else putNull("last_probe_ms")
+        put("supports_ipv6", if (r.supportsIpv6) 1 else 0)
     }
 
     private fun groupToContentValues(g: MultiGroupRecord) = ContentValues().apply {
@@ -609,7 +704,7 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "catcloud_ui.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
         private const val SETTINGS_KEY = "app_settings_v1"
         const val RUNTIME_CONFIG_FILENAME = "runtime_config.yaml"
         const val BOOT_SNAPSHOT_FILENAME = "vpn_boot_snapshot.json"

@@ -55,6 +55,35 @@ enum class ThemePreference(val wireValue: String) {
 }
 
 @Immutable
+enum class PreAccelDispatchStrategy(val wireValue: String) {
+    AUTO("auto"),
+    FALLBACK("fallback"),
+    LOAD_BALANCE("load_balance");
+
+    companion object {
+        fun fromWire(raw: String?): PreAccelDispatchStrategy = when (raw?.trim()?.lowercase()) {
+            "fallback" -> FALLBACK
+            "load_balance", "load-balance" -> LOAD_BALANCE
+            else -> AUTO
+        }
+    }
+}
+
+@Immutable
+enum class PreAccelLbStrategy(val wireValue: String) {
+    CONSISTENT_HASHING("consistent-hashing"),
+    ROUND_ROBIN("round-robin");
+
+    companion object {
+        fun fromWire(raw: String?): PreAccelLbStrategy = when (raw?.trim()?.lowercase()) {
+            "round-robin", "round_robin" -> ROUND_ROBIN
+            "consistent-hashing", "consistent_hashing" -> CONSISTENT_HASHING
+            else -> CONSISTENT_HASHING
+        }
+    }
+}
+
+@Immutable
 data class ProxyNodeRecord(
     val id: String,
     val subId: String = "manual",
@@ -74,6 +103,10 @@ data class ProxyNodeRecord(
     val lastLatencyMs: Int? = null,
     val lastDownMbps: Double? = null,
     val lastUpMbps: Double? = null,
+    val windsurfUnlocked: Boolean? = null,
+    val ipClean: Boolean? = null,
+    val ipRiskLevel: String? = null,
+    val ipAsn: String? = null,
 ) {
     fun isUdpOnlyTransport(): Boolean = when (protocol.trim().lowercase()) {
         "hysteria2", "hy2", "hysteria", "tuic", "wireguard" -> true
@@ -105,6 +138,7 @@ data class PreAccelRelayRecord(
     val expiresAt: String? = null,
     val enabled: Boolean = true,
     val lastProbeMs: Int? = null,
+    val supportsIpv6: Boolean = false,
 ) {
     fun hasNonEmptySni(): Boolean = !sni.isNullOrBlank()
 }
@@ -158,6 +192,11 @@ data class AppSettings(
     val autoStartOnBoot: Boolean = false,
     val lastVpnWasRunning: Boolean = false,
     val ignoredClipboardHash: String? = null,
+    val preaccelDispatchStrategy: PreAccelDispatchStrategy = PreAccelDispatchStrategy.AUTO,
+    val preaccelLbStrategy: PreAccelLbStrategy = PreAccelLbStrategy.CONSISTENT_HASHING,
+    val customRulesOnly: Boolean = false,
+    val globalPrependRules: List<String> = emptyList(),
+    val globalAppendRules: List<String> = emptyList(),
 )
 
 @Immutable
@@ -187,6 +226,8 @@ data class VpnRuntimeStatus(
     val controllerGroupName: String = "",
     val mixedPort: Int = 0,
     val mixedSecret: String = "",
+    val tunMtu: Int = 1500,
+    val routeMode: String = "single",
 )
 
 @Immutable

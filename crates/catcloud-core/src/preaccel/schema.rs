@@ -664,6 +664,7 @@ pub fn import_relays_dedup_into_storage(
         relay.last_mbps = None;
         relay.last_up_mbps = None;
         relay.last_down_mbps = None;
+        relay.last_speed_ref_node = None;
 
         if let Err(err) = validate_relay_strict(&relay) {
             let label = if relay.name.trim().is_empty() {
@@ -754,6 +755,7 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_speed_ref_node: None,
         }
     }
 

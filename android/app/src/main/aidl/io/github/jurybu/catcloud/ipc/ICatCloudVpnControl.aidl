@@ -8,13 +8,17 @@ interface ICatCloudVpnControl {
         in String[] perAppPackages,
         String activeNodeName,
         String controllerGroupName,
-        int activeNodeCount
+        int activeNodeCount,
+        int tunMtu,
+        String routeMode
     );
     String reloadVpn(
         String configPath,
         String activeNodeName,
         String controllerGroupName,
-        int activeNodeCount
+        int activeNodeCount,
+        int tunMtu,
+        String routeMode
     );
     void stopVpn();
     String forceRestartCore();

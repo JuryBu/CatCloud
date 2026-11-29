@@ -480,6 +480,7 @@ object ShareBundleCodec {
                     put("priority", r.priority)
                     if (!r.expiresAt.isNullOrBlank()) put("expires_at", r.expiresAt) else put("expires_at", JSONObject.NULL)
                     put("enabled", r.enabled)
+                    put("supports_ipv6", r.supportsIpv6)
                 }
             )
         }
@@ -529,6 +530,7 @@ object ShareBundleCodec {
                     expiresAt = expires,
                     enabled = obj.optBoolean("enabled", true),
                     lastProbeMs = null,
+                    supportsIpv6 = obj.optBoolean("supports_ipv6", false),
                 )
             )
         }

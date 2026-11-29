@@ -1,8 +1,11 @@
 package io.github.jurybu.catcloud.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -43,6 +46,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.jurybu.catcloud.BuildConfig
 import io.github.jurybu.catcloud.data.PerAppMode
+import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
+import io.github.jurybu.catcloud.data.PreAccelLbStrategy
 import io.github.jurybu.catcloud.data.ThemePreference
 import io.github.jurybu.catcloud.oem.OemKeepAliveHelper
 import io.github.jurybu.catcloud.ui.theme.LocalCatPalette
@@ -64,6 +69,13 @@ fun SettingsTab(
     onForceRestartCore: () -> Unit,
     onRefreshLogs: () -> Unit,
     onCopyDiagnostics: () -> Unit,
+    onSetPreAccelDispatchStrategy: (PreAccelDispatchStrategy) -> Unit,
+    onSetPreAccelLbStrategy: (PreAccelLbStrategy) -> Unit,
+    onTogglePreAccelSkip443Native: (Boolean) -> Unit,
+    onToggleDomesticDirect: (Boolean) -> Unit,
+    onToggleBlockQuicUdp443: (Boolean) -> Unit,
+    onToggleCustomRulesOnly: (Boolean) -> Unit,
+    onClearAllNodes: () -> Unit,
 ) {
     val palette = LocalCatPalette.current
     val context = LocalContext.current
@@ -72,6 +84,8 @@ fun SettingsTab(
     var showKeepAliveDialog by remember { mutableStateOf(false) }
     var showPerAppDialog by remember { mutableStateOf(false) }
     var showLogsDialog by remember { mutableStateOf(false) }
+    var advancedExpanded by remember { mutableStateOf(false) }
+    var showClearNodesConfirm by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier
@@ -250,11 +264,177 @@ fun SettingsTab(
                 HorizontalDivider(color = palette.border)
                 SettingsRowItem(
                     title = "关于猫猫云梯",
-                    subtitle = "v${BuildConfig.VERSION_NAME} · 轻量双进程架构",
+                    subtitle = "v${BuildConfig.VERSION_NAME} · Mihomo v1.19.34 · 轻量双进程架构",
                     onClick = {},
                 )
             }
         }
+
+        // Section 5: Collapsible Advanced Network & Rules (collapsed by default for clean novice UX)
+        item {
+            SettingsGroupCard(title = "高阶网络与规则") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { advancedExpanded = !advancedExpanded }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "高阶网络与规则配置",
+                            color = palette.textPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = if (advancedExpanded) "点击收起高阶选项" else "多云均衡、443 策略、国内直连与规则模式（默认折叠）",
+                            color = palette.textSecondary,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Text(
+                        text = if (advancedExpanded) "收起" else "展开",
+                        color = palette.accentStarBlue,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+
+                AnimatedVisibility(visible = advancedExpanded) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        HorizontalDivider(color = palette.border)
+                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                            Text("国内提速多云调度", color = palette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                listOf(
+                                    PreAccelDispatchStrategy.AUTO to "自动均衡",
+                                    PreAccelDispatchStrategy.LOAD_BALANCE to "多云均衡",
+                                    PreAccelDispatchStrategy.FALLBACK to "单线主备",
+                                ).forEach { (strategy, label) ->
+                                    FilterChip(
+                                        selected = state.settings.preaccelDispatchStrategy == strategy,
+                                        onClick = { onSetPreAccelDispatchStrategy(strategy) },
+                                        label = { Text(label, fontSize = 12.sp, maxLines = 1) },
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Text("多云均衡分发策略", color = palette.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                listOf(
+                                    PreAccelLbStrategy.CONSISTENT_HASHING to "一致哈希（推荐）",
+                                    PreAccelLbStrategy.ROUND_ROBIN to "轮询分摊",
+                                ).forEach { (lb, label) ->
+                                    FilterChip(
+                                        selected = state.settings.preaccelLbStrategy == lb,
+                                        onClick = { onSetPreAccelLbStrategy(lb) },
+                                        label = { Text(label, fontSize = 12.sp, maxLines = 1) },
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = palette.border)
+                        AdvancedToggleRow(
+                            title = "跳过原生 443 业务节点",
+                            subtitle = "已是原生 443 TLS 端口的节点不叠加国内中转",
+                            checked = state.settings.preaccelSkip443Native,
+                            onCheckedChange = onTogglePreAccelSkip443Native,
+                        )
+                        HorizontalDivider(color = palette.border)
+                        AdvancedToggleRow(
+                            title = "国内站点直连白名单",
+                            subtitle = "内置常见国内站点与 CDN 直连，无需外置 GeoData",
+                            checked = state.settings.domesticDirectEnabled,
+                            onCheckedChange = onToggleDomesticDirect,
+                        )
+                        HorizontalDivider(color = palette.border)
+                        AdvancedToggleRow(
+                            title = "拦截海外 UDP/443 QUIC",
+                            subtitle = "强制海外站点回落 TCP 提升稳态，国内 IM QUIC 自动放行",
+                            checked = state.settings.blockQuicUdp443,
+                            onCheckedChange = onToggleBlockQuicUdp443,
+                        )
+                        HorizontalDivider(color = palette.border)
+                        AdvancedToggleRow(
+                            title = "纯自写规则模式",
+                            subtitle = "跳过内置国内直连与组自动规则，仅保留防环/私网与自写规则",
+                            checked = state.settings.customRulesOnly,
+                            onCheckedChange = onToggleCustomRulesOnly,
+                        )
+                        if (state.settings.customRulesOnly &&
+                            state.settings.globalPrependRules.isEmpty() &&
+                            state.settings.globalAppendRules.isEmpty()
+                        ) {
+                            Text(
+                                text = "提示：当前未配置自写全局规则，将仅保留防环与私网直连，其余流量按默认出口转发。",
+                                color = palette.latencyWarn,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                            )
+                        }
+
+                        HorizontalDivider(color = palette.border)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = state.nodes.isNotEmpty()) { showClearNodesConfirm = true }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "清空节点库",
+                                    color = if (state.nodes.isNotEmpty()) palette.danger else palette.textSecondary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = "当前共 ${state.nodes.size} 个节点，清空后不影响中转与接力箱",
+                                    color = palette.textSecondary,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            Text(
+                                text = "清空",
+                                color = if (state.nodes.isNotEmpty()) palette.danger else palette.textSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showClearNodesConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearNodesConfirm = false },
+            title = { Text("确定要清空节点库吗？") },
+            text = { Text("将删除全部 ${state.nodes.size} 个本地代理节点并停止当前隧道，国内中转线路与接力箱保留不变。") },
+            confirmButton = {
+                Button(onClick = {
+                    showClearNodesConfirm = false
+                    onClearAllNodes()
+                }) { Text("确定清空") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearNodesConfirm = false }) { Text("取消") }
+            },
+        )
     }
 
     // Force restart confirmation dialog (Reference Image 1)
@@ -463,6 +643,34 @@ private fun SettingsRowItem(
             contentDescription = null,
             tint = palette.textSecondary,
             modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+private fun AdvancedToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val palette = LocalCatPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = palette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(2.dp))
+            Text(subtitle, color = palette.textSecondary, fontSize = 11.sp)
+        }
+        Spacer(Modifier.width(8.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
         )
     }
 }

@@ -50,6 +50,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.jurybu.catcloud.BuildConfig
 import io.github.jurybu.catcloud.data.MultiGroupRecord
+import io.github.jurybu.catcloud.data.NodeFingerprint
+import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
 import io.github.jurybu.catcloud.data.ProxyMode
 import io.github.jurybu.catcloud.data.ProxyNodeRecord
 import io.github.jurybu.catcloud.data.RouteMode
@@ -76,7 +78,11 @@ fun HomeTab(
         state.groups.firstOrNull { it.id == state.settings.activeGroupId } ?: state.groups.firstOrNull()
     } else null
     val activeSingleNode: ProxyNodeRecord? = if (!isGroupMode) {
-        state.nodes.firstOrNull { it.id == state.settings.activeSingleNodeId } ?: state.nodes.firstOrNull()
+        state.nodes.firstOrNull { it.id == state.settings.activeSingleNodeId }
+            ?: NodeFingerprint.pickSmartDefaultNodeId(state.nodes)?.let { smartId ->
+                state.nodes.firstOrNull { it.id == smartId }
+            }
+            ?: state.nodes.firstOrNull()
     } else {
         activeGroup?.activeNodeId?.let { aid -> state.nodes.firstOrNull { it.id == aid } }
     }
@@ -91,13 +97,23 @@ fun HomeTab(
     val routeCardBg = if (isGroupMode) palette.warmGoldGroupBg else palette.mintSingleBg
     val activeLatency = activeSingleNode?.lastLatencyMs
 
-    val activeRelay = state.relays.firstOrNull { it.id == state.settings.preaccelActiveRelayId && it.enabled }
-        ?: state.relays.firstOrNull { it.enabled }
+    val enabledRelays = remember(state.relays) { state.relays.filter { it.enabled } }
+    val relaySelection = remember(enabledRelays) { NodeFingerprint.selectPhysicalHostRelays(enabledRelays) }
+    val activeRelay = enabledRelays.firstOrNull { it.id == state.settings.preaccelActiveRelayId }
+        ?: enabledRelays.firstOrNull()
+    val hasPinnedRelay = !state.settings.preaccelActiveRelayId.isNullOrBlank() &&
+        enabledRelays.any { it.id == state.settings.preaccelActiveRelayId }
+    val multiCloudLbActive = relaySelection.distinctHostCount >= 2 && when (state.settings.preaccelDispatchStrategy) {
+        PreAccelDispatchStrategy.LOAD_BALANCE -> true
+        PreAccelDispatchStrategy.AUTO -> !hasPinnedRelay
+        PreAccelDispatchStrategy.FALLBACK -> false
+    }
     val preAccelSubtext = when {
         !state.settings.preaccelEnabled -> "已关闭"
         activeRelay == null -> "未配置中转"
-        state.settings.preaccelAutoFailover && state.relays.count { it.enabled } > 1 -> "双活 443"
-        else -> activeRelay.name.take(8)
+        multiCloudLbActive -> "多云均衡 · ${relaySelection.distinctHostCount}云"
+        state.settings.preaccelAutoFailover && enabledRelays.size > 1 -> "双活 443 · ${activeRelay.name.take(8)}"
+        else -> activeRelay.name.take(10)
     }
 
     val isConnected = state.vpnStatus.running
@@ -393,7 +409,9 @@ private fun RoutePickerBottomSheet(
         listOf("ALL") + state.nodes.map { it.regionCode }.distinct().sorted()
     }
     val visibleNodes = remember(state.nodes, selectedRegion) {
-        state.nodes.filter { it.enabled && (selectedRegion == "ALL" || it.regionCode == selectedRegion) }
+        state.nodes
+            .filter { it.enabled && (selectedRegion == "ALL" || it.regionCode == selectedRegion) }
+            .sortedBy { if (NodeFingerprint.isInfoProxyNode(it)) 1 else 0 }
     }
 
     ModalBottomSheet(

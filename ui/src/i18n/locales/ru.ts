@@ -251,6 +251,8 @@ export const ru: DeepStringDict<TranslationDict> = {
     dispatchLbToast: "Включён режим мультиоблачной балансировки ({algo})",
     pinPrimaryBtn: "Закрепить основным",
     chainLatencyLabel: "Задержка через зарубежный узел",
+    speedViaNodeShort: "через {node}",
+    speedViaNodeTooltip: "Измерено через зарубежный узел «{node}»; скорость ограничена пропускной способностью этого узла",
     emptyFriendlyTitle: "Ускорьте свой прокси без смены клиента",
     emptyFriendlyDesc: "Добавьте или импортируйте реле ускорения, чтобы разогнать загрузку и отдачу прямо в вашем привычном клиенте.",
     emptyPasteCodeBtn: "Вставить код импорта",

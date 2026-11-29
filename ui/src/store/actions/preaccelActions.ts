@@ -554,6 +554,40 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
               } catch {
                 /* ignore secondary relay refresh failure */
               }
+            } else {
+              const hasFreshUp =
+                result.accelerated.up_mbps !== null &&
+                Number.isFinite(result.accelerated.up_mbps) &&
+                result.accelerated.up_mbps > 0;
+              const hasFreshDown =
+                result.accelerated.down_mbps !== null &&
+                Number.isFinite(result.accelerated.down_mbps) &&
+                result.accelerated.down_mbps > 0;
+              if (hasFreshUp || hasFreshDown) {
+                const nextRefNode = result.node_name?.trim() || null;
+                core.setState((prev) => ({
+                  ...prev,
+                  preAccelRelays: prev.preAccelRelays.map((r) =>
+                    r.id === result.relay_id
+                      ? {
+                          ...r,
+                          last_up_mbps: hasFreshUp
+                            ? result.accelerated.up_mbps
+                            : (r.last_up_mbps ?? null),
+                          last_down_mbps: hasFreshDown
+                            ? result.accelerated.down_mbps
+                            : (r.last_down_mbps ?? null),
+                          last_mbps: hasFreshUp
+                            ? result.accelerated.up_mbps
+                            : hasFreshDown
+                              ? result.accelerated.down_mbps
+                              : r.last_mbps,
+                          last_speed_ref_node: nextRefNode,
+                        }
+                      : r
+                  ),
+                }));
+              }
             }
 
             const finishedAt = Date.now();
@@ -813,6 +847,13 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
                 preAccelRelays: prev.preAccelRelays.map((r) => {
                   const matched = resultMap.get(r.id);
                   if (!matched) return r;
+                  const hasFreshSpeed =
+                    hasValidSpeed(matched.up_mbps) || hasValidSpeed(matched.down_mbps);
+                  const nextRefNode = hasFreshSpeed
+                    ? matched.mode === "via_node"
+                      ? matched.reference_node_name?.trim() || null
+                      : null
+                    : (r.last_speed_ref_node ?? null);
                   return {
                     ...r,
                     last_probe_ms:
@@ -827,10 +868,25 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
                         : matched.down_mbps !== null
                           ? matched.down_mbps
                           : r.last_mbps,
+                    last_speed_ref_node: nextRefNode,
                   };
                 }),
               }));
             }
+
+            const formatSpeedRefHint = (
+              mode: PreAccelSpeedTestResult["mode"] | undefined,
+              refName: string | null | undefined
+            ): string => {
+              const trimmedRef = refName?.trim();
+              if (mode === "via_node" && trimmedRef) {
+                return `（经 ${trimmedRef}）`;
+              }
+              if (mode === "relay_direct") {
+                return "（单跳直测）";
+              }
+              return "";
+            };
 
             if (targetId) {
               const item = results.find((r) => r.relay_id === targetId) ?? results[0];
@@ -860,9 +916,10 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
                   msPieces.push(`经海外对比 ${formatMsShort(item.chain_latency_ms)}`);
                 }
                 const msText = msPieces.length > 0 ? `（${msPieces.join(" / ")}）` : "";
+                const refHint = formatSpeedRefHint(item.mode, item.reference_node_name);
                 if (speedParts.length > 0) {
                   core.pushToast(
-                    `「${relayName}」测速完成：${speedParts.join(" · ")}${msText}`,
+                    `「${relayName}」测速完成：${speedParts.join(" · ")}${refHint}${msText}`,
                     "ok",
                     4600
                   );
@@ -878,8 +935,13 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
               const measuredCount = results.filter(
                 (r) => r.ok && (hasValidSpeed(r.up_mbps) || hasValidSpeed(r.down_mbps))
               ).length;
+              const batchSample =
+                results.find((r) => r.reference_node_name?.trim()) ?? results[0];
+              const batchRefHint = batchSample
+                ? formatSpeedRefHint(batchSample.mode, batchSample.reference_node_name)
+                : "";
               core.pushToast(
-                `中转上下行测速完成：${measuredCount}/${results.length} 条已测出速率`,
+                `中转上下行测速完成：${measuredCount}/${results.length} 条已测出速率${batchRefHint}`,
                 measuredCount > 0 ? "ok" : "warn",
                 4600
               );

@@ -2548,6 +2548,7 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_speed_ref_node: None,
         };
         let mut node = sample_node("n-overseas", "JP-8443");
         node.port = 8443;
@@ -2644,6 +2645,7 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_speed_ref_node: None,
         };
 
         // 1. Eligible non-443 TCP node -> MUST receive dialer-proxy: catcloud-probe-relay
@@ -2854,6 +2856,7 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_speed_ref_node: None,
         };
         let relay_b = PreAccelRelay {
             id: "relay-spd-b".to_string(),
@@ -2874,6 +2877,7 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_speed_ref_node: None,
         };
         let relays = vec![relay_a, relay_b];
 
@@ -3008,6 +3012,7 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_speed_ref_node: None,
         };
         let mut tcp_node = sample_node("n-hy2-tcp", "JP-TCP-8443");
         tcp_node.port = 8443;
@@ -3106,6 +3111,7 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_speed_ref_node: None,
         };
         let mut relay_a_udp = relay_a_tcp.clone();
         relay_a_udp.id = "r-pool-a-udp".to_string();
@@ -3308,6 +3314,7 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_speed_ref_node: None,
         };
         let mut relay_v6 = relay_v4.clone();
         relay_v6.id = "r-mix-v6".to_string();
@@ -3491,6 +3498,7 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_speed_ref_node: None,
             supports_ipv6: false,
         };
 

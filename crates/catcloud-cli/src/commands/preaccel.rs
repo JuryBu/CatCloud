@@ -142,7 +142,24 @@ pub(super) async fn handle_preaccel(paths: &AppPaths, as_json: bool, action: Pre
                         .or(r.last_mbps)
                         .map(|v| format!("{v:.2} Mbps"))
                         .unwrap_or_else(|| "--".to_string());
-                    lines.push(format!("- {} ({}): up={up} | down={down}", r.name, r.id));
+                    let via_suffix = r
+                        .last_speed_ref_node
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|name| {
+                            let shown_name = if reveal_secrets {
+                                name.to_string()
+                            } else {
+                                sanitize_log_line(name)
+                            };
+                            format!(" (via {shown_name})")
+                        })
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "- {} ({}): up={up} | down={down}{via_suffix}",
+                        r.name, r.id
+                    ));
                 }
             }
             emit_output(as_json, &out, &lines.join("\n"))
@@ -394,11 +411,12 @@ pub(super) async fn handle_preaccel(paths: &AppPaths, as_json: bool, action: Pre
                     .map(|v| (v * 100.0).round() / 100.0);
                 // Never overwrite domestic direct `last_probe_ms` with dual-hop overseas `cp.cloudflare.com` latency.
                 if rounded_up.is_some() || rounded_down.is_some() {
-                    if let Err(err) = db.update_preaccel_speed_metrics(
+                    if let Err(err) = db.update_preaccel_speed_metrics_with_ref(
                         &relay_id,
                         None,
                         rounded_up,
                         rounded_down,
+                        Some(reference_node.as_ref().map(|n| n.name.as_str())),
                     ) {
                         persist_err = Some(err.into());
                         break;

@@ -572,6 +572,7 @@ async fn config_export_gateway_redacts_private_public_ips_and_secrets_by_default
         last_mbps: None,
         last_up_mbps: None,
         last_down_mbps: None,
+        last_speed_ref_node: None,
     })
     .expect("upsert relay");
     db.upsert_node(&ProxyNode {

@@ -144,6 +144,7 @@ export function AddRelayModal({
       last_mbps: null,
       last_up_mbps: null,
       last_down_mbps: null,
+      last_speed_ref_node: null,
     };
 
     setSavingManual(true);

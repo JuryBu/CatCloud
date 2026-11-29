@@ -34,6 +34,8 @@ export interface RelayCardItemProps {
   validChainMs: number | null;
   chainLatencyLabel: string;
   pinPrimaryBtnLabel: string;
+  speedViaNodeShort: string;
+  speedViaNodeTooltip: string;
   onToggleRelay: (id: string) => void;
   onMoveRelay: (id: string, direction: -1 | 1) => void;
   onSelectRelay: (relay: PreAccelRelay) => void;
@@ -57,6 +59,8 @@ export const RelayCardItem = memo(function RelayCardItem({
   validChainMs,
   chainLatencyLabel,
   pinPrimaryBtnLabel,
+  speedViaNodeShort,
+  speedViaNodeTooltip,
   onToggleRelay,
   onMoveRelay,
   onSelectRelay,
@@ -67,6 +71,8 @@ export const RelayCardItem = memo(function RelayCardItem({
   const hasUpSpeed = hasValidSpeed(relay.last_up_mbps);
   const hasDownSpeed = hasValidSpeed(relay.last_down_mbps);
   const hasLegacySpeed = !hasUpSpeed && !hasDownSpeed && hasValidSpeed(relay.last_mbps);
+  const hasAnySpeed = hasUpSpeed || hasDownSpeed || hasLegacySpeed;
+  const speedRefNode = (relay.last_speed_ref_node ?? "").trim();
   const expiry = computeExpiryInfo(relay.expires_at);
   const hasUrgentExpiry = expiry.tone === "warn" || expiry.tone === "expired";
   const safeSni = (relay.sni ?? "").trim();
@@ -212,6 +218,14 @@ export const RelayCardItem = memo(function RelayCardItem({
           ) : (
             <div className="mt-0.5 whitespace-nowrap text-[10px] text-[var(--muted)]">
               {relay.last_probe_ms !== null ? "直连延迟" : "直连实时延迟"}
+            </div>
+          )}
+          {hasAnySpeed && speedRefNode && (
+            <div
+              title={speedViaNodeTooltip.replace("{node}", () => speedRefNode)}
+              className="mt-0.5 ml-auto max-w-[196px] truncate text-[10px] text-[var(--muted)]"
+            >
+              {speedViaNodeShort.replace("{node}", () => speedRefNode)}
             </div>
           )}
         </div>

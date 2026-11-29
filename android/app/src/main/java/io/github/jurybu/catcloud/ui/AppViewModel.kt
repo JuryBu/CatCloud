@@ -16,6 +16,8 @@ import io.github.jurybu.catcloud.data.LogRingStore
 import io.github.jurybu.catcloud.data.MultiGroupRecord
 import io.github.jurybu.catcloud.data.NodeFingerprint
 import io.github.jurybu.catcloud.data.PerAppMode
+import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
+import io.github.jurybu.catcloud.data.PreAccelLbStrategy
 import io.github.jurybu.catcloud.data.PreAccelRelayRecord
 import io.github.jurybu.catcloud.data.ProxyMode
 import io.github.jurybu.catcloud.data.ProxyNodeRecord
@@ -280,6 +282,8 @@ class AppViewModel(private val appContext: Context) {
                         activeNodeCount = compiled.activeNodeCount,
                         wasRunning = true,
                         controllerGroupName = compiled.controllerGroupName,
+                        tunMtu = compiled.effectiveTunMtu,
+                        routeMode = updatedSettings.routeMode.wireValue,
                     )
                     val startRes = vpnController.startVpn(
                         configPath = cfgFile.absolutePath,
@@ -288,6 +292,8 @@ class AppViewModel(private val appContext: Context) {
                         activeNodeName = compiled.activeGroupOrNodeName,
                         activeNodeCount = compiled.activeNodeCount,
                         controllerGroupName = compiled.controllerGroupName,
+                        tunMtu = compiled.effectiveTunMtu,
+                        routeMode = updatedSettings.routeMode.wireValue,
                     )
                     Pair(updatedSettings, startRes)
                 }
@@ -334,6 +340,8 @@ class AppViewModel(private val appContext: Context) {
                     activeNodeCount = cur.vpnStatus.activeNodeCount,
                     wasRunning = false,
                     controllerGroupName = cur.vpnStatus.controllerGroupName.ifBlank { cur.vpnStatus.activeNodeName },
+                    tunMtu = cur.vpnStatus.tunMtu,
+                    routeMode = updated.routeMode.wireValue,
                 )
             }
             vpnController.stopVpn()
@@ -395,7 +403,78 @@ class AppViewModel(private val appContext: Context) {
     }
 
     fun selectActiveRelay(relayId: String) {
-        updateSettingsAndMaybeReload { it.copy(preaccelActiveRelayId = relayId) }
+        updateSettingsAndMaybeReload {
+            it.copy(
+                preaccelDispatchStrategy = PreAccelDispatchStrategy.FALLBACK,
+                preaccelActiveRelayId = relayId,
+            )
+        }
+    }
+
+    fun setPreAccelDispatchStrategy(strategy: PreAccelDispatchStrategy) {
+        updateSettingsAndMaybeReload {
+            val nextRelayId = if (strategy == PreAccelDispatchStrategy.AUTO || strategy == PreAccelDispatchStrategy.LOAD_BALANCE) {
+                null
+            } else {
+                it.preaccelActiveRelayId
+            }
+            it.copy(
+                preaccelDispatchStrategy = strategy,
+                preaccelActiveRelayId = nextRelayId,
+            )
+        }
+    }
+
+    fun setPreAccelLbStrategy(strategy: PreAccelLbStrategy) {
+        updateSettingsAndMaybeReload { it.copy(preaccelLbStrategy = strategy) }
+    }
+
+    fun togglePreAccelSkip443Native(skip: Boolean) {
+        updateSettingsAndMaybeReload { it.copy(preaccelSkip443Native = skip) }
+    }
+
+    fun toggleDomesticDirect(enabled: Boolean) {
+        updateSettingsAndMaybeReload { it.copy(domesticDirectEnabled = enabled) }
+    }
+
+    fun toggleBlockQuicUdp443(enabled: Boolean) {
+        updateSettingsAndMaybeReload { it.copy(blockQuicUdp443 = enabled) }
+    }
+
+    fun toggleCustomRulesOnly(enabled: Boolean) {
+        updateSettingsAndMaybeReload { it.copy(customRulesOnly = enabled) }
+    }
+
+    fun clearAllNodes() {
+        speedTester.cancelActive()
+        speedTestJob?.cancel()
+        speedTestJob = null
+        scope.launch {
+            val wasRunning = _state.value.vpnStatus.running
+            if (wasRunning) {
+                activeMixedPort = 0
+                activeMixedSecret = ""
+                vpnController.stopVpn()
+            }
+            val clearedSettings = _state.value.settings.copy(
+                activeSingleNodeId = null,
+                lastVpnWasRunning = false,
+            )
+            withContext(Dispatchers.IO) {
+                db.clearAllNodes()
+                db.clearBootSnapshotAndRuntimeConfig()
+                db.saveSettings(clearedSettings)
+            }
+            _state.update {
+                it.copy(
+                    settings = clearedSettings,
+                    speedTestProgress = SpeedTestProgress(running = false),
+                    vpnStatus = if (wasRunning) VpnRuntimeStatus(running = false, state = "stopped") else it.vpnStatus,
+                )
+            }
+            reloadInventoryFromDb()
+            showToast("已清空节点库")
+        }
     }
 
     fun setTheme(theme: ThemePreference) {
@@ -442,6 +521,8 @@ class AppViewModel(private val appContext: Context) {
                     activeNodeCount = cur.vpnStatus.activeNodeCount,
                     wasRunning = cur.vpnStatus.running,
                     controllerGroupName = cur.vpnStatus.controllerGroupName.ifBlank { cur.vpnStatus.activeNodeName },
+                    tunMtu = cur.vpnStatus.tunMtu,
+                    routeMode = next.routeMode.wireValue,
                 )
             }
             _state.update { it.copy(settings = next) }
@@ -476,12 +557,16 @@ class AppViewModel(private val appContext: Context) {
                         activeNodeCount = compiled.activeNodeCount,
                         wasRunning = true,
                         controllerGroupName = compiled.controllerGroupName,
+                        tunMtu = compiled.effectiveTunMtu,
+                        routeMode = next.routeMode.wireValue,
                     )
                     vpnController.reloadVpn(
                         configPath = cfgFile.absolutePath,
                         activeNodeName = compiled.activeGroupOrNodeName,
                         activeNodeCount = compiled.activeNodeCount,
                         controllerGroupName = compiled.controllerGroupName,
+                        tunMtu = compiled.effectiveTunMtu,
+                        routeMode = next.routeMode.wireValue,
                     )
                 }.getOrElse { "ERR:${it.message}" }
             }
@@ -833,16 +918,34 @@ class AppViewModel(private val appContext: Context) {
             _state.update { it.copy(busy = true) }
             val res = withContext(Dispatchers.IO) {
                 runCatching {
+                    val wasEmptyInventory = db.listNodes().isEmpty() && db.listGroups().isEmpty()
                     val (_, fpToNodeId) = db.upsertNodesDedup(pending.preview.nodes)
                     val relayCount = if (pending.preview.relays.isNotEmpty()) {
                         db.upsertRelaysDedup(pending.preview.relays)
                     } else 0
                     var groupMsg = ""
+                    var adoptedSettings: AppSettings? = null
                     pending.preview.groupsDoc?.let { gDoc ->
                         val existing = db.listGroups()
                         val merged = ShareBundleCodec.mergeImportedGroups(existing, gDoc, fpToNodeId)
                         db.replaceAllGroups(merged.mergedGroups)
                         groupMsg = "，多选组 +${merged.importedCount}/合并 ${merged.mergedCount}"
+                        if (wasEmptyInventory &&
+                            gDoc.routeMode.equals("group", ignoreCase = true) &&
+                            merged.mergedGroups.isNotEmpty()
+                        ) {
+                            val targetGroup = gDoc.activeGroupName
+                                ?.trim()
+                                ?.takeIf { it.isNotEmpty() }
+                                ?.let { name -> merged.mergedGroups.firstOrNull { it.name.trim() == name } }
+                                ?: merged.mergedGroups.first()
+                            val nextSettings = db.loadSettings().copy(
+                                routeMode = RouteMode.GROUP,
+                                activeGroupId = targetGroup.id,
+                            )
+                            db.saveSettings(nextSettings)
+                            adoptedSettings = nextSettings
+                        }
                     }
                     if (alsoSaveToRelayBox && zipBytes != null && zipBytes.size <= AppDatabase.MAX_RELAY_BOX_ITEM_BYTES) {
                         db.saveRelayBoxEntry(
@@ -855,12 +958,15 @@ class AppViewModel(private val appContext: Context) {
                             groupCount = pending.preview.groupsDoc?.groups?.size ?: 0,
                         )
                     }
-                    "已导入 ${pending.preview.nodes.size} 节点、$relayCount 中转$groupMsg"
+                    Pair("已导入 ${pending.preview.nodes.size} 节点、$relayCount 中转$groupMsg", adoptedSettings)
                 }
+            }
+            res.getOrNull()?.second?.let { adopted ->
+                _state.update { it.copy(settings = adopted) }
             }
             reloadInventoryFromDb()
             res.fold(
-                onSuccess = { msg ->
+                onSuccess = { (msg, _) ->
                     pendingZipBytesById.remove(pending.pendingId)
                     _state.update { it.copy(busy = false, pendingImportBundle = null, toastMessage = msg) }
                 },
@@ -1010,21 +1116,21 @@ class AppViewModel(private val appContext: Context) {
                     )
                 )
             }
-            var done = 0
+            val done = AtomicInteger(0)
             try {
                 speedTester.testLatencies(
                     nodes = targets,
                     restPort = cur.vpnStatus.restPort,
                     restSecret = cur.vpnStatus.restSecret,
                     onNodeDone = { nodeId, ms ->
-                        done++
+                        val completed = done.incrementAndGet()
                         db.updateNodeMetrics(nodeId, latencyMs = ms)
                         _state.update { st ->
                             st.copy(
                                 nodes = st.nodes.map { n ->
                                     if (n.id == nodeId) n.copy(lastLatencyMs = ms) else n
                                 },
-                                speedTestProgress = st.speedTestProgress.copy(completed = done),
+                                speedTestProgress = st.speedTestProgress.copy(completed = completed),
                             )
                         }
                     },
@@ -1112,6 +1218,13 @@ class AppViewModel(private val appContext: Context) {
                 showToast("请先在首页开启连接后再测上下行")
                 return@launch
             }
+            if (cur.settings.routeMode == RouteMode.GROUP) {
+                val activeGrp = cur.groups.firstOrNull { it.id == cur.settings.activeGroupId }
+                if (activeGrp != null && activeGrp.mode.lowercase().startsWith("load_balance")) {
+                    showToast("当前激活多选组为负载均衡模式，请先切至单节点或优选组后再测单节点上下行")
+                    return@launch
+                }
+            }
 
             _state.update {
                 it.copy(
@@ -1163,6 +1276,8 @@ class AppViewModel(private val appContext: Context) {
                             activeNodeName = expandedCompiled.activeGroupOrNodeName,
                             activeNodeCount = expandedCompiled.activeNodeCount,
                             controllerGroupName = expandedCompiled.controllerGroupName,
+                            tunMtu = expandedCompiled.effectiveTunMtu,
+                            routeMode = cur.settings.routeMode.wireValue,
                         )
                         if (reloadRes != "OK") {
                             throw IllegalStateException("测速前准备配置失败：$reloadRes")
@@ -1218,13 +1333,13 @@ class AppViewModel(private val appContext: Context) {
                     },
                     onNodeResult = { res ->
                         done++
-                        db.updateNodeMetrics(res.nodeId, res.latencyMs, res.downMbps, res.upMbps)
+                        // Never overwrite main latency metric with throughput probe timings
+                        db.updateNodeMetrics(res.nodeId, latencyMs = null, downMbps = res.downMbps, upMbps = res.upMbps)
                         _state.update { st ->
                             st.copy(
                                 nodes = st.nodes.map { n ->
                                     if (n.id == res.nodeId) {
                                         n.copy(
-                                            lastLatencyMs = res.latencyMs ?: n.lastLatencyMs,
                                             lastDownMbps = res.downMbps ?: n.lastDownMbps,
                                             lastUpMbps = res.upMbps ?: n.lastUpMbps,
                                         )
@@ -1273,12 +1388,226 @@ class AppViewModel(private val appContext: Context) {
                                         activeNodeCount = compact.activeNodeCount,
                                         wasRunning = true,
                                         controllerGroupName = compact.controllerGroupName,
+                                        tunMtu = compact.effectiveTunMtu,
+                                        routeMode = latest.settings.routeMode.wireValue,
                                     )
                                     vpnController.reloadVpn(
                                         configPath = cfgFile.absolutePath,
                                         activeNodeName = compact.activeGroupOrNodeName,
                                         activeNodeCount = compact.activeNodeCount,
                                         controllerGroupName = compact.controllerGroupName,
+                                        tunMtu = compact.effectiveTunMtu,
+                                        routeMode = latest.settings.routeMode.wireValue,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    _state.update { it.copy(speedTestProgress = SpeedTestProgress(running = false)) }
+                }
+            }
+        }
+    }
+
+    fun startSerialPurityTest(selectedNodeIds: Set<String>) {
+        val cur = _state.value
+        val targets = cur.nodes.filter { selectedNodeIds.contains(it.id) }
+        if (targets.isEmpty()) {
+            showToast("请先勾选至少 1 个节点")
+            return
+        }
+        speedTestJob?.cancel()
+        speedTestJob = scope.launch {
+            var status = vpnController.pollStatusIfRunning()
+            syncCachedMixedFromStatus(status)
+            _state.update { it.copy(vpnStatus = status) }
+
+            if (!status.running) {
+                showToast("请先在首页开启连接后再测解锁与纯净度")
+                return@launch
+            }
+            if (cur.settings.routeMode == RouteMode.GROUP) {
+                val activeGrp = cur.groups.firstOrNull { it.id == cur.settings.activeGroupId }
+                if (activeGrp != null && activeGrp.mode.lowercase().startsWith("load_balance")) {
+                    showToast("当前激活多选组为负载均衡模式，请先切至单节点或优选组后再测解锁与纯净度")
+                    return@launch
+                }
+            }
+
+            _state.update {
+                it.copy(
+                    speedTestProgress = SpeedTestProgress(
+                        running = true,
+                        modeLabel = "测 WSF/纯净度",
+                        completed = 0,
+                        total = targets.size,
+                    )
+                )
+            }
+
+            var done = 0
+            var tempExpanded = false
+            var watchdogPaused = false
+            var restoreMixedPort = 0
+            var restoreMixedSecret = ""
+
+            try {
+                val (mixedPort, mixedSecret) = resolveLocalMixedCredentials(status, forceNew = false)
+                restoreMixedPort = mixedPort
+                restoreMixedSecret = mixedSecret
+
+                val prep = withContext(Dispatchers.IO) {
+                    val normalCompiled = ConfigCompiler.compile(
+                        settings = cur.settings,
+                        nodes = cur.nodes,
+                        groups = cur.groups,
+                        relays = cur.relays,
+                        localMixedPort = mixedPort,
+                        localMixedSecret = mixedSecret,
+                    )
+                    val expandedCompiled = ConfigCompiler.compile(
+                        settings = cur.settings,
+                        nodes = cur.nodes,
+                        groups = cur.groups,
+                        relays = cur.relays,
+                        extraIncludedNodeIds = selectedNodeIds,
+                        localMixedPort = mixedPort,
+                        localMixedSecret = mixedSecret,
+                    )
+                    val needsTempExpand = expandedCompiled.yaml != normalCompiled.yaml
+                    val needsMixedReload = status.mixedPort <= 0 || status.mixedSecret.isBlank()
+                    if (needsTempExpand || needsMixedReload) {
+                        val cfgFile = db.writeRuntimeConfigAtomically(expandedCompiled.yaml)
+                        val reloadRes = vpnController.reloadVpn(
+                            configPath = cfgFile.absolutePath,
+                            activeNodeName = expandedCompiled.activeGroupOrNodeName,
+                            activeNodeCount = expandedCompiled.activeNodeCount,
+                            controllerGroupName = expandedCompiled.controllerGroupName,
+                            tunMtu = expandedCompiled.effectiveTunMtu,
+                            routeMode = cur.settings.routeMode.wireValue,
+                        )
+                        if (reloadRes != "OK") {
+                            throw IllegalStateException("探测前准备配置失败：$reloadRes")
+                        }
+                        tempExpanded = needsTempExpand
+                        expandedCompiled
+                    } else {
+                        normalCompiled
+                    }
+                }
+
+                if (tempExpanded || status.mixedPort <= 0 || status.mixedSecret.isBlank()) {
+                    status = vpnController.pollStatusIfRunning()
+                    syncCachedMixedFromStatus(status)
+                    _state.update { it.copy(vpnStatus = status) }
+                }
+
+                val effectiveGroupName = status.controllerGroupName.ifBlank { prep.controllerGroupName }
+                val effectiveMixedPort = status.mixedPort.takeIf { it > 0 } ?: prep.localMixedPort
+                val effectiveMixedSecret = status.mixedSecret.ifBlank { prep.localMixedSecret }
+                restoreMixedPort = effectiveMixedPort
+                restoreMixedSecret = effectiveMixedSecret
+
+                val restoreNodeName = resolveRestoreNodeName(cur)
+
+                vpnController.setWatchdogPaused(true)
+                watchdogPaused = true
+                logStore.append("PURITY", "Watchdog paused for serial WSF/IP purity test (group=$effectiveGroupName, nodes=${targets.size})")
+
+                speedTester.runSerialPurityTest(
+                    nodes = targets,
+                    restPort = status.restPort,
+                    restSecret = status.restSecret,
+                    targetGroupName = effectiveGroupName,
+                    onPauseWatchdog = { paused ->
+                        vpnController.setWatchdogPaused(paused)
+                        watchdogPaused = paused
+                    },
+                    onProgress = { idx, total, node ->
+                        _state.update {
+                            it.copy(
+                                speedTestProgress = it.speedTestProgress.copy(
+                                    completed = idx,
+                                    total = total,
+                                    currentNodeName = node.name,
+                                )
+                            )
+                        }
+                    },
+                    onNodeResult = { res ->
+                        done++
+                        // Strictly never touch `lastLatencyMs`
+                        db.updateNodePurityMetrics(
+                            nodeId = res.nodeId,
+                            windsurfUnlocked = res.windsurfUnlocked,
+                            ipClean = res.ipClean,
+                            ipRiskLevel = res.ipRiskLevel,
+                            ipAsn = res.ipAsn,
+                        )
+                        _state.update { st ->
+                            st.copy(
+                                nodes = st.nodes.map { n ->
+                                    if (n.id == res.nodeId) {
+                                        n.copy(
+                                            windsurfUnlocked = res.windsurfUnlocked,
+                                            ipClean = res.ipClean,
+                                            ipRiskLevel = res.ipRiskLevel,
+                                            ipAsn = res.ipAsn,
+                                        )
+                                    } else n
+                                },
+                                speedTestProgress = st.speedTestProgress.copy(completed = done),
+                            )
+                        }
+                    },
+                    mixedPort = effectiveMixedPort,
+                    mixedSecret = effectiveMixedSecret,
+                    restoreNodeName = restoreNodeName,
+                )
+                showToast("解锁与纯净度探测完成 ($done/${targets.size})")
+            } catch (err: Throwable) {
+                if (err !is kotlinx.coroutines.CancellationException) {
+                    logStore.append("PURITY", "Purity test failed: ${err.message}")
+                    showToast("探测中断：${err.message}")
+                } else {
+                    throw err
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    if (watchdogPaused) {
+                        runCatching { vpnController.setWatchdogPaused(false) }
+                    }
+                    if (tempExpanded) {
+                        runCatching {
+                            val latest = _state.value
+                            if (latest.vpnStatus.running && latest.nodes.any { it.enabled }) {
+                                withContext(Dispatchers.IO) {
+                                    val compact = ConfigCompiler.compile(
+                                        settings = latest.settings,
+                                        nodes = latest.nodes,
+                                        groups = latest.groups,
+                                        relays = latest.relays,
+                                        localMixedPort = restoreMixedPort,
+                                        localMixedSecret = restoreMixedSecret,
+                                    )
+                                    val cfgFile = db.writeRuntimeConfigAtomically(compact.yaml)
+                                    db.writeBootSnapshotAtomically(
+                                        configPath = cfgFile.absolutePath,
+                                        settings = latest.settings,
+                                        activeNodeName = compact.activeGroupOrNodeName,
+                                        activeNodeCount = compact.activeNodeCount,
+                                        wasRunning = true,
+                                        controllerGroupName = compact.controllerGroupName,
+                                        tunMtu = compact.effectiveTunMtu,
+                                        routeMode = latest.settings.routeMode.wireValue,
+                                    )
+                                    vpnController.reloadVpn(
+                                        configPath = cfgFile.absolutePath,
+                                        activeNodeName = compact.activeGroupOrNodeName,
+                                        activeNodeCount = compact.activeNodeCount,
+                                        controllerGroupName = compact.controllerGroupName,
+                                        tunMtu = compact.effectiveTunMtu,
+                                        routeMode = latest.settings.routeMode.wireValue,
                                     )
                                 }
                             }
@@ -1306,8 +1635,17 @@ class AppViewModel(private val appContext: Context) {
     private fun resolveRestorePreAccelTarget(cur: CatCloudUiState): String? {
         val enabledRelays = cur.relays.filter { it.enabled }
         if (!cur.settings.preaccelEnabled || enabledRelays.isEmpty()) return null
-        if (cur.settings.preaccelAutoFailover) return ConfigCompiler.PREACCEL_FALLBACK_GROUP
-        return enabledRelays.firstOrNull { it.id == cur.settings.preaccelActiveRelayId }?.name
+        val selection = NodeFingerprint.selectPhysicalHostRelays(enabledRelays)
+        val activeRelay = enabledRelays.firstOrNull { it.id == cur.settings.preaccelActiveRelayId }
+        val lbActive = selection.distinctHostCount >= 2 && when (cur.settings.preaccelDispatchStrategy) {
+            PreAccelDispatchStrategy.LOAD_BALANCE -> true
+            PreAccelDispatchStrategy.AUTO -> activeRelay == null
+            PreAccelDispatchStrategy.FALLBACK -> false
+        }
+        if (lbActive || cur.settings.preaccelAutoFailover) {
+            return ConfigCompiler.PREACCEL_FALLBACK_GROUP
+        }
+        return activeRelay?.name
             ?: enabledRelays.firstOrNull()?.name
             ?: ConfigCompiler.PREACCEL_FALLBACK_GROUP
     }
@@ -1402,11 +1740,12 @@ class AppViewModel(private val appContext: Context) {
         groups: List<MultiGroupRecord>,
     ): AppSettings {
         val enabledNodes = nodes.filter { it.enabled }
+        val smartDefaultId = NodeFingerprint.pickSmartDefaultNodeId(nodes) ?: enabledNodes.firstOrNull()?.id
         var next = settings
         if (next.routeMode == RouteMode.SINGLE) {
             val valid = next.activeSingleNodeId?.let { id -> enabledNodes.any { it.id == id } } == true
-            if (!valid && enabledNodes.isNotEmpty()) {
-                next = next.copy(activeSingleNodeId = enabledNodes.first().id)
+            if (!valid && smartDefaultId != null) {
+                next = next.copy(activeSingleNodeId = smartDefaultId)
             }
         } else {
             val valid = next.activeGroupId?.let { id -> groups.any { it.id == id } } == true
@@ -1414,7 +1753,7 @@ class AppViewModel(private val appContext: Context) {
                 next = if (groups.isNotEmpty()) {
                     next.copy(activeGroupId = groups.first().id)
                 } else {
-                    next.copy(routeMode = RouteMode.SINGLE, activeSingleNodeId = enabledNodes.firstOrNull()?.id)
+                    next.copy(routeMode = RouteMode.SINGLE, activeSingleNodeId = smartDefaultId)
                 }
             }
         }

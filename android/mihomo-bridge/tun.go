@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	defaultTunMTU = 9000
+	defaultTunMTU = 1500
 	minTunMTU     = 1280
 	maxTunMTU     = 65535
 )

@@ -251,6 +251,8 @@ export const ja: DeepStringDict<TranslationDict> = {
     dispatchLbToast: "「マルチクラウド帯域分散」モードに切り替えました（{algo}）",
     pinPrimaryBtn: "この回線を優先固定",
     chainLatencyLabel: "海外経由比較遅延",
+    speedViaNodeShort: "経由 {node}",
+    speedViaNodeTooltip: "海外参照ノード「{node}」経由の実測値のため、そのノード自身の上限速度の影響を受けます",
     emptyFriendlyTitle: "プロキシを切り替えずに今のアプリを高速化",
     emptyFriendlyDesc: "国内高速化回線を 1 本追加または取り込むだけで、普段のプロキシアプリのまま上下速度を最大限に引き出せます。",
     emptyPasteCodeBtn: "インポートコードを貼付",

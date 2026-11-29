@@ -169,4 +169,110 @@ class DualOriginWatchdogTest {
         engine.setNetworkAvailable(false)
         assertFalse(engine.shouldRunProbeTick(1000L))
     }
+
+    @Test
+    fun singleNodeModeNeverSwitches() {
+        val engine = DualOriginWatchdogEngine()
+        val t0 = 9_000_000L
+        val candidates = listOf(Triple("n2", DualHealth.FULL_HEALTHY, 40.0))
+
+        for (i in 0 until 5) {
+            val dFail = engine.onActiveNodeChecked(
+                activeNode = "n1",
+                activeHealth = DualHealth.FAILED,
+                activeLatencyMs = null,
+                candidatesWithHealth = candidates,
+                nowMs = t0 + i * 25_000L,
+                allowSwitch = false,
+            )
+            assertEquals(WatchdogSwitchMode.NONE, dFail.switchMode)
+            assertEquals("single_node_readonly", dFail.reason)
+        }
+        assertEquals(DualHealth.FAILED, engine.getNodeHealth("n1")!!.lastHealth)
+
+        for (i in 0 until 5) {
+            val dDeg = engine.onActiveNodeChecked(
+                activeNode = "n1",
+                activeHealth = DualHealth.DEGRADED,
+                activeLatencyMs = 120.0,
+                candidatesWithHealth = candidates,
+                nowMs = t0 + 200_000L + i * 25_000L,
+                allowSwitch = false,
+            )
+            assertEquals(WatchdogSwitchMode.NONE, dDeg.switchMode)
+            assertEquals("single_node_readonly", dDeg.reason)
+        }
+        assertEquals(DualHealth.DEGRADED, engine.getNodeHealth("n1")!!.lastHealth)
+    }
+
+    @Test
+    fun antiPingPongCooldownProtectsSwitchedOutNode() {
+        val engine = DualOriginWatchdogEngine()
+        val t0 = 12_000_000L
+
+        // n1 degrades for 4 rounds and gracefully switches to n2 -> n1 enters 60s anti-pingpong window
+        for (i in 0 until 3) {
+            val d = engine.onActiveNodeChecked(
+                activeNode = "n1",
+                activeHealth = DualHealth.DEGRADED,
+                activeLatencyMs = 100.0,
+                candidatesWithHealth = listOf(Triple("n2", DualHealth.FULL_HEALTHY, 50.0)),
+                nowMs = t0 + i * 5_000L,
+            )
+            assertEquals(WatchdogSwitchMode.NONE, d.switchMode)
+        }
+        val tSwitch = t0 + 15_000L
+        val dSwitch = engine.onActiveNodeChecked(
+            activeNode = "n1",
+            activeHealth = DualHealth.DEGRADED,
+            activeLatencyMs = 100.0,
+            candidatesWithHealth = listOf(Triple("n2", DualHealth.FULL_HEALTHY, 50.0)),
+            nowMs = tSwitch,
+        )
+        assertEquals(WatchdogSwitchMode.GRACEFUL_NEW_ONLY, dSwitch.switchMode)
+        assertEquals("n2", dSwitch.targetNode)
+
+        // Within 60s of switching out n1, n2 fails 2 rounds; n1 is faster (30ms) than n3 (90ms),
+        // yet anti-pingpong protection MUST pick n3 instead of bouncing back to n1.
+        engine.onActiveNodeChecked(
+            activeNode = "n2",
+            activeHealth = DualHealth.FAILED,
+            activeLatencyMs = null,
+            candidatesWithHealth = listOf(
+                Triple("n1", DualHealth.FULL_HEALTHY, 30.0),
+                Triple("n3", DualHealth.FULL_HEALTHY, 90.0),
+            ),
+            nowMs = tSwitch + 10_000L,
+        )
+        val dAvoidPingPong = engine.onActiveNodeChecked(
+            activeNode = "n2",
+            activeHealth = DualHealth.FAILED,
+            activeLatencyMs = null,
+            candidatesWithHealth = listOf(
+                Triple("n1", DualHealth.FULL_HEALTHY, 30.0),
+                Triple("n3", DualHealth.FULL_HEALTHY, 90.0),
+            ),
+            nowMs = tSwitch + 20_000L,
+        )
+        assertEquals(WatchdogSwitchMode.FORCE_CLOSE_OLD, dAvoidPingPong.switchMode)
+        assertEquals("n3", dAvoidPingPong.targetNode)
+
+        // When ONLY the anti-pingpong node is healthy, fallback still allows switching rather than blackholing
+        engine.onActiveNodeChecked(
+            activeNode = "n3",
+            activeHealth = DualHealth.FAILED,
+            activeLatencyMs = null,
+            candidatesWithHealth = listOf(Triple("n1", DualHealth.FULL_HEALTHY, 35.0)),
+            nowMs = tSwitch + 25_000L,
+        )
+        val dFallback = engine.onActiveNodeChecked(
+            activeNode = "n3",
+            activeHealth = DualHealth.FAILED,
+            activeLatencyMs = null,
+            candidatesWithHealth = listOf(Triple("n1", DualHealth.FULL_HEALTHY, 35.0)),
+            nowMs = tSwitch + 30_000L,
+        )
+        assertEquals(WatchdogSwitchMode.FORCE_CLOSE_OLD, dFallback.switchMode)
+        assertEquals("n1", dFallback.targetNode)
+    }
 }

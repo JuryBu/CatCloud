@@ -3,6 +3,7 @@ package io.github.jurybu.catcloud.engine
 import io.github.jurybu.catcloud.data.AppSettings
 import io.github.jurybu.catcloud.data.MultiGroupRecord
 import io.github.jurybu.catcloud.data.NodeFingerprint
+import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
 import io.github.jurybu.catcloud.data.PreAccelRelayRecord
 import io.github.jurybu.catcloud.data.ProxyMode
 import io.github.jurybu.catcloud.data.ProxyNodeRecord
@@ -26,6 +27,9 @@ data class CompiledAndroidConfig(
     val controllerGroupName: String = activeGroupOrNodeName,
     val localMixedPort: Int = 0,
     val localMixedSecret: String = "",
+    val effectiveTunMtu: Int = 1500,
+    val multiCloudLbActive: Boolean = false,
+    val distinctRelayHosts: Int = 0,
 )
 
 /** Alias matching cross-module contract naming. */
@@ -46,6 +50,7 @@ object ConfigCompiler {
 
     const val PREACCEL_SELECT_GROUP = "⚡ 国内预加速入口"
     const val PREACCEL_FALLBACK_GROUP = "🔄 预加速自动双活"
+    const val PREACCEL_LB_GROUP = "⚖️ 预加速多云均衡"
     const val DEFAULT_FALLBACK_GROUP = "🐱 猫猫云梯"
     const val SINGLE_NODE_GROUP = "单节点直选"
 
@@ -56,6 +61,12 @@ object ConfigCompiler {
     val DEFAULT_PURE_IP_DOH_DOMESTIC = listOf(
         "https://223.5.5.5/dns-query",
         "https://1.12.12.12/dns-query",
+    )
+    val DEFAULT_DOMESTIC_ENCRYPTED_DNS = listOf(
+        "https://223.5.5.5/dns-query",
+        "https://1.12.12.12/dns-query",
+        "tls://223.6.6.6:853",
+        "tls://120.53.53.53:853",
     )
     val DEFAULT_OVERSEAS_DOH = listOf(
         "https://1.1.1.1/dns-query",
@@ -79,7 +90,9 @@ object ConfigCompiler {
 
     val DOMESTIC_QUIC_DIRECT_DOMAINS = listOf(
         "cn", "qq.com", "qpic.cn", "qlogo.cn", "gtimg.cn", "gtimg.com",
-        "weixin.qq.com", "tencent.com", "bilibili.com", "bilivideo.com", "bilivideo.cn",
+        "weixin.qq.com", "wechat.com", "tencent.com",
+        "qcloud.com", "myqcloud.com", "qcloudimg.com", "tencentcs.com", "tencent-cloud.net",
+        "bilibili.com", "bilivideo.com", "bilivideo.cn",
     )
 
     val ALWAYS_DOMESTIC_AND_SYSTEM_CDN_DOMAINS = listOf(
@@ -94,10 +107,11 @@ object ConfigCompiler {
         "ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org",
     )
 
-    /** 71+ conservative strictly-domestic sites & core CDNs (no GeoSite/GeoIP files needed). */
+    /** Conservative strictly-domestic sites & core CDNs (no GeoSite/GeoIP files needed). */
     val CONSERVATIVE_DOMESTIC_DIRECT_DOMAINS = listOf(
-        "qq.com", "weixin.qq.com", "gtimg.com", "qpic.cn", "qlogo.cn", "wechat.com",
+        "qq.com", "weixin.qq.com", "gtimg.cn", "gtimg.com", "qpic.cn", "qlogo.cn", "wechat.com",
         "wechatpay.com", "tenpay.com", "tencent.com", "myqcloud.com", "qcloud.com",
+        "qcloudimg.com", "tencentcs.com", "tencent-cloud.net",
         "taobao.com", "tmall.com", "alicdn.com", "aliyuncs.com", "aliyun.com",
         "alipay.com", "alipayobjects.com", "dingtalk.com", "amap.com", "autonavi.com",
         "douyin.com", "bytedance.com", "byteimg.com", "pstatp.com", "snssdk.com",
@@ -119,8 +133,9 @@ object ConfigCompiler {
         "+.anthropic.com", "+.claude.ai", "+.claude.com", "+.openai.com",
         "api.openai.com", "ios.chat.openai.com", "+.chatgpt.com", "ab.chatgpt.com",
         "+.google.com", "+.googleapis.com", "+.gstatic.com", "+.googleusercontent.com",
-        "+.antigravity.google", "+.windsurf.com", "+.codeium.com", "+.github.com",
-        "+.x.com", "+.twitter.com", "+.twimg.com", "+.t.co",
+        "+.antigravity.google", "+.windsurf.com", "+.codeium.com",
+        "+.codeiumdata.com", "+.devin.ai", "+.cognition.ai", "+.exafunction.com",
+        "+.github.com", "+.x.com", "+.twitter.com", "+.twimg.com", "+.t.co",
     )
 
     private val DEFAULT_AI_ROUTING_DOMAINS = listOf(
@@ -130,7 +145,8 @@ object ConfigCompiler {
         "google.com", "googleapis.com", "gstatic.com", "gemini.google.com",
         "aistudio.google.com", "generativelanguage.googleapis.com",
         "antigravity.google", "cloudcode-pa.googleapis.com",
-        "windsurf.com", "codeium.com", "cursor.com", "githubcopilot.com",
+        "windsurf.com", "codeium.com", "codeiumdata.com", "devin.ai",
+        "cognition.ai", "exafunction.com", "cursor.com", "githubcopilot.com",
     )
 
     private val CAMPUS_INTRANET_DNS_DOMAINS = listOf(
@@ -282,7 +298,7 @@ object ConfigCompiler {
         root["ipv6"] = false
         root["unified-delay"] = true
         root["tcp-concurrent"] = true
-        root["keep-alive-idle"] = 15
+        root["keep-alive-idle"] = 45
         root["keep-alive-interval"] = 15
         root["find-process-mode"] = "off"
         root["geodata-mode"] = false
@@ -358,8 +374,15 @@ object ConfigCompiler {
         // DNS section: campus pure-IP DoH + `+.edu.cn` system DNS + AI overseas DoH policy
         root["dns"] = buildDnsSection(settings, antiLoopFakeIp)
 
-        // Proxies section
-        val usedNames = HashSet<String>()
+        // Proxies section (pre-reserve built-in action & preaccel group names to avoid collisions)
+        val usedNames = hashSetOf(
+            "DIRECT",
+            "REJECT",
+            "PASS",
+            PREACCEL_SELECT_GROUP,
+            PREACCEL_FALLBACK_GROUP,
+            PREACCEL_LB_GROUP,
+        )
         val compiledProxies = ArrayList<MutableMap<String, Any?>>()
         val relayIdToName = HashMap<String, String>()
         val relayNamesOrdered = ArrayList<String>()
@@ -374,17 +397,27 @@ object ConfigCompiler {
             }
         }
 
+        val relaySelection = if (preaccelActive) {
+            NodeFingerprint.selectPhysicalHostRelays(enabledRelays)
+        } else {
+            null
+        }
+        val allRelaysSupportIpv6 = preaccelActive && NodeFingerprint.relaysSupportIpv6(enabledRelays)
+
         val nodeIdToName = HashMap<String, String>()
         val allCompiledNodeNames = ArrayList<String>()
-        var dialerWrappedCount = 0
 
         for (node in selectedNodes) {
             val baseName = node.name.trim().ifEmpty { "Node-${node.id}" }
             val uniqueName = makeUniqueName(baseName, usedNames)
             val proxyMap = buildNodeProxyMap(node, uniqueName)
-            if (preaccelActive && node.shouldApplyPreaccel(settings.preaccelSkip443Native)) {
+            val wantsPreAccel = preaccelActive && node.shouldApplyPreaccel(settings.preaccelSkip443Native)
+            val skipForIpv6 = wantsPreAccel &&
+                !allRelaysSupportIpv6 &&
+                NodeFingerprint.isIpv6OnlyNode(node) &&
+                node.preaccelOverride != true
+            if (wantsPreAccel && !skipForIpv6) {
                 proxyMap["dialer-proxy"] = PREACCEL_SELECT_GROUP
-                dialerWrappedCount++
             } else if (proxyMap["dialer-proxy"] == PREACCEL_SELECT_GROUP) {
                 proxyMap.remove("dialer-proxy")
             }
@@ -395,18 +428,22 @@ object ConfigCompiler {
 
         // Proxy-groups section
         val proxyGroups = ArrayList<Map<String, Any>>()
-        if (preaccelActive) {
-            val activeRelayName = settings.preaccelActiveRelayId?.let { relayIdToName[it] }
-            if (activeRelayName != null) {
-                val pos = relayNamesOrdered.indexOf(activeRelayName)
-                if (pos > 0) {
-                    relayNamesOrdered.removeAt(pos)
-                    relayNamesOrdered.add(0, activeRelayName)
-                }
-            }
+        var multiCloudLbActive = false
+        val distinctRelayHosts = relaySelection?.distinctHostCount ?: 0
 
-            val fallbackMembers = ArrayList<String>(relayNamesOrdered)
-            pushUnique(fallbackMembers, "DIRECT") // Fail-open so dialer-wrapped nodes never blackhole
+        if (preaccelActive && relaySelection != null) {
+            val activeRelayName = settings.preaccelActiveRelayId
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { relayIdToName[it] }
+            val clampedInterval = settings.preaccelProbeIntervalSec.coerceIn(20, 300)
+            val expectedStatus = expectedProbeStatusForUrl(probeUrl)
+
+            val useMultiCloudLb = relaySelection.distinctHostCount >= 2 && when (settings.preaccelDispatchStrategy) {
+                PreAccelDispatchStrategy.LOAD_BALANCE -> true
+                PreAccelDispatchStrategy.AUTO -> activeRelayName == null
+                PreAccelDispatchStrategy.FALLBACK -> false
+            }
 
             val selectMembers = ArrayList<String>()
             if (activeRelayName != null && !settings.preaccelAutoFailover) {
@@ -424,16 +461,77 @@ object ConfigCompiler {
                     "proxies" to selectMembers,
                 )
             )
-            proxyGroups.add(
-                linkedMapOf(
-                    "name" to PREACCEL_FALLBACK_GROUP,
-                    "type" to "fallback",
-                    "proxies" to fallbackMembers,
-                    "url" to probeUrl,
-                    "interval" to settings.preaccelProbeIntervalSec.coerceIn(10, 300),
-                    "lazy" to false,
+
+            val lbMembers = if (useMultiCloudLb) {
+                val list = ArrayList<String>()
+                for (r in relaySelection.primaryHostRelays) {
+                    val name = relayIdToName[r.id] ?: continue
+                    if (!name.equals("DIRECT", ignoreCase = true)) {
+                        pushUnique(list, name)
+                    }
+                }
+                list
+            } else {
+                emptyList()
+            }
+
+            if (useMultiCloudLb && lbMembers.size >= 2) {
+                multiCloudLbActive = true
+                val fallbackMembers = ArrayList<String>()
+                pushUnique(fallbackMembers, PREACCEL_LB_GROUP)
+                for (r in relaySelection.secondaryProtocolRelays) {
+                    relayIdToName[r.id]?.let { pushUnique(fallbackMembers, it) }
+                }
+                pushUnique(fallbackMembers, "DIRECT")
+
+                proxyGroups.add(
+                    linkedMapOf(
+                        "name" to PREACCEL_FALLBACK_GROUP,
+                        "type" to "fallback",
+                        "proxies" to fallbackMembers,
+                        "url" to probeUrl,
+                        "interval" to clampedInterval.coerceAtLeast(30),
+                        "lazy" to false,
+                        "expected-status" to expectedStatus,
+                    )
                 )
-            )
+                proxyGroups.add(
+                    linkedMapOf(
+                        "name" to PREACCEL_LB_GROUP,
+                        "type" to "load-balance",
+                        "strategy" to settings.preaccelLbStrategy.wireValue,
+                        "proxies" to lbMembers,
+                        "url" to probeUrl,
+                        "interval" to clampedInterval,
+                        "lazy" to false,
+                        "expected-status" to expectedStatus,
+                    )
+                )
+            } else {
+                val orderedFallback = ArrayList<String>(relayNamesOrdered)
+                if (activeRelayName != null) {
+                    val pos = orderedFallback.indexOf(activeRelayName)
+                    if (pos > 0) {
+                        orderedFallback.removeAt(pos)
+                        orderedFallback.add(0, activeRelayName)
+                    }
+                }
+                val fallbackMembers = ArrayList<String>()
+                orderedFallback.forEach { pushUnique(fallbackMembers, it) }
+                pushUnique(fallbackMembers, "DIRECT") // Fail-open so dialer-wrapped nodes never blackhole
+
+                proxyGroups.add(
+                    linkedMapOf(
+                        "name" to PREACCEL_FALLBACK_GROUP,
+                        "type" to "fallback",
+                        "proxies" to fallbackMembers,
+                        "url" to probeUrl,
+                        "interval" to clampedInterval,
+                        "lazy" to false,
+                        "expected-status" to expectedStatus,
+                    )
+                )
+            }
         }
 
         val preferredActiveGroupId = settings.activeGroupId?.trim()?.takeIf { it.isNotEmpty() }
@@ -546,9 +644,12 @@ object ConfigCompiler {
             }
         }
 
-        // Strip dangling/self dialer-proxy targets
-        val validTargets = HashSet<String>(usedNames)
-        proxyGroups.forEach { (it["name"] as? String)?.let { n -> validTargets.add(n) } }
+        // Strip dangling/self dialer-proxy targets BEFORE computing effective TUN MTU
+        val validTargets = HashSet<String>(compiledProxies.size + proxyGroups.size + 2).apply {
+            add("DIRECT")
+            compiledProxies.forEach { (it["name"] as? String)?.let { n -> add(n) } }
+            proxyGroups.forEach { (it["name"] as? String)?.let { n -> add(n) } }
+        }
         for (p in compiledProxies) {
             val dp = (p["dialer-proxy"] as? String)?.trim() ?: continue
             val selfName = (p["name"] as? String)?.trim()
@@ -557,8 +658,26 @@ object ConfigCompiler {
             }
         }
 
+        val actualDialerWrappedCount = compiledProxies.count { p ->
+            (p["dialer-proxy"] as? String)?.trim() == PREACCEL_SELECT_GROUP
+        }
+        val anyDialerProxy = compiledProxies.any { p ->
+            !(p["dialer-proxy"] as? String).isNullOrBlank()
+        }
+        val effectiveTunMtu = if (anyDialerProxy) 1400 else 1500
+
         root["proxies"] = compiledProxies
         root["proxy-groups"] = proxyGroups
+
+        val knownRuleTargets = HashSet<String>(allCompiledNodeNames.size + visibleGroups.size + 4).apply {
+            addAll(allCompiledNodeNames)
+            visibleGroups.forEach { g ->
+                val gn = g.name.trim().ifEmpty { g.id.trim() }
+                if (gn.isNotEmpty()) add(gn)
+            }
+            add(SINGLE_NODE_GROUP)
+            add(DEFAULT_FALLBACK_GROUP)
+        }
 
         // Ordered rules chain (strictly stripping all desktop PROCESS-NAME* / PROCESS-PATH* rules)
         val rules = ArrayList<String>()
@@ -569,46 +688,62 @@ object ConfigCompiler {
         for (raw in extraPrependRules) {
             val trimmed = raw.trim()
             if (trimmed.isNotEmpty() && !isDesktopProcessRule(trimmed)) {
-                pushUnique(rules, trimmed)
+                pushUnique(rules, normalizeGlobalRule(trimmed))
             }
         }
 
-        if (settings.blockQuicUdp443) {
-            if (settings.domesticDirectEnabled) {
-                for (dom in DOMESTIC_QUIC_DIRECT_DOMAINS) {
-                    pushUnique(rules, "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,$dom)),DIRECT")
+        for (raw in settings.globalPrependRules) {
+            val trimmed = raw.trim()
+            if (trimmed.isNotEmpty() && !isDesktopProcessRule(trimmed)) {
+                pushUnique(rules, normalizeGlobalRule(trimmed))
+            }
+        }
+
+        if (!settings.customRulesOnly) {
+            if (settings.blockQuicUdp443) {
+                if (settings.domesticDirectEnabled) {
+                    for (dom in DOMESTIC_QUIC_DIRECT_DOMAINS) {
+                        pushUnique(rules, "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,$dom)),DIRECT")
+                    }
                 }
+                pushUnique(rules, "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
             }
-            pushUnique(rules, "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
-        }
 
-        if (!singleModeActive) {
-            val orderedGroups = groups.filter { it.id.trim() == effectiveActiveGroupId } +
-                groups.filter { it.id.trim() != effectiveActiveGroupId && it.independentRouting }
-            for (g in orderedGroups) {
-                val target = g.name.trim().ifEmpty { g.id.trim() }
-                if (target.isEmpty()) continue
-                for (rawRule in g.matchRules) {
-                    for (expanded in expandGroupMatchRule(rawRule, target)) {
-                        if (!isDesktopProcessRule(expanded)) {
-                            pushUnique(rules, expanded)
+            if (!singleModeActive) {
+                val orderedGroups = visibleGroups.filter { it.id.trim() == effectiveActiveGroupId } +
+                    visibleGroups.filter { it.id.trim() != effectiveActiveGroupId && it.independentRouting }
+                for (g in orderedGroups) {
+                    val target = g.name.trim().ifEmpty { g.id.trim() }
+                    if (target.isEmpty()) continue
+                    for (rawRule in g.matchRules) {
+                        for (expanded in expandGroupMatchRule(rawRule, target, knownRuleTargets)) {
+                            if (!isDesktopProcessRule(expanded)) {
+                                pushUnique(rules, expanded)
+                            }
                         }
                     }
                 }
             }
+
+            if (settings.domesticDirectEnabled) {
+                pushUnique(rules, "DOMAIN-SUFFIX,cn,DIRECT")
+                ALWAYS_DOMESTIC_AND_SYSTEM_CDN_DOMAINS.forEach {
+                    pushUnique(rules, "DOMAIN-SUFFIX,$it,DIRECT")
+                }
+                CONSERVATIVE_DOMESTIC_DIRECT_DOMAINS.forEach {
+                    pushUnique(rules, "DOMAIN-SUFFIX,$it,DIRECT")
+                }
+            }
         }
 
-        if (settings.domesticDirectEnabled) {
-            pushUnique(rules, "DOMAIN-SUFFIX,cn,DIRECT")
-            ALWAYS_DOMESTIC_AND_SYSTEM_CDN_DOMAINS.forEach {
-                pushUnique(rules, "DOMAIN-SUFFIX,$it,DIRECT")
-            }
-            CONSERVATIVE_DOMESTIC_DIRECT_DOMAINS.forEach {
-                pushUnique(rules, "DOMAIN-SUFFIX,$it,DIRECT")
+        for (raw in settings.globalAppendRules) {
+            val trimmed = raw.trim()
+            if (trimmed.isNotEmpty() && !isDesktopProcessRule(trimmed)) {
+                pushUnique(rules, normalizeGlobalRule(trimmed))
             }
         }
 
-        if (rules.none { it.uppercase().startsWith("MATCH,") }) {
+        if (rules.none { isMatchRule(it) }) {
             rules.add("MATCH,$matchTarget")
         }
         root["rules"] = rules
@@ -625,13 +760,16 @@ object ConfigCompiler {
             yaml = yamlStr,
             activeNodeCount = selectedNodes.size,
             relayCount = relayNamesOrdered.size,
-            dialerWrappedCount = dialerWrappedCount,
+            dialerWrappedCount = actualDialerWrappedCount,
             activeGroupOrNodeName = activeLabel,
             pruned = pruned,
             warnings = warnings,
             controllerGroupName = matchTarget,
             localMixedPort = effectiveMixedPort,
             localMixedSecret = effectiveMixedSecret,
+            effectiveTunMtu = effectiveTunMtu,
+            multiCloudLbActive = multiCloudLbActive,
+            distinctRelayHosts = distinctRelayHosts,
         )
     }
 
@@ -705,10 +843,29 @@ object ConfigCompiler {
             }
         }
 
-        for (rawRule in extraPrependRules) {
+        val allGlobalRules = ArrayList<String>(
+            extraPrependRules.size +
+                settings.globalPrependRules.size +
+                settings.globalAppendRules.size
+        )
+        allGlobalRules.addAll(extraPrependRules)
+        allGlobalRules.addAll(settings.globalPrependRules)
+        allGlobalRules.addAll(settings.globalAppendRules)
+        for (entry in settings.campusDirectDomains) {
+            if (entry.contains(',')) allGlobalRules.add(entry)
+        }
+
+        for (rawRule in allGlobalRules) {
             val target = extractRuleTarget(rawRule) ?: continue
             groupIdsByName[target]?.forEach { queue.add(it) }
             nodesByName[target]?.forEach { activeNodeIds.add(it) }
+        }
+
+        val knownTargets = HashSet<String>(groupIdsByName.size + nodesByName.size + 2).apply {
+            addAll(groupIdsByName.keys)
+            addAll(nodesByName.keys)
+            add(SINGLE_NODE_GROUP)
+            add(DEFAULT_FALLBACK_GROUP)
         }
 
         while (queue.isNotEmpty()) {
@@ -718,10 +875,13 @@ object ConfigCompiler {
             g.fallbackPoolId?.trim()?.takeIf { it.isNotEmpty() && !activeGroupIds.contains(it) }?.let {
                 queue.add(it)
             }
-            if (singleNodeId == null && (effectiveActiveGroupId == gid || g.independentRouting)) {
+            if (singleNodeId == null &&
+                !settings.customRulesOnly &&
+                (effectiveActiveGroupId == gid || g.independentRouting)
+            ) {
                 val gName = g.name.trim().ifEmpty { gid }
                 for (r in g.matchRules) {
-                    for (exp in expandGroupMatchRule(r, gName)) {
+                    for (exp in expandGroupMatchRule(r, gName, knownTargets)) {
                         val target = extractRuleTarget(exp) ?: continue
                         groupIdsByName[target]?.filter { !activeGroupIds.contains(it) }?.forEach { queue.add(it) }
                         nodesByName[target]?.forEach { activeNodeIds.add(it) }
@@ -775,22 +935,31 @@ object ConfigCompiler {
     }
 
     private fun buildDnsSection(settings: AppSettings, antiLoopFakeIp: List<String>): Map<String, Any> {
-        val directNs = DEFAULT_PURE_IP_DOH_DOMESTIC.map { "$it#DIRECT" }
+        val directNs = DEFAULT_DOMESTIC_ENCRYPTED_DNS.map { "$it#DIRECT" }
         val fakeIpFilter = ArrayList<String>()
         listOf(
             "*.lan", "*.local", "*.localdomain", "+.edu.cn",
             "dns.alidns.com", "doh.pub", "dot.pub", "dns.pub",
             "+.qq.com", "+.qpic.cn", "+.qlogo.cn", "+.gtimg.cn", "+.gtimg.com",
-            "+.nt.qq.com.cn", "+.weixin.qq.com", "+.tencent.com",
-            "+.qcloud.com", "+.myqcloud.com",
+            "+.nt.qq.com.cn", "+.weixin.qq.com", "+.wechat.com", "+.wechatpay.com", "+.tenpay.com",
+            "+.tencent.com", "+.qcloud.com", "+.myqcloud.com",
+            "+.qcloudimg.com", "+.tencentcs.com", "+.tencent-cloud.net",
         ).forEach { pushUnique(fakeIpFilter, it) }
         antiLoopFakeIp.forEach { pushUnique(fakeIpFilter, it) }
 
         val policy = LinkedHashMap<String, List<String>>()
-        for (dom in AI_DNS_POLICY_DOMAINS) {
-            policy[dom] = DEFAULT_OVERSEAS_DOH
+        if (!settings.customRulesOnly) {
+            for (dom in AI_DNS_POLICY_DOMAINS) {
+                policy[dom] = DEFAULT_OVERSEAS_DOH
+            }
         }
-        val campusServers = listOf("system", "https://223.5.5.5/dns-query#DIRECT")
+        // Intentionally omit port-853 DoT on campus/intranet suffixes so strict campus firewalls
+        // dropping TCP 853 never stall intranet DNS resolution.
+        val campusServers = listOf(
+            "system",
+            "https://223.5.5.5/dns-query#DIRECT",
+            "https://1.12.12.12/dns-query#DIRECT",
+        )
         for (dom in CAMPUS_INTRANET_DNS_DOMAINS) {
             policy[dom] = campusServers
         }
@@ -819,7 +988,11 @@ object ConfigCompiler {
                 "geoip" to false,
                 "geoip-code" to "CN",
                 "ipcidr" to listOf("240.0.0.0/4", "0.0.0.0/32"),
-                "domain" to listOf("+.google.com", "+.github.com", "+.openai.com", "+.anthropic.com"),
+                "domain" to listOf(
+                    "+.google.com", "+.github.com", "+.openai.com", "+.anthropic.com",
+                    "+.windsurf.com", "+.codeium.com", "+.codeiumdata.com",
+                    "+.devin.ai", "+.cognition.ai", "+.exafunction.com",
+                ),
             ),
         )
     }
@@ -838,17 +1011,17 @@ object ConfigCompiler {
             "anytls" -> {
                 map["password"] = relay.password
                 map["udp"] = true
-                map["tfo"] = true
+                map["tfo"] = false
                 map["idle-session-check-interval"] = 30
                 map["idle-session-timeout"] = 30
-                map["min-idle-session"] = 2
+                map["min-idle-session"] = 0
                 map["skip-cert-verify"] = skipCert
                 maybeInsertNon443Sni(map, relay)
             }
             "trojan" -> {
                 map["password"] = relay.password
                 map["udp"] = true
-                map["tfo"] = true
+                map["tfo"] = false
                 map["skip-cert-verify"] = skipCert
                 maybeInsertNon443Sni(map, relay)
             }
@@ -857,7 +1030,7 @@ object ConfigCompiler {
                 map["network"] = "tcp"
                 map["tls"] = true
                 map["udp"] = true
-                map["tfo"] = true
+                map["tfo"] = false
                 map["skip-cert-verify"] = skipCert
                 // Strictly force empty `servername: ""` on domestic :443 pure-IP relays
                 map["servername"] = if (relay.port == 443) "" else (relay.sni?.trim() ?: "")
@@ -886,6 +1059,29 @@ object ConfigCompiler {
         }
     }
 
+    private val TCP_BUSINESS_PROTOCOLS = setOf(
+        "anytls", "trojan", "vless", "vmess", "ss", "shadowsocks", "ssr",
+    )
+
+    internal fun sanitizeBusinessNodeTransport(map: MutableMap<String, Any?>, fallbackProtocol: String) {
+        val rawType = (map["type"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackProtocol.trim()
+        val proto = rawType.lowercase()
+        if (proto !in TCP_BUSINESS_PROTOCOLS) return
+
+        map["tfo"] = false
+        if (proto == "anytls") {
+            map["min-idle-session"] = 0
+            val hasCheck = (map["idle-session-check-interval"] as? Number)?.toLong()?.let { it > 0L } == true
+            if (!hasCheck) {
+                map["idle-session-check-interval"] = 30
+            }
+            val hasTimeout = (map["idle-session-timeout"] as? Number)?.toLong()?.let { it > 0L } == true
+            if (!hasTimeout) {
+                map["idle-session-timeout"] = 30
+            }
+        }
+    }
+
     private fun buildNodeProxyMap(node: ProxyNodeRecord, uniqueName: String): MutableMap<String, Any?> {
         val map = LinkedHashMap<String, Any?>()
         val obj = runCatching { JSONObject(node.rawConfigJson) }.getOrNull()
@@ -900,6 +1096,7 @@ object ConfigCompiler {
         if (!map.containsKey("type")) map["type"] = NodeFingerprint.normalizeProtocol(node.protocol)
         if (!map.containsKey("server")) map["server"] = node.server.trim()
         if (!map.containsKey("port")) map["port"] = node.port
+        sanitizeBusinessNodeTransport(map, node.protocol)
         return map
     }
 
@@ -922,28 +1119,221 @@ object ConfigCompiler {
         else -> v
     }
 
-    private fun expandGroupMatchRule(raw: String, groupName: String): List<String> {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty() || isDesktopProcessRule(trimmed)) return emptyList()
-        if (trimmed.equals("@ai_domains", ignoreCase = true) || trimmed.equals("PRESET:AI", ignoreCase = true)) {
-            return DEFAULT_AI_ROUTING_DOMAINS.map { "DOMAIN-SUFFIX,$it,$groupName" }
+    internal fun expectedProbeStatusForUrl(url: String): String {
+        val trimmed = url.trim()
+        val pathAndQueryLower = runCatching {
+            val u = URI(trimmed)
+            val p = u.rawPath.orEmpty()
+            val q = u.rawQuery
+            if (q != null) "$p?$q".lowercase() else p.lowercase()
+        }.getOrElse { trimmed.lowercase() }
+        return if (pathAndQueryLower.contains("204")) "204" else "200/204"
+    }
+
+    private val LOGICAL_RULE_TYPES = setOf("AND", "OR", "NOT")
+    private val REGEX_RULE_TYPES = setOf("DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX")
+
+    private fun isRuleFlag(token: String): Boolean =
+        token.equals("no-resolve", ignoreCase = true) || token.equals("src", ignoreCase = true)
+
+    private fun hasBalancedParens(expr: String): Boolean {
+        val trimmed = expr.trim()
+        if (!trimmed.startsWith('(') || !trimmed.endsWith(')')) return false
+        var depth = 0
+        for (i in trimmed.indices) {
+            when (trimmed[i]) {
+                '(' -> depth++
+                ')' -> {
+                    depth--
+                    if (depth < 0) return false
+                    if (depth == 0 && i < trimmed.lastIndex) return false
+                }
+            }
         }
-        val parts = trimmed.split(',').map { it.trim() }
+        return depth == 0
+    }
+
+    private fun splitLeadingBalancedParenExpr(rest: String): Pair<String, String>? {
+        val trimmed = rest.trim()
+        if (!trimmed.startsWith('(')) return null
+        var depth = 0
+        for (i in trimmed.indices) {
+            when (trimmed[i]) {
+                '(' -> depth++
+                ')' -> {
+                    depth--
+                    if (depth < 0) return null
+                    if (depth == 0) {
+                        val expr = trimmed.substring(0, i + 1)
+                        val after = trimmed.substring(i + 1).trim()
+                        return expr to after
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    internal fun splitTopLevelCommas(input: String): List<String> {
+        val out = ArrayList<String>()
+        var depth = 0
+        var start = 0
+        for (i in input.indices) {
+            when (input[i]) {
+                '(' -> depth++
+                ')' -> if (depth > 0) depth--
+                ',' -> if (depth == 0) {
+                    out.add(input.substring(start, i).trim())
+                    start = i + 1
+                }
+            }
+        }
+        out.add(input.substring(start).trim())
+        return out
+    }
+
+    private fun isValidLogicalConditionExpr(ruleType: String, expr: String, depth: Int = 0): Boolean {
+        if (depth >= 16 || !hasBalancedParens(expr)) return false
+        val trimmed = expr.trim()
+        val inner = trimmed.substring(1, trimmed.length - 1).trim()
+        if (inner.isEmpty()) return false
+        val clauses = splitTopLevelCommas(inner)
+        if (clauses.isEmpty()) return false
+        if (ruleType.equals("NOT", ignoreCase = true) && clauses.size != 1) return false
+        return clauses.all { clause ->
+            if (!hasBalancedParens(clause)) return false
+            val body = clause.substring(1, clause.length - 1).trim()
+            val commaIdx = body.indexOf(',')
+            if (commaIdx <= 0) return false
+            val subType = body.substring(0, commaIdx).trim().uppercase()
+            val subRest = body.substring(commaIdx + 1).trim()
+            if (subType.isEmpty() || subRest.isEmpty()) return false
+            if (subType in LOGICAL_RULE_TYPES) {
+                isValidLogicalConditionExpr(subType, subRest, depth + 1)
+            } else {
+                true
+            }
+        }
+    }
+
+    private fun parseLogicalRuleExprAndTarget(ruleType: String, rest: String): Pair<String, String>? {
+        val (expr, after) = splitLeadingBalancedParenExpr(rest) ?: return null
+        if (!isValidLogicalConditionExpr(ruleType, expr)) return null
+        if (!after.startsWith(',')) return null
+        val target = after.substring(1).trim()
+        if (target.isEmpty() || target.contains(',') || isRuleFlag(target)) return null
+        return expr to target
+    }
+
+    private fun parseRegexRulePatternAndTarget(rest: String): Pair<String, String>? {
+        val lastComma = rest.lastIndexOf(',')
+        if (lastComma <= 0) return null
+        val pattern = rest.substring(0, lastComma).trim()
+        val target = rest.substring(lastComma + 1).trim()
+        if (pattern.isEmpty() || target.isEmpty() || isRuleFlag(target)) return null
+        return pattern to target
+    }
+
+    private fun parseMatchRuleTarget(rule: String): String? {
+        val trimmed = rule.trim()
+        val commaIdx = trimmed.indexOf(',')
+        if (commaIdx <= 0) return null
+        val rt = trimmed.substring(0, commaIdx).trim()
+        if (!rt.equals("MATCH", ignoreCase = true)) return null
+        val target = trimmed.substring(commaIdx + 1).trim()
+        return target.takeIf { it.isNotEmpty() && !it.contains(',') }
+    }
+
+    private fun isMatchRule(rule: String): Boolean = parseMatchRuleTarget(rule) != null
+
+    private fun normalizeGlobalRule(rule: String): String {
+        val matchTarget = parseMatchRuleTarget(rule)
+        return if (matchTarget != null) "MATCH,$matchTarget" else rule.trim()
+    }
+
+    private fun expandGroupMatchRule(
+        raw: String,
+        groupName: String,
+        knownTargets: Set<String> = emptySet(),
+    ): List<String> {
+        val trimmed = raw.trim()
+        val target = groupName.trim()
+        if (trimmed.isEmpty() || target.isEmpty() || isDesktopProcessRule(trimmed)) return emptyList()
+        if (trimmed.equals("@ai_domains", ignoreCase = true) || trimmed.equals("PRESET:AI", ignoreCase = true)) {
+            return DEFAULT_AI_ROUTING_DOMAINS.map { "DOMAIN-SUFFIX,$it,$target" }
+        }
+
+        val firstComma = trimmed.indexOf(',')
+        if (firstComma > 0) {
+            val rt = trimmed.substring(0, firstComma).trim().uppercase()
+            val rest = trimmed.substring(firstComma + 1).trim()
+            if (rt in LOGICAL_RULE_TYPES) {
+                val (expr, after) = splitLeadingBalancedParenExpr(rest) ?: return emptyList()
+                if (!isValidLogicalConditionExpr(rt, expr)) return emptyList()
+                if (after.isEmpty()) {
+                    return listOf("$rt,$expr,$target")
+                }
+                if (after.startsWith(',')) {
+                    val action = after.substring(1).trim()
+                    if (action.isNotEmpty() && !action.contains(',') && !isRuleFlag(action)) {
+                        return listOf("$rt,$expr,$action")
+                    }
+                }
+                return emptyList()
+            }
+            if (rt == "SUB-RULE") {
+                val (expr, after) = splitLeadingBalancedParenExpr(rest) ?: return emptyList()
+                if (!hasBalancedParens(expr) || !after.startsWith(',')) return emptyList()
+                val subName = after.substring(1).trim()
+                return if (subName.isNotEmpty() && !subName.contains(',')) {
+                    listOf("SUB-RULE,$expr,$subName")
+                } else {
+                    emptyList()
+                }
+            }
+            if (rt in REGEX_RULE_TYPES) {
+                if (rest.isEmpty()) return emptyList()
+                val lastComma = rest.lastIndexOf(',')
+                if (lastComma > 0) {
+                    val pattern = rest.substring(0, lastComma).trim()
+                    val tail = rest.substring(lastComma + 1).trim()
+                    val isExplicitTarget = pattern.isNotEmpty() &&
+                        tail.isNotEmpty() &&
+                        !isRuleFlag(tail) &&
+                        (isBuiltinAction(tail) || tail == target || tail in knownTargets)
+                    if (isExplicitTarget) {
+                        return listOf("$rt,$pattern,$tail")
+                    }
+                }
+                return listOf("$rt,$rest,$target")
+            }
+        }
+
+        val parts = splitTopLevelCommas(trimmed)
         return when (parts.size) {
             1 -> if (parts[0].contains('.') && !isPureIp(parts[0])) {
-                listOf("DOMAIN-SUFFIX,${parts[0].removePrefix("*.").removePrefix("+.")},$groupName")
+                listOf("DOMAIN-SUFFIX,${parts[0].removePrefix("*.").removePrefix("+.")},$target")
             } else {
                 emptyList()
             }
             2 -> if (!parts[0].equals("MATCH", ignoreCase = true) && parts[1].isNotEmpty()) {
-                listOf("${parts[0].uppercase()},${parts[1]},$groupName")
+                listOf("${parts[0].uppercase()},${parts[1]},$target")
             } else {
                 emptyList()
             }
-            3 -> if (parts[2].equals("no-resolve", ignoreCase = true)) {
-                listOf("${parts[0].uppercase()},${parts[1]},$groupName,no-resolve")
+            3 -> if (parts[0].equals("MATCH", ignoreCase = true) || parts[1].isEmpty() || parts[2].isEmpty()) {
+                emptyList()
+            } else if (isRuleFlag(parts[2])) {
+                listOf("${parts[0].uppercase()},${parts[1]},$target,${parts[2].lowercase()}")
             } else {
                 listOf("${parts[0].uppercase()},${parts[1]},${parts[2]}")
+            }
+            4 -> if (parts[0].equals("MATCH", ignoreCase = true) || parts.any { it.isEmpty() }) {
+                emptyList()
+            } else if (isRuleFlag(parts[2]) && isRuleFlag(parts[3])) {
+                listOf("${parts[0].uppercase()},${parts[1]},$target,${parts[2].lowercase()},${parts[3].lowercase()}")
+            } else {
+                listOf("${parts[0].uppercase()},${parts[1]},${parts[2]},${parts[3]}")
             }
             else -> listOf(trimmed)
         }
@@ -956,16 +1346,28 @@ object ConfigCompiler {
             upper.contains("(PROCESS-PATH")
     }
 
-    private fun extractRuleTarget(rule: String): String? {
+    internal fun extractRuleTarget(rule: String): String? {
         val trimmed = rule.trim()
         if (trimmed.isEmpty() || trimmed.startsWith('#')) return null
-        val parts = trimmed.split(',').map { it.trim() }.toMutableList()
-        if (parts.size < 2) return null
-        if (parts[0].equals("MATCH", ignoreCase = true)) {
-            val t = parts[1]
-            return t.takeIf { it.isNotEmpty() && !isBuiltinAction(it) }
+        val firstComma = trimmed.indexOf(',')
+        if (firstComma <= 0) return null
+        val rt = trimmed.substring(0, firstComma).trim().uppercase()
+        val rest = trimmed.substring(firstComma + 1).trim()
+        if (rt.isEmpty() || rt == "SUB-RULE") return null
+
+        if (rt == "MATCH") {
+            return parseMatchRuleTarget(trimmed)?.takeIf { !isBuiltinAction(it) }
         }
-        while (parts.size > 2 && (parts.last().equals("no-resolve", true) || parts.last().equals("src", true))) {
+        if (rt in LOGICAL_RULE_TYPES) {
+            return parseLogicalRuleExprAndTarget(rt, rest)?.second?.takeIf { !isBuiltinAction(it) }
+        }
+        if (rt in REGEX_RULE_TYPES) {
+            return parseRegexRulePatternAndTarget(rest)?.second?.takeIf { !isBuiltinAction(it) }
+        }
+
+        val parts = splitTopLevelCommas(trimmed).toMutableList()
+        if (parts.size < 3 || parts[1].isEmpty()) return null
+        while (parts.size > 2 && isRuleFlag(parts.last())) {
             parts.removeAt(parts.lastIndex)
         }
         if (parts.size < 3) return null
@@ -992,16 +1394,9 @@ object ConfigCompiler {
         return isPureIpv4(clean) || isPureIpv6(clean)
     }
 
-    private fun isPureIpv4(s: String): Boolean {
-        val parts = s.split('.')
-        if (parts.size != 4) return false
-        return parts.all { p -> p.isNotEmpty() && p.all { it.isDigit() } && (p.toIntOrNull() in 0..255) }
-    }
+    private fun isPureIpv4(s: String): Boolean = NodeFingerprint.isLiteralIpv4(s)
 
-    private fun isPureIpv6(s: String): Boolean {
-        if (!s.contains(':')) return false
-        return runCatching { InetAddress.getByName(s) }.isSuccess
-    }
+    private fun isPureIpv6(s: String): Boolean = NodeFingerprint.isLiteralIpv6(s)
 
     private fun extractHost(rawUrl: String): String? =
         runCatching { URI(rawUrl.trim()).host?.trim()?.takeIf { it.isNotEmpty() } }.getOrNull()

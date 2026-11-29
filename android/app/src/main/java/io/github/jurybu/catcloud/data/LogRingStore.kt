@@ -130,6 +130,7 @@ class LogRingStore(
         private val KEY_FRAG_RE = Regex("(#(?:[^\\s]*&)?k=)[A-Za-z0-9_-]{8,}")
         private val MMRELAY_RE = Regex("(?i)mmrelay://v1/[A-Za-z0-9_=-]{8,}")
         private val PROXY_URI_RE = Regex("(?i)\\b(vless|vmess|trojan|ss|ssr|hy2|hysteria2|tuic|anytls)://[^\\s\"']+")
+        private val IPV4_RE = Regex("(?<![\\d.])((?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3})(?![\\d.])")
 
         fun sanitizeLine(raw: String): String {
             var s = raw.replace('\r', ' ').replace('\n', ' ').trim()
@@ -138,6 +139,10 @@ class LogRingStore(
             s = KEY_FRAG_RE.replace(s, "$1<REDACTED>")
             s = MMRELAY_RE.replace(s, "mmrelay://v1/<REDACTED>")
             s = PROXY_URI_RE.replace(s) { m -> "${m.groupValues[1]}://<REDACTED>" }
+            s = IPV4_RE.replace(s) { m ->
+                val ip = m.groupValues[1]
+                if (ip == "127.0.0.1" || ip == "0.0.0.0") ip else "<IP>"
+            }
             return s
         }
     }

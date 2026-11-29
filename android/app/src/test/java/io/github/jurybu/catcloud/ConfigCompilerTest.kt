@@ -2,6 +2,8 @@ package io.github.jurybu.catcloud
 
 import io.github.jurybu.catcloud.data.AppSettings
 import io.github.jurybu.catcloud.data.MultiGroupRecord
+import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
+import io.github.jurybu.catcloud.data.PreAccelLbStrategy
 import io.github.jurybu.catcloud.data.PreAccelRelayRecord
 import io.github.jurybu.catcloud.data.ProxyMode
 import io.github.jurybu.catcloud.data.ProxyNodeRecord
@@ -137,10 +139,14 @@ class ConfigCompilerTest {
         )
         assertEquals(3, compiled.relayCount)
         assertEquals(1, compiled.dialerWrappedCount) // n1 wrapped, n2 (443 native) skipped
+        assertEquals(1400, compiled.effectiveTunMtu)
+        assertTrue(compiled.multiCloudLbActive)
+        assertEquals(3, compiled.distinctRelayHosts)
         assertEquals(ConfigCompiler.SINGLE_NODE_GROUP, compiled.controllerGroupName)
         assertEquals("Node-8443", compiled.activeGroupOrNodeName)
 
         val doc = parseYaml(compiled.yaml)
+        assertEquals(45, doc["keep-alive-idle"])
         assertEquals("off", doc["find-process-mode"])
         assertEquals("memconservative", doc["geodata-loader"])
         @Suppress("UNCHECKED_CAST")
@@ -150,12 +156,14 @@ class ConfigCompilerTest {
         @Suppress("UNCHECKED_CAST")
         val proxies = doc["proxies"] as List<Map<String, Any?>>
         val anyTlsProxy = proxies.first { it["name"] == "Relay-AnyTLS" }
-        assertEquals(2, anyTlsProxy["min-idle-session"])
+        assertEquals(0, anyTlsProxy["min-idle-session"])
+        assertEquals(false, anyTlsProxy["tfo"])
         assertEquals(true, anyTlsProxy["skip-cert-verify"])
         assertFalse(anyTlsProxy.containsKey("sni"))
 
         val vlessProxy = proxies.first { it["name"] == "Relay-VLESS" }
         assertEquals("", vlessProxy["servername"])
+        assertEquals(false, vlessProxy["tfo"])
         assertEquals(true, vlessProxy["skip-cert-verify"])
 
         val hy2Proxy = proxies.first { it["name"] == "Relay-HY2" }
@@ -167,8 +175,10 @@ class ConfigCompilerTest {
         val groups = doc["proxy-groups"] as List<Map<String, Any?>>
         val fbGroup = groups.first { it["name"] == ConfigCompiler.PREACCEL_FALLBACK_GROUP }
         assertEquals(ConfigCompiler.DEFAULT_DOMESTIC_204_PRIMARY, fbGroup["url"])
+        assertEquals("204", fbGroup["expected-status"])
         @Suppress("UNCHECKED_CAST")
         val fbMembers = fbGroup["proxies"] as List<String>
+        assertEquals(ConfigCompiler.PREACCEL_LB_GROUP, fbMembers.first())
         assertEquals("DIRECT", fbMembers.last()) // fail-open
 
         @Suppress("UNCHECKED_CAST")
@@ -177,13 +187,23 @@ class ConfigCompilerTest {
         assertTrue(rules.contains("IP-CIDR,198.51.100.10/32,DIRECT,no-resolve"))
         assertTrue(rules.contains("DOMAIN-SUFFIX,cn,DIRECT"))
         assertTrue(rules.contains("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,qq.com)),DIRECT"))
+        assertTrue(rules.contains("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,wechat.com)),DIRECT"))
+        assertTrue(rules.contains("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,tencentcs.com)),DIRECT"))
         assertTrue(rules.contains("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"))
 
         @Suppress("UNCHECKED_CAST")
         val dns = doc["dns"] as Map<String, Any?>
         @Suppress("UNCHECKED_CAST")
         val nsPolicy = dns["nameserver-policy"] as Map<String, List<String>>
-        assertEquals(listOf("system", "https://223.5.5.5/dns-query#DIRECT"), nsPolicy["+.edu.cn"])
+        assertEquals(
+            listOf(
+                "system",
+                "https://223.5.5.5/dns-query#DIRECT",
+                "https://1.12.12.12/dns-query#DIRECT",
+            ),
+            nsPolicy["+.edu.cn"],
+        )
+        assertTrue(nsPolicy["+.edu.cn"]!!.none { it.contains(":853") })
     }
 
     @Test
@@ -309,5 +329,256 @@ class ConfigCompilerTest {
 
         // Loopback port allocator yields valid ephemeral port
         assertTrue(ConfigCompiler.allocateLoopbackPort() in 1..65535)
+    }
+
+    @Test
+    fun multiCloudDeduplicatesPhysicalHostByServerAndExcludesDirectFromInnerLb() {
+        val relays = listOf(
+            sampleRelay("r-host1-udp", "Host1-HY2", "hysteria2", "198.51.100.10").copy(port = 8443, priority = 1),
+            sampleRelay("r-host1-tcp", "Host1-AnyTLS", "anytls", "198.51.100.10").copy(port = 443, priority = 10),
+            sampleRelay("r-host2-tcp", "Host2-Trojan", "trojan", "198.51.100.20").copy(port = 443, priority = 20),
+        )
+        val nodes = listOf(sampleNode("n1", "Node-8443", port = 8443))
+
+        val lbSettings = AppSettings(
+            preaccelEnabled = true,
+            preaccelDispatchStrategy = PreAccelDispatchStrategy.AUTO,
+            preaccelLbStrategy = PreAccelLbStrategy.CONSISTENT_HASHING,
+            activeSingleNodeId = "n1",
+        )
+        val compiled = ConfigCompiler.compile(lbSettings, nodes, emptyList(), relays)
+        assertTrue(compiled.multiCloudLbActive)
+        assertEquals(2, compiled.distinctRelayHosts)
+        assertEquals(1400, compiled.effectiveTunMtu)
+
+        val doc = parseYaml(compiled.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val groups = doc["proxy-groups"] as List<Map<String, Any?>>
+        val lbGroup = groups.first { it["name"] == ConfigCompiler.PREACCEL_LB_GROUP }
+        assertEquals("load-balance", lbGroup["type"])
+        assertEquals("consistent-hashing", lbGroup["strategy"])
+        assertEquals(false, lbGroup["lazy"])
+        assertEquals("204", lbGroup["expected-status"])
+        @Suppress("UNCHECKED_CAST")
+        val lbMembers = lbGroup["proxies"] as List<String>
+        // TCP streams preferred per physical host; same-host UDP stays in outer fallback; DIRECT never enters LB
+        assertEquals(listOf("Host1-AnyTLS", "Host2-Trojan"), lbMembers)
+        assertFalse(lbMembers.contains("DIRECT"))
+        assertFalse(lbMembers.contains("Host1-HY2"))
+
+        val fbGroup = groups.first { it["name"] == ConfigCompiler.PREACCEL_FALLBACK_GROUP }
+        @Suppress("UNCHECKED_CAST")
+        val fbMembers = fbGroup["proxies"] as List<String>
+        assertEquals(listOf(ConfigCompiler.PREACCEL_LB_GROUP, "Host1-HY2", "DIRECT"), fbMembers)
+
+        // Switching to FALLBACK disables inner load-balance group
+        val fbOnlyCompiled = ConfigCompiler.compile(
+            lbSettings.copy(preaccelDispatchStrategy = PreAccelDispatchStrategy.FALLBACK, preaccelActiveRelayId = "r-host2-tcp"),
+            nodes,
+            emptyList(),
+            relays,
+        )
+        assertFalse(fbOnlyCompiled.multiCloudLbActive)
+        val fbOnlyDoc = parseYaml(fbOnlyCompiled.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val fbOnlyGroups = fbOnlyDoc["proxy-groups"] as List<Map<String, Any?>>
+        assertTrue(fbOnlyGroups.none { it["name"] == ConfigCompiler.PREACCEL_LB_GROUP })
+    }
+
+    @Test
+    fun sanitizesTcpBusinessNodesSkipsIpv6OnlyNodesAndComputesDynamicTunMtu() {
+        val anyTlsRaw = JSONObject().apply {
+            put("name", "Biz-AnyTLS")
+            put("type", "anytls")
+            put("server", "203.0.113.40")
+            put("port", 8443)
+            put("password", "demo-pass")
+            put("tfo", true)
+            put("min-idle-session", 4)
+        }
+        val hy2Raw = JSONObject().apply {
+            put("name", "Biz-HY2")
+            put("type", "hysteria2")
+            put("server", "203.0.113.41")
+            put("port", 8443)
+            put("password", "demo-pass")
+        }
+        val ipv6OnlyRaw = JSONObject().apply {
+            put("name", "JP-IPv6-Only")
+            put("type", "trojan")
+            put("server", "2001:db8::10")
+            put("port", 8443)
+            put("password", "demo-pass")
+        }
+        val dualStackRaw = JSONObject().apply {
+            put("name", "HK-01-IPv6")
+            put("type", "trojan")
+            put("server", "203.0.113.42")
+            put("port", 8443)
+            put("password", "demo-pass")
+        }
+        val danglingRaw = JSONObject().apply {
+            put("name", "Dangling-Dialer")
+            put("type", "trojan")
+            put("server", "203.0.113.43")
+            put("port", 8443)
+            put("password", "demo-pass")
+            put("dialer-proxy", "NonExistentUpstream")
+        }
+
+        val nodes = listOf(
+            ProxyNodeRecord("n-any", name = "Biz-AnyTLS", protocol = "anytls", server = "203.0.113.40", port = 8443, rawConfigJson = anyTlsRaw.toString()),
+            ProxyNodeRecord("n-hy2", name = "Biz-HY2", protocol = "hysteria2", server = "203.0.113.41", port = 8443, rawConfigJson = hy2Raw.toString()),
+            ProxyNodeRecord("n-v6", name = "JP-IPv6-Only", protocol = "trojan", server = "2001:db8::10", port = 8443, rawConfigJson = ipv6OnlyRaw.toString()),
+            ProxyNodeRecord("n-dual", name = "HK-01-IPv6", protocol = "trojan", server = "203.0.113.42", port = 8443, rawConfigJson = dualStackRaw.toString()),
+        )
+        val ipv4Relay = sampleRelay("r-v4", "Relay-V4", "anytls", "198.51.100.10").copy(supportsIpv6 = false)
+
+        val compiled = ConfigCompiler.compile(
+            settings = AppSettings(preaccelEnabled = true, activeSingleNodeId = "n-any"),
+            nodes = nodes,
+            groups = emptyList(),
+            relays = listOf(ipv4Relay),
+        )
+        assertEquals(1400, compiled.effectiveTunMtu)
+        // n-any and n-dual wrapped; n-hy2 (UDP) and n-v6 (IPv6-only over IPv4 relay) skipped
+        assertEquals(2, compiled.dialerWrappedCount)
+
+        val doc = parseYaml(compiled.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val proxies = doc["proxies"] as List<Map<String, Any?>>
+        val bizAny = proxies.first { it["name"] == "Biz-AnyTLS" }
+        assertEquals(false, bizAny["tfo"])
+        assertEquals(0, bizAny["min-idle-session"])
+        assertEquals(30, bizAny["idle-session-check-interval"])
+        assertEquals(30, bizAny["idle-session-timeout"])
+        assertEquals(ConfigCompiler.PREACCEL_SELECT_GROUP, bizAny["dialer-proxy"])
+
+        val bizHy2 = proxies.first { it["name"] == "Biz-HY2" }
+        assertFalse(bizHy2.containsKey("tfo"))
+        assertFalse(bizHy2.containsKey("dialer-proxy"))
+
+        val v6Proxy = proxies.first { it["name"] == "JP-IPv6-Only" }
+        assertFalse(v6Proxy.containsKey("dialer-proxy"))
+
+        val dualProxy = proxies.first { it["name"] == "HK-01-IPv6" }
+        assertEquals(ConfigCompiler.PREACCEL_SELECT_GROUP, dualProxy["dialer-proxy"])
+
+        // When all enabled relays support IPv6, IPv6-only node gets wrapped
+        val ipv6Relay = ipv4Relay.copy(supportsIpv6 = true)
+        val compiledV6 = ConfigCompiler.compile(
+            settings = AppSettings(preaccelEnabled = true, activeSingleNodeId = "n-v6"),
+            nodes = listOf(nodes[2]),
+            groups = emptyList(),
+            relays = listOf(ipv6Relay),
+        )
+        assertEquals(1, compiledV6.dialerWrappedCount)
+
+        // Dangling dialer-proxy stripped before MTU calculation -> effectiveTunMtu stays 1500
+        val danglingNode = ProxyNodeRecord(
+            id = "n-dang",
+            name = "Dangling-Dialer",
+            protocol = "trojan",
+            server = "203.0.113.43",
+            port = 8443,
+            rawConfigJson = danglingRaw.toString(),
+        )
+        val noDialerCompiled = ConfigCompiler.compile(
+            settings = AppSettings(preaccelEnabled = false, activeSingleNodeId = "n-dang"),
+            nodes = listOf(danglingNode),
+            groups = emptyList(),
+            relays = emptyList(),
+        )
+        assertEquals(1500, noDialerCompiled.effectiveTunMtu)
+    }
+
+    @Test
+    fun supportsLogicalRulesRegexQuantifiersWindsurfDomainsEncryptedDnsAndCustomRulesOnly() {
+        val nodes = (1..40).map { i -> sampleNode("n-$i", "Node-$i", server = "node$i.example.invalid") }
+        val mainGroup = MultiGroupRecord(
+            id = "g-main",
+            name = "MainGroup",
+            memberNodeIds = listOf("n-1"),
+            activeNodeId = "n-1",
+            matchRules = listOf(
+                "@ai_domains",
+                "AND,((NETWORK,TCP),(OR,((DST-PORT,443),(DST-PORT,8443)))),MainGroup",
+                "DOMAIN-REGEX,^api-[0-9]{1,3}\\.example\\.invalid$",
+            ),
+        )
+        val sideGroup = MultiGroupRecord(
+            id = "g-side",
+            name = "SideGroup",
+            memberNodeIds = listOf("n-35"),
+            activeNodeId = "n-35",
+        )
+        val settings = AppSettings(
+            proxyMode = ProxyMode.RULE,
+            routeMode = RouteMode.GROUP,
+            activeGroupId = "g-main",
+            globalPrependRules = listOf(
+                "OR,((DOMAIN-SUFFIX,dev.example.invalid),(IP-CIDR,192.0.2.0/24,no-resolve)),SideGroup",
+                "DOMAIN-REGEX,^cdn-[a-z]{2,4}\\.example\\.invalid$,SideGroup",
+            ),
+            globalAppendRules = listOf("DOMAIN-SUFFIX,tail.example.invalid,DIRECT"),
+        )
+        val compiled = ConfigCompiler.compile(settings, nodes, listOf(mainGroup, sideGroup), emptyList())
+        // SideGroup referenced by globalPrependRules must survive >32 node pruning!
+        assertTrue(compiled.yaml.contains("Node-35"))
+
+        val doc = parseYaml(compiled.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val rules = doc["rules"] as List<String>
+        assertTrue(rules.contains("OR,((DOMAIN-SUFFIX,dev.example.invalid),(IP-CIDR,192.0.2.0/24,no-resolve)),SideGroup"))
+        assertTrue(rules.contains("DOMAIN-REGEX,^cdn-[a-z]{2,4}\\.example\\.invalid$,SideGroup"))
+        assertTrue(rules.contains("AND,((NETWORK,TCP),(OR,((DST-PORT,443),(DST-PORT,8443)))),MainGroup"))
+        assertTrue(rules.contains("DOMAIN-REGEX,^api-[0-9]{1,3}\\.example\\.invalid$,MainGroup"))
+        assertTrue(rules.contains("DOMAIN-SUFFIX,codeiumdata.com,MainGroup"))
+        assertTrue(rules.contains("DOMAIN-SUFFIX,devin.ai,MainGroup"))
+        assertTrue(rules.contains("DOMAIN-SUFFIX,cognition.ai,MainGroup"))
+        assertTrue(rules.contains("DOMAIN-SUFFIX,exafunction.com,MainGroup"))
+        assertTrue(rules.contains("DOMAIN-SUFFIX,tail.example.invalid,DIRECT"))
+
+        @Suppress("UNCHECKED_CAST")
+        val dns = doc["dns"] as Map<String, Any?>
+        @Suppress("UNCHECKED_CAST")
+        val directNs = dns["direct-nameserver"] as List<String>
+        assertEquals(
+            listOf(
+                "https://223.5.5.5/dns-query#DIRECT",
+                "https://1.12.12.12/dns-query#DIRECT",
+                "tls://223.6.6.6:853#DIRECT",
+                "tls://120.53.53.53:853#DIRECT",
+            ),
+            directNs,
+        )
+        @Suppress("UNCHECKED_CAST")
+        val fakeIpFilter = dns["fake-ip-filter"] as List<String>
+        assertTrue(fakeIpFilter.contains("+.wechat.com"))
+        assertTrue(fakeIpFilter.contains("+.tencent-cloud.net"))
+        @Suppress("UNCHECKED_CAST")
+        val ff = dns["fallback-filter"] as Map<String, Any?>
+        @Suppress("UNCHECKED_CAST")
+        val ffDomains = ff["domain"] as List<String>
+        for (wsf in listOf("+.windsurf.com", "+.codeium.com", "+.codeiumdata.com", "+.devin.ai", "+.cognition.ai", "+.exafunction.com")) {
+            assertTrue("Missing $wsf in fallback-filter.domain", ffDomains.contains(wsf))
+        }
+
+        // customRulesOnly keeps safety rules + global custom rules + MATCH, skips built-in domestic/QUIC/group rules
+        val customOnlyCompiled = ConfigCompiler.compile(
+            settings.copy(customRulesOnly = true),
+            nodes,
+            listOf(mainGroup, sideGroup),
+            emptyList(),
+        )
+        val customDoc = parseYaml(customOnlyCompiled.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val customRules = customDoc["rules"] as List<String>
+        assertTrue(customRules.contains("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"))
+        assertTrue(customRules.contains("DOMAIN-SUFFIX,tail.example.invalid,DIRECT"))
+        assertTrue(customRules.any { it.startsWith("MATCH,") })
+        assertFalse(customRules.contains("DOMAIN-SUFFIX,cn,DIRECT"))
+        assertFalse(customRules.contains("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"))
+        assertFalse(customRules.contains("DOMAIN-SUFFIX,codeiumdata.com,MainGroup"))
     }
 }
