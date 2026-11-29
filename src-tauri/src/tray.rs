@@ -250,6 +250,8 @@ pub struct TrayMenuState {
     pub tun_enabled: bool,
     #[serde(default)]
     pub tun_needs_elevation: bool,
+    #[serde(default)]
+    pub tun_via_service: bool,
     pub windowless_mode: bool,
     pub capsule_open: bool,
     pub autostart_enabled: bool,
@@ -268,6 +270,7 @@ impl Default for TrayMenuState {
             system_proxy_enabled: false,
             tun_enabled: false,
             tun_needs_elevation: false,
+            tun_via_service: false,
             windowless_mode: false,
             capsule_open: false,
             autostart_enabled: false,
@@ -289,6 +292,8 @@ pub struct TrayTooltipInfo {
     pub tun_enabled: bool,
     #[serde(default)]
     pub tun_needs_elevation: bool,
+    #[serde(default)]
+    pub tun_via_service: bool,
     pub system_proxy_enabled: bool,
     pub preaccel_summary: Option<String>,
     pub primary_group_summary: Option<String>,
@@ -305,6 +310,7 @@ impl Default for TrayTooltipInfo {
             proxy_mode: TrayProxyMode::Rule,
             tun_enabled: false,
             tun_needs_elevation: false,
+            tun_via_service: false,
             system_proxy_enabled: false,
             preaccel_summary: None,
             primary_group_summary: None,
@@ -323,7 +329,11 @@ impl TrayTooltipInfo {
             self.version, self.runtime_mode_label
         ));
         let tun_label = if self.tun_enabled {
-            "开"
+            if self.tun_via_service {
+                "开(服务)"
+            } else {
+                "开"
+            }
         } else if self.tun_needs_elevation {
             "需提权"
         } else {
@@ -943,7 +953,13 @@ pub fn build_tray_menu<R: Runtime>(
         None::<&str>,
     )?;
     let tun_menu_label = if state.tun_needs_elevation && !state.tun_enabled {
-        "TUN 虚拟网卡模式（需管理员权限）"
+        if cfg!(target_os = "windows") {
+            "TUN 虚拟网卡模式（需安装服务或提权）"
+        } else {
+            "TUN 虚拟网卡模式（需管理员权限）"
+        }
+    } else if state.tun_enabled && state.tun_via_service {
+        "TUN 虚拟网卡模式（后台服务）"
     } else {
         "TUN 虚拟网卡模式"
     };
@@ -1396,6 +1412,7 @@ mod tests {
             proxy_mode: TrayProxyMode::Rule,
             tun_enabled: true,
             tun_needs_elevation: false,
+            tun_via_service: false,
             system_proxy_enabled: false,
             preaccel_summary: Some("国内主节点 443 提速 (265 Mbps)".into()),
             primary_group_summary: Some("AI 专线: 节点 A (1x 零送中 · 超长描述测试文本测试文本测试文本测试文本)".into()),
@@ -1404,6 +1421,16 @@ mod tests {
         };
         let formatted = info.format_tooltip();
         assert!(formatted.encode_utf16().count() <= WIN32_TOOLTIP_MAX_UTF16);
+
+        let service_tun_info = TrayTooltipInfo {
+            tun_enabled: true,
+            tun_via_service: true,
+            system_proxy_enabled: false,
+            ..Default::default()
+        };
+        let service_tun_formatted = service_tun_info.format_tooltip();
+        assert!(service_tun_formatted.contains("TUN: 开(服务)"));
+        assert!(service_tun_formatted.encode_utf16().count() <= WIN32_TOOLTIP_MAX_UTF16);
 
         let needs_admin_info = TrayTooltipInfo {
             tun_enabled: false,
@@ -1559,6 +1586,7 @@ mod tests {
             proxy_mode: TrayProxyMode::Rule,
             tun_enabled: false,
             tun_needs_elevation: false,
+            tun_via_service: false,
             system_proxy_enabled: false,
             preaccel_summary: Some(
                 "全局提速中 · 杭州阿里云443高带宽中转节点超长名称测试测试测试 (127.0.0.1:17895)"

@@ -4,6 +4,11 @@ import { createPortal } from "react-dom";
 import { normalizeUiLanguage, useUiDict } from "../i18n";
 import { appActions, useAppSelector } from "../store/appStore";
 import { resolvePlatformOs } from "../utils/platform";
+import {
+  isWinServiceModeSupported,
+  isWinServiceRepairStatus,
+  isWinServiceSyncStatus,
+} from "../utils/tunServiceDisplay";
 
 export function TunAdminPromptModal() {
   const uiLang = normalizeUiLanguage(
@@ -15,8 +20,20 @@ export function TunAdminPromptModal() {
   const tunAdminPromptBusy = useAppSelector((s) => s.tunAdminPromptBusy);
   const tunAdminPromptReason = useAppSelector((s) => s.tunAdminPromptReason);
   const [disablingTunIntent, setDisablingTunIntent] = useState(false);
+  const [busySource, setBusySource] = useState<"service" | "relaunch" | null>(null);
 
   const platformOs = resolvePlatformOs(runtime.os_label);
+  const useWinServiceMode = isWinServiceModeSupported(
+    platformOs,
+    runtime.tun_service_available,
+    runtime.tun_service_status
+  );
+
+  useEffect(() => {
+    if (!tunAdminPromptBusy) {
+      setBusySource(null);
+    }
+  }, [tunAdminPromptBusy]);
 
   useEffect(() => {
     if (!tunAdminPromptOpen) return;
@@ -32,6 +49,39 @@ export function TunAdminPromptModal() {
   if (!tunAdminPromptOpen || typeof document === "undefined") {
     return null;
   }
+
+  const serviceStatus = runtime.tun_service_status;
+  const winServiceCopy = isWinServiceSyncStatus(serviceStatus)
+    ? {
+        ariaLabel: dict.tunPrompt.winServiceAria,
+        title: dict.tunPrompt.winServiceSyncTitle,
+        desc: dict.tunPrompt.winServiceSyncDesc,
+        actionLabel: dict.tunPrompt.winServiceSyncAction,
+        busyLabel: dict.tunPrompt.winServiceSyncBusy,
+      }
+    : serviceStatus === "stopped"
+      ? {
+          ariaLabel: dict.tunPrompt.winServiceAria,
+          title: dict.tunPrompt.winServiceStartTitle,
+          desc: dict.tunPrompt.winServiceStartDesc,
+          actionLabel: dict.tunPrompt.winServiceStartAction,
+          busyLabel: dict.tunPrompt.winServiceStartBusy,
+        }
+      : isWinServiceRepairStatus(serviceStatus)
+        ? {
+            ariaLabel: dict.tunPrompt.winServiceAria,
+            title: dict.tunPrompt.winServiceRepairTitle,
+            desc: dict.tunPrompt.winServiceRepairDesc,
+            actionLabel: dict.tunPrompt.winServiceRepairAction,
+            busyLabel: dict.tunPrompt.winServiceRepairBusy,
+          }
+        : {
+            ariaLabel: dict.tunPrompt.winServiceAria,
+            title: dict.tunPrompt.winServiceTitle,
+            desc: dict.tunPrompt.winServiceDesc,
+            actionLabel: dict.tunPrompt.winServiceAction,
+            busyLabel: dict.tunPrompt.winServiceBusy,
+          };
 
   const tunElevationCopy =
     platformOs === "linux"
@@ -50,13 +100,32 @@ export function TunAdminPromptModal() {
             actionLabel: dict.tunPrompt.macosAction,
             busyLabel: dict.tunPrompt.macosBusy,
           }
-        : {
-            ariaLabel: dict.tunPrompt.winAria,
-            title: dict.tunPrompt.winTitle,
-            desc: dict.tunPrompt.winDesc,
-            actionLabel: dict.tunPrompt.winAction,
-            busyLabel: dict.tunPrompt.winBusy,
-          };
+        : useWinServiceMode
+          ? winServiceCopy
+          : {
+              ariaLabel: dict.tunPrompt.winAria,
+              title: dict.tunPrompt.winTitle,
+              desc: dict.tunPrompt.winDesc,
+              actionLabel: dict.tunPrompt.winAction,
+              busyLabel: dict.tunPrompt.winBusy,
+            };
+
+  const handlePrimaryAction = () => {
+    if (tunAdminPromptBusy || disablingTunIntent) return;
+    if (useWinServiceMode) {
+      setBusySource("service");
+      void appActions.installTunServiceForTun(true);
+    } else {
+      setBusySource("relaunch");
+      void appActions.relaunchAsAdminForTun();
+    }
+  };
+
+  const handleFallbackRelaunch = () => {
+    if (tunAdminPromptBusy || disablingTunIntent) return;
+    setBusySource("relaunch");
+    void appActions.relaunchAsAdminForTun();
+  };
 
   const handleDisableTunIntent = async () => {
     if (tunAdminPromptBusy || disablingTunIntent) return;
@@ -71,6 +140,9 @@ export function TunAdminPromptModal() {
     }
   };
 
+  const isPrimaryBusy = tunAdminPromptBusy && busySource !== "relaunch";
+  const isFallbackBusy = tunAdminPromptBusy && busySource === "relaunch";
+
   return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
@@ -83,7 +155,7 @@ export function TunAdminPromptModal() {
         aria-modal="true"
         aria-label={tunElevationCopy.ariaLabel}
         onClick={(e) => e.stopPropagation()}
-        className="cc-surface flex max-h-[calc(100vh-2rem)] w-full max-w-[468px] flex-col overflow-hidden rounded-2xl border border-[var(--line-strong)] shadow-2xl"
+        className="cc-surface flex max-h-[calc(100vh-2rem)] w-full max-w-[492px] flex-col overflow-hidden rounded-2xl border border-[var(--line-strong)] shadow-2xl"
       >
         <div className="min-h-0 flex-1 overflow-y-auto p-5 pb-4">
           <div className="flex items-start justify-between gap-3">
@@ -147,22 +219,40 @@ export function TunAdminPromptModal() {
             <button
               type="button"
               disabled={tunAdminPromptBusy || disablingTunIntent}
-              onClick={() => void appActions.relaunchAsAdminForTun()}
+              onClick={handlePrimaryAction}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-65"
             >
-              {tunAdminPromptBusy ? (
+              {isPrimaryBusy ? (
                 <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
               ) : (
                 <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
               )}
               <span>
-                {tunAdminPromptBusy
+                {isPrimaryBusy
                   ? tunElevationCopy.busyLabel
                   : tunElevationCopy.actionLabel}
               </span>
             </button>
           </div>
         </div>
+
+        {useWinServiceMode && (
+          <div className="shrink-0 border-t border-[var(--line)]/50 bg-[var(--surface)]/70 px-5 py-2.5 text-center">
+            <button
+              type="button"
+              disabled={tunAdminPromptBusy || disablingTunIntent}
+              onClick={handleFallbackRelaunch}
+              className="inline-flex items-center gap-1.5 text-[11px] text-[var(--muted)] transition-colors hover:text-[var(--text)] hover:underline disabled:opacity-50"
+            >
+              {isFallbackBusy && <Loader2 className="h-3 w-3 shrink-0 animate-spin" />}
+              <span>
+                {isFallbackBusy
+                  ? dict.tunPrompt.winFallbackRelaunchBusy
+                  : dict.tunPrompt.winFallbackRelaunchLink}
+              </span>
+            </button>
+          </div>
+        )}
       </div>
     </div>,
     document.body

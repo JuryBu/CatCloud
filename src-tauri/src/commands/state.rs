@@ -8,9 +8,12 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
+use std::time::Duration;
 use std::time::Instant;
 use catcloud_core::config;
 use catcloud_core::core_adapter::binary_resolver::mihomo_binary_name;
+#[cfg(target_os = "windows")]
+use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary_with_exe_dir;
 use catcloud_core::core_adapter::config_compiler::PreAccelTransportDiagnostics;
 use catcloud_core::core_adapter::hot_reload::HotReloadCoordinator;
 use catcloud_core::core_adapter::mihomo::MihomoAdapter;
@@ -20,7 +23,11 @@ use catcloud_core::core_adapter::stream_client::StreamSessionHandle;
 use catcloud_core::core_adapter::CoreLogLine;
 use catcloud_core::core_adapter::CoreRuntimeStatus;
 use catcloud_core::core_adapter::DnsTlsDiagnostics;
+use catcloud_core::core_adapter::TunServiceSnapshot;
+use catcloud_core::core_adapter::TunServiceStatus;
 use catcloud_core::core_adapter::analyze_dns_tls_diagnostics_from_log_file;
+#[cfg(target_os = "windows")]
+use catcloud_core::core_adapter::probe_tun_service_snapshot;
 use catcloud_core::models::AppConfig;
 use catcloud_core::models::CoreLogLevel;
 use catcloud_core::models::GlobalPreAccelScope;
@@ -85,6 +92,9 @@ pub const EVENT_NAVIGATE: &str = "catcloud://navigate";
 
 
 pub const NO_ENABLED_RELAY_ERROR: &str = "NO_ENABLED_RELAY: 请先添加并启用至少一条国内提速线路";
+
+/// Short cache TTL for probing Windows `CatCloudHelperService` without blocking tray rendering.
+pub const TUN_SERVICE_SNAPSHOT_TTL: Duration = Duration::from_secs(2);
 
 
 /// Physical-pixel anchor tracked during custom Win32 floating capsule dragging (zero HTCAPTION / Aero Snap).
@@ -155,6 +165,10 @@ pub struct AppState {
     pub pending_nav: Mutex<Option<String>>,
     /// Cached `(modified_ms, file_len, tail_bytes, diagnostics)` for `catcloud.log` DNS/TLS health scan.
     pub dns_tls_log_cache: Mutex<Option<(u128, u64, usize, DnsTlsDiagnostics)>>,
+    /// Short-TTL (2s) cached snapshot of Windows `CatCloudHelperService` status & binary compatibility.
+    pub tun_service_snapshot_cache: Mutex<Option<(TunServiceSnapshot, Instant)>>,
+    /// Atomic re-entrancy guard preventing concurrent elevated UAC install/sync/uninstall operations.
+    pub tun_service_op_in_progress: AtomicBool,
 }
 
 
@@ -309,6 +323,8 @@ impl AppState {
             power_off_takeover_memory: Mutex::new(None),
             pending_nav: Mutex::new(None),
             dns_tls_log_cache: Mutex::new(None),
+            tun_service_snapshot_cache: Mutex::new(None),
+            tun_service_op_in_progress: AtomicBool::new(false),
         }
     }
 
@@ -718,6 +734,106 @@ impl AppState {
     pub fn take_pending_nav(&self) -> Option<String> {
         self.pending_nav.lock().ok().and_then(|mut guard| guard.take())
     }
+
+    /// Store a freshly probed `TunServiceSnapshot` into the 2s TTL cache.
+    pub fn store_tun_service_snapshot(&self, snap: TunServiceSnapshot) {
+        if let Ok(mut guard) = self.tun_service_snapshot_cache.lock() {
+            *guard = Some((snap, Instant::now()));
+        }
+    }
+
+    /// Return the cached snapshot only when present and within the 2s TTL (non-blocking).
+    pub fn fresh_cached_tun_service_snapshot(&self) -> Option<TunServiceSnapshot> {
+        let guard = self.tun_service_snapshot_cache.lock().ok()?;
+        let (snap, ts) = guard.as_ref()?;
+        if ts.elapsed() < TUN_SERVICE_SNAPSHOT_TTL {
+            Some(snap.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Collect `(paths, expected_mihomo_path, exe_dir)` so Windows helper service probing can
+    /// execute off-thread inside `spawn_blocking` without holding any locks.
+    #[cfg(target_os = "windows")]
+    pub fn prepare_tun_service_probe_inputs(&self) -> (AppPaths, Option<PathBuf>, Option<PathBuf>) {
+        let cfg = self.snapshot_config();
+        let extra = self.extra_binary_candidates();
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        let expected_mihomo = resolve_mihomo_binary_with_exe_dir(
+            &cfg,
+            &self.paths,
+            exe_dir.as_deref(),
+            &extra,
+            false,
+        )
+        .ok()
+        .and_then(|res| res.path);
+        (self.paths.clone(), expected_mihomo, exe_dir)
+    }
+
+    /// Refresh the Windows `CatCloudHelperService` snapshot (respecting 2s TTL when `force == false`).
+    /// Never holds `tun_service_snapshot_cache` while probing SCM or the Named Pipe.
+    pub fn refresh_tun_service_snapshot(&self, force: bool) -> TunServiceSnapshot {
+        if !force {
+            if let Some(fresh) = self.fresh_cached_tun_service_snapshot() {
+                return fresh;
+            }
+        }
+        #[cfg(target_os = "windows")]
+        let snap = {
+            let (paths, expected_mihomo, exe_dir) = self.prepare_tun_service_probe_inputs();
+            probe_tun_service_snapshot(&paths, expected_mihomo.as_deref(), exe_dir.as_deref())
+        };
+        #[cfg(not(target_os = "windows"))]
+        let snap = TunServiceSnapshot::unsupported();
+        self.store_tun_service_snapshot(snap.clone());
+        snap
+    }
+
+    /// Async non-blocking variant of `refresh_tun_service_snapshot` that executes the Windows
+    /// SCM / Named Pipe probe on Tokio's blocking pool without blocking async workers.
+    pub async fn refresh_tun_service_snapshot_async(&self, force: bool) -> TunServiceSnapshot {
+        if !force {
+            if let Some(fresh) = self.fresh_cached_tun_service_snapshot() {
+                return fresh;
+            }
+        }
+        #[cfg(target_os = "windows")]
+        let snap = {
+            let (paths, expected_mihomo, exe_dir) = self.prepare_tun_service_probe_inputs();
+            tokio::task::spawn_blocking(move || {
+                probe_tun_service_snapshot(&paths, expected_mihomo.as_deref(), exe_dir.as_deref())
+            })
+            .await
+            .unwrap_or_else(|e| TunServiceSnapshot {
+                status: TunServiceStatus::Error(format!("probe task join error: {e}")),
+                service_available: false,
+                service_binary_path: None,
+                service_version: None,
+                protocol_version: None,
+                mihomo_version: None,
+                mihomo_sha256: None,
+                running_core_pid: None,
+                detail: Some(format!("probe task join error: {e}")),
+            })
+        };
+        #[cfg(not(target_os = "windows"))]
+        let snap = TunServiceSnapshot::unsupported();
+        self.store_tun_service_snapshot(snap.clone());
+        snap
+    }
+
+    /// Return a cached `TunServiceSnapshot` within the 2s TTL; on cache miss or expiration,
+    /// performs a lock-free refresh without holding the cache mutex across I/O.
+    pub fn cached_tun_service_snapshot(&self) -> TunServiceSnapshot {
+        if let Some(fresh) = self.fresh_cached_tun_service_snapshot() {
+            return fresh;
+        }
+        self.refresh_tun_service_snapshot(false)
+    }
 }
 
 
@@ -758,6 +874,29 @@ pub(in crate::commands) struct AtomicFlagResetGuard(pub(in crate::commands) Arc<
 
 
 impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard atomically claiming a borrowed `AtomicBool` flag and resetting it to `false` on drop
+/// (covering early returns, errors, and panics).
+pub(in crate::commands) struct AtomicBoolRefResetGuard<'a>(&'a AtomicBool);
+
+impl<'a> AtomicBoolRefResetGuard<'a> {
+    pub(in crate::commands) fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        if flag
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            Some(Self(flag))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for AtomicBoolRefResetGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
@@ -1157,6 +1296,14 @@ pub struct CoreRuntimeInfoDto {
     pub power_on_tun_degraded: bool,
     pub tun_admin_ready: bool,
     #[serde(default)]
+    pub tun_privilege_source: String,
+    #[serde(default)]
+    pub tun_service_status: String,
+    #[serde(default)]
+    pub tun_service_available: bool,
+    #[serde(default)]
+    pub tun_service_version: Option<String>,
+    #[serde(default)]
     pub effective_tun_mtu: Option<u16>,
     #[serde(default)]
     pub preaccel_transport: Option<PreAccelTransportDiagnostics>,
@@ -1167,6 +1314,55 @@ pub struct CoreRuntimeInfoDto {
     pub last_update_check: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunServiceStatusDto {
+    pub status: String,
+    pub service_available: bool,
+    pub service_version: Option<String>,
+    pub mihomo_version: Option<String>,
+    pub running_core_pid: Option<u32>,
+    pub detail: Option<String>,
+}
+
+
+impl From<&TunServiceSnapshot> for TunServiceStatusDto {
+    fn from(snap: &TunServiceSnapshot) -> Self {
+        let detail = snap.detail.clone().or_else(|| match &snap.status {
+            TunServiceStatus::Error(msg) if !msg.trim().is_empty() => Some(msg.clone()),
+            _ => None,
+        });
+        Self {
+            status: snap.status.as_wire_str().to_string(),
+            service_available: snap.service_available,
+            service_version: snap.service_version.clone(),
+            mihomo_version: snap.mihomo_version.clone(),
+            running_core_pid: snap.running_core_pid,
+            detail,
+        }
+    }
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallTunServiceResultDto {
+    pub installed: bool,
+    pub cancelled: bool,
+    pub tun_enabled: bool,
+    pub tun_error: Option<String>,
+    pub service_status: TunServiceStatusDto,
+    pub runtime: CoreRuntimeInfoDto,
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UninstallTunServiceResultDto {
+    pub uninstalled: bool,
+    pub cancelled: bool,
+    pub service_status: TunServiceStatusDto,
+    pub runtime: CoreRuntimeInfoDto,
 }
 
 

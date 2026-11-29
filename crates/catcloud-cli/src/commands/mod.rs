@@ -9,6 +9,7 @@
 //! - [`net_logs`]: Read-only `net doctor`/`connections`/`match`, managed process verification, and `logs tail`.
 //! - [`config_reload`]: `config` subcommands, live port/baseline inspection, gateway export, diagnostics, and desktop hot-reload handoff.
 //! - [`share_sync`]: `share export`/`inspect`/`import` (`.zip`) and E2EE LAN/relay `send`/`receive` (`.ccsync`).
+//! - [`service`]: Windows `CatCloudHelperService` status, one-time UAC install/sync, and uninstall handlers.
 //! - [`status_docs_update`]: `status`, `docs`, and `update` top-level handlers plus GeoData/TUN helpers.
 //! - `tests`: Domain-partitioned unit tests covering all CLI commands and redaction invariants.
 
@@ -19,6 +20,7 @@ mod node_sub;
 mod preaccel;
 mod probe_group;
 mod redact_helpers;
+mod service;
 mod share_sync;
 mod status_docs_update;
 #[cfg(test)]
@@ -48,5 +50,6 @@ pub async fn dispatch(paths: &AppPaths, as_json: bool, cmd: Commands) -> Result<
         Commands::Update { action } => {
             status_docs_update::handle_update(paths, as_json, action).await
         }
+        Commands::Service { action } => service::handle_service(paths, as_json, action).await,
     }
 }

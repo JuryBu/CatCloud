@@ -195,9 +195,13 @@ export function createDiagnosticsActions(core: StoreCore, deps: DiagnosticsActio
               ? `单节点模式 → ${rt.active_node_name || "--"}`
               : `智能多选组（${rt.active_group_name || "--"}）→ ${rt.active_node_name || "--"}`;
           const tunStatusLabel = rt.tun_enabled
-            ? "已开启"
+            ? rt.tun_privilege_source === "service"
+              ? "已开启（后台服务模式）"
+              : "已开启"
             : rt.tun_needs_elevation
-              ? "未生效（需管理员权限）"
+              ? rt.tun_service_available && rt.tun_service_status !== "unsupported"
+                ? `未生效（后台服务状态：${rt.tun_service_status ?? "not_installed"}）`
+                : "未生效（需管理员权限）"
               : "未开启";
           markdown = [
             "# 请帮我排查猫猫云梯（CatCloud）当前问题",

@@ -25,6 +25,7 @@ use crate::commands::state::format_bytes_human;
 use crate::commands::state::summarize_connections;
 use crate::commands::tray_runtime::build_runtime_info_dto;
 use crate::commands::tray_runtime::effective_tun_enabled;
+use crate::commands::tray_runtime::resolve_tun_privilege_source;
 use crate::commands::tray_runtime::tun_needs_elevation;
 
 pub(in crate::commands) fn resolve_effective_doc_lang(state: &AppState, lang: Option<&str>) -> &'static str {
@@ -573,10 +574,53 @@ fn build_ai_diagnostics_markdown(
     let tun_need_elev = runtime_dto
         .map(|d| d.tun_needs_elevation)
         .unwrap_or(cfg.tun.enabled && !is_elevated);
+    let tun_priv_source = runtime_dto
+        .map(|d| d.tun_privilege_source.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if is_elevated { "elevated_process" } else { "none" });
+    let tun_service_status = runtime_dto
+        .map(|d| d.tun_service_status.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unsupported");
+    let tun_service_ver = runtime_dto.and_then(|d| d.tun_service_version.as_deref());
+    let tun_priv_label_zh = match tun_priv_source {
+        "service" => "Windows 后台提权服务",
+        "elevated_process" => "管理员进程",
+        "linux_cap" => "Linux cap_net_admin",
+        _ => "未授权",
+    };
+    let tun_service_label_zh = match tun_service_status {
+        "running" => match tun_service_ver {
+            Some(v) if !v.trim().is_empty() => format!("运行中 (v{})", v.trim()),
+            _ => "运行中".to_string(),
+        },
+        "not_installed" => "未安装".to_string(),
+        "stopped" => "已停止".to_string(),
+        "core_mismatch" => "核心待同步".to_string(),
+        "service_outdated" => "服务待更新".to_string(),
+        "auth_unavailable" => "认证不可读".to_string(),
+        "error" => "探测异常".to_string(),
+        _ => "不支持".to_string(),
+    };
+    let tun_service_diag_suffix = if tun_service_status != "unsupported" {
+        format!(" · 权限来源：{tun_priv_label_zh}（后台服务：{tun_service_label_zh}）")
+    } else if tun_priv_source != "none" {
+        format!(" · 权限来源：{tun_priv_label_zh}")
+    } else {
+        String::new()
+    };
     let tun_label = if eff_tun {
-        "已开启"
+        if tun_priv_source == "service" {
+            "已开启（后台服务模式）"
+        } else {
+            "已开启"
+        }
     } else if tun_need_elev {
-        "未生效（已勾选但需管理员权限）"
+        if is_windows_cli {
+            "未生效（已勾选，需安装后台提权服务或管理员权限）"
+        } else {
+            "未生效（已勾选但需管理员权限）"
+        }
     } else {
         "关闭"
     };
@@ -654,7 +698,7 @@ fn build_ai_diagnostics_markdown(
 | 代理模式 / 路由方式 | `{proxy_mode_label}` / `{route_mode}` |\n\
 | 当前路线组 / 节点 | 分组「{active_group_name}」 → 节点「{active_node_name}」（地区：{active_node_region}） |\n\
 | 本地端口 | 混合端口 `{mixed_port}` / 控制端口 `{controller_port}` / DNS `{dns_port}` |\n\
-| 流量接管 | 系统代理：{sys_proxy_label} · 虚拟网卡（TUN）：{tun_label}（协议栈 `{tun_stack_label}`） |\n\
+| 流量接管 | 系统代理：{sys_proxy_label} · 虚拟网卡（TUN）：{tun_label}（协议栈 `{tun_stack_label}`）{tun_service_diag_suffix} |\n\
 | 内存档位 | `{mem_tier_label}`（GOGC={gogc_val}） |\n\
 | 最近异常 | {last_err_text} |\n\
 \n\
@@ -904,15 +948,25 @@ pub(in crate::commands) fn build_ai_onboarding_prompt_markdown(
     let tun_need_elev = runtime_dto
         .map(|d| d.tun_needs_elevation)
         .unwrap_or(cfg.tun.enabled && !is_elevated);
+    let tun_priv_source = runtime_dto
+        .map(|d| d.tun_privilege_source.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if is_elevated { "elevated_process" } else { "none" });
     let tun_zh = if eff_tun {
-        "已开启"
+        if tun_priv_source == "service" {
+            "已开启（后台服务模式）"
+        } else {
+            "已开启"
+        }
     } else if tun_need_elev {
-        "未生效（需管理员权限）"
+        "未生效（需安装后台提权服务或管理员权限）"
     } else {
         "未开启"
     };
     let admin_zh = if is_elevated {
         "已是管理员权限"
+    } else if tun_priv_source == "service" {
+        "普通用户权限（TUN 后台提权服务已就绪）"
     } else {
         "普通用户权限"
     };
@@ -1059,15 +1113,25 @@ fn build_web_ai_realtime_snapshot_section(
         let tun_need_elev = runtime_dto
             .map(|d| d.tun_needs_elevation)
             .unwrap_or(cfg.tun.enabled && !is_elevated);
+        let tun_priv_source = runtime_dto
+            .map(|d| d.tun_privilege_source.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if is_elevated { "elevated_process" } else { "none" });
         let tun_zh = if eff_tun {
-            "已开启"
+            if tun_priv_source == "service" {
+                "已开启（后台服务模式）"
+            } else {
+                "已开启"
+            }
         } else if tun_need_elev {
-            "未生效（需管理员权限）"
+            "未生效（需安装后台提权服务或管理员权限）"
         } else {
             "未开启"
         };
         let admin_zh = if is_elevated {
             "已是管理员权限"
+        } else if tun_priv_source == "service" {
+            "普通用户权限（TUN 后台提权服务已就绪）"
         } else {
             "普通用户权限"
         };
@@ -1449,6 +1513,52 @@ fn build_sanitized_diagnostics_report_with_disk_logs(
         .as_ref()
         .map(|d| d.tun_needs_elevation)
         .unwrap_or(tun_needs_elevation(state, &cfg));
+    let svc_snap = state.cached_tun_service_snapshot();
+    let tun_privilege_source = runtime_dto
+        .as_ref()
+        .map(|d| d.tun_privilege_source.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| resolve_tun_privilege_source(state).as_wire_str().to_string());
+    let tun_service_status = runtime_dto
+        .as_ref()
+        .map(|d| d.tun_service_status.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| svc_snap.status.as_wire_str().to_string());
+    let tun_service_available = runtime_dto
+        .as_ref()
+        .map(|d| d.tun_service_available)
+        .unwrap_or(svc_snap.service_available);
+    let tun_service_version = runtime_dto
+        .as_ref()
+        .and_then(|d| d.tun_service_version.clone())
+        .or_else(|| svc_snap.service_version.clone());
+    let route_summary = serde_json::json!({
+        "route_mode": route_mode,
+        "active_group_name": active_group_name,
+        "active_node_name": active_node_name,
+        "active_node_region": active_node_region,
+        "system_proxy_enabled": cfg.system_proxy.enabled,
+        "tun_enabled": eff_tun,
+        "tun_configured": cfg.tun.enabled,
+        "tun_needs_elevation": tun_need_elev,
+        "tun_privilege_source": &tun_privilege_source,
+        "tun_service_status": &tun_service_status,
+        "tun_service_available": tun_service_available,
+        "tun_service_version": &tun_service_version,
+        "preaccel_active": cfg.preaccel.enabled,
+        "preaccel_relay_name": preaccel_relay_name,
+        "preaccel_effective_carrier": runtime_dto
+            .as_ref()
+            .map(|d| d.preaccel_effective_carrier.as_str())
+            .unwrap_or("off"),
+        "standalone_tunnel_suspended_for_tun": runtime_dto
+            .as_ref()
+            .map(|d| d.standalone_tunnel_suspended_for_tun)
+            .unwrap_or(false),
+        "domestic_direct_enabled": cfg.rules_override.domestic_direct_enabled,
+        "block_quic_udp_443": cfg.rules_override.block_quic_udp_443,
+        "memory_tier": cfg.core_runtime.memory_tier,
+    });
     let mut report = serde_json::json!({
         "app_version": env!("CARGO_PKG_VERSION"),
         "os": caps.os,
@@ -1480,29 +1590,7 @@ fn build_sanitized_diagnostics_report_with_disk_logs(
             "multi_groups": group_count,
             "preaccel_relays": relay_count,
         },
-        "route_summary": {
-            "route_mode": route_mode,
-            "active_group_name": active_group_name,
-            "active_node_name": active_node_name,
-            "active_node_region": active_node_region,
-            "system_proxy_enabled": cfg.system_proxy.enabled,
-            "tun_enabled": eff_tun,
-            "tun_configured": cfg.tun.enabled,
-            "tun_needs_elevation": tun_need_elev,
-            "preaccel_active": cfg.preaccel.enabled,
-            "preaccel_relay_name": preaccel_relay_name,
-            "preaccel_effective_carrier": runtime_dto
-                .as_ref()
-                .map(|d| d.preaccel_effective_carrier.as_str())
-                .unwrap_or("off"),
-            "standalone_tunnel_suspended_for_tun": runtime_dto
-                .as_ref()
-                .map(|d| d.standalone_tunnel_suspended_for_tun)
-                .unwrap_or(false),
-            "domestic_direct_enabled": cfg.rules_override.domestic_direct_enabled,
-            "block_quic_udp_443": cfg.rules_override.block_quic_udp_443,
-            "memory_tier": cfg.core_runtime.memory_tier,
-        },
+        "route_summary": route_summary,
         "geodata_status": geodata_status,
         "dns_diagnostics": dns_diagnostics,
         "connection_summary": {
@@ -1517,6 +1605,12 @@ fn build_sanitized_diagnostics_report_with_disk_logs(
         "ai_prompt_markdown": ai_prompt_markdown,
         "sanitized": true
     });
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert("tun_privilege_source".to_string(), serde_json::json!(tun_privilege_source));
+        obj.insert("tun_service_status".to_string(), serde_json::json!(tun_service_status));
+        obj.insert("tun_service_available".to_string(), serde_json::json!(tun_service_available));
+        obj.insert("tun_service_version".to_string(), serde_json::json!(tun_service_version));
+    }
     // Final whole-tree sanitization safety pass guaranteeing zero leaked full public/private/TUN/DNS IPs.
     catcloud_core::sanitize::sanitize_json_value(&mut report);
     Ok(report)

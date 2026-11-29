@@ -982,4 +982,50 @@ mod tests {
         assert!(cfg_args.force);
         assert!(cfg_args.allow_restart);
     }
+
+    #[test]
+    fn cli_service_subcommands_parse_with_and_without_json() {
+        let cases: &[&[&str]] = &[
+            &["catcloud", "service", "status"],
+            &["catcloud", "service", "status", "--json"],
+            &["catcloud", "service", "install"],
+            &["catcloud", "service", "install", "--json"],
+            &["catcloud", "service", "uninstall"],
+            &["catcloud", "service", "uninstall", "--json"],
+        ];
+        for argv in cases {
+            let parsed = Cli::try_parse_from(*argv);
+            assert!(parsed.is_ok(), "failed to parse {argv:?}: {parsed:?}");
+        }
+
+        let status_cli =
+            Cli::try_parse_from(["catcloud", "service", "status", "--json"]).expect("status");
+        assert!(status_cli.json);
+        assert!(matches!(
+            status_cli.command,
+            Commands::Service {
+                action: commands::ServiceCommand::Status
+            }
+        ));
+
+        let install_cli =
+            Cli::try_parse_from(["catcloud", "service", "install", "--json"]).expect("install");
+        assert!(install_cli.json);
+        assert!(matches!(
+            install_cli.command,
+            Commands::Service {
+                action: commands::ServiceCommand::Install
+            }
+        ));
+
+        let uninstall_cli =
+            Cli::try_parse_from(["catcloud", "service", "uninstall", "--json"]).expect("uninstall");
+        assert!(uninstall_cli.json);
+        assert!(matches!(
+            uninstall_cli.command,
+            Commands::Service {
+                action: commands::ServiceCommand::Uninstall
+            }
+        ));
+    }
 }

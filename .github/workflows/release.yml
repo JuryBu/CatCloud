@@ -212,6 +212,22 @@ jobs:
           New-Item -ItemType Directory -Force -Path "src-tauri/resources/cli" | Out-Null
           Copy-Item -Force "target/${{ matrix.target }}/release/catcloud.exe" "src-tauri/resources/cli/catcloud.exe"
 
+      - name: Build Windows TUN helper service & bundle resource
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked --target "${{ matrix.target }}" -p catcloud-service --bin catcloud-service
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $serviceSrc = "target/${{ matrix.target }}/release/catcloud-service.exe"
+          if (-not (Test-Path -LiteralPath $serviceSrc -PathType Leaf)) {
+            throw "ERROR: Built catcloud-service binary not found at $serviceSrc"
+          }
+          New-Item -ItemType Directory -Force -Path "src-tauri/resources/service" | Out-Null
+          Copy-Item -Force $serviceSrc "src-tauri/resources/service/catcloud-service.exe"
+          if (-not (Test-Path -LiteralPath "src-tauri/resources/service/catcloud-service.exe" -PathType Leaf)) {
+            throw "ERROR: Failed to stage src-tauri/resources/service/catcloud-service.exe"
+          }
+
       - name: Build Tauri bundles (MSI & NSIS)
         shell: pwsh
         env:
@@ -238,6 +254,7 @@ jobs:
               resources = @{
                 "resources/bin/mihomo.exe" = "resources/bin/mihomo.exe"
                 "resources/cli/catcloud.exe" = "resources/cli/catcloud.exe"
+                "resources/service/catcloud-service.exe" = "resources/service/catcloud-service.exe"
               }
             }
           }
@@ -270,6 +287,7 @@ jobs:
           node scripts/release/stage_windows.mjs `
             --target "${{ matrix.target }}" `
             --version "${{ needs.preflight.outputs.version }}" `
+            --service-bin "src-tauri/resources/service/catcloud-service.exe" `
             --out-dir release-assets
 
       - name: Upload Windows release artifacts

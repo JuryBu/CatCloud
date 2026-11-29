@@ -52,7 +52,7 @@
   xattr -dr com.apple.quarantine /Applications/CatCloud.app
   ```
   （注：macOS 15 Sequoia 及以上已取消 Finder 右键直接放行未签名应用；如系统仍有拦截，请在「系统设置 → 隐私与安全性」底部点击「仍要打开」。）
-- **管理员权限说明**：仅开启系统代理（浏览器等）无需管理员权限；开启 **「虚拟网卡（接管全部桌面应用与 IDE）」** 或 Windows 下点击 **「开启国内提速」** 启用底层全局透明提速时，界面会明确提示并在你点击确认后拉起系统提权。
+- **管理员权限说明**：仅开启系统代理（浏览器等）无需管理员权限；Windows 下开启 **「虚拟网卡（接管全部桌面应用与 IDE）」** 支持 **首次一次性授权后台服务（安装版与绿色便携版通用）**，授权后后续开关虚拟网卡、冷启动自恢复与热重载均免 UAC、主界面保持普通权限运行，可随时在「设置 → 常规与代理」或经 `catcloud service uninstall` 卸载服务，且保留「本次临时管理员重启」作为次级兜底；Windows 下开启底层全局透明国内提速（WinDivert）或 macOS / Linux 开启虚拟网卡时，仍按界面提示确认系统提权。
 
 ### 30 秒上手路径（新手 / 朋友内测推荐）
 1. **收到朋友发的 `.zip` 分享包**：打开左侧 **「节点与测速 → 订阅与导入」**，在「已导入订阅」标题栏点击 **「导入分享包 (.zip)」**（或在 **「国内提速」** 页中转列表头部点击 **「分享包」**），选中 `.zip` 预览并一键导入（可同时导入节点与国内提速中转，自动去重且不覆盖原有线路）。需要给朋友打包导出时，在「节点与测速」主表勾选目标节点后点击顶部 **「导出已选 (.zip)」**，或在「国内提速」页点击 **「分享包」**。
@@ -121,6 +121,10 @@
 # 查看运行状态、权限与便携路径
 catcloud status --json
 
+# Windows 一次性授权 TUN 后台服务状态与安装/卸载
+catcloud service status --json
+catcloud service uninstall --json
+
 # 一键分层只读听诊（自动对接桌面端运行期控制口令）
 catcloud net doctor --json
 catcloud net connections --limit 25 --json
@@ -162,7 +166,7 @@ pnpm exec tauri build
 pnpm check:sanitize
 node --check scripts/release/*.mjs
 ```
-> 说明：`pnpm exec tauri build` 使用默认的 `src-tauri/tauri.conf.json` 生成本地开发构建；如需像 GitHub Releases 一样将 `mihomo` 核心与无头 `catcloud` CLI 打包进安装包，请参考 [`.github/workflows/release.yml`](./.github/workflows/release.yml) 通过 `--config` 临时覆盖配置挂载 `resources/bin/` 与 `resources/cli/`。
+> 说明：`pnpm exec tauri build` 使用默认的 `src-tauri/tauri.conf.json` 生成本地开发构建；如需像 GitHub Releases 一样将 `mihomo` 核心、无头 `catcloud` CLI 以及 Windows TUN 提权助手服务打包进安装包，请参考 [`.github/workflows/release.yml`](./.github/workflows/release.yml) 通过 `--config` 临时覆盖配置挂载 `resources/bin/`、`resources/cli/` 与 Windows `resources/service/`。
 
 ---
 

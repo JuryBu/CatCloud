@@ -30,6 +30,9 @@ import type {
   SubscriptionRecord,
   ThemeMode,
   TrafficSample,
+  TunPrivilegeSource,
+  TunServiceStatusDto,
+  TunServiceStatusKind,
   AppUpdateCheckResult,
 } from "../api/tauri";
 import type { UiLanguage } from "../i18n";
@@ -53,6 +56,9 @@ export type {
   RouteTargetMode,
   ThemeMode,
   TrafficSample,
+  TunPrivilegeSource,
+  TunServiceStatusDto,
+  TunServiceStatusKind,
 };
 
 export type MascotState =

@@ -7,6 +7,8 @@ use std::time::Instant;
 use catcloud_core::config;
 use catcloud_core::core_adapter::binary_resolver::compute_file_sha256;
 use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary;
+#[cfg(target_os = "windows")]
+use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary_with_exe_dir;
 use catcloud_core::core_adapter::config_compiler::CompileInput;
 use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_runtime_dir;
 use catcloud_core::core_adapter::hot_reload::DiskReloadOptions;
@@ -19,6 +21,18 @@ use catcloud_core::core_adapter::CoreStartRequest;
 use catcloud_core::core_adapter::ReloadLevel;
 use catcloud_core::core_adapter::ReloadOutcome;
 use catcloud_core::core_adapter::TrafficTick;
+#[cfg(target_os = "windows")]
+use catcloud_core::core_adapter::TunServiceStatus;
+#[cfg(target_os = "windows")]
+use catcloud_core::core_adapter::install_or_upgrade_tun_service_elevated;
+#[cfg(target_os = "windows")]
+use catcloud_core::core_adapter::resolve_bundled_helper_service_binary;
+#[cfg(target_os = "windows")]
+use catcloud_core::core_adapter::resolve_helper_service_binary;
+#[cfg(target_os = "windows")]
+use catcloud_core::core_adapter::sync_tun_service_core_elevated;
+#[cfg(target_os = "windows")]
+use catcloud_core::core_adapter::uninstall_tun_service_elevated;
 use catcloud_core::models::ProxyMode;
 use catcloud_core::AppPaths;
 use chrono::Utc;
@@ -28,12 +42,16 @@ use tauri::Manager;
 use tauri::State;
 
 use crate::commands::state::AppState;
+use crate::commands::state::AtomicBoolRefResetGuard;
 use crate::commands::state::CachedRealtimeMetrics;
 use crate::commands::state::CoreRuntimeInfoDto;
 use crate::commands::state::EVENT_CONFIG_UPDATED;
 use crate::commands::state::EVENT_TRAFFIC;
+use crate::commands::state::InstallTunServiceResultDto;
 use crate::commands::state::TrafficEventPayload;
+use crate::commands::state::TunServiceStatusDto;
 use crate::commands::state::UiAppConfigDto;
+use crate::commands::state::UninstallTunServiceResultDto;
 use crate::commands::state::summarize_connections;
 use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime;
 use crate::commands::strategy_rank::sanitize_group_active_node_with_runtime;
@@ -335,6 +353,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         node_count: compiled.stats.total_proxies,
         rule_count: compiled.stats.total_rules,
         active_selections: compiled.active_selections.clone(),
+        detach_on_drop: false,
     };
 
     let status = state.adapter.start(start_req).await.map_err(|e| {
@@ -364,10 +383,22 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
     state.clear_group_backoffs();
     state.update_cached_runtime(status.clone());
     state.clear_app_error();
-    let tun_start_label = if eff_tun {
-        "开启"
+    let real_tun_active =
+        status.running && eff_tun && (!status.managed_by_service || status.tun_active_in_core);
+    let tun_start_label = if real_tun_active {
+        if status.managed_by_service {
+            "开启（后台服务模式）"
+        } else {
+            "开启"
+        }
+    } else if eff_tun && status.managed_by_service && !status.tun_active_in_core {
+        "未生效（后台服务核心虚拟网卡初始化失败）"
     } else if tun_need_elev {
-        "未生效（需管理员权限）"
+        if cfg!(target_os = "windows") {
+            "未生效（需后台提权服务或管理员权限）"
+        } else {
+            "未生效（需管理员权限）"
+        }
     } else {
         "关闭"
     };
@@ -390,7 +421,11 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         state.log_app_event(
             "warning",
             "虚拟网卡",
-            "配置已勾选虚拟网卡（TUN），但当前为普通用户权限，虚拟网卡未生效（仅系统代理生效，部分桌面应用/终端可能无法走代理）；请点击一键以管理员身份重启",
+            if cfg!(target_os = "windows") {
+                "配置已勾选虚拟网卡（TUN），但后台提权服务未就绪且当前为普通用户权限，虚拟网卡未生效（仅系统代理生效，部分桌面应用/终端可能无法走代理）；请安装后台提权服务或以管理员身份重启"
+            } else {
+                "配置已勾选虚拟网卡（TUN），但当前为普通用户权限，虚拟网卡未生效（仅系统代理生效，部分桌面应用/终端可能无法走代理）；请点击一键授权或以管理员身份重启"
+            },
         );
     }
 
@@ -407,9 +442,9 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         tracing::warn!("核心启动后同步系统代理端口失败：{err}");
     }
 
-    // Coordinate with standalone global pre-acceleration using the SAME launch-time effective TUN
-    // state so unprivileged startup never falsely pauses the standalone 443 engine.
-    let tun_active = status.running && eff_tun;
+    // Coordinate with standalone global pre-acceleration using the SAME launch-time verified TUN
+    // state so unprivileged startup or failed service TUN init never falsely pauses the 443 engine.
+    let tun_active = real_tun_active;
     if tun_active {
         if cfg.preaccel.enabled {
             let active_relays: Vec<String> = load_enabled_preaccel_relays(state)
@@ -1557,7 +1592,11 @@ pub async fn enable_proxy_power_internal(
         state.log_app_event(
             "warning",
             "虚拟网卡",
-            "上次关闭前为虚拟网卡（TUN）模式，但当前非管理员权限，已自动降级为系统代理开启；如需恢复虚拟网卡请点击「以管理员重启」",
+            if cfg!(target_os = "windows") {
+                "上次关闭前为虚拟网卡（TUN）模式，但当前后台提权服务未就绪且非管理员权限，已自动降级为系统代理开启；如需恢复虚拟网卡请安装后台提权服务或以管理员身份重启"
+            } else {
+                "上次关闭前为虚拟网卡（TUN）模式，但当前非管理员权限，已自动降级为系统代理开启；如需恢复虚拟网卡请点击「以管理员重启」"
+            },
         );
     } else {
         let mode_desc = match (plan.enable_sys_proxy, plan.enable_tun) {
@@ -1783,6 +1822,9 @@ pub async fn set_tun_enabled_internal(
 
     if enabled {
         if !is_tun_privilege_ready(state) {
+            let _ = state.refresh_tun_service_snapshot_async(true).await;
+        }
+        if !is_tun_privilege_ready(state) {
             state.log_app_event(
                 "warning",
                 "虚拟网卡",
@@ -1791,7 +1833,7 @@ pub async fn set_tun_enabled_internal(
                 } else if cfg!(target_os = "macos") {
                     "尝试开启虚拟网卡（TUN）但当前非管理员权限，请通过管理员终端启动应用或完成系统授权后再启用"
                 } else {
-                    "尝试开启虚拟网卡（TUN）但当前非管理员权限，需提权重启"
+                    "尝试开启虚拟网卡（TUN）但后台提权服务未就绪且当前非管理员权限，需安装一次性后台提权服务或临时以管理员身份重启"
                 },
             );
             return Err(tun_needs_admin_error_message());
@@ -1860,10 +1902,31 @@ pub async fn set_tun_enabled_internal(
             }
         }
 
+        let live_after_enable = state.adapter.status().await;
+        state.update_cached_runtime(live_after_enable.clone());
+        if live_after_enable.running
+            && live_after_enable.managed_by_service
+            && !live_after_enable.tun_active_in_core
+        {
+            let mut rollback = state.clone_config();
+            rollback.tun.enabled = old_tun_enabled;
+            let _ = config::save(&state.paths, &rollback);
+            if let Ok(mut guard) = state.config.write() {
+                *guard = Arc::new(rollback.clone());
+            }
+            let detail = "后台服务已启动核心，但虚拟网卡（TUN）未能成功激活，已自动回滚设置，请查看运行日志或检查系统网络适配器".to_string();
+            state.log_app_event("error", "虚拟网卡", &detail);
+            sync_tray_and_window_side_effects(app, state, &rollback);
+            let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&rollback));
+            return Err(detail);
+        }
+
         let latest_cfg = state.snapshot_config();
         let now_core_running =
-            state.snapshot_runtime().running || state.adapter.has_live_controller().await;
-        let now_tun_active = now_core_running && effective_tun_enabled(state, &latest_cfg);
+            live_after_enable.running || state.adapter.has_live_controller().await;
+        let now_tun_active = now_core_running
+            && effective_tun_enabled(state, &latest_cfg)
+            && (!live_after_enable.managed_by_service || live_after_enable.tun_active_in_core);
         coordinate_global_preaccel_on_tun_transition(
             app,
             state,
@@ -2064,6 +2127,334 @@ pub async fn relaunch_as_admin(
 
 
 #[tauri::command]
+pub async fn get_tun_service_status(
+    state: State<'_, AppState>,
+) -> Result<TunServiceStatusDto, String> {
+    let snap = state.refresh_tun_service_snapshot_async(true).await;
+    Ok(TunServiceStatusDto::from(&snap))
+}
+
+
+#[tauri::command]
+pub async fn install_tun_service(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enable_tun: bool,
+) -> Result<InstallTunServiceResultDto, String> {
+    let Some(_op_guard) = AtomicBoolRefResetGuard::try_acquire(&state.tun_service_op_in_progress)
+    else {
+        return Err("后台提权服务操作正在进行中，请等待当前授权窗口完成后再试".to_string());
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (&app, enable_tun);
+        Err("Windows 后台提权服务仅支持 Windows 平台".to_string())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // Probe current service status off-thread WITHOUT holding `config_transition_lock`
+        // or `core_lifecycle_lock` so UI/runtime reads remain responsive while awaiting UAC.
+        let current_snap = state.refresh_tun_service_snapshot_async(true).await;
+        if current_snap.status != TunServiceStatus::Running {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+            let service_exe = if current_snap.status == TunServiceStatus::ServiceOutdated {
+                resolve_bundled_helper_service_binary(exe_dir.as_deref())
+            } else {
+                resolve_bundled_helper_service_binary(exe_dir.as_deref())
+                    .or_else(|| resolve_helper_service_binary(&state.paths, exe_dir.as_deref()))
+            }
+            .ok_or_else(|| {
+                let msg = "未找到随包分发的后台提权服务程序（catcloud-service.exe），请改用「以管理员身份重启」或重新下载完整安装包".to_string();
+                state.log_app_event("error", "后台服务", &msg);
+                msg
+            })?;
+
+            let cfg_snap = state.snapshot_config();
+            let extra_candidates = state.extra_binary_candidates();
+            let mihomo_exe = resolve_mihomo_binary_with_exe_dir(
+                &cfg_snap,
+                &state.paths,
+                exe_dir.as_deref(),
+                &extra_candidates,
+                false,
+            )
+            .map_err(|e| format!("查找代理核心失败：{e}"))?
+            .path
+            .ok_or_else(|| {
+                let msg = "未找到 Mihomo 代理核心文件，请先将内核放入 bin 目录或在设置中指定路径"
+                    .to_string();
+                state.log_app_event("error", "后台服务", &msg);
+                msg
+            })?;
+
+            let is_core_sync = current_snap.status == TunServiceStatus::CoreMismatch;
+            let svc_exe_for_uac = service_exe.clone();
+            let mihomo_for_uac = mihomo_exe.clone();
+            let uac_ok = tokio::task::spawn_blocking(move || {
+                if is_core_sync {
+                    sync_tun_service_core_elevated(&svc_exe_for_uac, &mihomo_for_uac)
+                } else {
+                    install_or_upgrade_tun_service_elevated(&svc_exe_for_uac, &mihomo_for_uac)
+                }
+            })
+            .await
+            .map_err(|e| format!("后台提权服务授权任务异常中止：{e}"))?
+            .map_err(|e| {
+                let action = if is_core_sync {
+                    "同步后台服务核心"
+                } else {
+                    "安装或更新后台提权服务"
+                };
+                let msg = format!("{action}失败：{e}");
+                state.log_app_event("error", "后台服务", &msg);
+                msg
+            })?;
+
+            if !uac_ok {
+                let final_snap = state.refresh_tun_service_snapshot_async(true).await;
+                state.log_app_event("warning", "后台服务", "用户取消了后台提权服务 UAC 授权");
+                let latest_cfg = state.snapshot_config();
+                sync_tray_and_window_side_effects(&app, &state, &latest_cfg);
+                let runtime = build_runtime_info_dto(&state)?;
+                return Ok(InstallTunServiceResultDto {
+                    installed: false,
+                    cancelled: true,
+                    tun_enabled: runtime.tun_enabled,
+                    tun_error: None,
+                    service_status: TunServiceStatusDto::from(&final_snap),
+                    runtime,
+                });
+            }
+
+            // Bounded <= 1.5s readiness wait until SCM + Named Pipe Ping confirm `Running`.
+            let wait_deadline = Instant::now() + Duration::from_millis(1500);
+            let mut verified_snap = state.refresh_tun_service_snapshot_async(true).await;
+            while !verified_snap.is_ready() && Instant::now() < wait_deadline {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                verified_snap = state.refresh_tun_service_snapshot_async(true).await;
+            }
+            if !verified_snap.is_ready() {
+                let detail = verified_snap
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| verified_snap.status.as_wire_str().to_string());
+                let msg = format!("后台提权服务已完成授权，但服务暂未进入就绪状态：{detail}");
+                state.log_app_event("error", "后台服务", &msg);
+                return Err(msg);
+            }
+        }
+
+        // Persist `cfg.tun.service_mode = true` under short config lock, then release before
+        // calling `set_tun_enabled_internal` (which acquires `config_transition_lock` itself).
+        {
+            let _cfg_guard = state.config_transition_lock.lock().await;
+            let mut cfg = state.clone_config();
+            if !cfg.tun.service_mode {
+                cfg.tun.service_mode = true;
+                config::save(&state.paths, &cfg)
+                    .map_err(|e| format!("保存后台提权服务模式配置失败：{e}"))?;
+                if let Ok(mut guard) = state.config.write() {
+                    *guard = Arc::new(cfg);
+                }
+            }
+        }
+
+        let mut tun_error: Option<String> = None;
+        if enable_tun {
+            if let Err(err) = set_tun_enabled_internal(&app, &state, true).await {
+                state.log_app_event(
+                    "warning",
+                    "虚拟网卡",
+                    &format!("后台提权服务已就绪，但立即开启虚拟网卡失败：{err}"),
+                );
+                tun_error = Some(err);
+            }
+        }
+
+        let final_snap = state.refresh_tun_service_snapshot_async(true).await;
+        let live = state.adapter.status().await;
+        state.update_cached_runtime(live);
+        let latest_cfg = state.snapshot_config();
+        sync_tray_and_window_side_effects(&app, &state, &latest_cfg);
+        let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&latest_cfg));
+        let runtime = build_runtime_info_dto(&state)?;
+        let tun_enabled_now = runtime.tun_enabled;
+        state.log_app_event(
+            "info",
+            "后台服务",
+            &format!(
+                "Windows 后台提权服务已就绪（版本：{}，虚拟网卡：{}）",
+                final_snap.service_version.as_deref().unwrap_or("未知"),
+                if tun_enabled_now { "已开启" } else { "未开启" }
+            ),
+        );
+
+        Ok(InstallTunServiceResultDto {
+            installed: true,
+            cancelled: false,
+            tun_enabled: tun_enabled_now,
+            tun_error,
+            service_status: TunServiceStatusDto::from(&final_snap),
+            runtime,
+        })
+    }
+}
+
+
+#[tauri::command]
+pub async fn uninstall_tun_service(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UninstallTunServiceResultDto, String> {
+    let Some(_op_guard) = AtomicBoolRefResetGuard::try_acquire(&state.tun_service_op_in_progress)
+    else {
+        return Err("后台提权服务操作正在进行中，请等待当前授权窗口完成后再试".to_string());
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = &app;
+        Err("Windows 后台提权服务仅支持 Windows 平台".to_string())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let current_snap = state.refresh_tun_service_snapshot_async(true).await;
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        let is_elevated = catcloud_core::platform::default_platform()
+            .capabilities()
+            .is_elevated;
+
+        // If the service is already absent from SCM, normalize local config flags idempotently.
+        let service_exe = if current_snap.status == TunServiceStatus::NotInstalled {
+            None
+        } else {
+            Some(
+                resolve_helper_service_binary(&state.paths, exe_dir.as_deref()).ok_or_else(
+                    || {
+                        let msg =
+                            "未找到后台提权服务卸载程序（catcloud-service.exe），请检查安装目录或服务目录"
+                                .to_string();
+                        state.log_app_event("error", "后台服务", &msg);
+                        msg
+                    },
+                )?,
+            )
+        };
+
+        let service_managed_running_before = state.adapter.has_managed_service_process()
+            || state.snapshot_runtime().managed_by_service;
+        let system_proxy_enabled_before = state.snapshot_config().system_proxy.enabled;
+
+        // Invoke UAC uninstall FIRST before touching running TUN/core or mutating `config.json`:
+        // if the user clicks Cancel on UAC, active connectivity and config stay 100% untouched.
+        // Once UAC is approved, `catcloud-service.exe --uninstall` gracefully stops the service
+        // and its managed core to release all file locks.
+        if let Some(svc_exe) = service_exe {
+            let svc_exe_clone = svc_exe.clone();
+            let uac_ok =
+                tokio::task::spawn_blocking(move || uninstall_tun_service_elevated(&svc_exe_clone))
+                    .await
+                    .map_err(|e| format!("后台提权服务卸载任务异常中止：{e}"))?
+                    .map_err(|e| {
+                        let msg = format!("卸载后台提权服务失败：{e}");
+                        state.log_app_event("error", "后台服务", &msg);
+                        msg
+                    })?;
+
+            if !uac_ok {
+                let final_snap = state.refresh_tun_service_snapshot_async(true).await;
+                let live = state.adapter.status().await;
+                state.update_cached_runtime(live);
+                let latest_cfg = state.snapshot_config();
+                sync_tray_and_window_side_effects(&app, &state, &latest_cfg);
+                let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&latest_cfg));
+                state.log_app_event("warning", "后台服务", "用户取消了后台提权服务卸载授权");
+                let runtime = build_runtime_info_dto(&state)?;
+                return Ok(UninstallTunServiceResultDto {
+                    uninstalled: false,
+                    cancelled: true,
+                    service_status: TunServiceStatusDto::from(&final_snap),
+                    runtime,
+                });
+            }
+
+            let wait_deadline = Instant::now() + Duration::from_millis(1500);
+            let mut verified_snap = state.refresh_tun_service_snapshot_async(true).await;
+            while verified_snap.status != TunServiceStatus::NotInstalled
+                && Instant::now() < wait_deadline
+            {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                verified_snap = state.refresh_tun_service_snapshot_async(true).await;
+            }
+        }
+
+        {
+            let _cfg_guard = state.config_transition_lock.lock().await;
+            let mut cfg = state.clone_config();
+            let mut changed = false;
+            if cfg.tun.service_mode {
+                cfg.tun.service_mode = false;
+                changed = true;
+            }
+            if !is_elevated && cfg.tun.enabled {
+                cfg.tun.enabled = false;
+                changed = true;
+            }
+            if changed {
+                config::save(&state.paths, &cfg)
+                    .map_err(|e| format!("保存后台提权服务卸载状态失败：{e}"))?;
+                if let Ok(mut guard) = state.config.write() {
+                    *guard = Arc::new(cfg);
+                }
+            }
+
+            // Reconcile local core runtime after the service has been uninstalled:
+            // clean stale runtime-controller metadata, and seamlessly resume a local unprivileged
+            // core if system proxy was enabled so the user does not lose proxy connectivity.
+            if service_managed_running_before || state.adapter.has_managed_service_process() {
+                catcloud_core::core_adapter::remove_runtime_controller_meta(
+                    &state.paths.runtime_dir,
+                );
+                let _ = stop_core_internal(&app, &state).await;
+                if system_proxy_enabled_before {
+                    if let Err(err) = start_core_locked(&app, &state).await {
+                        state.log_app_event(
+                            "warning",
+                            "后台服务",
+                            &format!("卸载后台服务后恢复本地系统代理核心失败：{err}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        let final_snap = state.refresh_tun_service_snapshot_async(true).await;
+        let live = state.adapter.status().await;
+        state.update_cached_runtime(live);
+        let latest_cfg = state.snapshot_config();
+        sync_tray_and_window_side_effects(&app, &state, &latest_cfg);
+        let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&latest_cfg));
+        state.log_app_event("info", "后台服务", "已卸载 Windows 后台提权服务并恢复普通用户模式");
+        let runtime = build_runtime_info_dto(&state)?;
+
+        Ok(UninstallTunServiceResultDto {
+            uninstalled: true,
+            cancelled: false,
+            service_status: TunServiceStatusDto::from(&final_snap),
+            runtime,
+        })
+    }
+}
+
+
+#[tauri::command]
 pub fn launch_uwp_loopback() -> Result<serde_json::Value, String> {
     #[cfg(target_os = "windows")]
     {
@@ -2107,23 +2498,90 @@ pub async fn hot_swap_core(
     }
     let sha256 = compute_file_sha256(&candidate).map_err(|e| e.to_string())?;
     let _cfg_guard = state.config_transition_lock.lock().await;
-    let mut cfg = state.clone_config();
+    let old_cfg = state.snapshot_config();
+    let was_sys_proxy_enabled = old_cfg.system_proxy.enabled;
+    let mut cfg = (*old_cfg).clone();
     cfg.core_runtime.custom_binary_path = Some(candidate.display().to_string());
     config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
     if let Ok(mut guard) = state.config.write() {
         *guard = Arc::new(cfg);
     }
+
+    // Force-refresh Windows helper service snapshot immediately so a stale service-side
+    // `mihomo.exe` reports `core_mismatch` before restarting the core (preventing a
+    // downgraded TUN failure from collaterally clearing an active OS system proxy).
+    let svc_snap = state.refresh_tun_service_snapshot_async(true).await;
+
     let version = if state.adapter.has_live_controller().await {
-        let rt = restart_core_locked(&app, &state).await?;
-        rt.core_version
+        let _lifecycle_guard = state.core_lifecycle_lock.lock().await;
+        stop_core_for_restart_locked(&state).await?;
+        match start_core_locked(&app, &state).await {
+            Ok(rt) => rt.core_version,
+            Err(err) => {
+                // Roll back `custom_binary_path` and attempt to recover the prior core so
+                // an active OS system proxy is preserved rather than collaterally disabled.
+                let _ = config::save(&state.paths, &old_cfg);
+                if let Ok(mut guard) = state.config.write() {
+                    *guard = Arc::clone(&old_cfg);
+                }
+                let _ = state.refresh_tun_service_snapshot_async(true).await;
+                if let Err(recover_err) = start_core_locked(&app, &state).await {
+                    let mut fallback_cfg = (*old_cfg).clone();
+                    let clear_tun = effective_tun_enabled(&state, &fallback_cfg);
+                    if fallback_cfg.system_proxy.enabled || clear_tun {
+                        fallback_cfg.system_proxy.enabled = false;
+                        if clear_tun {
+                            fallback_cfg.tun.enabled = false;
+                        }
+                        if let Ok(mut guard) = state.config.write() {
+                            *guard = Arc::new(fallback_cfg.clone());
+                        }
+                        let _ =
+                            clear_system_proxy_if_owned_with_hint(&state, was_sys_proxy_enabled);
+                        let _ = config::save(&state.paths, &fallback_cfg);
+                    }
+                    sync_tray_and_window_side_effects(&app, &state, &fallback_cfg);
+                    let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&fallback_cfg));
+                    state.log_app_event(
+                        "error",
+                        "核心",
+                        &format!(
+                            "切换代理核心失败（{err}），回滚旧内核也未成功（{recover_err}），已自动复位代理开关以保护网络"
+                        ),
+                    );
+                } else {
+                    sync_tray_and_window_side_effects(&app, &state, &old_cfg);
+                    let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&old_cfg));
+                    state.log_app_event(
+                        "warning",
+                        "核心",
+                        &format!("切换新代理核心失败，已自动回滚至原内核并保留系统代理：{err}"),
+                    );
+                }
+                return Err(err);
+            }
+        }
     } else {
+        let latest = state.snapshot_config();
+        sync_tray_and_window_side_effects(&app, &state, &latest);
         "已配置".to_string()
     };
+
+    if svc_snap.status.as_wire_str() == "core_mismatch" {
+        state.log_app_event(
+            "warning",
+            "后台服务",
+            "已切换代理核心文件，后台提权服务托管的旧内核待同步（core_mismatch）；请在设置中一键同步服务内核以恢复免提权虚拟网卡",
+        );
+    }
+    let latest_cfg = state.snapshot_config();
+    let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&latest_cfg));
     Ok(serde_json::json!({
         "ok": true,
         "version": version,
         "sha256": sha256,
         "binary_path": candidate.display().to_string(),
+        "tun_service_status": svc_snap.status.as_wire_str(),
         "message": "代理核心文件已更新"
     }))
 }

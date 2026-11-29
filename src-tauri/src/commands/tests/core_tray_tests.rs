@@ -1915,3 +1915,286 @@ fn stage27_reload_req_ttl_and_power_on_tun_degraded_default() {
     drop(state);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn stage29_legacy_runtime_dto_json_deserializes_with_tun_service_defaults() {
+    let tmp = std::env::temp_dir().join(format!(
+        "catcloud_s29_legacy_dto_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let paths = AppPaths::from_data_dir(tmp.clone(), true).unwrap();
+    let storage = Storage::open_in_memory().unwrap();
+    let state = AppState::new(
+        paths,
+        AppConfig::default(),
+        storage,
+        Arc::new(JobGuard::new().unwrap()),
+    );
+
+    let dto = build_runtime_info_dto(&state).expect("build runtime dto");
+    let mut val = serde_json::to_value(&dto).expect("serialize runtime dto");
+    let obj = val.as_object_mut().expect("runtime dto JSON object");
+    for field in [
+        "tun_privilege_source",
+        "tun_service_status",
+        "tun_service_available",
+        "tun_service_version",
+    ] {
+        assert!(obj.contains_key(field), "missing serialized field `{field}`");
+        obj.remove(field);
+    }
+
+    let roundtrip: CoreRuntimeInfoDto =
+        serde_json::from_value(val).expect("legacy runtime JSON without Stage 29 fields must deserialize");
+    assert_eq!(roundtrip.tun_privilege_source, "");
+    assert_eq!(roundtrip.tun_service_status, "");
+    assert!(!roundtrip.tun_service_available);
+    assert_eq!(roundtrip.tun_service_version, None);
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn stage29_tun_service_dtos_serialize_expected_contract_and_map_snapshots() {
+    let running_snap = TunServiceSnapshot {
+        status: TunServiceStatus::Running,
+        service_available: true,
+        service_binary_path: Some(PathBuf::from("catcloud-service.exe")),
+        service_version: Some("0.1.6".to_string()),
+        protocol_version: Some(1),
+        mihomo_version: Some("v1.19.34".to_string()),
+        mihomo_sha256: Some("abc123".to_string()),
+        running_core_pid: Some(4321),
+        detail: None,
+    };
+    let status_dto = TunServiceStatusDto::from(&running_snap);
+    assert_eq!(status_dto.status, "running");
+    assert!(status_dto.service_available);
+    assert_eq!(status_dto.service_version.as_deref(), Some("0.1.6"));
+    assert_eq!(status_dto.mihomo_version.as_deref(), Some("v1.19.34"));
+    assert_eq!(status_dto.running_core_pid, Some(4321));
+    assert_eq!(status_dto.detail, None);
+
+    let status_json = serde_json::to_value(&status_dto).expect("serialize TunServiceStatusDto");
+    let status_obj = status_json.as_object().expect("status JSON object");
+    assert_eq!(status_obj.len(), 6);
+    assert_eq!(status_obj["status"], "running");
+    assert_eq!(status_obj["service_available"], true);
+    assert_eq!(status_obj["service_version"], "0.1.6");
+    assert_eq!(status_obj["mihomo_version"], "v1.19.34");
+    assert_eq!(status_obj["running_core_pid"], 4321);
+    assert!(status_obj["detail"].is_null());
+
+    // Error status without explicit detail propagates the enum's message cleanly.
+    let err_snap = TunServiceSnapshot {
+        status: TunServiceStatus::Error("pipe timeout".to_string()),
+        service_available: true,
+        service_binary_path: None,
+        service_version: None,
+        protocol_version: None,
+        mihomo_version: None,
+        mihomo_sha256: None,
+        running_core_pid: None,
+        detail: None,
+    };
+    let err_dto = TunServiceStatusDto::from(&err_snap);
+    assert_eq!(err_dto.status, "error");
+    assert_eq!(err_dto.detail.as_deref(), Some("pipe timeout"));
+
+    for (variant, expected_wire) in [
+        (TunServiceStatus::Unsupported, "unsupported"),
+        (TunServiceStatus::NotInstalled, "not_installed"),
+        (TunServiceStatus::Stopped, "stopped"),
+        (TunServiceStatus::CoreMismatch, "core_mismatch"),
+        (TunServiceStatus::ServiceOutdated, "service_outdated"),
+        (TunServiceStatus::AuthUnavailable, "auth_unavailable"),
+    ] {
+        let snap = TunServiceSnapshot {
+            status: variant,
+            ..TunServiceSnapshot::unsupported()
+        };
+        assert_eq!(TunServiceStatusDto::from(&snap).status, expected_wire);
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "catcloud_s29_dto_contract_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let paths = AppPaths::from_data_dir(tmp.clone(), true).unwrap();
+    let storage = Storage::open_in_memory().unwrap();
+    let state = AppState::new(
+        paths,
+        AppConfig::default(),
+        storage,
+        Arc::new(JobGuard::new().unwrap()),
+    );
+    let runtime = build_runtime_info_dto(&state).expect("build runtime dto");
+
+    let install_res = InstallTunServiceResultDto {
+        installed: true,
+        cancelled: false,
+        tun_enabled: false,
+        tun_error: Some("暂无可用节点".to_string()),
+        service_status: status_dto.clone(),
+        runtime: runtime.clone(),
+    };
+    let install_json =
+        serde_json::to_value(&install_res).expect("serialize InstallTunServiceResultDto");
+    let install_obj = install_json.as_object().expect("install JSON object");
+    assert_eq!(install_obj.len(), 6);
+    assert_eq!(install_obj["installed"], true);
+    assert_eq!(install_obj["cancelled"], false);
+    assert_eq!(install_obj["tun_enabled"], false);
+    assert_eq!(install_obj["tun_error"], "暂无可用节点");
+    assert_eq!(install_obj["service_status"]["status"], "running");
+    assert!(install_obj["runtime"].is_object());
+    let install_rt: InstallTunServiceResultDto =
+        serde_json::from_value(install_json).expect("roundtrip InstallTunServiceResultDto");
+    assert!(install_rt.installed);
+    assert!(!install_rt.cancelled);
+
+    let uninstall_res = UninstallTunServiceResultDto {
+        uninstalled: true,
+        cancelled: false,
+        service_status: TunServiceStatusDto::from(&TunServiceSnapshot::unsupported()),
+        runtime,
+    };
+    let uninstall_json =
+        serde_json::to_value(&uninstall_res).expect("serialize UninstallTunServiceResultDto");
+    let uninstall_obj = uninstall_json.as_object().expect("uninstall JSON object");
+    assert_eq!(uninstall_obj.len(), 4);
+    assert_eq!(uninstall_obj["uninstalled"], true);
+    assert_eq!(uninstall_obj["cancelled"], false);
+    assert_eq!(uninstall_obj["service_status"]["status"], "unsupported");
+    assert!(uninstall_obj["runtime"].is_object());
+    let uninstall_rt: UninstallTunServiceResultDto =
+        serde_json::from_value(uninstall_json).expect("roundtrip UninstallTunServiceResultDto");
+    assert!(uninstall_rt.uninstalled);
+    assert!(!uninstall_rt.cancelled);
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn stage29_tun_service_op_reentrancy_guard_resets_on_drop_and_panic() {
+    let flag = AtomicBool::new(false);
+    {
+        let first = AtomicBoolRefResetGuard::try_acquire(&flag);
+        assert!(first.is_some());
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(
+            AtomicBoolRefResetGuard::try_acquire(&flag).is_none(),
+            "concurrent acquisition must be rejected while guard is held"
+        );
+    }
+    assert!(
+        !flag.load(Ordering::SeqCst),
+        "flag must reset to false after normal guard drop"
+    );
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = AtomicBoolRefResetGuard::try_acquire(&flag)
+            .expect("re-acquisition after release must succeed");
+        assert!(flag.load(Ordering::SeqCst));
+        panic!("simulated panic while UAC operation guard is held");
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        !flag.load(Ordering::SeqCst),
+        "flag must reset to false even when guarded scope panics"
+    );
+    assert!(AtomicBoolRefResetGuard::try_acquire(&flag).is_some());
+}
+
+#[test]
+fn stage29_service_snapshot_ttl_cache_and_anti_false_green_runtime_projection() {
+    let tmp = std::env::temp_dir().join(format!(
+        "catcloud_s29_false_green_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let paths = AppPaths::from_data_dir(tmp.clone(), true).unwrap();
+    let storage = Storage::open_in_memory().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.tun.enabled = true;
+    cfg.system_proxy.enabled = false;
+    let state = AppState::new(
+        paths,
+        cfg,
+        storage,
+        Arc::new(JobGuard::new().unwrap()),
+    );
+
+    // 1. Fresh cached snapshot within 2s TTL is returned without probing; expired entry returns None.
+    let running_snap = TunServiceSnapshot {
+        status: TunServiceStatus::Running,
+        service_available: true,
+        service_binary_path: Some(PathBuf::from("catcloud-service.exe")),
+        service_version: Some("0.1.6".to_string()),
+        protocol_version: Some(1),
+        mihomo_version: Some("v1.19.34".to_string()),
+        mihomo_sha256: Some("deadbeef".to_string()),
+        running_core_pid: Some(9988),
+        detail: None,
+    };
+    state.store_tun_service_snapshot(running_snap.clone());
+    assert_eq!(
+        state.fresh_cached_tun_service_snapshot().as_ref(),
+        Some(&running_snap)
+    );
+
+    // 2. Service-managed core with `tun_active_in_core == false` must NEVER display a false green TUN.
+    state.update_cached_runtime(CoreRuntimeStatus {
+        running: true,
+        managed_by_service: true,
+        tun_active_in_core: false,
+        ..CoreRuntimeStatus::default()
+    });
+    let dto_inactive = build_runtime_info_dto(&state).expect("build dto with inactive tun");
+    assert!(
+        !dto_inactive.tun_enabled,
+        "service-managed core with tun_active_in_core=false must not report tun_enabled=true"
+    );
+    assert_eq!(dto_inactive.tun_service_status, "running");
+    assert!(dto_inactive.tun_service_available);
+    assert_eq!(dto_inactive.tun_service_version.as_deref(), Some("0.1.6"));
+
+    // 3. Service-managed core with `tun_active_in_core == true` reports green on Windows (and elevated).
+    state.update_cached_runtime(CoreRuntimeStatus {
+        running: true,
+        managed_by_service: true,
+        tun_active_in_core: true,
+        ..CoreRuntimeStatus::default()
+    });
+    let dto_active = build_runtime_info_dto(&state).expect("build dto with active tun");
+    #[cfg(target_os = "windows")]
+    {
+        assert!(dto_active.tun_admin_ready);
+        assert!(dto_active.tun_enabled);
+        if !default_platform().capabilities().is_elevated {
+            assert_eq!(
+                dto_active.tun_privilege_source,
+                TunPrivilegeSource::Service.as_wire_str()
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = dto_active;
+    }
+
+    // 4. Expired cache (> 2s) yields `None` from `fresh_cached_tun_service_snapshot`.
+    if let Ok(mut guard) = state.tun_service_snapshot_cache.lock() {
+        *guard = Some((
+            running_snap,
+            Instant::now()
+                .checked_sub(Duration::from_secs(5))
+                .unwrap_or_else(Instant::now),
+        ));
+    }
+    assert!(state.fresh_cached_tun_service_snapshot().is_none());
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

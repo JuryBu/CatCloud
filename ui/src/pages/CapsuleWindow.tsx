@@ -44,6 +44,11 @@ import {
   type PreAccelSummary,
   resolvePreAccelSummary,
 } from "../utils/preaccelStatus";
+import {
+  isWinServiceModeSupported,
+  resolveTunNeedsAuthHover,
+  resolveTunNeedsAuthLabel,
+} from "../utils/tunServiceDisplay";
 
 type ResizeDirection =
   | "East"
@@ -2002,10 +2007,25 @@ export function CapsuleWindow() {
     placement: "row1",
   };
 
+  const capsulePlatformOs = resolvePlatformOs(runtime.os_label);
+  const capsuleWinServiceSupported = isWinServiceModeSupported(
+    capsulePlatformOs,
+    runtime.tun_service_available,
+    runtime.tun_service_status
+  );
   const tunHint: CapsuleHoverHint = runtime.tun_needs_elevation
     ? {
-        title: dict.home.tunNeedsAdminHover,
-        desc: isZh ? "请打开主窗口一键提权生效" : "Open main window to elevate & enable",
+        title: resolveTunNeedsAuthHover(
+          dict,
+          capsulePlatformOs,
+          runtime.tun_service_available,
+          runtime.tun_service_status
+        ),
+        desc: capsuleWinServiceSupported
+          ? dict.tunService.capsuleActionHint
+          : isZh
+            ? "请打开主窗口一键提权生效"
+            : "Open main window to elevate & enable",
         placement: "row1",
       }
     : {
@@ -2664,9 +2684,13 @@ export function CapsuleWindow() {
           {runtime.tun_enabled
             ? dict.common.on
             : runtime.tun_needs_elevation
-              ? isZh
-                ? "未生效（需管理员）"
-                : "Needs admin"
+              ? resolveTunNeedsAuthLabel(
+                  dict,
+                  capsulePlatformOs,
+                  runtime.tun_service_available,
+                  runtime.tun_service_status,
+                  false
+                )
               : dict.common.off}{" "}
           ·{" "}
           {dict.home.preaccel}:{" "}

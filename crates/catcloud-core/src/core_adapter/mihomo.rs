@@ -1,3 +1,8 @@
+use crate::core_adapter::helper_service::{
+    ReloadCoreRpcParams, StartCoreRpcParams, StopCoreRpcParams, helper_paths_match,
+    is_helper_service_ready_fast, rpc_get_stderr_tail, rpc_reload_core, rpc_start_core, rpc_status,
+    rpc_status_sync, rpc_stop_core,
+};
 use crate::core_adapter::port_guard::PortShiftNotice;
 use crate::core_adapter::stream_client::{MihomoStreamClient, RawConnectionsResponse};
 use crate::core_adapter::{
@@ -14,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -62,6 +68,8 @@ pub struct RuntimeControllerMeta {
     pub process_start_time_unix: Option<u64>,
     #[serde(default)]
     pub binary_path: Option<String>,
+    #[serde(default)]
+    pub managed_by_service: bool,
     pub updated_at: String,
 }
 
@@ -76,6 +84,7 @@ impl std::fmt::Debug for RuntimeControllerMeta {
             .field("dns_port", &self.dns_port)
             .field("process_start_time_unix", &self.process_start_time_unix)
             .field("binary_path", &self.binary_path)
+            .field("managed_by_service", &self.managed_by_service)
             .field("updated_at", &self.updated_at)
             .finish()
     }
@@ -108,6 +117,7 @@ pub struct ResolvedControllerEndpoint {
     pub pid: Option<u32>,
     pub process_start_time_unix: Option<u64>,
     pub binary_path: Option<String>,
+    pub managed_by_service: bool,
     pub source: ControllerEndpointSource,
 }
 
@@ -126,6 +136,20 @@ impl ResolvedControllerEndpoint {
                 | ControllerEndpointSource::DefaultConfigUnauthenticated => false,
             }
     }
+
+    /// Returns `true` if a local listener owned by `owner_pid` (with optional OS creation
+    /// timestamp) belongs to the live managed core represented by this endpoint.
+    ///
+    /// When `self.managed_by_service == true`, the endpoint PID has already been authoritatively
+    /// verified via `CatCloudHelperService`, so Medium IL callers will not fail closed when
+    /// `OpenProcess(LocalSystem)` yields `owner_start_time_unix == None`.
+    pub fn is_listener_owned_by_core(
+        &self,
+        owner_pid: u32,
+        owner_start_time_unix: Option<u64>,
+    ) -> bool {
+        is_listener_owned_by_resolved_core(self, owner_pid, owner_start_time_unix)
+    }
 }
 
 impl std::fmt::Debug for ResolvedControllerEndpoint {
@@ -139,6 +163,7 @@ impl std::fmt::Debug for ResolvedControllerEndpoint {
             .field("pid", &self.pid)
             .field("process_start_time_unix", &self.process_start_time_unix)
             .field("binary_path", &self.binary_path)
+            .field("managed_by_service", &self.managed_by_service)
             .field("source", &self.source)
             .finish()
     }
@@ -147,6 +172,40 @@ impl std::fmt::Debug for ResolvedControllerEndpoint {
 /// Free-function helper delegating to [`ResolvedControllerEndpoint::is_trusted_loopback_secret_endpoint`].
 pub fn is_trusted_loopback_secret_endpoint(endpoint: &ResolvedControllerEndpoint) -> bool {
     endpoint.is_trusted_loopback_secret_endpoint()
+}
+
+/// Check whether a local listening socket owned by `owner_pid` (with optional OS start time)
+/// belongs to the live core represented by `endpoint`.
+///
+/// For helper-service-managed cores (`endpoint.managed_by_service == true`), Medium IL callers
+/// cannot open `LocalSystem` processes to read `owner_start_time_unix`; because `endpoint.pid`
+/// was already verified through the authenticated `CatCloudHelperService` `Status` RPC, matching
+/// the exact PID is accepted (while still enforcing start-time equality whenever both timestamps
+/// are readable).
+pub fn is_listener_owned_by_resolved_core(
+    endpoint: &ResolvedControllerEndpoint,
+    owner_pid: u32,
+    owner_start_time_unix: Option<u64>,
+) -> bool {
+    let Some(expected_pid) = endpoint.pid else {
+        return false;
+    };
+    if expected_pid == 0 || owner_pid != expected_pid {
+        return false;
+    }
+    if endpoint.managed_by_service {
+        if let (Some(exp_ts), Some(obs_ts)) =
+            (endpoint.process_start_time_unix, owner_start_time_unix)
+        {
+            return obs_ts.abs_diff(exp_ts) <= PID_START_TIME_TOLERANCE_SECS;
+        }
+        return true;
+    }
+    match (endpoint.process_start_time_unix, owner_start_time_unix) {
+        (Some(exp_ts), Some(obs_ts)) => obs_ts.abs_diff(exp_ts) <= PID_START_TIME_TOLERANCE_SECS,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
 }
 
 /// Live runtime configuration snapshot queried from Mihomo's `GET /configs` REST endpoint.
@@ -355,6 +414,7 @@ fn write_restricted_atomic_file(target: &Path, bytes: &[u8]) -> std::io::Result<
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_runtime_controller_meta(
     working_dir: &Path,
     host: &str,
@@ -365,6 +425,33 @@ fn write_runtime_controller_meta(
     dns_port: Option<u16>,
     binary_path: Option<&Path>,
 ) {
+    write_runtime_controller_meta_detailed(
+        working_dir,
+        host,
+        port,
+        secret,
+        pid,
+        mixed_port,
+        dns_port,
+        binary_path,
+        None,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_runtime_controller_meta_detailed(
+    working_dir: &Path,
+    host: &str,
+    port: u16,
+    secret: &str,
+    pid: Option<u32>,
+    mixed_port: Option<u16>,
+    dns_port: Option<u16>,
+    binary_path: Option<&Path>,
+    explicit_start_time_unix: Option<u64>,
+    managed_by_service: bool,
+) {
     let Some(norm_host) = normalize_loopback_controller_host(host) else {
         return;
     };
@@ -374,7 +461,12 @@ fn write_runtime_controller_meta(
     if port == 0 {
         return;
     }
-    let process_start_time_unix = pid.and_then(crate::platform::get_process_start_time_unix);
+    let process_start_time_unix = if managed_by_service {
+        explicit_start_time_unix
+    } else {
+        explicit_start_time_unix
+            .or_else(|| pid.and_then(crate::platform::get_process_start_time_unix))
+    };
     let binary_path_str = binary_path
         .map(|p| p.to_string_lossy().trim().to_string())
         .filter(|s| !s.is_empty());
@@ -387,6 +479,7 @@ fn write_runtime_controller_meta(
         dns_port: dns_port.filter(|&p| p > 0),
         process_start_time_unix,
         binary_path: binary_path_str,
+        managed_by_service,
         updated_at: Utc::now().to_rfc3339(),
     };
     let Ok(bytes) = serde_json::to_vec(&meta) else {
@@ -398,6 +491,10 @@ fn write_runtime_controller_meta(
 
 /// Read and verify live `data/run/runtime-controller.json`, ensuring loopback host, valid secret,
 /// live managed PID, and matching OS process start time (<= 2s tolerance against PID reuse).
+///
+/// When `meta.managed_by_service == true`, performs authoritative cross-IL verification via
+/// `CatCloudHelperService` (`Status` RPC, 500ms timeout) instead of `OpenProcess`/`sysinfo`,
+/// matching both `pid` and normalized `working_dir`.
 pub fn read_live_runtime_controller_meta(paths: &AppPaths) -> Option<RuntimeControllerMeta> {
     let meta_path = paths.runtime_dir.join(RUNTIME_CONTROLLER_META_FILENAME);
     let raw = std::fs::read_to_string(&meta_path).ok()?;
@@ -408,7 +505,26 @@ pub fn read_live_runtime_controller_meta(paths: &AppPaths) -> Option<RuntimeCont
     }
     let clean_secret = sanitize_runtime_secret(&meta.secret)?;
     let pid = meta.pid?;
-    if !is_runtime_controller_meta_pid_live(pid, meta.process_start_time_unix) {
+    if meta.managed_by_service {
+        let svc_status = rpc_status_sync(Duration::from_millis(500)).ok()?;
+        if !svc_status.ok || !svc_status.is_running() || svc_status.pid != Some(pid) {
+            return None;
+        }
+        let svc_working_dir = svc_status.working_dir.as_deref()?;
+        if !helper_paths_match(Path::new(svc_working_dir), &paths.runtime_dir) {
+            return None;
+        }
+        if let (Some(expected_ts), Some(actual_ts)) = (
+            meta.process_start_time_unix,
+            svc_status.process_start_time_unix,
+        ) {
+            if actual_ts.abs_diff(expected_ts) > PID_START_TIME_TOLERANCE_SECS {
+                return None;
+            }
+        } else if meta.process_start_time_unix.is_none() {
+            meta.process_start_time_unix = svc_status.process_start_time_unix;
+        }
+    } else if !is_runtime_controller_meta_pid_live(pid, meta.process_start_time_unix) {
         return None;
     }
     meta.host = norm_host.to_string();
@@ -535,6 +651,7 @@ fn read_controller_endpoint_from_runtime_yaml(
         pid: None,
         process_start_time_unix: None,
         binary_path: None,
+        managed_by_service: false,
         source: ControllerEndpointSource::RuntimeYamlFallback,
     })
 }
@@ -569,6 +686,7 @@ pub fn resolve_effective_controller_endpoint_info(
             pid: meta.pid,
             process_start_time_unix: meta.process_start_time_unix,
             binary_path: meta.binary_path,
+            managed_by_service: meta.managed_by_service,
             source: ControllerEndpointSource::LiveRuntimeMeta,
         };
     }
@@ -587,6 +705,7 @@ pub fn resolve_effective_controller_endpoint_info(
             pid: None,
             process_start_time_unix: None,
             binary_path: None,
+            managed_by_service: false,
             source: ControllerEndpointSource::ExplicitConfigSecret,
         };
     }
@@ -605,6 +724,7 @@ pub fn resolve_effective_controller_endpoint_info(
         pid: None,
         process_start_time_unix: None,
         binary_path: None,
+        managed_by_service: false,
         source: ControllerEndpointSource::DefaultConfigUnauthenticated,
     }
 }
@@ -626,9 +746,77 @@ pub fn generate_controller_secret() -> String {
 }
 
 #[derive(Debug)]
+enum ManagedCoreProcess {
+    Local(Child),
+    Service {
+        pid: u32,
+        process_start_time_unix: Option<u64>,
+        working_dir: PathBuf,
+        config_path: PathBuf,
+    },
+}
+
+/// Minimum-privilege routing rule (A-P0-4):
+/// Only route to `CatCloudHelperService` on Windows when TUN is explicitly requested,
+/// the current process is NOT elevated, and the helper service is running and verified ready.
+/// Pure System Proxy mode (`!req.config.tun.enabled`) NEVER runs under `LocalSystem`.
+fn should_use_helper_service(req: &CoreStartRequest) -> bool {
+    cfg!(target_os = "windows")
+        && req.config.tun.enabled
+        && !crate::platform::default_platform().capabilities().is_elevated
+        && is_helper_service_ready_fast(Some(&req.binary_path))
+}
+
+fn read_yaml_tun_enabled_flag(config_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return false;
+    };
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Ok(mut doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
+        return false;
+    };
+    let _ = doc.apply_merge();
+    doc.get("tun")
+        .and_then(|t| t.get("enable"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
+
+fn compact_stderr_text(raw: &str, max_bytes: usize) -> String {
+    let trimmed = if raw.len() > max_bytes {
+        let mut start = raw.len() - max_bytes;
+        while start < raw.len() && !raw.is_char_boundary(start) {
+            start += 1;
+        }
+        &raw[start..]
+    } else {
+        raw
+    };
+    trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+async fn fetch_and_persist_service_stderr_tail(stderr_log_path: &Path) -> String {
+    let Ok(resp) = rpc_get_stderr_tail().await else {
+        return String::new();
+    };
+    let Some(tail_raw) = resp.stderr_tail.filter(|s| !s.trim().is_empty()) else {
+        return String::new();
+    };
+    // Write captured stderr under the current user's own privilege (never by LocalSystem).
+    let _ = std::fs::write(stderr_log_path, tail_raw.as_bytes());
+    compact_stderr_text(&tail_raw, MAX_STARTUP_STDERR_TAIL_BYTES)
+}
+
+#[derive(Debug)]
 struct MihomoRuntimeState {
-    child: Option<Child>,
+    managed_process: Option<ManagedCoreProcess>,
     pid: Option<u32>,
+    process_start_time_unix: Option<u64>,
     binary_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
     working_dir: Option<PathBuf>,
@@ -650,13 +838,17 @@ struct MihomoRuntimeState {
     last_reload_level: Option<ReloadLevel>,
     last_error: Option<String>,
     external_endpoint_configured: bool,
+    external_managed_by_service: bool,
+    detach_on_drop: bool,
+    tun_active_in_core: bool,
 }
 
 impl Default for MihomoRuntimeState {
     fn default() -> Self {
         Self {
-            child: None,
+            managed_process: None,
             pid: None,
+            process_start_time_unix: None,
             binary_path: None,
             config_path: None,
             working_dir: None,
@@ -678,12 +870,28 @@ impl Default for MihomoRuntimeState {
             last_reload_level: None,
             last_error: None,
             external_endpoint_configured: false,
+            external_managed_by_service: false,
+            detach_on_drop: false,
+            tun_active_in_core: false,
         }
     }
 }
 
 impl Drop for MihomoRuntimeState {
     fn drop(&mut self) {
+        if self.detach_on_drop {
+            return;
+        }
+        if let Some(ManagedCoreProcess::Service {
+            pid,
+            working_dir,
+            config_path: _,
+            process_start_time_unix: _,
+        }) = self.managed_process.take()
+        {
+            remove_runtime_controller_meta_if_pid_matches(&working_dir, pid);
+            return;
+        }
         let (Some(owned_pid), Some(working_dir)) = (self.pid, self.working_dir.as_deref()) else {
             return;
         };
@@ -691,14 +899,16 @@ impl Drop for MihomoRuntimeState {
     }
 }
 
-/// Production Mihomo core adapter managing subprocess lifecycle via `JobGuard`
-/// and authenticated `.no_proxy()` REST controller communication.
+/// Production Mihomo core adapter managing dual backends (local `JobGuard` child subprocess or
+/// Windows `CatCloudHelperService` TUN helper) and authenticated `.no_proxy()` REST communication.
 #[derive(Debug, Clone)]
 pub struct MihomoAdapter {
     job_guard: Arc<JobGuard>,
     http: reqwest::Client,
     state: Arc<Mutex<MihomoRuntimeState>>,
     op_lock: Arc<Mutex<()>>,
+    managed_service_process_flag: Arc<AtomicBool>,
+    external_service_managed_flag: Arc<AtomicBool>,
 }
 
 impl MihomoAdapter {
@@ -710,6 +920,8 @@ impl MihomoAdapter {
             http,
             state: Arc::new(Mutex::new(MihomoRuntimeState::default())),
             op_lock: Arc::new(Mutex::new(())),
+            managed_service_process_flag: Arc::new(AtomicBool::new(false)),
+            external_service_managed_flag: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -732,7 +944,56 @@ impl MihomoAdapter {
             http,
             state: Arc::new(Mutex::new(state)),
             op_lock: Arc::new(Mutex::new(())),
+            managed_service_process_flag: Arc::new(AtomicBool::new(false)),
+            external_service_managed_flag: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Create an adapter pre-bound to an external helper-service-managed core endpoint
+    /// (used by headless CLI `config reload` when the desktop UI is offline while a persistent
+    /// helper-service TUN core is running).
+    pub fn with_external_service_controller(
+        job_guard: Arc<JobGuard>,
+        host: impl Into<String>,
+        port: u16,
+        secret: impl Into<String>,
+        pid: Option<u32>,
+        process_start_time_unix: Option<u64>,
+        working_dir: PathBuf,
+        detach_on_drop: bool,
+    ) -> CatResult<Self> {
+        let http = build_controller_http_client()?;
+        let mut state = MihomoRuntimeState::default();
+        state.controller_host = host.into();
+        state.controller_port = port;
+        state.controller_secret = secret.into();
+        state.pid = pid;
+        state.process_start_time_unix = process_start_time_unix;
+        state.working_dir = Some(working_dir);
+        state.external_endpoint_configured = true;
+        state.external_managed_by_service = true;
+        state.detach_on_drop = detach_on_drop;
+        Ok(Self {
+            job_guard,
+            http,
+            state: Arc::new(Mutex::new(state)),
+            op_lock: Arc::new(Mutex::new(())),
+            managed_service_process_flag: Arc::new(AtomicBool::new(false)),
+            external_service_managed_flag: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    /// Lock-free query returning `true` when this adapter actively owns a core process started
+    /// through `CatCloudHelperService` (used by bounded exit cleanup to avoid redundant PATCHes).
+    pub fn has_managed_service_process(&self) -> bool {
+        self.managed_service_process_flag.load(Ordering::Acquire)
+    }
+
+    /// Lock-free query returning `true` when the active core is managed by `CatCloudHelperService`
+    /// (either started directly by this adapter or attached as an external service-managed endpoint).
+    pub fn is_managed_by_service(&self) -> bool {
+        self.managed_service_process_flag.load(Ordering::Acquire)
+            || self.external_service_managed_flag.load(Ordering::Acquire)
     }
 
     /// Snapshot the current controller secret used for Bearer authentication.
@@ -747,27 +1008,83 @@ impl MihomoAdapter {
         guard.active_selections.clone()
     }
 
-    /// Return whether either a managed child is alive or an external controller endpoint is bound.
+    /// Return whether a managed local/service core is alive or an external controller is bound.
     pub async fn has_live_controller(&self) -> bool {
-        let mut stale_working_dir: Option<PathBuf> = None;
-        let alive = {
+        enum ProbeAction {
+            Alive,
+            Dead { stale_dir: Option<PathBuf> },
+            CheckService { pid: u32, working_dir: PathBuf },
+        }
+
+        let action = {
             let mut guard = self.state.lock().await;
-            if let Some(child) = guard.child.as_mut() {
-                match child.try_wait() {
-                    Ok(None) => return true,
+            match guard.managed_process.as_mut() {
+                Some(ManagedCoreProcess::Local(child)) => match child.try_wait() {
+                    Ok(None) => ProbeAction::Alive,
                     Ok(Some(_)) | Err(_) => {
-                        guard.child = None;
+                        guard.managed_process = None;
                         guard.pid = None;
-                        stale_working_dir = guard.working_dir.clone();
+                        guard.process_start_time_unix = None;
+                        guard.tun_active_in_core = false;
+                        ProbeAction::Dead {
+                            stale_dir: guard.working_dir.clone(),
+                        }
+                    }
+                },
+                Some(ManagedCoreProcess::Service {
+                    pid, working_dir, ..
+                }) => ProbeAction::CheckService {
+                    pid: *pid,
+                    working_dir: working_dir.clone(),
+                },
+                None => {
+                    if guard.external_endpoint_configured {
+                        ProbeAction::Alive
+                    } else {
+                        ProbeAction::Dead { stale_dir: None }
                     }
                 }
             }
-            guard.external_endpoint_configured
         };
-        if let Some(dir) = stale_working_dir.as_deref() {
-            remove_runtime_controller_meta(dir);
+
+        match action {
+            ProbeAction::Alive => true,
+            ProbeAction::Dead { stale_dir } => {
+                if let Some(dir) = stale_dir.as_deref() {
+                    remove_runtime_controller_meta(dir);
+                }
+                false
+            }
+            ProbeAction::CheckService { pid, working_dir } => {
+                match rpc_status(Duration::from_millis(400)).await {
+                    Ok(resp) if resp.ok && resp.is_running() && resp.pid == Some(pid) => true,
+                    Ok(resp) if resp.ok => {
+                        let mut should_clean_meta = false;
+                        {
+                            let mut guard = self.state.lock().await;
+                            if matches!(
+                                guard.managed_process,
+                                Some(ManagedCoreProcess::Service { pid: cur, .. }) if cur == pid
+                            ) {
+                                guard.managed_process = None;
+                                guard.pid = None;
+                                guard.process_start_time_unix = None;
+                                guard.started_instant = None;
+                                guard.tun_active_in_core = false;
+                                self.managed_service_process_flag
+                                    .store(false, Ordering::Release);
+                                should_clean_meta = true;
+                            }
+                        }
+                        if should_clean_meta {
+                            remove_runtime_controller_meta_if_pid_matches(&working_dir, pid);
+                        }
+                        false
+                    }
+                    _ => false,
+                }
+            }
         }
-        alive
     }
 
     /// Build a matching `MihomoStreamClient` targeting the active controller endpoint and secret.
@@ -780,8 +1097,9 @@ impl MihomoAdapter {
         )
     }
 
-    /// Launch (or restart) the managed Mihomo subprocess with adaptive `GOMEMLIMIT` + `GOGC`,
-    /// immediately assign it to `JobGuard` for zero-zombie cleanup, wait for controller readiness,
+    /// Launch (or restart) the managed Mihomo core via either `CatCloudHelperService` (Windows
+    /// non-elevated TUN mode when service is verified ready) or local `JobGuard` subprocess,
+    /// wait for controller readiness, record accurate `tun_active_in_core` & `runtime-controller.json`,
     /// and replay persisted `select` group choices.
     pub async fn start_with_request(&self, req: CoreStartRequest) -> CatResult<CoreRuntimeStatus> {
         let _op_guard = self.op_lock.lock().await;
@@ -800,69 +1118,171 @@ impl MihomoAdapter {
         }
         std::fs::create_dir_all(&req.working_dir)?;
 
-        // Ensure any previous child process and stale runtime metadata are cleanly cleared
+        // Ensure any previous managed process and stale runtime metadata are cleanly cleared
         // before spawning a new core instance.
         self.stop_process_unlocked().await?;
         remove_runtime_controller_meta(&req.working_dir);
 
         let gomemlimit = req.config.resolve_gomemlimit(req.node_count, req.rule_count);
-        let gogc = req.config.core_runtime.gogc.to_string();
+        let gomemlimit_mib =
+            u64::from(req.config.core_runtime.memory_tier.resolve_mib(req.node_count, req.rule_count));
+        let gogc_u32 = req.config.core_runtime.gogc;
+        let gogc = gogc_u32.to_string();
 
         let norm_bin = crate::paths::normalize_os_path(&req.binary_path);
         crate::core_adapter::binary_resolver::ensure_unix_executable(&norm_bin);
         let norm_work = crate::paths::normalize_os_path(&req.working_dir);
         let norm_cfg = crate::paths::normalize_os_path(&req.config_path);
         let stderr_log_path = req.working_dir.join(MIHOMO_STDERR_LOG_FILENAME);
-        let (stderr_stdio, stderr_captured) = open_mihomo_stderr_stdio(&stderr_log_path);
 
-        let mut cmd = Command::new(&norm_bin);
-        cmd.arg("-d")
-            .arg(&norm_work)
-            .arg("-f")
-            .arg(&norm_cfg)
-            .env("GOMEMLIMIT", gomemlimit)
-            .env("GOGC", &gogc)
-            .env("GODEBUG", "madvdontneed=1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(stderr_stdio)
-            .kill_on_drop(true);
-        JobGuard::configure_tokio_command(&mut cmd);
+        let use_service = should_use_helper_service(&req);
+        let (managed_proc, pid, proc_start_ts, stderr_captured) = if use_service {
+            // Clear any stale stderr file before starting a service-managed core.
+            let _ = std::fs::write(&stderr_log_path, b"");
+            let expected_sha =
+                crate::core_adapter::binary_resolver::compute_file_sha256(&norm_bin).ok();
+            let start_params = StartCoreRpcParams {
+                working_dir: norm_work.clone(),
+                config_path: norm_cfg.clone(),
+                controller_port: req.allocated_ports.controller_port,
+                client_controller_secret: req.controller_secret.clone(),
+                expected_mihomo_sha256: expected_sha,
+                gomemlimit_mib,
+                gogc: gogc_u32,
+                watch_owner_pid: !req.detach_on_drop,
+            };
+            let rpc_resp = match rpc_start_core(&start_params).await {
+                Ok(resp) if resp.ok => resp,
+                Ok(resp) => {
+                    let err_detail = resp
+                        .error
+                        .filter(|s| !s.trim().is_empty())
+                        .or(resp.code)
+                        .unwrap_or_else(|| "服务返回未知错误".to_string());
+                    let tail = if let Some(inline_tail) =
+                        resp.stderr_tail.filter(|s| !s.trim().is_empty())
+                    {
+                        let _ = std::fs::write(&stderr_log_path, inline_tail.as_bytes());
+                        compact_stderr_text(&inline_tail, MAX_STARTUP_STDERR_TAIL_BYTES)
+                    } else {
+                        fetch_and_persist_service_stderr_tail(&stderr_log_path).await
+                    };
+                    let msg = if tail.is_empty() {
+                        format!("通过后台提权服务启动代理核心失败：{err_detail}")
+                    } else {
+                        format!("通过后台提权服务启动代理核心失败：{err_detail}（stderr：{tail}）")
+                    };
+                    let mut guard = self.state.lock().await;
+                    guard.last_error = Some(msg.clone());
+                    return Err(CatError::Core(msg));
+                }
+                Err(err) => {
+                    let tail = fetch_and_persist_service_stderr_tail(&stderr_log_path).await;
+                    let msg = if tail.is_empty() {
+                        format!("调用后台提权服务启动核心失败：{err}")
+                    } else {
+                        format!("调用后台提权服务启动核心失败：{err}（stderr：{tail}）")
+                    };
+                    let mut guard = self.state.lock().await;
+                    guard.last_error = Some(msg.clone());
+                    return Err(CatError::Core(msg));
+                }
+            };
 
-        let mut child = cmd.spawn().map_err(|e| {
-            CatError::Process(format!(
-                "failed to spawn Mihomo `{}`: {e}",
-                req.binary_path.display()
-            ))
-        })?;
+            let Some(svc_pid) = rpc_resp.pid.filter(|&p| p > 0) else {
+                let msg = "后台提权服务启动核心成功但未返回有效 PID".to_string();
+                let mut guard = self.state.lock().await;
+                guard.last_error = Some(msg.clone());
+                return Err(CatError::Core(msg));
+            };
+            let svc_start_ts = rpc_resp.process_start_time_unix;
+            (
+                ManagedCoreProcess::Service {
+                    pid: svc_pid,
+                    process_start_time_unix: svc_start_ts,
+                    working_dir: req.working_dir.clone(),
+                    config_path: req.config_path.clone(),
+                },
+                Some(svc_pid),
+                svc_start_ts,
+                false,
+            )
+        } else {
+            let (stderr_stdio, captured) = open_mihomo_stderr_stdio(&stderr_log_path);
+            let mut cmd = Command::new(&norm_bin);
+            cmd.arg("-d")
+                .arg(&norm_work)
+                .arg("-f")
+                .arg(&norm_cfg)
+                .env("GOMEMLIMIT", gomemlimit)
+                .env("GOGC", &gogc)
+                .env("GODEBUG", "madvdontneed=1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(stderr_stdio)
+                .kill_on_drop(true);
+            JobGuard::configure_tokio_command(&mut cmd);
 
-        if let Err(err) = self.job_guard.assign_tokio_child(&mut child) {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            return Err(err);
-        }
+            let mut child = cmd.spawn().map_err(|e| {
+                CatError::Process(format!(
+                    "failed to spawn Mihomo `{}`: {e}",
+                    req.binary_path.display()
+                ))
+            })?;
 
-        let pid = child.id();
+            if let Err(err) = self.job_guard.assign_tokio_child(&mut child) {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                return Err(err);
+            }
+
+            let local_pid = child.id();
+            let local_start_ts = local_pid.and_then(crate::platform::get_process_start_time_unix);
+            (
+                ManagedCoreProcess::Local(child),
+                local_pid,
+                local_start_ts,
+                captured,
+            )
+        };
+
         let now_utc = Utc::now();
         let now_instant = Instant::now();
 
-        // Defensively drain any lingering previous child before installing the new handle.
-        let stale_child = {
+        // Defensively drain any lingering previous managed process before installing the new handle.
+        let stale_proc = {
             let mut guard = self.state.lock().await;
-            (guard.child.take(), guard.pid.take())
+            (guard.managed_process.take(), guard.pid.take())
         };
-        if let (Some(mut old_child), old_pid) = stale_child {
-            let _ = old_child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(3), old_child.wait()).await;
-            if let Some(p) = old_pid {
-                self.job_guard.unregister_pid(p);
+        if let (Some(old_proc), old_pid) = stale_proc {
+            match old_proc {
+                ManagedCoreProcess::Local(mut old_child) => {
+                    let _ = old_child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), old_child.wait()).await;
+                    if let Some(p) = old_pid {
+                        self.job_guard.unregister_pid(p);
+                    }
+                }
+                ManagedCoreProcess::Service {
+                    pid: old_svc_pid,
+                    working_dir: old_svc_dir,
+                    ..
+                } => {
+                    let _ = rpc_stop_core(&StopCoreRpcParams {
+                        expected_pid: Some(old_svc_pid),
+                        expected_working_dir: Some(old_svc_dir),
+                        disable_tun_first: true,
+                    })
+                    .await;
+                }
             }
         }
 
         {
             let mut guard = self.state.lock().await;
-            guard.child = Some(child);
+            guard.managed_process = Some(managed_proc);
             guard.pid = pid;
+            guard.process_start_time_unix = proc_start_ts;
             guard.binary_path = Some(req.binary_path.clone());
             guard.config_path = Some(req.config_path.clone());
             guard.working_dir = Some(req.working_dir.clone());
@@ -884,20 +1304,30 @@ impl MihomoAdapter {
             guard.last_reload_level = Some(ReloadLevel::L3CoreRestart);
             guard.last_error = None;
             guard.external_endpoint_configured = false;
+            guard.external_managed_by_service = false;
+            guard.detach_on_drop = req.detach_on_drop;
+            guard.tun_active_in_core = false;
         }
+        self.managed_service_process_flag
+            .store(use_service, Ordering::Release);
+        self.external_service_managed_flag
+            .store(false, Ordering::Release);
 
-        // Wait until the controller REST API responds to `/version` or child exits prematurely.
+        // Wait until the controller REST API responds to `/version` or process exits prematurely.
         let deadline = Instant::now() + STARTUP_READY_TIMEOUT;
         let mut ready_version: Option<String> = None;
         let mut last_probe_err: Option<String> = None;
+        let mut poll_iter: u32 = 0;
 
         while Instant::now() < deadline {
-            {
+            poll_iter = poll_iter.wrapping_add(1);
+            if !use_service {
                 let mut guard = self.state.lock().await;
-                if let Some(child_ref) = guard.child.as_mut() {
+                if let Some(ManagedCoreProcess::Local(child_ref)) = guard.managed_process.as_mut() {
                     if let Ok(Some(exit_status)) = child_ref.try_wait() {
                         let exited_pid = guard.pid.take();
-                        guard.child = None;
+                        guard.managed_process = None;
+                        guard.process_start_time_unix = None;
                         if let Some(p) = exited_pid {
                             self.job_guard.unregister_pid(p);
                         }
@@ -920,6 +1350,34 @@ impl MihomoAdapter {
                         return Err(CatError::Core(msg));
                     }
                 }
+            } else if poll_iter % 5 == 0 {
+                if let Ok(svc_st) = rpc_status(Duration::from_millis(400)).await {
+                    if svc_st.ok && (!svc_st.is_running() || svc_st.pid != pid) {
+                        {
+                            let mut guard = self.state.lock().await;
+                            guard.managed_process = None;
+                            guard.pid = None;
+                            guard.process_start_time_unix = None;
+                            guard.started_instant = None;
+                            guard.tun_active_in_core = false;
+                        }
+                        self.managed_service_process_flag
+                            .store(false, Ordering::Release);
+                        remove_runtime_controller_meta(&req.working_dir);
+                        let tail =
+                            fetch_and_persist_service_stderr_tail(&stderr_log_path).await;
+                        let msg = if tail.is_empty() {
+                            "后台提权服务托管的代理核心在启动阶段提前退出".to_string()
+                        } else {
+                            format!(
+                                "后台提权服务托管的代理核心在启动阶段提前退出：{tail}"
+                            )
+                        };
+                        let mut guard = self.state.lock().await;
+                        guard.last_error = Some(msg.clone());
+                        return Err(CatError::Core(msg));
+                    }
+                }
             }
 
             match self.fetch_version().await {
@@ -935,21 +1393,42 @@ impl MihomoAdapter {
         }
 
         let Some(version) = ready_version else {
+            let stderr_tail = if use_service {
+                fetch_and_persist_service_stderr_tail(&stderr_log_path).await
+            } else {
+                String::new()
+            };
             let _ = self.stop_process_unlocked().await;
             let detail = last_probe_err.unwrap_or_else(|| "controller timeout".to_string());
-            let stderr_tail = read_captured_stderr_tail(
-                &stderr_log_path,
-                stderr_captured,
-                MAX_STARTUP_STDERR_TAIL_BYTES,
-            );
-            let msg = if stderr_tail.is_empty() {
+            let final_stderr = if use_service {
+                stderr_tail
+            } else {
+                read_captured_stderr_tail(
+                    &stderr_log_path,
+                    stderr_captured,
+                    MAX_STARTUP_STDERR_TAIL_BYTES,
+                )
+            };
+            let msg = if final_stderr.is_empty() {
+                if use_service {
+                    format!(
+                        "后台提权服务核心控制面在 {:.1}s 内未就绪：{detail}",
+                        STARTUP_READY_TIMEOUT.as_secs_f32()
+                    )
+                } else {
+                    format!(
+                        "Mihomo controller did not become ready within {:.1}s: {detail}",
+                        STARTUP_READY_TIMEOUT.as_secs_f32()
+                    )
+                }
+            } else if use_service {
                 format!(
-                    "Mihomo controller did not become ready within {:.1}s: {detail}",
+                    "后台提权服务核心控制面在 {:.1}s 内未就绪：{detail}（stderr：{final_stderr}）",
                     STARTUP_READY_TIMEOUT.as_secs_f32()
                 )
             } else {
                 format!(
-                    "Mihomo controller did not become ready within {:.1}s: {detail} (stderr: {stderr_tail})",
+                    "Mihomo controller did not become ready within {:.1}s: {detail} (stderr: {final_stderr})",
                     STARTUP_READY_TIMEOUT.as_secs_f32()
                 )
             };
@@ -958,13 +1437,26 @@ impl MihomoAdapter {
             return Err(CatError::Core(msg));
         };
 
+        // Query live `GET /configs` to verify whether TUN is truly active inside the running core
+        // (eliminates false green indicators when YAML or OS privileges suppressed TUN).
+        let tun_active_in_core = tokio::time::timeout(
+            Duration::from_millis(800),
+            self.fetch_configs(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|live| live.tun_enable)
+        .unwrap_or_else(|| read_yaml_tun_enabled_flag(&req.config_path));
+
         {
             let mut guard = self.state.lock().await;
             guard.version = Some(version);
+            guard.tun_active_in_core = tun_active_in_core;
         }
 
-        // Persist ephemeral loopback controller metadata for local CLI/agent diagnostics.
-        write_runtime_controller_meta(
+        // Persist ephemeral loopback controller metadata under the current user's privilege.
+        write_runtime_controller_meta_detailed(
             &req.working_dir,
             &req.controller_host,
             req.allocated_ports.controller_port,
@@ -973,6 +1465,8 @@ impl MihomoAdapter {
             Some(req.allocated_ports.mixed_port),
             Some(req.allocated_ports.dns_port),
             Some(&req.binary_path),
+            proc_start_ts,
+            use_service,
         );
 
         // Replay persisted `select` group selections immediately after startup.
@@ -987,56 +1481,161 @@ impl MihomoAdapter {
         Ok(self.runtime_status().await)
     }
 
-    /// Gracefully stop the managed Mihomo child process if running.
+    /// Gracefully stop the managed Mihomo process (local child or helper-service core) if running.
     pub async fn stop_process(&self) -> CatResult<()> {
         let _op_guard = self.op_lock.lock().await;
         self.stop_process_unlocked().await
     }
 
     async fn stop_process_unlocked(&self) -> CatResult<()> {
-        let (maybe_child, old_pid, working_dir) = {
+        let (maybe_proc, old_pid, working_dir) = {
             let mut guard = self.state.lock().await;
             let pid = guard.pid.take();
             let working_dir = guard.working_dir.clone();
+            guard.process_start_time_unix = None;
             guard.started_at = None;
             guard.started_instant = None;
-            (guard.child.take(), pid, working_dir)
+            guard.tun_active_in_core = false;
+            guard.detach_on_drop = false;
+            (guard.managed_process.take(), pid, working_dir)
         };
+        self.managed_service_process_flag
+            .store(false, Ordering::Release);
 
-        if let Some(mut child) = maybe_child {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        match maybe_proc {
+            Some(ManagedCoreProcess::Local(mut child)) => {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+                if let Some(p) = old_pid {
+                    self.job_guard.unregister_pid(p);
+                }
+            }
+            Some(ManagedCoreProcess::Service {
+                pid,
+                working_dir: svc_dir,
+                config_path: _,
+                process_start_time_unix: _,
+            }) => {
+                // Single bounded `<= 600ms` StopCore RPC (service tears down TUN & Job atomically,
+                // avoiding redundant external PATCH calls that could exhaust `WM_ENDSESSION`).
+                let stop_res = rpc_stop_core(&StopCoreRpcParams {
+                    expected_pid: Some(pid),
+                    expected_working_dir: Some(svc_dir),
+                    disable_tun_first: true,
+                })
+                .await;
+                if let Err(err) = stop_res {
+                    tracing::warn!(pid, error = %err, "helper service StopCore RPC failed during stop");
+                }
+            }
+            None => {
+                if let Some(p) = old_pid {
+                    self.job_guard.unregister_pid(p);
+                }
+            }
         }
-        if let Some(p) = old_pid {
-            self.job_guard.unregister_pid(p);
-        }
+
         if let Some(dir) = working_dir.as_deref() {
-            remove_runtime_controller_meta(dir);
+            if let Some(p) = old_pid {
+                remove_runtime_controller_meta_if_pid_matches(dir, p);
+            } else {
+                remove_runtime_controller_meta(dir);
+            }
         }
         Ok(())
     }
 
     /// Build a thread-safe runtime status snapshot.
     pub async fn runtime_status(&self) -> CoreRuntimeStatus {
-        let mut guard = self.state.lock().await;
-        let mut stale_working_dir: Option<PathBuf> = None;
-        let running = if let Some(child) = guard.child.as_mut() {
-            match child.try_wait() {
-                Ok(None) => true,
-                Ok(Some(_)) | Err(_) => {
-                    guard.child = None;
-                    guard.pid = None;
-                    guard.started_instant = None;
-                    stale_working_dir = guard.working_dir.clone();
-                    false
+        let maybe_service_check = {
+            let mut guard = self.state.lock().await;
+            match guard.managed_process.as_mut() {
+                Some(ManagedCoreProcess::Local(child)) => match child.try_wait() {
+                    Ok(None) => None,
+                    Ok(Some(_)) | Err(_) => {
+                        guard.managed_process = None;
+                        guard.pid = None;
+                        guard.process_start_time_unix = None;
+                        guard.started_instant = None;
+                        guard.tun_active_in_core = false;
+                        if let Some(dir) = guard.working_dir.clone() {
+                            drop(guard);
+                            remove_runtime_controller_meta(&dir);
+                        }
+                        None
+                    }
+                },
+                Some(ManagedCoreProcess::Service {
+                    pid, working_dir, ..
+                }) => Some((*pid, working_dir.clone())),
+                None => None,
+            }
+        };
+
+        if let Some((svc_pid, svc_dir)) = maybe_service_check {
+            match rpc_status(Duration::from_millis(400)).await {
+                Ok(resp) if resp.ok && resp.is_running() && resp.pid == Some(svc_pid) => {}
+                Ok(resp) if resp.ok => {
+                    let mut should_clean_meta = false;
+                    {
+                        let mut guard = self.state.lock().await;
+                        if matches!(
+                            guard.managed_process,
+                            Some(ManagedCoreProcess::Service { pid: cur, .. }) if cur == svc_pid
+                        ) {
+                            guard.managed_process = None;
+                            guard.pid = None;
+                            guard.process_start_time_unix = None;
+                            guard.started_instant = None;
+                            guard.tun_active_in_core = false;
+                            self.managed_service_process_flag
+                                .store(false, Ordering::Release);
+                            should_clean_meta = true;
+                        }
+                    }
+                    if should_clean_meta {
+                        remove_runtime_controller_meta_if_pid_matches(&svc_dir, svc_pid);
+                    }
+                }
+                _ => {
+                    let guard = self.state.lock().await;
+                    return CoreRuntimeStatus {
+                        running: false,
+                        kind: CoreKind::Mihomo,
+                        pid: None,
+                        version: guard.version.clone(),
+                        binary_path: guard.binary_path.clone(),
+                        config_path: guard.config_path.clone(),
+                        bind_host: guard.bind_host.clone(),
+                        mixed_port: guard.mixed_port,
+                        controller_host: guard.controller_host.clone(),
+                        controller_port: guard.controller_port,
+                        dns_listen_port: guard.dns_listen_port,
+                        proxy_mode: guard.proxy_mode.clone(),
+                        started_at: guard.started_at.map(|dt| dt.to_rfc3339()),
+                        uptime_sec: 0,
+                        rule_count: guard.rule_count,
+                        node_count: guard.node_count,
+                        shifted_ports: guard.shifted_ports.clone(),
+                        last_reload_at: guard.last_reload_at.clone(),
+                        last_reload_level: guard.last_reload_level,
+                        last_error: guard.last_error.clone(),
+                        managed_by_service: false,
+                        tun_active_in_core: false,
+                    };
                 }
             }
-        } else {
-            guard.external_endpoint_configured
-        };
-        if let Some(dir) = stale_working_dir.as_deref() {
-            remove_runtime_controller_meta(dir);
         }
+
+        let guard = self.state.lock().await;
+        let (running, managed_by_service) = match &guard.managed_process {
+            Some(ManagedCoreProcess::Local(_)) => (true, false),
+            Some(ManagedCoreProcess::Service { .. }) => (true, true),
+            None => (
+                guard.external_endpoint_configured,
+                guard.external_endpoint_configured && guard.external_managed_by_service,
+            ),
+        };
 
         let uptime_sec = if running {
             guard
@@ -1067,12 +1666,19 @@ impl MihomoAdapter {
             last_reload_at: guard.last_reload_at.clone(),
             last_reload_level: guard.last_reload_level,
             last_error: guard.last_error.clone(),
+            managed_by_service,
+            tun_active_in_core: if running {
+                guard.tun_active_in_core
+            } else {
+                false
+            },
         }
     }
 
-    /// Hot-reload Mihomo from `config_path` via `PUT /configs?force=true`, then immediately
-    /// replay every `select` group choice in `active_selections` via `PUT /proxies/{group}` so
-    /// `store-selected: false` never resets user or arbiter selections.
+    /// Hot-reload Mihomo from `config_path` (via `ReloadCore` RPC when service-managed, or
+    /// `PUT /configs?force=true` when local), then immediately replay every `select` group choice
+    /// in `active_selections` via `PUT /proxies/{group}` so `store-selected: false` never resets
+    /// user or arbiter selections.
     pub async fn put_configs_force_reload(
         &self,
         config_path: &Path,
@@ -1082,9 +1688,14 @@ impl MihomoAdapter {
             .await
     }
 
-    /// Hot-reload Mihomo from `config_path` via `PUT /configs?force=true` while optionally
-    /// rotating the active controller secret once the reload request succeeds, so subsequent
-    /// group selection replay and REST calls never desynchronize with HTTP 401.
+    /// Hot-reload Mihomo from `config_path` while optionally rotating the active controller secret
+    /// once the reload succeeds, so subsequent group selection replay and REST calls never
+    /// desynchronize with HTTP 401.
+    ///
+    /// When the core is managed by `CatCloudHelperService`, routes through the authenticated
+    /// `ReloadCore` Named Pipe RPC (re-running YAML AST sanitization and atomically rotating the
+    /// filtered HTTP proxy secret) instead of `PUT /configs?force=true` (which the proxy blocks
+    /// with HTTP 403).
     pub async fn reload_config_with_secret(
         &self,
         config_path: &Path,
@@ -1093,51 +1704,104 @@ impl MihomoAdapter {
     ) -> CatResult<usize> {
         let _op_guard = self.op_lock.lock().await;
 
-        let (base_url, current_secret, fallback_selections) = {
+        let (base_url, current_secret, fallback_selections, is_service_managed, working_dir_opt, expected_pid) = {
             let guard = self.state.lock().await;
+            let svc_managed = matches!(
+                guard.managed_process,
+                Some(ManagedCoreProcess::Service { .. })
+            ) || guard.external_managed_by_service;
+            let work_dir = match &guard.managed_process {
+                Some(ManagedCoreProcess::Service { working_dir, .. }) => Some(working_dir.clone()),
+                _ => guard.working_dir.clone(),
+            };
+            let svc_pid = match &guard.managed_process {
+                Some(ManagedCoreProcess::Service { pid, .. }) => Some(*pid),
+                _ => guard.pid,
+            };
             (
                 format_http_base_url(&guard.controller_host, guard.controller_port),
                 guard.controller_secret.clone(),
                 guard.active_selections.clone(),
+                svc_managed,
+                work_dir,
+                svc_pid,
             )
         };
 
         let canonical_path =
             std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
-        let path_str = strip_windows_verbatim(&canonical_path);
+        let clean_next_secret = next_controller_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        let url = format!("{base_url}/configs?force=true");
-        let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(&current_secret)
-            .json(&serde_json::json!({ "path": path_str }))
-            .send()
-            .await?;
+        if is_service_managed {
+            let work_dir = working_dir_opt
+                .or_else(|| canonical_path.parent().map(Path::to_path_buf))
+                .ok_or_else(|| {
+                    CatError::Core("cannot resolve working directory for service ReloadCore".into())
+                })?;
+            let resp = rpc_reload_core(&ReloadCoreRpcParams {
+                working_dir: work_dir,
+                config_path: canonical_path.clone(),
+                next_controller_secret: clean_next_secret.map(str::to_string),
+                expected_pid,
+            })
+            .await
+            .map_err(|e| CatError::Core(format!("通过后台提权服务热重载核心配置失败：{e}")))?;
+            if !resp.ok {
+                let err_detail = resp
+                    .error
+                    .filter(|s| !s.trim().is_empty())
+                    .or(resp.code)
+                    .unwrap_or_else(|| "unknown error".to_string());
+                return Err(CatError::Core(format!(
+                    "后台提权服务拒绝核心配置热重载：{err_detail}"
+                )));
+            }
+        } else {
+            let path_str = strip_windows_verbatim(&canonical_path);
+            let url = format!("{base_url}/configs?force=true");
+            let resp = self
+                .http
+                .put(&url)
+                .bearer_auth(&current_secret)
+                .json(&serde_json::json!({ "path": path_str }))
+                .send()
+                .await?;
 
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(CatError::Core(format!(
-                "PUT /configs?force=true failed with HTTP {}: {}",
-                status.as_u16(),
-                body.trim()
-            )));
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(CatError::Core(format!(
+                    "PUT /configs?force=true failed with HTTP {}: {}",
+                    status.as_u16(),
+                    body.trim()
+                )));
+            }
         }
 
-        // Mihomo has already applied the new config; immediately adopt the rotated secret
+        // Core has already applied the new config; immediately adopt the rotated secret
         // (when provided) before replaying group selections or serving further controller calls.
-        let effective_secret = next_controller_secret
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let effective_secret = clean_next_secret
             .unwrap_or(current_secret.as_str())
             .to_string();
         if effective_secret != current_secret {
             let meta_refresh = {
                 let mut guard = self.state.lock().await;
                 guard.controller_secret = effective_secret.clone();
-                if guard.child.is_some() {
+                let should_update_meta =
+                    guard.managed_process.is_some() || guard.external_managed_by_service;
+                if should_update_meta {
                     guard.working_dir.clone().map(|dir| {
+                        let start_ts = match &guard.managed_process {
+                            Some(ManagedCoreProcess::Service {
+                                process_start_time_unix,
+                                ..
+                            }) => *process_start_time_unix,
+                            _ => guard.process_start_time_unix,
+                        };
+                        let is_external_only =
+                            guard.managed_process.is_none() && guard.external_managed_by_service;
                         (
                             dir,
                             guard.controller_host.clone(),
@@ -1146,22 +1810,63 @@ impl MihomoAdapter {
                             guard.mixed_port,
                             guard.dns_listen_port,
                             guard.binary_path.clone(),
+                            start_ts,
+                            is_service_managed,
+                            is_external_only,
                         )
                     })
                 } else {
                     None
                 }
             };
-            if let Some((dir, host, port, pid, mixed_port, dns_port, bin_path)) = meta_refresh {
-                write_runtime_controller_meta(
+            if let Some((
+                dir,
+                host,
+                port,
+                pid,
+                mut mixed_port_opt,
+                mut dns_port_opt,
+                mut bin_path,
+                start_ts,
+                managed_by_service,
+                is_external_only,
+            )) = meta_refresh
+            {
+                let mut preserved_mixed: Option<u16> = Some(mixed_port_opt);
+                let mut preserved_dns: Option<u16> = Some(dns_port_opt);
+                if is_external_only {
+                    // External service-attached CLI adapters do not track locally allocated ports;
+                    // preserve existing metadata fields instead of clobbering them with defaults.
+                    if let Ok(raw) =
+                        std::fs::read_to_string(dir.join(RUNTIME_CONTROLLER_META_FILENAME))
+                    {
+                        if let Ok(prev_meta) = serde_json::from_str::<RuntimeControllerMeta>(&raw) {
+                            preserved_mixed = prev_meta.mixed_port;
+                            preserved_dns = prev_meta.dns_port;
+                            if bin_path.is_none() {
+                                bin_path = prev_meta.binary_path.map(PathBuf::from);
+                            }
+                            if let Some(mp) = preserved_mixed {
+                                mixed_port_opt = mp;
+                            }
+                            if let Some(dp) = preserved_dns {
+                                dns_port_opt = dp;
+                            }
+                        }
+                    }
+                    let _ = (mixed_port_opt, dns_port_opt);
+                }
+                write_runtime_controller_meta_detailed(
                     &dir,
                     &host,
                     port,
                     &effective_secret,
                     pid,
-                    Some(mixed_port),
-                    Some(dns_port),
+                    preserved_mixed,
+                    preserved_dns,
                     bin_path.as_deref(),
+                    start_ts,
+                    managed_by_service,
                 );
             }
         }
@@ -1184,10 +1889,48 @@ impl MihomoAdapter {
             }
         }
 
+        let live_tun_probe = if is_service_managed {
+            tokio::time::timeout(Duration::from_millis(800), async {
+                let url = format!("{base_url}/configs");
+                let mut req_builder = self.http.get(&url);
+                if !effective_secret.trim().is_empty() {
+                    req_builder = req_builder.bearer_auth(effective_secret.trim());
+                }
+                let resp = req_builder.send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let body: serde_json::Value = resp.json().await.ok()?;
+                body.get("tun")
+                    .and_then(|t| t.get("enable"))
+                    .and_then(|v| v.as_bool())
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        let refreshed_tun = live_tun_probe.or_else(|| {
+            config_path
+                .is_file()
+                .then(|| read_yaml_tun_enabled_flag(config_path))
+        });
+
         {
             let mut guard = self.state.lock().await;
             guard.config_path = Some(config_path.to_path_buf());
+            if let Some(ManagedCoreProcess::Service {
+                config_path: svc_cfg,
+                ..
+            }) = guard.managed_process.as_mut()
+            {
+                *svc_cfg = config_path.to_path_buf();
+            }
             guard.controller_secret = effective_secret;
+            if let Some(tun_live) = refreshed_tun {
+                guard.tun_active_in_core = tun_live;
+            }
             guard.last_reload_at = Some(Utc::now().to_rfc3339());
             guard.last_reload_level = Some(ReloadLevel::L2HotReload);
             if !active_selections.is_empty() {
@@ -2300,6 +3043,7 @@ mod tests {
             dns_port: None,
             process_start_time_unix: Some(1_000_000_000),
             binary_path: Some(fake_bin.to_string_lossy().into_owned()),
+            managed_by_service: false,
             updated_at: Utc::now().to_rfc3339(),
         };
         std::fs::write(
@@ -2650,5 +3394,171 @@ mod tests {
             "github.com",
             "MATCH"
         ));
+    }
+
+    #[test]
+    fn runtime_controller_meta_backward_compat_deserializes_managed_by_service_default_false() {
+        // Legacy JSON written by older CatCloud versions without `managed_by_service` must parse
+        // cleanly with `managed_by_service == false`.
+        let legacy_json = r#"{
+            "host": "127.0.0.1",
+            "port": 9090,
+            "secret": "legacy_secret_123",
+            "pid": 4321,
+            "mixed_port": 7890,
+            "dns_port": 1053,
+            "process_start_time_unix": 1764200000,
+            "binary_path": "C:\\CatCloud\\mihomo.exe",
+            "updated_at": "2026-11-29T00:00:00Z"
+        }"#;
+        let parsed: RuntimeControllerMeta =
+            serde_json::from_str(legacy_json).expect("legacy RuntimeControllerMeta must parse");
+        assert!(!parsed.managed_by_service);
+        assert_eq!(parsed.pid, Some(4321));
+
+        // Explicit `managed_by_service: true` round-trips cleanly.
+        let mut service_meta = parsed.clone();
+        service_meta.managed_by_service = true;
+        let roundtrip: RuntimeControllerMeta =
+            serde_json::from_str(&serde_json::to_string(&service_meta).unwrap()).unwrap();
+        assert!(roundtrip.managed_by_service);
+        assert!(!format!("{roundtrip:?}").contains("legacy_secret_123"));
+    }
+
+    #[test]
+    fn managed_core_process_service_and_detach_on_drop_preserve_or_clean_meta() {
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud-mihomo-service-drop-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta_path = dir.join(RUNTIME_CONTROLLER_META_FILENAME);
+
+        // 1. Service-managed process with detach_on_drop=false removes matching PID meta on Drop.
+        write_runtime_controller_meta_detailed(
+            &dir,
+            "127.0.0.1",
+            29120,
+            "svc_secret_1",
+            Some(77889),
+            Some(27890),
+            Some(21053),
+            None,
+            Some(1_764_200_500),
+            true,
+        );
+        assert!(meta_path.is_file());
+        {
+            let mut state = MihomoRuntimeState::default();
+            state.pid = Some(77889);
+            state.working_dir = Some(dir.clone());
+            state.detach_on_drop = false;
+            state.managed_process = Some(ManagedCoreProcess::Service {
+                pid: 77889,
+                process_start_time_unix: Some(1_764_200_500),
+                working_dir: dir.clone(),
+                config_path: dir.join("runtime.yaml"),
+            });
+            drop(state);
+        }
+        assert!(!meta_path.exists());
+
+        // 2. Service-managed process with detach_on_drop=true (headless CLI) MUST preserve meta.
+        write_runtime_controller_meta_detailed(
+            &dir,
+            "127.0.0.1",
+            29121,
+            "svc_secret_2",
+            Some(88990),
+            Some(27891),
+            Some(21054),
+            None,
+            Some(1_764_200_600),
+            true,
+        );
+        assert!(meta_path.is_file());
+        {
+            let mut state = MihomoRuntimeState::default();
+            state.pid = Some(88990);
+            state.working_dir = Some(dir.clone());
+            state.detach_on_drop = true;
+            state.managed_process = Some(ManagedCoreProcess::Service {
+                pid: 88990,
+                process_start_time_unix: Some(1_764_200_600),
+                working_dir: dir.clone(),
+                config_path: dir.join("runtime.yaml"),
+            });
+            drop(state);
+        }
+        assert!(
+            meta_path.is_file(),
+            "detach_on_drop=true must preserve runtime-controller.json on Drop"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listener_ownership_helper_supports_cross_il_service_cores_while_failing_closed_for_local() {
+        let svc_ep = ResolvedControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port: 9090,
+            secret: "svc_sec".into(),
+            mixed_port: Some(7890),
+            dns_port: Some(1053),
+            pid: Some(4567),
+            process_start_time_unix: Some(1_764_200_000),
+            binary_path: None,
+            managed_by_service: true,
+            source: ControllerEndpointSource::LiveRuntimeMeta,
+        };
+        // Medium IL cannot read start time of LocalSystem PID -> None is allowed for verified service PID.
+        assert!(is_listener_owned_by_resolved_core(&svc_ep, 4567, None));
+        assert!(svc_ep.is_listener_owned_by_core(4567, Some(1_764_200_001)));
+        // Mismatched PID or out-of-tolerance start time still rejected.
+        assert!(!is_listener_owned_by_resolved_core(&svc_ep, 9999, None));
+        assert!(!is_listener_owned_by_resolved_core(
+            &svc_ep,
+            4567,
+            Some(1_764_200_999)
+        ));
+
+        // Local process without service verification remains strictly fail-closed when start time missing.
+        let mut local_ep = svc_ep.clone();
+        local_ep.managed_by_service = false;
+        assert!(!is_listener_owned_by_resolved_core(&local_ep, 4567, None));
+        assert!(is_listener_owned_by_resolved_core(
+            &local_ep,
+            4567,
+            Some(1_764_200_002)
+        ));
+    }
+
+    #[test]
+    fn should_use_helper_service_never_routes_pure_system_proxy_mode() {
+        let mut cfg = AppConfig::default();
+        cfg.tun.enabled = false;
+        cfg.tun.service_mode = true;
+        let req = CoreStartRequest {
+            binary_path: PathBuf::from("mihomo.exe"),
+            working_dir: PathBuf::from("."),
+            config_path: PathBuf::from("runtime.yaml"),
+            config: cfg,
+            allocated_ports: crate::core_adapter::CoreAllocatedPorts {
+                bind_host: "127.0.0.1".into(),
+                mixed_port: 7890,
+                controller_port: 9090,
+                dns_port: 1053,
+                shifted: Vec::new(),
+            },
+            controller_host: "127.0.0.1".into(),
+            controller_secret: "sec".into(),
+            node_count: 1,
+            rule_count: 1,
+            active_selections: BTreeMap::new(),
+            detach_on_drop: false,
+        };
+        // A-P0-4 minimum-privilege redline: pure System Proxy must never route through LocalSystem.
+        assert!(!should_use_helper_service(&req));
     }
 }

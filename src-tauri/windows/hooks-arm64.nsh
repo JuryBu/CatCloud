@@ -72,4 +72,5 @@ FunctionEnd
 
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro CatCloudGracefulShutdownRunning "UNINSTALL"
+  !insertmacro CatCloudUninstallHelperService
 !macroend

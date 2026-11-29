@@ -44,6 +44,9 @@ import type {
   SanitizedDiagnosticsDto,
   CoreRuntimeInfo,
   RuntimeInfoDto,
+  TunServiceStatusDto,
+  InstallTunServiceResultDto,
+  UninstallTunServiceResultDto,
   ExitIpInfo,
   SiteCheckItem,
   SwitchResult,
@@ -1191,6 +1194,28 @@ export const catcloudApi = {
     if (isTauriEnv()) return tauriInvokeOrThrow<boolean>("relaunch_as_admin", { enableTun });
     const { previewApi } = await loadPreviewMock();
     return previewApi.relaunchAsAdmin(enableTun);
+  },
+
+  async getTunServiceStatus(): Promise<TunServiceStatusDto> {
+    if (isTauriEnv()) return tauriInvokeOrThrow<TunServiceStatusDto>("get_tun_service_status");
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.getTunServiceStatus();
+  },
+
+  async installTunService(enableTun = true): Promise<InstallTunServiceResultDto> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<InstallTunServiceResultDto>("install_tun_service", { enableTun });
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.installTunService(enableTun);
+  },
+
+  async uninstallTunService(): Promise<UninstallTunServiceResultDto> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<UninstallTunServiceResultDto>("uninstall_tun_service");
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.uninstallTunService();
   },
 
   async checkAppUpdate(): Promise<AppUpdateCheckResult> {

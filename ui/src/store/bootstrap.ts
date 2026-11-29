@@ -693,6 +693,18 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
             ...info,
             tun_configured: nextTunConfigured,
             tun_needs_elevation: nextTunNeedsElevation,
+            tun_privilege_source:
+              info.tun_privilege_source ?? prev.runtime.tun_privilege_source,
+            tun_service_status:
+              info.tun_service_status ?? prev.runtime.tun_service_status,
+            tun_service_available:
+              info.tun_service_available !== undefined
+                ? info.tun_service_available
+                : prev.runtime.tun_service_available,
+            tun_service_version:
+              info.tun_service_version !== undefined
+                ? info.tun_service_version
+                : prev.runtime.tun_service_version,
             global_windivert_active: nextWinDivertActive,
             preaccel_install_state:
               info.preaccel_install_state ?? prev.runtime.preaccel_install_state,
@@ -896,6 +908,7 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
         .then(({ listen }) =>
           listen<unknown>("catcloud://tun-needs-admin", (ev) => {
             if (tunAdminDisposed || core.getState().windowMode === "capsule") return;
+            if (core.getState().tunAdminPromptBusy) return;
             const payload = ev.payload;
             let rawReason: string | null = null;
             if (typeof payload === "string") {

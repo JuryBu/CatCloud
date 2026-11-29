@@ -77,6 +77,21 @@ pub enum Commands {
         #[command(subcommand)]
         action: UpdateCommand,
     },
+    /// Manage the Windows CatCloudHelperService lightweight TUN elevation service
+    Service {
+        #[command(subcommand)]
+        action: ServiceCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ServiceCommand {
+    /// Inspect CatCloudHelperService installation, core/protocol compatibility, and running core PID
+    Status,
+    /// Install, upgrade, or sync CatCloudHelperService via a single UAC prompt (Windows only)
+    Install,
+    /// Gracefully stop any service-managed core and uninstall CatCloudHelperService (Windows only)
+    Uninstall,
 }
 
 #[derive(Subcommand, Debug)]

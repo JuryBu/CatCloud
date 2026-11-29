@@ -16,9 +16,9 @@ use catcloud_core::core_adapter::port_guard::{
 };
 use catcloud_core::core_adapter::{
     DiskReloadOptions, HotReloadCoordinator, LiveCoreConfigSnapshot, MihomoAdapter, ReloadLevel,
-    ResolvedControllerEndpoint, classify_config_diff, compute_file_sha256, format_host_port,
-    generate_controller_secret, resolve_effective_controller_endpoint_info, resolve_mihomo_binary,
-    verify_config_with_binary,
+    ResolvedControllerEndpoint, TunPrivilegeSource, classify_config_diff, compute_file_sha256,
+    format_host_port, generate_controller_secret, resolve_effective_controller_endpoint_info,
+    resolve_mihomo_binary, verify_config_with_binary,
 };
 use catcloud_core::models::{AppConfig, CoreLogLevel, ProxyMode, TunStackMode};
 use catcloud_core::platform::{PortListenerOwner, default_platform, list_listening_port_owners};
@@ -43,7 +43,9 @@ use super::redact_helpers::{
     redact_reload_outcome, redact_static_validation, sanitize_multiline_text, unquote_yaml_scalar,
 };
 use super::status_docs_update::{
-    collect_geodata_status, is_cli_tun_privilege_ready, resolve_cli_effective_tun_state,
+    collect_geodata_status, is_cli_helper_service_ready_fast, probe_cli_tun_service_snapshot,
+    resolve_cli_effective_tun_state, resolve_cli_tun_privilege_source,
+    should_probe_helper_service_in_current_env,
 };
 
 pub(super) async fn handle_config(paths: &AppPaths, as_json: bool, action: ConfigCommand) -> Result<()> {
@@ -403,11 +405,10 @@ pub(super) fn pid_start_time_matches_fail_closed(
     }
 }
 
-pub(super) fn is_port_owned_by_active_core(
+pub(super) fn is_port_owned_by_resolved_core(
     port: u16,
     core_running: bool,
-    core_pid: Option<u32>,
-    core_start_ts: Option<u64>,
+    endpoint: &ResolvedControllerEndpoint,
     owners: &[PortListenerOwner],
     is_free: bool,
 ) -> bool {
@@ -417,14 +418,13 @@ pub(super) fn is_port_owned_by_active_core(
     let matching_owners: Vec<&PortListenerOwner> =
         owners.iter().filter(|o| o.port == port).collect();
     if !matching_owners.is_empty() {
-        if let Some(expected_pid) = core_pid.filter(|&p| p > 0) {
+        if let Some(expected_pid) = endpoint.pid.filter(|&p| p > 0) {
             if !is_valid_managed_pid(expected_pid) {
                 return false;
             }
             return matching_owners.iter().any(|o| {
-                o.pid == expected_pid
-                    && is_valid_managed_pid(o.pid)
-                    && pid_start_time_matches_fail_closed(core_start_ts, o.process_start_time_unix)
+                is_valid_managed_pid(o.pid)
+                    && endpoint.is_listener_owned_by_core(o.pid, o.process_start_time_unix)
             });
         }
         // Live external controller with no recorded PID: treat active core's own ports as owned.
@@ -432,6 +432,30 @@ pub(super) fn is_port_owned_by_active_core(
     }
     // Cross-platform fallback when OS listener table is unavailable (e.g. non-Windows).
     true
+}
+
+#[cfg(test)]
+pub(super) fn is_port_owned_by_active_core(
+    port: u16,
+    core_running: bool,
+    core_pid: Option<u32>,
+    core_start_ts: Option<u64>,
+    owners: &[PortListenerOwner],
+    is_free: bool,
+) -> bool {
+    let ep = ResolvedControllerEndpoint {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        secret: String::new(),
+        mixed_port: None,
+        dns_port: None,
+        pid: core_pid,
+        process_start_time_unix: core_start_ts,
+        binary_path: None,
+        managed_by_service: false,
+        source: catcloud_core::core_adapter::ControllerEndpointSource::LiveRuntimeMeta,
+    };
+    is_port_owned_by_resolved_core(port, core_running, &ep, owners, is_free)
 }
 
 async fn probe_trusted_live_core_configs(
@@ -509,27 +533,24 @@ pub(super) async fn inspect_active_core_ports(paths: &AppPaths, cfg: &AppConfig)
     watched_ports.dedup();
     let owners = list_listening_port_owners(&watched_ports);
 
-    let mixed_owned_by_active_core = is_port_owned_by_active_core(
+    let mixed_owned_by_active_core = is_port_owned_by_resolved_core(
         effective_mixed_port,
         core_running,
-        ctrl_ep.pid,
-        ctrl_ep.process_start_time_unix,
+        &ctrl_ep,
         &owners,
         mixed_free,
     );
-    let controller_owned_by_active_core = is_port_owned_by_active_core(
+    let controller_owned_by_active_core = is_port_owned_by_resolved_core(
         effective_controller_port,
         core_running,
-        ctrl_ep.pid,
-        ctrl_ep.process_start_time_unix,
+        &ctrl_ep,
         &owners,
         controller_free,
     );
-    let dns_owned_by_active_core = is_port_owned_by_active_core(
+    let dns_owned_by_active_core = is_port_owned_by_resolved_core(
         effective_dns_port,
         core_running,
-        ctrl_ep.pid,
-        ctrl_ep.process_start_time_unix,
+        &ctrl_ep,
         &owners,
         dns_free,
     );
@@ -604,11 +625,10 @@ pub(super) fn resolve_compile_and_preview_ports(
         let owned_same = active.core_running && desired == active_port && active_owned;
         let is_free = is_port_available_tcp_udp(host, desired);
         let owned_by_core = owned_same
-            || is_port_owned_by_active_core(
+            || is_port_owned_by_resolved_core(
                 desired,
                 active.core_running,
-                active.endpoint.pid,
-                active.endpoint.process_start_time_unix,
+                &active.endpoint,
                 &active.owners,
                 is_free,
             ) && (desired == active.effective_mixed_port
@@ -1375,11 +1395,34 @@ pub(super) async fn execute_config_export_gateway(
     }
 }
 
+pub(super) const DESKTOP_RELOAD_DEFAULT_TIMEOUT: Duration = Duration::from_secs(4);
+pub(super) const DESKTOP_RELOAD_ALLOW_RESTART_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(super) fn desktop_reload_wait_timeout(allow_restart: bool) -> Duration {
+    if allow_restart {
+        DESKTOP_RELOAD_ALLOW_RESTART_TIMEOUT
+    } else {
+        DESKTOP_RELOAD_DEFAULT_TIMEOUT
+    }
+}
+
+#[cfg(test)]
 pub(super) async fn run_config_reload_inner(
     paths: &AppPaths,
     dry_run: bool,
     caps_override: Option<catcloud_core::platform::PlatformCapabilities>,
     verify_with_binary: bool,
+) -> Result<(bool, Value, String)> {
+    run_config_reload_inner_with_options(paths, dry_run, caps_override, verify_with_binary, false)
+        .await
+}
+
+pub(super) async fn run_config_reload_inner_with_options(
+    paths: &AppPaths,
+    dry_run: bool,
+    caps_override: Option<catcloud_core::platform::PlatformCapabilities>,
+    verify_with_binary: bool,
+    allow_l3_restart: bool,
 ) -> Result<(bool, Value, String)> {
     let cfg = config::load_or_init(paths)?;
     let _ = open_storage(paths)?;
@@ -1427,8 +1470,16 @@ pub(super) async fn run_config_reload_inner(
         .path
         .as_ref()
         .map(|p| redact_path_for_display(&p.to_string_lossy()));
+    let has_caps_override = caps_override.is_some();
     let caps = caps_override.unwrap_or_else(|| default_platform().capabilities());
-    let cli_tun_privilege_ready = is_cli_tun_privilege_ready(&caps, bin_res.path.as_deref());
+    // When unit tests explicitly inject `caps_override`, skip live host helper service probes
+    // so deterministic privilege-masking assertions never depend on host SCM state.
+    let allow_service_probe = !has_caps_override && should_probe_helper_service_in_current_env();
+    let helper_service_ready =
+        is_cli_helper_service_ready_fast(bin_res.path.as_deref(), allow_service_probe);
+    let cli_tun_privilege_ready =
+        resolve_cli_tun_privilege_source(&caps, bin_res.path.as_deref(), helper_service_ready)
+            != TunPrivilegeSource::None;
     let live_tun_enabled = live_cfg.as_ref().is_some_and(|lc| lc.tun_enable);
     // Issue #2 root fix: when an elevated desktop core is already running with TUN enabled and
     // `cfg.tun.enabled == true`, preserve `allow_tun = true` during L2 hot reload instead of
@@ -1445,6 +1496,18 @@ pub(super) async fn run_config_reload_inner(
         effective_cfg.tun.enabled = false;
     }
 
+    // Offline helper-service routing & redline guard:
+    // - Only permit L3 core start/restart from the short-lived CLI when the target core will be
+    //   hosted persistently by `CatCloudHelperService` (`Windows && tun.enabled && !elevated &&
+    //   helper_service_ready`), NEVER spawning a short-lived `Local(Child)` that dies on CLI exit.
+    let running_service_core = core_running && ep.managed_by_service;
+    let can_launch_service_core = cfg!(target_os = "windows")
+        && effective_cfg.tun.enabled
+        && !caps.is_elevated
+        && helper_service_ready;
+    let effective_allow_l3_restart = allow_l3_restart && can_launch_service_core;
+    let detach_on_drop = running_service_core || effective_allow_l3_restart;
+
     let live_baseline_cfg = if core_running {
         Some(build_live_baseline_config_from_runtime(
             &cfg,
@@ -1457,6 +1520,7 @@ pub(super) async fn run_config_reload_inner(
     };
     let mut classified_level = match &live_baseline_cfg {
         Some(old) => classify_config_diff(old, &effective_cfg),
+        None if effective_allow_l3_restart => ReloadLevel::L3CoreRestart,
         None => ReloadLevel::L2HotReload,
     };
     let mut diff_reasons = match &live_baseline_cfg {
@@ -1599,7 +1663,13 @@ pub(super) async fn run_config_reload_inner(
             .map(|w| sanitize_log_line(&format!("[{}] {}", w.code, w.message)))
             .collect();
         let l3_restart_hint = if requires_l3_restart {
-            Some("本次变更需要 L3 重启内核（端口、TUN 开关/栈或核心底层参数变更）；CLI 在非提权/非重启模式下会拒绝直接重启，请通过已提权的 CatCloud 桌面端重启核心生效。")
+            if effective_allow_l3_restart {
+                Some("本次变更将通过 CatCloudHelperService 后台服务 0 UAC 执行 L3 核心重启并保持 TUN 托管运行。")
+            } else if can_launch_service_core && !allow_l3_restart {
+                Some("本次变更需要 L3 重启内核（端口、TUN 开关/栈或核心底层参数变更）；CatCloudHelperService 已就绪，可追加 `--allow-restart` 经后台服务 0 UAC 重启，或通过 CatCloud 桌面端重启核心生效。")
+            } else {
+                Some("本次变更需要 L3 重启内核（端口、TUN 开关/栈或核心底层参数变更）；CLI 在非提权/非重启模式下会拒绝直接重启，请通过已提权的 CatCloud 桌面端重启核心生效。")
+            }
         } else {
             None
         };
@@ -1611,11 +1681,13 @@ pub(super) async fn run_config_reload_inner(
             "core_not_running": live_controller_version.is_none() && controller_auth_error.is_none(),
             "core_version": &live_controller_version,
             "trusted_controller_endpoint": trusted_endpoint,
+            "managed_by_service": running_service_core || effective_allow_l3_restart,
+            "helper_service_ready": helper_service_ready,
             "hot_reloaded": false,
             "validated_and_written": false,
             "level": classified_level,
             "requires_l3_restart": requires_l3_restart,
-            "allow_l3_restart": false,
+            "allow_l3_restart": effective_allow_l3_restart,
             "diff_reasons": &diff_reasons,
             "l3_restart_hint": l3_restart_hint,
             "allow_tun": allow_tun,
@@ -1658,7 +1730,18 @@ pub(super) async fn run_config_reload_inner(
         return Ok((false, out, msg));
     }
 
-    let adapter = if core_running {
+    let adapter = if running_service_core {
+        Arc::new(MihomoAdapter::with_external_service_controller(
+            Arc::clone(&job_guard),
+            &ep.host,
+            ep.port,
+            ep.secret.clone(),
+            ep.pid,
+            ep.process_start_time_unix,
+            paths.runtime_dir.clone(),
+            true,
+        )?)
+    } else if core_running {
         Arc::new(probe_adapter)
     } else {
         Arc::new(MihomoAdapter::new(Arc::clone(&job_guard))?)
@@ -1682,14 +1765,41 @@ pub(super) async fn run_config_reload_inner(
         coordinator
             .seed_active_state(baseline_cfg, String::new(), seeded_ports, ep.secret.clone())
             .await;
+    } else if !core_running && effective_allow_l3_restart {
+        // Desktop is offline and no core is running, while `--allow-restart` was requested with
+        // `tun.enabled = true` and a ready `CatCloudHelperService`: seed an offline baseline with
+        // `tun.enabled = false` so `HotReloadCoordinator` cleanly executes an L3 launch via the
+        // helper service (`detach_on_drop = true`, `watch_owner_pid = false`).
+        let mut offline_baseline = effective_cfg.clone();
+        offline_baseline.tun.enabled = false;
+        let seeded_ports = AllocatedPorts {
+            bind_host: if effective_cfg.allow_lan {
+                effective_cfg.bind_address.clone()
+            } else {
+                "127.0.0.1".to_string()
+            },
+            mixed_port: effective_cfg.mixed_port,
+            controller_port: effective_cfg.controller_port,
+            dns_port: effective_cfg.dns_listen_port,
+            shifted: Vec::new(),
+        };
+        coordinator
+            .seed_active_state(
+                offline_baseline,
+                String::new(),
+                seeded_ports,
+                configured_secret.clone().unwrap_or_default(),
+            )
+            .await;
     }
 
     let outcome = coordinator
         .apply_disk_reload(DiskReloadOptions {
             force: true,
             verify_with_binary,
-            allow_l3_restart: false,
+            allow_l3_restart: effective_allow_l3_restart,
             allow_tun,
+            detach_on_drop,
             ..DiskReloadOptions::default()
         })
         .await;
@@ -1701,14 +1811,20 @@ pub(super) async fn run_config_reload_inner(
             .clone()
             .unwrap_or_else(|| "hot reload rejected".to_string());
         let err_msg = if sanitized_outcome.level == ReloadLevel::L3CoreRestart {
-            format!(
-                "{base_err}；本次变更涉及监听端口、TUN 或底层内核参数（{}），请通过已提权的 CatCloud 桌面端执行内核重启生效。",
-                if diff_reasons.is_empty() {
-                    "L3 restart required".to_string()
-                } else {
-                    diff_reasons.join(", ")
-                }
-            )
+            let reason_text = if diff_reasons.is_empty() {
+                "L3 restart required".to_string()
+            } else {
+                diff_reasons.join(", ")
+            };
+            if can_launch_service_core && !allow_l3_restart {
+                format!(
+                    "{base_err}；本次变更涉及监听端口、TUN 或底层内核参数（{reason_text}），请追加 `--allow-restart` 经 CatCloudHelperService 后台服务重启，或通过 CatCloud 桌面端执行内核重启生效。"
+                )
+            } else {
+                format!(
+                    "{base_err}；本次变更涉及监听端口、TUN 或底层内核参数（{reason_text}），请通过已提权的 CatCloud 桌面端执行内核重启生效。"
+                )
+            }
         } else {
             base_err
         };
@@ -1720,11 +1836,13 @@ pub(super) async fn run_config_reload_inner(
             "core_not_running": !core_running,
             "core_version": &live_controller_version,
             "trusted_controller_endpoint": trusted_endpoint,
+            "managed_by_service": running_service_core,
+            "helper_service_ready": helper_service_ready,
             "hot_reloaded": false,
             "validated_and_written": false,
             "level": sanitized_outcome.level,
             "requires_l3_restart": sanitized_outcome.level == ReloadLevel::L3CoreRestart,
-            "allow_l3_restart": false,
+            "allow_l3_restart": effective_allow_l3_restart,
             "diff_reasons": &diff_reasons,
             "allow_tun": allow_tun,
             "live_tun_enabled": live_tun_enabled,
@@ -1739,6 +1857,9 @@ pub(super) async fn run_config_reload_inner(
         return Ok((false, out, format!("config reload failed: {err_msg}")));
     }
 
+    let core_restarted =
+        sanitized_outcome.applied && sanitized_outcome.level == ReloadLevel::L3CoreRestart;
+    let managed_by_service_after = running_service_core || (core_restarted && detach_on_drop);
     let sha_preview = sanitized_outcome
         .config_hash
         .as_deref()
@@ -1749,11 +1870,14 @@ pub(super) async fn run_config_reload_inner(
         "sanitized": true,
         "dry_run": false,
         "runtime_yaml_path": &redacted_runtime_yaml,
-        "core_not_running": !core_running,
+        "core_not_running": !core_running && !core_restarted,
         "core_version": &live_controller_version,
         "trusted_controller_endpoint": trusted_endpoint,
-        "hot_reloaded": core_running,
+        "managed_by_service": managed_by_service_after,
+        "helper_service_ready": helper_service_ready,
+        "hot_reloaded": core_running || core_restarted,
         "validated_and_written": true,
+        "allow_l3_restart": effective_allow_l3_restart,
         "allow_tun": allow_tun,
         "live_tun_enabled": live_tun_enabled,
         "tun_preserved_via_live_core": tun_preserved_via_live_core,
@@ -1768,7 +1892,17 @@ pub(super) async fn run_config_reload_inner(
         "outcome": &sanitized_outcome,
     });
     sanitize_json_value(&mut out);
-    let human = if core_running {
+    let human = if core_restarted && managed_by_service_after {
+        format!(
+            "Restarted core via CatCloudHelperService (detach_on_drop=true, allow_tun={}, replayed_groups={}, sha256={sha_preview}).",
+            allow_tun, outcome.replayed_groups
+        )
+    } else if core_running && running_service_core {
+        format!(
+            "Hot-reloaded runtime.yaml via CatCloudHelperService ReloadCore RPC and replayed {} group(s) (allow_tun={}, sha256={sha_preview}).",
+            outcome.replayed_groups, allow_tun
+        )
+    } else if core_running {
         format!(
             "Hot-reloaded runtime.yaml via controller ({}) and replayed {} group(s) (allow_tun={}, sha256={sha_preview}).",
             ctrl_addr, outcome.replayed_groups, allow_tun
@@ -1866,8 +2000,14 @@ pub(super) async fn run_config_reload_with_desktop_handoff(
         }
     }
 
-    let (ok, mut out, human) =
-        run_config_reload_inner(paths, args.dry_run, caps_override, verify_with_binary).await?;
+    let (ok, mut out, human) = run_config_reload_inner_with_options(
+        paths,
+        args.dry_run,
+        caps_override,
+        verify_with_binary,
+        args.allow_restart,
+    )
+    .await?;
     if let Some(obj) = out.as_object_mut() {
         obj.insert("live_reload_signaled".to_string(), json!(false));
         if !args.dry_run {
@@ -1880,9 +2020,9 @@ pub(super) async fn run_config_reload_with_desktop_handoff(
 }
 
 pub(super) async fn execute_config_reload(paths: &AppPaths, as_json: bool, args: ReloadArgs) -> Result<()> {
+    let wait_timeout = desktop_reload_wait_timeout(args.allow_restart);
     let (ok, out, human) =
-        run_config_reload_with_desktop_handoff(paths, &args, Duration::from_secs(4), None, true)
-            .await?;
+        run_config_reload_with_desktop_handoff(paths, &args, wait_timeout, None, true).await?;
     if !ok {
         if as_json {
             emit_output(true, &out, "")?;
@@ -1901,6 +2041,9 @@ pub(super) async fn build_diag_payload(paths: &AppPaths, reveal_secrets: bool) -
     let mihomo_bin = resolve_mihomo_binary(&cfg, paths, &[], false)
         .ok()
         .and_then(|r| r.path);
+    let service_snap = probe_cli_tun_service_snapshot(paths, mihomo_bin.as_deref());
+    let tun_privilege_source =
+        resolve_cli_tun_privilege_source(&caps, mihomo_bin.as_deref(), service_snap.is_ready());
     let tun_configured = cfg.tun.enabled;
     let (tun_enabled, tun_needs_elevation, tun_runtime_source) =
         resolve_cli_effective_tun_state(paths, &cfg, &caps, mihomo_bin.as_deref()).await;
@@ -1928,9 +2071,15 @@ pub(super) async fn build_diag_payload(paths: &AppPaths, reveal_secrets: bool) -
         ));
     }
     if tun_needs_elevation {
-        warnings.push(
-            "TUN 模式已在配置中开启，但当前进程缺少管理员/TUN 权限，需要提权后生效。".to_string(),
-        );
+        if cfg!(target_os = "windows") {
+            warnings.push(
+                "TUN 模式已在配置中开启，但当前缺少后台服务或管理员权限；可运行 `catcloud service install` 一次性授权免每次 UAC，或以管理员身份运行。".to_string(),
+            );
+        } else {
+            warnings.push(
+                "TUN 模式已在配置中开启，但当前进程缺少管理员/TUN 权限，需要提权后生效。".to_string(),
+            );
+        }
     }
     if cfg.rules_override.domestic_direct_enabled
         && !geodata_status["country_mmdb"]["exists"]
@@ -1995,6 +2144,16 @@ pub(super) async fn build_diag_payload(paths: &AppPaths, reveal_secrets: bool) -
             "preaccel_relays": relays.len(),
         }
     });
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "tun_service_status".to_string(),
+            json!(service_snap.status.as_wire_str()),
+        );
+        obj.insert(
+            "tun_privilege_source".to_string(),
+            json!(tun_privilege_source.as_wire_str()),
+        );
+    }
     if reveal_secrets {
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("controller_secret".to_string(), json!(cfg.controller_secret));

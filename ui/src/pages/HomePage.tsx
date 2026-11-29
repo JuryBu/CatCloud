@@ -83,6 +83,12 @@ import {
 } from "../utils/latencyDisplay";
 import { resolvePlatformOs } from "../utils/platform";
 import { resolvePreAccelSummary } from "../utils/preaccelStatus";
+import {
+  isWinServiceModeSupported,
+  resolveTunNeedsAuthLabel,
+  resolveTunToggleTooltip,
+  resolveWinServiceShortStatePhrase,
+} from "../utils/tunServiceDisplay";
 import { getRegionLabel, resolveNodeRegionCode } from "../utils/regions";
 import { getLatencyColor } from "../utils/releaseUrl";
 import { isBoolPref, usePersistedState } from "../utils/uiPrefs";
@@ -1060,21 +1066,37 @@ export function HomePage() {
       ? `${preaccelSummary.badgeText} · ${preaccelSummary.subBadgeText}`
       : preaccelSummary.badgeText;
 
+  const winServiceSupported = isWinServiceModeSupported(
+    platformOs,
+    runtime.tun_service_available,
+    runtime.tun_service_status
+  );
+  const winServiceShortPhrase = resolveWinServiceShortStatePhrase(
+    dict,
+    runtime.tun_service_status
+  );
+
   const trafficStatusSentence = (() => {
     if (!isProxyEnabled) {
       if (runtime.tun_needs_elevation) {
-        return "核心未运行 · 虚拟网卡需管理员";
+        return winServiceSupported
+          ? formatI18nTemplate(dict.home.trafficCoreStoppedTunService, {
+              phrase: winServiceShortPhrase,
+            })
+          : dict.home.trafficCoreStoppedTunAdmin;
       }
       if (preaccelSummary.realWinDivertActive) {
         if (preaccelSummary.verifyState === "probing") {
-          return "未开启猫猫代理 · 正在自动探测国内提速链路…";
+          return dict.home.trafficOffPreaccelProbing;
         }
         if (preaccelSummary.verifyState === "verified") {
           return preaccelSummary.verifyLatencyMs
-            ? `未开启猫猫代理 · 正为原梯子提速（${preaccelSummary.verifyLatencyMs} ms）`
-            : "未开启猫猫代理 · 正为原梯子提速";
+            ? formatI18nTemplate(dict.home.trafficOffPreaccelVerifiedMs, {
+                ms: preaccelSummary.verifyLatencyMs,
+              })
+            : dict.home.trafficOffPreaccelVerified;
         }
-        return "未开启猫猫代理 · 正自动为你的原梯子提速";
+        return dict.home.trafficOffPreaccelActive;
       }
       if (preaccelSummary.enabled) {
         if (!hasEnabledRelay) {
@@ -1084,54 +1106,62 @@ export function HomePage() {
           preaccelSummary.installState === "downloading" ||
           preaccelSummary.installState === "verifying"
         ) {
-          return "未开启代理 · 正在后台准备提速组件…";
+          return dict.home.trafficOffPreaccelPreparing;
         }
         if (preaccelSummary.installState === "need_elevation") {
-          return "未开启代理 · 提速组件已就绪（点下方以管理员开启）";
+          return dict.home.trafficOffPreaccelNeedAdmin;
         }
         if (preaccelSummary.verifyState === "probing") {
-          return "未开启猫猫代理 · 正在自动探测国内提速链路…";
+          return dict.home.trafficOffPreaccelProbing;
         }
         if (preaccelSummary.verifyState === "degraded") {
-          return "未开启代理 · 底层拦截已自动保护回退";
+          return dict.home.trafficOffPreaccelDegraded;
         }
         return `${dict.home.proxyOffPrefix} · ${preaccelSummary.badgeText}`;
       }
-      return runtime.running
-        ? "未开启代理，仅本地待命，不走流量"
-        : "未开启代理，电脑流量全部直连";
+      return runtime.running ? dict.home.trafficOffStandby : dict.home.trafficOffDirect;
     }
     if (runtime.proxy_mode === "direct") {
-      return "当前为直连模式，网络流量不经代理";
+      return dict.home.trafficModeDirect;
     }
     if (runtime.tun_enabled && runtime.system_proxy_enabled) {
-      return "已接管电脑全部网络流量（含桌面软件）";
+      return dict.home.trafficTunAndSysProxy;
     }
     if (runtime.tun_enabled) {
-      return "已通过虚拟网卡接管电脑全部流量";
+      return dict.home.trafficTunOnly;
     }
     if (runtime.tun_needs_elevation && runtime.system_proxy_enabled) {
-      return "仅系统代理生效 · 虚拟网卡需管理员";
+      return winServiceSupported
+        ? formatI18nTemplate(dict.home.trafficSysProxyOnlyTunService, {
+            phrase: winServiceShortPhrase,
+          })
+        : dict.home.trafficSysProxyOnlyTunAdmin;
     }
     if (runtime.tun_needs_elevation) {
-      return "虚拟网卡需管理员 · 点下方一键提权";
+      return winServiceSupported
+        ? formatI18nTemplate(dict.home.trafficTunServiceClickEnable, {
+            phrase: winServiceShortPhrase,
+          })
+        : dict.home.trafficTunAdminClickElevate;
     }
-    return "已接管电脑网络流量";
+    return dict.home.trafficProxyActive;
   })();
 
-  const tunPillTitle = runtime.tun_needs_elevation
-    ? platformOs === "linux"
-      ? "配置已开启虚拟网卡但当前核心权限不足，点击一键授予核心网络权限"
-      : platformOs === "macos"
-        ? "配置已开启虚拟网卡但尚未授权，点击查看并一键授权"
-        : "配置已开启虚拟网卡但当前缺少管理员权限，点击一键以管理员身份重启生效"
-    : runtime.tun_admin_ready
-      ? "接管电脑全部软件和命令行流量"
-      : platformOs === "linux"
-        ? "开启虚拟网卡需要给代理核心授予网络权限，点击可一键授权"
-        : platformOs === "macos"
-          ? "开启虚拟网卡需要系统安全授权，点击查看并一键授权"
-          : "开启虚拟网卡需要管理员权限，点击可一键以管理员身份重启并开启";
+  const tunPillTitle = resolveTunToggleTooltip(dict, platformOs, {
+    tunNeedsElevation: runtime.tun_needs_elevation,
+    tunAdminReady: runtime.tun_admin_ready,
+    serviceAvailable: runtime.tun_service_available,
+    serviceStatus: runtime.tun_service_status,
+    privilegeSource: runtime.tun_privilege_source,
+  });
+
+  const tunNeedsAuthLabel = resolveTunNeedsAuthLabel(
+    dict,
+    platformOs,
+    runtime.tun_service_available,
+    runtime.tun_service_status,
+    false
+  );
 
   const handleTogglePreAccelQuick = async () => {
     if (togglingPreAccel) return;
@@ -1210,10 +1240,17 @@ export function HomePage() {
           started.power_on_tun_degraded ||
           (started.system_proxy_enabled && started.tun_needs_elevation)
         ) {
+          const startedWinService = isWinServiceModeSupported(
+            resolvePlatformOs(started.os_label),
+            started.tun_service_available,
+            started.tun_service_status
+          );
           appActions.showToast(
-            started.tun_needs_elevation
-              ? "已启用系统代理；如需接管全部桌面软件请点击『虚拟网卡 · 需管理员』一键提权"
-              : "原虚拟网卡因缺少管理员权限已改用系统代理；如需接管全部桌面软件请点击『虚拟网卡』一键提权",
+            startedWinService
+              ? dict.tunService.powerDegradedServiceToast
+              : started.tun_needs_elevation
+                ? dict.tunService.powerDegradedAdminNeedsElevToast
+                : dict.tunService.powerDegradedAdminToast,
             "info",
             5200
           );
@@ -2018,9 +2055,7 @@ export function HomePage() {
                 <button
                   type="button"
                   onClick={() =>
-                    runtime.tun_needs_elevation
-                      ? appActions.openTunAdminPrompt(null)
-                      : void appActions.toggleTun()
+                    void appActions.toggleTun(runtime.tun_needs_elevation ? true : undefined)
                   }
                   className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
                     runtime.tun_enabled
@@ -2037,7 +2072,7 @@ export function HomePage() {
                     <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
                   )}
                   <span>
-                    {runtime.tun_needs_elevation ? dict.home.tunNeedsAdmin : dict.home.tunMode}
+                    {runtime.tun_needs_elevation ? tunNeedsAuthLabel : dict.home.tunMode}
                   </span>
                   {runtime.tun_needs_elevation && (
                     <span

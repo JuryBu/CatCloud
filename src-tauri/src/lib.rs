@@ -602,6 +602,9 @@ pub fn run_with_paths(paths: AppPaths) {
             commands::set_system_proxy,
             commands::set_tun_enabled,
             commands::relaunch_as_admin,
+            commands::get_tun_service_status,
+            commands::install_tun_service,
+            commands::uninstall_tun_service,
             commands::switch_next_best_node,
             commands::select_group_node,
             commands::set_active_group,
@@ -726,6 +729,24 @@ pub fn run_with_paths(paths: AppPaths) {
             // Inject Tauri bundle resource_dir into AppState for cross-platform bundled Mihomo lookup.
             let state = handle.state::<AppState>();
             state.set_resource_dir(app.path().resource_dir().ok());
+
+            // Pre-warm the Windows TUN helper service snapshot (bounded <= 600ms) right after
+            // `resource_dir` is registered and before tray / auto-start core, so cold launch with
+            // `cfg.tun.enabled == true` and a ready `CatCloudHelperService` enables TUN with 0 UAC.
+            #[cfg(target_os = "windows")]
+            {
+                let _ = state.refresh_tun_service_snapshot(true);
+            }
+
+            // Re-align portable autostart shortcut target if the portable folder was moved.
+            {
+                let startup_cfg = state.snapshot_config();
+                spawn_portable_autostart_reconcile_if_needed(
+                    &state.paths,
+                    startup_cfg.behavior.autostart,
+                    startup_cfg.behavior.silent_start,
+                );
+            }
 
             // Asynchronously synchronize multi-language authoritative Agent manuals into
             // `<data_dir>/agent_docs/` with `.manifest_hash` idempotent short-circuiting
@@ -1097,13 +1118,21 @@ pub fn run_with_paths(paths: AppPaths) {
                             }
                         }
 
+                        #[cfg(target_os = "windows")]
+                        {
+                            let _ = st.refresh_tun_service_snapshot_async(false).await;
+                        }
                         let cfg = st.snapshot_config();
                         let eff_tun = commands::effective_tun_enabled(&st, &cfg);
                         if cfg.tun.enabled && !eff_tun {
                             st.log_app_event(
                                 "warning",
                                 "虚拟网卡",
-                                "配置已启用虚拟网卡（TUN），但当前为普通用户权限未生效（依赖虚拟网卡的桌面应用/终端可能无法走代理）；如需启用请在界面点击「以管理员重启」",
+                                if cfg!(target_os = "windows") {
+                                    "配置已启用虚拟网卡（TUN），但后台提权服务未就绪且当前为普通用户权限未生效（依赖虚拟网卡的桌面应用/终端可能无法走代理）；如需启用请在界面安装后台提权服务或以管理员身份重启"
+                                } else {
+                                    "配置已启用虚拟网卡（TUN），但当前为普通用户权限未生效（依赖虚拟网卡的桌面应用/终端可能无法走代理）；如需启用请在界面点击授权或以管理员重启"
+                                },
                             );
                         }
                         if !(cfg.system_proxy.enabled || eff_tun) {
@@ -1404,6 +1433,91 @@ fn spawn_auto_update_loop(app: &tauri::AppHandle) {
 
             tokio::time::sleep(WAKE_INTERVAL).await;
         }
+    });
+}
+
+const PORTABLE_AUTOSTART_SIG_FILENAME: &str = "autostart-target.txt";
+
+fn build_autostart_target_signature(exe_path: &Path, silent_start: bool) -> String {
+    let normalized = catcloud_core::paths::normalize_os_path(
+        &std::fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf()),
+    );
+    format!("{}|silent={silent_start}", normalized.display())
+}
+
+fn should_reconcile_portable_autostart(
+    is_portable: bool,
+    autostart_enabled: bool,
+    shortcut_exists: bool,
+    recorded_signature: Option<&str>,
+    current_signature: &str,
+) -> bool {
+    if !is_portable || !autostart_enabled {
+        return false;
+    }
+    if !shortcut_exists {
+        return true;
+    }
+    match recorded_signature.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prev) => {
+            #[cfg(target_os = "windows")]
+            {
+                !prev.eq_ignore_ascii_case(current_signature.trim())
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                prev != current_signature.trim()
+            }
+        }
+        None => true,
+    }
+}
+
+fn spawn_portable_autostart_reconcile_if_needed(
+    paths: &AppPaths,
+    autostart_enabled: bool,
+    silent_start: bool,
+) {
+    if !paths.is_portable || !autostart_enabled {
+        return;
+    }
+    let runtime_dir = paths.runtime_dir.clone();
+    let is_portable = paths.is_portable;
+    tauri::async_runtime::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let Ok(exe) = std::env::current_exe() else {
+                return;
+            };
+            let plat = default_platform();
+            let shortcut_exists = plat.is_autostart_enabled().unwrap_or(false);
+            let sig_path = runtime_dir.join(PORTABLE_AUTOSTART_SIG_FILENAME);
+            let recorded = std::fs::read_to_string(&sig_path).ok();
+            let current_sig = build_autostart_target_signature(&exe, silent_start);
+            if !should_reconcile_portable_autostart(
+                is_portable,
+                autostart_enabled,
+                shortcut_exists,
+                recorded.as_deref(),
+                &current_sig,
+            ) {
+                return;
+            }
+            let mut args = Vec::new();
+            if silent_start {
+                args.push("--silent".to_string());
+            }
+            if let Err(err) = plat.set_autostart(true, &exe, &args) {
+                tracing::debug!("portable autostart target reconciliation skipped/failed: {err}");
+            } else {
+                let _ = AppPaths::atomic_write(&sig_path, current_sig.as_bytes());
+                tracing::info!(
+                    exe = %exe.display(),
+                    silent_start,
+                    "re-aligned portable autostart shortcut target with current executable"
+                );
+            }
+        })
+        .await;
     });
 }
 
@@ -1837,5 +1951,71 @@ mod tests {
 
         drop(storage);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stage29_portable_autostart_reconcile_decision_handles_relocation() {
+        let old_exe = PathBuf::from(r"D:\PortableOld\catcloud-desktop.exe");
+        let new_exe = PathBuf::from(r"E:\PortableNew\catcloud-desktop.exe");
+        let old_sig = build_autostart_target_signature(&old_exe, true);
+        let new_sig = build_autostart_target_signature(&new_exe, true);
+        let non_silent_sig = build_autostart_target_signature(&new_exe, false);
+
+        // Non-portable or disabled autostart must never reconcile.
+        assert!(!should_reconcile_portable_autostart(
+            false,
+            true,
+            false,
+            None,
+            &new_sig
+        ));
+        assert!(!should_reconcile_portable_autostart(
+            true,
+            false,
+            false,
+            None,
+            &new_sig
+        ));
+
+        // Missing shortcut or missing marker triggers reconciliation.
+        assert!(should_reconcile_portable_autostart(
+            true,
+            true,
+            false,
+            Some(&new_sig),
+            &new_sig
+        ));
+        assert!(should_reconcile_portable_autostart(
+            true,
+            true,
+            true,
+            None,
+            &new_sig
+        ));
+
+        // Relocated exe path or changed `--silent` flag triggers reconciliation.
+        assert!(should_reconcile_portable_autostart(
+            true,
+            true,
+            true,
+            Some(&old_sig),
+            &new_sig
+        ));
+        assert!(should_reconcile_portable_autostart(
+            true,
+            true,
+            true,
+            Some(&new_sig),
+            &non_silent_sig
+        ));
+
+        // Exact match with existing shortcut skips spawning any OS helper.
+        assert!(!should_reconcile_portable_autostart(
+            true,
+            true,
+            true,
+            Some(&new_sig),
+            &new_sig
+        ));
     }
 }

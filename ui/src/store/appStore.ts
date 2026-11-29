@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { createCaptureActions } from "./actions/captureActions";
-import { createDiagnosticsActions } from "./actions/diagnosticsActions";
+import type { createDiagnosticsActions } from "./actions/diagnosticsActions";
 import { createNavActions } from "./actions/navActions";
 import { createPreAccelActions } from "./actions/preaccelActions";
 import { createProbeSubActions } from "./actions/probeSubActions";
@@ -35,6 +35,9 @@ export type {
   ThemeMode,
   ToastNotice,
   TrafficSample,
+  TunPrivilegeSource,
+  TunServiceStatusDto,
+  TunServiceStatusKind,
   UiLanguage,
   WindowMode,
 } from "./types";
@@ -98,9 +101,42 @@ const bootstrap = createStoreBootstrap(storeCore, {
   resetPreAccelRuntime: preAccelModule.resetRuntime,
 });
 
-const diagnosticsActions = createDiagnosticsActions(storeCore, {
-  hydrateFromBackend: () => bootstrap.hydrateFromBackend(),
-});
+type DiagnosticsActions = ReturnType<typeof createDiagnosticsActions>;
+
+let diagnosticsActionsPromise: Promise<DiagnosticsActions> | null = null;
+function loadDiagnosticsActions(): Promise<DiagnosticsActions> {
+  if (!diagnosticsActionsPromise) {
+    diagnosticsActionsPromise = import("./actions/diagnosticsActions").then((mod) =>
+      mod.createDiagnosticsActions(storeCore, {
+        hydrateFromBackend: () => bootstrap.hydrateFromBackend(),
+      })
+    );
+  }
+  return diagnosticsActionsPromise;
+}
+
+const diagnosticsActions: DiagnosticsActions = {
+  copyAiOnboardingForUser: (...args) =>
+    loadDiagnosticsActions().then((a) => a.copyAiOnboardingForUser(...args)),
+  copyAgentBootstrapPrompt: (...args) =>
+    loadDiagnosticsActions().then((a) => a.copyAgentBootstrapPrompt(...args)),
+  openGithubIssueFeedback: (...args) =>
+    loadDiagnosticsActions().then((a) => a.openGithubIssueFeedback(...args)),
+  copySanitizedDiagnosticsForAi: (...args) =>
+    loadDiagnosticsActions().then((a) => a.copySanitizedDiagnosticsForAi(...args)),
+  refreshAllData: (...args) =>
+    loadDiagnosticsActions().then((a) => a.refreshAllData(...args)),
+  refreshDanglingRulesAudit: (...args) =>
+    loadDiagnosticsActions().then((a) => a.refreshDanglingRulesAudit(...args)),
+  repairDanglingRules: (...args) =>
+    loadDiagnosticsActions().then((a) => a.repairDanglingRules(...args)),
+  refreshQuickSites: (...args) =>
+    loadDiagnosticsActions().then((a) => a.refreshQuickSites(...args)),
+  runQuickSitesCheck: (...args) =>
+    loadDiagnosticsActions().then((a) => a.runQuickSitesCheck(...args)),
+  runRefreshExitIp: (...args) =>
+    loadDiagnosticsActions().then((a) => a.runRefreshExitIp(...args)),
+};
 
 export const appStore = {
   getState: storeCore.getState,

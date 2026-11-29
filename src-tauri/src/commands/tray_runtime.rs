@@ -11,6 +11,7 @@ use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary;
 use catcloud_core::core_adapter::config_compiler::build_preaccel_transport_diagnostics;
 use catcloud_core::core_adapter::CoreAdapter;
 use catcloud_core::core_adapter::DNS_TLS_STATUS_HEALTHY;
+use catcloud_core::core_adapter::TunPrivilegeSource;
 use catcloud_core::models::AppConfig;
 use catcloud_core::models::MultiGroup;
 use catcloud_core::models::MultiGroupState;
@@ -556,10 +557,21 @@ fn build_tray_menu_state_with_verify_override(
     let verify_ms = verify_override
         .map(|(_, ms)| ms)
         .unwrap_or(global_status.verify_latency_ms);
-    let tun_ready = is_tun_privilege_ready(state);
-    let eff_tun = cfg.tun.enabled && tun_ready;
+    let tun_priv_source = resolve_tun_privilege_source(state);
+    let tun_ready = tun_priv_source != TunPrivilegeSource::None;
+    let eff_tun = if rt.running && rt.managed_by_service {
+        cfg.tun.enabled && tun_ready && rt.tun_active_in_core
+    } else {
+        cfg.tun.enabled && tun_ready
+    };
     let tun_need_elev = cfg.tun.enabled && !tun_ready;
-    let proxy_active = is_proxy_takeover_active(rt.running, &cfg, tun_ready);
+    let tun_via_service = tun_priv_source == TunPrivilegeSource::Service;
+    let eff_tun_ready_for_takeover = if rt.running && rt.managed_by_service {
+        tun_ready && rt.tun_active_in_core
+    } else {
+        tun_ready
+    };
+    let proxy_active = is_proxy_takeover_active(rt.running, &cfg, eff_tun_ready_for_takeover);
     let global_mode_label = resolve_tray_preaccel_mode_label(
         cfg.preaccel.enabled,
         has_enabled_relays,
@@ -578,6 +590,7 @@ fn build_tray_menu_state_with_verify_override(
         system_proxy_enabled: cfg.system_proxy.enabled,
         tun_enabled: eff_tun,
         tun_needs_elevation: tun_need_elev,
+        tun_via_service,
         windowless_mode: win.windowless,
         capsule_open: win.capsule_open,
         autostart_enabled: cfg.behavior.autostart,
@@ -711,10 +724,21 @@ pub(in crate::commands) fn build_tray_visual_state_with_verify_override(
         cfg.proxy_mode.clone()
     };
     let is_direct_mode = effective_proxy_mode == ProxyMode::Direct;
-    let tun_ready = is_tun_privilege_ready(state);
-    let eff_tun = cfg.tun.enabled && tun_ready;
+    let tun_priv_source = resolve_tun_privilege_source(state);
+    let tun_ready = tun_priv_source != TunPrivilegeSource::None;
+    let eff_tun = if rt.running && rt.managed_by_service {
+        cfg.tun.enabled && tun_ready && rt.tun_active_in_core
+    } else {
+        cfg.tun.enabled && tun_ready
+    };
     let tun_need_elev = cfg.tun.enabled && !tun_ready;
-    let proxy_active = is_proxy_takeover_active(rt.running, &cfg, tun_ready);
+    let tun_via_service = tun_priv_source == TunPrivilegeSource::Service;
+    let eff_tun_ready_for_takeover = if rt.running && rt.managed_by_service {
+        tun_ready && rt.tun_active_in_core
+    } else {
+        tun_ready
+    };
+    let proxy_active = is_proxy_takeover_active(rt.running, &cfg, eff_tun_ready_for_takeover);
     let verify_state = verify_override
         .map(|(s, _)| s.to_string())
         .unwrap_or_else(|| global_status.verify_state.clone());
@@ -846,6 +870,7 @@ pub(in crate::commands) fn build_tray_visual_state_with_verify_override(
         },
         tun_enabled: eff_tun,
         tun_needs_elevation: tun_need_elev,
+        tun_via_service,
         system_proxy_enabled: cfg.system_proxy.enabled,
         preaccel_summary,
         primary_group_summary,
@@ -862,14 +887,20 @@ pub(in crate::commands) fn build_tray_visual_state_with_verify_override(
 }
 
 
-/// Return `true` when TUN virtual NIC privileges are satisfied on the current OS:
-/// - Windows/macOS: current process is elevated (`is_elevated`).
-/// - Linux: process is root OR the resolved Mihomo core binary carries `cap_net_admin` file
-///   capabilities so TUN works without running the desktop GUI as root.
-pub fn is_tun_privilege_ready(state: &AppState) -> bool {
-    let _ = state;
+/// Resolve the active OS privilege source enabling TUN virtual NIC creation:
+/// - Windows: elevated process (`ElevatedProcess`) takes precedence; otherwise ready
+///   `CatCloudHelperService` (`Service`); otherwise `None`.
+/// - Linux: root process (`ElevatedProcess`), or Mihomo binary with `cap_net_admin` (`LinuxCap`).
+/// - macOS / other: elevated process (`ElevatedProcess`) or `None`.
+pub fn resolve_tun_privilege_source(state: &AppState) -> TunPrivilegeSource {
     if default_platform().capabilities().is_elevated {
-        return true;
+        return TunPrivilegeSource::ElevatedProcess;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if state.cached_tun_service_snapshot().is_ready() {
+            return TunPrivilegeSource::Service;
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -877,11 +908,27 @@ pub fn is_tun_privilege_ready(state: &AppState) -> bool {
         let extra = state.extra_binary_candidates();
         if let Ok(res) = resolve_mihomo_binary(&cfg, &state.paths, &extra, false) {
             if let Some(bin_path) = res.path {
-                return catcloud_core::platform::linux::has_mihomo_tun_capability(&bin_path);
+                if catcloud_core::platform::linux::has_mihomo_tun_capability(&bin_path) {
+                    return TunPrivilegeSource::LinuxCap;
+                }
             }
         }
     }
-    false
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = state;
+    }
+    TunPrivilegeSource::None
+}
+
+
+/// Return `true` when TUN virtual NIC privileges are satisfied on the current OS:
+/// - Windows: current process is elevated OR `CatCloudHelperService` is ready (`Running`).
+/// - Linux: process is root OR the resolved Mihomo core binary carries `cap_net_admin` file
+///   capabilities so TUN works without running the desktop GUI as root.
+/// - macOS: current process is elevated (`is_elevated`).
+pub fn is_tun_privilege_ready(state: &AppState) -> bool {
+    resolve_tun_privilege_source(state) != TunPrivilegeSource::None
 }
 
 
@@ -898,7 +945,7 @@ pub(in crate::commands) fn tun_needs_admin_error_message() -> String {
     }
     #[cfg(target_os = "windows")]
     {
-        "NEEDS_ADMIN:开启虚拟网卡（TUN）需要管理员权限，请点击「以管理员身份重启」一键开启"
+        "NEEDS_ADMIN:开启虚拟网卡（TUN）需要安装一次性授权的后台提权服务（或临时以管理员身份重启）"
             .to_string()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -1169,10 +1216,30 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
     let is_direct_mode = effective_proxy_mode == ProxyMode::Direct;
     let preaccel_verify_degraded = cfg.preaccel.enabled && verify_state_trimmed == "degraded";
     let preaccel_verify_probing = cfg.preaccel.enabled && verify_state_trimmed == "probing";
-    let tun_admin_ready = is_tun_privilege_ready(state);
-    let eff_tun = cfg.tun.enabled && tun_admin_ready;
+    let svc_snap = state.cached_tun_service_snapshot();
+    let tun_priv_source = if caps.is_elevated {
+        TunPrivilegeSource::ElevatedProcess
+    } else if cfg!(target_os = "windows") && svc_snap.is_ready() {
+        TunPrivilegeSource::Service
+    } else {
+        resolve_tun_privilege_source(state)
+    };
+    let tun_admin_ready = tun_priv_source != TunPrivilegeSource::None;
+    let eff_tun_by_priv = cfg.tun.enabled && tun_admin_ready;
+    // Prevent false-green TUN reporting when the running core is managed by CatCloudHelperService
+    // and its live controller confirmed TUN did not activate inside the core.
+    let eff_tun = if rt.running && rt.managed_by_service {
+        eff_tun_by_priv && rt.tun_active_in_core
+    } else {
+        eff_tun_by_priv
+    };
     let tun_need_elev = cfg.tun.enabled && !tun_admin_ready;
-    let proxy_active = is_proxy_takeover_active(rt.running, &cfg, tun_admin_ready);
+    let eff_tun_ready_for_takeover = if rt.running && rt.managed_by_service {
+        tun_admin_ready && rt.tun_active_in_core
+    } else {
+        tun_admin_ready
+    };
+    let proxy_active = is_proxy_takeover_active(rt.running, &cfg, eff_tun_ready_for_takeover);
     let has_enabled_relays = !relays.is_empty();
     let preaccel_active = !preaccel_verify_degraded
         && !preaccel_verify_probing
@@ -1310,6 +1377,10 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
         tun_needs_elevation: tun_need_elev,
         power_on_tun_degraded: false,
         tun_admin_ready,
+        tun_privilege_source: tun_priv_source.as_wire_str().to_string(),
+        tun_service_status: svc_snap.status.as_wire_str().to_string(),
+        tun_service_available: svc_snap.service_available,
+        tun_service_version: svc_snap.service_version.clone(),
         effective_tun_mtu: Some(effective_tun_mtu_val),
         preaccel_transport,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1568,6 +1639,7 @@ pub fn handle_tun_toggle_error(app: &AppHandle, err: &str) {
 
 #[tauri::command]
 pub async fn get_runtime_info(state: State<'_, AppState>) -> Result<CoreRuntimeInfoDto, String> {
+    let _ = state.refresh_tun_service_snapshot_async(false).await;
     let live = state.adapter.status().await;
     state.update_cached_runtime(live);
     build_runtime_info_dto(&state)

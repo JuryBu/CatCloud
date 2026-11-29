@@ -1,6 +1,7 @@
 pub mod binary_resolver;
 pub mod config_compiler;
 pub mod dns_diag;
+pub mod helper_service;
 pub mod hot_reload;
 pub mod mihomo;
 pub mod port_guard;
@@ -41,6 +42,19 @@ pub use dns_diag::{
     DNS_TLS_STATUS_HEALTHY, DnsTlsDiagnostics, analyze_dns_tls_diagnostics,
     analyze_dns_tls_diagnostics_from_log_file,
 };
+pub use helper_service::{
+    HELPER_BINARY_NAME, HELPER_MAX_RESPONSE_BYTES, HELPER_PROTOCOL_VERSION,
+    HELPER_RPC_FAST_PROBE_TIMEOUT, HELPER_RPC_PROBE_TIMEOUT, HELPER_RPC_RELOAD_TIMEOUT,
+    HELPER_RPC_START_TIMEOUT, HELPER_RPC_STATUS_TIMEOUT, HELPER_RPC_STDERR_TIMEOUT,
+    HELPER_RPC_STOP_MAX_TIMEOUT, HELPER_SERVICE_NAME, HELPER_SERVICE_PIPE_NAME,
+    HELPER_TEST_PIPE_ENV, HELPER_TEST_PIPE_PREFIX, HELPER_TEST_ROOT_ENV, HelperRpcResponse,
+    ReloadCoreRpcParams, StartCoreRpcParams, StopCoreRpcParams, TunPrivilegeSource,
+    TunServiceSnapshot, TunServiceStatus, install_or_upgrade_tun_service_elevated,
+    is_helper_service_ready_fast, probe_tun_service_snapshot, production_service_root,
+    quote_windows_arg, resolve_bundled_helper_service_binary, resolve_helper_service_binary,
+    rpc_get_stderr_tail, rpc_ping, rpc_reload_core, rpc_start_core, rpc_status, rpc_status_sync,
+    rpc_stop_core, sync_tun_service_core_elevated, uninstall_tun_service_elevated,
+};
 pub use hot_reload::{
     ConfigWatcherHandle, DEFAULT_DEBOUNCE_WINDOW, DebounceDecision, DiskReloadOptions,
     DiskReloadSnapshot, HotReloadCoordinator, HotReloadDebouncer, classify_config_diff,
@@ -51,9 +65,10 @@ pub use mihomo::{
     ControllerEndpointSource, LiveCoreConfigSnapshot, MihomoAdapter,
     RUNTIME_CONTROLLER_META_FILENAME, ResolvedControllerEndpoint, RuntimeControllerMeta,
     generate_controller_secret, is_internal_or_preaccel_connection,
-    is_trusted_loopback_secret_endpoint, read_live_runtime_controller_meta,
-    remove_runtime_controller_meta, resolve_effective_controller_endpoint,
-    resolve_effective_controller_endpoint_info, verify_config_with_binary,
+    is_listener_owned_by_resolved_core, is_trusted_loopback_secret_endpoint,
+    read_live_runtime_controller_meta, remove_runtime_controller_meta,
+    resolve_effective_controller_endpoint, resolve_effective_controller_endpoint_info,
+    verify_config_with_binary,
 };
 pub use port_guard::{
     AllocatedPorts as CoreAllocatedPorts, PortShiftNotice as CorePortShiftNotice,
@@ -138,6 +153,10 @@ pub struct CoreRuntimeStatus {
     pub last_reload_at: Option<String>,
     pub last_reload_level: Option<ReloadLevel>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub managed_by_service: bool,
+    #[serde(default)]
+    pub tun_active_in_core: bool,
 }
 
 impl Default for CoreRuntimeStatus {
@@ -163,6 +182,8 @@ impl Default for CoreRuntimeStatus {
             last_reload_at: None,
             last_reload_level: None,
             last_error: None,
+            managed_by_service: false,
+            tun_active_in_core: false,
         }
     }
 }
@@ -250,8 +271,8 @@ pub struct CoreLogLine {
     pub timestamp: String,
 }
 
-/// Parameters required to launch a core subprocess.
-#[derive(Debug, Clone)]
+/// Parameters required to launch a core subprocess or helper-service managed core.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreStartRequest {
     pub binary_path: PathBuf,
     pub working_dir: PathBuf,
@@ -263,6 +284,11 @@ pub struct CoreStartRequest {
     pub node_count: usize,
     pub rule_count: usize,
     pub active_selections: BTreeMap<String, String>,
+    /// When `true` (e.g. headless offline CLI L3 restart under helper service mode), the service
+    /// does not bind core lifetime to the caller PID (`watch_owner_pid = false`), and dropping the
+    /// adapter preserves `runtime-controller.json` without stopping the core.
+    #[serde(default)]
+    pub detach_on_drop: bool,
 }
 
 /// Unified asynchronous proxy core adapter contract (implemented by Mihomo; extensible to sing-box/Xray).

@@ -1,5 +1,105 @@
 ﻿!include LogicLib.nsh
 
+!macro _CatCloudCheckSilentOrUpdate RESULT_VAR
+  !ifdef CATCLOUD_CSU_SEQ
+    !define /math _CATCLOUD_CSU_NEXT ${CATCLOUD_CSU_SEQ} + 1
+    !undef CATCLOUD_CSU_SEQ
+    !define CATCLOUD_CSU_SEQ ${_CATCLOUD_CSU_NEXT}
+    !undef _CATCLOUD_CSU_NEXT
+  !else
+    !define CATCLOUD_CSU_SEQ 1
+  !endif
+  !define CATCLOUD_CSU_UID "${CATCLOUD_CSU_SEQ}_${__LINE__}"
+
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+
+  StrCpy ${RESULT_VAR} "0"
+  ${If} ${Silent}
+    StrCpy ${RESULT_VAR} "1"
+  ${EndIf}
+
+  ; Pure inline scan of `$CMDLINE` for standalone `/P` or `/UPDATE` switches (zero non-un. Function
+  ; calls, 100% valid in both Section Install and Section Uninstall).
+  ${If} ${RESULT_VAR} == "0"
+    StrLen $1 $CMDLINE
+    StrCpy $2 0
+    catcloud_csu_cmd_${CATCLOUD_CSU_UID}:
+    ${If} $2 >= $1
+      Goto catcloud_csu_cmd_done_${CATCLOUD_CSU_UID}
+    ${EndIf}
+    StrCpy $5 "0"
+    ${If} $2 == 0
+      StrCpy $5 "1"
+    ${Else}
+      IntOp $4 $2 - 1
+      StrCpy $3 $CMDLINE 1 $4
+      ${If} $3 == " "
+        StrCpy $5 "1"
+      ${ElseIf} $3 == "$\t"
+        StrCpy $5 "1"
+      ${ElseIf} $3 == '"'
+        StrCpy $5 "1"
+      ${EndIf}
+    ${EndIf}
+    ${If} $5 == "1"
+      StrCpy $3 $CMDLINE 2 $2
+      ${If} $3 == "/P"
+        IntOp $4 $2 + 2
+        ${If} $4 >= $1
+          StrCpy ${RESULT_VAR} "1"
+          Goto catcloud_csu_cmd_done_${CATCLOUD_CSU_UID}
+        ${Else}
+          StrCpy $3 $CMDLINE 1 $4
+          ${If} $3 == " "
+            StrCpy ${RESULT_VAR} "1"
+            Goto catcloud_csu_cmd_done_${CATCLOUD_CSU_UID}
+          ${ElseIf} $3 == "$\t"
+            StrCpy ${RESULT_VAR} "1"
+            Goto catcloud_csu_cmd_done_${CATCLOUD_CSU_UID}
+          ${ElseIf} $3 == '"'
+            StrCpy ${RESULT_VAR} "1"
+            Goto catcloud_csu_cmd_done_${CATCLOUD_CSU_UID}
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+      StrCpy $3 $CMDLINE 7 $2
+      ${If} $3 == "/UPDATE"
+        IntOp $4 $2 + 7
+        ${If} $4 >= $1
+          StrCpy ${RESULT_VAR} "1"
+          Goto catcloud_csu_cmd_done_${CATCLOUD_CSU_UID}
+        ${Else}
+          StrCpy $3 $CMDLINE 1 $4
+          ${If} $3 == " "
+            StrCpy ${RESULT_VAR} "1"
+            Goto catcloud_csu_cmd_done_${CATCLOUD_CSU_UID}
+          ${ElseIf} $3 == "$\t"
+            StrCpy ${RESULT_VAR} "1"
+            Goto catcloud_csu_cmd_done_${CATCLOUD_CSU_UID}
+          ${ElseIf} $3 == '"'
+            StrCpy ${RESULT_VAR} "1"
+            Goto catcloud_csu_cmd_done_${CATCLOUD_CSU_UID}
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    IntOp $2 $2 + 1
+    Goto catcloud_csu_cmd_${CATCLOUD_CSU_UID}
+    catcloud_csu_cmd_done_${CATCLOUD_CSU_UID}:
+  ${EndIf}
+
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  !undef CATCLOUD_CSU_UID
+!macroend
+
 !macro CatCloudGracefulShutdownRunning MODE
   !ifdef CATCLOUD_GS_SEQ
     !define /math _CATCLOUD_GS_NEXT ${CATCLOUD_GS_SEQ} + 1
@@ -79,80 +179,7 @@
   ; Step 3: Still locked after 6000ms -> prompt (unless silent / /P / /UPDATE) and stop safely
   ; so Tauri's CheckIfAppIsRunning never force-kills the process leaving stale proxy/TUN state.
   catcloud_gs_locked_${CATCLOUD_GS_UID}:
-  StrCpy $0 "0"
-  ${If} ${Silent}
-    StrCpy $0 "1"
-  ${EndIf}
-
-  ; Pure inline scan of `$CMDLINE` for standalone `/P` or `/UPDATE` switches (zero non-un. Function
-  ; calls, 100% valid in both Section Install and Section Uninstall).
-  ${If} $0 == "0"
-    StrLen $1 $CMDLINE
-    StrCpy $2 0
-    catcloud_gs_cmd_${CATCLOUD_GS_UID}:
-    ${If} $2 >= $1
-      Goto catcloud_gs_cmd_done_${CATCLOUD_GS_UID}
-    ${EndIf}
-    StrCpy $5 "0"
-    ${If} $2 == 0
-      StrCpy $5 "1"
-    ${Else}
-      IntOp $4 $2 - 1
-      StrCpy $3 $CMDLINE 1 $4
-      ${If} $3 == " "
-        StrCpy $5 "1"
-      ${ElseIf} $3 == "$\t"
-        StrCpy $5 "1"
-      ${ElseIf} $3 == '"'
-        StrCpy $5 "1"
-      ${EndIf}
-    ${EndIf}
-    ${If} $5 == "1"
-      StrCpy $3 $CMDLINE 2 $2
-      ${If} $3 == "/P"
-        IntOp $4 $2 + 2
-        ${If} $4 >= $1
-          StrCpy $0 "1"
-          Goto catcloud_gs_cmd_done_${CATCLOUD_GS_UID}
-        ${Else}
-          StrCpy $3 $CMDLINE 1 $4
-          ${If} $3 == " "
-            StrCpy $0 "1"
-            Goto catcloud_gs_cmd_done_${CATCLOUD_GS_UID}
-          ${ElseIf} $3 == "$\t"
-            StrCpy $0 "1"
-            Goto catcloud_gs_cmd_done_${CATCLOUD_GS_UID}
-          ${ElseIf} $3 == '"'
-            StrCpy $0 "1"
-            Goto catcloud_gs_cmd_done_${CATCLOUD_GS_UID}
-          ${EndIf}
-        ${EndIf}
-      ${EndIf}
-      StrCpy $3 $CMDLINE 7 $2
-      ${If} $3 == "/UPDATE"
-        IntOp $4 $2 + 7
-        ${If} $4 >= $1
-          StrCpy $0 "1"
-          Goto catcloud_gs_cmd_done_${CATCLOUD_GS_UID}
-        ${Else}
-          StrCpy $3 $CMDLINE 1 $4
-          ${If} $3 == " "
-            StrCpy $0 "1"
-            Goto catcloud_gs_cmd_done_${CATCLOUD_GS_UID}
-          ${ElseIf} $3 == "$\t"
-            StrCpy $0 "1"
-            Goto catcloud_gs_cmd_done_${CATCLOUD_GS_UID}
-          ${ElseIf} $3 == '"'
-            StrCpy $0 "1"
-            Goto catcloud_gs_cmd_done_${CATCLOUD_GS_UID}
-          ${EndIf}
-        ${EndIf}
-      ${EndIf}
-    ${EndIf}
-    IntOp $2 $2 + 1
-    Goto catcloud_gs_cmd_${CATCLOUD_GS_UID}
-    catcloud_gs_cmd_done_${CATCLOUD_GS_UID}:
-  ${EndIf}
+  !insertmacro _CatCloudCheckSilentOrUpdate $0
 
   ${If} $0 == "0"
     !if "${MODE}" == "UNINSTALL"
@@ -184,4 +211,108 @@
   Pop $1
   Pop $0
   !undef CATCLOUD_GS_UID
+!macroend
+
+!macro CatCloudUninstallHelperService
+  !ifdef CATCLOUD_UHS_SEQ
+    !define /math _CATCLOUD_UHS_NEXT ${CATCLOUD_UHS_SEQ} + 1
+    !undef CATCLOUD_UHS_SEQ
+    !define CATCLOUD_UHS_SEQ ${_CATCLOUD_UHS_NEXT}
+    !undef _CATCLOUD_UHS_NEXT
+  !else
+    !define CATCLOUD_UHS_SEQ 1
+  !endif
+  !define CATCLOUD_UHS_UID "${CATCLOUD_UHS_SEQ}_${__LINE__}"
+
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $R0
+
+  ; Skip helper service removal during silent uninstall or in-place upgrade (/S, /UPDATE, /P)
+  ; so auto-update preserves the user's already-authorized CatCloudHelperService without prompting.
+  !insertmacro _CatCloudCheckSilentOrUpdate $0
+  ${If} $0 != "0"
+    Goto catcloud_uhs_done_${CATCLOUD_UHS_UID}
+  ${EndIf}
+
+  ; Resolve %ProgramData% via environment variable (falling back to all-users AppData if unset).
+  ClearErrors
+  ReadEnvStr $R0 "ProgramData"
+  ClearErrors
+  ${If} $R0 == ""
+    SetShellVarContext all
+    StrCpy $R0 $APPDATA
+    SetShellVarContext current
+  ${EndIf}
+  ${If} $R0 == ""
+    Goto catcloud_uhs_done_${CATCLOUD_UHS_UID}
+  ${EndIf}
+
+  ; Normalize optional trailing backslash.
+  StrCpy $1 $R0 1 -1
+  ${If} $1 == "\"
+    StrCpy $R0 $R0 -1
+  ${EndIf}
+  ${If} $R0 == ""
+    Goto catcloud_uhs_done_${CATCLOUD_UHS_UID}
+  ${EndIf}
+
+  ; Only prompt UAC when the helper service is actually installed under %ProgramData%.
+  StrCpy $1 "$R0\CatCloud\service\catcloud-service.exe"
+  IfFileExists "$1" 0 catcloud_uhs_done_${CATCLOUD_UHS_UID}
+
+  ; Prefer invoking the bundled helper binary from $INSTDIR so `%ProgramData%\CatCloud\service`
+  ; is not self-locked and can be removed completely (falling back to the installed copy if absent).
+  IfFileExists "$INSTDIR\resources\service\catcloud-service.exe" 0 +2
+    StrCpy $1 "$INSTDIR\resources\service\catcloud-service.exe"
+
+  ; Allocate 32-bit Unicode SHELLEXECUTEINFOW (15 x 4-byte fields = 60 bytes):
+  ; cbSize(60), fMask(SEE_MASK_NOCLOSEPROCESS|SEE_MASK_NOASYNC=0x140), hwnd($HWNDPARENT),
+  ; lpVerb("runas"), lpFile($1), lpParameters("--uninstall"), lpDirectory(0), nShow(SW_HIDE=0),
+  ; hInstApp(0), lpIDList(0), lpClass(0), hkeyClass(0), dwHotKey(0), hMonitor(0), hProcess(0).
+  System::Call '*(i 60, i 0x140, p $HWNDPARENT, w "runas", w r1, w "--uninstall", p 0, i 0, p 0, p 0, p 0, p 0, i 0, p 0, p 0) p.r2'
+  ${If} $2 != 0
+  ${AndIf} $2 != ""
+    System::Call 'shell32::ShellExecuteExW(p r2) i.r3'
+    ${If} $3 != 0
+    ${AndIf} $3 != ""
+      ; Extract hProcess (15th field, offset 56) and wait synchronously up to 15s.
+      System::Call '*$2(i, i, p, p, p, p, p, i, p, p, p, p, i, p, p.r4)'
+      ${If} $4 != 0
+      ${AndIf} $4 != -1
+      ${AndIf} $4 != ""
+        System::Call 'kernel32::WaitForSingleObject(p r4, i 15000)'
+        System::Call 'kernel32::CloseHandle(p r4)'
+      ${EndIf}
+    ${EndIf}
+    ; Free allocated wide-string buffers (lpVerb, lpFile, lpParameters) and the struct block.
+    System::Call '*$2(i, i, p, p.r3, p.r4, p.r5)'
+    ${If} $3 != 0
+    ${AndIf} $3 != ""
+      System::Free $3
+    ${EndIf}
+    ${If} $4 != 0
+    ${AndIf} $4 != ""
+      System::Free $4
+    ${EndIf}
+    ${If} $5 != 0
+    ${AndIf} $5 != ""
+      System::Free $5
+    ${EndIf}
+    System::Free $2
+  ${EndIf}
+
+  catcloud_uhs_done_${CATCLOUD_UHS_UID}:
+  Pop $R0
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+  !undef CATCLOUD_UHS_UID
 !macroend

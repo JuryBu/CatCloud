@@ -48,6 +48,11 @@ import type {
   SanitizedDiagnosticsDto,
   CoreRuntimeInfo,
   RuntimeInfoDto,
+  TunPrivilegeSource,
+  TunServiceStatusKind,
+  TunServiceStatusDto,
+  InstallTunServiceResultDto,
+  UninstallTunServiceResultDto,
   ExitIpInfo,
   SiteCheckItem,
   SwitchResult,
@@ -435,6 +440,43 @@ const MOCK_QUICK_SITES: SiteCheckItem[] = [
 const previewTunNeedsAdmin = !isTauriEnv() && hasPreviewTunNeedsAdminFlag();
 const previewUpdateModal = !isTauriEnv() && hasPreviewUpdateModalFlag();
 
+const VALID_PREVIEW_TUN_SVC_STATUSES = new Set<TunServiceStatusKind>([
+  "unsupported",
+  "not_installed",
+  "running",
+  "stopped",
+  "core_mismatch",
+  "service_outdated",
+  "auth_unavailable",
+  "error",
+]);
+const rawPreviewTunServiceStatus = !isTauriEnv()
+  ? getPreviewQueryParam("preview_tun_service_status")
+  : null;
+const initialPreviewTunServiceStatus: TunServiceStatusKind =
+  rawPreviewTunServiceStatus &&
+  VALID_PREVIEW_TUN_SVC_STATUSES.has(rawPreviewTunServiceStatus as TunServiceStatusKind)
+    ? (rawPreviewTunServiceStatus as TunServiceStatusKind)
+    : previewTunNeedsAdmin
+      ? "not_installed"
+      : "running";
+const initialPreviewTunServiceAvailable =
+  initialPreviewTunServiceStatus !== "unsupported" &&
+  getPreviewQueryParam("preview_tun_service_available") !== "0";
+const initialPreviewTunServiceRunning = initialPreviewTunServiceStatus === "running";
+const initialPreviewTunAdminReady = !previewTunNeedsAdmin && initialPreviewTunServiceRunning;
+const initialPreviewTunPrivilegeSource: TunPrivilegeSource = initialPreviewTunServiceRunning
+  ? "service"
+  : "none";
+const initialPreviewTunServiceVersion: string | null =
+  initialPreviewTunServiceStatus === "not_installed" ||
+  initialPreviewTunServiceStatus === "unsupported"
+    ? null
+    : initialPreviewTunServiceStatus === "service_outdated"
+      ? "0.1.5"
+      : "0.1.6";
+let mockProcessElevated = false;
+
 const MOCK_UPDATE_VERSION = "0.1.6";
 const MOCK_UPDATE_SHA256 =
   "8f4e2a91c6d07b3f5e1a84c29d0b7e63f1a24c8b9e0d3f5a7c1b2d4e6f8a9012";
@@ -537,6 +579,7 @@ let mockFullConfig: FullAppConfig = {
   tun: {
     enabled: mockConfig.tun_enabled,
     stack_mode: mockConfig.tun_stack_mode,
+    service_mode: initialPreviewTunServiceRunning,
   },
   controller_host: "127.0.0.1",
   controller_port: DEFAULT_APP_CONFIG.controller_port,
@@ -754,10 +797,14 @@ let mockRuntime: CoreRuntimeInfo = {
   },
   captive_portal_required: false,
   system_proxy_enabled: mockConfig.system_proxy_enabled,
-  tun_enabled: mockConfig.tun_enabled && !previewTunNeedsAdmin,
+  tun_enabled: mockConfig.tun_enabled && initialPreviewTunAdminReady,
   tun_configured: mockConfig.tun_enabled,
-  tun_needs_elevation: mockConfig.tun_enabled && previewTunNeedsAdmin,
-  tun_admin_ready: !previewTunNeedsAdmin,
+  tun_needs_elevation: mockConfig.tun_enabled && !initialPreviewTunAdminReady,
+  tun_admin_ready: initialPreviewTunAdminReady,
+  tun_privilege_source: initialPreviewTunPrivilegeSource,
+  tun_service_status: initialPreviewTunServiceStatus,
+  tun_service_available: initialPreviewTunServiceAvailable,
+  tun_service_version: initialPreviewTunServiceVersion,
   app_version: "0.1.5",
   os_label: "Windows 11 x64",
   autostart_enabled: true,
@@ -3095,7 +3142,11 @@ export const previewApi = {
   },
 
   async relaunchAsAdmin(enableTun = true): Promise<boolean> {
+    mockProcessElevated = true;
     mockRuntime.tun_admin_ready = true;
+    if (mockRuntime.tun_privilege_source !== "service") {
+          mockRuntime.tun_privilege_source = "elevated_process";
+        }
     mockGlobalPreAccel = {
           ...mockGlobalPreAccel,
           is_elevated: true,
@@ -3109,6 +3160,96 @@ export const previewApi = {
     mockRuntime.tun_needs_elevation = false;
     syncMockPreAccelRuntime();
     return true;
+  },
+
+  async getTunServiceStatus(): Promise<TunServiceStatusDto> {
+    const status: TunServiceStatusKind = mockRuntime.tun_service_status ?? "not_installed";
+    const available = mockRuntime.tun_service_available ?? true;
+    const detail =
+          status === "core_mismatch"
+            ? "Bundled core version differs from installed helper service"
+            : status === "service_outdated"
+              ? "Helper service version is older than current app"
+              : status === "stopped"
+                ? "Helper service is installed but stopped"
+                : status === "auth_unavailable"
+                  ? "Helper service auth token unavailable"
+                  : status === "error"
+                    ? "Failed to reach helper service"
+                    : null;
+    return {
+          status,
+          service_available: available,
+          service_version: mockRuntime.tun_service_version ?? null,
+          mihomo_version:
+            status === "running" ||
+            status === "stopped" ||
+            status === "core_mismatch" ||
+            status === "service_outdated"
+              ? status === "core_mismatch"
+                ? "v1.19.30"
+                : mockRuntime.core_version
+              : null,
+          running_core_pid:
+            status === "running" && mockRuntime.running && mockRuntime.tun_enabled ? 24180 : null,
+          detail,
+        };
+  },
+
+  async installTunService(enableTun = true): Promise<InstallTunServiceResultDto> {
+    mockRuntime.tun_service_status = "running";
+    mockRuntime.tun_service_available = true;
+    mockRuntime.tun_service_version = "0.1.6";
+    mockRuntime.tun_privilege_source = "service";
+    mockRuntime.tun_admin_ready = true;
+    mockFullConfig.tun = {
+          ...(mockFullConfig.tun ?? {}),
+          service_mode: true,
+        };
+    if (enableTun) {
+          mockConfig.tun_enabled = true;
+          mockFullConfig.tun.enabled = true;
+        }
+    mockRuntime.tun_configured = mockConfig.tun_enabled;
+    mockRuntime.tun_enabled = mockConfig.tun_enabled;
+    mockRuntime.tun_needs_elevation = false;
+    syncMockPreAccelRuntime();
+    const service_status = await previewApi.getTunServiceStatus();
+    return {
+          installed: true,
+          cancelled: false,
+          tun_enabled: mockRuntime.tun_enabled,
+          tun_error: null,
+          service_status,
+          runtime: structuredClone(mockRuntime),
+        };
+  },
+
+  async uninstallTunService(): Promise<UninstallTunServiceResultDto> {
+    const elevated = mockProcessElevated;
+    mockRuntime.tun_service_status = "not_installed";
+    mockRuntime.tun_service_version = null;
+    mockRuntime.tun_privilege_source = elevated ? "elevated_process" : "none";
+    mockRuntime.tun_admin_ready = elevated;
+    if (!elevated) {
+          mockConfig.tun_enabled = false;
+        }
+    mockFullConfig.tun = {
+          ...(mockFullConfig.tun ?? {}),
+          enabled: mockConfig.tun_enabled,
+          service_mode: false,
+        };
+    mockRuntime.tun_configured = mockConfig.tun_enabled;
+    mockRuntime.tun_enabled = mockConfig.tun_enabled && mockRuntime.tun_admin_ready;
+    mockRuntime.tun_needs_elevation = false;
+    syncMockPreAccelRuntime();
+    const service_status = await previewApi.getTunServiceStatus();
+    return {
+          uninstalled: true,
+          cancelled: false,
+          service_status,
+          runtime: structuredClone(mockRuntime),
+        };
   },
 
   async checkAppUpdate(): Promise<AppUpdateCheckResult> {

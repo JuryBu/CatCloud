@@ -3,7 +3,16 @@
 use anyhow::{Context, Result};
 use catcloud_core::{AppPaths, agent_docs};
 use catcloud_core::config;
-use catcloud_core::core_adapter::{format_host_port, resolve_mihomo_binary};
+#[cfg(target_os = "windows")]
+use catcloud_core::core_adapter::is_helper_service_ready_fast;
+use catcloud_core::core_adapter::{
+    TunPrivilegeSource, TunServiceSnapshot, format_host_port, probe_tun_service_snapshot,
+    resolve_mihomo_binary,
+};
+#[cfg(all(test, windows))]
+use catcloud_core::core_adapter::{TunServiceStatus, resolve_bundled_helper_service_binary};
+#[cfg(test)]
+use catcloud_core::core_adapter::{HELPER_TEST_PIPE_ENV, HELPER_TEST_ROOT_ENV};
 use catcloud_core::models::AppConfig;
 use catcloud_core::platform::default_platform;
 use catcloud_core::preaccel::global_tunnel::locate_windivert_files;
@@ -485,16 +494,16 @@ pub(super) async fn build_status_payload(paths: &AppPaths) -> Result<(Value, Str
     let mihomo_bin = resolve_mihomo_binary(&cfg, paths, &[], false)
         .ok()
         .and_then(|r| r.path);
+    let service_snap = probe_cli_tun_service_snapshot(paths, mihomo_bin.as_deref());
+    let service_ready = service_snap.is_ready();
+    let tun_privilege_source =
+        resolve_cli_tun_privilege_source(&caps, mihomo_bin.as_deref(), service_ready);
+    let tun_privilege_ready = tun_privilege_source != TunPrivilegeSource::None;
     let tun_configured = cfg.tun.enabled;
     let active_ports = inspect_active_core_ports(paths, &cfg).await;
     let (tun_enabled, tun_needs_elevation, tun_runtime_source) =
-        resolve_cli_effective_tun_state_with_probe(
-            &cfg,
-            &caps,
-            mihomo_bin.as_deref(),
-            &active_ports,
-        )
-        .await;
+        resolve_cli_effective_tun_state_with_privilege(&cfg, tun_privilege_ready, &active_ports)
+            .await;
     let wd_files = locate_windivert_files(paths, cfg.preaccel.windivert_dir.as_deref());
     let subs = db.list_subscriptions()?;
     let nodes = db.list_nodes()?;
@@ -536,6 +545,8 @@ pub(super) async fn build_status_payload(paths: &AppPaths) -> Result<(Value, Str
         "tun_configured": tun_configured,
         "tun_needs_elevation": tun_needs_elevation,
         "tun_source": tun_runtime_source,
+        "tun_service_status": service_snap.status.as_wire_str(),
+        "tun_privilege_source": tun_privilege_source.as_wire_str(),
         "mixed_port": eff_mixed,
         "controller_addr": format_host_port(&active_ports.endpoint.host, eff_ctrl),
         "dns_listen_addr": format_host_port(&cfg.dns_listen_host, eff_dns),
@@ -570,13 +581,15 @@ pub(super) async fn build_status_payload(paths: &AppPaths) -> Result<(Value, Str
         "false"
     };
     let human = format!(
-        "CatCloud CLI v{} | core_running={} | portable={} | mode={} | port={} | tun={} | nodes={} | groups={} | global_preaccel={} (windivert={})",
+        "CatCloud CLI v{} | core_running={} | portable={} | mode={} | port={} | tun={} (priv={}, service={}) | nodes={} | groups={} | global_preaccel={} (windivert={})",
         env!("CARGO_PKG_VERSION"),
         active_ports.core_running,
         paths.is_portable,
         cfg.proxy_mode.as_str(),
         eff_mixed,
         tun_summary,
+        tun_privilege_source.as_wire_str(),
+        service_snap.status.as_wire_str(),
         node_count,
         group_count,
         cfg.preaccel.global_bypass_enabled,
@@ -585,11 +598,78 @@ pub(super) async fn build_status_payload(paths: &AppPaths) -> Result<(Value, Str
     Ok((out, human))
 }
 
-pub(super) fn is_cli_tun_privilege_ready(
+/// Under `#[cfg(test)]`, avoid touching the host machine's production Windows SCM unless the test
+/// explicitly configured both isolated `%TEMP%` helper override environment variables.
+pub(super) fn should_probe_helper_service_in_current_env() -> bool {
+    #[cfg(test)]
+    {
+        std::env::var_os(HELPER_TEST_PIPE_ENV).is_some_and(|v| !v.is_empty())
+            && std::env::var_os(HELPER_TEST_ROOT_ENV).is_some_and(|v| !v.is_empty())
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+pub(super) fn probe_cli_tun_service_snapshot(
+    paths: &AppPaths,
+    mihomo_binary: Option<&Path>,
+) -> TunServiceSnapshot {
+    if !should_probe_helper_service_in_current_env() {
+        #[cfg(all(test, windows))]
+        {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let svc_bin = resolve_bundled_helper_service_binary(exe_dir.as_deref());
+            return TunServiceSnapshot {
+                status: TunServiceStatus::NotInstalled,
+                service_available: svc_bin.is_some(),
+                service_binary_path: svc_bin,
+                service_version: None,
+                protocol_version: None,
+                mihomo_version: None,
+                mihomo_sha256: None,
+                running_core_pid: None,
+                detail: None,
+            };
+        }
+        #[cfg(not(all(test, windows)))]
+        {
+            return TunServiceSnapshot::unsupported();
+        }
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    probe_tun_service_snapshot(paths, mihomo_binary, exe_dir.as_deref())
+}
+
+pub(super) fn is_cli_helper_service_ready_fast(
+    mihomo_binary: Option<&Path>,
+    allow_service_probe: bool,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        allow_service_probe && is_helper_service_ready_fast(mihomo_binary)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (mihomo_binary, allow_service_probe);
+        false
+    }
+}
+
+pub(super) fn is_cli_tun_privilege_ready_with_service(
     caps: &catcloud_core::platform::PlatformCapabilities,
     mihomo_binary: Option<&Path>,
+    allow_service_probe: bool,
 ) -> bool {
     if caps.is_elevated {
+        return true;
+    }
+    if is_cli_helper_service_ready_fast(mihomo_binary, allow_service_probe) {
         return true;
     }
     #[cfg(target_os = "linux")]
@@ -598,18 +678,49 @@ pub(super) fn is_cli_tun_privilege_ready(
             return catcloud_core::platform::linux::has_mihomo_tun_capability(bin);
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = mihomo_binary;
     false
 }
 
-pub(super) async fn resolve_cli_effective_tun_state_with_probe(
-    cfg: &AppConfig,
+pub(super) fn resolve_cli_tun_privilege_source(
     caps: &catcloud_core::platform::PlatformCapabilities,
     mihomo_binary: Option<&Path>,
+    service_ready: bool,
+) -> TunPrivilegeSource {
+    if caps.is_elevated {
+        return TunPrivilegeSource::ElevatedProcess;
+    }
+    if service_ready {
+        return TunPrivilegeSource::Service;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(bin) = mihomo_binary {
+            if catcloud_core::platform::linux::has_mihomo_tun_capability(bin) {
+                return TunPrivilegeSource::LinuxCap;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = mihomo_binary;
+    TunPrivilegeSource::None
+}
+
+pub(super) fn is_cli_tun_privilege_ready(
+    caps: &catcloud_core::platform::PlatformCapabilities,
+    mihomo_binary: Option<&Path>,
+) -> bool {
+    is_cli_tun_privilege_ready_with_service(
+        caps,
+        mihomo_binary,
+        should_probe_helper_service_in_current_env(),
+    )
+}
+
+async fn resolve_cli_effective_tun_state_with_privilege(
+    cfg: &AppConfig,
+    tun_privilege_ready: bool,
     active_ports: &ActiveCorePortState,
 ) -> (bool, bool, &'static str) {
-    let tun_privilege_ready = is_cli_tun_privilege_ready(caps, mihomo_binary);
     let tun_configured = cfg.tun.enabled;
     let core_running = active_ports.core_running;
     let has_live_tun_connections = if core_running {
@@ -625,6 +736,16 @@ pub(super) async fn resolve_cli_effective_tun_state_with_probe(
         has_live_tun_connections,
         live_tun_enable,
     )
+}
+
+pub(super) async fn resolve_cli_effective_tun_state_with_probe(
+    cfg: &AppConfig,
+    caps: &catcloud_core::platform::PlatformCapabilities,
+    mihomo_binary: Option<&Path>,
+    active_ports: &ActiveCorePortState,
+) -> (bool, bool, &'static str) {
+    let tun_privilege_ready = is_cli_tun_privilege_ready(caps, mihomo_binary);
+    resolve_cli_effective_tun_state_with_privilege(cfg, tun_privilege_ready, active_ports).await
 }
 
 pub(super) async fn resolve_cli_effective_tun_state(

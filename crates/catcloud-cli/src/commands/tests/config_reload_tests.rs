@@ -21,10 +21,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use crate::commands::{Commands, ConfigCommand, PreaccelCommand, ReloadArgs, dispatch};
 use crate::commands::config_reload::{
-    ActiveCorePortState, build_config_validate_payload, build_live_baseline_config_from_runtime,
-    execute_config_export_gateway, execute_config_reload, parse_gateway_export_profile,
+    ActiveCorePortState, DESKTOP_RELOAD_ALLOW_RESTART_TIMEOUT, DESKTOP_RELOAD_DEFAULT_TIMEOUT,
+    build_config_validate_payload, build_live_baseline_config_from_runtime,
+    desktop_reload_wait_timeout, execute_config_export_gateway, execute_config_reload,
+    is_port_owned_by_resolved_core, parse_gateway_export_profile,
     resolve_compile_and_preview_ports, run_config_reload_inner,
-    run_config_reload_with_desktop_handoff,
+    run_config_reload_inner_with_options, run_config_reload_with_desktop_handoff,
 };
 use crate::commands::preaccel::read_tun_mtu_from_runtime_yaml;
 use crate::commands::redact_helpers::open_storage;
@@ -295,6 +297,7 @@ async fn config_validate_separates_active_core_ports_from_new_instance_preview_a
             pid: Some(std::process::id()),
             process_start_time_unix: get_process_start_time_unix(std::process::id()),
             binary_path: None,
+            managed_by_service: false,
             source: ControllerEndpointSource::LiveRuntimeMeta,
         },
         live_config: None,
@@ -428,6 +431,7 @@ fn live_baseline_reads_tun_section_beyond_512_lines_of_fake_ip_filter() {
         pid: None,
         process_start_time_unix: None,
         binary_path: None,
+        managed_by_service: false,
         source: ControllerEndpointSource::ExplicitConfigSecret,
     };
 
@@ -1324,6 +1328,153 @@ async fn stage23_reload_handoff_uses_desktop_ack_rejects_nonzero_and_falls_back_
     assert!(ok3, "offline fallback compile/write failed: {out3}");
     assert_eq!(out3["live_reload_signaled"], json!(false));
     assert_eq!(out3["via"], json!("direct_controller"));
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn stage29_desktop_reload_timeout_and_managed_by_service_port_ownership() {
+    use catcloud_core::core_adapter::ControllerEndpointSource;
+    use catcloud_core::platform::PortListenerOwner;
+
+    // 1. Desktop online hot-reload timeout relaxes from 4s to 15s strictly when allow_restart=true.
+    assert_eq!(
+        desktop_reload_wait_timeout(false),
+        DESKTOP_RELOAD_DEFAULT_TIMEOUT
+    );
+    assert_eq!(desktop_reload_wait_timeout(false), Duration::from_secs(4));
+    assert_eq!(
+        desktop_reload_wait_timeout(true),
+        DESKTOP_RELOAD_ALLOW_RESTART_TIMEOUT
+    );
+    assert_eq!(desktop_reload_wait_timeout(true), Duration::from_secs(15));
+
+    let self_pid = std::process::id();
+    let svc_pid = if self_pid == 51234 { 51235 } else { 51234 };
+    let other_pid = if svc_pid == 51236 { 51237 } else { 51236 };
+
+    let svc_ep = ResolvedControllerEndpoint {
+        host: "127.0.0.1".to_string(),
+        port: 19090,
+        secret: "svc-secret".to_string(),
+        mixed_port: Some(17890),
+        dns_port: Some(11053),
+        pid: Some(svc_pid),
+        process_start_time_unix: Some(1_700_000_000),
+        binary_path: None,
+        managed_by_service: true,
+        source: ControllerEndpointSource::LiveRuntimeMeta,
+    };
+    let local_ep = ResolvedControllerEndpoint {
+        managed_by_service: false,
+        ..svc_ep.clone()
+    };
+
+    // Medium IL caller cannot OpenProcess(LocalSystem), so `process_start_time_unix` is `None`.
+    let cross_il_owner = PortListenerOwner {
+        port: 17890,
+        protocol: "tcp".to_string(),
+        pid: svc_pid,
+        process_start_time_unix: None,
+    };
+    assert!(
+        is_port_owned_by_resolved_core(17890, true, &svc_ep, &[cross_il_owner.clone()], false),
+        "managed_by_service endpoint must allow cross-IL listener with matching PID and missing start_time"
+    );
+    assert!(
+        !is_port_owned_by_resolved_core(17890, true, &local_ep, &[cross_il_owner], false),
+        "non-service endpoint must remain fail-closed when listener start_time is missing"
+    );
+
+    // Genuine third-party listener PID must still be rejected even under managed_by_service=true.
+    let third_party_owner = PortListenerOwner {
+        port: 17890,
+        protocol: "tcp".to_string(),
+        pid: other_pid,
+        process_start_time_unix: None,
+    };
+    assert!(
+        !is_port_owned_by_resolved_core(17890, true, &svc_ep, &[third_party_owner], false),
+        "third-party PID must never be mistaken for service-managed core"
+    );
+
+    // If start_time IS readable and drifts beyond 2s tolerance, still reject PID reuse.
+    let recycled_owner = PortListenerOwner {
+        port: 17890,
+        protocol: "tcp".to_string(),
+        pid: svc_pid,
+        process_start_time_unix: Some(1_700_000_120),
+    };
+    assert!(
+        !is_port_owned_by_resolved_core(17890, true, &svc_ep, &[recycled_owner], false),
+        "drifted readable start_time must still reject recycled PID"
+    );
+}
+
+#[tokio::test]
+async fn stage29_offline_reload_redline_never_launches_local_child_when_tun_disabled() {
+    let temp_root = std::env::temp_dir().join(format!(
+        "catcloud_cli_s29_offline_redline_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let paths = AppPaths::from_data_dir(temp_root.clone(), true).unwrap();
+
+    let mut cfg = config::load_or_init(&paths).unwrap();
+    cfg.tun.enabled = false;
+    config::save(&paths, &cfg).unwrap();
+
+    {
+        let db = open_storage(&paths).unwrap();
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-s29".to_string(),
+            name: "S29 Sub".to_string(),
+            kind: SubscriptionKind::File,
+            url_or_cmd: "s29.yaml".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_node(&ProxyNode {
+            id: "n-s29-1".to_string(),
+            sub_id: "sub-s29".to_string(),
+            name: "JP-S29".to_string(),
+            protocol: "trojan".to_string(),
+            server: "203.0.113.90".to_string(),
+            port: 443,
+            enabled: true,
+            raw_config: json!({
+                "name": "JP-S29",
+                "type": "trojan",
+                "server": "203.0.113.90",
+                "port": 443,
+                "password": "demo-s29-password"
+            }),
+            ..ProxyNode::default()
+        })
+        .unwrap();
+    }
+
+    let mut unpriv_caps = default_platform().capabilities();
+    unpriv_caps.is_elevated = false;
+
+    // Even when `allow_l3_restart = true`, offline CLI with `tun.enabled = false` must NEVER
+    // spawn a short-lived `Local(Child)` and must cleanly write runtime.yaml for next desktop start.
+    let (ok, out, _) = run_config_reload_inner_with_options(
+        &paths,
+        false,
+        Some(unpriv_caps),
+        false,
+        true,
+    )
+    .await
+    .expect("offline reload with tun disabled");
+    assert!(ok, "expected offline compile/write to succeed: {out}");
+    assert_eq!(out["core_not_running"], json!(true));
+    assert_eq!(out["hot_reloaded"], json!(false));
+    assert_eq!(out["validated_and_written"], json!(true));
+    assert_eq!(out["allow_l3_restart"], json!(false));
+    assert_eq!(out["managed_by_service"], json!(false));
+    assert!(paths.runtime_dir.join("runtime.yaml").is_file());
 
     let _ = std::fs::remove_dir_all(&temp_root);
 }

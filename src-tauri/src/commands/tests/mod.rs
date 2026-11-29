@@ -34,7 +34,8 @@ mod prelude {
     pub(super) use catcloud_core::core_adapter::{
         ConnectionsSnapshot, CoreAdapter, CoreLogLine, CoreRuntimeStatus, CoreStartRequest,
         DNS_TLS_STATUS_HEALTHY, DnsTlsDiagnostics, ReloadLevel, ReloadOutcome, SINGLE_NODE_GROUP_NAME,
-        TrafficTick, analyze_dns_tls_diagnostics, analyze_dns_tls_diagnostics_from_log_file,
+        TrafficTick, TunPrivilegeSource, TunServiceSnapshot, TunServiceStatus,
+        analyze_dns_tls_diagnostics, analyze_dns_tls_diagnostics_from_log_file,
     };
     pub(super) use catcloud_core::models::{
         AppConfig, CoreLogLevel, GlobalPreAccelScope, MemoryLimitTier, MultiGroup, MultiGroupMode,

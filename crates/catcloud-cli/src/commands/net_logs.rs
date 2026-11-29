@@ -13,9 +13,12 @@ use catcloud_core::core_adapter::port_guard::{AllocatedPorts, is_port_available_
 use catcloud_core::core_adapter::rule_matcher::{
     RuleMatchQuery, evaluate_compiled_rules, matches_compiled_fake_ip_filter,
 };
+#[cfg(target_os = "windows")]
+use catcloud_core::core_adapter::production_service_root;
 use catcloud_core::core_adapter::{
-    ActiveConnection, MihomoAdapter, ResolvedControllerEndpoint, format_host_port,
-    is_internal_or_preaccel_connection, read_live_runtime_controller_meta,
+    ActiveConnection, ControllerEndpointSource, MihomoAdapter, ResolvedControllerEndpoint,
+    TunPrivilegeSource, TunServiceStatus, format_host_port, is_internal_or_preaccel_connection,
+    is_listener_owned_by_resolved_core, read_live_runtime_controller_meta,
     resolve_effective_controller_endpoint_info, resolve_mihomo_binary,
 };
 use catcloud_core::models::{PreAccelRelay, ProxyMode, RouteTargetMode};
@@ -53,7 +56,9 @@ use super::redact_helpers::{
     emit_output, open_storage, read_bounded_file_lines, redact_config_issues,
     redact_connection_for_readonly, redact_process_candidate,
 };
-use super::status_docs_update::{collect_geodata_status, is_cli_tun_privilege_ready};
+use super::status_docs_update::{
+    collect_geodata_status, probe_cli_tun_service_snapshot, resolve_cli_tun_privilege_source,
+};
 
 pub(super) async fn handle_net(paths: &AppPaths, as_json: bool, action: NetCommand) -> Result<()> {
     match action {
@@ -759,6 +764,7 @@ pub(super) fn analyze_dns_tls_across_logs(logs_dir: &Path, max_tail_bytes: usize
 pub(super) struct CatCloudManagedProcessFilter {
     pub(super) managed_pid: Option<u32>,
     pub(super) managed_start_time_unix: Option<u64>,
+    pub(super) managed_endpoint: Option<ResolvedControllerEndpoint>,
     pub(super) standalone_tunnel_pid: Option<u32>,
     pub(super) standalone_tunnel_start_time_unix: Option<u64>,
     pub(super) standalone_tunnel_binary_path: Option<PathBuf>,
@@ -812,8 +818,16 @@ pub(super) fn is_catcloud_managed_proxy_process_with_start_time(
     candidate_start_time_unix: Option<u64>,
 ) -> bool {
     // 1. Exact runtime PID recorded in `runtime-controller.json` or `global-preaccel-runtime.json`,
-    //    strictly guarded by process name + OS creation time tolerance (<= 2s) against Windows PID reuse.
-    if verify_managed_pid_with_start_time(
+    //    using cross-IL helper-service aware matching (`is_listener_owned_by_core`) for managed
+    //    cores and fail-closed OS creation time tolerance (<= 2s) against Windows PID reuse.
+    if let Some(ref ep) = filter.managed_endpoint {
+        if is_mihomo_like_process_name(&candidate.name)
+            && is_valid_managed_pid(candidate.pid)
+            && ep.is_listener_owned_by_core(candidate.pid, candidate_start_time_unix)
+        {
+            return true;
+        }
+    } else if verify_managed_pid_with_start_time(
         candidate.pid,
         &candidate.name,
         filter.managed_pid,
@@ -836,7 +850,22 @@ pub(super) fn is_catcloud_managed_proxy_process_with_start_time(
         return false;
     }
 
-    if filter.verified_listener_pids.contains(&candidate.pid) {
+    let pid_reused_by_start_time = candidate_start_time_unix.is_some_and(|actual_ts| {
+        let ep_expected = filter
+            .managed_endpoint
+            .as_ref()
+            .filter(|ep| ep.pid == Some(candidate.pid))
+            .and_then(|ep| ep.process_start_time_unix);
+        let managed_expected = filter
+            .managed_pid
+            .filter(|&pid| pid == candidate.pid)
+            .and(filter.managed_start_time_unix);
+        ep_expected
+            .or(managed_expected)
+            .is_some_and(|exp_ts| actual_ts.abs_diff(exp_ts) > 2)
+    });
+
+    if !pid_reused_by_start_time && filter.verified_listener_pids.contains(&candidate.pid) {
         return true;
     }
 
@@ -926,10 +955,9 @@ pub(super) fn is_catcloud_managed_proxy_process(
     is_catcloud_managed_proxy_process_with_start_time(candidate, filter, start_ts)
 }
 
-pub(super) fn collect_verified_listener_pids(
+pub(super) fn collect_verified_listener_pids_with_endpoint(
     owners: &[PortListenerOwner],
-    managed_pid: Option<u32>,
-    managed_start_time_unix: Option<u64>,
+    core_endpoint: Option<&ResolvedControllerEndpoint>,
     standalone_tunnel_pid: Option<u32>,
     standalone_tunnel_start_time_unix: Option<u64>,
 ) -> HashSet<u32> {
@@ -938,10 +966,11 @@ pub(super) fn collect_verified_listener_pids(
         if !is_valid_managed_pid(owner.pid) {
             continue;
         }
-        if let Some(mpid) = managed_pid.filter(|&p| is_valid_managed_pid(p)) {
-            if owner.pid == mpid
-                && pid_start_time_matches_fail_closed(
-                    managed_start_time_unix,
+        if let Some(ep) = core_endpoint {
+            if ep.pid.is_some_and(is_valid_managed_pid)
+                && is_listener_owned_by_resolved_core(
+                    ep,
+                    owner.pid,
                     owner.process_start_time_unix,
                 )
             {
@@ -962,6 +991,34 @@ pub(super) fn collect_verified_listener_pids(
     verified_listener_pids
 }
 
+#[cfg(test)]
+pub(super) fn collect_verified_listener_pids(
+    owners: &[PortListenerOwner],
+    managed_pid: Option<u32>,
+    managed_start_time_unix: Option<u64>,
+    standalone_tunnel_pid: Option<u32>,
+    standalone_tunnel_start_time_unix: Option<u64>,
+) -> HashSet<u32> {
+    let ep = managed_pid.map(|pid| ResolvedControllerEndpoint {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        secret: String::new(),
+        mixed_port: None,
+        dns_port: None,
+        pid: Some(pid),
+        process_start_time_unix: managed_start_time_unix,
+        binary_path: None,
+        managed_by_service: false,
+        source: ControllerEndpointSource::LiveRuntimeMeta,
+    });
+    collect_verified_listener_pids_with_endpoint(
+        owners,
+        ep.as_ref(),
+        standalone_tunnel_pid,
+        standalone_tunnel_start_time_unix,
+    )
+}
+
 fn build_catcloud_managed_process_filter(
     paths: &AppPaths,
     mihomo_binary: Option<&Path>,
@@ -973,6 +1030,8 @@ fn build_catcloud_managed_process_filter(
         paths.runtime_dir.clone(),
         paths.root_data_dir.clone(),
     ];
+    #[cfg(target_os = "windows")]
+    owned_dirs.push(production_service_root());
     if let Ok(cur_exe) = std::env::current_exe() {
         if let Some(exe_dir) = cur_exe.parent() {
             owned_dirs.push(exe_dir.to_path_buf());
@@ -997,6 +1056,18 @@ fn build_catcloud_managed_process_filter(
     let managed_start_time_unix = live_core_meta
         .as_ref()
         .and_then(|m| m.process_start_time_unix);
+    let managed_endpoint = live_core_meta.as_ref().map(|m| ResolvedControllerEndpoint {
+        host: m.host.clone(),
+        port: m.port,
+        secret: m.secret.clone(),
+        mixed_port: m.mixed_port,
+        dns_port: m.dns_port,
+        pid: m.pid.filter(|&p| is_valid_managed_pid(p)),
+        process_start_time_unix: m.process_start_time_unix,
+        binary_path: m.binary_path.clone(),
+        managed_by_service: m.managed_by_service,
+        source: ControllerEndpointSource::LiveRuntimeMeta,
+    });
 
     let global_meta = read_global_preaccel_runtime_meta(&paths.root_data_dir)
         .filter(is_live_global_preaccel_pid);
@@ -1016,7 +1087,8 @@ fn build_catcloud_managed_process_filter(
     let standalone_tunnel_socks_port = global_meta.as_ref().and_then(|m| m.socks_port);
 
     // Cross-check OS listening port ownership table for CatCloud's verified live controller
-    // and standalone 443 tunnel ports, enforcing fail-closed start-time tolerance against PID reuse.
+    // and standalone 443 tunnel ports, using cross-IL helper-service aware matching for
+    // service-managed cores and fail-closed start-time tolerance against PID reuse.
     let mut watched_ports = Vec::new();
     if core_running && effective_ctrl_port > 0 {
         watched_ports.push(effective_ctrl_port);
@@ -1036,10 +1108,9 @@ fn build_catcloud_managed_process_filter(
     watched_ports.dedup();
 
     let owners = list_listening_port_owners(&watched_ports);
-    let verified_listener_pids = collect_verified_listener_pids(
+    let verified_listener_pids = collect_verified_listener_pids_with_endpoint(
         &owners,
-        managed_pid,
-        managed_start_time_unix,
+        managed_endpoint.as_ref(),
         standalone_tunnel_pid,
         standalone_tunnel_start_time_unix,
     );
@@ -1047,6 +1118,7 @@ fn build_catcloud_managed_process_filter(
     CatCloudManagedProcessFilter {
         managed_pid,
         managed_start_time_unix,
+        managed_endpoint,
         standalone_tunnel_pid,
         standalone_tunnel_start_time_unix,
         standalone_tunnel_binary_path,
@@ -1059,6 +1131,90 @@ fn build_catcloud_managed_process_filter(
             None
         },
         verified_listener_pids,
+    }
+}
+
+pub(super) fn evaluate_windows_tun_service_doctor_hint(
+    status: &TunServiceStatus,
+    tun_configured: bool,
+    service_mode: bool,
+    tun_needs_admin: bool,
+) -> (bool, Option<&'static str>, Option<&'static str>) {
+    match status {
+        TunServiceStatus::Running => (
+            false,
+            Some("TUN privilege elevated via CatCloudHelperService"),
+            None,
+        ),
+        TunServiceStatus::CoreMismatch => (
+            true,
+            Some("helper service core binary mismatch; run `catcloud service install` to sync"),
+            Some(
+                "CatCloudHelperService managed mihomo.exe differs from the bundled core; run `catcloud service install` to sync.",
+            ),
+        ),
+        TunServiceStatus::ServiceOutdated => (
+            true,
+            Some("helper service binary outdated; run `catcloud service install` to upgrade"),
+            Some(
+                "CatCloudHelperService binary or protocol is outdated; run `catcloud service install` to upgrade.",
+            ),
+        ),
+        TunServiceStatus::NotInstalled => {
+            let hint = Some(
+                "run `catcloud service install` once for one-time UAC authorization (no UAC on future toggles/restarts)",
+            );
+            if tun_needs_admin {
+                (
+                    true,
+                    hint,
+                    Some(
+                        "TUN mode is enabled in config and CatCloudHelperService is not installed; run `catcloud service install` once for one-time UAC authorization (avoids repeated UAC), or run as Administrator.",
+                    ),
+                )
+            } else if service_mode && tun_configured {
+                (
+                    true,
+                    hint,
+                    Some(
+                        "TUN service_mode is configured but CatCloudHelperService is not installed; run `catcloud service install` once to authorize background TUN elevation.",
+                    ),
+                )
+            } else {
+                (false, hint, None)
+            }
+        }
+        TunServiceStatus::Stopped => {
+            let needs_warn = tun_needs_admin || (service_mode && tun_configured);
+            (
+                needs_warn,
+                Some("helper service is stopped; run `catcloud service install` to repair/start"),
+                needs_warn.then_some(
+                    "CatCloudHelperService is currently stopped; run `catcloud service install` to repair and start the background service.",
+                ),
+            )
+        }
+        TunServiceStatus::AuthUnavailable => {
+            let needs_warn = tun_needs_admin || (service_mode && tun_configured);
+            (
+                needs_warn,
+                Some("helper service auth token unreadable for current user; run `catcloud service install` to repair"),
+                needs_warn.then_some(
+                    "CatCloudHelperService auth token is unavailable to the current user; run `catcloud service install` to re-authorize.",
+                ),
+            )
+        }
+        TunServiceStatus::Error(_) => {
+            let needs_warn = tun_needs_admin || (service_mode && tun_configured);
+            (
+                needs_warn,
+                Some("helper service probe reported an error; inspect `catcloud service status`"),
+                needs_warn.then_some(
+                    "CatCloudHelperService probe failed; inspect `catcloud service status --json` or repair with `catcloud service install`.",
+                ),
+            )
+        }
+        TunServiceStatus::Unsupported => (false, None, None),
     }
 }
 
@@ -1288,6 +1444,7 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
             "binary_path": bin_res.path.as_ref().map(|p| redact_path_for_display(&p.to_string_lossy())),
             "core_running": core_running,
             "core_version": live_version,
+            "managed_by_service": ctrl_ep.managed_by_service,
             "controller_auth_error": controller_auth_err,
             "owned_by_active_core": owned_by_active_core,
             "port_guard_auto_shift": cfg.port_guard_auto_shift,
@@ -1336,7 +1493,10 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
                 None,
             ),
         };
-    let tun_privilege_ready = is_cli_tun_privilege_ready(&caps, bin_res.path.as_deref());
+    let service_snap = probe_cli_tun_service_snapshot(paths, bin_res.path.as_deref());
+    let tun_privilege_source =
+        resolve_cli_tun_privilege_source(&caps, bin_res.path.as_deref(), service_snap.is_ready());
+    let tun_privilege_ready = tun_privilege_source != TunPrivilegeSource::None;
     let tun_configured = cfg.tun.enabled;
     let has_live_tun_connections = if core_running {
         probe_live_tun_connections(&ctrl_ep).await
@@ -1351,10 +1511,17 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
         has_live_tun_connections,
         live_tun_enable,
     );
+    let (service_needs_warn, service_hint, service_rec) = evaluate_windows_tun_service_doctor_hint(
+        &service_snap.status,
+        tun_configured,
+        cfg.tun.service_mode,
+        tun_needs_admin,
+    );
     let has_invalid_proxy_override = !invalid_override_entries.is_empty();
     let proxy_tun_status = if os_proxy_dangling
         || os_proxy_mismatch
         || tun_needs_admin
+        || service_needs_warn
         || has_invalid_proxy_override
     {
         if os_proxy_dangling {
@@ -1369,7 +1536,9 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
                     .to_string(),
             );
         }
-        if tun_needs_admin {
+        if let Some(rec) = service_rec {
+            recommendations.push(rec.to_string());
+        } else if tun_needs_admin {
             recommendations.push(
                 "TUN mode is enabled in config but current process lacks TUN privilege; run with administrator/root privileges (or grant cap_net_admin on Linux) for TUN."
                     .to_string(),
@@ -1382,24 +1551,30 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
     } else {
         "pass"
     };
+    let mut proxy_tun_detail = format!(
+        "cfg_sys_proxy={}, tun_configured={}, tun_enabled={}, tun_needs_elevation={}, tun_source={}, tun_privilege_source={}, tun_service={}, tun_stack={}, elevated={}, os_proxy_mismatch={}, os_proxy_dangling={}, invalid_proxy_override={}",
+        cfg.system_proxy.enabled,
+        tun_configured,
+        tun_effective_enabled,
+        tun_needs_admin,
+        tun_runtime_source,
+        tun_privilege_source.as_wire_str(),
+        service_snap.status.as_wire_str(),
+        cfg.tun.stack_mode.as_str(),
+        caps.is_elevated,
+        os_proxy_mismatch,
+        os_proxy_dangling,
+        invalid_override_entries.len()
+    );
+    if let Some(hint) = service_hint {
+        proxy_tun_detail.push_str(&format!(" ({hint})"));
+    }
     checks.push(json!({
         "id": "system_proxy_and_tun",
         "layer": 3,
         "name": "System Proxy & Virtual NIC (TUN)",
         "status": proxy_tun_status,
-        "detail": format!(
-            "cfg_sys_proxy={}, tun_configured={}, tun_enabled={}, tun_needs_elevation={}, tun_source={}, tun_stack={}, elevated={}, os_proxy_mismatch={}, os_proxy_dangling={}, invalid_proxy_override={}",
-            cfg.system_proxy.enabled,
-            tun_configured,
-            tun_effective_enabled,
-            tun_needs_admin,
-            tun_runtime_source,
-            cfg.tun.stack_mode.as_str(),
-            caps.is_elevated,
-            os_proxy_mismatch,
-            os_proxy_dangling,
-            invalid_override_entries.len()
-        ),
+        "detail": proxy_tun_detail,
         "data": {
             "config_system_proxy_enabled": cfg.system_proxy.enabled,
             "proxy_guard_enabled": cfg.system_proxy.proxy_guard.enabled,
@@ -1408,6 +1583,11 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
             "tun_enabled": tun_effective_enabled,
             "tun_needs_elevation": tun_needs_admin,
             "tun_privilege_ready": tun_privilege_ready,
+            "tun_privilege_source": tun_privilege_source.as_wire_str(),
+            "tun_service_status": service_snap.status.as_wire_str(),
+            "tun_service_available": service_snap.service_available,
+            "tun_service_version": &service_snap.service_version,
+            "tun_service_hint": service_hint,
             "live_tun_connections_detected": has_live_tun_connections,
             "tun_runtime_source": tun_runtime_source,
             "tun_stack": cfg.tun.stack_mode,

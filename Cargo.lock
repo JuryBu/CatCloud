@@ -466,6 +466,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "catcloud-service"
+version = "0.1.5"
+dependencies = [
+ "chrono",
+ "hex",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.10.9",
+ "tokio",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

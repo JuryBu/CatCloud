@@ -1,5 +1,6 @@
-import { AlertTriangle, Eye, EyeOff, Keyboard, Shield } from "lucide-react";
-import { useState } from "react";
+import { AlertTriangle, Eye, EyeOff, Keyboard, Loader2, Shield, Trash2, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   type AppConfig,
   type RuntimeInfoDto,
@@ -8,8 +9,15 @@ import {
   formatErrorMessage,
 } from "../../api/tauri";
 import { AppSelect } from "../../components/AppSelect";
-import { appActions } from "../../store/appStore";
+import { normalizeUiLanguage, useUiDict } from "../../i18n";
+import { appActions, useAppSelector } from "../../store/appStore";
 import type { PlatformOs } from "../../utils/platform";
+import {
+  isWinServiceInstalledStatus,
+  isWinServiceModeSupported,
+  isWinServiceRepairStatus,
+  isWinServiceSyncStatus,
+} from "../../utils/tunServiceDisplay";
 import {
   BTN_CLS,
   Card,
@@ -50,6 +58,153 @@ export function SystemTab({
   onDnsPortChange,
 }: SystemTabProps) {
   const [showSecret, setShowSecret] = useState(false);
+  const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false);
+  const [serviceAction, setServiceAction] = useState<"install" | "repair" | "uninstall" | null>(
+    null
+  );
+  const tunAdminPromptBusy = useAppSelector((s) => s.tunAdminPromptBusy);
+  const uiLang = normalizeUiLanguage(draft.personalization.ui_language);
+  const dict = useUiDict(uiLang);
+
+  const serviceStatus = runtime.tun_service_status;
+  const winServiceSupported = isWinServiceModeSupported(
+    platformOs,
+    runtime.tun_service_available,
+    serviceStatus
+  );
+  const winServiceInstalled = isWinServiceInstalledStatus(serviceStatus);
+  const showWinServiceRow =
+    isWindows &&
+    serviceStatus !== "unsupported" &&
+    (runtime.tun_service_available !== false || winServiceInstalled);
+  const serviceBusy = tunAdminPromptBusy || serviceAction !== null;
+
+  useEffect(() => {
+    if (!isWindows) return;
+    void appActions.refreshTunServiceStatus();
+  }, [isWindows]);
+
+  useEffect(() => {
+    if (!confirmUninstallOpen) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !serviceBusy) {
+        setConfirmUninstallOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirmUninstallOpen, serviceBusy]);
+
+  const handleInstallOrRepairService = async (
+    kind: "install" | "repair",
+    enableTun: boolean
+  ) => {
+    if (serviceBusy) return;
+    setServiceAction(kind);
+    try {
+      await appActions.installTunServiceForTun(enableTun);
+    } finally {
+      setServiceAction(null);
+    }
+  };
+
+  const handleConfirmUninstallService = async () => {
+    if (serviceBusy) return;
+    setServiceAction("uninstall");
+    try {
+      const ok = await appActions.uninstallTunService();
+      if (ok) {
+        setConfirmUninstallOpen(false);
+      }
+    } finally {
+      setServiceAction(null);
+    }
+  };
+
+  const tunSwitchDesc = runtime.tun_needs_elevation
+    ? winServiceSupported
+      ? isWinServiceSyncStatus(serviceStatus)
+        ? dict.tunService.descNeedsSync
+        : serviceStatus === "stopped"
+          ? dict.tunService.descStopped
+          : isWinServiceRepairStatus(serviceStatus)
+            ? dict.tunService.descRepair
+            : dict.tunService.descNeedsSetup
+      : "你已勾选虚拟网卡，但当前普通权限未生效"
+    : runtime.tun_admin_ready
+      ? isWindows && runtime.tun_privilege_source === "service"
+        ? dict.tunService.descReady
+        : "已具备虚拟网卡网络权限，可接管终端和桌面软件等全部流量"
+      : platformOs === "linux"
+        ? "需要为代理核心授予网络权限，开启时将弹出系统授权提示（界面保持普通用户）"
+        : platformOs === "macos"
+          ? "需要 macOS 系统安全授权，开启时将弹出授权指引"
+          : winServiceSupported
+            ? dict.tunService.descSetup
+            : "需要管理员权限，开启时将弹出系统授权提示（UAC）";
+
+  const tunSwitchBadgeText = runtime.tun_needs_elevation
+    ? winServiceSupported
+      ? isWinServiceSyncStatus(serviceStatus)
+        ? dict.tunService.badgeNeedsSync
+        : serviceStatus === "stopped"
+          ? dict.tunService.badgeStopped
+          : isWinServiceRepairStatus(serviceStatus)
+            ? dict.tunService.badgeRepair
+            : dict.tunService.badgeNeedsService
+      : "未生效 · 需提权"
+    : runtime.tun_admin_ready
+      ? isWindows && runtime.tun_privilege_source === "service"
+        ? dict.tunService.badgeReady
+        : "权限就绪"
+      : platformOs === "linux"
+        ? "需授核心权限"
+        : winServiceSupported
+          ? dict.tunService.badgeNeedsSetup
+          : "需授权";
+
+  const tunBannerText =
+    platformOs === "linux"
+      ? "虚拟网卡未生效，需授予核心网络权限"
+      : winServiceSupported
+        ? isWinServiceSyncStatus(serviceStatus)
+          ? dict.tunService.bannerNeedsSync
+          : serviceStatus === "stopped"
+            ? dict.tunService.bannerStopped
+            : isWinServiceRepairStatus(serviceStatus)
+              ? dict.tunService.bannerRepair
+              : dict.tunService.bannerNeedsSetup
+        : "虚拟网卡未生效，需以管理员身份重启";
+
+  const tunBannerBtnText =
+    platformOs === "linux"
+      ? "授权核心权限"
+      : winServiceSupported
+        ? isWinServiceSyncStatus(serviceStatus)
+          ? dict.tunService.bannerBtnSync
+          : serviceStatus === "stopped"
+            ? dict.tunService.bannerBtnStart
+            : isWinServiceRepairStatus(serviceStatus)
+              ? dict.tunService.bannerBtnRepair
+              : dict.tunService.bannerBtnSetup
+        : "以管理员重启生效";
+
+  const repairBtnLabel = isWinServiceSyncStatus(serviceStatus)
+    ? dict.tunService.btnSync
+    : serviceStatus === "stopped"
+      ? dict.tunService.btnStart
+      : dict.tunService.btnRepair;
+
+  const serviceRowLabel =
+    serviceStatus === "running"
+      ? dict.tunService.rowRunning
+      : !winServiceInstalled
+        ? dict.tunService.rowNotInstalled
+        : isWinServiceSyncStatus(serviceStatus)
+          ? dict.tunService.rowNeedsSync
+          : serviceStatus === "stopped"
+            ? dict.tunService.rowStopped
+            : dict.tunService.rowNeedsRepair;
 
   const handleLaunchUwp = async () => {
     try {
@@ -131,17 +286,7 @@ export function SystemTab({
         <Card title="虚拟网卡接管与端口设置" sub="接管全电脑软件、自定义监听端口与口令">
           <SwitchRow
             title="虚拟网卡接管"
-            desc={
-              runtime.tun_needs_elevation
-                ? "你已勾选虚拟网卡，但当前普通权限未生效"
-                : runtime.tun_admin_ready
-                  ? "已具备虚拟网卡网络权限，可接管终端和桌面软件等全部流量"
-                  : platformOs === "linux"
-                    ? "需要为代理核心授予网络权限，开启时将弹出系统授权提示（界面保持普通用户）"
-                    : platformOs === "macos"
-                      ? "需要 macOS 系统安全授权，开启时将弹出授权指引"
-                      : "需要管理员权限，开启时将弹出系统授权提示（UAC）"
-            }
+            desc={tunSwitchDesc}
             checked={runtime.tun_enabled}
             onChange={(v) => void appActions.toggleTun(v)}
             badge={
@@ -160,13 +305,7 @@ export function SystemTab({
                       : "var(--amber)",
                 }}
               >
-                {runtime.tun_needs_elevation
-                  ? "未生效 · 需提权"
-                  : runtime.tun_admin_ready
-                    ? "权限就绪"
-                    : platformOs === "linux"
-                      ? "需授核心权限"
-                      : "需授权"}
+                {tunSwitchBadgeText}
               </span>
             }
           />
@@ -174,28 +313,122 @@ export function SystemTab({
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--amber)]/55 bg-[var(--amber-soft)]/70 px-3 py-2 text-xs">
               <div className="flex min-w-0 items-center gap-2 text-[var(--amber)]">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span className="font-medium">
-                  {platformOs === "linux"
-                    ? "虚拟网卡未生效，需授予核心网络权限"
-                    : "虚拟网卡未生效，需以管理员身份重启"}
-                </span>
+                <span className="font-medium">{tunBannerText}</span>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => appActions.openTunAdminPrompt(null)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--amber)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90"
+                  disabled={serviceBusy}
+                  onClick={() => void appActions.toggleTun(true)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--amber)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-60"
                 >
                   <Shield className="h-3 w-3 shrink-0" />
-                  <span>{platformOs === "linux" ? "授权核心权限" : "以管理员重启生效"}</span>
+                  <span>{tunBannerBtnText}</span>
                 </button>
                 <button
                   type="button"
+                  disabled={serviceBusy}
                   onClick={() => void appActions.toggleTun(false)}
-                  className="rounded-lg border border-[var(--amber)]/45 bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--amber)] hover:text-[var(--text)]"
+                  className="rounded-lg border border-[var(--amber)]/45 bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--amber)] hover:text-[var(--text)] disabled:opacity-60"
                 >
                   关闭此配置
                 </button>
+              </div>
+            </div>
+          )}
+          {showWinServiceRow && (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface)]/70 px-3 py-2 text-xs"
+              title={
+                runtime.tun_service_version
+                  ? `v${runtime.tun_service_version}`
+                  : undefined
+              }
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <span
+                  className="h-2 w-2 shrink-0 rounded-full"
+                  style={{
+                    backgroundColor:
+                      serviceStatus === "running"
+                        ? "var(--green)"
+                        : !winServiceInstalled
+                          ? "var(--muted)"
+                          : "var(--amber)",
+                  }}
+                  aria-hidden="true"
+                />
+                <span className="min-w-0 truncate text-[11.5px] text-[var(--text-secondary)]">
+                  {serviceRowLabel}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {serviceStatus === "running" ? (
+                  <button
+                    type="button"
+                    disabled={serviceBusy}
+                    onClick={() => setConfirmUninstallOpen(true)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--muted)] transition-colors hover:border-[var(--red)]/55 hover:text-[var(--red)] disabled:opacity-55"
+                  >
+                    {serviceAction === "uninstall" && (
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                    )}
+                    <span>
+                      {serviceAction === "uninstall"
+                        ? dict.tunService.btnUninstalling
+                        : dict.tunService.btnUninstall}
+                    </span>
+                  </button>
+                ) : !winServiceInstalled ? (
+                  <button
+                    type="button"
+                    disabled={serviceBusy}
+                    onClick={() => void handleInstallOrRepairService("install", false)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-55"
+                  >
+                    {serviceAction === "install" && (
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                    )}
+                    <span>
+                      {serviceAction === "install"
+                        ? dict.tunService.btnInstalling
+                        : dict.tunService.btnInstall}
+                    </span>
+                  </button>
+                ) : (
+                  <>
+                    {runtime.tun_service_available !== false && (
+                      <button
+                        type="button"
+                        disabled={serviceBusy}
+                        onClick={() =>
+                          void handleInstallOrRepairService(
+                            "repair",
+                            Boolean(runtime.tun_configured)
+                          )
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg bg-[var(--amber)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-60"
+                      >
+                        {serviceAction === "repair" && (
+                          <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                        )}
+                        <span>
+                          {serviceAction === "repair"
+                            ? dict.tunService.btnWorking
+                            : repairBtnLabel}
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={serviceBusy}
+                      onClick={() => setConfirmUninstallOpen(true)}
+                      className="rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--muted)] transition-colors hover:border-[var(--red)]/55 hover:text-[var(--red)] disabled:opacity-55"
+                    >
+                      {dict.tunService.btnUninstallShort}
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           )}
@@ -406,6 +639,79 @@ export function SystemTab({
           </div>
         </Card>
       </div>
+
+      {confirmUninstallOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
+            onClick={() => {
+              if (!serviceBusy) setConfirmUninstallOpen(false);
+            }}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={dict.tunService.uninstallModalAria}
+              onClick={(e) => e.stopPropagation()}
+              className="cc-surface max-h-[calc(100vh-2rem)] w-full max-w-md overflow-y-auto rounded-2xl border border-[var(--line-strong)] p-5 shadow-2xl"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex min-w-0 items-start gap-3">
+                  <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--amber-soft)] text-[var(--amber)]">
+                    <AlertTriangle className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="break-words text-sm font-semibold text-[var(--text)]">
+                      {dict.tunService.uninstallModalTitle}
+                    </h3>
+                    <p className="mt-1 break-words text-xs leading-relaxed text-[var(--text-secondary)]">
+                      {dict.tunService.uninstallModalDesc}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={serviceBusy}
+                  onClick={() => setConfirmUninstallOpen(false)}
+                  className="shrink-0 rounded-lg p-1 text-[var(--muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--text)] disabled:opacity-50"
+                  aria-label={dict.tunPrompt.closeModalAria}
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="mt-5 flex flex-wrap justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={serviceBusy}
+                  onClick={() => setConfirmUninstallOpen(false)}
+                  className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text)] disabled:opacity-50"
+                >
+                  {dict.common.cancel}
+                </button>
+                <button
+                  type="button"
+                  disabled={serviceBusy}
+                  onClick={() => void handleConfirmUninstallService()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--red)] px-4 py-2 text-xs font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-60"
+                >
+                  {serviceAction === "uninstall" ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : (
+                    <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {serviceAction === "uninstall"
+                      ? dict.tunService.btnUninstalling
+                      : dict.tunService.uninstallModalConfirm}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

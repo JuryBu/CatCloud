@@ -819,3 +819,212 @@ async fn status_and_net_doctor_emit_preaccel_transport_diagnostics_and_sanitize_
     server_task.abort();
     let _ = std::fs::remove_dir_all(&temp_root);
 }
+
+#[tokio::test]
+async fn stage29_service_status_and_status_payload_expose_privilege_source_and_service_fields() {
+    use catcloud_core::core_adapter::{TunPrivilegeSource, TunServiceStatus};
+    use catcloud_core::platform::default_platform;
+    use crate::commands::net_logs::evaluate_windows_tun_service_doctor_hint;
+    use crate::commands::service::build_service_status_payload;
+    use crate::commands::status_docs_update::{
+        is_cli_tun_privilege_ready_with_service, resolve_cli_tun_privilege_source,
+    };
+
+    // 1. Privilege source priority: ElevatedProcess > Service > LinuxCap > None.
+    let mut caps = default_platform().capabilities();
+    caps.is_elevated = true;
+    assert_eq!(
+        resolve_cli_tun_privilege_source(&caps, None, true),
+        TunPrivilegeSource::ElevatedProcess
+    );
+    assert_eq!(
+        resolve_cli_tun_privilege_source(&caps, None, false),
+        TunPrivilegeSource::ElevatedProcess
+    );
+    assert!(is_cli_tun_privilege_ready_with_service(&caps, None, false));
+
+    caps.is_elevated = false;
+    assert_eq!(
+        resolve_cli_tun_privilege_source(&caps, None, true),
+        TunPrivilegeSource::Service
+    );
+    assert_eq!(
+        resolve_cli_tun_privilege_source(&caps, None, false),
+        TunPrivilegeSource::None
+    );
+    assert!(!is_cli_tun_privilege_ready_with_service(&caps, None, false));
+
+    // 2. Windows `net doctor` TUN service hints across all lifecycle statuses.
+    let (warn_run, hint_run, rec_run) =
+        evaluate_windows_tun_service_doctor_hint(&TunServiceStatus::Running, true, true, false);
+    assert!(!warn_run);
+    assert!(
+        hint_run
+            .unwrap_or("")
+            .contains("CatCloudHelperService")
+    );
+    assert!(rec_run.is_none());
+
+    for outdated in [
+        TunServiceStatus::CoreMismatch,
+        TunServiceStatus::ServiceOutdated,
+    ] {
+        let (warn_out, hint_out, rec_out) =
+            evaluate_windows_tun_service_doctor_hint(&outdated, true, true, true);
+        assert!(warn_out, "status {outdated:?} must warn");
+        assert!(hint_out.unwrap_or("").contains("catcloud service install"));
+        assert!(rec_out.unwrap_or("").contains("catcloud service install"));
+    }
+
+    let (warn_ni_need, hint_ni_need, rec_ni_need) =
+        evaluate_windows_tun_service_doctor_hint(&TunServiceStatus::NotInstalled, true, false, true);
+    assert!(warn_ni_need);
+    assert!(hint_ni_need.unwrap_or("").contains("catcloud service install"));
+    assert!(rec_ni_need.unwrap_or("").contains("catcloud service install"));
+
+    let (warn_ni_idle, hint_ni_idle, rec_ni_idle) =
+        evaluate_windows_tun_service_doctor_hint(&TunServiceStatus::NotInstalled, false, false, false);
+    assert!(!warn_ni_idle);
+    assert!(hint_ni_idle.unwrap_or("").contains("catcloud service install"));
+    assert!(rec_ni_idle.is_none());
+
+    let (warn_unsup, hint_unsup, rec_unsup) =
+        evaluate_windows_tun_service_doctor_hint(&TunServiceStatus::Unsupported, true, false, true);
+    assert!(!warn_unsup);
+    assert!(hint_unsup.is_none());
+    assert!(rec_unsup.is_none());
+
+    // 3. `catcloud service status` & `catcloud status` payloads include Stage 29 fields without
+    //    touching host SCM or triggering UAC.
+    let temp_root = std::env::temp_dir().join(format!(
+        "catcloud-cli-s29-service-status-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_root);
+    let paths = AppPaths::from_data_dir(temp_root.clone(), true).expect("init temp paths");
+
+    let (svc_json, svc_human) =
+        build_service_status_payload(&paths).expect("service status payload");
+    assert_eq!(svc_json["ok"], json!(true));
+    assert_eq!(svc_json["sanitized"], json!(true));
+    for key in [
+        "status",
+        "service_available",
+        "service_version",
+        "mihomo_version",
+        "running_core_pid",
+        "detail",
+        "tun_privilege_source",
+    ] {
+        assert!(
+            svc_json.get(key).is_some(),
+            "service status payload missing key `{key}`: {svc_json}"
+        );
+    }
+    assert!(svc_human.contains("CatCloudHelperService:"));
+
+    let (status_json, status_human) =
+        build_status_payload(&paths).await.expect("status payload");
+    assert_eq!(status_json["ok"], json!(true));
+    assert!(status_json["tun_service_status"].is_string());
+    assert!(status_json["tun_privilege_source"].is_string());
+    assert!(status_human.contains("service="));
+    assert!(status_human.contains("priv="));
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn stage29_managed_by_service_process_and_listener_filters_allow_cross_il_without_false_conflict() {
+    use catcloud_core::core_adapter::{ControllerEndpointSource, ResolvedControllerEndpoint};
+    use crate::commands::net_logs::collect_verified_listener_pids_with_endpoint;
+
+    let self_pid = std::process::id();
+    let svc_pid = if self_pid == 61234 { 61235 } else { 61234 };
+    let rogue_pid = if svc_pid == 61236 { 61237 } else { 61236 };
+
+    let svc_ep = ResolvedControllerEndpoint {
+        host: "127.0.0.1".to_string(),
+        port: 19090,
+        secret: "svc-secret".to_string(),
+        mixed_port: Some(17890),
+        dns_port: Some(11053),
+        pid: Some(svc_pid),
+        process_start_time_unix: Some(1_700_000_000),
+        binary_path: None,
+        managed_by_service: true,
+        source: ControllerEndpointSource::LiveRuntimeMeta,
+    };
+
+    // 1. Listener table with missing `process_start_time_unix` (Medium IL reading LocalSystem PID).
+    let owners = vec![
+        PortListenerOwner {
+            port: 19090,
+            protocol: "tcp".to_string(),
+            pid: svc_pid,
+            process_start_time_unix: None,
+        },
+        PortListenerOwner {
+            port: 19090,
+            protocol: "tcp".to_string(),
+            pid: rogue_pid,
+            process_start_time_unix: None,
+        },
+    ];
+    let verified = collect_verified_listener_pids_with_endpoint(&owners, Some(&svc_ep), None, None);
+    assert!(
+        verified.contains(&svc_pid),
+        "managed_by_service PID must be accepted when start_time is unreadable across IL"
+    );
+    assert!(
+        !verified.contains(&rogue_pid),
+        "unrelated PID must never be admitted into verified_listener_pids"
+    );
+
+    // 2. Process conflict filter must exempt service-managed mihomo.exe even when exe_path,
+    //    cmdline, and start_time are unreadable across IL, while still flagging rogue mihomo.exe.
+    let filter = CatCloudManagedProcessFilter {
+        managed_pid: Some(svc_pid),
+        managed_start_time_unix: Some(1_700_000_000),
+        managed_endpoint: Some(svc_ep),
+        verified_listener_pids: verified,
+        ..CatCloudManagedProcessFilter::default()
+    };
+    let svc_mihomo = ProcessCandidate {
+        pid: svc_pid,
+        name: "mihomo.exe".to_string(),
+        exe_path: None,
+        cmdline: Vec::new(),
+        detected_config_dir: None,
+        detected_config_file: None,
+        detected_controller_addr: None,
+        likely_proxy_client: true,
+    };
+    assert!(is_catcloud_managed_proxy_process_with_start_time(
+        &svc_mihomo,
+        &filter,
+        None
+    ));
+    // If readable start_time drifts >2s, still reject PID reuse.
+    assert!(!is_catcloud_managed_proxy_process_with_start_time(
+        &svc_mihomo,
+        &filter,
+        Some(1_700_000_200)
+    ));
+
+    let rogue_mihomo = ProcessCandidate {
+        pid: rogue_pid,
+        name: "mihomo.exe".to_string(),
+        exe_path: Some(PathBuf::from(r"C:\ThirdParty\mihomo.exe")),
+        cmdline: vec!["mihomo.exe".to_string()],
+        detected_config_dir: None,
+        detected_config_file: None,
+        detected_controller_addr: Some("127.0.0.1:9099".to_string()),
+        likely_proxy_client: true,
+    };
+    assert!(!is_catcloud_managed_proxy_process_with_start_time(
+        &rogue_mihomo,
+        &filter,
+        None
+    ));
+}

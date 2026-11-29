@@ -8,8 +8,11 @@ import {
   type ProbeKind,
   type ResolvedTheme,
   type TrafficSample,
+  type TunPrivilegeSource,
+  type TunServiceStatusKind,
   catcloudApi,
   generateSeedTrafficSamples,
+  getPreviewQueryParam,
   hasPreviewTunNeedsAdminFlag,
   isTauriEnv,
 } from "../api/tauri";
@@ -87,6 +90,40 @@ export function alignConfigWithRuntimeTun(
 
 const runningInTauri = isTauriEnv();
 const previewTunNeedsAdmin = !runningInTauri && hasPreviewTunNeedsAdminFlag();
+const VALID_PREVIEW_TUN_SVC_STATUSES = new Set<TunServiceStatusKind>([
+  "unsupported",
+  "not_installed",
+  "running",
+  "stopped",
+  "core_mismatch",
+  "service_outdated",
+  "auth_unavailable",
+  "error",
+]);
+const rawPreviewTunServiceStatus = !runningInTauri
+  ? getPreviewQueryParam("preview_tun_service_status")
+  : null;
+const initialPreviewTunServiceStatus: TunServiceStatusKind =
+  rawPreviewTunServiceStatus &&
+  VALID_PREVIEW_TUN_SVC_STATUSES.has(rawPreviewTunServiceStatus as TunServiceStatusKind)
+    ? (rawPreviewTunServiceStatus as TunServiceStatusKind)
+    : previewTunNeedsAdmin
+      ? "not_installed"
+      : "running";
+const initialPreviewTunServiceAvailable =
+  initialPreviewTunServiceStatus !== "unsupported" &&
+  getPreviewQueryParam("preview_tun_service_available") !== "0";
+const initialPreviewTunAdminReady =
+  !previewTunNeedsAdmin && initialPreviewTunServiceStatus === "running";
+const initialPreviewTunPrivilegeSource: TunPrivilegeSource =
+  initialPreviewTunServiceStatus === "running" ? "service" : "none";
+const initialPreviewTunServiceVersion: string | null =
+  initialPreviewTunServiceStatus === "not_installed" ||
+  initialPreviewTunServiceStatus === "unsupported"
+    ? null
+    : initialPreviewTunServiceStatus === "service_outdated"
+      ? "0.1.5"
+      : "0.1.6";
 const initialPrefs = loadCachedUiPrefs();
 const initialConfig: AppConfig = runningInTauri
   ? {
@@ -179,6 +216,10 @@ const initialRuntime: CoreRuntimeInfo = runningInTauri
       tun_configured: false,
       tun_needs_elevation: false,
       tun_admin_ready: false,
+      tun_privilege_source: "none",
+      tun_service_status: initialDetectedOs === "windows" ? "not_installed" : "unsupported",
+      tun_service_available: initialDetectedOs === "windows",
+      tun_service_version: null,
       app_version: "0.1.5",
       os_label: initialOsLabel,
       autostart_enabled: false,
@@ -217,10 +258,14 @@ const initialRuntime: CoreRuntimeInfo = runningInTauri
       node_health_hints: {},
       captive_portal_required: false,
       system_proxy_enabled: initialConfig.system_proxy_enabled,
-      tun_enabled: initialConfig.tun_enabled && !previewTunNeedsAdmin,
+      tun_enabled: initialConfig.tun_enabled && initialPreviewTunAdminReady,
       tun_configured: initialConfig.tun_enabled,
-      tun_needs_elevation: initialConfig.tun_enabled && previewTunNeedsAdmin,
-      tun_admin_ready: !previewTunNeedsAdmin,
+      tun_needs_elevation: initialConfig.tun_enabled && !initialPreviewTunAdminReady,
+      tun_admin_ready: initialPreviewTunAdminReady,
+      tun_privilege_source: initialPreviewTunPrivilegeSource,
+      tun_service_status: initialPreviewTunServiceStatus,
+      tun_service_available: initialPreviewTunServiceAvailable,
+      tun_service_version: initialPreviewTunServiceVersion,
       app_version: "0.1.5",
       os_label: "Windows 11 x64",
       autostart_enabled: true,

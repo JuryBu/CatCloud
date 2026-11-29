@@ -55,7 +55,8 @@ CatCloud/
 ├── package.json                # 单根前端与 Tauri CLI 编排 (pnpm 10.30.3)
 ├── crates/
 │   ├── catcloud-core/          # 零 GUI 纯 Rust 业务核心
-│   └── catcloud-cli/           # 独立无头 CLI 二进制 (`catcloud`)
+│   ├── catcloud-cli/           # 独立无头 CLI 二进制 (`catcloud`)
+│   └── catcloud-service/       # Windows 一次性授权 TUN 提权助手服务 (`catcloud-service.exe`)
 ├── src-tauri/                  # Tauri v2 桌面壳（生命周期、托盘、快捷键、IPC）
 ├── ui/                         # 极轻 React 19 + Vite 7 + Tailwind CSS v4 前端（含轻量 i18n）
 ├── scripts/
@@ -141,6 +142,21 @@ CatCloud 围绕「外部改配置免重启、错误配置零断流」设计了 L
 
 - **国内 QUIC 放行与 QQ/微信防 Fake-IP**：启用海外 QUIC（UDP 443）拦截时，编译器在 `AND,((NETWORK,UDP),(DST-PORT,443)),REJECT` 紧前面自动插入国内 UDP 443 直连放行（`GEOSITE,cn` / `GEOIP,CN` 及国内核心域），并将核心腾讯/QQ/微信域名无条件写入 `fake-ip-filter`；当缺失 `Country.mmdb` 时自动保留 QUIC Sniffer 以保障国内 IM 域名放行，确保既拦截海外 UDP 443 保障 AI 稳定，又不干扰国内通讯应用。
 - **强重读承诺**：在 UI 中将代理总开关执行「关闭 → 开启」时，系统强制从磁盘重新加载 `config.json` 与 SQLite 并走完整 L2 预检链，保证外部编辑的配置最坏只需开关一次代理即可生效。
+
+### Windows 一次性授权 TUN 提权助手服务（`CatCloudHelperService`）
+
+为解决 Windows 下每次冷启动或开关虚拟网卡（TUN）均需整程序 UAC 重启的问题，CatCloud 引入极轻纯 Rust 独立服务二进制 `catcloud-service.exe`（`crates/catcloud-service`，统一随 MSI、NSIS 安装包及绿色便携版打包至 `resources/service/catcloud-service.exe`），仅在首次安装服务或内核版本同步时触发一次性 UAC 授权。授权完成后，桌面主程序与无头 `catcloud` CLI 始终以普通权限（Medium IL）运行，后续开关 TUN、冷启动自恢复及 L2/L3 热重载均免 UAC、免重启 GUI。
+
+- **最小权限路由与兜底**：仅在 Windows 启用 TUN 且当前进程非管理员权限时，经 `MihomoAdapter` 服务后端委托 `CatCloudHelperService` 拉起托管内核；纯系统代理模式或已提权进程仍走本地子进程。系统同步保留「本次临时管理员重启」作为不愿安装系统服务时的次级兜底退路；Windows 底层全局国内提速（WinDivert）仍按需走原有提权流程。
+- **5 层本地提权（LPE）纵深防护**：
+  1. **受保护 `%ProgramData%\CatCloud\service\runtime\` 运行态隔离**：服务本体、经 PE 静态头校验与 Low IL 受限沙箱验真后原子就位的官方 `mihomo.exe` 及运行目录均由受保护 NTFS DACL 管控；其中 `runtime\` 采用管理员/系统专有访问控制（切断普通用户访问），杜绝 `wintun.dll` 劫持、`cache.db` 重解析点提权及高权污染用户便携目录。服务仅从非重解析点、非远程盘的用户目录按白名单流式同步校验 GeoData（单文件上限 `64 MiB`），内核 `stderr` 仅写入服务侧内存环形缓冲区，绝不以 `SYSTEM` 身份向用户目录写文件。
+  2. **严格 YAML AST 净化管线**：每次 `StartCore` 与 `ReloadCore` 均通过 YAML AST 展开合并锚点并执行白名单净化——硬拒 `external-ui*`、`external-controller-unix|pipe|tls`、`external-doh-server`、`script`、`ebpf`、顶层 `tls`、本地文件路径 `ca`/`private-key` 及任意本地文件 `proxy-providers`/`rule-providers`，剥离 `geox-url`、强制关闭自动更新与 `profile.store-selected`，校验 `tun.device` 命名白名单，并由服务强制覆写内部临时控制端口与私有内部密钥。
+  3. **服务侧 HTTP/WS 过滤代理**：对外在 `127.0.0.1:<client_port>` 暴露受控代理口，采用常量时间令牌校验，仅白名单转发只读查询、延迟测速、WebSocket 遥测流、选组切点、断开连接及受限 `PATCH /configs`（仅放行 `mode`、`log-level`、`tun.enable=false`）；一律返回 `403` 拦截 `PUT /configs`、`POST /upgrade*`、`POST /configs/geo`、`POST /restart`、`PUT /providers/*`，L2 热重载统一经鉴权 Named Pipe `ReloadCore` RPC 走同一净化管线。
+  4. **Named Pipe `0x0012019b` + 32B 高熵令牌 + SCM PID 权威验真**：控制管道 `\\.\pipe\catcloud-helper-service-v1` 启用 `PIPE_REJECT_REMOTE_CLIENTS`、`first_pipe_instance` 与显式剔除 `FILE_CREATE_PIPE_INSTANCE` 的 DACL 掩码 `0x0012019b`；服务端通过 `ImpersonateNamedPipeClient` 校验连接方 SID，并对 `auth.json`（仅授权用户 SID 可读）中的 32 字节高熵令牌执行常量时间比对；客户端在发送首字节前调用 `GetNamedPipeServerProcessId` 并与 SCM `QueryServiceStatusEx` 权威比对服务端进程 PID，防范管道抢注。
+  5. **事件驱动看门狗、特权剥离与独立 Job Object**：服务启动首行收紧 DLL 搜索目录（`LOAD_LIBRARY_SEARCH_SYSTEM32`），拉起 `mihomo.exe` 时清空冗余环境变量、剥离多余系统特权并绑定独立匿名 `JobObject`（`KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION | UILIMIT_ALL`）；同时通过内核句柄以事件驱动方式监听调用方桌面进程存活，一旦桌面端崩溃或强杀即瞬时优雅关闭 TUN 并终止托管内核，确保 0 孤儿进程与 0 残留虚拟网卡。
+- **安装版与便携版卸载说明**：
+  - **NSIS 安装包（`*-setup.exe`）**：常规交互卸载时，`NSIS_HOOK_PREUNINSTALL` 在优雅关闭主程序后，若检测到 `%ProgramData%\CatCloud\service\catcloud-service.exe` 将自动触发提权执行 `--uninstall` 并同步等待清理完成（静默卸载或覆盖升级 `/S`、`/UPDATE`、`/P` 自动跳过以保留既有授权；用户取消 UAC 不阻塞主程序卸载）。
+  - **MSI 安装包（`*.msi`）与绿色便携版**：MSI 卸载不会自动拉起额外 UAC 清理后台服务。卸载 MSI 或删除便携目录前，可在应用 **「设置 → 常规与代理」** 中点击 **「卸载服务」**，或在终端执行 `catcloud service uninstall` 一键卸载 `CatCloudHelperService` 并清理 `%ProgramData%\CatCloud\service\`。
 
 ### 当前实现边界说明（本地 PAC 与配置覆写管线）
 

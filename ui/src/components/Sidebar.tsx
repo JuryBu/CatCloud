@@ -40,6 +40,10 @@ import {
   type RuntimePreAccelFields,
   resolvePreAccelSummary,
 } from "../utils/preaccelStatus";
+import {
+  resolveTunNeedsAuthLabel,
+  resolveTunToggleTooltip,
+} from "../utils/tunServiceDisplay";
 import { isBoolPref, usePersistedState } from "../utils/uiPrefs";
 
 const TunAdminPromptModal = lazy(() =>
@@ -244,6 +248,9 @@ export function Sidebar() {
   const runtimeTunEnabled = useAppSelector((s) => s.runtime.tun_enabled);
   const runtimeTunNeedsElevation = useAppSelector((s) => s.runtime.tun_needs_elevation);
   const runtimeTunAdminReady = useAppSelector((s) => s.runtime.tun_admin_ready);
+  const runtimeTunPrivilegeSource = useAppSelector((s) => s.runtime.tun_privilege_source);
+  const runtimeTunServiceStatus = useAppSelector((s) => s.runtime.tun_service_status);
+  const runtimeTunServiceAvailable = useAppSelector((s) => s.runtime.tun_service_available);
   const runtimeProxyMode = useAppSelector((s) => s.runtime.proxy_mode);
   const runtimeCaptivePortalRequired = useAppSelector((s) => s.runtime.captive_portal_required);
   const runtimeActiveGroupCircuitOpen = useAppSelector(
@@ -590,12 +597,20 @@ export function Sidebar() {
     uiLang
   );
 
-  const tunButtonHint =
-    platformOs === "linux"
-      ? "开启虚拟网卡需要给代理核心授予网络权限，点击可一键授权"
-      : platformOs === "macos"
-        ? "开启虚拟网卡需要 macOS 系统安全授权，点击查看并一键授权"
-        : "开启虚拟网卡需要管理员权限，点击可一键以管理员身份重启并开启";
+  const tunButtonTitle = resolveTunToggleTooltip(dict, platformOs, {
+    tunNeedsElevation: runtimeTunNeedsElevation,
+    tunAdminReady: runtimeTunAdminReady,
+    serviceAvailable: runtimeTunServiceAvailable,
+    serviceStatus: runtimeTunServiceStatus,
+    privilegeSource: runtimeTunPrivilegeSource,
+  });
+  const tunNeedsAuthShortLabel = resolveTunNeedsAuthLabel(
+    dict,
+    platformOs,
+    runtimeTunServiceAvailable,
+    runtimeTunServiceStatus,
+    true
+  );
 
   const handleSelectTheme = (mode: ThemeMode) => {
     void appActions.setThemeMode(mode);
@@ -1191,9 +1206,7 @@ export function Sidebar() {
             <button
               type="button"
               onClick={() =>
-                runtimeTunNeedsElevation
-                  ? appActions.openTunAdminPrompt(null)
-                  : void appActions.toggleTun()
+                void appActions.toggleTun(runtimeTunNeedsElevation ? true : undefined)
               }
               className={`flex min-w-0 items-center justify-between gap-0.5 rounded-xl border px-1.5 py-1.5 text-[10px] font-medium transition-colors min-[1160px]:gap-1 min-[1160px]:px-2 min-[1160px]:text-[10.5px] ${
                 runtimeTunEnabled
@@ -1203,17 +1216,15 @@ export function Sidebar() {
                     : "border-[var(--line)] bg-[var(--card)] text-[var(--muted)] hover:text-[var(--text)]"
               }`}
               title={
-                runtimeTunNeedsElevation
-                  ? "配置已开启虚拟网卡但当前权限不足，点击一键以管理员重启生效"
-                  : runtimeTunAdminReady
-                    ? dict.home.tunMode
-                    : tunButtonHint
+                runtimeTunNeedsElevation || !runtimeTunAdminReady
+                  ? tunButtonTitle
+                  : dict.home.tunMode
               }
             >
               <span className="inline-flex min-w-0 flex-1 items-center gap-0.5 min-[1160px]:gap-1">
                 <ShieldCheck className="h-3 w-3 shrink-0" />
                 <span className="truncate">
-                  {runtimeTunNeedsElevation ? dict.home.tunNeedsAdminShort : dict.home.tunMode}
+                  {runtimeTunNeedsElevation ? tunNeedsAuthShortLabel : dict.home.tunMode}
                 </span>
               </span>
               <span

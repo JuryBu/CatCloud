@@ -146,13 +146,13 @@ const ZH_DOC_00_TROUBLESHOOTING: &str = r###"> 【语言锁定】请全程使用
 - 检查命令：`catcloud net doctor --json`（自动检查端口冲突、代理环境变量、Windows 注册表 `ProxyOverride` 合法性与常见冲突服务）。
 
 ### 第 3 层：猫猫云梯核心、端口与虚拟网卡（TUN 模式）
-- 浏览器正常但终端/游戏/桌面软件不通：去「总览」开启「虚拟网卡（TUN 模式）」（Windows 首次开启需点 UAC 管理员确认）。
-- Windows 普通权限启动后虚拟网卡未生效：若之前开过虚拟网卡但本次以普通用户启动，界面会显示「虚拟网卡 · 需管理员」（此时仅系统代理生效，桌面软件/终端可能超时而浏览器正常）；点击「虚拟网卡 · 需管理员」按提示一键以管理员权限重启即可生效，或先选「暂不开网卡」切回纯系统代理。
-- 端口被占导致启动失败：在「设置 → 网络与 DNS」确认已开启端口冲突自动顺延，或改换高位端口后在「总览」关开一次代理开关触发完整重载。
-- 检查命令：`catcloud status --json`、`catcloud config validate --json`。
+- 浏览器正常但终端/游戏/桌面软件不通：去「总览」开启「虚拟网卡（TUN 模式）」。Windows 上推荐通过一次性 UAC 授权安装轻量级后台服务（`CatCloudHelperService`），安装版与便携版均实现「仅首次授权一次、后续冷启动/开关与非提权 CLI 热载均免 UAC、主界面保持普通权限不重启」（如不愿安装系统服务，亦保留次级兜底「本次临时管理员重启」）。
+- Windows 普通权限启动后虚拟网卡未生效：若配置了虚拟网卡但尚未安装后台服务（或服务版本/内核待同步），界面会诚实显示「虚拟网卡 · 需管理员」（此时仅系统代理生效，桌面软件/终端可能超时而浏览器正常）；点击后按提示一键安装/同步后台服务即可原地开启，也可改用本次临时管理员重启，或先选「暂不开网卡」切回纯系统代理。
+- 端口被占导致启动失败：在「设置 → 常规与代理」确认已开启端口冲突自动顺延，或改换高位端口后在「总览」关开一次代理开关触发完整重载。
+- 检查命令：`catcloud status --json`、`catcloud service status --json`、`catcloud config validate --json`。
 
 ### 第 4 层：分流规则、DNS 与 QUIC 策略
-- 国内网站走代理变慢：确认「分流与连接」已开启国内直连且已下载 `Country.mmdb` / `geosite.dat`（在「设置」可一键刷新地区数据库）。
+- 国内网站走代理变慢：确认「分流与连接」已开启国内直连且已下载 `Country.mmdb` / `geosite.dat`（在「设置 → 进阶与维护」可一键刷新地区数据库）。
 - 高校校园网 / 企业内网直连或节点域名解析超时：部分内网防火墙屏蔽外网明文 UDP 53；猫猫云梯已默认升级为纯 IP DoH 443（`223.5.5.5` / `1.12.12.12`），并通过 `nameserver-policy` 为 `+.edu.cn` / 内网后缀与校园直连域名保留 `system` 本地解析。若你曾手动填写明文 53 地址，请在「设置 → 网络与 DNS」改回纯 IP DoH 443。
 - QQ / 微信 / 国内应用传图或语音卡顿：猫猫云梯已在海外 QUIC 拦截规则前自动放行国内 QUIC，并将常用腾讯/QQ 域名加入 Fake-IP 跳过列表；若异常请检查自定义前置规则是否误拦 UDP 443。
 - 检查命令：`catcloud net match <域名> --json`、`catcloud net connections --json`。
@@ -640,7 +640,7 @@ const ZH_DOC_05_ROUTING_CONNS: &str = r###"> 【语言锁定】请全程使用�
 - **直连模式**：所有流量直连不经过海外节点。
 
 ## 二、国内直连、AI 域分流、纯自写规则与 `rule-providers`
-- **国内直连**：基于 `Country.mmdb`（及可选 `geosite.dat`）将国内域名与国内 IP 直接放行 `DIRECT`。可在「设置」一键刷新地区数据库。
+- **国内直连**：基于 `Country.mmdb`（及可选 `geosite.dat`）将国内域名与国内 IP 直接放行 `DIRECT`。可在「设置 → 进阶与维护」一键刷新地区数据库。
 - **内置 AI 域名分流**：内置覆盖 OpenAI / ChatGPT / Anthropic / Claude / Gemini / Google AI / Antigravity / Windsurf / Codeium / Cursor / Copilot 等主流域名；在「智能多选组」开启某组的「独立分流」后，该组的匹配规则会自动生效并锁定对应稳线，不干扰其他网页流量。
 - **自定义前置/后置规则与批量粘贴**：在「分流与连接」添加或批量粘贴 `DOMAIN`、`DOMAIN-SUFFIX`、`IP-CIDR`、`RULE-SET`、`AND`/`OR`/`NOT`、`MATCH` 等规则（自动剥离 YAML `- `、引号与注释）。
 - **纯自写规则模式与内联 YAML 覆写**：高阶用户可在「分流与连接」开启「纯自写规则模式（`custom_rules_only`）」跳过内置国内直连/QUIC/组自动规则与 AI DNS 覆写（仅保留中转/局域网防环，自写 `MATCH` 时不覆盖），并通过「内联 YAML 覆写（`inline_override_yaml`，上限 1 MiB）」直接粘贴 `rule-providers:` / `rules:` / `dns:` 片段生效。
@@ -668,10 +668,11 @@ const ZH_DOC_06_NETWORK_LIFECYCLE: &str = r###"> 【语言锁定】请全程使�
 
 # 06 · 网络设置、热加载、无窗省内存与安全更新手册
 
-## 一、系统代理、代理守护、虚拟网卡（TUN）与 DNS（页面：`总览`、`设置`）
-- **系统代理与代理守护（Proxy Guard）**：自动接管浏览器与常规软件流量；开启代理守护后，可防止其他软件偷偷改写系统代理设置。
-- **虚拟网卡（TUN 模式）**：接管整机包括命令行、开发工具与游戏流量（Windows 首次开启会请求管理员权限，支持 `mixed` / `system` / `gvisor` 协议栈）。
-- **高级 DNS 与独立 IPv6**：支持 `fake-ip` / `redir-host`、国内加密 DoH 上游与海外 Fallback-filter，并独立控制代理核 IPv6 与 DNS IPv6；在「设置」可一键复制 PowerShell / CMD / Bash / Fish 终端代理环境变量。
+## 一、系统代理、代理守护、虚拟网卡（TUN）、后台服务与 DNS（页面：`总览`、`设置`）
+- **系统代理、代理守护与端口（`设置 → 常规与代理`）**：自动接管浏览器与常规软件流量；开启代理守护后，可防止其他软件偷偷改写系统代理设置，并在「设置 → 常规与代理」管理监听端口与冲突自动顺延。
+- **虚拟网卡（TUN 模式）与 Windows 后台服务（`总览` / `设置 → 常规与代理`）**：接管整机包括命令行、开发工具与游戏流量（支持 `mixed` / `system` / `gvisor` 协议栈）。Windows 上支持一次性 UAC 授权安装轻量级后台服务 `CatCloudHelperService`（安装版与便携版通用）：安装后开机自恢复、开关 TUN 与普通权限 CLI 热载均永久免 UAC，且主界面保持普通权限不重启（纯系统代理绝不经过高权服务）；如不愿安装系统服务，也保留「本次临时管理员重启」作为次级兜底；随时可在「设置 → 常规与代理」查看状态、同步内核或一键卸载。
+- **高级 DNS 与独立 IPv6（`设置 → 网络与 DNS`）**：支持 `fake-ip` / `redir-host`、国内加密 DoH/DoT 上游与海外 Fallback-filter，并独立控制代理核 IPv6 与 DNS IPv6。
+- **地区数据库与终端代理命令（`设置 → 进阶与维护`）**：支持一键刷新 4 项地区数据库（`Country.mmdb` / `geosite.dat` / `geoip.dat` / `GeoLite2-ASN.mmdb`），并可一键复制 PowerShell / CMD / Bash / Fish 终端代理环境变量。
 
 ## 二、三级零断流热加载
 - **L1（毫秒级生效）**：切换分流模式、切节点、断开旧连接，直接与控制面通信，零断流。
@@ -686,6 +687,11 @@ const ZH_DOC_06_NETWORK_LIFECYCLE: &str = r###"> 【语言锁定】请全程使�
 ## 四、配置校验、备份恢复与更新 CLI 命令
 
 ```bash
+# Windows 后台提权服务管理（状态查看 / 一次性授权安装或同步 / 卸载清理）
+catcloud service status --json
+catcloud service install --json
+catcloud service uninstall --json
+
 # 校验配置、编译预览与零断流热载
 catcloud config validate --json
 catcloud config compile --json
@@ -759,8 +765,8 @@ const EN_DOC_00_TROUBLESHOOTING: &str = r###"> [LANGUAGE LOCK] Reply strictly in
 ## 1. 6-Layer Bottom-Up Diagnostic Order
 1. **Layer 1 — Physical Network & Captive Portal**: Confirm direct domestic sites load with proxy off. On campus/hotel Wi-Fi returning HTTP 302 login portals, authenticate first (`catcloud preaccel test --campus --json`).
 2. **Layer 2 — Conflicting Proxy Apps, Residual Services & Windows `ProxyOverride`**: Check for other running proxy clients, leftover system proxy entries, `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` env vars, security software blocking core/driver binaries, or invalid Windows registry `ProxyOverride` entries (bare unbracketed `::1` or `/` CIDRs break `WinHttpOpen`/Schannel with `0x80092013` / Win32 Error 87; CatCloud auto-sanitizes to `[::1]` and validates via `catcloud net doctor --json`).
-3. **Layer 3 — CatCloud Core, Ports & TUN Mode**: If browsers work but terminals/IDEs/games fail, enable **TUN Mode** on **Overview** (requires admin elevation on Windows). If CatCloud was started without Windows elevation while TUN was configured, the UI honestly shows **TUN · Admin Required** (only System Proxy is active, so browsers work while desktop apps/terminals may time out); click it for one-click admin relaunch, or choose to turn TUN off. Check port auto-shift in **Settings → Network & DNS**, and verify config with `catcloud status --json` and `catcloud config validate --json`.
-4. **Layer 4 — Routing Rules, DNS & QUIC Policy**: Ensure domestic direct routing and `Country.mmdb` are present (**Rules & Conns** / **Settings → Network & DNS**). On campus/enterprise networks blocking outbound plaintext UDP 53, direct or proxy-node DNS can time out; CatCloud now defaults to pure-IP DoH 443 (`223.5.5.5` / `1.12.12.12`) while keeping `system` resolution in `nameserver-policy` for `+.edu.cn`/LAN suffixes and configured campus direct domains—switch back to pure-IP DoH 443 if you manually set plaintext UDP 53. CatCloud allows domestic QUIC (UDP 443) before overseas QUIC blocking and bypasses Fake-IP for major domestic IM domains. Inspect with `catcloud net match <domain> --json` and `catcloud net connections --json`.
+3. **Layer 3 — CatCloud Core, Ports & TUN Mode**: If browsers work but terminals/IDEs/games fail, enable **TUN Mode** on **Overview**. On Windows, CatCloud recommends one-time UAC installation of the lightweight helper service (`CatCloudHelperService`), enabling permanent UAC-free cold starts, TUN toggles, and non-elevated CLI reloads for both installed and portable builds while keeping the GUI at standard privilege without restarting (temporary administrator relaunch remains available as a secondary fallback). If CatCloud runs without elevation and the service is not installed/synced, the UI honestly shows **TUN · Admin Required** (only System Proxy is active); click it to install/sync the service in place, use temporary admin relaunch, or turn TUN off. Manage listening ports, port auto-shift, and helper service status in **Settings → General & Proxy**, and verify with `catcloud status --json`, `catcloud service status --json`, and `catcloud config validate --json`.
+4. **Layer 4 — Routing Rules, DNS & QUIC Policy**: Ensure domestic direct routing and `Country.mmdb` are present (**Rules & Conns** / **Settings → Core & Tools**). On campus/enterprise networks blocking outbound plaintext UDP 53, direct or proxy-node DNS can time out; CatCloud now defaults to pure-IP DoH 443 (`223.5.5.5` / `1.12.12.12`) while keeping `system` resolution in `nameserver-policy` for `+.edu.cn`/LAN suffixes and configured campus direct domains—switch back to pure-IP DoH 443 in **Settings → Network & DNS** if you manually set plaintext UDP 53. CatCloud allows domestic QUIC (UDP 443) before overseas QUIC blocking and bypasses Fake-IP for major domestic IM domains. Inspect with `catcloud net match <domain> --json` and `catcloud net connections --json`.
 5. **Layer 5 — Domestic Boost**: Verify relay expiry, cloud firewall TCP 443 inbound allow rule, strictly EMPTY `sni`, domestic 204 health probe, real relay speeds, and standalone global tunnel status (`catcloud preaccel pool --json`, `catcloud preaccel test --json`, `catcloud preaccel test --speed --json`, `catcloud preaccel global-status --json`). Quick rollback: `catcloud preaccel bind --enabled false --json && catcloud config reload --json`.
 6. **Layer 6 — Overseas Nodes, Subscriptions & AI Unlock**: Run **Lite Test (L1)** on **Nodes & Speed** to check Google region cleanliness & AI unlocks, plus **60s Keep-Alive** for silent blackholes; use sticky mode in **Smart Groups**.
 
@@ -1044,9 +1050,11 @@ const EN_DOC_06_NETWORK_LIFECYCLE: &str = r###"> [LANGUAGE LOCK] Reply strictly 
 
 # 06 · Network, Three-Level Hot Reload, Tray Memory Saver & Safe Updates
 
-## 1. Network Stack (`Overview` & `Settings → Network & DNS`)
-- **System Proxy & Proxy Guard**: Auto-configures OS proxy and defends against third-party hijacking; copy PowerShell/CMD/Bash/Fish env snippets from **Settings → General & Proxy**.
-- **TUN Mode**: Full-machine routing (`mixed` / `system` / `gvisor`), split core/DNS IPv6, Fake-IP/Redir-Host DNS, and 4-item GeoData refresh (`Country.mmdb` / `geosite.dat` / `geoip.dat` / `GeoLite2-ASN.mmdb`) in **Settings → Network & DNS**.
+## 1. Network Stack (`Overview` & `Settings → General & Proxy` / `Network & DNS` / `Core & Tools`)
+- **System Proxy, Ports & Proxy Guard (`Settings → General & Proxy`)**: Auto-configures OS proxy, defends against third-party hijacking, and manages listening ports and TCP+UDP port auto-shift.
+- **TUN Mode & Windows Helper Service (`Overview` & `Settings → General & Proxy`)**: Full-machine routing (`mixed` / `system` / `gvisor`). On Windows, both installed and portable builds support one-time UAC setup of `CatCloudHelperService` so subsequent cold launches, TUN toggles, and non-elevated CLI reloads work without repeated UAC prompts or GUI restarts (pure System Proxy never routes through the elevated service); temporary administrator relaunch remains available as a secondary fallback, and service status / core sync / uninstall are controlled in **Settings → General & Proxy**.
+- **DNS & IPv6 (`Settings → Network & DNS`)**: Split core/DNS IPv6, Fake-IP/Redir-Host DNS, and encrypted pure-IP DoH/DoT upstream resolvers.
+- **GeoData & Terminal Env Commands (`Settings → Core & Tools`)**: 4-item GeoData refresh (`Country.mmdb` / `geosite.dat` / `geoip.dat` / `GeoLite2-ASN.mmdb`) and one-click PowerShell/CMD/Bash/Fish proxy environment snippets.
 
 ## 2. Three-Level Zero-Downtime Hot Reload
 - **L1 (REST API)**: Instant mode change, node switch, or connection close with zero disconnect.
@@ -1060,6 +1068,9 @@ const EN_DOC_06_NETWORK_LIFECYCLE: &str = r###"> [LANGUAGE LOCK] Reply strictly 
 
 ## 4. CLI Reference
 ```bash
+catcloud service status --json
+catcloud service install --json
+catcloud service uninstall --json
 catcloud config validate --json
 catcloud config compile --json
 catcloud config reload --json
@@ -1138,7 +1149,7 @@ fn ja_chapter_intro(canonical_id: &str) -> &'static str {
         TROUBLESHOOTING_DOC_ID => {
             "# 00 · ネットワーク総合トラブルシューティング（6 層診断 & GitHub Issue）\n\n\
              > ローカル `catcloud.exe` 探索（インストール版は PATH 未登録）：PowerShell `$CATCLOUD = @(\"$env:LOCALAPPDATA\\CatCloud\\resources\\cli\\catcloud.exe\", \".\\cli\\catcloud.exe\") | Where-Object { Test-Path $_ } | Select-Object -First 1` ／ Bash `CATCLOUD=$(command -v catcloud || ([ -x \"./cli/catcloud.exe\" ] && echo \"./cli/catcloud.exe\") || echo \"$LOCALAPPDATA/CatCloud/resources/cli/catcloud.exe\")`\n\n\
-             物理回線・キャンパス認証 → 競合プロキシ/残留環境変数 → コア/仮想 NIC (TUN)（「設定 → ネットワーク・DNS」）→ ルールと接続/DNS/QUIC（`logs tail --since/--until`、DNS 証明書診断対応）→ 国内高速化 → 海外ノード/AI 解除の 6 層で順に切り分けます。解決しない場合は「AI 自動設定」（「GitHub で Issue 作成」）、「実行ログ」または「設定 → 情報と更新」（「GitHub で不具合報告」）から `JuryBu/CatCloud` へ脱敏済み Issue を送信してください（秘密情報・生 IP は絶対に含めないこと）。"
+             物理回線・キャンパス認証 → 競合プロキシ/残留環境変数 → コア/ポート/仮想 NIC (TUN) および Windows 1 回認証バックグラウンドサービス `CatCloudHelperService`（`catcloud service status --json`・一時管理者再起動フォールバック対応、「設定 → 一般・プロキシ」）→ ルールと接続/DNS（「設定 → ネットワーク・DNS」）/GeoData・端末環境コマンド（「設定 → コアと保守」、`logs tail --since/--until`、DNS 証明書診断対応）→ 国内高速化 → 海外ノード/AI 解除の 6 層で順に切り分けます。解決しない場合は「AI 自動設定」（「GitHub で Issue 作成」）、「実行ログ」または「設定 → 情報と更新」（「GitHub で不具合報告」）から `JuryBu/CatCloud` へ脱敏済み Issue を送信してください（秘密情報・生 IP は絶対に含めないこと）。"
         }
         ONBOARDING_DOC_ID => {
             "# 01 · 初心者向けオンボーディング総綱（AI メンター用）\n\n\
@@ -1167,7 +1178,7 @@ fn ja_chapter_intro(canonical_id: &str) -> &'static str {
         }
         NETWORK_LIFECYCLE_DOC_ID => {
             "# 06 · ネットワーク・DNS・3 段階ホットリロード・省メモリ & 自動更新\n\n\
-             システムプロキシ/Proxy Guard/仮想 NIC (TUN)/「設定 → ネットワーク・DNS」、L1〜L3 無断線リロード、ウィンドウ破棄トレイ省メモリ（`<= 70 MB`）、`config backup/restore`、`docs export --lang <lang> --sync-dir <dir>`、「設定 → 情報と更新」と `update stage --manifest --archive --checksums` を解説します。"
+             システムプロキシ/Proxy Guard/ポート/仮想 NIC (TUN) および Windows 1 回認証バックグラウンドサービス `CatCloudHelperService`（`catcloud service status|install|uninstall`、一時管理者再起動フォールバック、「設定 → 一般・プロキシ」）、DNS/IPv6（「設定 → ネットワーク・DNS」）、GeoData 更新・端末環境コピー（「設定 → コアと保守」）、L1〜L3 無断線リロード、ウィンドウ破棄トレイ省メモリ（`<= 70 MB`）、`config backup/restore`、`docs export --lang <lang> --sync-dir <dir>`、「設定 → 情報と更新」と `update stage --manifest --archive --checksums` を解説します。"
         }
         _ => {
             "# 07 · 選択式 `.zip` 共有パック（`catcloud-share/v1`）と秘密保持ルール\n\n\
@@ -1181,7 +1192,7 @@ fn ru_chapter_intro(canonical_id: &str) -> &'static str {
         TROUBLESHOOTING_DOC_ID => {
             "# 00 · Универсальная 6-уровневая диагностика сети и GitHub Issue\n\n\
              > Поиск локального `catcloud.exe` (установленная сборка не в PATH): PowerShell `$CATCLOUD = @(\"$env:LOCALAPPDATA\\CatCloud\\resources\\cli\\catcloud.exe\", \".\\cli\\catcloud.exe\") | Where-Object { Test-Path $_ } | Select-Object -First 1` | Bash `CATCLOUD=$(command -v catcloud || ([ -x \"./cli/catcloud.exe\" ] && echo \"./cli/catcloud.exe\") || echo \"$LOCALAPPDATA/CatCloud/resources/cli/catcloud.exe\")`\n\n\
-             Последовательно проверьте 6 слоёв: физическая сеть/портал → конфликтующие прокси/переменные → ядро/TUN-адаптер («Настройки → Сеть и DNS») → Правила и сети/DNS/QUIC (`logs tail --since/--until`, диагностика TLS DNS) → Ускорение 443 → зарубежные узлы/AI. Если проблема осталась, откройте форму Issue в `JuryBu/CatCloud` через «ИИ-автопилот» («Создать Issue на GitHub»), «Журнал» или «Настройки → О программе» («Сообщить на GitHub») — только очищенные данные без секретов."
+             Последовательно проверьте 6 слоёв: физическая сеть/портал → конфликтующие прокси/переменные → ядро/порты/TUN-адаптер и однократная фоновая служба Windows `CatCloudHelperService` (`catcloud service status --json`, запасной временный перезапуск от администратора, «Настройки → Общие и прокси») → Правила и сети/DNS («Настройки → Сеть и DNS»)/GeoData и команды терминала («Настройки → Ядро и утилиты», `logs tail --since/--until`, диагностика TLS DNS) → Ускорение 443 → зарубежные узлы/AI. Если проблема осталась, откройте форму Issue в `JuryBu/CatCloud` через «ИИ-автопилот» («Создать Issue на GitHub»), «Журнал» или «Настройки → О программе» («Сообщить на GitHub») — только очищенные данные без секретов."
         }
         ONBOARDING_DOC_ID => {
             "# 01 · Руководство для новичков (для AI-наставника)\n\n\
@@ -1210,7 +1221,7 @@ fn ru_chapter_intro(canonical_id: &str) -> &'static str {
         }
         NETWORK_LIFECYCLE_DOC_ID => {
             "# 06 · «Сеть и DNS», 3-уровневая горячая перезагрузка, экономия ОЗУ и обновления\n\n\
-             Системный прокси, Proxy Guard, TUN-адаптер, «Настройки → Сеть и DNS», уровни L1–L3, режим без окна в трее (`<= 70 MB`), `config backup/restore`, `docs export --lang <lang> --sync-dir <dir>` и «Настройки → О программе» (`update stage --manifest --archive --checksums`)."
+             Системный прокси, Proxy Guard, порты, TUN-адаптер и фоновая служба Windows `CatCloudHelperService` (`catcloud service status|install|uninstall`, запасной временный перезапуск от администратора, «Настройки → Общие и прокси»), DNS/IPv6 («Настройки → Сеть и DNS»), обновление GeoData и копирование переменных терминала («Настройки → Ядро и утилиты»), уровни L1–L3, режим без окна в трее (`<= 70 MB`), `config backup/restore`, `docs export --lang <lang> --sync-dir <dir>` и «Настройки → О программе» (`update stage --manifest --archive --checksums`)."
         }
         _ => {
             "# 07 · Выборочный «Пакет обмена» `.zip` (`catcloud-share/v1`) и правила безопасности\n\n\
@@ -1358,7 +1369,7 @@ fn build_zh_docs() -> Vec<AgentModuleDoc> {
                 "CLI：`catcloud net doctor --json`、`catcloud net connections --json`、`catcloud net match <domain> --json`、`catcloud logs tail --lines 80 --since 30m --json`。",
             ]),
             rollback_and_troubleshooting: svec(&[
-                "优先按 1→6 层定位：先查物理网/校园网认证与冲突代理软件，再查核心/TUN（「设置 → 网络与 DNS」）、分流、国内提速与海外节点。",
+                "优先按 1→6 层定位：先查物理网/校园网认证与冲突代理软件，再查核心/端口/TUN 与 Windows 后台服务 CatCloudHelperService（「设置 → 常规与代理」，`catcloud service status --json`）、分流/DNS（「设置 → 网络与 DNS」）与地区数据库（「设置 → 进阶与维护」）、国内提速与海外节点。",
                 "紧急恢复直连：在「总览」关闭代理开关，或执行 `catcloud preaccel bind --enabled false --json && catcloud config reload --json`。",
             ]),
             contract_example: String::new(),
@@ -1461,7 +1472,7 @@ fn build_zh_docs() -> Vec<AgentModuleDoc> {
                 "需要自定义前置/后置分流规则或实时踢断异常长连接时。",
             ]),
             external_prereqs_and_schema: svec(&[
-                "国内直连依赖 Country.mmdb（及可选 geosite.dat），可在「设置 → 网络与 DNS」一键更新地区数据库。",
+                "国内直连依赖 Country.mmdb（及可选 geosite.dat），可在「设置 → 进阶与维护」一键更新地区数据库。",
                 "国内 QUIC 放行自动位于海外 UDP 443 拦截规则紧前面；腾讯/QQ/微信核心域自动加入 fake-ip-filter。",
             ]),
             gui_and_cli_verification: svec(&[
@@ -1477,18 +1488,18 @@ fn build_zh_docs() -> Vec<AgentModuleDoc> {
         AgentModuleDoc {
             module_id: NETWORK_LIFECYCLE_DOC_ID.into(),
             title: "网络设置、三级热加载、省内存与安全更新".into(),
-            summary: "涵盖系统代理、Proxy Guard、TUN、高级 DNS、L1/L2/L3 零断流热载、无窗托盘省内存（<= 70 MB）、便携 CLI 与 JuryBu/CatCloud 后台预下载安全更新。".into(),
+            summary: "涵盖系统代理、Proxy Guard、TUN 与 Windows 一次性授权后台服务（CatCloudHelperService）、高级 DNS、L1/L2/L3 零断流热载、无窗托盘省内存（<= 70 MB）、便携 CLI 与 JuryBu/CatCloud 后台预下载安全更新。".into(),
             when_to_use_and_signals: svec(&[
-                "外部工具或 AI Agent 编辑配置后需要预检与零断流热载，或配置备份恢复、终端环境变量导出时。",
+                "外部工具或 AI Agent 编辑配置后需要预检与零断流热载，或配置备份恢复、Windows 后台服务管理与终端环境变量导出时。",
                 "希望长期低内存后台常驻，或从 GitHub Releases 检查与校验暂存新版本时。",
             ]),
             external_prereqs_and_schema: svec(&[
-                "更新器仅放行 GitHub 官方域名 HTTPS 443，强制校验 latest.json 与 SHA256SUMS.txt，绝不动 data/、portable.flag 与数据库。",
-                "便携版 cli/catcloud(.exe) 自动向上识别 ../portable.flag 共享 data/ 与随包内核。",
+                "Windows TUN 推荐安装轻量后台服务 CatCloudHelperService（仅首次 1 次 UAC，安装版与便携版后续均免重启免重复提权，保留临时管理员重启兜底）。",
+                "更新器仅放行 GitHub 官方域名 HTTPS 443，强制校验 latest.json 与 SHA256SUMS.txt，绝不动 data/、portable.flag 与数据库；便携版 cli/catcloud(.exe) 自动识别 ../portable.flag。",
             ]),
             gui_and_cli_verification: svec(&[
-                "GUI：「设置 → 网络与 DNS」调整端口/DNS/GeoData、「设置 → 关于与更新」检查更新与反馈问题；关窗自动进托盘释放界面内存。",
-                "CLI：`catcloud config validate|reload|compile|backup|restore|export-env|diag --json`、`catcloud update check --json`、`catcloud update stage --manifest latest.json --archive <zip> --checksums SHA256SUMS.txt --json`、`catcloud docs export --lang <lang> --sync-dir <dir>`。",
+                "GUI：「设置 → 常规与代理」调整端口/代理/TUN 服务模式、「设置 → 网络与 DNS」调优 DNS/IPv6、「设置 → 进阶与维护」刷新 GeoData 与复制终端命令、「设置 → 关于与更新」检查更新与反馈问题；关窗自动进托盘释放界面内存。",
+                "CLI：`catcloud service status|install|uninstall --json`、`catcloud config validate|reload|compile|backup|restore|export-env|diag --json`、`catcloud update check --json`、`catcloud update stage --manifest latest.json --archive <zip> --checksums SHA256SUMS.txt --json`、`catcloud docs export --lang <lang> --sync-dir <dir>`。",
             ]),
             rollback_and_troubleshooting: svec(&[
                 "配置异常时先运行 `catcloud config validate --json`，必要时用 `catcloud config restore --file <backup.json> --json` 回滚。",
@@ -1540,7 +1551,7 @@ fn build_en_docs() -> Vec<AgentModuleDoc> {
                 "CLI: `catcloud net doctor --json`, `catcloud net connections --json`, `catcloud net match <domain> --json`, `catcloud logs tail --lines 80 --since 30m --json`.",
             ]),
             rollback_and_troubleshooting: svec(&[
-                "Check bottom-up: Layer 1 physical/portal -> Layer 2 conflicting proxies -> Layer 3 core/TUN ('Settings -> Network & DNS') -> Layer 4 routing/DNS/QUIC -> Layer 5 Domestic Boost -> Layer 6 nodes/AI unlock.",
+                "Check bottom-up: Layer 1 physical/portal -> Layer 2 conflicting proxies -> Layer 3 core/ports/TUN & Windows CatCloudHelperService ('Settings -> General & Proxy', `catcloud service status --json`) -> Layer 4 routing/DNS ('Settings -> Network & DNS') & GeoData ('Settings -> Core & Tools') -> Layer 5 Domestic Boost -> Layer 6 nodes/AI unlock.",
                 "Quick recovery: switch proxy off in 'Overview' or run `catcloud preaccel bind --enabled false --json && catcloud config reload --json`.",
             ]),
             contract_example: String::new(),
@@ -1644,16 +1655,17 @@ fn build_en_docs() -> Vec<AgentModuleDoc> {
         AgentModuleDoc {
             module_id: NETWORK_LIFECYCLE_DOC_ID.into(),
             title: "Network, Hot Reload, Tray Memory Saver & Updates".into(),
-            summary: "System Proxy, Proxy Guard, TUN Mode, Network & DNS, L1/L2/L3 zero-downtime reload, windowless tray (<= 70 MB), portable cli/ detection, config backup/restore, and JuryBu/CatCloud safe updater.".into(),
+            summary: "System Proxy, Proxy Guard, TUN Mode & Windows one-time CatCloudHelperService, Network & DNS, Core & Tools (GeoData/terminal env), L1/L2/L3 zero-downtime reload, windowless tray (<= 70 MB), portable cli/ detection, config backup/restore, and JuryBu/CatCloud safe updater.".into(),
             when_to_use_and_signals: svec(&[
-                "Validating/hot-reloading config edits, backing up or restoring settings, or staging verified GitHub Releases updates.",
+                "Validating/hot-reloading config edits, managing Windows CatCloudHelperService, backing up or restoring settings, or staging verified GitHub Releases updates.",
             ]),
             external_prereqs_and_schema: svec(&[
+                "Windows TUN supports one-time UAC installation of CatCloudHelperService for both installed and portable builds (retaining temporary admin relaunch as fallback).",
                 "Updater allows GitHub HTTPS :443 only with latest.json + SHA256SUMS.txt verification and preserves data/, portable.flag, and databases.",
             ]),
             gui_and_cli_verification: svec(&[
-                "GUI: 'Settings -> Network & DNS' and 'Settings -> About & Updates'; close main window for windowless tray mode.",
-                "CLI: `catcloud config validate|reload|compile|backup|restore|export-env|diag --json`, `catcloud update check --json`, `catcloud update stage --manifest latest.json --archive <zip> --checksums SHA256SUMS.txt --json`, `catcloud docs export --lang <lang> --sync-dir <dir>`.",
+                "GUI: 'Settings -> General & Proxy' (ports/TUN/helper service), 'Settings -> Network & DNS' (DNS/IPv6), 'Settings -> Core & Tools' (GeoData/terminal env), and 'Settings -> About & Updates'; close main window for windowless tray mode.",
+                "CLI: `catcloud service status|install|uninstall --json`, `catcloud config validate|reload|compile|backup|restore|export-env|diag --json`, `catcloud update check --json`, `catcloud update stage --manifest latest.json --archive <zip> --checksums SHA256SUMS.txt --json`, `catcloud docs export --lang <lang> --sync-dir <dir>`.",
             ]),
             rollback_and_troubleshooting: svec(&[
                 "Restore verified snapshots with `catcloud config restore --file <backup.json> --json`; portable updates roll back atomically on failure.",
@@ -1712,7 +1724,7 @@ fn localized_title_and_summary(canonical_id: &str, lang: &str) -> (&'static str,
             ),
             NETWORK_LIFECYCLE_DOC_ID => (
                 "ネットワーク・DNS・3 段階熱再読込・省メモリ & 安全更新",
-                "システムプロキシ/仮想 NIC (TUN)/ネットワーク・DNS・トレイ省メモリ・config backup/restore・docs export・update stage 手順を収録。",
+                "システムプロキシ/ポート/仮想 NIC (TUN) と Windows サービス CatCloudHelperService（一般・プロキシ）、DNS（ネットワーク・DNS）、GeoData/端末環境（コアと保守）、トレイ省メモリ・config backup/restore・service/update CLI を収録。",
             ),
             _ => (
                 "選択式 .zip 共有パック & 秘密保護ルール",
@@ -1746,7 +1758,7 @@ fn localized_title_and_summary(canonical_id: &str, lang: &str) -> (&'static str,
             ),
             NETWORK_LIFECYCLE_DOC_ID => (
                 "Сеть и DNS, горячая перезагрузка, экономия ОЗУ и обновления",
-                "Системный прокси, TUN-адаптер, Сеть и DNS, режим трея (<= 70 MB), config backup/restore, docs export и безопасный update stage.",
+                "Системный прокси, порты, TUN и фоновая служба Windows CatCloudHelperService (Общие и прокси), Сеть и DNS, GeoData/терминал (Ядро и утилиты), режим трея (<= 70 MB), service/config/docs/update CLI.",
             ),
             _ => (
                 "Выборочный Пакет обмена .zip и защита секретов",
@@ -2443,8 +2455,12 @@ mod tests {
         let trouble_md = export_agent_docs(TROUBLESHOOTING_DOC_ID, false).unwrap();
         assert!(trouble_md.contains("JuryBu/CatCloud"));
         assert!(trouble_md.contains("catcloud net doctor --json"));
+        assert!(trouble_md.contains("设置 → 常规与代理"));
         assert!(trouble_md.contains("设置 → 网络与 DNS"));
+        assert!(trouble_md.contains("设置 → 进阶与维护"));
         assert!(trouble_md.contains("设置 → 关于与更新"));
+        assert!(trouble_md.contains("CatCloudHelperService"));
+        assert!(trouble_md.contains("catcloud service status --json"));
         assert!(trouble_md.contains("反馈问题到 GitHub"));
         assert!(!trouble_md.contains("设置 → 网络」"));
         assert!(!trouble_md.contains("设置 → 关于」"));
@@ -2471,6 +2487,12 @@ mod tests {
         assert!(ru_nodes.contains("двойным шифрованием"));
 
         let net_md = export_agent_docs(NETWORK_LIFECYCLE_DOC_ID, false).unwrap();
+        assert!(net_md.contains("设置 → 常规与代理"));
+        assert!(net_md.contains("设置 → 进阶与维护"));
+        assert!(net_md.contains("CatCloudHelperService"));
+        assert!(net_md.contains("catcloud service status --json"));
+        assert!(net_md.contains("catcloud service install --json"));
+        assert!(net_md.contains("catcloud service uninstall --json"));
         assert!(net_md.contains("catcloud config backup"));
         assert!(net_md.contains("catcloud update stage --manifest"));
         assert!(net_md.contains("catcloud docs export --lang zh-CN --sync-dir <dir> --json"));
@@ -2481,13 +2503,24 @@ mod tests {
         // Verify EN / JA / RU UI labels align verbatim with ui/src/i18n/locales/*.ts.
         assert!(trouble_md.contains("AI 全权代管"));
         let en_trouble = export_agent_docs_with_lang(TROUBLESHOOTING_DOC_ID, false, "en").unwrap();
+        assert!(en_trouble.contains("Settings → General & Proxy"));
         assert!(en_trouble.contains("Settings → Network & DNS"));
+        assert!(en_trouble.contains("Settings → Core & Tools"));
         assert!(en_trouble.contains("Settings → About & Updates"));
+        assert!(en_trouble.contains("CatCloudHelperService"));
+        assert!(en_trouble.contains("catcloud service status --json"));
         assert!(en_trouble.contains("Report Issue on GitHub"));
         assert!(en_trouble.contains("Nodes & Speed"));
         assert!(en_trouble.contains("Smart Groups"));
         assert!(en_trouble.contains("Rules & Conns"));
         assert!(en_trouble.contains("AI Autopilot"));
+
+        let en_net = export_agent_docs_with_lang(NETWORK_LIFECYCLE_DOC_ID, false, "en").unwrap();
+        assert!(en_net.contains("Settings → General & Proxy"));
+        assert!(en_net.contains("Settings → Core & Tools"));
+        assert!(en_net.contains("CatCloudHelperService"));
+        assert!(en_net.contains("catcloud service install --json"));
+        assert!(en_net.contains("catcloud service uninstall --json"));
 
         let ja_trouble = export_agent_docs_with_lang(TROUBLESHOOTING_DOC_ID, false, "ja").unwrap();
         assert!(ja_trouble.contains("スマートグループ"));
@@ -2496,8 +2529,11 @@ mod tests {
         assert!(ja_trouble.contains("AI 自動設定"));
         assert!(ja_trouble.contains("GitHub で不具合報告"));
         assert!(ja_trouble.contains("GitHub で Issue 作成"));
+        assert!(ja_trouble.contains("一般・プロキシ"));
         assert!(ja_trouble.contains("ネットワーク・DNS"));
+        assert!(ja_trouble.contains("コアと保守"));
         assert!(ja_trouble.contains("情報と更新"));
+        assert!(ja_trouble.contains("CatCloudHelperService"));
 
         let ru_trouble = export_agent_docs_with_lang(TROUBLESHOOTING_DOC_ID, false, "ru").unwrap();
         assert!(ru_trouble.contains("Умные группы"));
@@ -2507,8 +2543,11 @@ mod tests {
         assert!(ru_trouble.contains("ИИ-автопилот"));
         assert!(ru_trouble.contains("Сообщить на GitHub"));
         assert!(ru_trouble.contains("Создать Issue на GitHub"));
+        assert!(ru_trouble.contains("Общие и прокси"));
         assert!(ru_trouble.contains("Сеть и DNS"));
+        assert!(ru_trouble.contains("Ядро и утилиты"));
         assert!(ru_trouble.contains("О программе"));
+        assert!(ru_trouble.contains("CatCloudHelperService"));
 
         assert_eq!(describe_current_page("ai", "zh-CN").0, "AI 全权代管");
         assert_eq!(describe_current_page("ai", "en").0, "AI Autopilot");

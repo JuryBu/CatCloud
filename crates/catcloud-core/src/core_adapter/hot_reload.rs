@@ -3,8 +3,10 @@ use crate::core_adapter::binary_resolver::resolve_mihomo_binary;
 use crate::core_adapter::config_compiler::{
     CompileInput, CompiledCoreConfig, compile_mihomo_config_with_runtime_dir,
 };
+use crate::core_adapter::helper_service::{StopCoreRpcParams, rpc_stop_core};
 use crate::core_adapter::mihomo::{
-    MihomoAdapter, generate_controller_secret, verify_config_with_binary,
+    MihomoAdapter, generate_controller_secret, read_live_runtime_controller_meta,
+    remove_runtime_controller_meta, verify_config_with_binary,
 };
 use crate::core_adapter::port_guard::{
     AllocatedPorts, PortShiftNotice, allocate_safe_ports_for_hosts, is_port_available_tcp_udp,
@@ -226,6 +228,10 @@ pub struct DiskReloadOptions {
     pub extra_fake_ip_filters: Vec<String>,
     /// Optional hard-gate filtered member lists keyed by `group.id` or `group.name`.
     pub group_filtered_members: HashMap<String, Vec<String>>,
+    /// When `true` (e.g. headless offline CLI L3 restart via `CatCloudHelperService`),
+    /// detaches the newly launched helper-service core on adapter drop so the core keeps
+    /// running and `runtime-controller.json` is preserved after the CLI process exits.
+    pub detach_on_drop: bool,
 }
 
 impl Default for DiskReloadOptions {
@@ -240,6 +246,7 @@ impl Default for DiskReloadOptions {
             extra_prepend_rules: Vec::new(),
             extra_fake_ip_filters: Vec::new(),
             group_filtered_members: HashMap::new(),
+            detach_on_drop: false,
         }
     }
 }
@@ -926,6 +933,7 @@ impl HotReloadCoordinator {
                         node_count: old_node_count,
                         rule_count: old_rule_count,
                         active_selections: old_selections,
+                        detach_on_drop: options.detach_on_drop,
                     })
                 })
             } else {
@@ -956,13 +964,29 @@ impl HotReloadCoordinator {
             };
 
             // Before restarting the core: gracefully tear down TUN if active, then explicitly stop
-            // the running core and allow any retained ports to finish releasing before spawning.
-            if prev_status.running {
-                if prev_tun_enabled {
-                    let _ = self.adapter.disable_tun_gracefully().await;
-                }
-                let _ = self.adapter.stop_process().await;
-                if prev_status.pid.is_some() {
+            // the running core (including an externally attached helper-service core under headless
+            // CLI L3 mode) and allow any retained ports to finish releasing before spawning.
+            let external_service_meta = if !self.adapter.has_managed_service_process() {
+                read_live_runtime_controller_meta(&self.paths).filter(|m| m.managed_by_service)
+            } else {
+                None
+            };
+            let bound_external_service = (prev_status.managed_by_service
+                || self.adapter.is_managed_by_service())
+                && !self.adapter.has_managed_service_process();
+
+            if prev_status.running || external_service_meta.is_some() {
+                if bound_external_service || external_service_meta.is_some() {
+                    let expected_pid = prev_status
+                        .pid
+                        .or_else(|| external_service_meta.as_ref().and_then(|m| m.pid));
+                    let _ = rpc_stop_core(&StopCoreRpcParams {
+                        expected_pid,
+                        expected_working_dir: Some(self.paths.runtime_dir.clone()),
+                        disable_tun_first: true,
+                    })
+                    .await;
+                    remove_runtime_controller_meta(&self.paths.runtime_dir);
                     wait_for_reused_ports_release(
                         proxy_host,
                         &controller_host,
@@ -971,6 +995,21 @@ impl HotReloadCoordinator {
                         &prev_status,
                     )
                     .await;
+                } else {
+                    if prev_tun_enabled && !self.adapter.has_managed_service_process() {
+                        let _ = self.adapter.disable_tun_gracefully().await;
+                    }
+                    let _ = self.adapter.stop_process().await;
+                    if prev_status.pid.is_some() {
+                        wait_for_reused_ports_release(
+                            proxy_host,
+                            &controller_host,
+                            dns_host,
+                            &allocated_ports,
+                            &prev_status,
+                        )
+                        .await;
+                    }
                 }
             }
 
@@ -985,6 +1024,7 @@ impl HotReloadCoordinator {
                 node_count: compiled.stats.total_proxies,
                 rule_count: compiled.stats.total_rules,
                 active_selections: compiled.active_selections.clone(),
+                detach_on_drop: options.detach_on_drop,
             };
             if let Err(err) = self.adapter.start_with_request(req).await {
                 let rollback_note = match previous_runtime_yaml {

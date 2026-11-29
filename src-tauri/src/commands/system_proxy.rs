@@ -373,8 +373,20 @@ pub fn emergency_cleanup_on_exit_bounded(state: &AppState, max_budget: Duration)
                             }
                         }
                     }
-                    let core_alive = adapter.has_live_controller().await;
-                    if core_alive {
+                    if adapter.has_managed_service_process() {
+                        // Service-managed core: issue a single <= 600ms `stop_process()` whose
+                        // `StopCore` RPC already sets `disable_tun_first: true` and enforces the
+                        // 600ms hard timeout, avoiding redundant HTTP PATCHes that burn the
+                        // `WM_ENDSESSION` 3s budget.
+                        let rem = teardown_deadline.saturating_duration_since(Instant::now());
+                        if !rem.is_zero() {
+                            let service_stop_cap = rem.min(Duration::from_millis(600));
+                            let _ = tokio::time::timeout(service_stop_cap, async {
+                                let _ = adapter.stop_process().await;
+                            })
+                            .await;
+                        }
+                    } else if adapter.has_live_controller().await {
                         // Always call `disable_tun_gracefully()` idempotently on any live controller
                         // so TUN adapters and routes are never left behind even under overrides.
                         let rem = teardown_deadline.saturating_duration_since(Instant::now());

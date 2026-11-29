@@ -1,17 +1,61 @@
 import {
   type CoreRuntimeInfo,
   type ProxyMode,
+  type TunServiceStatusDto,
   catcloudApi,
   formatErrorMessage,
   isTauriEnv,
 } from "../../api/tauri";
+import { formatI18nTemplate, getUiDictSync, normalizeUiLanguage } from "../../i18n";
 import { resolvePlatformOs } from "../../utils/platform";
 import { isRealWinDivertActive } from "../../utils/preaccelStatus";
 import { type StoreCore, alignConfigWithRuntimeTun, mergeIncomingAppConfig } from "../core";
 import { buildPendingExitIp } from "../types";
 
+function mergeServiceStatusIntoRuntime(
+  runtime: CoreRuntimeInfo,
+  svc: TunServiceStatusDto
+): CoreRuntimeInfo {
+  const nextPrivilegeSource =
+    svc.status === "running"
+      ? "service"
+      : runtime.tun_privilege_source === "service"
+        ? "none"
+        : runtime.tun_privilege_source;
+  const nextAdminReady =
+    svc.status === "running"
+      ? true
+      : runtime.tun_privilege_source === "elevated_process" ||
+          runtime.tun_privilege_source === "linux_cap"
+        ? runtime.tun_admin_ready
+        : false;
+  const nextNeedsElevation =
+    svc.status === "running"
+      ? false
+      : Boolean(runtime.tun_configured) && !nextAdminReady && !runtime.tun_enabled;
+  return {
+    ...runtime,
+    tun_service_status: svc.status,
+    tun_service_available: svc.service_available,
+    tun_service_version: svc.service_version,
+    tun_privilege_source: nextPrivilegeSource,
+    tun_admin_ready: nextAdminReady,
+    tun_needs_elevation: nextNeedsElevation,
+  };
+}
+
 export function createProxyCoreActions(core: StoreCore) {
+  function getDict() {
+    return getUiDictSync(
+      normalizeUiLanguage(core.getState().config.personalization.ui_language)
+    );
+  }
+
   function openTunAdminPrompt(reason: string | null = null): void {
+    // A-P1-2: Never overwrite or reset busy while a UAC/service operation is in flight.
+    if (core.getState().tunAdminPromptBusy) {
+      return;
+    }
     core.setState((prev) => ({
       ...prev,
       tunAdminPromptOpen: true,
@@ -173,16 +217,203 @@ export function createProxyCoreActions(core: StoreCore) {
     openTunAdminPrompt,
 
     closeTunAdminPrompt(): void {
-      core.setState((prev) =>
-        prev.tunAdminPromptOpen || prev.tunAdminPromptBusy
+      core.setState((prev) => {
+        if (prev.tunAdminPromptBusy) return prev;
+        return prev.tunAdminPromptOpen
           ? {
               ...prev,
               tunAdminPromptOpen: false,
               tunAdminPromptBusy: false,
               tunAdminPromptReason: null,
             }
-          : prev
-      );
+          : prev;
+      });
+    },
+
+    async refreshTunServiceStatus(): Promise<TunServiceStatusDto | null> {
+      try {
+        const svc = await catcloudApi.getTunServiceStatus();
+        core.setState((prev) => ({
+          ...prev,
+          runtime: mergeServiceStatusIntoRuntime(prev.runtime, svc),
+        }));
+        return svc;
+      } catch {
+        return null;
+      }
+    },
+
+    async installTunServiceForTun(enableTun = true): Promise<boolean> {
+      if (core.getState().tunAdminPromptBusy) return false;
+      core.setState((prev) => ({ ...prev, tunAdminPromptBusy: true }));
+      try {
+        const res = await catcloudApi.installTunService(enableTun);
+        const dict = getDict();
+        const mergedRuntime = res.service_status
+          ? {
+              ...res.runtime,
+              tun_service_status: res.runtime.tun_service_status ?? res.service_status.status,
+              tun_service_available:
+                res.runtime.tun_service_available ?? res.service_status.service_available,
+              tun_service_version:
+                res.runtime.tun_service_version !== undefined
+                  ? res.runtime.tun_service_version
+                  : res.service_status.service_version,
+            }
+          : res.runtime;
+
+        if (res.cancelled) {
+          core.setState((prev) => ({
+            ...prev,
+            runtime: mergedRuntime ?? prev.runtime,
+            tunAdminPromptOpen: false,
+            tunAdminPromptBusy: false,
+            tunAdminPromptReason: null,
+          }));
+          core.pushToast(dict.tunService.installCancelledToast, "info");
+          return false;
+        }
+
+        const latestCfg = await catcloudApi.getConfig().catch(() => null);
+
+        if (res.installed && res.tun_enabled) {
+          core.setState((prev) => {
+            const nextCfg = latestCfg
+              ? mergeIncomingAppConfig(latestCfg, prev.config)
+              : prev.config;
+            return {
+              ...prev,
+              config: alignConfigWithRuntimeTun(nextCfg, mergedRuntime),
+              runtime: mergedRuntime,
+              tunAdminPromptOpen: false,
+              tunAdminPromptBusy: false,
+              tunAdminPromptReason: null,
+            };
+          });
+          core.pushToast(dict.tunService.installAndEnabledToast, "ok", 4500);
+          return true;
+        }
+
+        if (res.installed && !res.tun_enabled) {
+          core.setState((prev) => {
+            const nextCfg = latestCfg
+              ? mergeIncomingAppConfig(latestCfg, prev.config)
+              : prev.config;
+            return {
+              ...prev,
+              config: alignConfigWithRuntimeTun(nextCfg, mergedRuntime),
+              runtime: mergedRuntime,
+              tunAdminPromptOpen: false,
+              tunAdminPromptBusy: false,
+              tunAdminPromptReason: null,
+            };
+          });
+          const tunErr = res.tun_error?.trim();
+          if (tunErr) {
+            core.pushToast(
+              formatI18nTemplate(dict.tunService.installedButTunFailedToast, {
+                error: tunErr,
+              }),
+              "warn",
+              5200
+            );
+          } else if (!enableTun) {
+            core.pushToast(dict.tunService.installedReadyToast, "ok", 4000);
+          } else {
+            core.pushToast(dict.tunService.installedTunPendingToast, "info", 4200);
+          }
+          return true;
+        }
+
+        core.setState((prev) => ({
+          ...prev,
+          runtime: mergedRuntime ?? prev.runtime,
+          tunAdminPromptBusy: false,
+        }));
+        const detail =
+          res.tun_error?.trim() ||
+          res.service_status?.detail?.trim() ||
+          dict.updateModal.unknownErrorFallback;
+        core.pushToast(
+          formatI18nTemplate(dict.tunService.installFailedToast, { error: detail }),
+          "warn",
+          4800
+        );
+        return false;
+      } catch (err) {
+        const dict = getDict();
+        core.setState((prev) => ({ ...prev, tunAdminPromptBusy: false }));
+        core.pushToast(
+          formatI18nTemplate(dict.tunService.installFailedToast, {
+            error: formatErrorMessage(err),
+          }),
+          "warn",
+          4800
+        );
+        return false;
+      }
+    },
+
+    async uninstallTunService(): Promise<boolean> {
+      if (core.getState().tunAdminPromptBusy) return false;
+      core.setState((prev) => ({ ...prev, tunAdminPromptBusy: true }));
+      try {
+        const res = await catcloudApi.uninstallTunService();
+        const dict = getDict();
+        const latestCfg = await catcloudApi.getConfig().catch(() => null);
+        const mergedRuntime = res.service_status
+          ? {
+              ...res.runtime,
+              tun_service_status: res.runtime.tun_service_status ?? res.service_status.status,
+              tun_service_available:
+                res.runtime.tun_service_available ?? res.service_status.service_available,
+              tun_service_version:
+                res.runtime.tun_service_version !== undefined
+                  ? res.runtime.tun_service_version
+                  : res.service_status.service_version,
+            }
+          : res.runtime;
+
+        core.setState((prev) => {
+          const nextCfg = latestCfg
+            ? mergeIncomingAppConfig(latestCfg, prev.config)
+            : prev.config;
+          return {
+            ...prev,
+            config: alignConfigWithRuntimeTun(nextCfg, mergedRuntime),
+            runtime: mergedRuntime,
+            tunAdminPromptBusy: false,
+          };
+        });
+
+        if (res.cancelled) {
+          core.pushToast(dict.tunService.uninstallCancelledToast, "info");
+          return false;
+        }
+        if (res.uninstalled) {
+          core.pushToast(dict.tunService.uninstallSuccessToast, "ok", 4000);
+          return true;
+        }
+        const detail =
+          res.service_status?.detail?.trim() || dict.updateModal.unknownErrorFallback;
+        core.pushToast(
+          formatI18nTemplate(dict.tunService.uninstallFailedToast, { error: detail }),
+          "warn",
+          4800
+        );
+        return false;
+      } catch (err) {
+        const dict = getDict();
+        core.setState((prev) => ({ ...prev, tunAdminPromptBusy: false }));
+        core.pushToast(
+          formatI18nTemplate(dict.tunService.uninstallFailedToast, {
+            error: formatErrorMessage(err),
+          }),
+          "warn",
+          4800
+        );
+        return false;
+      }
     },
 
     async relaunchAsAdminForTun(): Promise<boolean> {
@@ -262,14 +493,47 @@ export function createProxyCoreActions(core: StoreCore) {
 
     async toggleTun(next?: boolean, silent = false): Promise<boolean> {
       const state = core.getState();
-      if (next === undefined && state.runtime.tun_needs_elevation) {
-        openTunAdminPrompt(null);
-        return false;
-      }
-      const target = next ?? !state.runtime.tun_enabled;
+      const target =
+        next !== undefined
+          ? next
+          : state.runtime.tun_needs_elevation
+            ? true
+            : !state.runtime.tun_enabled;
       if (target && state.runtime.tun_admin_ready === false) {
-        openTunAdminPrompt(null);
-        return false;
+        const os = resolvePlatformOs(state.runtime.os_label);
+        if (os === "windows") {
+          // A-P1-2: Live-probe service status before prompting so a service installed via CLI
+          // bypasses the stale cached prompt and enables TUN immediately in place.
+          try {
+            const svc = await catcloudApi.getTunServiceStatus();
+            if (svc.status === "running") {
+              const freshRuntime = await catcloudApi.getRuntimeInfo().catch(() => null);
+              core.setState((prev) => {
+                const nextRuntime = freshRuntime
+                  ? mergeServiceStatusIntoRuntime(freshRuntime, svc)
+                  : mergeServiceStatusIntoRuntime(prev.runtime, svc);
+                return {
+                  ...prev,
+                  config: alignConfigWithRuntimeTun(prev.config, nextRuntime),
+                  runtime: nextRuntime,
+                };
+              });
+            } else {
+              core.setState((prev) => ({
+                ...prev,
+                runtime: mergeServiceStatusIntoRuntime(prev.runtime, svc),
+              }));
+              openTunAdminPrompt(null);
+              return false;
+            }
+          } catch {
+            openTunAdminPrompt(null);
+            return false;
+          }
+        } else {
+          openTunAdminPrompt(null);
+          return false;
+        }
       }
       try {
         const applied = await catcloudApi.toggleTun(target);
@@ -310,9 +574,13 @@ export function createProxyCoreActions(core: StoreCore) {
               tun_enabled: false,
               tun_needs_elevation: Boolean(prev.runtime.tun_configured ?? prev.config.tun_enabled),
             },
-            tunAdminPromptOpen: true,
-            tunAdminPromptBusy: false,
-            tunAdminPromptReason: detail,
+            ...(prev.tunAdminPromptBusy
+              ? {}
+              : {
+                  tunAdminPromptOpen: true,
+                  tunAdminPromptBusy: false,
+                  tunAdminPromptReason: detail,
+                }),
           }));
           return false;
         }
@@ -484,12 +752,33 @@ export function createProxyCoreActions(core: StoreCore) {
               const res = await catcloudApi.hotSwapCore(binaryPath!.trim());
               const rt = await catcloudApi.getRuntimeInfo();
               core.setState((prev) => ({ ...prev, runtime: rt }));
-              core.pushToast(
-                res.ok
-                  ? `内核热换成功：${res.version ?? res.binary_path}`
-                  : `内核热换失败：${res.message}`,
-                res.ok ? "ok" : "warn"
-              );
+              const dict = getDict();
+              const target = res.version ?? res.binary_path;
+              if (res.ok) {
+                if (rt.tun_service_status === "core_mismatch") {
+                  core.pushToast(
+                    formatI18nTemplate(dict.tunService.hotSwapCoreMismatchToast, {
+                      target,
+                    }),
+                    "ok",
+                    5600
+                  );
+                } else {
+                  core.pushToast(
+                    formatI18nTemplate(dict.tunService.hotSwapSuccessToast, {
+                      target,
+                    }),
+                    "ok"
+                  );
+                }
+              } else {
+                core.pushToast(
+                  formatI18nTemplate(dict.tunService.hotSwapFailedToast, {
+                    error: res.message,
+                  }),
+                  "warn"
+                );
+              }
               return Boolean(res.ok);
             }
             const rt =
@@ -509,7 +798,9 @@ export function createProxyCoreActions(core: StoreCore) {
           } catch (err) {
             core.pushToast(
               op === "hotswap"
-                ? `内核热换失败：${formatErrorMessage(err)}`
+                ? formatI18nTemplate(getDict().tunService.hotSwapFailedToast, {
+                    error: formatErrorMessage(err),
+                  })
                 : `内核操作失败：${formatErrorMessage(err)}`,
               "warn"
             );

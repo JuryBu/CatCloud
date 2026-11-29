@@ -97,7 +97,11 @@ where
         normalize_ui_language(&next.personalization.language).to_string()
     };
 
-    let tun_ready = is_tun_privilege_ready(state);
+    let mut tun_ready = is_tun_privilege_ready(state);
+    if !old.tun.enabled && next.tun.enabled && !tun_ready {
+        let _ = state.refresh_tun_service_snapshot_async(true).await;
+        tun_ready = is_tun_privilege_ready(state);
+    }
     let old_eff_tun = old.tun.enabled && tun_ready;
     let next_eff_tun = next.tun.enabled && tun_ready;
     let was_core_running =

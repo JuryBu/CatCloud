@@ -12,6 +12,16 @@ export type ResolvedTheme = "light" | "warm-dark" | "midnight-blue";
 export type TrayIconMode = "auto_ac" | "always_a" | "always_c" | "always_pixel";
 export type ProxyMode = "rule" | "global" | "direct";
 export type TunStackMode = "mixed" | "system" | "gvisor";
+export type TunPrivilegeSource = "none" | "service" | "elevated_process" | "linux_cap";
+export type TunServiceStatusKind =
+  | "unsupported"
+  | "not_installed"
+  | "running"
+  | "stopped"
+  | "core_mismatch"
+  | "service_outdated"
+  | "auth_unavailable"
+  | "error";
 export type CoreHealthStatus = "idle" | "ok" | "preaccel" | "warn" | "error";
 export type MemoryTier = "auto" | "mb48" | "mb64" | "mb96" | "48MiB" | "64MiB" | "96MiB";
 export type PreAccelOverrideMode = "inherit" | "force_on" | "force_off";
@@ -262,6 +272,7 @@ export interface FullAppConfig {
   tun?: {
     enabled?: boolean;
     stack_mode?: TunStackMode;
+    service_mode?: boolean;
   };
   dns?: {
     enable?: boolean;
@@ -541,11 +552,40 @@ export interface CoreRuntimeInfo {
   tun_needs_elevation?: boolean;
   power_on_tun_degraded?: boolean;
   tun_admin_ready: boolean;
+  tun_privilege_source?: TunPrivilegeSource;
+  tun_service_status?: TunServiceStatusKind;
+  tun_service_available?: boolean;
+  tun_service_version?: string | null;
   app_version: string;
   os_label: string;
   autostart_enabled: boolean;
   portable_mode: boolean;
   last_update_check: string | null;
+}
+
+export interface TunServiceStatusDto {
+  status: TunServiceStatusKind;
+  service_available: boolean;
+  service_version: string | null;
+  mihomo_version: string | null;
+  running_core_pid: number | null;
+  detail: string | null;
+}
+
+export interface InstallTunServiceResultDto {
+  installed: boolean;
+  cancelled: boolean;
+  tun_enabled: boolean;
+  tun_error: string | null;
+  service_status: TunServiceStatusDto;
+  runtime: CoreRuntimeInfo;
+}
+
+export interface UninstallTunServiceResultDto {
+  uninstalled: boolean;
+  cancelled: boolean;
+  service_status: TunServiceStatusDto;
+  runtime: CoreRuntimeInfo;
 }
 
 export type CoreRuntimeInfoDto = CoreRuntimeInfo;

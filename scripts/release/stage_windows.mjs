@@ -3,7 +3,7 @@
  * Stage Windows release artifacts into unified `release-assets/`:
  *   - MSI installer (+ optional `.sig`)
  *   - NSIS setup installer (+ optional `.sig`)
- *   - Portable ZIP bundle (with `portable.flag`, `cli/catcloud.exe`, `resources/bin/mihomo.exe`, `README-QuickStart.txt`, `version.json`)
+ *   - Portable ZIP bundle (with `portable.flag`, `cli/catcloud.exe`, `resources/bin/mihomo.exe`, `resources/service/catcloud-service.exe`, `README-QuickStart.txt`, `version.json`)
  *   - Headless `catcloud` CLI ZIP archive
  *
  * Zero external npm dependencies (Node.js 20+ ESM, includes built-in RFC 1951 Deflate ZIP writer).
@@ -18,8 +18,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..", "..");
 
 const ARCH_MAP = {
-  "x86_64-pc-windows-msvc": { shortArch: "x64", cliArch: "x86_64" },
-  "aarch64-pc-windows-msvc": { shortArch: "arm64", cliArch: "aarch64" },
+  "x86_64-pc-windows-msvc": { shortArch: "x64", cliArch: "x86_64", peMachine: 0x8664 },
+  "aarch64-pc-windows-msvc": { shortArch: "arm64", cliArch: "aarch64", peMachine: 0xaa64 },
 };
 
 // Standard IEEE 802.3 CRC-32 lookup table for deterministic ZIP creation.
@@ -160,6 +160,34 @@ function copyWithOptionalSig(srcFile, destFile, staged) {
   }
 }
 
+function assertValidPeExecutable(buf, label, { expectedMachine = null, expectedSubsystems = null } = {}) {
+  if (buf.length < 0x40 || buf[0] !== 0x4d || buf[1] !== 0x5a) {
+    throw new Error(`Refusing to package ${label}: invalid DOS/MZ PE header`);
+  }
+  const peOff = buf.readUInt32LE(0x3c);
+  if (
+    peOff + 24 + 70 > buf.length ||
+    buf[peOff] !== 0x50 ||
+    buf[peOff + 1] !== 0x45 ||
+    buf[peOff + 2] !== 0x00 ||
+    buf[peOff + 3] !== 0x00
+  ) {
+    throw new Error(`Refusing to package ${label}: truncated or invalid PE signature`);
+  }
+  const machine = buf.readUInt16LE(peOff + 4);
+  if (expectedMachine !== null && machine !== expectedMachine) {
+    throw new Error(
+      `Refusing to package ${label}: PE Machine=0x${machine.toString(16)} (expected 0x${expectedMachine.toString(16)})`
+    );
+  }
+  const subsys = buf.readUInt16LE(peOff + 24 + 68);
+  if (expectedSubsystems && !expectedSubsystems.includes(subsys)) {
+    throw new Error(
+      `Refusing to package ${label}: PE Subsystem=${subsys} (expected ${expectedSubsystems.join(" or ")})`
+    );
+  }
+}
+
 function parseArgs(argv) {
   const opts = {
     target: "x86_64-pc-windows-msvc",
@@ -167,6 +195,8 @@ function parseArgs(argv) {
     targetDir: path.join(ROOT, "target"),
     outDir: path.join(ROOT, "release-assets"),
     mihomoBin: path.join(ROOT, "src-tauri", "resources", "bin", "mihomo.exe"),
+    serviceBin: path.join(ROOT, "src-tauri", "resources", "service", "catcloud-service.exe"),
+    serviceBinExplicit: false,
     dryRun: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -196,6 +226,14 @@ function parseArgs(argv) {
         const val = argv[++i].trim();
         if (val) opts.mihomoBin = path.resolve(val);
       }
+    } else if (arg === "--service-bin") {
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) {
+        const val = argv[++i].trim();
+        if (val) {
+          opts.serviceBin = path.resolve(val);
+          opts.serviceBinExplicit = true;
+        }
+      }
     } else if (arg === "--dry-run") {
       opts.dryRun = true;
     } else if (arg === "--help" || arg === "-h") {
@@ -207,6 +245,7 @@ Options:
   --target-dir <path>  Cargo target root (default: ./target)
   --out-dir <path>     Staging directory (default: ./release-assets)
   --mihomo-bin <path>  Bundled Mihomo executable path
+  --service-bin <path> Bundled Windows TUN helper service executable path
   --dry-run            Print planned outputs without requiring compiled artifacts
 `);
       process.exit(0);
@@ -228,7 +267,7 @@ function resolveReleaseDir(targetDir, target) {
 
 function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const { shortArch, cliArch } = ARCH_MAP[opts.target];
+  const { shortArch, cliArch, peMachine } = ARCH_MAP[opts.target];
   const releaseDir = resolveReleaseDir(opts.targetDir, opts.target);
   const bundleDir = path.join(releaseDir, "bundle");
 
@@ -241,7 +280,17 @@ function main() {
 
   if (opts.dryRun) {
     console.log(
-      JSON.stringify({ dry_run: true, target: opts.target, release_dir: releaseDir, planned }, null, 2)
+      JSON.stringify(
+        {
+          dry_run: true,
+          target: opts.target,
+          release_dir: releaseDir,
+          service_bin: opts.serviceBin,
+          planned,
+        },
+        null,
+        2
+      )
     );
     return;
   }
@@ -265,7 +314,7 @@ function main() {
   }
   copyWithOptionalSig(nsisSrc, path.join(opts.outDir, planned.nsis), staged);
 
-  // 3. Portable ZIP archive (with top-level folder, portable.flag, cli/catcloud.exe, mihomo.exe, quickstart, and version.json)
+  // 3. Portable ZIP archive (with top-level folder, portable.flag, cli/catcloud.exe, mihomo.exe, catcloud-service.exe, quickstart, and version.json)
   // NOTE: On case-insensitive Windows NTFS, `fs.existsSync("CatCloud.exe")` matches `catcloud.exe` (headless CLI)!
   // Always prefer `catcloud-desktop.exe`, verify exact directory entry casing, and enforce PE Subsystem=2 (GUI).
   const releaseEntries = fs.existsSync(releaseDir) ? fs.readdirSync(releaseDir) : [];
@@ -286,29 +335,42 @@ function main() {
     throw new Error(`Desktop binary resolved to headless CLI (${desktopExe}); refusing to package CLI as CatCloud.exe`);
   }
   const desktopBuf = fs.readFileSync(desktopExe);
-  if (desktopBuf.length < 0x40 || desktopBuf[0] !== 0x4d || desktopBuf[1] !== 0x5a) {
-    throw new Error(`Refusing to package ${path.basename(desktopExe)} as CatCloud.exe: invalid DOS/MZ PE header`);
-  }
-  const peOff = desktopBuf.readUInt32LE(0x3c);
-  if (
-    peOff + 24 + 70 > desktopBuf.length ||
-    desktopBuf[peOff] !== 0x50 ||
-    desktopBuf[peOff + 1] !== 0x45 ||
-    desktopBuf[peOff + 2] !== 0x00 ||
-    desktopBuf[peOff + 3] !== 0x00
-  ) {
-    throw new Error(`Refusing to package ${path.basename(desktopExe)} as CatCloud.exe: truncated or invalid PE signature`);
-  }
-  const subsys = desktopBuf.readUInt16LE(peOff + 24 + 68);
-  if (subsys !== 2) {
-    throw new Error(`Refusing to package ${path.basename(desktopExe)} as CatCloud.exe: PE Subsystem=${subsys} (expected 2 = Windows GUI)`);
-  }
+  assertValidPeExecutable(desktopBuf, `${path.basename(desktopExe)} as CatCloud.exe`, {
+    expectedMachine: peMachine,
+    expectedSubsystems: [2],
+  });
   if (!desktopBuf.includes(Buffer.from("assets/index-", "ascii"))) {
     throw new Error(`Refusing to package ${path.basename(desktopExe)}: missing embedded custom-protocol frontend assets`);
   }
+  const cliBuf = fs.readFileSync(cliBin);
+  assertValidPeExecutable(cliBuf, "cli/catcloud.exe", {
+    expectedMachine: peMachine,
+    expectedSubsystems: [2, 3],
+  });
   if (!fs.existsSync(opts.mihomoBin)) {
     throw new Error(`Bundled Mihomo binary missing: ${opts.mihomoBin}`);
   }
+  const mihomoBuf = fs.readFileSync(opts.mihomoBin);
+  assertValidPeExecutable(mihomoBuf, "resources/bin/mihomo.exe", {
+    expectedMachine: peMachine,
+    expectedSubsystems: [2, 3],
+  });
+
+  let serviceBin = opts.serviceBin;
+  if (!fs.existsSync(serviceBin) && !opts.serviceBinExplicit) {
+    const fallbackServiceBin = path.join(releaseDir, "catcloud-service.exe");
+    if (fs.existsSync(fallbackServiceBin)) {
+      serviceBin = fallbackServiceBin;
+    }
+  }
+  if (!fs.existsSync(serviceBin)) {
+    throw new Error(`Bundled Windows TUN helper service binary missing: ${opts.serviceBin}`);
+  }
+  const serviceBuf = fs.readFileSync(serviceBin);
+  assertValidPeExecutable(serviceBuf, "resources/service/catcloud-service.exe", {
+    expectedMachine: peMachine,
+    expectedSubsystems: [2, 3],
+  });
 
   let mihomoVersion = null;
   const mihomoMetaPath = path.join(path.dirname(opts.mihomoBin), "mihomo.meta.json");
@@ -333,9 +395,10 @@ function main() {
     "   - 朋友分享包导入：打开「节点与测速 -> 订阅与导入」点击「导入分享包 (.zip)」，或在「国内提速」页点击「分享包」一键导入。",
     "   - 订阅链接 / 本地迁移：打开「节点与测速 -> 订阅与导入」，粘贴订阅链接或只读导入其它开源客户端配置。",
     "",
-    "3. 管理员权限说明（按需）：",
+    "3. 管理员权限与后台服务说明（按需）：",
     "   - 仅使用系统代理（浏览器等）无需管理员权限。",
-    "   - 开启「虚拟网卡（接管全部桌面软件 / IDE）」或点击「开启国内提速」（含底层全局透明提速）时，按界面提示点击允许管理员权限重启即可。",
+    "   - 首次开启「虚拟网卡（接管全部桌面软件 / IDE）」时，按提示一次性授权后台服务，后续开关与重启免 UAC，主界面保持普通权限运行；也可随时在「设置 -> 常规与代理」中卸载服务或改用临时管理员重启。",
+    "   - 点击「开启国内提速」（含底层全局透明提速 / WinDivert）时，按界面提示确认管理员权限即可。",
     "",
     "4. AI 助手与问题反馈：",
     "   - 左侧点击「AI 助手」：发给网页 AI 点左卡「复制新手上手指南 / 复制排障诊断包」；发给本机 AI Agent 点右卡「复制本机 Agent 引导 / 复制完整排障包」（会自动附带本目录内置的 cli\\catcloud.exe 精确路径）。",
@@ -346,14 +409,18 @@ function main() {
   const portableRoot = `CatCloud-${opts.version}-windows-${shortArch}-portable`;
   const portableEntries = [
     { name: `${portableRoot}/CatCloud.exe`, data: desktopBuf },
-    { name: `${portableRoot}/cli/catcloud.exe`, data: fs.readFileSync(cliBin) },
+    { name: `${portableRoot}/cli/catcloud.exe`, data: cliBuf },
     {
       name: `${portableRoot}/portable.flag`,
       data: Buffer.from("CatCloud portable mode marker. User data is stored in ./data/\n", "utf8"),
     },
     {
       name: `${portableRoot}/resources/bin/mihomo.exe`,
-      data: fs.readFileSync(opts.mihomoBin),
+      data: mihomoBuf,
+    },
+    {
+      name: `${portableRoot}/resources/service/catcloud-service.exe`,
+      data: serviceBuf,
     },
     {
       name: `${portableRoot}/README-QuickStart.txt`,
@@ -369,6 +436,7 @@ function main() {
             arch: shortArch,
             edition: "portable",
             cli_bundled: true,
+            service_bundled: true,
             mihomo_version: mihomoVersion,
             built_at: new Date().toISOString(),
           },
@@ -401,7 +469,7 @@ function main() {
   staged.push(planned.portableZip);
 
   // 4. Headless CLI ZIP archive
-  const cliEntries = [{ name: "catcloud.exe", data: fs.readFileSync(cliBin) }];
+  const cliEntries = [{ name: "catcloud.exe", data: cliBuf }];
   if (fs.existsSync(licensePath)) {
     cliEntries.push({ name: "LICENSE", data: fs.readFileSync(licensePath) });
   }

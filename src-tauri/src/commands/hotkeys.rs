@@ -264,7 +264,11 @@ pub async fn apply_disk_config_hot_reload_internal(
         .collect();
     let _ = reconcile_disk_hot_reload_config(&mut next_cfg, &enabled_relay_ids);
 
-    let tun_ready = is_tun_privilege_ready(state);
+    let mut tun_ready = is_tun_privilege_ready(state);
+    if next_cfg.tun.enabled && !tun_ready {
+        let _ = state.refresh_tun_service_snapshot_async(true).await;
+        tun_ready = is_tun_privilege_ready(state);
+    }
     let was_core_running =
         state.snapshot_runtime().running || state.adapter.has_live_controller().await;
     let old_eff_tun = old_cfg.tun.enabled && tun_ready;
