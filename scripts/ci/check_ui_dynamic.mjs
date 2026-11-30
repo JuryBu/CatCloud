@@ -1,0 +1,350 @@
+#!/usr/bin/env node
+/**
+ * Fast real-browser dynamic UI regression checker (zero npm dependencies, Node 22+ CDP).
+ *
+ * Catches real runtime layout & interaction bugs that static typechecks and unit tests miss:
+ * 1. Dynamic numeric rate updates on Home overview quick-bar must cause 0px horizontal drift on
+ *    the site status dots and quick-check button.
+ * 2. Non-core helper service errors must NOT show a misleading core-down title or raw internal
+ *    wrapper text, and clicking the dismiss button must remove the banner cleanly.
+ * 3. Pre-downloaded update modal must render Markdown cleanly with zero raw syntax leakage
+ *    (`> **`, `### `, `- **`) and a working collapsible download guide.
+ * 4. Standard (1200x780) and narrow (920x620) viewports must have zero horizontal overflow.
+ */
+
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import process from "node:process";
+
+const ROOT = process.cwd();
+const DIST_DIR = path.join(ROOT, "ui", "dist");
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".webp": "image/webp",
+  ".woff2": "font/woff2",
+  ".json": "application/json; charset=utf-8",
+};
+
+function findBrowserExecutable() {
+  const candidates = [
+    process.env.CATCLOUD_UI_CHECK_BROWSER,
+    process.env.CHROME_PATH,
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ].filter(Boolean);
+
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function startStaticServer(rootDir) {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+      let rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, "");
+      if (!rel || rel.endsWith("/")) rel += "index.html";
+      const target = path.resolve(rootDir, rel);
+      if (!target.startsWith(rootDir) || !fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+        const fallback = path.join(rootDir, "index.html");
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        fs.createReadStream(fallback).pipe(res);
+        return;
+      }
+      const ext = path.extname(target).toLowerCase();
+      res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
+      fs.createReadStream(target).pipe(res);
+    });
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+async function waitForDevToolsWs(port, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/json/list`);
+      if (resp.ok) {
+        const list = await resp.json();
+        const page = list.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
+        if (page) return page.webSocketDebuggerUrl;
+      }
+    } catch {
+      // browser still warming up
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(`Timed out waiting for headless browser DevTools on port ${port}`);
+}
+
+class CdpClient {
+  constructor(ws) {
+    this.ws = ws;
+    this.nextId = 1;
+    this.pending = new Map();
+    ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        else resolve(msg.result);
+      }
+    });
+  }
+
+  static async connect(wsUrl) {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      const timer = setTimeout(() => reject(new Error("CDP WebSocket connect timeout")), 10000);
+      ws.addEventListener("open", () => {
+        clearTimeout(timer);
+        resolve(new CdpClient(ws));
+      });
+      ws.addEventListener("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+  }
+
+  send(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evalJson(expression) {
+    const res = await this.send("Runtime.evaluate", {
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(`Page eval exception: ${JSON.stringify(res.exceptionDetails)}`);
+    }
+    return res.result?.value;
+  }
+
+  close() {
+    try {
+      this.ws.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function navigateAndWait(cdp, url, selector, timeoutMs = 10000) {
+  await cdp.send("Page.navigate", { url });
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ready = await cdp.evalJson(
+      `document.readyState === "complete" && Boolean(document.querySelector(${JSON.stringify(selector)}))`
+    );
+    if (ready) {
+      await new Promise((r) => setTimeout(r, 250));
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  throw new Error(`Timed out waiting for selector ${selector} at ${url}`);
+}
+
+async function main() {
+  if (!fs.existsSync(path.join(DIST_DIR, "index.html"))) {
+    throw new Error("ui/dist/index.html not found. Run `pnpm build` first.");
+  }
+  const browserPath = findBrowserExecutable();
+  if (!browserPath) {
+    throw new Error("No Chromium/Edge executable found. Set CATCLOUD_UI_CHECK_BROWSER.");
+  }
+
+  const startedAt = Date.now();
+  const { server, baseUrl } = await startStaticServer(DIST_DIR);
+  const debugPort = 19222 + Math.floor(Math.random() * 1000);
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "catcloud-ui-dyn-"));
+
+  const child = spawn(
+    browserPath,
+    [
+      "--headless=new",
+      "--no-sandbox",
+      "--disable-gpu",
+      "--no-first-run",
+      "--no-default-browser-check",
+      `--remote-debugging-port=${debugPort}`,
+      `--user-data-dir=${userDataDir}`,
+      "--window-size=1200,780",
+      "about:blank",
+    ],
+    { stdio: "ignore" }
+  );
+
+  let cdp = null;
+  const failures = [];
+
+  try {
+    const wsUrl = await waitForDevToolsWs(debugPort);
+    cdp = await CdpClient.connect(wsUrl);
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+
+    // Check 1: Home overview error banner smart title, cleaned message & dismissible X button
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200,
+      height: 780,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await navigateAndWait(cdp, `${baseUrl}/?preview_app_error=service`, '[data-testid="home-app-error-banner"]');
+    const bannerCheck = await cdp.evalJson(`(() => {
+      const title = document.querySelector('[data-testid="home-app-error-title"]')?.textContent?.trim() || "";
+      const msg = document.querySelector('[data-testid="home-app-error-message"]')?.textContent?.trim() || "";
+      const btn = document.querySelector('[data-testid="dismiss-app-error-btn"]');
+      const hasBtn = Boolean(btn);
+      if (btn) btn.click();
+      return { title, msg, hasBtn };
+    })()`);
+    await new Promise((r) => setTimeout(r, 200));
+    const bannerGoneAfterClick = await cdp.evalJson(
+      `!document.querySelector('[data-testid="home-app-error-banner"]')`
+    );
+    if (!bannerCheck.title || bannerCheck.title.includes("代理核心启动或重载未通过")) {
+      failures.push(`Service error banner showed misleading core-down title: "${bannerCheck.title}"`);
+    }
+    if (bannerCheck.msg.includes("Process lifecycle error:")) {
+      failures.push(`Error banner leaked raw internal wrapper: "${bannerCheck.msg}"`);
+    }
+    if (!bannerCheck.hasBtn || !bannerGoneAfterClick) {
+      failures.push(`Error banner dismiss button failed (hasBtn=${bannerCheck.hasBtn}, gone=${bannerGoneAfterClick})`);
+    }
+
+    // Check 2: Quick-bar rate jitter test (0 B/s -> 999.9 KB/s -> 12.84 MB/s must produce 0px drift)
+    const jitterCheck = await cdp.evalJson(`(() => {
+      const quickBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("测一下")
+      );
+      if (!quickBtn) return { ok: false, reason: "quick-check button not found" };
+      const bar = quickBtn.closest("section") || quickBtn.closest("div")?.parentElement;
+      const rateWrap = bar ? bar.querySelector(".cc-tabular") : null;
+      const rateSpans = rateWrap
+        ? Array.from(rateWrap.querySelectorAll("span.truncate"))
+        : [];
+      if (rateSpans.length < 2) {
+        return { ok: false, reason: "expected >= 2 tabular rate spans in quick bar, found " + rateSpans.length };
+      }
+      const samples = [
+        ["0 B/s", "0 B/s"],
+        ["28 B/s", "24 B/s"],
+        ["699 B/s", "15.8 KB/s"],
+        ["999.9 KB/s", "12.84 MB/s"],
+        ["1.23 GB/s", "845 KB/s"],
+      ];
+      const xs = [];
+      for (const [up, down] of samples) {
+        rateSpans[0].textContent = up;
+        rateSpans[1].textContent = down;
+        xs.push(Math.round(quickBtn.getBoundingClientRect().x * 10) / 10);
+      }
+      const minX = Math.min(...xs);
+      const maxX = Math.max(...xs);
+      return { ok: maxX - minX <= 0.5, driftPx: Math.round((maxX - minX) * 10) / 10, xs };
+    })()`);
+    if (!jitterCheck.ok) {
+      failures.push(`Quick-bar rate jitter detected: ${JSON.stringify(jitterCheck)}`);
+    }
+
+    // Check 3: Standard (1200x780) & Narrow (920x620) horizontal overflow check
+    for (const [w, h] of [[1200, 780], [920, 620]]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", {
+        width: w,
+        height: h,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      const ov = await cdp.evalJson(`({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      })`);
+      if (ov.scrollWidth > ov.innerWidth + 1) {
+        failures.push(`Horizontal overflow at ${w}x${h}: scrollWidth=${ov.scrollWidth} > innerWidth=${ov.innerWidth}`);
+      }
+    }
+
+    // Check 4: Update ready modal Markdown rendering (no raw Markdown syntax leakage)
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200,
+      height: 780,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await navigateAndWait(cdp, `${baseUrl}/?update_modal=1`, '[role="dialog"]');
+    const mdCheck = await cdp.evalJson(`(() => {
+      const dlg = document.querySelector('[role="dialog"]');
+      if (!dlg) return { ok: false, reason: "update modal dialog not found" };
+      const text = dlg.innerText || "";
+      const leaked = [];
+      for (const marker of ["> **", "### ", "- **"]) {
+        if (text.includes(marker)) leaked.push(marker);
+      }
+      return { ok: leaked.length === 0, leaked, sample: text.slice(0, 220) };
+    })()`);
+    if (!mdCheck.ok) {
+      failures.push(`Update modal Markdown raw syntax leak: ${JSON.stringify(mdCheck)}`);
+    }
+
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
+    if (failures.length > 0) {
+      console.error(`DYNAMIC UI CHECK FAILED (${failures.length} issue(s)) in ${elapsedSec}s:`);
+      for (const f of failures) console.error(`  - ${f}`);
+      process.exitCode = 1;
+    } else {
+      console.log(
+        `DYNAMIC UI CHECK PASSED (4/4 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown) in ${elapsedSec}s`
+      );
+    }
+  } finally {
+    if (cdp) cdp.close();
+    try {
+      child.kill();
+    } catch {
+      // ignore
+    }
+    server.close();
+    await new Promise((r) => setTimeout(r, 200));
+    try {
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error("DYNAMIC UI CHECK ERROR:", err?.message || err);
+  process.exit(1);
+});

@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.1.9] - 2026-11-30
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.1.9-windows-x64-setup.exe`（安装版）或 `CatCloud-0.1.9-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.1.9-windows-arm64-setup.exe` 或 `CatCloud-0.1.9-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.1.9-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.1.9-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 优化总览页错误提醒横幅（区分非核心报错并支持关闭清除）
+- **不再把子功能报错误报为「代理核心启动或重载未通过」**：当代理核心正在正常运行时，后台服务安装等非核心报错改为显示准确的「后台服务操作未完成 / 近期操作提醒」温和琥珀横幅（同步补齐中 / 英 / 日 / 俄四语词条），并自动剥离底层 `Process lifecycle error:` 英文包装壳。
+- **支持一键永久关闭与成功自动清零**：新增 `dismiss_app_error` 后端接口与横幅关闭按钮，点击后立刻从前后端同步清除；后台服务安装或卸载成功时亦自动清空遗留错误，避免历史提示长期霸占总览首屏。
+
+### 工程自动化与真浏览器动态 UI 回归体检
+- **新增 3 秒级零依赖真浏览器动态 UI 体检（`pnpm check:ui-dynamic`）并接入 CI**：每次前端改动自动验证首页速览条速率动态变化 `0px` 位移、非核心报错横幅标题清洗与点击关闭、更新弹窗 Markdown 零原始符号泄露，以及标准/窄窗零横向溢出。
+- **云端 CI 与五架构 Release 编译提速**：CI 新增路径分流与前端单测接入（纯前端/文档改动跳过三系统 Rust 全量编译，桌面发版标签不再误触 Android CI），并将云端 `CARGO_BUILD_JOBS` 释放至 4 核且合并 Windows CLI 与后台服务单趟构建。
+
 ## [0.1.8] - 2026-11-30
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

@@ -605,6 +605,7 @@ pub fn run_with_paths(paths: AppPaths) {
             commands::get_tun_service_status,
             commands::install_tun_service,
             commands::uninstall_tun_service,
+            commands::dismiss_app_error,
             commands::switch_next_best_node,
             commands::select_group_node,
             commands::set_active_group,

@@ -1,6 +1,6 @@
 {
   "name": "catcloud",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.30.3",
@@ -9,7 +9,8 @@
     "build": "node -e \"import('node:fs').then(f=>{const r=p=>{if(!f.existsSync(p))return;for(const e of f.readdirSync(p,{withFileTypes:true})){const c=p+'/'+e.name;e.isDirectory()&&!e.isSymbolicLink()?r(c):f.unlinkSync(c);}f.rmdirSync(p);};r('ui/dist');})\" && tsc -p ui/tsconfig.json --noEmit && vite build --config ui/vite.config.ts",
     "preview": "vite preview --config ui/vite.config.ts",
     "tauri": "tauri",
-    "check:sanitize": "node scripts/ci/check_public_sanitization.mjs"
+    "check:sanitize": "node scripts/ci/check_public_sanitization.mjs",
+    "check:ui-dynamic": "node scripts/ci/check_ui_dynamic.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",

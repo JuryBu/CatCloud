@@ -27,7 +27,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: "2"
+  CARGO_BUILD_JOBS: "4"
 
 jobs:
   preflight:
@@ -204,24 +204,24 @@ jobs:
             --target "${{ matrix.target }}" `
             --version "${{ needs.preflight.outputs.mihomo_version }}"
 
-      - name: Build headless catcloud CLI & bundle resource
+      - name: Build headless catcloud CLI & Windows TUN helper service (single pass)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo build --release --locked --target "${{ matrix.target }}" -p catcloud-cli --bin catcloud
-          New-Item -ItemType Directory -Force -Path "src-tauri/resources/cli" | Out-Null
-          Copy-Item -Force "target/${{ matrix.target }}/release/catcloud.exe" "src-tauri/resources/cli/catcloud.exe"
-
-      - name: Build Windows TUN helper service & bundle resource
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          cargo build --release --locked --target "${{ matrix.target }}" -p catcloud-service --bin catcloud-service
+          cargo build --release --locked --target "${{ matrix.target }}" `
+            -p catcloud-cli --bin catcloud `
+            -p catcloud-service --bin catcloud-service
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cliSrc = "target/${{ matrix.target }}/release/catcloud.exe"
           $serviceSrc = "target/${{ matrix.target }}/release/catcloud-service.exe"
+          if (-not (Test-Path -LiteralPath $cliSrc -PathType Leaf)) {
+            throw "ERROR: Built catcloud CLI binary not found at $cliSrc"
+          }
           if (-not (Test-Path -LiteralPath $serviceSrc -PathType Leaf)) {
             throw "ERROR: Built catcloud-service binary not found at $serviceSrc"
           }
+          New-Item -ItemType Directory -Force -Path "src-tauri/resources/cli" | Out-Null
+          Copy-Item -Force $cliSrc "src-tauri/resources/cli/catcloud.exe"
           New-Item -ItemType Directory -Force -Path "src-tauri/resources/service" | Out-Null
           Copy-Item -Force $serviceSrc "src-tauri/resources/service/catcloud-service.exe"
           if (-not (Test-Path -LiteralPath "src-tauri/resources/service/catcloud-service.exe" -PathType Leaf)) {

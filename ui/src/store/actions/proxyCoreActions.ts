@@ -83,6 +83,25 @@ export function createProxyCoreActions(core: StoreCore) {
       }
     },
 
+    async dismissAppError(): Promise<void> {
+      core.setState((prev) => ({
+        ...prev,
+        runtime: {
+          ...prev.runtime,
+          last_error: null,
+        },
+      }));
+      try {
+        const nextRuntime = await catcloudApi.dismissAppError();
+        core.setState((prev) => ({
+          ...prev,
+          runtime: nextRuntime,
+        }));
+      } catch {
+        // Optimistic dismissal already cleared the banner in UI
+      }
+    },
+
     async selectSingleNode(nodeId: string): Promise<void> {
       try {
         const rt = await catcloudApi.selectSingleNode(nodeId);

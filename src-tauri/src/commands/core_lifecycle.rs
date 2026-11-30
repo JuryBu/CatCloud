@@ -2275,6 +2275,7 @@ pub async fn install_tun_service(
             }
         }
 
+        state.clear_app_error();
         let final_snap = state.refresh_tun_service_snapshot_async(true).await;
         let live = state.adapter.status().await;
         state.update_cached_runtime(live);
@@ -2435,6 +2436,7 @@ pub async fn uninstall_tun_service(
             }
         }
 
+        state.clear_app_error();
         let final_snap = state.refresh_tun_service_snapshot_async(true).await;
         let live = state.adapter.status().await;
         state.update_cached_runtime(live);
@@ -2451,6 +2453,17 @@ pub async fn uninstall_tun_service(
             runtime,
         })
     }
+}
+
+
+#[tauri::command]
+pub fn dismiss_app_error(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CoreRuntimeInfoDto, String> {
+    state.clear_app_error();
+    super::emit_runtime_snapshot(&app, &state);
+    build_runtime_info_dto(&state)
 }
 
 

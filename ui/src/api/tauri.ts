@@ -1218,6 +1218,14 @@ export const catcloudApi = {
     return previewApi.uninstallTunService();
   },
 
+  async dismissAppError(): Promise<CoreRuntimeInfo> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<CoreRuntimeInfo>("dismiss_app_error");
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.dismissAppError();
+  },
+
   async checkAppUpdate(): Promise<AppUpdateCheckResult> {
     if (isTauriEnv()) return tauriInvokeOrThrow<AppUpdateCheckResult>("check_app_update");
     const { previewApi } = await loadPreviewMock();

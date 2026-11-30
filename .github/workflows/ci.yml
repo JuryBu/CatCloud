@@ -16,9 +16,66 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: "2"
+  CARGO_BUILD_JOBS: "4"
 
 jobs:
+  changes:
+    name: Detect Changed Areas
+    runs-on: ubuntu-22.04
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      ui: ${{ steps.filter.outputs.ui }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          EVENT="${{ github.event_name }}"
+          RUST="false"
+          UI="false"
+          if [[ "$EVENT" == "workflow_dispatch" ]]; then
+            RUST="true"
+            UI="true"
+          elif [[ "$EVENT" == "pull_request" ]]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            FILES="$(git diff --name-only "$BASE_SHA" HEAD || true)"
+          else
+            BEFORE="${{ github.event.before }}"
+            if [[ -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              RUST="true"
+              UI="true"
+              FILES=""
+            else
+              FILES="$(git diff --name-only "$BEFORE" HEAD || true)"
+            fi
+          fi
+
+          if [[ "$RUST" != "true" || "$UI" != "true" ]]; then
+            while IFS= read -r f; do
+              [[ -z "$f" ]] && continue
+              case "$f" in
+                Cargo.toml|Cargo.lock|crates/*|src-tauri/*|.github/workflows/ci.yml)
+                  RUST="true"
+                  ;;
+              esac
+              case "$f" in
+                ui/*|package.json|pnpm-lock.yaml|.github/workflows/ci.yml)
+                  UI="true"
+                  ;;
+              esac
+            done <<< "${FILES:-}"
+          fi
+
+          echo "rust=${RUST}" >> "$GITHUB_OUTPUT"
+          echo "ui=${UI}" >> "$GITHUB_OUTPUT"
+          echo "Detected changes: rust=${RUST}, ui=${UI}"
+
   sanitization-gate:
     name: Public Sanitization & Script Syntax Gate
     runs-on: ubuntu-22.04
@@ -55,7 +112,9 @@ jobs:
           node scripts/release/stage_linux.mjs --dry-run --target x86_64-unknown-linux-gnu
 
   frontend-build:
-    name: Frontend Typecheck & Production Build
+    name: Frontend Typecheck, Unit Tests & Production Build
+    needs: [changes]
+    if: needs.changes.outputs.ui == 'true' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
@@ -73,8 +132,14 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Run frontend unit tests
+        run: node --experimental-strip-types --test ui/src/utils/*.test.ts
+
       - name: Typecheck and build UI bundle
         run: pnpm build
+
+      - name: Run real-browser dynamic UI checks (jitter, dismissible banner, Markdown, overflow)
+        run: pnpm check:ui-dynamic
 
       - name: Upload prebuilt frontend dist
         uses: actions/upload-artifact@v4
@@ -85,7 +150,8 @@ jobs:
 
   rust-workspace-tests:
     name: Rust Workspace Tests (${{ matrix.os }})
-    needs: [frontend-build]
+    needs: [changes, frontend-build]
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -127,6 +193,8 @@ jobs:
 
   linux-headless-cli-gate:
     name: Linux Headless CLI Build & Zero-GUI Gate
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository

@@ -161,6 +161,15 @@ function matchFriendlyErrorRule(text: string): string | null {
   return null;
 }
 
+function stripInternalErrorWrappers(text: string): string {
+  return text
+    .replace(/^(?:Error|IPC error|invoke error):\s*/i, "")
+    .replace(/\bProcess lifecycle error:\s*/gi, "")
+    .replace(/\binstall\/upgrade CatCloudHelperService failed:\s*/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
 function translateRawErrorMessage(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "操作未完成，请稍后重试";
@@ -169,16 +178,21 @@ function translateRawErrorMessage(raw: string): string {
     return trimmed;
   }
 
-  const cleaned = trimmed.replace(/^(?:Error|IPC error|invoke error):\s*/i, "").trim();
-  const chinesePrefixMatch = /^([^\n:：]{2,32})[：:]\s*(.+)$/s.exec(cleaned);
-  if (chinesePrefixMatch) {
-    const prefix = chinesePrefixMatch[1].trim();
-    const rest = chinesePrefixMatch[2].trim();
+  const cleaned = stripInternalErrorWrappers(trimmed);
+  const bracketedPrefixMatch = /^(\[[^\]]{1,24}\]\s*)?([^\n:：]{2,32})[：:]\s*(.+)$/s.exec(cleaned);
+  if (bracketedPrefixMatch) {
+    const tag = (bracketedPrefixMatch[1] ?? "").trim();
+    const prefix = bracketedPrefixMatch[2].trim();
+    const rest = stripInternalErrorWrappers(bracketedPrefixMatch[3].trim());
     const prefixHasChinese = /[\u4e00-\u9fa5]{2,}/.test(prefix);
     if (prefixHasChinese) {
       const mappedRest = matchFriendlyErrorRule(rest);
+      const head = tag ? `${tag} ${prefix}` : prefix;
       if (mappedRest) {
-        return `${prefix}：${mappedRest}`;
+        return `${head}：${mappedRest}`;
+      }
+      if (rest !== bracketedPrefixMatch[3].trim()) {
+        return `${head}：${rest}`;
       }
     }
   }

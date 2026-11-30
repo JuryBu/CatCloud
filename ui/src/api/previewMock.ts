@@ -473,30 +473,25 @@ const initialPreviewTunServiceVersion: string | null =
   initialPreviewTunServiceStatus === "unsupported"
     ? null
     : initialPreviewTunServiceStatus === "service_outdated"
-      ? "0.1.7"
-      : "0.1.8";
+      ? "0.1.8"
+      : "0.1.9";
 let mockProcessElevated = false;
+let mockAppErrorDismissed = false;
 
-const MOCK_UPDATE_VERSION = "0.1.8";
+const MOCK_UPDATE_VERSION = "0.1.9";
 const MOCK_UPDATE_SHA256 =
   "8f4e2a91c6d07b3f5e1a84c29d0b7e63f1a24c8b9e0d3f5a7c1b2d4e6f8a9012";
 const MOCK_UPDATE_SIZE_BYTES = 28_521_267;
 const MOCK_UPDATE_NOTES = [
   "> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**",
-  "> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.1.8-windows-x64-setup.exe`（安装版）或 `CatCloud-0.1.8-windows-x64-portable.zip`（绿色便携版，解压即用）",
-  "> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.1.8-windows-arm64-setup.exe` 或 `CatCloud-0.1.8-windows-arm64-portable.zip`",
-  "> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.1.8-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.1.8-macos-x64.dmg`",
+  "> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.1.9-windows-x64-setup.exe`（安装版）或 `CatCloud-0.1.9-windows-x64-portable.zip`（绿色便携版，解压即用）",
+  "> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.1.9-windows-arm64-setup.exe` 或 `CatCloud-0.1.9-windows-arm64-portable.zip`",
+  "> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.1.9-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.1.9-macos-x64.dmg`",
   "> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版",
   "",
-  "### 根治提权态安装后台服务弹出 `0xc0000142` 错误",
-  "- **隔离非交互窗口站与隐形桌面沙箱探活**：解决 UAC 提权分割令牌禁权后 Low IL `mihomo -v` 校验因无权访问交互桌面触发 `STATUS_DLL_INIT_FAILED (0xC0000142)` 的问题，同步关闭阻塞式系统错误弹窗并回传真实退出码。",
-  "",
-  "### AnyTLS 防僵尸会话与实时断流风暴平滑快切",
-  "- **收紧默认 AnyTLS 空闲会话池阈值（`10s / 15s`）**：同步优化业务节点与国内提速中转默认空闲清理间隔（保留显式正整数自定义配置），显著减少 NAT/运营商静默回收导致的集体闪断。",
-  "- **实时日志断流风暴感知与平滑切优**：后台实时追踪代理组 10 秒内断流突发（并发 `DIRECT` 异常自动抑制，防物理断网误判），15 分钟内反复抽风自动以保留存量连接平滑切往双源全绿备用节点。",
-  "",
-  "### 总览速览条与流量走势图速率定宽防抖",
-  "- **实时速率锁宽对齐**：首页速览条与流量走势图头部上传/下载数字锁定等宽定宽，右侧站点状态灯与「测一下」按钮不再随数字位数变化左右晃动。",
+  "### 优化总览页提醒横幅（区分非核心报错并支持一键关闭）",
+  "- **按真实运行状态区分提示标题与色调**：代理核心正常运行时，后台服务等子功能未完成操作不再误标为「代理核心启动或重载未通过」，改为温和琥珀提醒并剥离底层英文错误包装。",
+  "- **支持前后端同步关闭与自动清零**：横幅右侧新增关闭按钮（`dismiss_app_error`），点击后立即永久清除且后台服务安装/卸载成功时自动复位，不再常驻挤占首屏。",
 ].join("\n");
 
 function setMockSkippedVersion(ver: string | null): void {
@@ -1221,6 +1216,23 @@ export const previewApi = {
   },
 
   async getRuntimeInfo(): Promise<CoreRuntimeInfo> {
+    if (
+      !mockRuntime.last_error &&
+      !mockAppErrorDismissed &&
+      getPreviewQueryParam("preview_app_error") === "service"
+    ) {
+      mockRuntime = {
+        ...mockRuntime,
+        last_error:
+          "[后台服务] 安装或更新后台提权服务失败：Process lifecycle error: install/upgrade CatCloudHelperService failed: Low IL mihomo -v probe timed out after 2 seconds",
+      };
+    }
+    return { ...mockRuntime };
+  },
+
+  async dismissAppError(): Promise<CoreRuntimeInfo> {
+    mockAppErrorDismissed = true;
+    mockRuntime = { ...mockRuntime, last_error: null };
     return { ...mockRuntime };
   },
 
@@ -3214,7 +3226,8 @@ export const previewApi = {
   async installTunService(enableTun = true): Promise<InstallTunServiceResultDto> {
     mockRuntime.tun_service_status = "running";
     mockRuntime.tun_service_available = true;
-    mockRuntime.tun_service_version = "0.1.6";
+    mockRuntime.tun_service_version = MOCK_UPDATE_VERSION;
+    mockRuntime.last_error = null;
     mockRuntime.tun_privilege_source = "service";
     mockRuntime.tun_admin_ready = true;
     mockFullConfig.tun = {

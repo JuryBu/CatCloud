@@ -1687,45 +1687,83 @@ export function HomePage() {
 
       {initialized &&
         (!danglingRulesAudit || danglingRulesAudit.total_dangling === 0) &&
-        (runtime.status === "error" || Boolean(runtime.last_error?.trim())) && (
-          <section
-            role="alert"
-            className="cc-card cc-glass rounded-2xl border-[var(--red)]/50 bg-[var(--red-soft)]/35 p-4"
-          >
-            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex min-w-0 items-start gap-2.5">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--red)]" />
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-[var(--text)]">
-                    {dict.home.coreErrorBannerTitle}
+        (runtime.status === "error" || Boolean(runtime.last_error?.trim())) &&
+        (() => {
+          const rawErr = runtime.last_error?.trim() ?? "";
+          const isServiceErr =
+            rawErr.includes("[后台服务]") ||
+            rawErr.includes("CatCloudHelperService") ||
+            rawErr.includes("后台提权服务");
+          const isCoreDown = runtime.status === "error" || !runtime.running;
+          const bannerTitle = isCoreDown
+            ? dict.home.coreErrorBannerTitle
+            : isServiceErr
+              ? dict.home.serviceErrorBannerTitle
+              : dict.home.appErrorBannerTitle;
+          const bannerToneClass = isCoreDown
+            ? "border-[var(--red)]/50 bg-[var(--red-soft)]/35"
+            : "border-[var(--amber)]/55 bg-[var(--amber-soft)]/35";
+          const iconToneClass = isCoreDown ? "text-[var(--red)]" : "text-[var(--amber)]";
+          const displayErr = rawErr
+            ? formatErrorMessage(rawErr)
+            : "请查看运行日志或交给 AI 帮手快速定位原因";
+          return (
+            <section
+              role="alert"
+              data-testid="home-app-error-banner"
+              className={`cc-card cc-glass rounded-2xl p-4 ${bannerToneClass}`}
+            >
+              <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <AlertTriangle className={`mt-0.5 h-4 w-4 shrink-0 ${iconToneClass}`} />
+                  <div className="min-w-0">
+                    <div
+                      data-testid="home-app-error-title"
+                      className="text-xs font-bold text-[var(--text)]"
+                    >
+                      {bannerTitle}
+                    </div>
+                    <p
+                      data-testid="home-app-error-message"
+                      className="mt-0.5 break-words text-[11.5px] leading-relaxed text-[var(--text-secondary)]"
+                    >
+                      {displayErr}
+                    </p>
                   </div>
-                  <p className="mt-0.5 break-words text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-                    {runtime.last_error?.trim() || "请查看运行日志或交给 AI 帮手快速定位原因"}
-                  </p>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => appActions.setNav("logs")}
+                    className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--line-strong)] bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)]"
+                  >
+                    <span>{dict.home.dnsDiagOpenLogs}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void appActions.copyAgentBootstrapPrompt(uiLang, "troubleshoot_issue")
+                    }
+                    className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl bg-[var(--accent)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90"
+                  >
+                    <Bot className="h-3.5 w-3.5 shrink-0" />
+                    <span>{dict.home.askAiFixOrIssueBtn}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="dismiss-app-error-btn"
+                    title={dict.home.dismissErrorBannerAria}
+                    aria-label={dict.home.dismissErrorBannerAria}
+                    onClick={() => void appActions.dismissAppError()}
+                    className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-[var(--line-strong)] bg-[var(--surface)] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
                 </div>
               </div>
-              <div className="flex shrink-0 flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => appActions.setNav("logs")}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-[var(--line-strong)] bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)]"
-                >
-                  <span>{dict.home.dnsDiagOpenLogs}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void appActions.copyAgentBootstrapPrompt(uiLang, "troubleshoot_issue")
-                  }
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90"
-                >
-                  <Bot className="h-3.5 w-3.5 shrink-0" />
-                  <span>{dict.home.askAiFixOrIssueBtn}</span>
-                </button>
-              </div>
-            </div>
-          </section>
-        )}
+            </section>
+          );
+        })()}
 
       {/* Missing GeoData Reminder Banner (0px when healthy or dismissed) */}
       {missingGeoDb && !geoBannerDismissed && (
