@@ -3505,8 +3505,8 @@ mod tests {
         let check_anytls = |p: &YamlValue| {
             assert_eq!(p["tfo"].as_bool(), Some(false));
             assert_eq!(p["min-idle-session"].as_u64(), Some(0));
-            assert_eq!(p["idle-session-check-interval"].as_u64(), Some(30));
-            assert_eq!(p["idle-session-timeout"].as_u64(), Some(30));
+            assert_eq!(p["idle-session-check-interval"].as_u64(), Some(10));
+            assert_eq!(p["idle-session-timeout"].as_u64(), Some(15));
         };
 
         // 1. build_isolated_probe_yaml_with_preaccel
@@ -3599,7 +3599,7 @@ mod tests {
             .unwrap();
         assert_eq!(chain["tfo"].as_bool(), Some(false));
         assert_eq!(chain["min-idle-session"].as_u64(), Some(0));
-        assert_eq!(chain["idle-session-check-interval"].as_u64(), Some(30));
+        assert_eq!(chain["idle-session-check-interval"].as_u64(), Some(10));
         // Positive custom idle-session-timeout (45) preserved
         assert_eq!(chain["idle-session-timeout"].as_u64(), Some(45));
     }

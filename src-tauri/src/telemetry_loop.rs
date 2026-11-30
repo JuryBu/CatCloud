@@ -372,6 +372,7 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                 match rx_logs.recv().await {
                     Ok(line) => {
                         if let Some(st) = app_h.try_state::<AppState>() {
+                            st.observe_mihomo_log_for_storm(&line.level, &line.payload);
                             let now = Instant::now();
                             if app_log::should_persist_mihomo_log(
                                 &line.level,

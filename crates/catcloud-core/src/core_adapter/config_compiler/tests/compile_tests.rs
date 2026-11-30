@@ -1306,8 +1306,8 @@ proxy-providers:
         .unwrap();
     assert_eq!(any_p["tfo"].as_bool(), Some(false));
     assert_eq!(any_p["min-idle-session"].as_u64(), Some(0));
-    assert_eq!(any_p["idle-session-check-interval"].as_u64(), Some(30));
-    assert_eq!(any_p["idle-session-timeout"].as_u64(), Some(30));
+    assert_eq!(any_p["idle-session-check-interval"].as_u64(), Some(10));
+    assert_eq!(any_p["idle-session-timeout"].as_u64(), Some(15));
 
     let hy2_p = proxies.iter().find(|p| p["name"] == "Node-Hy2").unwrap();
     assert_eq!(hy2_p["tfo"].as_bool(), Some(true));

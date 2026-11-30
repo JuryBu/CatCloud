@@ -427,6 +427,18 @@ mod tests {
         assert_eq!(anytls_yaml.get("skip-cert-verify").and_then(Value::as_bool), Some(true));
         assert_eq!(anytls_yaml.get("tfo").and_then(Value::as_bool), Some(false));
         assert_eq!(anytls_yaml.get("min-idle-session").and_then(Value::as_u64), Some(0));
+        assert_eq!(
+            anytls_yaml
+                .get("idle-session-check-interval")
+                .and_then(Value::as_u64),
+            Some(10)
+        );
+        assert_eq!(
+            anytls_yaml
+                .get("idle-session-timeout")
+                .and_then(Value::as_u64),
+            Some(15)
+        );
         assert!(anytls_yaml.get("sni").is_none());
 
         // Check VLESS proxy YAML explicitly writes empty `servername: ""`, `tfo: false`, and `skip-cert-verify: true`.

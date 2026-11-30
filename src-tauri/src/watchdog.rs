@@ -5,8 +5,9 @@
 //! transfer suppression, exponential backoff cooldowns, anti-ping-pong protection, and
 //! atomic `watchdog-state.json` persistence.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use catcloud_core::models::{
@@ -34,6 +35,249 @@ const WATCHDOG_SWEEP_BATCH_SIZE: usize = 3;
 const WATCHDOG_SWEEP_TIMEOUT_MS: u64 = 3000;
 const WATCHDOG_RECOVERY_LIMIT: usize = 2;
 
+const WATCHDOG_STORM_BURST_WINDOW: Duration = Duration::from_secs(10);
+const WATCHDOG_STORM_BURST_THRESHOLD: usize = 6;
+const WATCHDOG_STORM_WAKE_COOLDOWN: Duration = Duration::from_secs(20);
+const WATCHDOG_STORM_ALERT_TTL: Duration = Duration::from_secs(45);
+const WATCHDOG_STORM_DIRECT_OUTAGE_WINDOW: Duration = Duration::from_secs(15);
+const WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD: usize = 3;
+const WATCHDOG_STORM_STRIKE_WINDOW: Duration = Duration::from_secs(900);
+const WATCHDOG_STORM_STRIKE_THRESHOLD: u32 = 2;
+const WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP: usize = 64;
+const WATCHDOG_STORM_MAX_TRACKED_GROUPS: usize = 32;
+const WATCHDOG_STORM_WAKE_DEBOUNCE_MS: u64 = 1200;
+
+/// Per-group session-storm alert emitted by `SessionStormTracker` when a proxy group suffers a
+/// short burst of dial/session errors while local `DIRECT` connectivity remains healthy.
+#[derive(Debug, Clone)]
+pub struct SessionStormAlert {
+    pub group_name: String,
+    pub burst_count: usize,
+    pub triggered_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DialLogClassification {
+    Ignore,
+    DirectNetworkError,
+    ProxyGroupSessionError { group_name: String },
+}
+
+fn is_direct_network_error_payload(lower: &str) -> bool {
+    [
+        "i/o timeout",
+        "context deadline exceeded",
+        "network is unreachable",
+        "no route to host",
+        "connection refused",
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+        "error: eof",
+        "closed network connection",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_proxy_session_storm_payload(lower: &str) -> bool {
+    [
+        "failed to create session",
+        "use of closed network connection",
+        "read/write on closed pipe",
+        "closed pipe",
+        "broken pipe",
+        "connection reset by peer",
+        "unexpected eof",
+        "error: eof",
+        "context deadline exceeded",
+        "i/o timeout",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Classify a single live Mihomo log line for session-storm detection:
+/// - Ignores info/debug lines, internal app events, and DNS/client cancellation noise.
+/// - Extracts `DIRECT` network failures to detect and suppress physical internet outages.
+/// - Extracts proxy-group dial/session burst errors (e.g., AnyTLS zombie session storms).
+fn classify_mihomo_dial_log(level: &str, payload: &str) -> DialLogClassification {
+    let lvl = level.trim().to_ascii_lowercase();
+    if !matches!(lvl.as_str(), "warning" | "warn" | "error") {
+        return DialLogClassification::Ignore;
+    }
+    if payload.starts_with(crate::app_log::APP_EVENT_PREFIX) {
+        return DialLogClassification::Ignore;
+    }
+    let lower = payload.to_ascii_lowercase();
+    if lower.contains("operation was canceled") || lower.contains("context canceled") {
+        return DialLogClassification::Ignore;
+    }
+
+    let Some(dial_pos) = payload.find("dial ") else {
+        return DialLogClassification::Ignore;
+    };
+    let after_dial = payload[dial_pos + 5..].trim_start();
+    if after_dial.is_empty() {
+        return DialLogClassification::Ignore;
+    }
+
+    let arrow_pos = after_dial.find(" --> ");
+    let group_name = match after_dial.find(" (match ") {
+        Some(match_pos) if arrow_pos.is_none_or(|ap| match_pos < ap) => {
+            after_dial[..match_pos].trim()
+        }
+        _ => after_dial.split_whitespace().next().unwrap_or("").trim(),
+    };
+    if group_name.is_empty()
+        || group_name.eq_ignore_ascii_case("REJECT")
+        || group_name.eq_ignore_ascii_case("REJECT-DROP")
+    {
+        return DialLogClassification::Ignore;
+    }
+
+    if group_name.eq_ignore_ascii_case("DIRECT") {
+        if is_direct_network_error_payload(&lower) {
+            return DialLogClassification::DirectNetworkError;
+        }
+        return DialLogClassification::Ignore;
+    }
+
+    if is_proxy_session_storm_payload(&lower) {
+        DialLogClassification::ProxyGroupSessionError {
+            group_name: group_name.to_string(),
+        }
+    } else {
+        DialLogClassification::Ignore
+    }
+}
+
+/// Bounded in-memory sliding-window detector for Mihomo proxy-group session/dial storms.
+#[derive(Debug, Default)]
+pub struct SessionStormTracker {
+    direct_errors: VecDeque<Instant>,
+    group_errors: HashMap<String, VecDeque<Instant>>,
+    last_triggered_at: HashMap<String, Instant>,
+    pending_alerts: HashMap<String, SessionStormAlert>,
+}
+
+impl SessionStormTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn prune_deque(deque: &mut VecDeque<Instant>, now: Instant, window: Duration) {
+        while let Some(&front) = deque.front() {
+            if now.saturating_duration_since(front) > window {
+                deque.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Observe one live Mihomo log line and return a `SessionStormAlert` when a proxy group
+    /// breaches the 10-second burst threshold without concurrent local `DIRECT` outage signals.
+    pub fn observe_log(
+        &mut self,
+        level: &str,
+        payload: &str,
+        now: Instant,
+    ) -> Option<SessionStormAlert> {
+        Self::prune_deque(
+            &mut self.direct_errors,
+            now,
+            WATCHDOG_STORM_DIRECT_OUTAGE_WINDOW,
+        );
+
+        match classify_mihomo_dial_log(level, payload) {
+            DialLogClassification::Ignore => None,
+            DialLogClassification::DirectNetworkError => {
+                if self.direct_errors.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
+                    self.direct_errors.pop_front();
+                }
+                self.direct_errors.push_back(now);
+                if self.direct_errors.len() >= WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD {
+                    // Physical upstream internet outage detected: suppress proxy-group storm
+                    // triggers so we never blame healthy nodes for local ISP disconnects.
+                    self.group_errors.clear();
+                    self.pending_alerts.clear();
+                }
+                None
+            }
+            DialLogClassification::ProxyGroupSessionError { group_name } => {
+                if self.direct_errors.len() >= WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD {
+                    return None;
+                }
+
+                if !self.group_errors.contains_key(&group_name)
+                    && self.group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+                {
+                    self.group_errors.retain(|_, q| {
+                        Self::prune_deque(q, now, WATCHDOG_STORM_BURST_WINDOW);
+                        !q.is_empty()
+                    });
+                    if self.group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
+                        if let Some(oldest_key) = self
+                            .group_errors
+                            .iter()
+                            .min_by_key(|(_, q)| q.back().copied())
+                            .map(|(k, _)| k.clone())
+                        {
+                            self.group_errors.remove(&oldest_key);
+                        }
+                    }
+                }
+
+                let deque = self.group_errors.entry(group_name.clone()).or_default();
+                Self::prune_deque(deque, now, WATCHDOG_STORM_BURST_WINDOW);
+                if deque.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
+                    deque.pop_front();
+                }
+                deque.push_back(now);
+                let burst_count = deque.len();
+
+                if burst_count < WATCHDOG_STORM_BURST_THRESHOLD {
+                    return None;
+                }
+                if self
+                    .last_triggered_at
+                    .get(&group_name)
+                    .is_some_and(|last| now.saturating_duration_since(*last) < WATCHDOG_STORM_WAKE_COOLDOWN)
+                {
+                    return None;
+                }
+
+                self.last_triggered_at.insert(group_name.clone(), now);
+                deque.clear();
+
+                let alert = SessionStormAlert {
+                    group_name: group_name.clone(),
+                    burst_count,
+                    triggered_at: now,
+                };
+                self.pending_alerts
+                    .entry(group_name)
+                    .and_modify(|existing| {
+                        existing.burst_count = existing.burst_count.max(alert.burst_count);
+                        existing.triggered_at = alert.triggered_at;
+                    })
+                    .or_insert_with(|| alert.clone());
+                Some(alert)
+            }
+        }
+    }
+
+    /// Drain unexpired pending alerts for watchdog consumption.
+    pub fn drain_pending_alerts(&mut self, now: Instant) -> HashMap<String, SessionStormAlert> {
+        let mut drained = std::mem::take(&mut self.pending_alerts);
+        drained.retain(|_, alert| {
+            now.saturating_duration_since(alert.triggered_at) <= WATCHDOG_STORM_ALERT_TTL
+        });
+        drained
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DualProbeHealth {
     /// Both independent origins (Google + Cloudflare) succeeded.
@@ -56,6 +300,10 @@ enum WatchdogFailoverTrigger {
     SustainedDegraded {
         degraded_rounds: u32,
         failed_source: &'static str,
+    },
+    RepeatedSessionStorm {
+        burst_count: usize,
+        strikes_in_window: u32,
     },
 }
 
@@ -151,6 +399,7 @@ fn resolve_node_compiled_proxy(st: &AppState, nodes: &[NodeSummary], node_id: &s
 enum WatchdogTickDecision {
     HoldHealthy,
     HoldTransient { count: u32, threshold: u32 },
+    HoldStormFirstStrike { burst_count: usize, strikes: u32 },
     HoldCooldown,
     Trigger(WatchdogFailoverTrigger),
 }
@@ -211,6 +460,97 @@ fn evaluate_watchdog_active_health_tick(
     }
 }
 
+/// Combine a dual-origin active-node probe result with an optional live session-storm alert:
+/// - Without a storm alert, delegates identically to `evaluate_watchdog_active_health_tick`.
+/// - With a storm alert + `TotalFailure`, escalates immediately once cooldown has elapsed.
+/// - With a storm alert + `Degraded`, records a strike and triggers graceful storm migration once
+///   cooldown has elapsed.
+/// - With a storm alert + `FullHealthy` (brief storm that self-healed), records a 15-minute
+///   strike: the first strike observes silently without flapping; the second strike within 15
+///   minutes triggers `RepeatedSessionStorm` graceful migration.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_storm_assisted_tick(
+    health: DualProbeHealth,
+    storm_alert: Option<&SessionStormAlert>,
+    consecutive_failures: &mut u32,
+    consecutive_degraded: &mut u32,
+    required_failures: u32,
+    cooldown_elapsed: bool,
+    storm_strikes: &mut VecDeque<Instant>,
+    now: Instant,
+) -> WatchdogTickDecision {
+    let Some(alert) = storm_alert else {
+        return evaluate_watchdog_active_health_tick(
+            health,
+            consecutive_failures,
+            consecutive_degraded,
+            required_failures,
+            cooldown_elapsed,
+        );
+    };
+
+    while let Some(&front) = storm_strikes.front() {
+        if now.saturating_duration_since(front) > WATCHDOG_STORM_STRIKE_WINDOW {
+            storm_strikes.pop_front();
+        } else {
+            break;
+        }
+    }
+
+    let min_failures = required_failures.max(2);
+    match health {
+        DualProbeHealth::TotalFailure => {
+            *consecutive_degraded = 0;
+            *consecutive_failures = consecutive_failures.saturating_add(1).max(min_failures);
+            let fail_count = *consecutive_failures;
+            if !cooldown_elapsed {
+                WatchdogTickDecision::HoldCooldown
+            } else {
+                WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::TotalOutage { fail_count })
+            }
+        }
+        DualProbeHealth::Degraded { .. } => {
+            *consecutive_failures = 0;
+            *consecutive_degraded = consecutive_degraded.saturating_add(1);
+            if storm_strikes.len() >= 16 {
+                storm_strikes.pop_front();
+            }
+            storm_strikes.push_back(now);
+            let strikes_in_window = storm_strikes.len() as u32;
+            if !cooldown_elapsed {
+                WatchdogTickDecision::HoldCooldown
+            } else {
+                WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::RepeatedSessionStorm {
+                    burst_count: alert.burst_count,
+                    strikes_in_window,
+                })
+            }
+        }
+        DualProbeHealth::FullHealthy(_) => {
+            *consecutive_failures = 0;
+            *consecutive_degraded = 0;
+            if storm_strikes.len() >= 16 {
+                storm_strikes.pop_front();
+            }
+            storm_strikes.push_back(now);
+            let strikes_in_window = storm_strikes.len() as u32;
+            if strikes_in_window < WATCHDOG_STORM_STRIKE_THRESHOLD {
+                WatchdogTickDecision::HoldStormFirstStrike {
+                    burst_count: alert.burst_count,
+                    strikes: strikes_in_window,
+                }
+            } else if !cooldown_elapsed {
+                WatchdogTickDecision::HoldCooldown
+            } else {
+                WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::RepeatedSessionStorm {
+                    burst_count: alert.burst_count,
+                    strikes_in_window,
+                })
+            }
+        }
+    }
+}
+
 fn format_dual_probe_summary(health: DualProbeHealth) -> String {
     match health {
         DualProbeHealth::FullHealthy(ms) => format!("双源全绿（均 {ms} ms）"),
@@ -233,11 +573,18 @@ fn format_trigger_reason(trigger: WatchdogFailoverTrigger) -> String {
         } => {
             format!("当前节点连续 {degraded_rounds} 轮对 {failed_source} 单源超时（持续半残）")
         }
+        WatchdogFailoverTrigger::RepeatedSessionStorm {
+            burst_count,
+            strikes_in_window,
+        } => {
+            format!("当前节点在 15 分钟内第 {strikes_in_window} 次突发连接断流风暴（10 秒内 {burst_count} 次失败）")
+        }
     }
 }
 
 /// Resolve `(close_old_override, keep_existing_connections)` for multi-group watchdog failover:
-/// - `SustainedDegraded` (partial outage) always preserves live streams (`Some(false)`, `true`).
+/// - `SustainedDegraded` and `RepeatedSessionStorm` always preserve live streams
+///   (`Some(false)`, `true`).
 /// - `TotalOutage` strictly preserves the group's `SwitchMode::{ForceCloseOld, GracefulNewOnly}`
 ///   policy without mutating or simplifying user-selected switch semantics.
 fn resolve_watchdog_switch_close_policy(
@@ -245,7 +592,8 @@ fn resolve_watchdog_switch_close_policy(
     switch_mode: &SwitchMode,
 ) -> (Option<bool>, bool) {
     let close_old_override = match trigger {
-        WatchdogFailoverTrigger::SustainedDegraded { .. } => Some(false),
+        WatchdogFailoverTrigger::SustainedDegraded { .. }
+        | WatchdogFailoverTrigger::RepeatedSessionStorm { .. } => Some(false),
         WatchdogFailoverTrigger::TotalOutage { .. } => None,
     };
     let keep_existing_connections = match close_old_override {
@@ -563,8 +911,8 @@ fn record_watchdog_decision_event_and_persist(
 }
 
 /// Decide whether a probed backup candidate should be accepted for the given trigger.
-/// - For `SustainedDegraded`, ONLY a `FullHealthy` (2/2) candidate may replace a degraded node
-///   so two half-broken nodes never ping-pong into each other.
+/// - For `SustainedDegraded` and `RepeatedSessionStorm`, ONLY a `FullHealthy` (2/2) candidate may
+///   replace the active node so we never migrate into a half-broken backup.
 /// - For `TotalOutage`, a `FullHealthy` candidate always wins immediately; a `Degraded` (1/2)
 ///   candidate is only kept as last-resort fallback if no `FullHealthy` backup exists.
 fn choose_verified_candidate_from_probes<T: Clone>(
@@ -802,10 +1150,27 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
         let mut failed_group_backoff_until: HashMap<String, Instant> = HashMap::new();
         let mut last_checked_node: HashMap<String, String> = HashMap::new();
         let mut recently_switched_out_until: HashMap<(String, String), Instant> = HashMap::new();
+        let mut storm_strikes: HashMap<(String, String), VecDeque<Instant>> = HashMap::new();
         let mut watchdog_snapshot: Option<WatchdogStateSnapshot> = None;
 
         loop {
-            tokio::time::sleep(Duration::from_secs(WATCHDOG_INTERVAL_SECS)).await;
+            let wake_notify = app_h
+                .try_state::<AppState>()
+                .map(|st| Arc::clone(&st.watchdog_wake_notify));
+            let woken_by_storm = if let Some(ref notify) = wake_notify {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(WATCHDOG_INTERVAL_SECS)) => false,
+                    _ = notify.notified() => true,
+                }
+            } else {
+                tokio::time::sleep(Duration::from_secs(WATCHDOG_INTERVAL_SECS)).await;
+                false
+            };
+
+            if woken_by_storm {
+                // Brief debounce so a short error burst finishes coalescing before probing.
+                tokio::time::sleep(Duration::from_millis(WATCHDOG_STORM_WAKE_DEBOUNCE_MS)).await;
+            }
 
             let Some(st) = app_h.try_state::<AppState>() else {
                 break;
@@ -813,6 +1178,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             if st.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
+            let mut pending_storms = st.drain_session_storm_alerts();
+
             // Skip health checks while isolated speed probes are saturating local bandwidth.
             if st.probe_running.load(Ordering::SeqCst) {
                 continue;
@@ -849,6 +1216,10 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 continue;
             }
 
+            if woken_by_storm && pending_storms.is_empty() {
+                continue;
+            }
+
             let secret = st.adapter.controller_secret().await;
             let ctrl_host = match rt.controller_host.trim() {
                 "" | "0.0.0.0" | "::" => "127.0.0.1".to_string(),
@@ -861,6 +1232,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             if cfg.route_mode == RouteTargetMode::Single {
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
+                if woken_by_storm {
+                    continue;
+                }
                 let single_target: Option<(String, String)> = st.storage.lock().ok().and_then(|db| {
                     let nodes = db.list_node_summaries().ok()?;
                     let active = cfg
@@ -951,6 +1325,16 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             recently_switched_out_until.retain(|(gid, _), until| {
                 retain_now < *until && failover_groups.iter().any(|g| &g.id == gid)
             });
+            storm_strikes.retain(|(gid, _), strikes| {
+                while let Some(&front) = strikes.front() {
+                    if retain_now.saturating_duration_since(front) > WATCHDOG_STORM_STRIKE_WINDOW {
+                        strikes.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !strikes.is_empty() && failover_groups.iter().any(|g| &g.id == gid)
+            });
 
             if failover_groups.is_empty() && readonly_groups.is_empty() {
                 continue;
@@ -958,8 +1342,10 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
 
             let mut should_emit_runtime = false;
 
-            // Read-only latency refresh for single-member groups and non-failover active groups.
-            for group in &readonly_groups {
+            // Read-only latency refresh for single-member groups and non-failover active groups
+            // (skipped on targeted session-storm wakeups to keep storm probing zero-overhead).
+            if !woken_by_storm {
+                for group in &readonly_groups {
                 if st.shutting_down.load(Ordering::SeqCst)
                     || st.probe_running.load(Ordering::SeqCst)
                     || is_watchdog_high_throughput(&st)
@@ -992,6 +1378,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     commands::emit_runtime_snapshot(&app_h, &st);
                 }
             }
+            }
 
             for group in failover_groups {
                 if st.shutting_down.load(Ordering::SeqCst)
@@ -1003,6 +1390,24 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     consecutive_fail_counts.clear();
                     consecutive_degraded_counts.clear();
                     break;
+                }
+                let g_proxy_name = if group.name.trim().is_empty() {
+                    group.id.as_str()
+                } else {
+                    group.name.trim()
+                };
+                let is_primary_group = primary_gid.as_deref() == Some(group.id.as_str());
+                let storm_alert = pending_storms.remove(g_proxy_name).or_else(|| {
+                    if is_primary_group {
+                        pending_storms
+                            .remove("PROXY")
+                            .or_else(|| pending_storms.remove("GLOBAL"))
+                    } else {
+                        None
+                    }
+                });
+                if woken_by_storm && storm_alert.is_none() {
+                    continue;
                 }
                 let Some(active_node) =
                     commands::resolve_valid_group_active_node_summary(&group, &nodes)
@@ -1074,13 +1479,28 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         .get(&group.id)
                         .copied()
                         .unwrap_or(0);
-                    let tick_decision = evaluate_watchdog_active_health_tick(
-                        health,
-                        &mut cur_fails,
-                        &mut cur_degraded,
-                        required_failures,
-                        cooldown_elapsed,
-                    );
+                    let strike_key = (group.id.clone(), active_node.id.clone());
+                    let tick_decision = if storm_alert.is_some() {
+                        let strikes_entry = storm_strikes.entry(strike_key).or_default();
+                        evaluate_storm_assisted_tick(
+                            health,
+                            storm_alert.as_ref(),
+                            &mut cur_fails,
+                            &mut cur_degraded,
+                            required_failures,
+                            cooldown_elapsed,
+                            strikes_entry,
+                            Instant::now(),
+                        )
+                    } else {
+                        evaluate_watchdog_active_health_tick(
+                            health,
+                            &mut cur_fails,
+                            &mut cur_degraded,
+                            required_failures,
+                            cooldown_elapsed,
+                        )
+                    };
                     if cur_fails == 0 {
                         consecutive_fail_counts.remove(&group.id);
                     } else {
@@ -1101,6 +1521,20 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 count,
                                 threshold,
                                 "group strategy watchdog observed transient anomaly (holding)"
+                            );
+                            None
+                        }
+                        WatchdogTickDecision::HoldStormFirstStrike {
+                            burst_count,
+                            strikes,
+                        } => {
+                            st.log_app_event(
+                                "warning",
+                                "自动切优",
+                                &format!(
+                                    "分组「{}」当前节点「{}」在 10 秒内出现 {burst_count} 次连接断流风暴，实时复测已自愈（15 分钟内第 {strikes} 次观察，暂保持当前节点）",
+                                    group.name, active_node.name
+                                ),
                             );
                             None
                         }
@@ -1293,6 +1727,18 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 consecutive_fail_counts.remove(&gid);
                                                 consecutive_degraded_counts.remove(&gid);
                                                 failed_group_backoff_until.remove(&gid);
+                                                storm_strikes
+                                                    .remove(&(gid.clone(), active_node.id.clone()));
+                                                if matches!(
+                                                    trigger,
+                                                    WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
+                                                ) {
+                                                    st.record_node_health_probe(
+                                                        &active_node.id,
+                                                        RuntimeDualHealth::Degraded,
+                                                        rt_ms,
+                                                    );
+                                                }
                                                 st.set_group_backoff_until(&gid, None);
                                                 last_auto_switch_at.insert(gid.clone(), now_inst);
                                                 // Anti-ping-pong protection: shield the switched-out
@@ -1322,6 +1768,12 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                         failed_source,
                                                     } => format!(
                                                         "原节点连续 {degraded_rounds} 轮对 {failed_source} 单源超时（部分丢包），已平滑切换至{health_tag}节点（{verified_delay_ms} ms，不断开存量连接）"
+                                                    ),
+                                                    WatchdogFailoverTrigger::RepeatedSessionStorm {
+                                                        burst_count,
+                                                        strikes_in_window,
+                                                    } => format!(
+                                                        "原节点在 15 分钟内第 {strikes_in_window} 次突发断流风暴（10 秒内 {burst_count} 次失败），已平滑切换至{health_tag}节点（{verified_delay_ms} ms，不断开存量连接）"
                                                     ),
                                                 };
 
@@ -1420,80 +1872,103 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     }
                                 }
                             } else if !probed_results.is_empty() {
-                                consecutive_fail_counts.remove(&gid);
-                                consecutive_degraded_counts.remove(&gid);
-                                let now = Instant::now();
-                                let now_utc = chrono::Utc::now();
-                                let backoff_until = now + ALL_CANDIDATES_FAILED_BACKOFF;
-                                last_auto_switch_at.insert(gid.clone(), now);
-                                failed_group_backoff_until.insert(gid.clone(), backoff_until);
-                                st.set_group_backoff_until(&gid, Some(backoff_until));
-                                should_emit_runtime = true;
-                                commands::refresh_tray(&app_h, &st);
+                                if matches!(
+                                    trigger,
+                                    WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
+                                ) && matches!(health, DualProbeHealth::FullHealthy(_))
+                                {
+                                    // Active node already self-healed; do not lock the whole group
+                                    // into 180s outage backoff just because no better 2/2 backup
+                                    // passed right now. Enter regular cooldown instead.
+                                    last_auto_switch_at.insert(gid.clone(), Instant::now());
+                                    st.log_app_event(
+                                        "warning",
+                                        "自动切优",
+                                        &format!(
+                                            "分组「{gname}」节点「{}」已自愈，但顺位前 {probed_total} 个备用均未通过双源全绿复核，暂维持当前节点",
+                                            active_node.name
+                                        ),
+                                    );
+                                } else {
+                                    consecutive_fail_counts.remove(&gid);
+                                    consecutive_degraded_counts.remove(&gid);
+                                    let now = Instant::now();
+                                    let now_utc = chrono::Utc::now();
+                                    let backoff_until = now + ALL_CANDIDATES_FAILED_BACKOFF;
+                                    last_auto_switch_at.insert(gid.clone(), now);
+                                    failed_group_backoff_until.insert(gid.clone(), backoff_until);
+                                    st.set_group_backoff_until(&gid, Some(backoff_until));
+                                    should_emit_runtime = true;
+                                    commands::refresh_tray(&app_h, &st);
 
-                                let updated_pool = st.snapshot_node_health_pool();
-                                let candidate_traces = build_watchdog_candidate_traces(
-                                    &latest_group,
-                                    &latest_nodes,
-                                    &latest_snaps,
-                                    &updated_pool,
-                                    now,
-                                    &active_node.id,
-                                    &switch_out_cooldowns,
-                                    &probed_results,
-                                    None,
-                                );
-                                let next_recheck_at = (now_utc
-                                    + chrono::Duration::seconds(
-                                        ALL_CANDIDATES_FAILED_BACKOFF.as_secs() as i64,
-                                    ))
-                                .to_rfc3339();
-                                let decision_event = WatchdogDecisionEvent {
-                                    timestamp: now_utc.to_rfc3339(),
-                                    group_id: gid.clone(),
-                                    group_name: gname.clone(),
-                                    trigger_reason: format!(
-                                        "{trigger_reason_text}（顺位前 {probed_total} 个备选均未通过实测，进入 180 秒退避）"
-                                    ),
-                                    action: "backoff_all_candidates_failed".to_string(),
-                                    from_node_id: Some(active_node.id.clone()),
-                                    from_node_name: Some(active_node.name.clone()),
-                                    to_node_id: None,
-                                    to_node_name: None,
-                                    current_probe_summary,
-                                    candidates: candidate_traces,
-                                    next_recheck_at: Some(next_recheck_at),
-                                    keep_existing_connections: true,
-                                };
-                                let structured_log =
-                                    format_watchdog_decision_log_line(&decision_event);
-                                st.log_app_event("warning", "自动切优", &structured_log);
-                                let snap_mut = watchdog_snapshot.get_or_insert_with(|| {
-                                    read_watchdog_state_snapshot(&st.paths.root_data_dir)
-                                        .unwrap_or_default()
-                                });
-                                let active_backoffs = build_watchdog_backoff_entries(
-                                    &failed_group_backoff_until,
-                                    &groups,
-                                    &consecutive_fail_counts,
-                                    now,
-                                    now_utc,
-                                );
-                                let cooldown_entries = build_watchdog_cooldown_entries(
-                                    &updated_pool,
-                                    &latest_nodes,
-                                    now,
-                                );
-                                let _ = record_watchdog_decision_event_and_persist(
-                                    &st.paths.root_data_dir,
-                                    snap_mut,
-                                    decision_event,
-                                    active_backoffs,
-                                    cooldown_entries,
-                                );
+                                    let updated_pool = st.snapshot_node_health_pool();
+                                    let candidate_traces = build_watchdog_candidate_traces(
+                                        &latest_group,
+                                        &latest_nodes,
+                                        &latest_snaps,
+                                        &updated_pool,
+                                        now,
+                                        &active_node.id,
+                                        &switch_out_cooldowns,
+                                        &probed_results,
+                                        None,
+                                    );
+                                    let next_recheck_at = (now_utc
+                                        + chrono::Duration::seconds(
+                                            ALL_CANDIDATES_FAILED_BACKOFF.as_secs() as i64,
+                                        ))
+                                    .to_rfc3339();
+                                    let decision_event = WatchdogDecisionEvent {
+                                        timestamp: now_utc.to_rfc3339(),
+                                        group_id: gid.clone(),
+                                        group_name: gname.clone(),
+                                        trigger_reason: format!(
+                                            "{trigger_reason_text}（顺位前 {probed_total} 个备选均未通过实测，进入 180 秒退避）"
+                                        ),
+                                        action: "backoff_all_candidates_failed".to_string(),
+                                        from_node_id: Some(active_node.id.clone()),
+                                        from_node_name: Some(active_node.name.clone()),
+                                        to_node_id: None,
+                                        to_node_name: None,
+                                        current_probe_summary,
+                                        candidates: candidate_traces,
+                                        next_recheck_at: Some(next_recheck_at),
+                                        keep_existing_connections: true,
+                                    };
+                                    let structured_log =
+                                        format_watchdog_decision_log_line(&decision_event);
+                                    st.log_app_event("warning", "自动切优", &structured_log);
+                                    let snap_mut = watchdog_snapshot.get_or_insert_with(|| {
+                                        read_watchdog_state_snapshot(&st.paths.root_data_dir)
+                                            .unwrap_or_default()
+                                    });
+                                    let active_backoffs = build_watchdog_backoff_entries(
+                                        &failed_group_backoff_until,
+                                        &groups,
+                                        &consecutive_fail_counts,
+                                        now,
+                                        now_utc,
+                                    );
+                                    let cooldown_entries = build_watchdog_cooldown_entries(
+                                        &updated_pool,
+                                        &latest_nodes,
+                                        now,
+                                    );
+                                    let _ = record_watchdog_decision_event_and_persist(
+                                        &st.paths.root_data_dir,
+                                        snap_mut,
+                                        decision_event,
+                                        active_backoffs,
+                                        cooldown_entries,
+                                    );
+                                }
                             }
                         }
                     }
+                }
+
+                if woken_by_storm {
+                    continue;
                 }
 
                 // Step 2: Lightweight round-robin background 204 sweep of 2-3 non-cooling backup
@@ -2135,6 +2610,220 @@ mod tests {
             bypass_cooldown_on_disconnect: true,
         }];
         assert_eq!(commands::group_watchdog_failure_threshold(&group), 3);
+    }
+
+
+    #[test]
+    fn session_storm_tracker_detects_burst_ignores_dns_noise_and_suppresses_direct_outage() {
+        // 1. Log classification accurately separates proxy-group AnyTLS bursts, DIRECT network
+        //    failures, and benign DNS race cancellations.
+        assert_eq!(
+            classify_mihomo_dial_log(
+                "warning",
+                "[TCP] dial 测试多选组 (match Match/) 198.18.0.1:50123 --> api.github.com:443 error: failed to create session: use of closed network connection"
+            ),
+            DialLogClassification::ProxyGroupSessionError {
+                group_name: "测试多选组".to_string()
+            }
+        );
+        assert_eq!(
+            classify_mihomo_dial_log(
+                "warning",
+                "[TCP] dial DIRECT (match DomainSuffix/qq.com) 198.18.0.1:50124 --> oth.eve.mdt.qq.com:8081 error: dial tcp 203.0.113.10:8081: i/o timeout"
+            ),
+            DialLogClassification::DirectNetworkError
+        );
+        assert_eq!(
+            classify_mihomo_dial_log(
+                "warning",
+                "[TCP] dial DIRECT 198.18.0.1:50125 --> 120.53.53.53:853 error: i/o timeout"
+            ),
+            DialLogClassification::DirectNetworkError
+        );
+        assert_eq!(
+            classify_mihomo_dial_log(
+                "warning",
+                "[TCP] dial DIRECT 198.18.0.1:50126 --> 223.5.5.5:853 error: operation was canceled"
+            ),
+            DialLogClassification::Ignore
+        );
+        assert_eq!(
+            classify_mihomo_dial_log(
+                "info",
+                "[TCP] dial 测试多选组 (match Match/) 198.18.0.1:50123 --> api.github.com:443 error: failed to create session"
+            ),
+            DialLogClassification::Ignore
+        );
+
+        // 2. Six burst errors within 10s trigger exactly once, then throttle for 20s.
+        let mut tracker = SessionStormTracker::new();
+        let t0 = Instant::now();
+        let line = "[TCP] dial 测试多选组 (match Match/) 198.18.0.1:50123 --> api.github.com:443 error: failed to create session: io: read/write on closed pipe";
+        for i in 0..5 {
+            assert!(
+                tracker
+                    .observe_log("warning", line, t0 + Duration::from_millis(i * 500))
+                    .is_none(),
+                "must not fire before threshold 6"
+            );
+        }
+        let alert = tracker
+            .observe_log("warning", line, t0 + Duration::from_secs(3))
+            .expect("6th burst error must emit storm alert");
+        assert_eq!(alert.group_name, "测试多选组");
+        assert_eq!(alert.burst_count, 6);
+
+        // Immediate follow-up burst within 20s wake cooldown is throttled.
+        for i in 0..8 {
+            assert!(
+                tracker
+                    .observe_log("warning", line, t0 + Duration::from_secs(5) + Duration::from_millis(i * 100))
+                    .is_none()
+            );
+        }
+        let drained = tracker.drain_pending_alerts(t0 + Duration::from_secs(6));
+        assert!(drained.contains_key("测试多选组"));
+        assert!(tracker.drain_pending_alerts(t0 + Duration::from_secs(7)).is_empty());
+
+        // 3. Physical upstream internet outage (>= 3 DIRECT failures in 15s) suppresses storm alerts.
+        let t1 = t0 + Duration::from_secs(40);
+        let direct_line = "[TCP] dial DIRECT 198.18.0.1:50200 --> 120.53.53.53:853 error: i/o timeout";
+        for i in 0..3 {
+            assert!(
+                tracker
+                    .observe_log("warning", direct_line, t1 + Duration::from_millis(i * 300))
+                    .is_none()
+            );
+        }
+        for i in 0..10 {
+            assert!(
+                tracker
+                    .observe_log("warning", line, t1 + Duration::from_secs(2) + Duration::from_millis(i * 100))
+                    .is_none(),
+                "proxy storm must be suppressed while DIRECT is failing"
+            );
+        }
+        assert!(tracker.drain_pending_alerts(t1 + Duration::from_secs(4)).is_empty());
+    }
+
+
+    #[test]
+    fn storm_assisted_tick_observes_first_self_healed_strike_and_migrates_gracefully_on_repeat() {
+        let t0 = Instant::now();
+        let mut fails = 0u32;
+        let mut degraded = 0u32;
+        let mut strikes = VecDeque::new();
+        let alert = SessionStormAlert {
+            group_name: "测试多选组".to_string(),
+            burst_count: 14,
+            triggered_at: t0,
+        };
+
+        // 1. First self-healed storm strike -> observe & hold, never flap on a one-off blip.
+        assert_eq!(
+            evaluate_storm_assisted_tick(
+                DualProbeHealth::FullHealthy(142),
+                Some(&alert),
+                &mut fails,
+                &mut degraded,
+                2,
+                true,
+                &mut strikes,
+                t0,
+            ),
+            WatchdogTickDecision::HoldStormFirstStrike {
+                burst_count: 14,
+                strikes: 1,
+            }
+        );
+
+        // 2. Second self-healed storm within 15 minutes -> triggers RepeatedSessionStorm.
+        let alert2 = SessionStormAlert {
+            group_name: "测试多选组".to_string(),
+            burst_count: 18,
+            triggered_at: t0 + Duration::from_secs(300),
+        };
+        assert_eq!(
+            evaluate_storm_assisted_tick(
+                DualProbeHealth::FullHealthy(148),
+                Some(&alert2),
+                &mut fails,
+                &mut degraded,
+                2,
+                true,
+                &mut strikes,
+                t0 + Duration::from_secs(300),
+            ),
+            WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::RepeatedSessionStorm {
+                burst_count: 18,
+                strikes_in_window: 2,
+            })
+        );
+
+        // 3. Storm + active node actually dead right now -> immediate TotalOutage escalation
+        //    without waiting another 25s tick.
+        let mut fails2 = 0u32;
+        let mut degraded2 = 0u32;
+        let mut strikes2 = VecDeque::new();
+        assert_eq!(
+            evaluate_storm_assisted_tick(
+                DualProbeHealth::TotalFailure,
+                Some(&alert),
+                &mut fails2,
+                &mut degraded2,
+                2,
+                true,
+                &mut strikes2,
+                t0,
+            ),
+            WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::TotalOutage { fail_count: 2 })
+        );
+    }
+
+
+    #[test]
+    fn repeated_session_storm_policy_forces_graceful_and_full_healthy_only() {
+        let storm_trigger = WatchdogFailoverTrigger::RepeatedSessionStorm {
+            burst_count: 12,
+            strikes_in_window: 2,
+        };
+        // Always preserves live connections even when group switch_mode is ForceCloseOld.
+        assert_eq!(
+            resolve_watchdog_switch_close_policy(storm_trigger, &SwitchMode::ForceCloseOld),
+            (Some(false), true)
+        );
+        assert_eq!(
+            resolve_watchdog_switch_close_policy(storm_trigger, &SwitchMode::GracefulNewOnly),
+            (Some(false), true)
+        );
+
+        // Only accepts 2/2 FullHealthy backups; refuses to migrate into a half-broken node.
+        let only_degraded = vec![(
+            "tw-degraded",
+            DualProbeHealth::Degraded {
+                passed_delay_ms: 88,
+                failed_source: "Google",
+            },
+        )];
+        assert_eq!(
+            choose_verified_candidate_from_probes(storm_trigger, &only_degraded),
+            None
+        );
+
+        let with_healthy = vec![
+            (
+                "tw-degraded",
+                DualProbeHealth::Degraded {
+                    passed_delay_ms: 88,
+                    failed_source: "Google",
+                },
+            ),
+            ("jp-healthy", DualProbeHealth::FullHealthy(76)),
+        ];
+        assert_eq!(
+            choose_verified_candidate_from_probes(storm_trigger, &with_healthy),
+            Some(("jp-healthy", 76, true))
+        );
     }
 
 }

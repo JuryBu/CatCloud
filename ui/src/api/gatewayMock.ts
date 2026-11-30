@@ -278,8 +278,8 @@ export function buildMockGatewayExportOutput(
     ...(r.protocol === "anytls"
       ? [
           `    min-idle-session: 0`,
-          `    idle-session-check-interval: 30`,
-          `    idle-session-timeout: 30`,
+          `    idle-session-check-interval: 10`,
+          `    idle-session-timeout: 15`,
         ]
       : []),
     `    skip-cert-verify: ${r.skip_cert_verify ? "true" : "false"}`,
@@ -308,8 +308,8 @@ export function buildMockGatewayExportOutput(
         ...(proto === "anytls"
           ? [
               `    min-idle-session: 0`,
-              `    idle-session-check-interval: 30`,
-              `    idle-session-timeout: 30`,
+              `    idle-session-check-interval: 10`,
+              `    idle-session-timeout: 15`,
             ]
           : []),
         `    udp: true`,

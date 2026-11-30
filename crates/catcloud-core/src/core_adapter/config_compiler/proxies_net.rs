@@ -937,6 +937,14 @@ pub(super) fn build_relay_proxy_mapping(relay: &PreAccelRelay, unique_name: &str
     }
 }
 
+/// Tightened default AnyTLS idle-session maintenance thresholds (seconds).
+///
+/// Checking every 10s and retiring idle sessions after 15s keeps the maximum idle residence
+/// below ~24s, preventing stale/NAT-reaped TCP sessions from bursting `failed to create session`
+/// errors during short pauses while still honoring explicit positive overrides from subscriptions.
+pub const ANYTLS_DEFAULT_IDLE_CHECK_INTERVAL_SEC: u64 = 10;
+pub const ANYTLS_DEFAULT_IDLE_TIMEOUT_SEC: u64 = 15;
+
 /// Normalize transport parameters on TCP-based business proxy mappings to prevent TFO stalls and
 /// idle zombie-session drops (`anytls`, `trojan`, `vless`, `vmess`, `ss`, `shadowsocks`, `ssr`).
 ///
@@ -967,14 +975,22 @@ pub fn sanitize_business_node_transport(map: &mut Mapping, fallback_protocol: &s
             .and_then(Value::as_u64)
             .is_some_and(|v| v > 0);
         if !has_valid_check {
-            insert_u64(map, "idle-session-check-interval", 30);
+            insert_u64(
+                map,
+                "idle-session-check-interval",
+                ANYTLS_DEFAULT_IDLE_CHECK_INTERVAL_SEC,
+            );
         }
         let has_valid_timeout = map
             .get("idle-session-timeout")
             .and_then(Value::as_u64)
             .is_some_and(|v| v > 0);
         if !has_valid_timeout {
-            insert_u64(map, "idle-session-timeout", 30);
+            insert_u64(
+                map,
+                "idle-session-timeout",
+                ANYTLS_DEFAULT_IDLE_TIMEOUT_SEC,
+            );
         }
     }
 }

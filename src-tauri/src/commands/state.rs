@@ -169,6 +169,10 @@ pub struct AppState {
     pub tun_service_snapshot_cache: Mutex<Option<(TunServiceSnapshot, Instant)>>,
     /// Atomic re-entrancy guard preventing concurrent elevated UAC install/sync/uninstall operations.
     pub tun_service_op_in_progress: AtomicBool,
+    /// Real-time Mihomo dial-error burst tracker that wakes the group watchdog on session storms.
+    pub session_storm_tracker: Mutex<crate::watchdog::SessionStormTracker>,
+    /// Event-driven wakeup signal allowing `telemetry_loop` to alert `watchdog` immediately.
+    pub watchdog_wake_notify: Arc<tokio::sync::Notify>,
 }
 
 
@@ -325,7 +329,34 @@ impl AppState {
             dns_tls_log_cache: Mutex::new(None),
             tun_service_snapshot_cache: Mutex::new(None),
             tun_service_op_in_progress: AtomicBool::new(false),
+            session_storm_tracker: Mutex::new(crate::watchdog::SessionStormTracker::new()),
+            watchdog_wake_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Feed a live Mihomo log line into the session-storm tracker and wake the multi-group
+    /// watchdog immediately when a proxy group hits a sustained dial-failure burst (immune to
+    /// local physical internet outages via concurrent `DIRECT` error suppression).
+    pub fn observe_mihomo_log_for_storm(&self, level: &str, payload: &str) {
+        let should_wake = self
+            .session_storm_tracker
+            .lock()
+            .ok()
+            .and_then(|mut tracker| tracker.observe_log(level, payload, Instant::now()))
+            .is_some();
+        if should_wake {
+            self.watchdog_wake_notify.notify_one();
+        }
+    }
+
+    /// Drain unexpired per-group session-storm alerts for consumption by the watchdog loop.
+    pub fn drain_session_storm_alerts(
+        &self,
+    ) -> HashMap<String, crate::watchdog::SessionStormAlert> {
+        self.session_storm_tracker
+            .lock()
+            .map(|mut tracker| tracker.drain_pending_alerts(Instant::now()))
+            .unwrap_or_default()
     }
 
     /// Signal any in-flight update package download to abort immediately.

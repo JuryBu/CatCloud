@@ -673,13 +673,15 @@ pub fn compile_relay_to_mihomo_yaml(relay: &PreAccelRelay, proxy_name: &str) -> 
             );
             map.insert(Value::String("udp".to_string()), Value::Bool(true));
             map.insert(Value::String("tfo".to_string()), Value::Bool(false));
+            // Keep domestic AnyTLS relay idle sessions below ~24s so intermediate NAT / carrier
+            // idle teardowns never cause nested `failed to create session` bursts across all nodes.
             map.insert(
                 Value::String("idle-session-check-interval".to_string()),
-                Value::Number(Number::from(30u64)),
+                Value::Number(Number::from(10u64)),
             );
             map.insert(
                 Value::String("idle-session-timeout".to_string()),
-                Value::Number(Number::from(30u64)),
+                Value::Number(Number::from(15u64)),
             );
             map.insert(
                 Value::String("min-idle-session".to_string()),
