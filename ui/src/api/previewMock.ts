@@ -473,27 +473,30 @@ const initialPreviewTunServiceVersion: string | null =
   initialPreviewTunServiceStatus === "unsupported"
     ? null
     : initialPreviewTunServiceStatus === "service_outdated"
-      ? "0.1.6"
-      : "0.1.7";
+      ? "0.1.7"
+      : "0.1.8";
 let mockProcessElevated = false;
 
-const MOCK_UPDATE_VERSION = "0.1.7";
+const MOCK_UPDATE_VERSION = "0.1.8";
 const MOCK_UPDATE_SHA256 =
   "8f4e2a91c6d07b3f5e1a84c29d0b7e63f1a24c8b9e0d3f5a7c1b2d4e6f8a9012";
 const MOCK_UPDATE_SIZE_BYTES = 28_521_267;
 const MOCK_UPDATE_NOTES = [
   "> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**",
-  "> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.1.7-windows-x64-setup.exe`（安装版）或 `CatCloud-0.1.7-windows-x64-portable.zip`（绿色便携版，解压即用）",
-  "> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.1.7-windows-arm64-setup.exe` 或 `CatCloud-0.1.7-windows-arm64-portable.zip`",
-  "> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.1.7-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.1.7-macos-x64.dmg`",
+  "> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.1.8-windows-x64-setup.exe`（安装版）或 `CatCloud-0.1.8-windows-x64-portable.zip`（绿色便携版，解压即用）",
+  "> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.1.8-windows-arm64-setup.exe` 或 `CatCloud-0.1.8-windows-arm64-portable.zip`",
+  "> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.1.8-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.1.8-macos-x64.dmg`",
   "> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版",
   "",
-  "### 修复 Windows 一次性授权虚拟网卡后台服务安装失败",
-  "- **修复服务安装 SDDL 语法错误导致 `exited with code 1`**：将安装器全部受保护目录与文件 SDDL 的 `RX` 修正为 Windows 标准 `FRFX`，解决首次点击「一键安装后台服务并开启」直接失败的问题。",
-  "- **补齐低完整性内核探活目录遍历权与失败原因精确回传**：探活期间自动为 `staging\\` 赋予临时非继承遍历权并无条件恢复；早期安装失败结果自动回退写入受保护父目录并被客户端回读展示，不再吞成模糊错误码。",
+  "### 根治提权态安装后台服务弹出 `0xc0000142` 错误",
+  "- **隔离非交互窗口站与隐形桌面沙箱探活**：解决 UAC 提权分割令牌禁权后 Low IL `mihomo -v` 校验因无权访问交互桌面触发 `STATUS_DLL_INIT_FAILED (0xC0000142)` 的问题，同步关闭阻塞式系统错误弹窗并回传真实退出码。",
   "",
-  "### 更新说明页面 Markdown 完整渲染",
-  "- **预下载更新弹窗与设置页完整渲染排版**：支持标题、列表、加粗、`行内代码` 与安全外链，并在应用内自动折叠首段多平台选包指引，首屏直接展示本次更新重点。",
+  "### AnyTLS 防僵尸会话与实时断流风暴平滑快切",
+  "- **收紧默认 AnyTLS 空闲会话池阈值（`10s / 15s`）**：同步优化业务节点与国内提速中转默认空闲清理间隔（保留显式正整数自定义配置），显著减少 NAT/运营商静默回收导致的集体闪断。",
+  "- **实时日志断流风暴感知与平滑切优**：后台实时追踪代理组 10 秒内断流突发（并发 `DIRECT` 异常自动抑制，防物理断网误判），15 分钟内反复抽风自动以保留存量连接平滑切往双源全绿备用节点。",
+  "",
+  "### 总览速览条与流量走势图速率定宽防抖",
+  "- **实时速率锁宽对齐**：首页速览条与流量走势图头部上传/下载数字锁定等宽定宽，右侧站点状态灯与「测一下」按钮不再随数字位数变化左右晃动。",
 ].join("\n");
 
 function setMockSkippedVersion(ver: string | null): void {

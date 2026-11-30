@@ -122,8 +122,8 @@ const initialPreviewTunServiceVersion: string | null =
   initialPreviewTunServiceStatus === "unsupported"
     ? null
     : initialPreviewTunServiceStatus === "service_outdated"
-      ? "0.1.6"
-      : "0.1.7";
+      ? "0.1.7"
+      : "0.1.8";
 const initialPrefs = loadCachedUiPrefs();
 const initialConfig: AppConfig = runningInTauri
   ? {
@@ -220,7 +220,7 @@ const initialRuntime: CoreRuntimeInfo = runningInTauri
       tun_service_status: initialDetectedOs === "windows" ? "not_installed" : "unsupported",
       tun_service_available: initialDetectedOs === "windows",
       tun_service_version: null,
-      app_version: "0.1.7",
+      app_version: "0.1.8",
       os_label: initialOsLabel,
       autostart_enabled: false,
       portable_mode: false,
@@ -266,7 +266,7 @@ const initialRuntime: CoreRuntimeInfo = runningInTauri
       tun_service_status: initialPreviewTunServiceStatus,
       tun_service_available: initialPreviewTunServiceAvailable,
       tun_service_version: initialPreviewTunServiceVersion,
-      app_version: "0.1.7",
+      app_version: "0.1.8",
       os_label: "Windows 11 x64",
       autostart_enabled: true,
       portable_mode: true,

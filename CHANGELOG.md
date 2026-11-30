@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.1.8] - 2026-11-30
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.1.8-windows-x64-setup.exe`（安装版）或 `CatCloud-0.1.8-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.1.8-windows-arm64-setup.exe` 或 `CatCloud-0.1.8-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.1.8-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.1.8-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 根治 Windows 提权态安装后台服务弹出 `0xc0000142` 错误
+- **隔离非交互窗口站与隐形桌面沙箱探活**：`catcloud-service.exe` 执行 Low IL `mihomo -v` 校验时改为创建独立的非交互窗口站与受限隐形桌面（`CreateWindowStationW(NULL)` + `CreateDesktopW` + `DETACHED_PROCESS`），彻底解决 UAC 提权分割令牌在禁权后因子进程无法访问交互桌面触发 `STATUS_DLL_INIT_FAILED (0xC0000142)` 的问题。
+- **静默错误模式与更清晰的探活诊断**：入口启用 `SetErrorMode` 禁止阻塞式操作系统红叉弹窗，将探活宽限放宽至 6 秒并回传真实子进程退出码，同时新增 Win32 隔离窗口站单元测试门禁。
+
+### 治理 AnyTLS 周期性闪断并新增实时断流风暴平滑快切
+- **收紧默认 AnyTLS 空闲会话池阈值（`10s / 15s`）**：将业务节点与国内提速 AnyTLS 中转的默认 `idle-session-check-interval` 与 `idle-session-timeout` 由 `30s / 30s` 收紧为 `10s / 15s`（保持 `min-idle-session: 0` 且继续完整保留订阅显式自定义的正整数超时值），将空闲会话最大驻留压缩至 ~24 秒以内，大幅减少运营商或 NAT 静默断开引发的 `failed to create session` / `closed pipe` 集体瞬断。
+- **实时 Mihomo 日志断流风暴感知与平滑切优**：后台遥测循环持续追踪各代理组 10 秒内突发建连失败（`>= 6` 条即时唤醒多选组守护复检；并发 `DIRECT` 失败 `>= 3` 条自动识别物理外网中断并抑制误切，自动过滤加密 DNS 竞速取消噪音）。实测全挂时无需再等待下轮 25 秒直接加速切优；若节点瞬断后刚自愈，15 分钟内第 1 次仅记录观察日志不瞎切，第 2 次自动采用保留存量连接策略（`GracefulNewOnly`）平滑切换至双源全绿备用节点。
+
+### 总览速览条与流量走势图速率定宽防抖
+- **实时上传/下载速率锁宽对齐**：为首页紧凑速览条与流量走势图头部的实时速率锁定等宽数字与固定宽度容器（`tabular-nums`），彻底消除数字位数和单位切换把右侧站点状态灯与「测一下」按钮推得左右晃动的问题。
+
 ## [0.1.7] - 2026-11-30
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
