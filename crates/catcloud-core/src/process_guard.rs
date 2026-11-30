@@ -586,6 +586,456 @@ impl Drop for JobGuard {
     }
 }
 
+/// Dedicated process guard for the primary Mihomo core subprocess that supports deterministic
+/// zero-downtime handoff across shell replacements while preserving zero-orphan cleanup on normal
+/// exit or crashes.
+///
+/// - **Windows**: owns an independent anonymous Job Object armed with
+///   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. During a zero-downtime handoff, calling
+///   [`disarm_kill_on_close`](Self::disarm_kill_on_close) dynamically clears
+///   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so closing the old shell leaves `mihomo.exe` running
+///   uninterrupted; the replacement shell then calls [`adopt_pid`](Self::adopt_pid) to re-bind the
+///   live `mihomo.exe` into its own armed `CoreJobGuard`.
+/// - **Unix**: places the core in its own process group (`setpgid(0, 0)`) WITHOUT Linux
+///   `PR_SET_PDEATHSIG(SIGKILL)` so the core survives intentional shell handoff, while normal
+///   shutdown/drop and crash-recovery PID tracking continue to clean up orphans deterministically.
+pub struct CoreJobGuard {
+    #[cfg(target_os = "windows")]
+    job_handle: SendHandle,
+    #[cfg(unix)]
+    managed_pgids: Mutex<Vec<i32>>,
+    disarmed: AtomicBool,
+}
+
+impl std::fmt::Debug for CoreJobGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(target_os = "windows")]
+        {
+            f.debug_struct("CoreJobGuard")
+                .field("active", &(!self.job_handle.0.is_null()))
+                .field("disarmed", &self.disarmed.load(Ordering::Acquire))
+                .finish()
+        }
+        #[cfg(unix)]
+        {
+            let count = self.managed_pgids.lock().map(|g| g.len()).unwrap_or(0);
+            f.debug_struct("CoreJobGuard")
+                .field("managed_pgids", &count)
+                .field("disarmed", &self.disarmed.load(Ordering::Acquire))
+                .finish()
+        }
+    }
+}
+
+impl CoreJobGuard {
+    /// Create a new armed `CoreJobGuard` enforcing zero-orphan termination on unexpected exit.
+    pub fn new() -> CatResult<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+            use windows_sys::Win32::System::JobObjects::{
+                CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            };
+
+            // SAFETY: Creating an independent anonymous Job Object for the primary core.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                let err = unsafe { GetLastError() };
+                return Err(CatError::Process(format!(
+                    "CoreJobGuard CreateJobObjectW failed with Win32 error {err}"
+                )));
+            }
+
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Err(CatError::Process(format!(
+                    "CoreJobGuard SetInformationJobObject(KILL_ON_JOB_CLOSE) failed with Win32 error {err}"
+                )));
+            }
+
+            Ok(Self {
+                job_handle: SendHandle(handle),
+                disarmed: AtomicBool::new(false),
+            })
+        }
+
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                managed_pgids: Mutex::new(Vec::new()),
+                disarmed: AtomicBool::new(false),
+            })
+        }
+    }
+
+    /// Configure a `tokio::process::Command` for spawning a primary core capable of surviving
+    /// intentional zero-downtime handoff.
+    pub fn configure_tokio_command(cmd: &mut tokio::process::Command) {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: Only async-signal-safe `setpgid(0, 0)` is called in `pre_exec`.
+            // Intentionally omits Linux `PR_SET_PDEATHSIG(SIGKILL)` so intentional zero-downtime
+            // shell swaps do not kill the live proxy core when the old shell exits.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    /// Ensure the guard is armed (`KILL_ON_JOB_CLOSE` active on Windows, cleanup active on Unix).
+    pub fn rearm_kill_on_close(&self) -> CatResult<()> {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::GetLastError;
+            use windows_sys::Win32::System::JobObjects::{
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectExtendedLimitInformation, SetInformationJobObject,
+            };
+
+            if self.job_handle.0.is_null() {
+                return Err(CatError::Process("CoreJobGuard handle is closed".into()));
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    self.job_handle.0,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(CatError::Process(format!(
+                    "CoreJobGuard rearm SetInformationJobObject failed (win32_err={err})"
+                )));
+            }
+            self.disarmed.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        {
+            self.disarmed.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Disarm automatic termination on guard drop / shell exit for an intentional zero-downtime
+    /// core handoff.
+    pub fn disarm_kill_on_close(&self) -> CatResult<()> {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::GetLastError;
+            use windows_sys::Win32::System::JobObjects::{
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            };
+
+            if self.job_handle.0.is_null() {
+                self.disarmed.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            let info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                SetInformationJobObject(
+                    self.job_handle.0,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(CatError::Process(format!(
+                    "CoreJobGuard disarm SetInformationJobObject failed (win32_err={err})"
+                )));
+            }
+            self.disarmed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        {
+            self.disarmed.store(true, Ordering::SeqCst);
+            if let Ok(mut guard) = self.managed_pgids.lock() {
+                guard.clear();
+            }
+            Ok(())
+        }
+    }
+
+    /// Returns `true` if `disarm_kill_on_close()` has been called for a zero-downtime handoff.
+    pub fn is_disarmed(&self) -> bool {
+        self.disarmed.load(Ordering::Acquire)
+    }
+
+    /// Assign a newly spawned `tokio::process::Child` to this guard (killing it on Windows if
+    /// Job assignment fails so no orphan can escape).
+    pub fn assign_tokio_child(&self, child: &mut tokio::process::Child) -> CatResult<()> {
+        let _ = self.rearm_kill_on_close();
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+            use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+            let Some(raw) = child.raw_handle() else {
+                return Err(CatError::Process(
+                    "cannot assign tokio child to CoreJobGuard: child already exited".into(),
+                ));
+            };
+            let raw_proc: HANDLE = raw;
+            // SAFETY: `job_handle` and `raw_proc` are valid handles while `child` has not exited.
+            let ok = unsafe { AssignProcessToJobObject(self.job_handle.0, raw_proc) };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                let _ = child.start_kill();
+                return Err(CatError::Process(format!(
+                    "CoreJobGuard AssignProcessToJobObject(tokio) failed (win32_err={err}); child terminated"
+                )));
+            }
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        {
+            if let Some(pid) = child.id() {
+                if let Ok(mut guard) = self.managed_pgids.lock() {
+                    let pgid = pid as i32;
+                    guard.retain(|&existing| existing == pgid || is_unix_pgid_alive(existing));
+                    if !guard.contains(&pgid) {
+                        guard.push(pgid);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Adopt an already-running core PID into this armed `CoreJobGuard` WITHOUT terminating it if
+    /// Job assignment is rejected by an outer host restriction (the caller keeps explicit shutdown
+    /// responsibility via `AdoptedLocal`).
+    pub fn adopt_pid(&self, pid: u32) -> CatResult<()> {
+        if pid == 0 {
+            return Err(CatError::Validation("cannot adopt PID 0".into()));
+        }
+        let _ = self.rearm_kill_on_close();
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+            use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+            };
+
+            let proc_handle =
+                unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+            if proc_handle.is_null() {
+                let err = unsafe { GetLastError() };
+                return Err(CatError::Process(format!(
+                    "CoreJobGuard OpenProcess(pid={pid}) failed (win32_err={err})"
+                )));
+            }
+            let ok = unsafe { AssignProcessToJobObject(self.job_handle.0, proc_handle) };
+            let err = if ok == 0 {
+                unsafe { GetLastError() }
+            } else {
+                0
+            };
+            unsafe {
+                let _ = CloseHandle(proc_handle);
+            }
+            if ok == 0 {
+                return Err(CatError::Process(format!(
+                    "CoreJobGuard AssignProcessToJobObject(adopt pid={pid}) failed (win32_err={err})"
+                )));
+            }
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        {
+            let pgid = pid as i32;
+            if let Ok(mut guard) = self.managed_pgids.lock() {
+                guard.retain(|&existing| existing == pgid || is_unix_pgid_alive(existing));
+                if !guard.contains(&pgid) {
+                    guard.push(pgid);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Unregister an exited PID from Unix tracking.
+    pub fn unregister_pid(&self, pid: u32) {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = pid;
+        }
+        #[cfg(unix)]
+        {
+            let pgid = pid as i32;
+            if pgid <= 0 {
+                return;
+            }
+            if let Ok(mut guard) = self.managed_pgids.lock() {
+                guard.retain(|&existing| existing != pgid && is_unix_pgid_alive(existing));
+            }
+        }
+    }
+
+    /// Explicitly terminate all processes owned by this guard unless disarmed for handoff.
+    pub fn terminate_all(&self) -> CatResult<()> {
+        if self.disarmed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::GetLastError;
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+            if self.job_handle.0.is_null() {
+                return Ok(());
+            }
+            let ok = unsafe { TerminateJobObject(self.job_handle.0, 1) };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(CatError::Process(format!(
+                    "CoreJobGuard TerminateJobObject failed with Win32 error {err}"
+                )));
+            }
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        {
+            let pgids: Vec<i32> = {
+                let mut guard = self.managed_pgids.lock().unwrap_or_else(|e| e.into_inner());
+                let raw = std::mem::take(&mut *guard);
+                raw.into_iter()
+                    .filter(|&pgid| is_unix_pgid_alive(pgid))
+                    .collect()
+            };
+            for &pgid in &pgids {
+                if pgid > 0 {
+                    unsafe {
+                        let _ = libc::kill(-pgid, libc::SIGTERM);
+                    }
+                }
+            }
+            if !pgids.is_empty() {
+                std::thread::sleep(Duration::from_millis(120));
+                for &pgid in &pgids {
+                    if pgid > 0 && is_unix_pgid_alive(pgid) {
+                        unsafe {
+                            let _ = libc::kill(-pgid, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+impl Drop for CoreJobGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            if !self.job_handle.0.is_null() {
+                // SAFETY: When `disarmed == true`, `KILL_ON_JOB_CLOSE` was cleared so closing the
+                // handle leaves the live core running uninterrupted; otherwise it enforces zero-orphan.
+                unsafe {
+                    let _ = CloseHandle(self.job_handle.0);
+                }
+                self.job_handle.0 = std::ptr::null_mut();
+            }
+        }
+        #[cfg(unix)]
+        {
+            let _ = self.terminate_all();
+        }
+    }
+}
+
+/// Terminate an adopted/detached local process by PID (with optional creation-timestamp identity
+/// check so OS PID reuse can never kill an unrelated process).
+pub fn terminate_verified_local_process(pid: u32, expected_start_time_unix: Option<u64>) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    if let Some(exp_ts) = expected_start_time_unix {
+        let Some(actual_ts) = crate::platform::get_process_start_time_unix(pid) else {
+            return false;
+        };
+        if actual_ts.abs_diff(exp_ts) > 2 {
+            return false;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let ok = unsafe { TerminateProcess(handle, 0) } != 0;
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        ok
+    }
+    #[cfg(unix)]
+    {
+        let pgid = pid as i32;
+        if pgid <= 1 {
+            return false;
+        }
+        let rc = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+        if rc != 0 {
+            let _ = unsafe { libc::kill(pgid, libc::SIGTERM) };
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        if is_unix_pgid_alive(pgid) {
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+                let _ = libc::kill(pgid, libc::SIGKILL);
+            }
+        }
+        true
+    }
+}
+
 /// Probe whether a Unix process group (`-pgid`) still has at least one live member.
 /// Returns `false` when `kill(-pgid, 0)` fails with `ESRCH` (no such process group).
 #[cfg(unix)]
@@ -3770,5 +4220,55 @@ mod tests {
 
         guard.release();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn core_job_guard_disarm_survives_drop_and_re_adopt_enforces_zero_orphan() {
+        let guard1 = CoreJobGuard::new().expect("create guard1");
+
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("cmd.exe");
+            c.args(["/c", "ping -n 15 127.0.0.1 >nul"]);
+            c
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("sleep");
+            c.arg("15");
+            c
+        };
+
+        CoreJobGuard::configure_tokio_command(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn test child");
+        let pid = child.id().expect("child pid");
+        guard1.assign_tokio_child(&mut child).expect("assign guard1");
+
+        // 1. Disarm guard1 and drop it: child MUST survive uninterrupted.
+        guard1.disarm_kill_on_close().expect("disarm guard1");
+        assert!(guard1.is_disarmed());
+        drop(guard1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            matches!(child.try_wait(), Ok(None)),
+            "child pid={pid} must remain alive after disarmed CoreJobGuard drops"
+        );
+
+        // 2. Adopt the still-running child into a brand-new armed CoreJobGuard.
+        let guard2 = CoreJobGuard::new().expect("create guard2");
+        guard2.adopt_pid(pid).expect("adopt pid into guard2");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            matches!(child.try_wait(), Ok(None)),
+            "child pid={pid} must remain alive after re-adoption into guard2"
+        );
+
+        // 3. Drop armed guard2: child MUST be deterministically terminated (0 orphans).
+        drop(guard2);
+        let reaped = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        assert!(
+            reaped.is_ok(),
+            "child pid={pid} must exit promptly once armed adopted CoreJobGuard drops"
+        );
     }
 }

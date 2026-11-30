@@ -39,6 +39,18 @@ pub const AUTH_TOKEN_HEX_LEN: usize = 64;
 /// Expected length of a 16-byte lowercase hexadecimal result nonce.
 pub const RESULT_NONCE_HEX_LEN: usize = 32;
 
+/// Expected length of a 32-byte lowercase hexadecimal one-time handoff token.
+pub const HANDOFF_TOKEN_HEX_LEN: usize = 64;
+
+/// Minimum allowed zero-downtime handoff grace window (seconds).
+pub const MIN_HANDOFF_GRACE_SECS: u64 = 5;
+
+/// Maximum allowed zero-downtime handoff grace window (seconds).
+pub const MAX_HANDOFF_GRACE_SECS: u64 = 60;
+
+/// Default zero-downtime handoff grace window (seconds).
+pub const DEFAULT_HANDOFF_GRACE_SECS: u64 = 30;
+
 /// Service crate version compiled into the binary.
 pub const SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -119,6 +131,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_handoff_grace_secs() -> u64 {
+    DEFAULT_HANDOFF_GRACE_SECS
+}
+
 /// Flat JSON-line RPC request envelope (`auth_token` + tagged command).
 ///
 /// Deserialization accepts either `"action"` or `"op"` as the command tag so both
@@ -195,6 +211,22 @@ pub enum HelperRpcCommand {
         #[serde(default)]
         expected_working_dir: Option<String>,
     },
+    PrepareHandoff {
+        #[serde(default)]
+        expected_pid: Option<u32>,
+        #[serde(default)]
+        expected_working_dir: Option<String>,
+        #[serde(default = "default_handoff_grace_secs")]
+        grace_secs: u64,
+    },
+    ClaimHandoff {
+        handoff_token: String,
+        next_controller_secret: String,
+        #[serde(default)]
+        expected_working_dir: Option<String>,
+        #[serde(default = "default_true")]
+        watch_owner_pid: bool,
+    },
     Status,
     GetStderrTail,
 }
@@ -235,6 +267,10 @@ pub struct HelperRpcResponse {
     pub stopped_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stderr_tail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_expires_in_secs: Option<u64>,
 }
 
 impl HelperRpcResponse {
@@ -564,5 +600,53 @@ mod tests {
             quote_win32_arg(r#"foo \"bar\""#),
             r#""foo \\\"bar\\\"""#
         );
+    }
+
+    #[test]
+    fn handoff_rpc_commands_and_response_roundtrip() {
+        let tok = generate_random_hex(32).expect("csprng");
+        let handoff_tok = generate_random_hex(32).expect("handoff token");
+
+        let prep_raw = format!(
+            r#"{{"auth_token":"{tok}","op":"prepare_handoff","expected_pid":9001,"expected_working_dir":"C:\\CatCloudTest"}}"#
+        );
+        let prep_parsed: HelperRpcRequest =
+            serde_json::from_str(&prep_raw).expect("prepare_handoff");
+        assert_eq!(
+            prep_parsed.command,
+            HelperRpcCommand::PrepareHandoff {
+                expected_pid: Some(9001),
+                expected_working_dir: Some(r"C:\CatCloudTest".to_string()),
+                grace_secs: DEFAULT_HANDOFF_GRACE_SECS,
+            }
+        );
+
+        let claim = HelperRpcRequest {
+            auth_token: tok,
+            command: HelperRpcCommand::ClaimHandoff {
+                handoff_token: handoff_tok.clone(),
+                next_controller_secret: "next-secret-123".to_string(),
+                expected_working_dir: Some(r"C:\CatCloudTest".to_string()),
+                watch_owner_pid: true,
+            },
+        };
+        let wire = serde_json::to_string(&claim).expect("serialize claim");
+        assert!(wire.contains(r#""action":"claim_handoff""#));
+        let claim_back: HelperRpcRequest = serde_json::from_str(&wire).expect("deser claim");
+        assert_eq!(claim_back, claim);
+
+        let resp = HelperRpcResponse {
+            ok: true,
+            running: true,
+            pid: Some(9001),
+            handoff_token: Some(handoff_tok.clone()),
+            handoff_expires_in_secs: Some(30),
+            ..HelperRpcResponse::default()
+        };
+        let resp_wire = serde_json::to_string(&resp).expect("serialize handoff resp");
+        let resp_back: HelperRpcResponse =
+            serde_json::from_str(&resp_wire).expect("deser handoff resp");
+        assert_eq!(resp_back.handoff_token.as_deref(), Some(handoff_tok.as_str()));
+        assert_eq!(resp_back.handoff_expires_in_secs, Some(30));
     }
 }

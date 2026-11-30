@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.2.0] - 2026-11-30
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.2.0-windows-x64-setup.exe`（安装版）或 `CatCloud-0.2.0-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.2.0-windows-arm64-setup.exe` 或 `CatCloud-0.2.0-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.2.0-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.2.0-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 全模式 0ms 断流无感热切升级（后台服务 + 桌面直启双覆盖）
+- **后台提权服务模式零断流交接认领（`CatCloudHelperService`）**：
+  - 新增受认证与同用户 SID 保护的 `PrepareHandoff` / `ClaimHandoff` RPC；旧桌面退出前向后台服务申请 30 秒交接宽限窗与一次性 64 位高熵交接令牌，替换即时退出看门狗。
+  - 新版桌面原地换壳启动后立即凭一次性令牌认领正在运行的 `mihomo` 核心，在连接零中断前提下原子轮换过滤代理控制口密钥并重绑新桌面看门狗；若超时无人认领则自动停核防孤儿，兼容旧版服务时自动平滑回落常规热切。
+- **未装后台服务的桌面直启模式零断流交接认领**：
+  - 主代理核心独立接入支持安全撤防与重纳管的 `CoreJobGuard`（Windows 动态清除 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 后退出旧壳，新壳验证 PID、启动时间与控制面 `/version` 后重新纳管进新 `CoreJobGuard`；Unix 独立进程组无损交接）。
+  - 换壳退出期间跳过关闭核心、卸载虚拟网卡与清除系统代理；支持连续多次零断流热切，同时在平时正常退出或意外崩溃时保持 100% 零孤儿进程清理。
+- **便携换壳器智能跳过未变更内核文件**：
+  - 便携更新替换阶段对非主壳文件逐一核对磁盘 SHA-256，若与暂存文件完全一致（如未升级版本的 `mihomo.exe`、GeoData 等）直接跳过覆写，避免触发正在运行内核的文件占用锁；当更新包确实升级了 `mihomo` 二进制时自动回落优雅停核换核流程。
+
+### 开发者本地构建产物一键无感热切
+- **新增 `catcloud update hotswap` CLI 子命令**：支持通过 `--from <目录或便携.zip>` 直接暂存本地构建产物（自动忽略 `data/`、`*.sqlite*`、`portable.flag` 等用户数据并防符号链接与降级），默认支持同版本号开发迭代热切（`--allow-same-version`）与 `--silent` 静默换壳，实时返回 `zero_downtime` 与 `handoff_mode`（`service` / `local` / `restart`）状态回执。
+
 ## [0.1.9] - 2026-11-30
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

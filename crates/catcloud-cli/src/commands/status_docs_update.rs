@@ -355,9 +355,16 @@ pub(super) async fn handle_update(paths: &AppPaths, as_json: bool, action: Updat
             );
             match outcome {
                 ConfigReloadWaitOutcome::Ack(ack) if ack.applied && !ack.rejected => {
+                    let (zero_downtime, handoff_mode) = match ack.level.as_deref() {
+                        Some("portable_zero_downtime_handoff_service") => (true, "service"),
+                        Some("portable_zero_downtime_handoff_local") => (true, "local"),
+                        _ => (false, "restart"),
+                    };
                     let out = json!({
                         "ok": true,
                         "applied": true,
+                        "zero_downtime": zero_downtime,
+                        "handoff_mode": handoff_mode,
                         "target_version": pending.target_version,
                         "silent": silent,
                         "ack": ack,
@@ -366,8 +373,8 @@ pub(super) async fn handle_update(paths: &AppPaths, as_json: bool, action: Updat
                         as_json,
                         &out,
                         &format!(
-                            "Desktop accepted portable self-update to v{} (silent={}); swapping in place.",
-                            pending.target_version, silent
+                            "Desktop accepted portable self-update to v{} (zero_downtime={}, handoff_mode={}, silent={}); swapping in place.",
+                            pending.target_version, zero_downtime, handoff_mode, silent
                         ),
                     )
                 }
@@ -416,6 +423,141 @@ pub(super) async fn handle_update(paths: &AppPaths, as_json: bool, action: Updat
                         "status": "timed_out",
                         "req_id": req_id,
                         "target_version": pending.target_version,
+                        "error": msg,
+                    });
+                    if as_json {
+                        emit_output(true, &out, "")?;
+                        return Err(AlreadyEmittedJsonError(msg).into());
+                    }
+                    anyhow::bail!(msg);
+                }
+            }
+        }
+
+        UpdateCommand::Hotswap {
+            from,
+            target_version,
+            from_version,
+            allow_same_version,
+            silent,
+            stage_only,
+            timeout_secs,
+        } => {
+            let effective_from = from_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(env!("CARGO_PKG_VERSION"));
+            let staged = catcloud_core::updater::stage_local_portable_source(
+                &from,
+                effective_from,
+                target_version.as_deref(),
+                &paths.staging_dir,
+                allow_same_version,
+            )?;
+
+            if stage_only {
+                let out = json!({
+                    "ok": true,
+                    "staged": staged,
+                    "applied": false,
+                    "stage_only": true,
+                });
+                return emit_output(
+                    as_json,
+                    &out,
+                    &format!(
+                        "Staged local developer build v{} ({} files, allow_same_version={}). Run `catcloud update apply --silent` to swap.",
+                        staged.target_version,
+                        staged.files.len(),
+                        staged.allow_same_version
+                    ),
+                );
+            }
+
+            let wait_dur = Duration::from_secs(timeout_secs.clamp(2, 60));
+            let outcome = signal_portable_self_update_and_wait_outcome(
+                &paths.root_data_dir,
+                silent,
+                wait_dur,
+            );
+            match outcome {
+                ConfigReloadWaitOutcome::Ack(ack) if ack.applied && !ack.rejected => {
+                    let (zero_downtime, handoff_mode) = match ack.level.as_deref() {
+                        Some("portable_zero_downtime_handoff_service") => (true, "service"),
+                        Some("portable_zero_downtime_handoff_local") => (true, "local"),
+                        _ => (false, "restart"),
+                    };
+                    let out = json!({
+                        "ok": true,
+                        "applied": true,
+                        "zero_downtime": zero_downtime,
+                        "handoff_mode": handoff_mode,
+                        "target_version": staged.target_version,
+                        "files_staged": staged.files.len(),
+                        "silent": silent,
+                        "ack": ack,
+                    });
+                    emit_output(
+                        as_json,
+                        &out,
+                        &format!(
+                            "Hot-swapped local build v{} ({} files, zero_downtime={}, handoff_mode={}, silent={}).",
+                            staged.target_version,
+                            staged.files.len(),
+                            zero_downtime,
+                            handoff_mode,
+                            silent
+                        ),
+                    )
+                }
+                ConfigReloadWaitOutcome::Ack(ack) => {
+                    let reason = ack
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "desktop rejected local hot-swap".to_string());
+                    let out = json!({
+                        "ok": false,
+                        "applied": false,
+                        "rejected": true,
+                        "target_version": staged.target_version,
+                        "error": reason,
+                        "ack": ack,
+                    });
+                    if as_json {
+                        emit_output(true, &out, "")?;
+                        return Err(AlreadyEmittedJsonError(reason).into());
+                    }
+                    anyhow::bail!("local hot-swap rejected by desktop: {reason}");
+                }
+                ConfigReloadWaitOutcome::NotRunning => {
+                    let out = json!({
+                        "ok": true,
+                        "applied": false,
+                        "status": "not_running",
+                        "target_version": staged.target_version,
+                        "files_staged": staged.files.len(),
+                    });
+                    emit_output(
+                        as_json,
+                        &out,
+                        &format!(
+                            "Staged local build v{} ({} files), but no running desktop instance detected; launch with --apply-staged-update to apply.",
+                            staged.target_version,
+                            staged.files.len()
+                        ),
+                    )
+                }
+                ConfigReloadWaitOutcome::TimedOut { req_id } => {
+                    let msg = format!(
+                        "timed out waiting for desktop hot-swap handoff ack (req_id={req_id})"
+                    );
+                    let out = json!({
+                        "ok": false,
+                        "applied": false,
+                        "status": "timed_out",
+                        "req_id": req_id,
+                        "target_version": staged.target_version,
                         "error": msg,
                     });
                     if as_json {

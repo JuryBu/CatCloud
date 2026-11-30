@@ -375,6 +375,71 @@ async fn dispatch_rpc_command(
                 ..HelperRpcResponse::default()
             }
         }
+        HelperRpcCommand::PrepareHandoff {
+            expected_pid,
+            expected_working_dir,
+            grace_secs,
+        } => {
+            let input = crate::runtime::PrepareHandoffInput {
+                expected_pid,
+                expected_working_dir,
+                grace_secs,
+            };
+            match ctx.runtime.prepare_handoff(input).await {
+                Ok((snap, handoff_token, expires_in)) => HelperRpcResponse {
+                    ok: true,
+                    service_version: Some(SERVICE_VERSION.to_string()),
+                    protocol_version: Some(HELPER_PROTOCOL_VERSION),
+                    service_sha256: Some(ctx.service_sha256.clone()),
+                    mihomo_version: Some(ctx.mihomo_version.clone()),
+                    mihomo_sha256: Some(ctx.mihomo_sha256.clone()),
+                    running: snap.running,
+                    pid: snap.pid,
+                    process_start_time_unix: snap.process_start_time_unix,
+                    working_dir: snap.working_dir,
+                    config_path: snap.config_path,
+                    controller_port: snap.controller_port,
+                    started_at: snap.started_at,
+                    handoff_token: Some(handoff_token),
+                    handoff_expires_in_secs: Some(expires_in),
+                    ..HelperRpcResponse::default()
+                },
+                Err(err) => HelperRpcResponse::err(err.code, err.message),
+            }
+        }
+        HelperRpcCommand::ClaimHandoff {
+            handoff_token,
+            next_controller_secret,
+            expected_working_dir,
+            watch_owner_pid,
+        } => {
+            let input = crate::runtime::ClaimHandoffInput {
+                handoff_token,
+                next_controller_secret,
+                expected_working_dir,
+                watch_owner_pid,
+                client_pid,
+            };
+            match ctx.runtime.claim_handoff(input).await {
+                Ok(snap) => HelperRpcResponse {
+                    ok: true,
+                    service_version: Some(SERVICE_VERSION.to_string()),
+                    protocol_version: Some(HELPER_PROTOCOL_VERSION),
+                    service_sha256: Some(ctx.service_sha256.clone()),
+                    mihomo_version: Some(ctx.mihomo_version.clone()),
+                    mihomo_sha256: Some(ctx.mihomo_sha256.clone()),
+                    running: snap.running,
+                    pid: snap.pid,
+                    process_start_time_unix: snap.process_start_time_unix,
+                    working_dir: snap.working_dir,
+                    config_path: snap.config_path,
+                    controller_port: snap.controller_port,
+                    started_at: snap.started_at,
+                    ..HelperRpcResponse::default()
+                },
+                Err(err) => HelperRpcResponse::err(err.code, err.message),
+            }
+        }
         HelperRpcCommand::Status => {
             let snap = ctx.runtime.status().await;
             HelperRpcResponse {

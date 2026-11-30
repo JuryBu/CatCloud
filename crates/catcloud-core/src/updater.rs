@@ -1132,6 +1132,10 @@ pub struct PendingUpdateMetadata {
     pub platform_key: Option<String>,
     #[serde(default)]
     pub package_size_bytes: u64,
+    /// When `true`, explicitly permits applying an update whose `target_version == current_version`
+    /// (used for local developer hot-swap builds while still blocking downgrades).
+    #[serde(default)]
+    pub allow_same_version: bool,
 }
 
 /// Result of safely removing a `.update_staging` directory and reclaiming its disk space.
@@ -1159,6 +1163,8 @@ pub struct PortableApplyOutcome {
     pub from_version: String,
     pub to_version: String,
     pub files_updated: usize,
+    #[serde(default)]
+    pub files_skipped_unchanged: usize,
     pub needs_post_update_cleanup_relaunch: bool,
     pub relaunch_args: Vec<String>,
     pub old_exe_backup_path: Option<PathBuf>,
@@ -1171,6 +1177,7 @@ impl PortableApplyOutcome {
             from_version: String::new(),
             to_version: String::new(),
             files_updated: 0,
+            files_skipped_unchanged: 0,
             needs_post_update_cleanup_relaunch: false,
             relaunch_args: Vec::new(),
             old_exe_backup_path: None,
@@ -1495,6 +1502,7 @@ pub fn stage_verified_archive_with_meta(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
         package_size_bytes: zip_bytes.len() as u64,
+        allow_same_version: false,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&metadata)?;
     AppPaths::atomic_write(&staging_dir.join(PENDING_APPLY_MANIFEST), &manifest_bytes)?;
@@ -1672,6 +1680,7 @@ pub(crate) fn stage_verified_installer_file_with_cap(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
         package_size_bytes: size_bytes,
+        allow_same_version: false,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&metadata)?;
     AppPaths::atomic_write(&staging_dir.join(PENDING_APPLY_MANIFEST), &manifest_bytes)?;
@@ -2171,14 +2180,28 @@ fn apply_staged_portable_update_internal(
     }
 
     // Pre-flight step 1: enforce anti-downgrade before touching any payload or app file.
-    match is_newer_version(&parsed_pending.target_version, current_version) {
+    // Developer local hot-swap packages with `allow_same_version = true` permit `target == current`
+    // while strictly blocking downgrades (`target < current`).
+    let version_allowed = if parsed_pending.allow_same_version {
+        match (
+            parse_semver(&parsed_pending.target_version),
+            parse_semver(current_version),
+        ) {
+            (Ok(target), Ok(cur)) => Ok(target >= cur),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        }
+    } else {
+        is_newer_version(&parsed_pending.target_version, current_version)
+    };
+    match version_allowed {
         Ok(true) => {}
         Ok(false) => {
             tracing::info!(
                 current_version = %current_version,
                 staged_version = %parsed_pending.target_version,
+                allow_same_version = parsed_pending.allow_same_version,
                 staging_dir = %staging_dir.display(),
-                "staged portable update is not newer than current version; cleaning up stale staging dir"
+                "staged portable update is not eligible for current version; cleaning up stale staging dir"
             );
             let _ = purge_staged_update(staging_dir);
             return Ok(PortableApplyOutcome::no_pending());
@@ -2252,6 +2275,7 @@ fn apply_staged_portable_update_internal(
     let mut created_dirs: Vec<PathBuf> = Vec::new();
     let mut swapped_live_exe: Option<(PathBuf, PathBuf)> = None; // (live_dst, backup_old_path)
     let mut updated_count: usize = 0;
+    let mut skipped_unchanged_count: usize = 0;
 
     let apply_result: CatResult<()> = (|| {
         for entry in &applicable {
@@ -2305,6 +2329,16 @@ fn apply_staged_portable_update_internal(
 
             let existed_before = dst.is_file();
             if existed_before {
+                // Zero-downtime core preservation: skip overwriting any non-shell file whose
+                // on-disk SHA-256 already matches the staged payload byte-for-byte (e.g. an
+                // unchanged live `mihomo.exe`, `catcloud-service.exe`, or GeoData database).
+                if let Ok(existing_sha) = compute_file_sha256_hex(&dst) {
+                    if existing_sha.eq_ignore_ascii_case(&entry.sha256) {
+                        skipped_unchanged_count += 1;
+                        continue;
+                    }
+                }
+
                 let bak = backup_dir.join(&rel_path);
                 if let Some(bp) = bak.parent() {
                     std::fs::create_dir_all(bp)?;
@@ -2407,10 +2441,299 @@ fn apply_staged_portable_update_internal(
         from_version: pending.from_version,
         to_version: pending.target_version,
         files_updated: updated_count,
+        files_skipped_unchanged: skipped_unchanged_count,
         needs_post_update_cleanup_relaunch: needs_relaunch,
         relaunch_args,
         old_exe_backup_path,
     })
+}
+
+/// Check whether a verified staged portable update would actually overwrite `target_file` inside
+/// `app_root` with different content.
+///
+/// Returns `false` when:
+/// - `target_file` resides outside `app_root`, OR
+/// - the staged update does not contain that relative path, OR
+/// - the staged file's SHA-256 matches the existing on-disk `target_file` byte-for-byte.
+///
+/// When this returns `false` for the active `mihomo` binary, the running core process does NOT
+/// need to stop during a portable update and can perform a 0 ms zero-downtime handoff.
+pub fn staged_update_changes_file(
+    pending: &PendingUpdateMetadata,
+    app_root: &Path,
+    target_file: &Path,
+) -> bool {
+    let canonical_root = std::fs::canonicalize(app_root).unwrap_or_else(|_| app_root.to_path_buf());
+    let canonical_target =
+        std::fs::canonicalize(target_file).unwrap_or_else(|_| target_file.to_path_buf());
+    let Ok(rel) = canonical_target.strip_prefix(&canonical_root) else {
+        return false;
+    };
+    let rel_posix = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if rel_posix.is_empty() {
+        return false;
+    }
+
+    let matched = pending.files.iter().find(|entry| {
+        #[cfg(target_os = "windows")]
+        {
+            entry.rel_path.eq_ignore_ascii_case(&rel_posix)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            entry.rel_path == rel_posix
+        }
+    });
+    let Some(entry) = matched else {
+        return false;
+    };
+    if !canonical_target.is_file() {
+        return true;
+    }
+    match compute_file_sha256_hex(&canonical_target) {
+        Ok(existing_sha) => !existing_sha.eq_ignore_ascii_case(&entry.sha256),
+        Err(_) => true,
+    }
+}
+
+/// Stage a local developer portable build (either a local `.zip` archive or a local build
+/// directory containing updated binaries/resources) into `staging_dir` for zero-downtime in-place
+/// hot-swap testing without requiring GitHub Releases.
+///
+/// Enforces:
+/// - Anti-symlink / anti-reparse-point traversal
+/// - Preserved user-data filtering (`data/`, `config.json`, `*.sqlite*`, `portable.flag`, etc.)
+/// - Hard caps (`MAX_ZIP_ENTRIES`, `MAX_UNCOMPRESSED_BYTES`)
+/// - Anti-downgrade guard (`target >= from` when `allow_same_version`, else `target > from`)
+pub fn stage_local_portable_source(
+    source_path: &Path,
+    from_version: &str,
+    target_version: Option<&str>,
+    staging_dir: &Path,
+    allow_same_version: bool,
+) -> CatResult<PendingUpdateMetadata> {
+    validate_staging_dir_guard(staging_dir)?;
+
+    let src_meta = std::fs::symlink_metadata(source_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CatError::NotFound(format!(
+                "local hot-swap source not found: {}",
+                source_path.display()
+            ))
+        } else {
+            CatError::Io(e)
+        }
+    })?;
+    if is_symlink_or_reparse(&src_meta) {
+        return Err(CatError::Security(format!(
+            "symlink blocked for local hot-swap source: {}",
+            source_path.display()
+        )));
+    }
+
+    let canonical_src =
+        std::fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
+    if let Ok(canonical_staging) = std::fs::canonicalize(staging_dir) {
+        if canonical_src.starts_with(&canonical_staging) {
+            return Err(CatError::Validation(
+                "local hot-swap source must not reside inside staging_dir".into(),
+            ));
+        }
+    }
+
+    purge_staged_update(staging_dir)?;
+    let payload_dir = staging_dir.join(STAGING_PAYLOAD_DIR);
+    std::fs::create_dir_all(&payload_dir)?;
+
+    let (staged_files, archive_sha256, package_size_bytes) = if src_meta.is_file() {
+        let meta_len = src_meta.len();
+        if meta_len > MAX_ZIP_BYTES as u64 {
+            let _ = purge_staged_update(staging_dir);
+            return Err(CatError::Security(format!(
+                "local ZIP exceeds compressed size cap ({meta_len} > {MAX_ZIP_BYTES})"
+            )));
+        }
+        let zip_bytes = std::fs::read(&canonical_src)?;
+        let archive_sha = hex::encode(Sha256::digest(&zip_bytes));
+        let extracted = match extract_and_validate_zip(&zip_bytes, &payload_dir) {
+            Ok(ex) => ex,
+            Err(err) => {
+                let _ = purge_staged_update(staging_dir);
+                return Err(err);
+            }
+        };
+        let mut files = Vec::new();
+        for rel in extracted.rel_files {
+            if is_preserved_relpath(&rel) {
+                let _ = std::fs::remove_file(payload_dir.join(rel_posix_to_path(&rel)));
+                continue;
+            }
+            let p = payload_dir.join(rel_posix_to_path(&rel));
+            let m = std::fs::metadata(&p)?;
+            let sha = compute_file_sha256_hex(&p)?;
+            files.push(StagedFileEntry {
+                rel_path: rel,
+                sha256: sha,
+                size_bytes: m.len(),
+            });
+        }
+        (files, archive_sha, zip_bytes.len() as u64)
+    } else if src_meta.is_dir() {
+        let mut files = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let mut stack = vec![canonical_src.clone()];
+        let mut overall_hasher = Sha256::new();
+
+        while let Some(dir) = stack.pop() {
+            for entry_res in std::fs::read_dir(&dir)? {
+                let entry = entry_res?;
+                let path = entry.path();
+                let meta = std::fs::symlink_metadata(&path)?;
+                if is_symlink_or_reparse(&meta) {
+                    continue;
+                }
+                let rel_os = path
+                    .strip_prefix(&canonical_src)
+                    .map_err(|_| CatError::Security("source traversal escaped root".into()))?;
+                let rel_posix = rel_os
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if rel_posix.is_empty() || is_preserved_relpath(&rel_posix) {
+                    continue;
+                }
+                if meta.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                if files.len() >= MAX_ZIP_ENTRIES {
+                    let _ = purge_staged_update(staging_dir);
+                    return Err(CatError::Security(format!(
+                        "local hot-swap directory exceeds entry limit ({MAX_ZIP_ENTRIES})"
+                    )));
+                }
+                let clean_rel = sanitize_and_validate_zip_path(&rel_posix)?;
+                let len = meta.len();
+                total_bytes = total_bytes
+                    .checked_add(len)
+                    .ok_or_else(|| CatError::Security("local payload size overflow".into()))?;
+                if total_bytes > MAX_UNCOMPRESSED_BYTES {
+                    let _ = purge_staged_update(staging_dir);
+                    return Err(CatError::Security(format!(
+                        "local hot-swap directory exceeds size cap ({total_bytes} > {MAX_UNCOMPRESSED_BYTES})"
+                    )));
+                }
+
+                let dst = payload_dir.join(rel_posix_to_path(&clean_rel));
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(&path, &dst)?;
+                let sha = compute_file_sha256_hex(&dst)?;
+                overall_hasher.update(clean_rel.as_bytes());
+                overall_hasher.update(b":");
+                overall_hasher.update(sha.as_bytes());
+                overall_hasher.update(b"\n");
+                files.push(StagedFileEntry {
+                    rel_path: clean_rel,
+                    sha256: sha,
+                    size_bytes: len,
+                });
+            }
+        }
+        files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let synth_sha = hex::encode(overall_hasher.finalize());
+        (files, synth_sha, total_bytes)
+    } else {
+        let _ = purge_staged_update(staging_dir);
+        return Err(CatError::Validation(format!(
+            "local hot-swap source must be a .zip file or directory: {}",
+            source_path.display()
+        )));
+    };
+
+    let mut staged_files = staged_files;
+    if staged_files.is_empty() {
+        let _ = purge_staged_update(staging_dir);
+        return Err(CatError::Validation(
+            "local hot-swap source contained no applicable program files".into(),
+        ));
+    }
+
+    // Infer target version from payload `version.json` if not explicitly specified.
+    let inferred_version = target_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let vj = payload_dir.join("version.json");
+            let raw = std::fs::read_to_string(vj).ok()?;
+            let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            val.get("version")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| from_version.trim().to_string());
+
+    let parsed_target = parse_semver(&inferred_version).inspect_err(|_| {
+        let _ = purge_staged_update(staging_dir);
+    })?;
+    let parsed_from = parse_semver(from_version).inspect_err(|_| {
+        let _ = purge_staged_update(staging_dir);
+    })?;
+    let eligible = if allow_same_version {
+        parsed_target >= parsed_from
+    } else {
+        parsed_target > parsed_from
+    };
+    if !eligible {
+        let _ = purge_staged_update(staging_dir);
+        return Err(CatError::Validation(format!(
+            "local hot-swap version {inferred_version} is not eligible over current version {from_version} (allow_same_version={allow_same_version})"
+        )));
+    }
+
+    if let Some(pos) = staged_files
+        .iter()
+        .position(|e| e.rel_path.eq_ignore_ascii_case("version.json"))
+    {
+        let marker = staged_files.remove(pos);
+        staged_files.push(marker);
+    }
+
+    let metadata = PendingUpdateMetadata {
+        from_version: from_version.trim().to_string(),
+        target_version: inferred_version,
+        archive_sha256,
+        staged_at: Utc::now().to_rfc3339(),
+        files: staged_files,
+        kind: StagedUpdateKind::PortableZip,
+        installer_rel_path: None,
+        release_notes: "Local developer hot-swap build".to_string(),
+        release_url: None,
+        platform_key: None,
+        package_size_bytes,
+        allow_same_version,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&metadata)?;
+    AppPaths::atomic_write(&staging_dir.join(PENDING_APPLY_MANIFEST), &manifest_bytes)?;
+    Ok(metadata)
 }
 
 fn paths_refer_to_same_target(a: &Path, b: &Path) -> bool {
@@ -3422,9 +3745,14 @@ mod tests {
         assert_eq!(std::fs::read(&local_override).unwrap(), b"LOCAL_RULES");
 
         // Normal application succeeds, moves old exe to `.old`, and requests `--post-update-cleanup`.
-        let outcome =
-            apply_staged_portable_update(&app_root, &exe_path, &staging_dir, &backup_dir)
-                .expect("clean portable update apply");
+        let outcome = apply_staged_portable_update_for_version(
+            &app_root,
+            &exe_path,
+            &staging_dir,
+            &backup_dir,
+            "0.1.0",
+        )
+        .expect("clean portable update apply");
         assert!(outcome.applied);
         assert_eq!(outcome.from_version, "0.1.0");
         assert_eq!(outcome.to_version, "0.2.0");
@@ -3479,7 +3807,13 @@ mod tests {
         )
         .unwrap();
 
-        let err = apply_staged_portable_update(&app_root, &exe_path, &staging_dir, &backup_dir);
+        let err = apply_staged_portable_update_for_version(
+            &app_root,
+            &exe_path,
+            &staging_dir,
+            &backup_dir,
+            "0.1.0",
+        );
         assert!(err.is_err());
         assert_eq!(std::fs::read(&exe_path).unwrap(), b"ORIGINAL_EXE");
         assert!(
@@ -5203,6 +5537,93 @@ mod tests {
             let _ = std::fs::remove_dir(&symlink_staging)
                 .or_else(|_| std::fs::remove_file(&symlink_staging));
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zero_downtime_updater_skips_unchanged_core_and_stages_local_dev_directory() {
+        let root = make_temp_dir("zdt-dev-hotswap");
+        let app_root = root.join("app");
+        let res_dir = app_root.join("resources");
+        let data_dir = app_root.join("data");
+        let staging_dir = data_dir.join(".update_staging");
+        let backup_dir = data_dir.join(".update_backup");
+        let src_dir = root.join("local_build");
+        std::fs::create_dir_all(&res_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(src_dir.join("resources")).unwrap();
+        std::fs::create_dir_all(src_dir.join("data")).unwrap();
+
+        let exe_path = app_root.join("CatCloud.exe");
+        let live_mihomo = res_dir.join("mihomo.exe");
+        let user_db = data_dir.join("catcloud.db");
+        std::fs::write(&exe_path, b"OLD_SHELL_V019").unwrap();
+        std::fs::write(&live_mihomo, b"UNCHANGED_MIHOMO_CORE_BYTES").unwrap();
+        std::fs::write(&user_db, b"PRECIOUS_USER_DATA").unwrap();
+
+        // Build directory carries a new shell, identical mihomo.exe, and a data/ file that must be ignored.
+        std::fs::write(src_dir.join("CatCloud.exe"), b"NEW_SHELL_V020_DEV").unwrap();
+        std::fs::write(
+            src_dir.join("resources").join("mihomo.exe"),
+            b"UNCHANGED_MIHOMO_CORE_BYTES",
+        )
+        .unwrap();
+        std::fs::write(src_dir.join("data").join("catcloud.db"), b"EVIL_OVERWRITE").unwrap();
+        std::fs::write(
+            src_dir.join("version.json"),
+            br#"{"version":"0.2.0"}"#,
+        )
+        .unwrap();
+
+        // 1. Downgrade must still be rejected even with allow_same_version=true.
+        let downgrade_err = stage_local_portable_source(
+            &src_dir,
+            "0.3.0",
+            Some("0.2.0"),
+            &staging_dir,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(downgrade_err, CatError::Validation(_)));
+
+        // 2. Same-version developer hot-swap must succeed and ignore `data/`.
+        let staged = stage_local_portable_source(&src_dir, "0.2.0", None, &staging_dir, true)
+            .expect("stage same-version local dev build");
+        assert_eq!(staged.target_version, "0.2.0");
+        assert!(staged.allow_same_version);
+        assert!(
+            !staged.files.iter().any(|f| f.rel_path.starts_with("data/")),
+            "user data files must never be staged"
+        );
+
+        // 3. `staged_update_changes_file` must report false for unchanged mihomo.exe and true for changed CatCloud.exe.
+        assert!(
+            !staged_update_changes_file(&staged, &app_root, &live_mihomo),
+            "identical SHA-256 mihomo.exe must not require core restart"
+        );
+        assert!(
+            staged_update_changes_file(&staged, &app_root, &exe_path),
+            "modified CatCloud.exe must be detected as changed"
+        );
+
+        // 4. Apply same-version update: unchanged mihomo.exe is skipped without rewriting; user DB untouched.
+        let outcome = apply_staged_portable_update_for_version(
+            &app_root,
+            &exe_path,
+            &staging_dir,
+            &backup_dir,
+            "0.2.0",
+        )
+        .expect("apply same-version portable update");
+        assert!(outcome.applied);
+        assert_eq!(outcome.files_skipped_unchanged, 1);
+        assert_eq!(std::fs::read(&exe_path).unwrap(), b"NEW_SHELL_V020_DEV");
+        assert_eq!(
+            std::fs::read(&live_mihomo).unwrap(),
+            b"UNCHANGED_MIHOMO_CORE_BYTES"
+        );
+        assert_eq!(std::fs::read(&user_db).unwrap(), b"PRECIOUS_USER_DATA");
 
         let _ = std::fs::remove_dir_all(&root);
     }

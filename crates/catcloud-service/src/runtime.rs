@@ -18,7 +18,10 @@
 use crate::pe_check::{
     ALLOWED_GEODATA_FILES, MAX_GEODATA_FILE_BYTES, validate_user_config_paths_syntax,
 };
-use crate::protocol::{compute_sha256_file, generate_random_hex, quote_win32_arg};
+use crate::protocol::{
+    HANDOFF_TOKEN_HEX_LEN, MAX_HANDOFF_GRACE_SECS, MIN_HANDOFF_GRACE_SECS, compute_sha256_file,
+    constant_time_token_eq, generate_random_hex, is_valid_hex_token, quote_win32_arg,
+};
 use crate::proxy::{
     FilteredProxyHandle, internal_patch_disable_tun, internal_put_reload_config,
 };
@@ -177,6 +180,28 @@ pub struct StopCoreInput {
     pub expected_working_dir: Option<String>,
 }
 
+/// Parameters required to arm a bounded zero-downtime core handoff window.
+pub struct PrepareHandoffInput {
+    pub expected_pid: Option<u32>,
+    pub expected_working_dir: Option<String>,
+    pub grace_secs: u64,
+}
+
+/// Parameters required for a newly launched desktop shell to claim a live core handoff.
+pub struct ClaimHandoffInput {
+    pub handoff_token: String,
+    pub next_controller_secret: String,
+    pub expected_working_dir: Option<String>,
+    pub watch_owner_pid: bool,
+    pub client_pid: u32,
+}
+
+struct PendingHandoffState {
+    token: String,
+    expires_at: std::time::Instant,
+    working_dir: String,
+}
+
 /// Snapshot of a running managed core reported to RPC callers.
 #[derive(Debug, Clone)]
 pub struct CoreStatusSnapshot {
@@ -219,6 +244,7 @@ struct RunningCoreInstance {
     proxy: FilteredProxyHandle,
     watchdog_cancel: Option<SendHandle>,
     watchdog_thread: Option<std::thread::JoinHandle<()>>,
+    pending_handoff: Option<PendingHandoffState>,
 }
 
 impl RunningCoreInstance {
@@ -502,6 +528,7 @@ impl CoreRuntimeManager {
             proxy,
             watchdog_cancel,
             watchdog_thread,
+            pending_handoff: None,
         };
         let snap = inst.snapshot();
 
@@ -729,6 +756,286 @@ impl CoreRuntimeManager {
         )
     }
 
+    /// Transition a live managed core into a bounded zero-downtime handoff window so the owner
+    /// desktop shell can exit, replace its executable on disk, and have the new shell reclaim the
+    /// exact same Mihomo process with zero traffic interruption.
+    ///
+    /// Security & orphan guarantees:
+    /// - Requires `expected_pid` / `expected_working_dir` match when supplied.
+    /// - Replaces the immediate owner-exit watchdog with a bounded `5..=60s` grace timer that
+    ///   automatically tears down TUN and kills the core if no authenticated replacement claims it.
+    /// - Issues a single-use 32-byte CSPRNG `handoff_token`.
+    pub async fn prepare_handoff(
+        self: &Arc<Self>,
+        input: PrepareHandoffInput,
+    ) -> Result<(CoreStatusSnapshot, String, u64), RuntimeError> {
+        let _op_guard = self.op_lock.lock().await;
+        let grace_secs = input
+            .grace_secs
+            .clamp(MIN_HANDOFF_GRACE_SECS, MAX_HANDOFF_GRACE_SECS);
+        let token = generate_random_hex(32)
+            .map_err(|e| RuntimeError::new("ERR:HANDOFF_FAILED", e))?;
+
+        let (managed_pid, working_dir, old_wd) = {
+            let mut guard = self.active.lock().await;
+            let Some(inst) = guard.as_mut() else {
+                return Err(RuntimeError::new(
+                    "ERR:NOT_RUNNING",
+                    "no managed core is currently running",
+                ));
+            };
+            if !inst.is_process_alive() {
+                let dead = guard.take();
+                drop(guard);
+                if let Some(d) = dead {
+                    teardown_instance(d, false).await;
+                }
+                return Err(RuntimeError::new(
+                    "ERR:NOT_RUNNING",
+                    "managed core process has already exited",
+                ));
+            }
+            if let Some(exp_pid) = input.expected_pid {
+                if inst.pid != exp_pid {
+                    return Err(RuntimeError::new(
+                        "ERR:NOT_RUNNING",
+                        format!(
+                            "running core pid {} does not match expected_pid {exp_pid}",
+                            inst.pid
+                        ),
+                    ));
+                }
+            }
+            if let Some(ref exp_dir) = input.expected_working_dir {
+                let exp_norm = verify_existing_path_no_reparse(Path::new(exp_dir))
+                    .unwrap_or_else(|_| strip_verbatim_prefix(Path::new(exp_dir)));
+                let cur_norm = strip_verbatim_prefix(Path::new(&inst.working_dir));
+                if !paths_equal_ci(&exp_norm, &cur_norm) {
+                    return Err(RuntimeError::new(
+                        "ERR:UNSAFE_CONFIG_PATH",
+                        "expected_working_dir does not match running core working_dir",
+                    ));
+                }
+            }
+            let prev_wd = (inst.watchdog_cancel.take(), inst.watchdog_thread.take());
+            (inst.pid, inst.working_dir.clone(), prev_wd)
+        };
+
+        // Join old owner watchdog cleanly outside `self.active` lock.
+        disarm_watchdog_pair(old_wd.0, old_wd.1).await;
+
+        let (grace_cancel, grace_thread) = spawn_handoff_timeout_watchdog(
+            Arc::clone(self),
+            managed_pid,
+            token.clone(),
+            grace_secs,
+            tokio::runtime::Handle::current(),
+        )
+        .map_err(|e| RuntimeError::new("ERR:HANDOFF_FAILED", e))?;
+
+        let expires_at = std::time::Instant::now() + Duration::from_secs(grace_secs);
+        let mut guard = self.active.lock().await;
+        let Some(inst) = guard.as_mut() else {
+            drop(guard);
+            disarm_watchdog_pair(Some(grace_cancel), Some(grace_thread)).await;
+            return Err(RuntimeError::new(
+                "ERR:NOT_RUNNING",
+                "managed core exited while preparing handoff",
+            ));
+        };
+        if inst.pid != managed_pid || !inst.is_process_alive() {
+            drop(guard);
+            disarm_watchdog_pair(Some(grace_cancel), Some(grace_thread)).await;
+            return Err(RuntimeError::new(
+                "ERR:NOT_RUNNING",
+                "managed core changed while preparing handoff",
+            ));
+        }
+
+        inst.watchdog_cancel = Some(grace_cancel);
+        inst.watchdog_thread = Some(grace_thread);
+        inst.pending_handoff = Some(PendingHandoffState {
+            token: token.clone(),
+            expires_at,
+            working_dir,
+        });
+        Ok((inst.snapshot(), token, grace_secs))
+    }
+
+    /// Claim an armed zero-downtime handoff from a newly launched desktop shell:
+    /// validates the single-use `handoff_token` in constant time, cancels the grace expiry timer,
+    /// atomically rotates the filtered HTTP/WS proxy bearer secret with zero dropped connections,
+    /// and arms a fresh owner-PID watchdog on the new shell.
+    pub async fn claim_handoff(
+        self: &Arc<Self>,
+        input: ClaimHandoffInput,
+    ) -> Result<CoreStatusSnapshot, RuntimeError> {
+        let _op_guard = self.op_lock.lock().await;
+
+        if !is_valid_hex_token(&input.handoff_token, HANDOFF_TOKEN_HEX_LEN) {
+            return Err(RuntimeError::new(
+                "ERR:UNAUTHORIZED",
+                "invalid handoff_token format",
+            ));
+        }
+        let next_secret = input.next_controller_secret.trim().to_string();
+        if next_secret.is_empty() || next_secret.chars().any(char::is_control) {
+            return Err(RuntimeError::new(
+                "ERR:BAD_REQUEST",
+                "next_controller_secret must be a non-empty string without control characters",
+            ));
+        }
+
+        let owner_handle_opt = if input.watch_owner_pid {
+            if input.client_pid == 0 {
+                return Err(RuntimeError::new(
+                    "ERR:HANDOFF_FAILED",
+                    "cannot arm owner watchdog with client PID 0",
+                ));
+            }
+            // SAFETY: Acquires SYNCHRONIZE-only wait handle on authenticated replacement client.
+            let raw_owner = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, input.client_pid) };
+            if raw_owner.is_null() {
+                let err = unsafe { GetLastError() };
+                return Err(RuntimeError::new(
+                    "ERR:HANDOFF_FAILED",
+                    format!(
+                        "failed to open replacement owner process pid={} (win32_err={err})",
+                        input.client_pid
+                    ),
+                ));
+            }
+            Some(SendHandle(raw_owner))
+        } else {
+            None
+        };
+
+        let (managed_pid, grace_wd) = {
+            let mut guard = self.active.lock().await;
+            let Some(inst) = guard.as_mut() else {
+                return Err(RuntimeError::new(
+                    "ERR:NOT_RUNNING",
+                    "no managed core is currently running",
+                ));
+            };
+            if !inst.is_process_alive() {
+                let dead = guard.take();
+                drop(guard);
+                if let Some(d) = dead {
+                    teardown_instance(d, false).await;
+                }
+                return Err(RuntimeError::new(
+                    "ERR:NOT_RUNNING",
+                    "managed core process has already exited",
+                ));
+            }
+            let Some(ref pending) = inst.pending_handoff else {
+                return Err(RuntimeError::new(
+                    "ERR:NO_PENDING_HANDOFF",
+                    "no active handoff window exists for the running core",
+                ));
+            };
+            if std::time::Instant::now() > pending.expires_at {
+                return Err(RuntimeError::new(
+                    "ERR:HANDOFF_EXPIRED",
+                    "handoff grace window has expired",
+                ));
+            }
+            if !constant_time_token_eq(&input.handoff_token, &pending.token) {
+                return Err(RuntimeError::new(
+                    "ERR:UNAUTHORIZED",
+                    "handoff_token mismatch",
+                ));
+            }
+            if let Some(ref exp_dir) = input.expected_working_dir {
+                let exp_norm = verify_existing_path_no_reparse(Path::new(exp_dir))
+                    .unwrap_or_else(|_| strip_verbatim_prefix(Path::new(exp_dir)));
+                let cur_norm = strip_verbatim_prefix(Path::new(&pending.working_dir));
+                if !paths_equal_ci(&exp_norm, &cur_norm) {
+                    return Err(RuntimeError::new(
+                        "ERR:UNSAFE_CONFIG_PATH",
+                        "expected_working_dir does not match pending handoff working_dir",
+                    ));
+                }
+            }
+
+            // Single-use consumption prevents token replay.
+            inst.pending_handoff = None;
+            let old_wd = (inst.watchdog_cancel.take(), inst.watchdog_thread.take());
+            (inst.pid, old_wd)
+        };
+
+        // Disarm grace timeout watchdog cleanly before installing the new owner watchdog.
+        disarm_watchdog_pair(grace_wd.0, grace_wd.1).await;
+
+        let new_wd = if let Some(owner_handle) = owner_handle_opt {
+            let (cancel, thread) = spawn_owner_watchdog(
+                Arc::clone(self),
+                managed_pid,
+                owner_handle,
+                tokio::runtime::Handle::current(),
+            )
+            .map_err(|e| RuntimeError::new("ERR:HANDOFF_FAILED", e))?;
+            Some((cancel, thread))
+        } else {
+            None
+        };
+
+        let mut guard = self.active.lock().await;
+        let Some(inst) = guard.as_mut() else {
+            drop(guard);
+            if let Some((c, t)) = new_wd {
+                disarm_watchdog_pair(Some(c), Some(t)).await;
+            }
+            return Err(RuntimeError::new(
+                "ERR:NOT_RUNNING",
+                "managed core stopped during handoff claim",
+            ));
+        };
+        if inst.pid != managed_pid || !inst.is_process_alive() {
+            drop(guard);
+            if let Some((c, t)) = new_wd {
+                disarm_watchdog_pair(Some(c), Some(t)).await;
+            }
+            return Err(RuntimeError::new(
+                "ERR:NOT_RUNNING",
+                "managed core changed during handoff claim",
+            ));
+        }
+
+        inst.proxy.rotate_client_secret(next_secret).await;
+        if let Some((cancel, thread)) = new_wd {
+            inst.watchdog_cancel = Some(cancel);
+            inst.watchdog_thread = Some(thread);
+        }
+        Ok(inst.snapshot())
+    }
+
+    /// Invoked by the handoff grace timeout watchdog if no replacement shell claimed the core
+    /// before `grace_secs` elapsed. Matches both `expected_pid` and `expected_token` so a freshly
+    /// claimed core can never be torn down by a racing timer expiry.
+    async fn stop_core_if_handoff_expired(&self, expected_pid: u32, expected_token: String) {
+        let _op_guard = self.op_lock.lock().await;
+        let expired_inst = {
+            let mut guard = self.active.lock().await;
+            let should_stop = guard.as_ref().is_some_and(|inst| {
+                inst.pid == expected_pid
+                    && inst
+                        .pending_handoff
+                        .as_ref()
+                        .is_some_and(|h| constant_time_token_eq(&h.token, &expected_token))
+            });
+            if should_stop {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(inst) = expired_inst {
+            teardown_instance(inst, true).await;
+        }
+    }
+
     /// Invoked by the owner watchdog thread when the owner desktop process exits.
     async fn stop_core_from_watchdog(&self, expected_pid: u32) {
         let _ = self
@@ -779,22 +1086,31 @@ impl CoreRuntimeManager {
     }
 }
 
-async fn teardown_instance(mut inst: RunningCoreInstance, disable_tun_first: bool) {
-    // 1. Disarm watchdog first and keep `cancel_guard` open until the watchdog thread finishes.
-    let cancel_guard = inst.watchdog_cancel.take();
+async fn disarm_watchdog_pair(
+    cancel_guard: Option<SendHandle>,
+    thread: Option<std::thread::JoinHandle<()>>,
+) {
     if let Some(ref cancel) = cancel_guard {
         // SAFETY: Valid anonymous event handle kept alive across `join()`.
         unsafe {
             let _ = SetEvent(cancel.0);
         }
     }
-    if let Some(handle) = inst.watchdog_thread.take() {
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = handle.join();
-        })
-        .await;
+    if let Some(handle) = thread {
+        // Avoid joining our own thread if invoked directly from a watchdog callback.
+        if handle.thread().id() != std::thread::current().id() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
     }
     drop(cancel_guard);
+}
+
+async fn teardown_instance(mut inst: RunningCoreInstance, disable_tun_first: bool) {
+    // 1. Disarm watchdog first and keep `cancel_guard` open until the watchdog thread finishes.
+    disarm_watchdog_pair(inst.watchdog_cancel.take(), inst.watchdog_thread.take()).await;
 
     // 2. Gracefully disable TUN first if requested and the core is still alive
     //    (tightened total budget: 150ms PATCH + 180ms settle + 150ms proxy + 80ms wait = 560ms < 600ms).
@@ -1514,6 +1830,43 @@ fn spawn_owner_watchdog(
             }
         })
         .map_err(|e| format!("failed to spawn owner watchdog thread: {e}"))?;
+
+    Ok((cancel_for_owner, thread))
+}
+
+fn spawn_handoff_timeout_watchdog(
+    manager: Arc<CoreRuntimeManager>,
+    managed_pid: u32,
+    expected_token: String,
+    grace_secs: u64,
+    rt_handle: tokio::runtime::Handle,
+) -> Result<(SendHandle, std::thread::JoinHandle<()>), String> {
+    // SAFETY: Anonymous manual-reset cancellation event.
+    let cancel_raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if cancel_raw.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(format!(
+            "CreateEventW(handoff watchdog cancel) failed (win32_err={err})"
+        ));
+    }
+    let cancel_for_owner = SendHandle(cancel_raw);
+    let cancel_addr = cancel_for_owner.0 as usize;
+    let timeout_ms = grace_secs.saturating_mul(1000).min(u32::MAX as u64) as u32;
+
+    let thread = std::thread::Builder::new()
+        .name(format!("catcloud-handoff-wd-{managed_pid}"))
+        .spawn(move || {
+            // SAFETY: `cancel_addr` remains alive until `disarm_watchdog_pair` joins this thread.
+            let wait_res = unsafe { WaitForSingleObject(cancel_addr as HANDLE, timeout_ms) };
+            if wait_res == WAIT_TIMEOUT {
+                rt_handle.spawn(async move {
+                    manager
+                        .stop_core_if_handoff_expired(managed_pid, expected_token)
+                        .await;
+                });
+            }
+        })
+        .map_err(|e| format!("failed to spawn handoff timeout watchdog thread: {e}"))?;
 
     Ok((cancel_for_owner, thread))
 }

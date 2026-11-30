@@ -283,8 +283,43 @@ fn emergency_stop_windivert_service_fallback_bounded(max_wait: Duration) -> bool
 }
 
 
+/// Lightweight exit hook used exclusively during a zero-downtime portable shell swap:
+/// stops UI telemetry streams, LAN sync listeners, and standalone WinDivert acceleration while
+/// intentionally preserving the live Mihomo core, TUN adapter, OS system proxy, and runtime
+/// controller metadata so active network traffic experiences 0 ms interruption.
+pub fn handoff_cleanup_on_exit(state: &AppState) {
+    if state.exit_cleanup_done.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    state.shutting_down.store(true, Ordering::SeqCst);
+    state.cancel_in_flight_update_download();
+    state.stop_streams();
+    state.lan_sync.shutdown_all();
+
+    // Stop standalone global pre-acceleration (when not already suspended under TUN) so its helper
+    // process does not hold file locks in the portable folder during swap; the new shell restores
+    // it automatically if needed.
+    let global_status = state.global_preaccel.status();
+    if global_status.running || global_status.verify_state == "probing" {
+        let global_preaccel = Arc::clone(&state.global_preaccel);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tauri::async_runtime::block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(800), global_preaccel.stop()).await;
+            });
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(Duration::from_millis(900));
+    }
+}
+
+
 /// Deterministic, idempotent exit safety hook invoked before `JobGuard::terminate_all()` on `RunEvent::Exit`.
 pub fn emergency_cleanup_on_exit(state: &AppState) {
+    if state.handoff_exit_active.load(Ordering::Acquire) {
+        handoff_cleanup_on_exit(state);
+        return;
+    }
     emergency_cleanup_on_exit_bounded(state, Duration::from_millis(5300));
 }
 
@@ -301,6 +336,10 @@ pub fn emergency_cleanup_on_exit(state: &AppState) {
 /// 5. Always clears Windows WinINet system proxy under bounded `system_proxy_lock` acquisition
 ///    (only if owned by CatCloud) WITHOUT mutating `config.json` remembered preferences.
 pub fn emergency_cleanup_on_exit_bounded(state: &AppState, max_budget: Duration) {
+    if state.handoff_exit_active.load(Ordering::Acquire) {
+        handoff_cleanup_on_exit(state);
+        return;
+    }
     if state.exit_cleanup_done.swap(true, Ordering::SeqCst) {
         return;
     }

@@ -43,17 +43,19 @@ pub use dns_diag::{
     analyze_dns_tls_diagnostics_from_log_file,
 };
 pub use helper_service::{
-    HELPER_BINARY_NAME, HELPER_MAX_RESPONSE_BYTES, HELPER_PROTOCOL_VERSION,
-    HELPER_RPC_FAST_PROBE_TIMEOUT, HELPER_RPC_PROBE_TIMEOUT, HELPER_RPC_RELOAD_TIMEOUT,
-    HELPER_RPC_START_TIMEOUT, HELPER_RPC_STATUS_TIMEOUT, HELPER_RPC_STDERR_TIMEOUT,
-    HELPER_RPC_STOP_MAX_TIMEOUT, HELPER_SERVICE_NAME, HELPER_SERVICE_PIPE_NAME,
-    HELPER_TEST_PIPE_ENV, HELPER_TEST_PIPE_PREFIX, HELPER_TEST_ROOT_ENV, HelperRpcResponse,
-    ReloadCoreRpcParams, StartCoreRpcParams, StopCoreRpcParams, TunPrivilegeSource,
-    TunServiceSnapshot, TunServiceStatus, install_or_upgrade_tun_service_elevated,
-    is_helper_service_ready_fast, probe_tun_service_snapshot, production_service_root,
-    quote_windows_arg, resolve_bundled_helper_service_binary, resolve_helper_service_binary,
-    rpc_get_stderr_tail, rpc_ping, rpc_reload_core, rpc_start_core, rpc_status, rpc_status_sync,
-    rpc_stop_core, sync_tun_service_core_elevated, uninstall_tun_service_elevated,
+    ClaimHandoffRpcParams, HELPER_BINARY_NAME, HELPER_MAX_RESPONSE_BYTES, HELPER_PROTOCOL_VERSION,
+    HELPER_RPC_FAST_PROBE_TIMEOUT, HELPER_RPC_HANDOFF_TIMEOUT, HELPER_RPC_PROBE_TIMEOUT,
+    HELPER_RPC_RELOAD_TIMEOUT, HELPER_RPC_START_TIMEOUT, HELPER_RPC_STATUS_TIMEOUT,
+    HELPER_RPC_STDERR_TIMEOUT, HELPER_RPC_STOP_MAX_TIMEOUT, HELPER_SERVICE_NAME,
+    HELPER_SERVICE_PIPE_NAME, HELPER_TEST_PIPE_ENV, HELPER_TEST_PIPE_PREFIX, HELPER_TEST_ROOT_ENV,
+    HelperRpcResponse, PrepareHandoffRpcParams, ReloadCoreRpcParams, StartCoreRpcParams,
+    StopCoreRpcParams, TunPrivilegeSource, TunServiceSnapshot, TunServiceStatus,
+    install_or_upgrade_tun_service_elevated, is_helper_service_ready_fast,
+    probe_tun_service_snapshot, production_service_root, quote_windows_arg,
+    resolve_bundled_helper_service_binary, resolve_helper_service_binary, rpc_claim_handoff,
+    rpc_get_stderr_tail, rpc_ping, rpc_prepare_handoff, rpc_reload_core, rpc_start_core,
+    rpc_status, rpc_status_sync, rpc_stop_core, sync_tun_service_core_elevated,
+    uninstall_tun_service_elevated,
 };
 pub use hot_reload::{
     ConfigWatcherHandle, DEFAULT_DEBOUNCE_WINDOW, DebounceDecision, DiskReloadOptions,
@@ -62,13 +64,14 @@ pub use hot_reload::{
     read_runtime_yaml_tun_mtu,
 };
 pub use mihomo::{
-    ControllerEndpointSource, LiveCoreConfigSnapshot, MihomoAdapter,
-    RUNTIME_CONTROLLER_META_FILENAME, ResolvedControllerEndpoint, RuntimeControllerMeta,
+    CORE_HANDOFF_TICKET_FILENAME, ControllerEndpointSource, CoreHandoffMode, CoreHandoffTicket,
+    LiveCoreConfigSnapshot, MihomoAdapter, RUNTIME_CONTROLLER_META_FILENAME,
+    ResolvedControllerEndpoint, RuntimeControllerMeta, cleanup_abandoned_core_handoff,
     generate_controller_secret, is_internal_or_preaccel_connection,
     is_listener_owned_by_resolved_core, is_trusted_loopback_secret_endpoint,
-    read_live_runtime_controller_meta, remove_runtime_controller_meta,
+    peek_core_handoff_ticket, read_live_runtime_controller_meta, remove_runtime_controller_meta,
     resolve_effective_controller_endpoint, resolve_effective_controller_endpoint_info,
-    verify_config_with_binary,
+    take_core_handoff_ticket, verify_config_with_binary,
 };
 pub use port_guard::{
     AllocatedPorts as CoreAllocatedPorts, PortShiftNotice as CorePortShiftNotice,

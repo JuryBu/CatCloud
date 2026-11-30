@@ -260,6 +260,7 @@ fn update_platform_keys_and_staging_status_helpers_align() {
         release_url: None,
         platform_key: Some("windows-x86_64-portable".to_string()),
         package_size_bytes: version_payload.len() as u64,
+        allow_same_version: false,
     };
     let bytes = serde_json::to_vec_pretty(&pending).expect("serialize pending manifest");
     std::fs::write(
@@ -869,6 +870,7 @@ fn stage22_resolve_staged_update_version_checked_purges_stale_skipped_mismatched
                 sha256: sha,
                 size_bytes: payload_bytes.len() as u64,
             }],
+            allow_same_version: false,
         };
         let meta_bytes = serde_json::to_vec_pretty(&meta).unwrap();
         std::fs::write(dir.join("pending_apply.json"), meta_bytes).unwrap();

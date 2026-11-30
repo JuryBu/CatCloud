@@ -150,6 +150,9 @@ pub struct AppState {
     pub dismissed_update_prompt_version: RwLock<Option<String>>,
     pub update_apply_in_progress: AtomicBool,
     pub exit_cleanup_done: AtomicBool,
+    /// Set to `true` right before exiting for a zero-downtime portable shell swap so final exit
+    /// hooks skip core teardown, TUN shutdown, and OS system-proxy removal.
+    pub handoff_exit_active: AtomicBool,
     pub system_proxy_lock: Arc<std::sync::Mutex<()>>,
     pub node_proxy_name_map: RwLock<HashMap<String, String>>,
     pub compiled_group_ids: RwLock<Option<HashSet<String>>>,
@@ -316,6 +319,7 @@ impl AppState {
             dismissed_update_prompt_version: RwLock::new(None),
             update_apply_in_progress: AtomicBool::new(false),
             exit_cleanup_done: AtomicBool::new(false),
+            handoff_exit_active: AtomicBool::new(false),
             system_proxy_lock: Arc::new(std::sync::Mutex::new(())),
             node_proxy_name_map: RwLock::new(HashMap::new()),
             compiled_group_ids: RwLock::new(None),

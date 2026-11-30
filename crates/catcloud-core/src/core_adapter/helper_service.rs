@@ -49,6 +49,9 @@ pub const HELPER_RPC_RELOAD_TIMEOUT: Duration = Duration::from_millis(4_500);
 /// Default timeout for `GetStderrTail` RPC.
 pub const HELPER_RPC_STDERR_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Default timeout for `PrepareHandoff` / `ClaimHandoff` RPCs.
+pub const HELPER_RPC_HANDOFF_TIMEOUT: Duration = Duration::from_millis(1_500);
+
 /// Lifecycle and compatibility status of the Windows `CatCloudHelperService`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -187,6 +190,10 @@ pub struct HelperRpcResponse {
     pub stopped_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stderr_tail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_expires_in_secs: Option<u64>,
 }
 
 impl HelperRpcResponse {
@@ -255,6 +262,44 @@ pub struct StopCoreRpcParams {
     pub disable_tun_first: bool,
 }
 
+/// Parameters for the `PrepareHandoff` helper service RPC.
+#[derive(Debug, Clone)]
+pub struct PrepareHandoffRpcParams {
+    pub expected_pid: Option<u32>,
+    pub expected_working_dir: Option<PathBuf>,
+    pub grace_secs: u64,
+}
+
+impl Default for PrepareHandoffRpcParams {
+    fn default() -> Self {
+        Self {
+            expected_pid: None,
+            expected_working_dir: None,
+            grace_secs: 30,
+        }
+    }
+}
+
+/// Parameters for the `ClaimHandoff` helper service RPC.
+#[derive(Clone)]
+pub struct ClaimHandoffRpcParams {
+    pub handoff_token: String,
+    pub next_controller_secret: String,
+    pub expected_working_dir: Option<PathBuf>,
+    pub watch_owner_pid: bool,
+}
+
+impl std::fmt::Debug for ClaimHandoffRpcParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaimHandoffRpcParams")
+            .field("handoff_token", &"<REDACTED>")
+            .field("next_controller_secret", &"<REDACTED>")
+            .field("expected_working_dir", &self.expected_working_dir)
+            .field("watch_owner_pid", &self.watch_owner_pid)
+            .finish()
+    }
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct HelperRpcRequest {
@@ -293,6 +338,20 @@ enum HelperRpcCommand {
         expected_pid: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         expected_working_dir: Option<String>,
+    },
+    PrepareHandoff {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expected_pid: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expected_working_dir: Option<String>,
+        grace_secs: u64,
+    },
+    ClaimHandoff {
+        handoff_token: String,
+        next_controller_secret: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expected_working_dir: Option<String>,
+        watch_owner_pid: bool,
     },
     Status,
     GetStderrTail,
@@ -1728,6 +1787,57 @@ pub async fn rpc_stop_core(params: &StopCoreRpcParams) -> CatResult<HelperRpcRes
             disable_tun_first: params.disable_tun_first,
         };
         win_impl::send_rpc(cmd, HELPER_RPC_STOP_MAX_TIMEOUT).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = params;
+        Err(CatError::Process(
+            "CatCloudHelperService is only supported on Windows".into(),
+        ))
+    }
+}
+
+/// Send a `PrepareHandoff` RPC to `CatCloudHelperService` to arm a bounded zero-downtime core
+/// handoff window and obtain a single-use `handoff_token`.
+pub async fn rpc_prepare_handoff(params: &PrepareHandoffRpcParams) -> CatResult<HelperRpcResponse> {
+    #[cfg(windows)]
+    {
+        let expected_working_dir = params
+            .expected_working_dir
+            .as_deref()
+            .map(|p| normalize_os_path(p).to_string_lossy().into_owned());
+        let cmd = HelperRpcCommand::PrepareHandoff {
+            expected_pid: params.expected_pid,
+            expected_working_dir,
+            grace_secs: params.grace_secs.clamp(5, 60),
+        };
+        win_impl::send_rpc(cmd, HELPER_RPC_HANDOFF_TIMEOUT).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = params;
+        Err(CatError::Process(
+            "CatCloudHelperService is only supported on Windows".into(),
+        ))
+    }
+}
+
+/// Send a `ClaimHandoff` RPC to `CatCloudHelperService` to reclaim an armed live core, atomically
+/// rotate its filtered controller secret, and bind the new desktop shell's owner watchdog.
+pub async fn rpc_claim_handoff(params: &ClaimHandoffRpcParams) -> CatResult<HelperRpcResponse> {
+    #[cfg(windows)]
+    {
+        let expected_working_dir = params
+            .expected_working_dir
+            .as_deref()
+            .map(|p| normalize_os_path(p).to_string_lossy().into_owned());
+        let cmd = HelperRpcCommand::ClaimHandoff {
+            handoff_token: params.handoff_token.clone(),
+            next_controller_secret: params.next_controller_secret.clone(),
+            expected_working_dir,
+            watch_owner_pid: params.watch_owner_pid,
+        };
+        win_impl::send_rpc(cmd, HELPER_RPC_HANDOFF_TIMEOUT).await
     }
     #[cfg(not(windows))]
     {

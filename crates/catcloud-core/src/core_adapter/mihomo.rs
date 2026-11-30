@@ -1,6 +1,7 @@
 use crate::core_adapter::helper_service::{
-    ReloadCoreRpcParams, StartCoreRpcParams, StopCoreRpcParams, helper_paths_match,
-    is_helper_service_ready_fast, rpc_get_stderr_tail, rpc_reload_core, rpc_start_core, rpc_status,
+    ClaimHandoffRpcParams, PrepareHandoffRpcParams, ReloadCoreRpcParams, StartCoreRpcParams,
+    StopCoreRpcParams, helper_paths_match, is_helper_service_ready_fast, rpc_claim_handoff,
+    rpc_get_stderr_tail, rpc_prepare_handoff, rpc_reload_core, rpc_start_core, rpc_status,
     rpc_status_sync, rpc_stop_core,
 };
 use crate::core_adapter::port_guard::PortShiftNotice;
@@ -12,7 +13,7 @@ use crate::core_adapter::{
 use crate::error::{CatError, CatResult};
 use crate::models::{AppConfig, CoreKind, ProxyMode};
 use crate::paths::AppPaths;
-use crate::process_guard::JobGuard;
+use crate::process_guard::{CoreJobGuard, JobGuard, terminate_verified_local_process};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -45,6 +46,198 @@ const MIHOMO_STDERR_LOG_FILENAME: &str = "mihomo-stderr.log";
 /// `net connections`, `config reload`) can authenticate against the running core without
 /// persisting ephemeral secrets into user `config.json`, while guarding against OS PID reuse.
 pub const RUNTIME_CONTROLLER_META_FILENAME: &str = "runtime-controller.json";
+
+/// Ephemeral one-time handoff ticket written under `<data_dir>/run/core-handoff.json` during a
+/// zero-downtime portable shell swap so the replacement shell can seamlessly adopt the running
+/// Mihomo core (both helper-service and direct local modes) without dropping active connections.
+pub const CORE_HANDOFF_TICKET_FILENAME: &str = "core-handoff.json";
+
+const CORE_HANDOFF_SCHEMA_VERSION: u32 = 1;
+const MAX_HANDOFF_TICKET_BYTES: u64 = 64 * 1024;
+
+/// Core ownership mode recorded in a zero-downtime handoff ticket.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreHandoffMode {
+    Service,
+    Local,
+}
+
+/// Ephemeral one-time handoff ticket transferred from the outgoing desktop shell to the newly
+/// launched desktop shell during zero-downtime hot-swap.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoreHandoffTicket {
+    pub schema_version: u32,
+    pub mode: CoreHandoffMode,
+    pub pid: u32,
+    #[serde(default)]
+    pub process_start_time_unix: Option<u64>,
+    pub working_dir: PathBuf,
+    pub config_path: PathBuf,
+    #[serde(default)]
+    pub binary_path: Option<PathBuf>,
+    pub bind_host: String,
+    pub mixed_port: u16,
+    pub controller_host: String,
+    pub controller_port: u16,
+    pub dns_listen_port: u16,
+    #[serde(default)]
+    pub controller_secret: Option<String>,
+    #[serde(default)]
+    pub service_handoff_token: Option<String>,
+    pub proxy_mode: ProxyMode,
+    #[serde(default)]
+    pub rule_count: usize,
+    #[serde(default)]
+    pub node_count: usize,
+    #[serde(default)]
+    pub active_selections: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tun_active_in_core: bool,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+impl std::fmt::Debug for CoreHandoffTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreHandoffTicket")
+            .field("schema_version", &self.schema_version)
+            .field("mode", &self.mode)
+            .field("pid", &self.pid)
+            .field("process_start_time_unix", &self.process_start_time_unix)
+            .field("working_dir", &self.working_dir)
+            .field("config_path", &self.config_path)
+            .field("binary_path", &self.binary_path)
+            .field("bind_host", &self.bind_host)
+            .field("mixed_port", &self.mixed_port)
+            .field("controller_host", &self.controller_host)
+            .field("controller_port", &self.controller_port)
+            .field("dns_listen_port", &self.dns_listen_port)
+            .field(
+                "controller_secret",
+                &self.controller_secret.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field(
+                "service_handoff_token",
+                &self.service_handoff_token.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("proxy_mode", &self.proxy_mode)
+            .field("tun_active_in_core", &self.tun_active_in_core)
+            .field("created_at_ms", &self.created_at_ms)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+fn current_unix_ms_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn is_path_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Peek an unconsumed zero-downtime handoff ticket under `run_dir` without deleting it.
+pub fn peek_core_handoff_ticket(run_dir: &Path) -> Option<CoreHandoffTicket> {
+    let path = run_dir.join(CORE_HANDOFF_TICKET_FILENAME);
+    if !path.is_file() || is_path_symlink_or_reparse(&path) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.len() > MAX_HANDOFF_TICKET_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let ticket: CoreHandoffTicket = serde_json::from_slice(&bytes).ok()?;
+    if ticket.schema_version != CORE_HANDOFF_SCHEMA_VERSION || ticket.pid == 0 {
+        return None;
+    }
+    Some(ticket)
+}
+
+/// Read and immediately delete the zero-downtime handoff ticket under `run_dir` (single-use).
+pub fn take_core_handoff_ticket(run_dir: &Path) -> Option<CoreHandoffTicket> {
+    let path = run_dir.join(CORE_HANDOFF_TICKET_FILENAME);
+    let ticket = peek_core_handoff_ticket(run_dir);
+    let _ = std::fs::remove_file(&path);
+    ticket
+}
+
+/// Clean up an abandoned zero-downtime handoff ticket (for example, if a swapper failed before the
+/// replacement shell could launch), stopping any detached local or service core to prevent orphans.
+pub fn cleanup_abandoned_core_handoff(run_dir: &Path) {
+    let Some(ticket) = take_core_handoff_ticket(run_dir) else {
+        return;
+    };
+    match ticket.mode {
+        CoreHandoffMode::Local => {
+            if is_runtime_controller_meta_pid_live(ticket.pid, ticket.process_start_time_unix) {
+                if ticket.tun_active_in_core {
+                    if let Some(secret) = ticket.controller_secret.as_deref() {
+                        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            let host = ticket.controller_host.clone();
+                            let port = ticket.controller_port;
+                            let secret_owned = secret.to_string();
+                            let _ = rt.block_on(async move {
+                                if let Ok(http) = build_controller_http_client() {
+                                    let url = format!("{}/configs", format_http_base_url(&host, port));
+                                    let _ = http
+                                        .patch(&url)
+                                        .bearer_auth(&secret_owned)
+                                        .timeout(Duration::from_millis(500))
+                                        .json(&serde_json::json!({ "tun": { "enable": false } }))
+                                        .send()
+                                        .await;
+                                    tokio::time::sleep(Duration::from_millis(150)).await;
+                                }
+                            });
+                        }
+                    }
+                }
+                let _ = terminate_verified_local_process(ticket.pid, ticket.process_start_time_unix);
+            }
+            remove_runtime_controller_meta_if_pid_matches(&ticket.working_dir, ticket.pid);
+        }
+        CoreHandoffMode::Service => {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                let pid = ticket.pid;
+                let work_dir = ticket.working_dir.clone();
+                let _ = rt.block_on(async move {
+                    let _ = rpc_stop_core(&StopCoreRpcParams {
+                        expected_pid: Some(pid),
+                        expected_working_dir: Some(work_dir),
+                        disable_tun_first: true,
+                    })
+                    .await;
+                });
+            }
+            remove_runtime_controller_meta_if_pid_matches(&ticket.working_dir, ticket.pid);
+        }
+    }
+}
 
 /// Maximum clock skew (seconds) tolerated when matching a live process's OS creation time
 /// against `RuntimeControllerMeta::process_start_time_unix` to guard against PID reuse.
@@ -748,6 +941,11 @@ pub fn generate_controller_secret() -> String {
 #[derive(Debug)]
 enum ManagedCoreProcess {
     Local(Child),
+    AdoptedLocal {
+        pid: u32,
+        process_start_time_unix: Option<u64>,
+        working_dir: PathBuf,
+    },
     Service {
         pid: u32,
         process_start_time_unix: Option<u64>,
@@ -882,28 +1080,45 @@ impl Drop for MihomoRuntimeState {
         if self.detach_on_drop {
             return;
         }
-        if let Some(ManagedCoreProcess::Service {
-            pid,
-            working_dir,
-            config_path: _,
-            process_start_time_unix: _,
-        }) = self.managed_process.take()
-        {
-            remove_runtime_controller_meta_if_pid_matches(&working_dir, pid);
-            return;
+        match self.managed_process.take() {
+            Some(ManagedCoreProcess::Local(mut child)) => {
+                let _ = child.start_kill();
+                if let (Some(owned_pid), Some(working_dir)) = (self.pid, self.working_dir.as_deref()) {
+                    remove_runtime_controller_meta_if_pid_matches(working_dir, owned_pid);
+                }
+            }
+            Some(ManagedCoreProcess::AdoptedLocal {
+                pid,
+                process_start_time_unix,
+                working_dir,
+            }) => {
+                let _ = terminate_verified_local_process(pid, process_start_time_unix);
+                remove_runtime_controller_meta_if_pid_matches(&working_dir, pid);
+            }
+            Some(ManagedCoreProcess::Service {
+                pid,
+                working_dir,
+                config_path: _,
+                process_start_time_unix: _,
+            }) => {
+                remove_runtime_controller_meta_if_pid_matches(&working_dir, pid);
+            }
+            None => {
+                if let (Some(owned_pid), Some(working_dir)) = (self.pid, self.working_dir.as_deref()) {
+                    remove_runtime_controller_meta_if_pid_matches(working_dir, owned_pid);
+                }
+            }
         }
-        let (Some(owned_pid), Some(working_dir)) = (self.pid, self.working_dir.as_deref()) else {
-            return;
-        };
-        remove_runtime_controller_meta_if_pid_matches(working_dir, owned_pid);
     }
 }
 
-/// Production Mihomo core adapter managing dual backends (local `JobGuard` child subprocess or
+/// Production Mihomo core adapter managing dual backends (local `CoreJobGuard` child subprocess or
 /// Windows `CatCloudHelperService` TUN helper) and authenticated `.no_proxy()` REST communication.
 #[derive(Debug, Clone)]
 pub struct MihomoAdapter {
+    #[allow(dead_code)]
     job_guard: Arc<JobGuard>,
+    core_job_guard: Arc<CoreJobGuard>,
     http: reqwest::Client,
     state: Arc<Mutex<MihomoRuntimeState>>,
     op_lock: Arc<Mutex<()>>,
@@ -912,11 +1127,14 @@ pub struct MihomoAdapter {
 }
 
 impl MihomoAdapter {
-    /// Create a new `MihomoAdapter` backed by the process-wide `JobGuard`.
+    /// Create a new `MihomoAdapter` backed by a dedicated primary `CoreJobGuard` (for zero-downtime
+    /// handoff support) alongside the shared `JobGuard`.
     pub fn new(job_guard: Arc<JobGuard>) -> CatResult<Self> {
         let http = build_controller_http_client()?;
+        let core_job_guard = Arc::new(CoreJobGuard::new()?);
         Ok(Self {
             job_guard,
+            core_job_guard,
             http,
             state: Arc::new(Mutex::new(MihomoRuntimeState::default())),
             op_lock: Arc::new(Mutex::new(())),
@@ -934,6 +1152,7 @@ impl MihomoAdapter {
         secret: impl Into<String>,
     ) -> CatResult<Self> {
         let http = build_controller_http_client()?;
+        let core_job_guard = Arc::new(CoreJobGuard::new()?);
         let mut state = MihomoRuntimeState::default();
         state.controller_host = host.into();
         state.controller_port = port;
@@ -941,6 +1160,7 @@ impl MihomoAdapter {
         state.external_endpoint_configured = true;
         Ok(Self {
             job_guard,
+            core_job_guard,
             http,
             state: Arc::new(Mutex::new(state)),
             op_lock: Arc::new(Mutex::new(())),
@@ -963,6 +1183,7 @@ impl MihomoAdapter {
         detach_on_drop: bool,
     ) -> CatResult<Self> {
         let http = build_controller_http_client()?;
+        let core_job_guard = Arc::new(CoreJobGuard::new()?);
         let mut state = MihomoRuntimeState::default();
         state.controller_host = host.into();
         state.controller_port = port;
@@ -975,12 +1196,29 @@ impl MihomoAdapter {
         state.detach_on_drop = detach_on_drop;
         Ok(Self {
             job_guard,
+            core_job_guard,
             http,
             state: Arc::new(Mutex::new(state)),
             op_lock: Arc::new(Mutex::new(())),
             managed_service_process_flag: Arc::new(AtomicBool::new(false)),
             external_service_managed_flag: Arc::new(AtomicBool::new(true)),
         })
+    }
+
+    /// Terminate the primary core Job Object if it has not been disarmed for a zero-downtime
+    /// handoff (safe to call during final exit cleanup).
+    pub fn terminate_core_job_if_armed(&self) -> CatResult<()> {
+        self.core_job_guard.terminate_all()
+    }
+
+    /// Return the currently active core binary path (if a core is running).
+    pub async fn active_binary_path(&self) -> Option<PathBuf> {
+        let guard = self.state.lock().await;
+        if guard.managed_process.is_some() {
+            guard.binary_path.clone()
+        } else {
+            None
+        }
     }
 
     /// Lock-free query returning `true` when this adapter actively owns a core process started
@@ -1031,6 +1269,27 @@ impl MihomoAdapter {
                         }
                     }
                 },
+                Some(ManagedCoreProcess::AdoptedLocal {
+                    pid,
+                    process_start_time_unix,
+                    working_dir,
+                }) => {
+                    if is_runtime_controller_meta_pid_live(*pid, *process_start_time_unix) {
+                        ProbeAction::Alive
+                    } else {
+                        let dead_dir = working_dir.clone();
+                        let dead_pid = *pid;
+                        guard.managed_process = None;
+                        guard.pid = None;
+                        guard.process_start_time_unix = None;
+                        guard.started_instant = None;
+                        guard.tun_active_in_core = false;
+                        self.core_job_guard.unregister_pid(dead_pid);
+                        ProbeAction::Dead {
+                            stale_dir: Some(dead_dir),
+                        }
+                    }
+                }
                 Some(ManagedCoreProcess::Service {
                     pid, working_dir, ..
                 }) => ProbeAction::CheckService {
@@ -1219,9 +1478,8 @@ impl MihomoAdapter {
                 .env("GODEBUG", "madvdontneed=1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(stderr_stdio)
-                .kill_on_drop(true);
-            JobGuard::configure_tokio_command(&mut cmd);
+                .stderr(stderr_stdio);
+            CoreJobGuard::configure_tokio_command(&mut cmd);
 
             let mut child = cmd.spawn().map_err(|e| {
                 CatError::Process(format!(
@@ -1230,7 +1488,7 @@ impl MihomoAdapter {
                 ))
             })?;
 
-            if let Err(err) = self.job_guard.assign_tokio_child(&mut child) {
+            if let Err(err) = self.core_job_guard.assign_tokio_child(&mut child) {
                 let _ = child.start_kill();
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 return Err(err);
@@ -1260,8 +1518,16 @@ impl MihomoAdapter {
                     let _ = old_child.start_kill();
                     let _ = tokio::time::timeout(Duration::from_secs(3), old_child.wait()).await;
                     if let Some(p) = old_pid {
-                        self.job_guard.unregister_pid(p);
+                        self.core_job_guard.unregister_pid(p);
                     }
+                }
+                ManagedCoreProcess::AdoptedLocal {
+                    pid: old_adopted_pid,
+                    process_start_time_unix: old_ts,
+                    ..
+                } => {
+                    let _ = terminate_verified_local_process(old_adopted_pid, old_ts);
+                    self.core_job_guard.unregister_pid(old_adopted_pid);
                 }
                 ManagedCoreProcess::Service {
                     pid: old_svc_pid,
@@ -1329,7 +1595,7 @@ impl MihomoAdapter {
                         guard.managed_process = None;
                         guard.process_start_time_unix = None;
                         if let Some(p) = exited_pid {
-                            self.job_guard.unregister_pid(p);
+                            self.core_job_guard.unregister_pid(p);
                         }
                         remove_runtime_controller_meta(&req.working_dir);
                         let stderr_tail = read_captured_stderr_tail(
@@ -1507,8 +1773,16 @@ impl MihomoAdapter {
                 let _ = child.start_kill();
                 let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
                 if let Some(p) = old_pid {
-                    self.job_guard.unregister_pid(p);
+                    self.core_job_guard.unregister_pid(p);
                 }
+            }
+            Some(ManagedCoreProcess::AdoptedLocal {
+                pid,
+                process_start_time_unix,
+                ..
+            }) => {
+                let _ = terminate_verified_local_process(pid, process_start_time_unix);
+                self.core_job_guard.unregister_pid(pid);
             }
             Some(ManagedCoreProcess::Service {
                 pid,
@@ -1530,7 +1804,7 @@ impl MihomoAdapter {
             }
             None => {
                 if let Some(p) = old_pid {
-                    self.job_guard.unregister_pid(p);
+                    self.core_job_guard.unregister_pid(p);
                 }
             }
         }
@@ -1543,6 +1817,472 @@ impl MihomoAdapter {
             }
         }
         Ok(())
+    }
+
+    /// Prepare a live core (either helper-service-managed or direct local subprocess) for a
+    /// zero-downtime shell replacement, persisting a single-use `core-handoff.json` under `run_dir`
+    /// and disarming process teardown on exit.
+    ///
+    /// On any error, the live core remains untouched and armed so the caller can safely fall back
+    /// to standard restart-based swapping.
+    pub async fn prepare_zero_downtime_handoff(
+        &self,
+        run_dir: &Path,
+        grace_secs: u64,
+    ) -> CatResult<CoreHandoffTicket> {
+        let _op_guard = self.op_lock.lock().await;
+        let grace = grace_secs.clamp(5, 60);
+
+        enum HandoffTarget {
+            Service {
+                pid: u32,
+                process_start_time_unix: Option<u64>,
+                working_dir: PathBuf,
+                config_path: PathBuf,
+            },
+            Local {
+                pid: u32,
+                process_start_time_unix: Option<u64>,
+                working_dir: PathBuf,
+                config_path: PathBuf,
+                controller_secret: String,
+            },
+        }
+
+        let (
+            target,
+            binary_path,
+            bind_host,
+            mixed_port,
+            controller_host,
+            controller_port,
+            dns_listen_port,
+            proxy_mode,
+            rule_count,
+            node_count,
+            active_selections,
+            tun_active_in_core,
+        ) = {
+            let mut guard = self.state.lock().await;
+            let working_dir = guard.working_dir.clone().ok_or_else(|| {
+                CatError::Core("cannot prepare handoff: core working_dir is missing".into())
+            })?;
+            let config_path = guard.config_path.clone().ok_or_else(|| {
+                CatError::Core("cannot prepare handoff: core config_path is missing".into())
+            })?;
+            let guard_pid = guard.pid;
+            let guard_start_ts = guard.process_start_time_unix;
+            let guard_secret = guard.controller_secret.clone();
+            let target = match guard.managed_process.as_mut() {
+                Some(ManagedCoreProcess::Service {
+                    pid,
+                    process_start_time_unix,
+                    working_dir: svc_dir,
+                    config_path: svc_cfg,
+                }) => HandoffTarget::Service {
+                    pid: *pid,
+                    process_start_time_unix: *process_start_time_unix,
+                    working_dir: svc_dir.clone(),
+                    config_path: svc_cfg.clone(),
+                },
+                Some(ManagedCoreProcess::Local(child)) => {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        return Err(CatError::Core(
+                            "cannot prepare handoff: local Mihomo process is not alive".into(),
+                        ));
+                    }
+                    let pid = guard_pid.or_else(|| child.id()).ok_or_else(|| {
+                        CatError::Core("cannot prepare handoff: local Mihomo PID missing".into())
+                    })?;
+                    HandoffTarget::Local {
+                        pid,
+                        process_start_time_unix: guard_start_ts,
+                        working_dir,
+                        config_path,
+                        controller_secret: guard_secret,
+                    }
+                }
+                Some(ManagedCoreProcess::AdoptedLocal {
+                    pid,
+                    process_start_time_unix,
+                    working_dir: adopted_dir,
+                }) => {
+                    if !is_runtime_controller_meta_pid_live(*pid, *process_start_time_unix) {
+                        return Err(CatError::Core(
+                            "cannot prepare handoff: adopted Mihomo process is not alive".into(),
+                        ));
+                    }
+                    HandoffTarget::Local {
+                        pid: *pid,
+                        process_start_time_unix: *process_start_time_unix,
+                        working_dir: adopted_dir.clone(),
+                        config_path,
+                        controller_secret: guard_secret,
+                    }
+                }
+                None => {
+                    return Err(CatError::Core(
+                        "cannot prepare handoff: no managed core is running".into(),
+                    ));
+                }
+            };
+            (
+                target,
+                guard.binary_path.clone(),
+                guard.bind_host.clone(),
+                guard.mixed_port,
+                guard.controller_host.clone(),
+                guard.controller_port,
+                guard.dns_listen_port,
+                guard.proxy_mode.clone(),
+                guard.rule_count,
+                guard.node_count,
+                guard.active_selections.clone(),
+                guard.tun_active_in_core,
+            )
+        };
+
+        let created_at_ms = current_unix_ms_u64();
+        let ticket_path = run_dir.join(CORE_HANDOFF_TICKET_FILENAME);
+
+        match target {
+            HandoffTarget::Service {
+                pid,
+                process_start_time_unix,
+                working_dir,
+                config_path,
+            } => {
+                let resp = rpc_prepare_handoff(&PrepareHandoffRpcParams {
+                    expected_pid: Some(pid),
+                    expected_working_dir: Some(working_dir.clone()),
+                    grace_secs: grace,
+                })
+                .await?;
+                if !resp.ok {
+                    let detail = resp
+                        .error
+                        .filter(|s| !s.trim().is_empty())
+                        .or(resp.code)
+                        .unwrap_or_else(|| "helper service rejected PrepareHandoff".into());
+                    return Err(CatError::Core(format!(
+                        "helper service PrepareHandoff failed: {detail}"
+                    )));
+                }
+                let token = resp
+                    .handoff_token
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        CatError::Core(
+                            "helper service PrepareHandoff succeeded without handoff_token".into(),
+                        )
+                    })?;
+                let effective_grace = resp.handoff_expires_in_secs.unwrap_or(grace);
+                let ticket = CoreHandoffTicket {
+                    schema_version: CORE_HANDOFF_SCHEMA_VERSION,
+                    mode: CoreHandoffMode::Service,
+                    pid,
+                    process_start_time_unix,
+                    working_dir,
+                    config_path,
+                    binary_path,
+                    bind_host,
+                    mixed_port,
+                    controller_host,
+                    controller_port: resp.controller_port.unwrap_or(controller_port),
+                    dns_listen_port,
+                    controller_secret: None,
+                    service_handoff_token: Some(token),
+                    proxy_mode,
+                    rule_count,
+                    node_count,
+                    active_selections,
+                    tun_active_in_core,
+                    created_at_ms,
+                    expires_at_ms: created_at_ms
+                        .saturating_add(effective_grace.saturating_mul(1000)),
+                };
+                let bytes = serde_json::to_vec_pretty(&ticket)?;
+                write_restricted_atomic_file(&ticket_path, &bytes).map_err(CatError::Io)?;
+
+                let mut guard = self.state.lock().await;
+                guard.detach_on_drop = true;
+                Ok(ticket)
+            }
+            HandoffTarget::Local {
+                pid,
+                process_start_time_unix,
+                working_dir,
+                config_path,
+                controller_secret,
+            } => {
+                let ticket = CoreHandoffTicket {
+                    schema_version: CORE_HANDOFF_SCHEMA_VERSION,
+                    mode: CoreHandoffMode::Local,
+                    pid,
+                    process_start_time_unix,
+                    working_dir,
+                    config_path,
+                    binary_path,
+                    bind_host,
+                    mixed_port,
+                    controller_host,
+                    controller_port,
+                    dns_listen_port,
+                    controller_secret: Some(controller_secret),
+                    service_handoff_token: None,
+                    proxy_mode,
+                    rule_count,
+                    node_count,
+                    active_selections,
+                    tun_active_in_core,
+                    created_at_ms,
+                    expires_at_ms: created_at_ms.saturating_add(grace.saturating_mul(1000)),
+                };
+                let bytes = serde_json::to_vec_pretty(&ticket)?;
+                write_restricted_atomic_file(&ticket_path, &bytes).map_err(CatError::Io)?;
+
+                if let Err(err) = self.core_job_guard.disarm_kill_on_close() {
+                    let _ = std::fs::remove_file(&ticket_path);
+                    return Err(err);
+                }
+
+                let mut guard = self.state.lock().await;
+                guard.detach_on_drop = true;
+                Ok(ticket)
+            }
+        }
+    }
+
+    /// Roll back an armed zero-downtime handoff when spawning the swapper fails before this shell
+    /// exits, restoring normal zero-orphan watchdogs without interrupting live traffic.
+    pub async fn abort_zero_downtime_handoff(&self, run_dir: &Path) {
+        let _op_guard = self.op_lock.lock().await;
+        let maybe_ticket = take_core_handoff_ticket(run_dir);
+        let mut guard = self.state.lock().await;
+        guard.detach_on_drop = false;
+
+        match maybe_ticket {
+            Some(ticket) if ticket.mode == CoreHandoffMode::Service => {
+                if let Some(token) = ticket.service_handoff_token {
+                    let secret = guard.controller_secret.clone();
+                    let working_dir = ticket.working_dir.clone();
+                    drop(guard);
+                    let _ = rpc_claim_handoff(&ClaimHandoffRpcParams {
+                        handoff_token: token,
+                        next_controller_secret: secret,
+                        expected_working_dir: Some(working_dir),
+                        watch_owner_pid: true,
+                    })
+                    .await;
+                }
+            }
+            _ => {
+                let _ = self.core_job_guard.rearm_kill_on_close();
+            }
+        }
+    }
+
+    /// Seamlessly adopt a live Mihomo core handed off by the outgoing desktop shell (supporting
+    /// both `CoreHandoffMode::Service` and `CoreHandoffMode::Local`), verifying controller
+    /// liveness, re-arming zero-orphan protection, and returning `(CoreRuntimeStatus, secret)`.
+    pub async fn adopt_from_handoff(
+        &self,
+        ticket: CoreHandoffTicket,
+        next_secret_for_service: Option<String>,
+    ) -> CatResult<(CoreRuntimeStatus, String)> {
+        let _op_guard = self.op_lock.lock().await;
+
+        let now_ms = current_unix_ms_u64();
+        if now_ms > ticket.expires_at_ms.saturating_add(5_000) {
+            return Err(CatError::Core(
+                "zero-downtime handoff ticket has expired".into(),
+            ));
+        }
+
+        let ctrl_host = normalize_loopback_controller_host(&ticket.controller_host)
+            .ok_or_else(|| {
+                CatError::Security("handoff ticket controller_host is not loopback".into())
+            })?
+            .to_string();
+
+        let (managed_proc, effective_secret, effective_ctrl_port, proc_start_ts, is_service) =
+            match ticket.mode {
+                CoreHandoffMode::Service => {
+                    let token = ticket.service_handoff_token.clone().ok_or_else(|| {
+                        CatError::Validation(
+                            "service handoff ticket is missing service_handoff_token".into(),
+                        )
+                    })?;
+                    let next_secret = next_secret_for_service
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                        .unwrap_or_else(generate_controller_secret);
+                    let resp = rpc_claim_handoff(&ClaimHandoffRpcParams {
+                        handoff_token: token,
+                        next_controller_secret: next_secret.clone(),
+                        expected_working_dir: Some(ticket.working_dir.clone()),
+                        watch_owner_pid: true,
+                    })
+                    .await?;
+                    if !resp.ok || !resp.is_running() || resp.pid != Some(ticket.pid) {
+                        let detail = resp
+                            .error
+                            .filter(|s| !s.trim().is_empty())
+                            .or(resp.code)
+                            .unwrap_or_else(|| "ClaimHandoff rejected or core exited".into());
+                        return Err(CatError::Core(format!(
+                            "failed to claim service core handoff: {detail}"
+                        )));
+                    }
+                    let port = resp.controller_port.unwrap_or(ticket.controller_port);
+                    let start_ts = resp
+                        .process_start_time_unix
+                        .or(ticket.process_start_time_unix);
+                    (
+                        ManagedCoreProcess::Service {
+                            pid: ticket.pid,
+                            process_start_time_unix: start_ts,
+                            working_dir: ticket.working_dir.clone(),
+                            config_path: ticket.config_path.clone(),
+                        },
+                        next_secret,
+                        port,
+                        start_ts,
+                        true,
+                    )
+                }
+                CoreHandoffMode::Local => {
+                    if !is_runtime_controller_meta_pid_live(
+                        ticket.pid,
+                        ticket.process_start_time_unix,
+                    ) {
+                        return Err(CatError::Core(format!(
+                            "local handed-off Mihomo pid={} is no longer alive or identity mismatch",
+                            ticket.pid
+                        )));
+                    }
+                    let secret = ticket
+                        .controller_secret
+                        .clone()
+                        .and_then(|s| sanitize_runtime_secret(&s))
+                        .ok_or_else(|| {
+                            CatError::Validation(
+                                "local handoff ticket is missing controller_secret".into(),
+                            )
+                        })?;
+
+                    // Probe `/version` before mutating local state so we never adopt an unresponsive
+                    // or mismatched process.
+                    let base_url = format_http_base_url(&ctrl_host, ticket.controller_port);
+                    let ver_resp = self
+                        .http
+                        .get(format!("{base_url}/version"))
+                        .bearer_auth(&secret)
+                        .timeout(Duration::from_millis(1200))
+                        .send()
+                        .await?;
+                    if !ver_resp.status().is_success() {
+                        return Err(CatError::Core(format!(
+                            "handed-off local controller /version returned HTTP {}",
+                            ver_resp.status().as_u16()
+                        )));
+                    }
+
+                    if let Err(err) = self.core_job_guard.adopt_pid(ticket.pid) {
+                        tracing::warn!(
+                            pid = ticket.pid,
+                            error = %err,
+                            "CoreJobGuard::adopt_pid fell back to explicit AdoptedLocal tracking"
+                        );
+                    }
+                    (
+                        ManagedCoreProcess::AdoptedLocal {
+                            pid: ticket.pid,
+                            process_start_time_unix: ticket.process_start_time_unix,
+                            working_dir: ticket.working_dir.clone(),
+                        },
+                        secret,
+                        ticket.controller_port,
+                        ticket.process_start_time_unix,
+                        false,
+                    )
+                }
+            };
+
+        let now_utc = Utc::now();
+        let now_instant = Instant::now();
+        {
+            let mut guard = self.state.lock().await;
+            guard.managed_process = Some(managed_proc);
+            guard.pid = Some(ticket.pid);
+            guard.process_start_time_unix = proc_start_ts;
+            guard.binary_path = ticket.binary_path.clone();
+            guard.config_path = Some(ticket.config_path.clone());
+            guard.working_dir = Some(ticket.working_dir.clone());
+            guard.bind_host = ticket.bind_host.clone();
+            guard.mixed_port = ticket.mixed_port;
+            guard.controller_host = ctrl_host.clone();
+            guard.controller_port = effective_ctrl_port;
+            guard.dns_listen_port = ticket.dns_listen_port;
+            guard.controller_secret = effective_secret.clone();
+            guard.proxy_mode = ticket.proxy_mode.clone();
+            guard.started_at = Some(now_utc);
+            guard.started_instant = Some(now_instant);
+            guard.rule_count = ticket.rule_count;
+            guard.node_count = ticket.node_count;
+            guard.shifted_ports.clear();
+            guard.active_selections = ticket.active_selections.clone();
+            guard.last_reload_at = Some(now_utc.to_rfc3339());
+            guard.last_reload_level = Some(ReloadLevel::L1Rest);
+            guard.last_error = None;
+            guard.external_endpoint_configured = false;
+            guard.external_managed_by_service = false;
+            guard.detach_on_drop = false;
+            guard.tun_active_in_core = ticket.tun_active_in_core;
+        }
+        self.managed_service_process_flag
+            .store(is_service, Ordering::Release);
+        self.external_service_managed_flag
+            .store(false, Ordering::Release);
+
+        // Verify live version & TUN state over the adopted controller endpoint.
+        let version = tokio::time::timeout(Duration::from_millis(1200), self.fetch_version())
+            .await
+            .map_err(|_| CatError::Core("adopted core /version timed out".into()))??;
+        let live_cfg = tokio::time::timeout(Duration::from_millis(1000), self.fetch_configs())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let tun_active_in_core = live_cfg
+            .as_ref()
+            .map(|c| c.tun_enable)
+            .unwrap_or(ticket.tun_active_in_core);
+
+        {
+            let mut guard = self.state.lock().await;
+            guard.version = Some(version);
+            guard.tun_active_in_core = tun_active_in_core;
+            if let Some(ref c) = live_cfg {
+                if c.mixed_port > 0 {
+                    guard.mixed_port = c.mixed_port;
+                }
+            }
+        }
+
+        write_runtime_controller_meta_detailed(
+            &ticket.working_dir,
+            &ctrl_host,
+            effective_ctrl_port,
+            &effective_secret,
+            Some(ticket.pid),
+            Some(ticket.mixed_port),
+            Some(ticket.dns_listen_port),
+            ticket.binary_path.as_deref(),
+            proc_start_ts,
+            is_service,
+        );
+
+        Ok((self.runtime_status().await, effective_secret))
     }
 
     /// Build a thread-safe runtime status snapshot.
@@ -1565,6 +2305,25 @@ impl MihomoAdapter {
                         None
                     }
                 },
+                Some(ManagedCoreProcess::AdoptedLocal {
+                    pid,
+                    process_start_time_unix,
+                    working_dir,
+                }) => {
+                    if !is_runtime_controller_meta_pid_live(*pid, *process_start_time_unix) {
+                        let dead_pid = *pid;
+                        let dead_dir = working_dir.clone();
+                        guard.managed_process = None;
+                        guard.pid = None;
+                        guard.process_start_time_unix = None;
+                        guard.started_instant = None;
+                        guard.tun_active_in_core = false;
+                        self.core_job_guard.unregister_pid(dead_pid);
+                        drop(guard);
+                        remove_runtime_controller_meta_if_pid_matches(&dead_dir, dead_pid);
+                    }
+                    None
+                }
                 Some(ManagedCoreProcess::Service {
                     pid, working_dir, ..
                 }) => Some((*pid, working_dir.clone())),
@@ -1629,7 +2388,9 @@ impl MihomoAdapter {
 
         let guard = self.state.lock().await;
         let (running, managed_by_service) = match &guard.managed_process {
-            Some(ManagedCoreProcess::Local(_)) => (true, false),
+            Some(ManagedCoreProcess::Local(_)) | Some(ManagedCoreProcess::AdoptedLocal { .. }) => {
+                (true, false)
+            }
             Some(ManagedCoreProcess::Service { .. }) => (true, true),
             None => (
                 guard.external_endpoint_configured,
@@ -3560,5 +4321,277 @@ mod tests {
         };
         // A-P0-4 minimum-privilege redline: pure System Proxy must never route through LocalSystem.
         assert!(!should_use_helper_service(&req));
+    }
+
+    #[test]
+    fn core_handoff_ticket_roundtrip_redacts_secrets_and_is_single_use() {
+        let dir = std::env::temp_dir().join(format!("catcloud-handoff-ticket-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms = current_unix_ms_u64();
+        let ticket = CoreHandoffTicket {
+            schema_version: CORE_HANDOFF_SCHEMA_VERSION,
+            mode: CoreHandoffMode::Local,
+            pid: 42424,
+            process_start_time_unix: Some(1_764_300_000),
+            working_dir: dir.clone(),
+            config_path: dir.join("runtime.yaml"),
+            binary_path: Some(dir.join("mihomo.exe")),
+            bind_host: "127.0.0.1".into(),
+            mixed_port: 17890,
+            controller_host: "127.0.0.1".into(),
+            controller_port: 19090,
+            dns_listen_port: 11053,
+            controller_secret: Some("super-secret-local-token".into()),
+            service_handoff_token: Some("a".repeat(64)),
+            proxy_mode: ProxyMode::Rule,
+            rule_count: 10,
+            node_count: 2,
+            active_selections: BTreeMap::new(),
+            tun_active_in_core: false,
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + 30_000,
+        };
+        let debug_str = format!("{ticket:?}");
+        assert!(!debug_str.contains("super-secret-local-token"));
+        assert!(!debug_str.contains(&"a".repeat(64)));
+        assert!(debug_str.contains("<REDACTED>"));
+
+        let path = dir.join(CORE_HANDOFF_TICKET_FILENAME);
+        write_restricted_atomic_file(&path, &serde_json::to_vec_pretty(&ticket).unwrap()).unwrap();
+        assert_eq!(peek_core_handoff_ticket(&dir).as_ref(), Some(&ticket));
+        assert_eq!(take_core_handoff_ticket(&dir), Some(ticket));
+        // Second take must return None (single-use consumption).
+        assert_eq!(take_core_handoff_ticket(&dir), None);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn real_mihomo_local_mode_double_zero_downtime_handoff_preserves_live_tcp_stream_and_zero_orphans() {
+        let Ok(real_mihomo_src) = std::env::var("CATCLOUD_REAL_MIHOMO_PATH") else {
+            // Skipped in environments without a pre-staged real mihomo binary.
+            return;
+        };
+        let src_bin = PathBuf::from(real_mihomo_src);
+        assert!(src_bin.is_file(), "CATCLOUD_REAL_MIHOMO_PATH must point to a real mihomo file");
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let root = std::env::temp_dir().join(format!("catcloud-zdt-local-{}", uuid::Uuid::new_v4()));
+        let app_root = root.join("app");
+        let res_dir = app_root.join("resources");
+        let data_dir = app_root.join("data");
+        let run_dir = data_dir.join("run");
+        let staging_dir = data_dir.join(".update_staging");
+        let backup_dir = data_dir.join(".update_backup");
+        std::fs::create_dir_all(&res_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        let shell_exe = app_root.join("CatCloud.exe");
+        let mihomo_exe = res_dir.join("mihomo.exe");
+        std::fs::write(&shell_exe, b"OLD_SHELL_V019").unwrap();
+        std::fs::copy(&src_bin, &mihomo_exe).unwrap();
+
+        // Pick 3 free local ports for mihomo (mixed, controller, dns) + 1 echo server port.
+        let pick_port = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mixed_port = pick_port();
+        let ctrl_port = pick_port();
+        let dns_port = pick_port();
+
+        // Start a persistent local TCP echo server to prove 0-drop long-lived streaming across swaps.
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = echo_listener.accept().await {
+                let mut buf = [0u8; 256];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let secret = generate_controller_secret();
+        let yaml = format!(
+            "mixed-port: {mixed_port}\n\
+             allow-lan: false\n\
+             bind-address: 127.0.0.1\n\
+             mode: direct\n\
+             log-level: warning\n\
+             external-controller: 127.0.0.1:{ctrl_port}\n\
+             secret: \"{secret}\"\n\
+             tun:\n\
+               enable: false\n"
+        );
+        let cfg_path = run_dir.join("runtime.yaml");
+        std::fs::write(&cfg_path, yaml.as_bytes()).unwrap();
+
+        let mut app_cfg = AppConfig::default();
+        app_cfg.tun.enabled = false;
+        app_cfg.proxy_mode = ProxyMode::Direct;
+
+        let start_req = CoreStartRequest {
+            binary_path: mihomo_exe.clone(),
+            working_dir: run_dir.clone(),
+            config_path: cfg_path.clone(),
+            config: app_cfg,
+            allocated_ports: crate::core_adapter::CoreAllocatedPorts {
+                bind_host: "127.0.0.1".into(),
+                mixed_port,
+                controller_port: ctrl_port,
+                dns_port,
+                shifted: Vec::new(),
+            },
+            controller_host: "127.0.0.1".into(),
+            controller_secret: secret.clone(),
+            node_count: 0,
+            rule_count: 0,
+            active_selections: BTreeMap::new(),
+            detach_on_drop: false,
+        };
+
+        // 1. Launch real Mihomo under Adapter #1.
+        let jg1 = Arc::new(JobGuard::new().unwrap());
+        let adapter1 = MihomoAdapter::new(jg1).unwrap();
+        let st1 = adapter1.start_with_request(start_req).await.expect("start real mihomo");
+        assert!(st1.running);
+        let original_pid = st1.pid.expect("real mihomo pid");
+
+        // 2. Establish a long-lived HTTP CONNECT tunnel THROUGH real Mihomo to our Echo server.
+        let mut tunnel = tokio::net::TcpStream::connect(("127.0.0.1", mixed_port))
+            .await
+            .expect("connect to mihomo mixed-port");
+        let connect_req = format!(
+            "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n"
+        );
+        tunnel.write_all(connect_req.as_bytes()).await.unwrap();
+        let mut resp_buf = [0u8; 256];
+        let n = tunnel.read(&mut resp_buf).await.unwrap();
+        let resp_head = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(
+            resp_head.contains("200"),
+            "HTTP CONNECT through real Mihomo must return 200, got: {resp_head}"
+        );
+
+        async fn verify_echo(stream: &mut tokio::net::TcpStream, msg: &[u8]) {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            stream
+                .write_all(msg)
+                .await
+                .expect("write through live mihomo tunnel");
+            let mut got = vec![0u8; msg.len()];
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut got))
+                .await
+                .expect("echo timeout")
+                .expect("echo read");
+            assert_eq!(got, msg);
+        }
+        verify_echo(&mut tunnel, b"FRAME-01-BEFORE-SWAP").await;
+
+        // 3. Prepare zero-downtime handoff on Adapter #1 and DROP Adapter #1 completely (simulating old shell exit!).
+        let ticket1 = adapter1
+            .prepare_zero_downtime_handoff(&run_dir, 30)
+            .await
+            .expect("prepare local handoff #1");
+        assert_eq!(ticket1.mode, CoreHandoffMode::Local);
+        assert_eq!(ticket1.pid, original_pid);
+        drop(adapter1);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        // 4. While old shell is GONE and mihomo.exe is actively streaming & locked by Windows,
+        //    run the real portable updater with unchanged mihomo.exe + new CatCloud.exe!
+        verify_echo(&mut tunnel, b"FRAME-02-DURING-GAP-OLD-SHELL-DEAD").await;
+        let build_v2 = root.join("build_v2");
+        std::fs::create_dir_all(build_v2.join("resources")).unwrap();
+        std::fs::write(build_v2.join("CatCloud.exe"), b"NEW_SHELL_V020_SWAPPED").unwrap();
+        std::fs::copy(&mihomo_exe, build_v2.join("resources").join("mihomo.exe")).unwrap();
+        std::fs::write(build_v2.join("version.json"), br#"{"version":"0.2.0"}"#).unwrap();
+
+        let staged = crate::updater::stage_local_portable_source(
+            &build_v2,
+            "0.2.0",
+            None,
+            &staging_dir,
+            true,
+        )
+        .expect("stage local dev build");
+        assert!(
+            !crate::updater::staged_update_changes_file(&staged, &app_root, &mihomo_exe),
+            "unchanged real mihomo.exe must be detected as identical"
+        );
+        let apply_out = crate::updater::apply_staged_portable_update_for_version(
+            &app_root,
+            &shell_exe,
+            &staging_dir,
+            &backup_dir,
+            "0.2.0",
+        )
+        .expect("swap shell while real mihomo.exe is running and locked!");
+        assert!(apply_out.applied);
+        assert_eq!(apply_out.files_skipped_unchanged, 1);
+        assert_eq!(std::fs::read(&shell_exe).unwrap(), b"NEW_SHELL_V020_SWAPPED");
+
+        // 5. Launch Adapter #2 (new shell) and seamlessly adopt the live Mihomo process.
+        let jg2 = Arc::new(JobGuard::new().unwrap());
+        let adapter2 = MihomoAdapter::new(jg2).unwrap();
+        let taken1 = take_core_handoff_ticket(&run_dir).expect("take ticket #1");
+        let (st2, sec2) = adapter2
+            .adopt_from_handoff(taken1, None)
+            .await
+            .expect("adopt real mihomo #1");
+        assert!(st2.running);
+        assert_eq!(st2.pid, Some(original_pid));
+        assert_eq!(sec2, secret);
+        assert!(adapter2.fetch_version().await.is_ok());
+        verify_echo(&mut tunnel, b"FRAME-03-AFTER-SWAP-1-ADOPTED").await;
+
+        // 6. Prove CONSECUTIVE SECOND zero-downtime handoff (AdoptedLocal -> AdoptedLocal)!
+        let ticket2 = adapter2
+            .prepare_zero_downtime_handoff(&run_dir, 30)
+            .await
+            .expect("prepare local handoff #2 from AdoptedLocal");
+        assert_eq!(ticket2.pid, original_pid);
+        drop(adapter2);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        verify_echo(&mut tunnel, b"FRAME-04-DURING-GAP-2").await;
+
+        let jg3 = Arc::new(JobGuard::new().unwrap());
+        let adapter3 = MihomoAdapter::new(jg3).unwrap();
+        let taken2 = take_core_handoff_ticket(&run_dir).expect("take ticket #2");
+        let (st3, _) = adapter3
+            .adopt_from_handoff(taken2, None)
+            .await
+            .expect("adopt real mihomo #2");
+        assert!(st3.running);
+        assert_eq!(st3.pid, Some(original_pid));
+        verify_echo(&mut tunnel, b"FRAME-05-AFTER-SWAP-2-ZERO-DROP").await;
+
+        // 7. Drop armed Adapter #3 WITHOUT preparing handoff -> real mihomo MUST be terminated (0 orphans!).
+        drop(adapter3);
+        let mut dead = false;
+        for _ in 0..30 {
+            if !is_runtime_controller_meta_pid_live(original_pid, st1.started_at.as_ref().and_then(|_| None)) {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            dead,
+            "adopted real mihomo pid={original_pid} must be terminated when armed Adapter #3 drops"
+        );
+
+        drop(tunnel);
+        echo_task.abort();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

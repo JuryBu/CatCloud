@@ -506,6 +506,156 @@ pub async fn start_core_internal(
 }
 
 
+/// Attempt to seamlessly adopt a live Mihomo core handed off by the previous desktop shell during
+/// a zero-downtime portable hot-swap (`core-handoff.json`).
+///
+/// Returns:
+/// - `Ok(Some(info))`: live core adopted with 0 ms traffic interruption, telemetry streams
+///   re-attached, and `hot_reload` baseline seeded.
+/// - `Ok(None)`: no pending handoff ticket existed.
+/// - `Err(msg)`: a ticket existed but adoption failed (caller should fall back to `start_core_internal`).
+pub async fn try_adopt_handoff_core_internal(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<Option<CoreRuntimeInfoDto>, String> {
+    let _lifecycle_guard = state.core_lifecycle_lock.lock().await;
+    let Some(ticket) =
+        catcloud_core::core_adapter::take_core_handoff_ticket(&state.paths.runtime_dir)
+    else {
+        return Ok(None);
+    };
+
+    let cfg = state.snapshot_config();
+    let handoff_mode = ticket.mode;
+    let next_secret_for_service = cfg
+        .controller_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (status, effective_secret) = state
+        .adapter
+        .adopt_from_handoff(ticket, next_secret_for_service)
+        .await
+        .map_err(|e| format!("零断流交接认领在跑核心失败：{e}"))?;
+
+    // Rebuild in-memory node/group mappings & `hot_reload` baseline without touching the live
+    // core so subsequent node switches, L1/L2 hot reloads, and UI views stay 100% consistent.
+    let eff_cfg = effective_config_for_runtime(state, &cfg);
+    let allocated = catcloud_core::core_adapter::CoreAllocatedPorts {
+        bind_host: status.bind_host.clone(),
+        mixed_port: status.mixed_port,
+        controller_port: status.controller_port,
+        dns_port: status.dns_listen_port,
+        shifted: status.shifted_ports.clone(),
+    };
+    let mut seeded_sha = String::new();
+    if let Ok((nodes, groups, relays)) = (|| -> Result<_, String> {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        Ok((
+            db.list_nodes().map_err(|e| e.to_string())?,
+            db.list_multi_groups().map_err(|e| e.to_string())?,
+            db.list_preaccel_relays(false).map_err(|e| e.to_string())?,
+        ))
+    })() {
+        let (extra_rules, extra_filters) = state
+            .campus_tracker
+            .lock()
+            .map(|t| {
+                (
+                    t.active_direct_rules().to_vec(),
+                    t.active_fake_ip_filters().to_vec(),
+                )
+            })
+            .unwrap_or_default();
+        let empty_filter = HashMap::new();
+        let compile_input = CompileInput {
+            config: &eff_cfg,
+            nodes: &nodes,
+            groups: &groups,
+            relays: &relays,
+            controller_secret: &effective_secret,
+            allocated_ports: &allocated,
+            extra_prepend_rules: &extra_rules,
+            extra_fake_ip_filters: &extra_filters,
+            group_filtered_members: &empty_filter,
+        };
+        if let Ok(compiled) =
+            compile_mihomo_config_with_runtime_dir(&compile_input, Some(&state.paths.runtime_dir))
+        {
+            seeded_sha = compiled.sha256;
+            state.set_last_effective_tun_mtu(Some(compiled.stats.effective_tun_mtu));
+            state.set_node_proxy_name_map(compiled.node_id_to_proxy_name);
+            state.set_compiled_group_ids(Some(
+                compiled
+                    .group_mappings
+                    .iter()
+                    .map(|g| g.group_id.clone())
+                    .collect(),
+            ));
+        }
+    }
+
+    state
+        .hot_reload
+        .seed_active_state(
+            eff_cfg.clone(),
+            seeded_sha,
+            allocated,
+            effective_secret.clone(),
+        )
+        .await;
+    state.bump_core_session_generation();
+    state.clear_group_backoffs();
+    state.update_cached_runtime(status.clone());
+    state.clear_app_error();
+
+    state.attach_streams(
+        &status.controller_host,
+        status.controller_port,
+        &effective_secret,
+        cfg.log_level.clone(),
+    );
+
+    let mode_label = match handoff_mode {
+        catcloud_core::core_adapter::CoreHandoffMode::Service => "后台服务模式",
+        catcloud_core::core_adapter::CoreHandoffMode::Local => "桌面直启模式",
+    };
+    state.log_app_event(
+        "info",
+        "核心",
+        &format!(
+            "无感热切交接完成（{mode_label}）：已无缝接管原代理核心（PID {}，混合端口 {}，虚拟网卡 {}），现役网络连接全程未中断",
+            status.pid.unwrap_or(0),
+            status.mixed_port,
+            if status.tun_active_in_core { "开启" } else { "关闭" },
+        ),
+    );
+
+    // Sync standalone global pre-acceleration coordination cleanly if TUN is off and preaccel is enabled.
+    let eff_tun = eff_cfg.tun.enabled;
+    let real_tun_active =
+        status.running && eff_tun && (!status.managed_by_service || status.tun_active_in_core);
+    if !real_tun_active {
+        state
+            .global_preaccel
+            .sync_main_core_pid(status.pid.filter(|&p| p > 0));
+        if !state.shutting_down.load(Ordering::SeqCst)
+            && cfg.preaccel.enabled
+            && load_enabled_preaccel_relays(state).is_ok_and(|relays| !relays.is_empty())
+            && !state.global_preaccel.status().running
+        {
+            let _ = start_global_preaccel_engine(state, &cfg).await;
+        }
+    }
+
+    crate::commands::emit_runtime_snapshot(app, state);
+    sync_tray_and_window_side_effects(app, state, &cfg);
+    Ok(Some(build_runtime_info_dto(state)?))
+}
+
+
 /// Stop managed core temporarily for a restart WITHOUT clearing persisted system_proxy/tun toggles.
 /// Caller must hold `state.core_lifecycle_lock`.
 async fn stop_core_for_restart_locked(state: &AppState) -> Result<(), String> {

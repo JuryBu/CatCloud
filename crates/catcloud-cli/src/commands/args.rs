@@ -769,4 +769,28 @@ pub enum UpdateCommand {
         #[arg(long, default_value_t = 12)]
         timeout_secs: u64,
     },
+    /// Developer one-shot local hot-swap: stage a local build directory or portable .zip and zero-downtime swap the running shell
+    Hotswap {
+        /// Path to a local build directory (e.g. dist/portable folder) or local portable .zip archive
+        #[arg(long)]
+        from: PathBuf,
+        /// Optional target SemVer override (inferred from payload version.json or current version when omitted)
+        #[arg(long)]
+        target_version: Option<String>,
+        /// Optional current version override recorded as `from_version` (defaults to CLI version)
+        #[arg(long)]
+        from_version: Option<String>,
+        /// Permit hot-swapping onto the same SemVer (defaults to true for local developer iteration)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        allow_same_version: bool,
+        /// Relaunch silently to tray without popping the main window (`--silent-relaunch`)
+        #[arg(long)]
+        silent: bool,
+        /// Stage into `.update_staging/` without signaling the running desktop instance
+        #[arg(long)]
+        stage_only: bool,
+        /// Timeout in seconds waiting for desktop handoff acknowledgment
+        #[arg(long, default_value_t = 15)]
+        timeout_secs: u64,
+    },
 }

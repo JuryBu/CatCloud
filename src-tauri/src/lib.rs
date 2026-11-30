@@ -1123,6 +1123,28 @@ pub fn run_with_paths(paths: AppPaths) {
                         {
                             let _ = st.refresh_tun_service_snapshot_async(false).await;
                         }
+
+                        // Priority 0: seamlessly adopt a live Mihomo core handed off by the
+                        // outgoing shell during a zero-downtime portable hot-swap (0 ms drop).
+                        if catcloud_core::core_adapter::peek_core_handoff_ticket(
+                            &st.paths.runtime_dir,
+                        )
+                        .is_some()
+                        {
+                            match commands::try_adopt_handoff_core_internal(&auto_handle, &st).await
+                            {
+                                Ok(Some(_)) => {
+                                    return;
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "zero-downtime handoff adoption failed; falling back to normal auto-start: {err}"
+                                    );
+                                }
+                            }
+                        }
+
                         let cfg = st.snapshot_config();
                         let eff_tun = commands::effective_tun_enabled(&st, &cfg);
                         if cfg.tun.enabled && !eff_tun {
@@ -1194,8 +1216,13 @@ pub fn run_with_paths(paths: AppPaths) {
 
     let exit_app_handle = app.handle().clone();
     let mut cleanup = Some(move || {
+        let mut is_handoff = false;
         if let Some(st) = exit_app_handle.try_state::<AppState>() {
+            is_handoff = st.handoff_exit_active.load(std::sync::atomic::Ordering::Acquire);
             commands::emergency_cleanup_on_exit(&st);
+            if !is_handoff {
+                let _ = st.adapter.terminate_core_job_if_armed();
+            }
         }
         let _ = exit_job_ref.terminate_all();
         if let Ok(mut guard_lock) = exit_guard_ref.lock() {
@@ -1203,6 +1230,7 @@ pub fn run_with_paths(paths: AppPaths) {
                 si.release();
             }
         }
+        let _ = is_handoff;
     });
 
     app.run(move |app_handle, event| {

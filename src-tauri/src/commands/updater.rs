@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -29,6 +29,7 @@ use crate::commands::state::current_unix_ms;
 #[cfg(target_os = "windows")]
 use crate::commands::state::open_directory_in_os;
 use crate::commands::system_proxy::emergency_cleanup_on_exit;
+use crate::commands::system_proxy::handoff_cleanup_on_exit;
 use crate::commands::tray_runtime::emit_runtime_snapshot;
 use crate::commands::tray_runtime::sync_tray_and_window_side_effects;
 
@@ -1662,10 +1663,102 @@ pub(in crate::commands) fn collect_portable_update_relaunch_args(
 }
 
 
-/// Cross-process in-place portable update handoff triggered via `catcloud update apply`.
-/// Verifies SHA-256 integrity, portable install kind, and anti-downgrade rules inside the
-/// running process, then stops core and relaunches itself with `--apply-staged-update`
-/// (inheriting elevated token with zero UAC prompt and optional `--silent-relaunch`).
+/// Check whether `pending` passes version eligibility against `current_version`, honoring
+/// `allow_same_version` for explicit local developer hot-swap builds while still blocking downgrades.
+fn is_staged_portable_version_eligible(
+    pending: &catcloud_core::updater::PendingUpdateMetadata,
+    current_version: &str,
+    include_prerelease: bool,
+) -> bool {
+    if pending.allow_same_version {
+        match (
+            catcloud_core::updater::parse_semver(&pending.target_version),
+            catcloud_core::updater::parse_semver(current_version),
+        ) {
+            (Ok(target), Ok(cur)) => target >= cur,
+            _ => false,
+        }
+    } else {
+        catcloud_core::updater::is_update_available_for_channel(
+            &pending.target_version,
+            current_version,
+            include_prerelease,
+        )
+        .unwrap_or(false)
+    }
+}
+
+
+/// Prepare the running desktop process for a portable shell swap.
+///
+/// - When a core is currently alive and the staged portable update does NOT modify the running
+///   `mihomo` binary, arms a 30-second zero-downtime handoff (supporting both helper-service and
+///   direct local modes), keeps Mihomo/TUN/system-proxy untouched, and stops only auxiliary
+///   streams/probes (`handoff_cleanup_on_exit` + `job_guard.terminate_all`).
+/// - Otherwise (or if handoff preparation fails, e.g. against an older helper service binary),
+///   gracefully falls back to full `emergency_cleanup_on_exit` + core termination so updates never
+///   fail or stall.
+async fn prepare_portable_swap_exit(
+    app: &AppHandle,
+    state: &AppState,
+    pending: &catcloud_core::updater::PendingUpdateMetadata,
+    app_root: &Path,
+) -> Option<catcloud_core::core_adapter::CoreHandoffMode> {
+    let mut handoff_mode: Option<catcloud_core::core_adapter::CoreHandoffMode> = None;
+
+    if state.adapter.has_live_controller().await {
+        let active_bin = state.adapter.active_binary_path().await;
+        let core_binary_changed = active_bin.as_deref().is_some_and(|bin| {
+            catcloud_core::updater::staged_update_changes_file(pending, app_root, bin)
+        });
+        if !core_binary_changed {
+            match state
+                .adapter
+                .prepare_zero_downtime_handoff(&state.paths.runtime_dir, 30)
+                .await
+            {
+                Ok(ticket) => {
+                    state.handoff_exit_active.store(true, Ordering::SeqCst);
+                    handoff_mode = Some(ticket.mode);
+                }
+                Err(err) => {
+                    tracing::info!(
+                        error = %err,
+                        "zero-downtime handoff unavailable for this swap; falling back to standard graceful restart"
+                    );
+                }
+            }
+        } else {
+            tracing::info!(
+                "staged update modifies active Mihomo binary; using standard graceful core restart"
+            );
+        }
+    }
+
+    let app_cleanup = app.clone();
+    let is_handoff = handoff_mode.is_some();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(st) = app_cleanup.try_state::<AppState>() {
+            if is_handoff {
+                handoff_cleanup_on_exit(&st);
+                let _ = st.job_guard.terminate_all();
+            } else {
+                emergency_cleanup_on_exit(&st);
+                let _ = st.job_guard.terminate_all();
+                let _ = st.adapter.terminate_core_job_if_armed();
+            }
+        }
+    })
+    .await;
+
+    handoff_mode
+}
+
+
+/// Cross-process in-place portable update handoff triggered via `catcloud update apply` or
+/// `catcloud update hotswap`. Verifies SHA-256 integrity, portable install kind, and anti-downgrade
+/// rules inside the running process, arms zero-downtime core handoff whenever the core binary is
+/// unchanged, and relaunches itself with `--apply-staged-update` (zero UAC prompt).
 pub(in crate::commands) async fn handle_cross_process_portable_self_update(
     app: &AppHandle,
     state: &AppState,
@@ -1717,15 +1810,13 @@ pub(in crate::commands) async fn handle_cross_process_portable_self_update(
                 if pending.kind != catcloud_core::updater::StagedUpdateKind::PortableZip {
                     return Err("已暂存更新包不是便携版 ZIP，已拒绝原地热切".to_string());
                 }
-                if !catcloud_core::updater::is_update_available_for_channel(
-                    &pending.target_version,
+                if !is_staged_portable_version_eligible(
+                    &pending,
                     &current_version,
                     include_prerelease,
-                )
-                .unwrap_or(false)
-                {
+                ) {
                     return Err(format!(
-                        "暂存版本 v{} 不高于当前版本 v{}",
+                        "暂存版本 v{} 不满足升级条件（当前 v{}）",
                         pending.target_version, current_version
                     ));
                 }
@@ -1752,14 +1843,7 @@ pub(in crate::commands) async fn handle_cross_process_portable_self_update(
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let args = collect_portable_update_relaunch_args(&raw_args, silent_relaunch);
 
-    let app_cleanup = app.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Some(st) = app_cleanup.try_state::<AppState>() {
-            emergency_cleanup_on_exit(&st);
-            let _ = st.job_guard.terminate_all();
-        }
-    })
-    .await;
+    let handoff_mode = prepare_portable_swap_exit(app, state, &pending, &app_root).await;
 
     let exe_clone = exe.clone();
     let app_root_clone = app_root.clone();
@@ -1771,8 +1855,28 @@ pub(in crate::commands) async fn handle_cross_process_portable_self_update(
     .and_then(|r| r.map_err(|e| format!("拉起重启更新进程失败：{e}")));
 
     if let Err(err) = spawn_res {
+        state.handoff_exit_active.store(false, Ordering::SeqCst);
         state.shutting_down.store(false, Ordering::SeqCst);
         state.exit_cleanup_done.store(false, Ordering::SeqCst);
+        if handoff_mode.is_some() {
+            state
+                .adapter
+                .abort_zero_downtime_handoff(&state.paths.runtime_dir)
+                .await;
+            let status = state.adapter.status().await;
+            let secret = state.adapter.controller_secret().await;
+            let latest_cfg = state.snapshot_config();
+            state.attach_streams(
+                &status.controller_host,
+                status.controller_port,
+                &secret,
+                latest_cfg.log_level.clone(),
+            );
+            state.update_cached_runtime(status);
+            emit_runtime_snapshot(app, state);
+            sync_tray_and_window_side_effects(app, state, &latest_cfg);
+            return reject(format!("{err}；已自动恢复原核心看门狗，当前网络连接未受影响"));
+        }
         let latest_status = state.adapter.status().await;
         state.update_cached_runtime(latest_status);
         let latest_cfg = state.snapshot_config();
@@ -1781,8 +1885,20 @@ pub(in crate::commands) async fn handle_cross_process_portable_self_update(
         return reject(format!("{err}；核心已停止，请重试更新或手动重连"));
     }
 
+    let (level_str, mode_desc) = match handoff_mode {
+        Some(catcloud_core::core_adapter::CoreHandoffMode::Service) => (
+            "portable_zero_downtime_handoff_service",
+            "零断流交接（后台服务模式）",
+        ),
+        Some(catcloud_core::core_adapter::CoreHandoffMode::Local) => (
+            "portable_zero_downtime_handoff_local",
+            "零断流交接（桌面直启模式）",
+        ),
+        None => ("portable_self_update_relaunch", "标准热切重启"),
+    };
+
     let msg = format!(
-        "收到跨进程自热切指令：已拉起 v{} 便携更新换轨进程（静默：{}），应用即将退出并无缝重启",
+        "收到跨进程自热切指令：已拉起 v{} 便携换壳进程（{mode_desc}，静默：{}），应用即将无缝切换",
         pending.target_version, silent_relaunch
     );
     state.log_app_event("info", "软件更新", &msg);
@@ -1791,7 +1907,7 @@ pub(in crate::commands) async fn handle_cross_process_portable_self_update(
         req_id,
         applied: true,
         rejected: false,
-        level: Some("portable_self_update_relaunch".to_string()),
+        level: Some(level_str.to_string()),
         error: None,
         completed_at_ms: current_unix_ms(),
     };
@@ -1883,13 +1999,11 @@ pub async fn apply_staged_update_and_restart(
                             .to_string(),
                     );
                 }
-                if !catcloud_core::updater::is_update_available_for_channel(
-                    &pending.target_version,
+                if !is_staged_portable_version_eligible(
+                    &pending,
                     &current_version,
                     include_prerelease,
-                )
-                .unwrap_or(false)
-                {
+                ) {
                     let _ = catcloud_core::updater::purge_staged_update(&staging_dir);
                     return Err(format!(
                         "预下载版本 v{} 不高于当前版本 v{}，已自动清理",
@@ -1920,16 +2034,9 @@ pub async fn apply_staged_update_and_restart(
             let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
             let args = collect_portable_update_relaunch_args(&raw_args, false);
 
-            // Track A (PortableZip, no UAC): synchronously stop core/TUN/WinDivert, clear owned
-            // OS proxy, and release child process file locks BEFORE spawning the swapper binary.
-            let app_cleanup = app.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Some(st) = app_cleanup.try_state::<AppState>() {
-                    emergency_cleanup_on_exit(&st);
-                    let _ = st.job_guard.terminate_all();
-                }
-            })
-            .await;
+            // Track A (PortableZip, no UAC): arm zero-downtime core handoff whenever the running
+            // Mihomo binary itself is unchanged; otherwise perform full graceful teardown first.
+            let handoff_mode = prepare_portable_swap_exit(&app, &state, &verified, &app_root).await;
 
             let exe_clone = exe.clone();
             let app_root_clone = app_root.clone();
@@ -1945,8 +2052,28 @@ pub async fn apply_staged_update_and_restart(
             .and_then(|r| r.map_err(|e| format!("拉起重启更新进程失败：{e}")));
             if let Err(err) = spawn_res {
                 // Restore exit flags so user can retry or exit normally without getting stuck.
+                state.handoff_exit_active.store(false, Ordering::SeqCst);
                 state.shutting_down.store(false, Ordering::SeqCst);
                 state.exit_cleanup_done.store(false, Ordering::SeqCst);
+                if handoff_mode.is_some() {
+                    state
+                        .adapter
+                        .abort_zero_downtime_handoff(&state.paths.runtime_dir)
+                        .await;
+                    let latest_status = state.adapter.status().await;
+                    let secret = state.adapter.controller_secret().await;
+                    let latest_cfg = state.snapshot_config();
+                    state.attach_streams(
+                        &latest_status.controller_host,
+                        latest_status.controller_port,
+                        &secret,
+                        latest_cfg.log_level.clone(),
+                    );
+                    state.update_cached_runtime(latest_status);
+                    emit_runtime_snapshot(&app, &state);
+                    sync_tray_and_window_side_effects(&app, &state, &latest_cfg);
+                    return Err(format!("{err}；已自动恢复原核心看门狗，当前网络连接未受影响"));
+                }
                 let latest_status = state.adapter.status().await;
                 state.update_cached_runtime(latest_status);
                 let latest_cfg = state.snapshot_config();
@@ -1955,7 +2082,11 @@ pub async fn apply_staged_update_and_restart(
                 return Err(format!("{err}；核心已停止，请重试更新或手动重连"));
             }
 
-            let msg = format!("已拉起 v{target_version} 便携更新换轨进程，应用即将优雅退出并重启");
+            let msg = if handoff_mode.is_some() {
+                format!("已拉起 v{target_version} 无感换壳进程，代理核心将全程不断流无缝交接")
+            } else {
+                format!("已拉起 v{target_version} 便携更新换轨进程，应用即将优雅退出并重启")
+            };
             state.log_app_event("info", "软件更新", &msg);
 
             apply_guard.keep_locked();
