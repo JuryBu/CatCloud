@@ -35,6 +35,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
 };
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories, SetDllDirectoryW,
 };
@@ -72,6 +75,17 @@ pub fn harden_dll_search_order() {
     unsafe {
         let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
         let _ = SetDllDirectoryW(empty.as_ptr());
+    }
+}
+
+/// Suppress modal OS error dialogs (such as `0xC0000142` DLL init popups) for this process and
+/// any spawned child processes that inherit the error mode.
+pub fn suppress_os_error_dialogs() {
+    // SAFETY: Standard Win32 process error mode flags.
+    unsafe {
+        let _ = SetErrorMode(
+            SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX,
+        );
     }
 }
 

@@ -346,14 +346,14 @@ const HomeLiveKpiGrid = memo(function HomeLiveKpiGrid({
 const HomeCompactTrafficRates = memo(function HomeCompactTrafficRates() {
   const traffic = useLatestTraffic();
   return (
-    <div className="flex shrink-0 items-center gap-2.5 cc-mono cc-tabular text-xs font-semibold">
-      <span className="inline-flex items-center gap-1 whitespace-nowrap text-[var(--coral)]">
+    <div className="flex shrink-0 items-center gap-2 cc-mono cc-tabular text-xs font-semibold">
+      <span className="inline-flex w-[94px] shrink-0 items-center gap-1 whitespace-nowrap text-[var(--coral)]">
         <ArrowUp className="h-3.5 w-3.5 shrink-0" />
-        <span>{formatRate(traffic.up_bps)}</span>
+        <span className="truncate">{formatRate(traffic.up_bps)}</span>
       </span>
-      <span className="inline-flex items-center gap-1 whitespace-nowrap text-[var(--sky)]">
+      <span className="inline-flex w-[94px] shrink-0 items-center gap-1 whitespace-nowrap text-[var(--sky)]">
         <ArrowDown className="h-3.5 w-3.5 shrink-0" />
-        <span>{formatRate(traffic.down_bps)}</span>
+        <span className="truncate">{formatRate(traffic.down_bps)}</span>
       </span>
     </div>
   );

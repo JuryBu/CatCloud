@@ -797,14 +797,14 @@ export function TrafficSparkline({
           <div className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
             <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--coral)]" />
             <span className="text-[var(--muted)]">上传</span>
-            <span className="cc-mono font-semibold text-[var(--text)]">
+            <span className="inline-block w-[74px] text-right cc-mono cc-tabular font-semibold text-[var(--text)]">
               {formatRate(latest.up_bps)}
             </span>
           </div>
           <div className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
             <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--sky)]" />
             <span className="text-[var(--muted)]">下载</span>
-            <span className="cc-mono font-semibold text-[var(--text)]">
+            <span className="inline-block w-[74px] text-right cc-mono cc-tabular font-semibold text-[var(--text)]">
               {formatRate(latest.down_bps)}
             </span>
           </div>

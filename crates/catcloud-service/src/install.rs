@@ -29,14 +29,14 @@ use crate::protocol::{
     validate_result_nonce, validate_uninstall_result_filename,
 };
 use crate::win_acl::{
-    OwnedHandle, OwnedLocalPtr, SendHandle, assert_handle_not_reparse,
+    OwnedHandle, OwnedLocalPtr, OwnedSecurityDescriptor, SendHandle, assert_handle_not_reparse,
     clear_dir_contents_no_reparse, create_well_known_sid, current_process_user_sid_string,
     ensure_protected_dir_elevated, get_final_path_by_handle, is_current_process_elevated,
     is_file_owner_ba_or_sy, lock_existing_file_acl_ba, open_path_no_reparse, os_to_wide_null,
     paths_equal_ci, paths_strictly_contained_ci, probe_entry_no_reparse,
     read_file_no_reparse_bounded, remove_dir_tree_no_reparse, remove_entry_no_reparse,
-    strip_verbatim_prefix, to_wide_null, verify_and_canonicalize_user_sid,
-    verify_existing_path_no_reparse, write_protected_file_atomic,
+    strip_verbatim_prefix, suppress_os_error_dialogs, to_wide_null,
+    verify_and_canonicalize_user_sid, verify_existing_path_no_reparse, write_protected_file_atomic,
 };
 use chrono::Utc;
 use sha2::{Digest, Sha256};
@@ -79,10 +79,16 @@ use windows_sys::Win32::System::Services::{
     SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
     SERVICE_WIN32_OWN_PROCESS, StartServiceW,
 };
+use windows_sys::Win32::System::StationsAndDesktops::{
+    CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW,
+    GetProcessWindowStation, GetUserObjectInformationW, HDESK, HWINSTA, SetProcessWindowStation,
+    UOI_NAME,
+};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_SYNCHRONIZE,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DETACHED_PROCESS,
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+    PROCESS_SYNCHRONIZE, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
 };
 
 const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
@@ -165,6 +171,147 @@ fn probe_staging_dir_sddl(cur_user_sid: &str) -> String {
 
 fn probe_file_temp_sddl(cur_user_sid: &str) -> String {
     format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{cur_user_sid})")
+}
+
+/// Protected DACL + Low Mandatory Integrity Label (`S:(ML;;NW;;;LW)`) for the disposable
+/// non-interactive WindowStation and Desktop hosting the Low IL `mihomo -v` probe.
+///
+/// An elevated UAC split-token's Logon SID is absent from `WinSta0\Default`'s DACL once
+/// `BUILTIN\Administrators` is marked deny-only via `CreateRestrictedToken`, which causes child
+/// initialization to fail with `0xC0000142 (STATUS_DLL_INIT_FAILED)`. Using a private disposable
+/// WindowStation + Desktop (Chromium `CreateAltWindowStation` pattern) grants explicit access to
+/// `cur_user_sid` at Low IL while completely isolating the probe from `WinSta0\Default`.
+fn probe_alt_desktop_sddl(cur_user_sid: &str) -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{cur_user_sid})S:(ML;;NW;;;LW)")
+}
+
+/// Disposable non-interactive WindowStation + Desktop pair for sandboxed Low IL child probing.
+struct IsolatedProbeDesktop {
+    winsta: HWINSTA,
+    desktop: HDESK,
+    desktop_spec: String,
+}
+
+impl IsolatedProbeDesktop {
+    fn create(cur_user_sid: &str) -> Result<Self, String> {
+        // READ_CONTROL | WINSTA_ENUMDESKTOPS | WINSTA_READATTRIBUTES | WINSTA_CREATEDESKTOP
+        // | WINSTA_EXITWINDOWS | WINSTA_ACCESSGLOBALATOMS | WINSTA_ENUMERATE | WINSTA_WRITEATTRIBUTES
+        const WINSTA_PROBE_ACCESS: u32 =
+            0x0002_0000 | 0x0001 | 0x0002 | 0x0008 | 0x0010 | 0x0020 | 0x0100 | 0x0200;
+        const DESKTOP_PROBE_ACCESS: u32 = 0x000F_01FF;
+
+        let sddl = probe_alt_desktop_sddl(cur_user_sid);
+        let sd = OwnedSecurityDescriptor::from_sddl(&sddl)?;
+        let sa = sd.as_security_attributes();
+
+        let orig_ws = unsafe { GetProcessWindowStation() };
+        if orig_ws.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!("GetProcessWindowStation failed (win32_err={err})"));
+        }
+
+        // Passing NULL lets Windows auto-generate a session-scoped non-interactive WindowStation
+        // name without requiring `SeTcbPrivilege`.
+        let ws = unsafe { CreateWindowStationW(std::ptr::null(), 0, WINSTA_PROBE_ACCESS, &sa) };
+        if ws.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!("CreateWindowStationW failed (win32_err={err})"));
+        }
+
+        let mut name_buf = vec![0u16; 256];
+        let mut needed: u32 = 0;
+        let name_ok = unsafe {
+            GetUserObjectInformationW(
+                ws,
+                UOI_NAME,
+                name_buf.as_mut_ptr().cast(),
+                (name_buf.len() * std::mem::size_of::<u16>()) as u32,
+                &mut needed,
+            )
+        };
+        if name_ok == 0 {
+            let err = unsafe { GetLastError() };
+            unsafe {
+                let _ = CloseWindowStation(ws);
+            }
+            return Err(format!(
+                "GetUserObjectInformationW(UOI_NAME) failed (win32_err={err})"
+            ));
+        }
+        let nul_pos = name_buf.iter().position(|&c| c == 0).unwrap_or(name_buf.len());
+        let ws_name = String::from_utf16_lossy(&name_buf[..nul_pos]);
+        if ws_name.is_empty() {
+            unsafe {
+                let _ = CloseWindowStation(ws);
+            }
+            return Err("auto-generated probe WindowStation name was empty".to_string());
+        }
+
+        let desk_nonce = generate_random_hex(4)?;
+        let desk_name = format!("cc_probe_{desk_nonce}");
+        let desk_wide = to_wide_null(&desk_name);
+
+        let sw_ok = unsafe { SetProcessWindowStation(ws) };
+        if sw_ok == 0 {
+            let err = unsafe { GetLastError() };
+            unsafe {
+                let _ = CloseWindowStation(ws);
+            }
+            return Err(format!("SetProcessWindowStation(alt) failed (win32_err={err})"));
+        }
+
+        let desk = unsafe {
+            CreateDesktopW(
+                desk_wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                DESKTOP_PROBE_ACCESS,
+                &sa,
+            )
+        };
+        let desk_err = if desk.is_null() {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+
+        // Always restore the process's original WindowStation immediately.
+        unsafe {
+            let _ = SetProcessWindowStation(orig_ws);
+        }
+        drop(sd);
+
+        if desk.is_null() {
+            unsafe {
+                let _ = CloseWindowStation(ws);
+            }
+            return Err(format!("CreateDesktopW(alt) failed (win32_err={desk_err})"));
+        }
+
+        Ok(Self {
+            winsta: ws,
+            desktop: desk,
+            desktop_spec: format!("{ws_name}\\{desk_name}"),
+        })
+    }
+}
+
+impl Drop for IsolatedProbeDesktop {
+    fn drop(&mut self) {
+        if !self.desktop.is_null() {
+            unsafe {
+                let _ = CloseDesktop(self.desktop);
+            }
+            self.desktop = std::ptr::null_mut();
+        }
+        if !self.winsta.is_null() {
+            unsafe {
+                let _ = CloseWindowStation(self.winsta);
+            }
+            self.winsta = std::ptr::null_mut();
+        }
+    }
 }
 
 /// Write an action result JSON into `<service_root>\last-result-<nonce>.json`, falling back to
@@ -795,11 +942,14 @@ impl Drop for StagingAclRestoreGuard {
 /// (`ActiveProcessLimit = 1`), and minimal `CREATE_UNICODE_ENVIRONMENT` block with a strict
 /// 2-second timeout and 8 KiB output cap.
 fn probe_mihomo_version_low_il(staged_mihomo: &Path) -> Result<String, String> {
+    suppress_os_error_dialogs();
+
     // Temporarily grant current process user SID traverse-only (`FX`) on `staging\` and `FRFX`
     // on the single staged file so the restricted token (whose `BUILTIN\Administrators` group is
     // deny-only and `SeChangeNotifyPrivilege` is stripped) can traverse & execute it. Both ACLs
     // are restored unconditionally before returning.
     let cur_user_sid = current_process_user_sid_string()?;
+    let alt_desktop = IsolatedProbeDesktop::create(&cur_user_sid).ok();
     let staging_parent = staged_mihomo.parent().map(Path::to_path_buf);
     if let Some(ref dir) = staging_parent {
         let temp_dir_sddl = probe_staging_dir_sddl(&cur_user_sid);
@@ -977,8 +1127,14 @@ fn probe_mihomo_version_low_il(staged_mihomo: &Path) -> Result<String, String> {
         quote_win32_arg(&clean_bin.to_string_lossy())
     ));
 
+    let mut desktop_wide: Option<Vec<u16>> = alt_desktop
+        .as_ref()
+        .map(|d| to_wide_null(&d.desktop_spec));
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    if let Some(ref mut desk_w) = desktop_wide {
+        si.lpDesktop = desk_w.as_mut_ptr();
+    }
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = if nul_in.is_valid() {
         nul_in.0
@@ -997,7 +1153,7 @@ fn probe_mihomo_version_low_il(staged_mihomo: &Path) -> Result<String, String> {
             std::ptr::null(),
             std::ptr::null(),
             1,
-            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
             env_block.as_ptr().cast(),
             cwd_wide.as_ptr(),
             &si,
@@ -1045,25 +1201,34 @@ fn probe_mihomo_version_low_il(staged_mihomo: &Path) -> Result<String, String> {
         collected
     });
 
-    let wait_rc = unsafe { WaitForSingleObject(proc_h.0, 2000) };
+    let wait_rc = unsafe { WaitForSingleObject(proc_h.0, 6000) };
     if wait_rc != WAIT_OBJECT_0 {
         unsafe {
             let _ = TerminateJobObject(job.0, 1);
         }
         drop(proc_h);
         let _ = reader_thread.join();
+        drop(alt_desktop);
         let _ = lock_existing_file_acl_ba(staged_mihomo, STAGING_DIR_SDDL);
-        return Err("Low IL mihomo -v probe timed out after 2 seconds".to_string());
+        return Err("Low IL mihomo -v probe timed out after 6 seconds".to_string());
     }
+    let mut probe_exit_code: u32 = 0;
+    let got_exit = unsafe { GetExitCodeProcess(proc_h.0, &mut probe_exit_code) } != 0;
     unsafe {
         let _ = TerminateJobObject(job.0, 0);
     }
     drop(proc_h);
+    drop(alt_desktop);
     let _ = lock_existing_file_acl_ba(staged_mihomo, STAGING_DIR_SDDL);
 
     let output = reader_thread
         .join()
         .map_err(|_| "probe reader thread panicked".to_string())?;
+    if got_exit && probe_exit_code != 0 {
+        return Err(format!(
+            "Low IL mihomo -v probe exited with code 0x{probe_exit_code:08X}"
+        ));
+    }
     if output.len() > MAX_VERSION_PROBE_OUTPUT_BYTES {
         return Err("mihomo -v probe output exceeded 8 KiB limit".to_string());
     }
@@ -1403,6 +1568,7 @@ mod tests {
             ),
             ("probe_staging_dir_sddl", probe_staging_dir_sddl(sample_sid)),
             ("probe_file_temp_sddl", probe_file_temp_sddl(sample_sid)),
+            ("probe_alt_desktop_sddl", probe_alt_desktop_sddl(sample_sid)),
         ];
         for (label, sddl) in sddls {
             assert!(
@@ -1414,5 +1580,24 @@ mod tests {
             sd.extract_dacl()
                 .unwrap_or_else(|e| panic!("{label} failed DACL extraction: {e}"));
         }
+    }
+
+    #[test]
+    fn isolated_probe_desktop_creates_and_restores_window_station() {
+        let cur_sid = current_process_user_sid_string().expect("current user SID");
+        let orig_ws = unsafe { GetProcessWindowStation() };
+        let desktop = IsolatedProbeDesktop::create(&cur_sid)
+            .expect("IsolatedProbeDesktop::create must succeed on Windows");
+        assert!(
+            desktop.desktop_spec.contains('\\'),
+            "desktop_spec must include WindowStation\\Desktop: {}",
+            desktop.desktop_spec
+        );
+        let after_ws = unsafe { GetProcessWindowStation() };
+        assert_eq!(
+            orig_ws, after_ws,
+            "original process WindowStation must be restored immediately"
+        );
+        drop(desktop);
     }
 }

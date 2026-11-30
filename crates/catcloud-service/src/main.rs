@@ -6,8 +6,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     #[cfg(windows)]
     {
-        // First-line DLL search-order hardening before any dynamic library load.
+        // First-line DLL search-order hardening and OS error-dialog suppression before any load.
         catcloud_service::win_acl::harden_dll_search_order();
+        catcloud_service::win_acl::suppress_os_error_dialogs();
         run_windows_cli()
     }
 
