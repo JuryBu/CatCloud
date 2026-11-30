@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.1.7] - 2026-11-30
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.1.7-windows-x64-setup.exe`（安装版）或 `CatCloud-0.1.7-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.1.7-windows-arm64-setup.exe` 或 `CatCloud-0.1.7-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.1.7-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.1.7-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 修复 Windows 一次性授权虚拟网卡后台服务安装失败
+- **彻底修复首次安装后台服务报 `exited with code 1`**：将 `catcloud-service.exe` 安装/同步/卸载路径中 4 处受保护目录与文件 SDDL 的非标准写法 `RX` 全部修正为 Windows 原生标准权限 `FRFX`（解决 Win32 `ConvertStringSecurityDescriptorToSecurityDescriptorW` 返回 `ERROR_INVALID_ACL (1336)` 导致一键安装直接失败的问题），并新增真 Win32 API 单元测试覆盖全部生产 SDDL 字符串防止复发。
+- **补齐低完整性内核探活目录遍历权与精确错误回传**：在 Low IL 受限令牌执行 `mihomo -v` 校验窗口内，为 `staging\` 目录临时赋予当前用户非继承遍历权限（`FX`）并经 RAII 守卫无条件恢复；早期安装或同步失败时自动回退将诊断结果写入受保护父目录 `%ProgramData%\CatCloud\last-result-<nonce>.json` 并由客户端双路径回读展示具体原因，不再丢失失败详情。
+
+### 应用内更新说明 Markdown 完整排版渲染
+- **预下载更新弹窗与设置页更新卡片完整渲染 Markdown**：新增零第三方依赖、零 `innerHTML` 的安全 Markdown 解析与 React 渲染组件，完整支持小标题、有序/无序列表、粗体、斜体、行内代码徽章、引用块与安全 `http/https` 外链，彻底告别更新说明区直接裸显原始符号的问题。
+- **首屏直显本次更新重点**：应用内更新弹窗自动将开头的跨平台手动选包指引引用块收进一行可展开折叠条（同步补齐中 / 英 / 日 / 俄四语词条），首屏一眼看清本版核心改动。
+
 ## [0.1.6] - 2026-11-29
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

@@ -473,11 +473,11 @@ const initialPreviewTunServiceVersion: string | null =
   initialPreviewTunServiceStatus === "unsupported"
     ? null
     : initialPreviewTunServiceStatus === "service_outdated"
-      ? "0.1.5"
-      : "0.1.6";
+      ? "0.1.6"
+      : "0.1.7";
 let mockProcessElevated = false;
 
-const MOCK_UPDATE_VERSION = "0.1.6";
+const MOCK_UPDATE_VERSION = "0.1.7";
 const MOCK_UPDATE_SHA256 =
   "8f4e2a91c6d07b3f5e1a84c29d0b7e63f1a24c8b9e0d3f5a7c1b2d4e6f8a9012";
 const MOCK_UPDATE_SIZE_BYTES = 28_521_267;
@@ -542,7 +542,7 @@ function buildMockPendingUpdateDto(
 }
 
 let mockPendingUpdate: PendingUpdatePromptDto | null = previewUpdateModal
-  ? buildMockPendingUpdateDto("0.1.5", DEFAULT_APP_CONFIG.update.repo)
+  ? buildMockPendingUpdateDto("0.1.6", DEFAULT_APP_CONFIG.update.repo)
   : null;
 let mockPowerOffTakeoverMemory: [boolean, boolean] | null = null;
 const mockUpdateReadyListeners = new Set<(payload: PendingUpdatePromptDto) => void>();
