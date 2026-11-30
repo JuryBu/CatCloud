@@ -260,6 +260,12 @@ pub struct PreAccelRelay {
     pub last_mbps: Option<f64>,
     pub last_up_mbps: Option<f64>,
     pub last_down_mbps: Option<f64>,
+    /// Theoretical maximum upload throughput (Mbps) measured directly through this relay alone.
+    #[serde(default)]
+    pub last_direct_up_mbps: Option<f64>,
+    /// Theoretical maximum download throughput (Mbps) measured directly through this relay alone.
+    #[serde(default)]
+    pub last_direct_down_mbps: Option<f64>,
     /// Display name of the overseas reference node used in the last two-hop speed benchmark.
     #[serde(default)]
     pub last_speed_ref_node: Option<String>,
@@ -288,6 +294,8 @@ impl Default for PreAccelRelay {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
             last_speed_ref_node: None,
             supports_ipv6: false,
         }

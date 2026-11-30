@@ -1007,6 +1007,14 @@ pub(in crate::commands) fn format_subscription_error_zh(raw: &str) -> String {
         "无权限读取订阅来源，请检查文件或程序访问权限".to_string()
     } else if lower.contains("cooldown") {
         "订阅刷新过于频繁，请稍候片刻再试".to_string()
+    } else if cleaned.contains("proxies 为空")
+        || cleaned.contains("未找到任何可用节点")
+        || cleaned.contains("未找到任何可用的代理节点")
+        || cleaned.contains("未解析到任何有效节点")
+        || cleaned.contains("缺少 proxies")
+    {
+        "订阅链接可访问，但返回的节点列表为空（请确认套餐未到期，或该订阅仅返回兼容客户端格式）"
+            .to_string()
     } else if lower.contains("expected ")
         || lower.contains("invalid ")
         || lower.contains("missing field")
@@ -1050,15 +1058,17 @@ async fn refresh_single_subscription_inner(
                 catcloud_mixed_port,
                 sys_proxy.as_ref(),
             );
-            let fetched = catcloud_core::subscription::parser::fetch_subscription_url_with_fallback(
-                &sub.url_or_cmd,
-                &proxy_candidates,
-                &FetchOptions::default(),
-            )
-            .await
-            .map_err(|e| format_subscription_error_zh(&e.to_string()))?;
+            let (parsed, used_proxy, fallback_ua) =
+                catcloud_core::subscription::parser::fetch_and_parse_subscription_with_fallback_meta(
+                    sub,
+                    catcloud_core::subscription::DEFAULT_SUBSCRIPTION_TIMEOUT,
+                    &proxy_candidates,
+                    &FetchOptions::default(),
+                )
+                .await
+                .map_err(|e| format_subscription_error_zh(&e.to_string()))?;
 
-            if let Some(ref used_proxy) = fetched.used_proxy {
+            if let Some(ref used_proxy) = used_proxy {
                 state.log_app_event(
                     "info",
                     "订阅",
@@ -1068,12 +1078,15 @@ async fn refresh_single_subscription_inner(
                     ),
                 );
             }
-
-            let mut parsed = fetched
-                .parse(&sub.id)
-                .map_err(|e| format_subscription_error_zh(&e.to_string()))?;
-            if parsed.etag.is_none() {
-                parsed.etag = fetched.etag;
+            if let Some(ref ua) = fallback_ua {
+                state.log_app_event(
+                    "info",
+                    "订阅",
+                    &format!(
+                        "订阅「{}」已自动切换兼容客户端标识（{ua}）拉取并解析成功",
+                        sub.name
+                    ),
+                );
             }
             parsed
         }

@@ -18,6 +18,7 @@ use catcloud_core::preaccel::campus::CampusPortalState;
 use catcloud_core::preaccel::campus::probe_campus_portal_with_fallback;
 use catcloud_core::probe::DEFAULT_READY_TIMEOUT;
 use catcloud_core::probe::IsolatedProbeCore;
+use catcloud_core::probe::RelayDualSpeedPorts;
 use catcloud_core::probe::ThroughputProbeConfig;
 use catcloud_core::probe::build_isolated_http_client;
 use catcloud_core::probe::run_download_probe_with_config;
@@ -1548,8 +1549,176 @@ pub(in crate::commands) fn select_target_relays_ordered(
 }
 
 
+/// Measure theoretical maximum single-hop upload & download throughput directly through the
+/// domestic relay (bypassing overseas landing nodes).
+/// - Download uses high-speed domestic mirror Range (`bytes=0-4194303`, 4 MiB) with Tencent ->
+///   Aliyun -> Cloudflare fallback.
+/// - Upload runs directly through the single-hop relay to Cloudflare's high-capacity receiver.
+async fn run_relay_direct_theoretical_speed(
+    direct_port: u16,
+    relay_id: &str,
+    label: &str,
+) -> PreAccelSideSpeedDto {
+    let measured_up: Arc<Mutex<Option<f64>>> = Arc::new(Mutex::new(None));
+    let measured_down: Arc<Mutex<Option<f64>>> = Arc::new(Mutex::new(None));
+    let up_ref = Arc::clone(&measured_up);
+    let down_ref = Arc::clone(&measured_down);
+
+    let fut = async move {
+        let client = match build_isolated_http_client(direct_port, Duration::from_secs(12)) {
+            Ok(c) => c,
+            Err(e) => {
+                return PreAccelSideSpeedDto {
+                    ok: false,
+                    latency_ms: None,
+                    up_mbps: None,
+                    down_mbps: None,
+                    error: Some(format!("{label}直连理论测速通道初始化失败：{e}")),
+                };
+            }
+        };
+
+        // 1. Theoretical download via domestic mirror Range 4 MiB (fallback to Cloudflare)
+        const TARGET_DL_BYTES: usize = 4 * 1024 * 1024;
+        const MIN_VALID_DL_BYTES: usize = 256 * 1024;
+        let dl_candidates: &[(&str, bool)] = &[
+            ("https://mirrors.cloud.tencent.com/ubuntu/ls-lR.gz", true),
+            ("https://mirrors.aliyun.com/ubuntu/ls-lR.gz", true),
+            ("https://speed.cloudflare.com/__down?bytes=4194304", false),
+        ];
+        let mut down_mbps: Option<f64> = None;
+        let mut down_err: Option<String> = None;
+        for &(url, use_range) in dl_candidates {
+            let mut req = client.get(url).timeout(Duration::from_secs(8));
+            if use_range {
+                req = req.header(
+                    reqwest::header::RANGE,
+                    format!("bytes=0-{}", TARGET_DL_BYTES - 1),
+                );
+            }
+            let Ok(mut resp) = req.send().await else {
+                down_err = Some("理论下行建连失败".to_string());
+                continue;
+            };
+            let status = resp.status().as_u16();
+            if status != 200 && status != 206 {
+                down_err = Some(format!("理论下行测速源返回 HTTP {status}"));
+                continue;
+            }
+            let started = Instant::now();
+            let mut total_bytes = 0usize;
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                total_bytes = total_bytes.saturating_add(chunk.len());
+                if total_bytes >= TARGET_DL_BYTES || started.elapsed() >= Duration::from_secs(6) {
+                    break;
+                }
+            }
+            let elapsed_secs = started.elapsed().as_secs_f64();
+            if total_bytes >= MIN_VALID_DL_BYTES && elapsed_secs > 0.005 {
+                let mbps = ((total_bytes as f64 * 8.0) / (elapsed_secs * 1_000_000.0) * 100.0)
+                    .round()
+                    / 100.0;
+                if mbps.is_finite() && mbps > 0.0 {
+                    down_mbps = Some(mbps);
+                    down_err = None;
+                    break;
+                }
+            } else {
+                down_err = Some("理论下行返回字节不足".to_string());
+            }
+        }
+        if let Some(speed) = down_mbps {
+            if let Ok(mut g) = down_ref.lock() {
+                *g = Some(speed);
+            }
+        }
+
+        // 2. Theoretical single-hop upload via relay alone (bypassing overseas landing bottleneck)
+        let tp_cfg = ThroughputProbeConfig {
+            fuse_bytes: 512 * 1024,
+            fuse_min_mbps: 0.2,
+            max_payload_bytes: 4 * 1024 * 1024,
+        };
+        let upload_def = ProbeDefinition {
+            id: "preaccel_direct_upload".to_string(),
+            name: "Direct Relay Upload".to_string(),
+            kind: catcloud_core::models::ProbeKind::Upload,
+            target_url: "https://speed.cloudflare.com/__up".to_string(),
+            method: "POST".to_string(),
+            expected_status: Some(200),
+            body_regex: None,
+            payload_bytes: Some(4 * 1024 * 1024),
+            timeout_ms: 9000,
+            builtin: false,
+        };
+        let (up_mbps, up_err): (Option<f64>, Option<String>) = match tokio::time::timeout(
+            Duration::from_secs(14),
+            run_upload_probe_with_config(&client, relay_id, &upload_def, &tp_cfg),
+        )
+        .await
+        {
+            Ok(rec) => {
+                let speed = extract_verified_throughput_mbps(&rec, true);
+                if speed.is_some() {
+                    (speed, None)
+                } else {
+                    (
+                        None,
+                        Some(summarize_throughput_probe_error(
+                            "理论上行",
+                            rec.detail.as_deref(),
+                        )),
+                    )
+                }
+            }
+            Err(_) => (None, Some("理论上行测速超时".to_string())),
+        };
+        if let Some(speed) = up_mbps {
+            if let Ok(mut g) = up_ref.lock() {
+                *g = Some(speed);
+            }
+        }
+
+        let ok = up_mbps.is_some() || down_mbps.is_some();
+        let error = if ok {
+            None
+        } else {
+            Some(format!(
+                "{label}直连理论测速未通过（{}；{}）",
+                up_err.unwrap_or_else(|| "上行未通过".to_string()),
+                down_err.unwrap_or_else(|| "下行未通过".to_string())
+            ))
+        };
+        PreAccelSideSpeedDto {
+            ok,
+            latency_ms: None,
+            up_mbps,
+            down_mbps,
+            error,
+        }
+    };
+
+    match tokio::time::timeout(Duration::from_secs(26), fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            let up = measured_up.lock().ok().and_then(|g| *g);
+            let down = measured_down.lock().ok().and_then(|g| *g);
+            PreAccelSideSpeedDto {
+                ok: up.is_some() || down.is_some(),
+                latency_ms: None,
+                up_mbps: up,
+                down_mbps: down,
+                error: Some(format!("{label}直连理论测速超时")),
+            }
+        }
+    }
+}
+
+
 /// Strongly-typed per-relay speed benchmark result keeping direct domestic relay RTT
-/// strictly separated from two-hop overseas chain latency (`chain_latency_ms`).
+/// strictly separated from two-hop overseas chain latency (`chain_latency_ms`), and reporting
+/// both single-hop theoretical max throughput (`direct_up_mbps`/`direct_down_mbps`) and
+/// actual two-hop throughput via the active overseas node (`up_mbps`/`down_mbps`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreAccelRelaySpeedResultDto {
     pub relay_id: String,
@@ -1560,6 +1729,10 @@ pub struct PreAccelRelaySpeedResultDto {
     pub chain_latency_ms: Option<u64>,
     pub up_mbps: Option<f64>,
     pub down_mbps: Option<f64>,
+    #[serde(default)]
+    pub direct_up_mbps: Option<f64>,
+    #[serde(default)]
+    pub direct_down_mbps: Option<f64>,
     pub mode: String,
     pub reference_node_name: Option<String>,
     pub error: Option<String>,
@@ -1685,6 +1858,8 @@ pub async fn test_preaccel_relay_speeds(
                 chain_latency_ms: None,
                 up_mbps: None,
                 down_mbps: None,
+                direct_up_mbps: None,
+                direct_down_mbps: None,
                 mode: mode_str.to_string(),
                 reference_node_name: reference_node_name.clone(),
                 error: Some("中转缺少有效的服务器地址或端口".to_string()),
@@ -1702,14 +1877,14 @@ pub async fn test_preaccel_relay_speeds(
     }
 
     let mode_desc = match reference_node_name.as_deref() {
-        Some(name) => format!("经海外对照节点「{name}」"),
-        None => "单跳直测中转本身".to_string(),
+        Some(name) => format!("单跳理论 + 经海外节点「{name}」实际双口径"),
+        None => "单跳直测中转理论上限".to_string(),
     };
     state.log_app_event(
         "info",
         "国内提速",
         &format!(
-            "开始国内中转真实上下行测速：共 {} 条（有效 {} 条，模式：{mode_desc}）",
+            "开始国内中转双口径上下行测速：共 {} 条（有效 {} 条，模式：{mode_desc}）",
             target_relays.len(),
             valid_relays.len()
         ),
@@ -1718,7 +1893,7 @@ pub async fn test_preaccel_relay_speeds(
     let temp_root = state.paths.runtime_dir.join("probe_sandbox");
     std::fs::create_dir_all(&temp_root).map_err(|e| format!("创建后台测速目录失败：{e}"))?;
 
-    let (probe_core, relay_ports) = IsolatedProbeCore::spawn_for_preaccel_relay_speeds(
+    let (probe_core, dual_ports) = IsolatedProbeCore::spawn_for_preaccel_relay_dual_speeds(
         &mihomo_bin,
         &temp_root,
         &state.job_guard,
@@ -1733,7 +1908,10 @@ pub async fn test_preaccel_relay_speeds(
         state.log_app_event("error", "国内提速", &msg);
         msg
     })?;
-    let port_map: HashMap<String, u16> = relay_ports.into_iter().collect();
+    let port_map: HashMap<String, RelayDualSpeedPorts> = dual_ports
+        .into_iter()
+        .map(|entry| (entry.relay_id.clone(), entry))
+        .collect();
 
     let total_count = target_relays.len();
     let mut ok_count = 0usize;
@@ -1751,13 +1929,15 @@ pub async fn test_preaccel_relay_speeds(
                 chain_latency_ms: None,
                 up_mbps: None,
                 down_mbps: None,
+                direct_up_mbps: None,
+                direct_down_mbps: None,
                 mode: mode_str.to_string(),
                 reference_node_name: reference_node_name.clone(),
                 error: Some("中转缺少有效的服务器地址或端口".to_string()),
             });
             continue;
         }
-        let Some(&port) = port_map.get(&relay.id) else {
+        let Some(ports) = port_map.get(&relay.id) else {
             results.push(PreAccelRelaySpeedResultDto {
                 relay_id: relay.id.clone(),
                 relay_name: relay.name.clone(),
@@ -1766,6 +1946,8 @@ pub async fn test_preaccel_relay_speeds(
                 chain_latency_ms: None,
                 up_mbps: None,
                 down_mbps: None,
+                direct_up_mbps: None,
+                direct_down_mbps: None,
                 mode: mode_str.to_string(),
                 reference_node_name: reference_node_name.clone(),
                 error: Some("未能为该中转分配测速通道，请检查协议与参数配置".to_string()),
@@ -1775,36 +1957,66 @@ pub async fn test_preaccel_relay_speeds(
 
         let relay_real_rtt_ms = measure_relay_real_rtt_ms(relay).await.ok();
 
-        let side = run_preaccel_comparison_side(
-            port,
+        // 1) Theoretical max speed directly via this domestic relay alone (single-hop)
+        let direct_side = run_relay_direct_theoretical_speed(
+            ports.direct_port,
             &relay.id,
             &format!("中转「{}」", relay.name),
         )
         .await;
 
+        // 2) Actual two-hop end-to-end speed via the active overseas reference node (if available)
+        let chain_side = if let Some(chain_port) = ports.chain_port {
+            Some(
+                run_preaccel_comparison_side(
+                    chain_port,
+                    &relay.id,
+                    &format!("中转「{}」", relay.name),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+
         let (recorded_direct_ms, display_direct_ms, chain_latency_ms) =
             split_relay_direct_and_chain_latency(
                 relay_real_rtt_ms,
                 relay.last_probe_ms,
-                side.latency_ms,
+                chain_side.as_ref().and_then(|s| s.latency_ms),
             );
-        let recorded_up = side.up_mbps.filter(|v| v.is_finite() && *v > 0.0);
-        let recorded_down = side.down_mbps.filter(|v| v.is_finite() && *v > 0.0);
-        let ok = side.ok;
+        let recorded_direct_up = direct_side.up_mbps.filter(|v| v.is_finite() && *v > 0.0);
+        let recorded_direct_down = direct_side.down_mbps.filter(|v| v.is_finite() && *v > 0.0);
+        let recorded_up = chain_side
+            .as_ref()
+            .and_then(|s| s.up_mbps)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let recorded_down = chain_side
+            .as_ref()
+            .and_then(|s| s.down_mbps)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let ok = direct_side.ok || chain_side.as_ref().is_some_and(|s| s.ok);
         if ok {
             ok_count += 1;
         }
 
-        if recorded_direct_ms.is_some() || recorded_up.is_some() || recorded_down.is_some() {
+        if recorded_direct_ms.is_some()
+            || recorded_direct_up.is_some()
+            || recorded_direct_down.is_some()
+            || recorded_up.is_some()
+            || recorded_down.is_some()
+        {
             let speed_ref_update = if recorded_up.is_some() || recorded_down.is_some() {
                 Some(reference_node_name.as_deref())
             } else {
                 None
             };
             if let Ok(db) = state.storage.lock() {
-                let _ = db.update_preaccel_speed_metrics_with_ref(
+                let _ = db.update_preaccel_dual_speed_metrics(
                     &relay.id,
                     recorded_direct_ms,
+                    recorded_direct_up,
+                    recorded_direct_down,
                     recorded_up,
                     recorded_down,
                     speed_ref_update,
@@ -1812,6 +2024,14 @@ pub async fn test_preaccel_relay_speeds(
                 any_metrics_updated = true;
             }
         }
+
+        let combined_error = if ok {
+            None
+        } else {
+            chain_side
+                .and_then(|s| s.error)
+                .or(direct_side.error)
+        };
 
         results.push(PreAccelRelaySpeedResultDto {
             relay_id: relay.id.clone(),
@@ -1821,9 +2041,19 @@ pub async fn test_preaccel_relay_speeds(
             chain_latency_ms,
             up_mbps: recorded_up,
             down_mbps: recorded_down,
-            mode: mode_str.to_string(),
-            reference_node_name: reference_node_name.clone(),
-            error: side.error,
+            direct_up_mbps: recorded_direct_up,
+            direct_down_mbps: recorded_direct_down,
+            mode: if ports.chain_port.is_some() {
+                "via_node".to_string()
+            } else {
+                "relay_direct".to_string()
+            },
+            reference_node_name: if ports.chain_port.is_some() {
+                reference_node_name.clone()
+            } else {
+                None
+            },
+            error: combined_error,
         });
     }
 

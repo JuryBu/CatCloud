@@ -42,16 +42,35 @@ pub const DEFAULT_CF_TRACE_URL: &str = "https://cp.cloudflare.com/cdn-cgi/trace"
 /// Credential-free endpoints for built-in AI semantic unlock probes.
 const CLAUDE_TRACE_URL: &str = "https://claude.ai/cdn-cgi/trace";
 const CLAUDE_API_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
+const CLAUDE_API_MODELS_URL: &str = "https://api.anthropic.com/v1/models";
 const CHATGPT_TRACE_URL: &str = "https://chatgpt.com/cdn-cgi/trace";
 const CHATGPT_API_MODELS_URL: &str = "https://api.openai.com/v1/models";
+#[allow(dead_code)]
 const CHATGPT_AB_URL: &str = "https://ab.chatgpt.com/v1/rgstr";
-const GEMINI_API_MODELS_CHECK_URL: &str =
-    "https://generativelanguage.googleapis.com/v1beta/models?key=catcloud_probe_check";
+const CHATGPT_CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/codex/usage";
+const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
+const ANTIGRAVITY_CLOUDCODE_URL: &str =
+    "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
 const WINDSURF_API_CHAT_URL: &str =
     "https://server.codeium.com/exa.api_server_pb.ApiServerService/GetChatMessage";
+const DEVIN_APP_URL: &str = "https://app.devin.ai/";
 const IPQUERY_JSON_URL: &str = "https://api.ipquery.io/?format=json";
 const IPAPI_JSON_URL: &str =
     "http://ip-api.com/json/?fields=status,countryCode,isp,org,as,mobile,proxy,hosting";
+const IPINFO_JSON_URL: &str = "https://ipinfo.io/json";
+
+const PROBE_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Shared L1 per-node context collected once per funnel run so Google cleanliness and
+/// multi-source IP purity signals are never redundantly fetched and remain consistent
+/// across Gemini/Antigravity, ChatGPT/Codex, Claude Code, and Windsurf/Devin probes.
+#[derive(Debug, Clone, Default)]
+pub struct L1SharedProbeContext {
+    pub google_clean: Option<bool>,
+    pub yt_gl: Option<String>,
+    pub cf_loc: Option<String>,
+    pub ip_purity: Option<IpPuritySignals>,
+}
 
 /// Unsupported jurisdictions for Claude / ChatGPT Cloudflare trace pre-filtering.
 const AI_TRACE_BLOCKED_COUNTRIES: &[&str] =
@@ -896,7 +915,9 @@ pub async fn run_google_cn_probe(
     if owned_ep.ai_studio_url.is_some()
         && (signals.ai_studio_status.is_some() || signals.ai_studio_redirect_location.is_some())
     {
-        let gemini_ok = !assessment.ai_studio_restricted;
+        // A node that fails Google cleanliness (google.cn / /sorry/ / YouTube CN/HK)
+        // must NEVER report Gemini / AI Studio as unlocked.
+        let gemini_ok = assessment.google_clean && !assessment.ai_studio_restricted;
         unlocked_map.insert("gemini_aistudio".to_string(), gemini_ok);
         unlocked_map.insert("gemini".to_string(), gemini_ok);
     }
@@ -1002,40 +1023,110 @@ const CLAUDE_GEO_BLOCK_MARKERS: &[&str] = &[
     "unavailable in your country",
 ];
 
+#[allow(dead_code)]
 fn evaluate_claude_semantic_unlock(
     trace_loc: Option<&str>,
     api_status: Option<u16>,
     api_body: Option<&str>,
 ) -> (bool, String) {
-    let normalized_loc = trace_loc.and_then(normalize_country_code);
-    let trace_blocked = normalized_loc
+    evaluate_claude_code_semantic_unlock(
+        trace_loc,
+        api_status,
+        api_body,
+        api_status,
+        api_body,
+        &IpPuritySignals::default(),
+    )
+}
+
+/// Real-world Claude / Claude Code semantic evaluator:
+/// 1. `claude.ai/cdn-cgi/trace` country (plus IP purity country fallback) must not be geo-blocked.
+/// 2. `POST api.anthropic.com/v1/messages` AND `GET api.anthropic.com/v1/models` must return true
+///    Anthropic 401/400 JSON auth error (rejecting 403/451/CF HTML challenge/geo-block).
+/// 3. Multi-source IP purity blocks high-risk proxy/Tor/abuse IPs (`proxy_risk`) and marks
+///    hosting/IDC IPs as `datacenter` advisory so users clearly see Claude Code ban risk.
+pub fn evaluate_claude_code_semantic_unlock(
+    trace_loc: Option<&str>,
+    messages_status: Option<u16>,
+    messages_body: Option<&str>,
+    models_status: Option<u16>,
+    models_body: Option<&str>,
+    ip: &IpPuritySignals,
+) -> (bool, String) {
+    let normalized_trace = trace_loc.and_then(normalize_country_code);
+    let ip_cc = ip.country_code.as_deref().and_then(normalize_country_code);
+    let trace_blocked = normalized_trace
         .as_deref()
         .is_some_and(is_ai_trace_country_blocked);
+    // If Cloudflare trace itself succeeded with a permitted region (e.g. DNS-routed unlock),
+    // trust the Claude edge trace country; if trace failed/empty, fall back to IP country.
+    let geo_blocked = trace_blocked
+        || (normalized_trace.is_none()
+            && ip_cc.as_deref().is_some_and(is_ai_trace_country_blocked));
 
-    let (api_ok, api_reason) = match api_status {
-        Some(status) => {
-            let body_lower = api_body.unwrap_or("").to_ascii_lowercase();
-            let geo_blocked = CLAUDE_GEO_BLOCK_MARKERS
-                .iter()
-                .any(|marker| body_lower.contains(marker));
-            if matches!(status, 403 | 451) || geo_blocked {
-                (
-                    false,
-                    format!("blocked(status={status},geo={geo_blocked})"),
-                )
-            } else if matches!(status, 401 | 400) {
-                (true, format!("ok(status={status})"))
-            } else {
-                (false, format!("unexpected_status({status})"))
+    let check_anthropic_endpoint = |status_opt: Option<u16>, body_opt: Option<&str>| -> (bool, String) {
+        match status_opt {
+            Some(status) => {
+                let body_lower = body_opt.unwrap_or("").to_ascii_lowercase();
+                let cf_or_geo = CLAUDE_GEO_BLOCK_MARKERS
+                    .iter()
+                    .any(|m| body_lower.contains(m))
+                    || body_lower.contains("just a moment")
+                    || body_lower.contains("cf-challenge")
+                    || body_lower.contains("attention required")
+                    || body_lower.contains("request not allowed");
+                let looks_anthropic_auth_json = body_lower.contains("authentication_error")
+                    || body_lower.contains("x-api-key")
+                    || body_lower.contains("invalid_request_error")
+                    || body_lower.contains("\"type\":\"error\"")
+                    || body_lower.contains("\"type\": \"error\"");
+                if matches!(status, 403 | 429 | 451) || cf_or_geo {
+                    (false, format!("blocked(status={status},geo={cf_or_geo})"))
+                } else if matches!(status, 401 | 400)
+                    && (looks_anthropic_auth_json || body_opt.unwrap_or("").trim().is_empty())
+                {
+                    (true, format!("ok(status={status})"))
+                } else if matches!(status, 401 | 400) {
+                    (false, format!("non_anthropic_body(status={status})"))
+                } else {
+                    (false, format!("unexpected_status({status})"))
+                }
             }
+            None => (false, "request_failed".to_string()),
         }
-        None => (false, "request_failed".to_string()),
     };
 
-    let unlocked = !trace_blocked && api_ok;
+    let (msg_ok, msg_reason) = check_anthropic_endpoint(messages_status, messages_body);
+    let (models_ok, models_reason) = check_anthropic_endpoint(models_status, models_body);
+    let api_ok = msg_ok && models_ok;
+
+    let risk_level = if ip.ip_risk_level.trim().is_empty() {
+        "unknown"
+    } else {
+        ip.ip_risk_level.as_str()
+    };
+    let is_proxy_risk = risk_level == "proxy_risk";
+    let unlocked = !geo_blocked && api_ok && !is_proxy_risk;
+
+    let reason = if geo_blocked {
+        "geo_blocked"
+    } else if !api_ok {
+        "api_blocked_or_unreachable"
+    } else if is_proxy_risk {
+        "high_risk_proxy_ip"
+    } else if risk_level == "datacenter" {
+        "ok_datacenter_advisory"
+    } else if risk_level == "clean" {
+        "ok_clean"
+    } else {
+        "ok_ip_risk_unavailable"
+    };
+
     let detail = format!(
-        "semantic_claude: unlocked={unlocked}, trace_loc={}, trace_blocked={trace_blocked}, api={api_reason}",
-        normalized_loc.as_deref().unwrap_or("NONE"),
+        "semantic_claude: unlocked={unlocked}, reason={reason}, trace_loc={}, trace_blocked={trace_blocked}, api={msg_reason}, models={models_reason}, ip_risk={risk_level}, flags=[{}], asn={}",
+        normalized_trace.as_deref().unwrap_or("NONE"),
+        ip.ip_risk_flags.as_deref().unwrap_or(""),
+        ip.ip_asn.as_deref().unwrap_or("NONE"),
     );
     (unlocked, detail)
 }
@@ -1125,6 +1216,99 @@ fn evaluate_chatgpt_semantic_unlock_with_ab(
     (unlocked, detail)
 }
 
+/// Real-world ChatGPT / Codex semantic evaluator:
+/// 1. `chatgpt.com/cdn-cgi/trace` country must not be geo-blocked.
+/// 2. `GET api.openai.com/v1/models` must return `401` (not 403/451/unsupported_country).
+/// 3. `GET chatgpt.com/backend-api/codex/usage` (true Codex backend) must return `401`/`200`
+///    without Cloudflare challenge or 403/429/451 regional blocking.
+/// 4. Multi-source IP purity flags `proxy_risk` as blocked and `datacenter` as advisory.
+pub fn evaluate_chatgpt_codex_semantic_unlock(
+    trace_loc: Option<&str>,
+    api_status: Option<u16>,
+    api_body: Option<&str>,
+    codex_status: Option<u16>,
+    codex_body: Option<&str>,
+    ip: &IpPuritySignals,
+) -> (bool, String) {
+    let normalized_loc = trace_loc.and_then(normalize_country_code);
+    let ip_cc = ip.country_code.as_deref().and_then(normalize_country_code);
+    let trace_blocked = normalized_loc
+        .as_deref()
+        .is_some_and(is_ai_trace_country_blocked);
+    let geo_blocked = trace_blocked
+        || (normalized_loc.is_none()
+            && ip_cc.as_deref().is_some_and(is_ai_trace_country_blocked));
+
+    let (api_ok, api_reason) = match api_status {
+        Some(status) => {
+            let body_lower = api_body.unwrap_or("").to_ascii_lowercase();
+            let body_geo = body_lower.contains("unsupported_country_region_territory")
+                || body_lower.contains("unsupported_country");
+            if matches!(status, 403 | 451) || body_geo {
+                (false, format!("blocked(status={status},geo={body_geo})"))
+            } else if status == 401 {
+                (true, "ok(status=401)".to_string())
+            } else {
+                (false, format!("unexpected_status({status})"))
+            }
+        }
+        None => (false, "request_failed".to_string()),
+    };
+
+    let (codex_ok, codex_reason) = match codex_status {
+        Some(status) => {
+            let body_lower = codex_body.unwrap_or("").to_ascii_lowercase();
+            let marker_blocked = CHATGPT_AB_BLOCK_MARKERS
+                .iter()
+                .any(|marker| body_lower.contains(marker));
+            if matches!(status, 403 | 429 | 451) || marker_blocked {
+                (
+                    false,
+                    format!("blocked(status={status},marker={marker_blocked})"),
+                )
+            } else if status >= 500 {
+                (false, format!("server_error(status={status})"))
+            } else if matches!(status, 200 | 401) {
+                (true, format!("ok(status={status})"))
+            } else {
+                (false, format!("unexpected_status({status})"))
+            }
+        }
+        None => (false, "request_failed".to_string()),
+    };
+
+    let risk_level = if ip.ip_risk_level.trim().is_empty() {
+        "unknown"
+    } else {
+        ip.ip_risk_level.as_str()
+    };
+    let is_proxy_risk = risk_level == "proxy_risk";
+    let unlocked = !geo_blocked && api_ok && codex_ok && !is_proxy_risk;
+
+    let reason = if geo_blocked {
+        "geo_blocked"
+    } else if !api_ok || !codex_ok {
+        "api_or_codex_blocked"
+    } else if is_proxy_risk {
+        "high_risk_proxy_ip"
+    } else if risk_level == "datacenter" {
+        "ok_datacenter_advisory"
+    } else if risk_level == "clean" {
+        "ok_clean"
+    } else {
+        "ok_ip_risk_unavailable"
+    };
+
+    let detail = format!(
+        "semantic_chatgpt: unlocked={unlocked}, reason={reason}, trace_loc={}, trace_blocked={trace_blocked}, api={api_reason}, codex={codex_reason}, ip_risk={risk_level}, flags=[{}], asn={}",
+        normalized_loc.as_deref().unwrap_or("NONE"),
+        ip.ip_risk_flags.as_deref().unwrap_or(""),
+        ip.ip_asn.as_deref().unwrap_or("NONE"),
+    );
+    (unlocked, detail)
+}
+
+#[allow(dead_code)]
 fn evaluate_gemini_semantic_unlock(
     api_status: Option<u16>,
     api_body: Option<&str>,
@@ -1132,30 +1316,82 @@ fn evaluate_gemini_semantic_unlock(
     aistudio_location: Option<&str>,
     aistudio_body: Option<&str>,
 ) -> (bool, String) {
-    let aistudio_blocked = aistudio_status.is_some_and(|s| matches!(s, 403 | 451))
-        || aistudio_location.is_some_and(is_ai_studio_restricted_location)
-        || aistudio_body.is_some_and(|body| {
-            let lower = body.to_ascii_lowercase();
-            AI_STUDIO_GEO_BLOCK_MARKERS
-                .iter()
-                .any(|marker| lower.contains(marker))
-        });
+    evaluate_gemini_antigravity_semantic_unlock(
+        aistudio_status,
+        aistudio_location,
+        aistudio_body,
+        api_status,
+        api_body,
+        None,
+        None,
+        None,
+        &IpPuritySignals::default(),
+    )
+}
 
-    let (api_ok, api_reason) = match api_status {
+/// Real-world Gemini / Antigravity semantic evaluator (no fake `API_KEY_INVALID` false greens):
+/// 1. Hard-fails whenever Google cleanliness failed (`google_clean == Some(false)`), YouTube `yt_gl`
+///    or CF/IP country falls into Google AI blocked jurisdictions (`CN/HK/MO/RU/BY/KP/IR/SY/CU`).
+/// 2. `GET https://gemini.google.com/app` must return HTTP 200 without regional redirect/block
+///    markers and contain live Gemini app eligibility markers (`45631641` or `WIZ_global_data` /
+///    `SNlM0e` / `cfb2h`).
+/// 3. `POST https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` (Antigravity / Cloud
+///    Code backend) must return `401 UNAUTHENTICATED` (rejecting 403/451/location-not-supported).
+/// 4. Multi-source IP purity flags `proxy_risk` as blocked and `datacenter` as advisory.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_gemini_antigravity_semantic_unlock(
+    gemini_app_status: Option<u16>,
+    gemini_app_final_url: Option<&str>,
+    gemini_app_body: Option<&str>,
+    cloudcode_status: Option<u16>,
+    cloudcode_body: Option<&str>,
+    google_clean: Option<bool>,
+    yt_gl: Option<&str>,
+    cf_loc: Option<&str>,
+    ip: &IpPuritySignals,
+) -> (bool, String) {
+    let norm_yt = yt_gl.and_then(normalize_country_code);
+    let norm_cf = cf_loc.and_then(normalize_country_code);
+    let norm_ip_cc = ip.country_code.as_deref().and_then(normalize_country_code);
+
+    let google_dirty = google_clean == Some(false);
+    let yt_blocked = norm_yt
+        .as_deref()
+        .is_some_and(is_ai_trace_country_blocked);
+    // Conservative regional check: if Google/YouTube didn't confirm an allowed region, block
+    // when Cloudflare or IP geolocation points to CN/HK/etc.
+    let cf_or_ip_blocked = norm_cf
+        .as_deref()
+        .is_some_and(is_ai_trace_country_blocked)
+        || norm_ip_cc
+            .as_deref()
+            .is_some_and(is_ai_trace_country_blocked);
+    let geo_blocked = google_dirty || yt_blocked || (norm_yt.is_none() && cf_or_ip_blocked);
+
+    let (app_ok, app_reason) = match gemini_app_status {
         Some(status) => {
-            let body = api_body.unwrap_or("");
+            let final_url = gemini_app_final_url.unwrap_or("");
+            let body = gemini_app_body.unwrap_or("");
             let body_lower = body.to_ascii_lowercase();
-            let geo_blocked = status == 451
-                || body_lower.contains("user location is not supported")
-                || body_lower.contains("failed_precondition")
-                || body_lower.contains("location is not supported");
-            let key_invalid = body.contains("API_KEY_INVALID")
-                || body_lower.contains("api key not valid");
+            let url_restricted = is_ai_studio_restricted_location(final_url)
+                || is_google_sorry_or_cn_location(final_url)
+                || final_url.to_ascii_lowercase().contains("/faq");
+            let body_restricted = AI_STUDIO_GEO_BLOCK_MARKERS
+                .iter()
+                .any(|m| body_lower.contains(m));
+            // Real Gemini web app shell exposes eligibility flag `45631641` / `WIZ_global_data`
+            // / `SNlM0e` / `cfb2h` in supported regions.
+            let has_eligibility_marker = body.contains("45631641")
+                || body.contains("SNlM0e")
+                || body.contains("cfb2h")
+                || (body.contains("WIZ_global_data") && body.contains("gemini.google.com"));
 
-            if geo_blocked {
-                (false, format!("geo_blocked(status={status})"))
-            } else if key_invalid {
-                (true, format!("ok_api_key_invalid(status={status})"))
+            if matches!(status, 403 | 429 | 451) || url_restricted || body_restricted {
+                (false, format!("blocked(status={status},url={url_restricted},body={body_restricted})"))
+            } else if status == 200 && has_eligibility_marker {
+                (true, "ok(status=200,eligible)".to_string())
+            } else if status == 200 {
+                (false, "missing_gemini_eligibility_marker".to_string())
             } else {
                 (false, format!("unexpected(status={status})"))
             }
@@ -1163,9 +1399,63 @@ fn evaluate_gemini_semantic_unlock(
         None => (false, "request_failed".to_string()),
     };
 
-    let unlocked = api_ok && !aistudio_blocked;
+    let (cc_ok, cc_reason) = match cloudcode_status {
+        Some(status) => {
+            let body = cloudcode_body.unwrap_or("");
+            let body_lower = body.to_ascii_lowercase();
+            let loc_blocked = matches!(status, 403 | 451)
+                || body_lower.contains("location is not supported")
+                || body_lower.contains("user location is not supported")
+                || body_lower.contains("failed_precondition")
+                || body_lower.contains("permission_denied");
+            let unauth_ok = status == 401
+                && (body_lower.contains("unauthenticated")
+                    || body_lower.contains("authentication credential")
+                    || body.trim().is_empty());
+            if loc_blocked {
+                (false, format!("blocked(status={status})"))
+            } else if unauth_ok {
+                (true, "ok(status=401)".to_string())
+            } else {
+                (false, format!("unexpected(status={status})"))
+            }
+        }
+        None => (false, "request_failed".to_string()),
+    };
+
+    let risk_level = if ip.ip_risk_level.trim().is_empty() {
+        "unknown"
+    } else {
+        ip.ip_risk_level.as_str()
+    };
+    let is_proxy_risk = risk_level == "proxy_risk";
+    let unlocked = !geo_blocked && app_ok && cc_ok && !is_proxy_risk;
+
+    let reason = if geo_blocked {
+        if google_dirty {
+            "google_cn_restricted"
+        } else {
+            "geo_blocked"
+        }
+    } else if !app_ok || !cc_ok {
+        "gemini_or_antigravity_blocked"
+    } else if is_proxy_risk {
+        "high_risk_proxy_ip"
+    } else if risk_level == "datacenter" {
+        "ok_datacenter_advisory"
+    } else if risk_level == "clean" {
+        "ok_clean"
+    } else {
+        "ok_ip_risk_unavailable"
+    };
+
     let detail = format!(
-        "semantic_gemini: unlocked={unlocked}, api={api_reason}, aistudio_blocked={aistudio_blocked}"
+        "semantic_gemini: unlocked={unlocked}, reason={reason}, app={app_reason}, cloudcode={cc_reason}, google_clean={}, yt_gl={}, cf_loc={}, ip_risk={risk_level}, flags=[{}], asn={}",
+        google_clean.map(|b| b.to_string()).unwrap_or_else(|| "NONE".to_string()),
+        norm_yt.as_deref().unwrap_or("NONE"),
+        norm_cf.as_deref().unwrap_or("NONE"),
+        ip.ip_risk_flags.as_deref().unwrap_or(""),
+        ip.ip_asn.as_deref().unwrap_or("NONE"),
     );
     (unlocked, detail)
 }
@@ -1211,6 +1501,76 @@ struct IpApiSourceData {
     asn: Option<String>,
     proxy: Option<bool>,
     hosting: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct IpInfoSourceData {
+    country_code: Option<String>,
+    asn: Option<String>,
+    hostname: Option<String>,
+}
+
+const KNOWN_DATACENTER_ORG_KEYWORDS: &[&str] = &[
+    "amazon",
+    "aws",
+    "google cloud",
+    "microsoft azure",
+    "digitalocean",
+    "vultr",
+    "choopa",
+    "constant company",
+    "linode",
+    "akamai",
+    "ovh",
+    "hetzner",
+    "contabo",
+    "oracle cloud",
+    "alibaba",
+    "aliyun",
+    "tencent cloud",
+    "huawei cloud",
+    "cloudflare",
+    "dmit",
+    "bage cloud",
+    "akile",
+    "akari networks",
+    "hostinger",
+    "datacamp",
+    "m247",
+    "zenlayer",
+    "racknerd",
+    "colocrossing",
+    "cogent",
+];
+
+fn is_known_datacenter_asn_text(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    KNOWN_DATACENTER_ORG_KEYWORDS
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+fn is_residential_rdns_hostname(hostname: &str) -> bool {
+    let lower = hostname.to_ascii_lowercase();
+    [
+        "dynamic",
+        ".hinet.net",
+        ".home.",
+        ".dsl.",
+        ".adsl.",
+        ".fiber.",
+        ".ftth.",
+        ".cable.",
+        ".res.",
+        ".broadband.",
+        ".comcast.net",
+        ".verizon.net",
+        ".spectrum.com",
+        ".ocn.ne.jp",
+        ".bbtec.net",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 const WINDSURF_BLOCK_MARKERS: &[&str] = &[
@@ -1404,9 +1764,43 @@ fn parse_ipapi_json(status: u16, body: &str) -> Option<IpApiSourceData> {
     })
 }
 
+fn parse_ipinfo_json(status: u16, body: &str) -> Option<IpInfoSourceData> {
+    if status != 200 {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let country_code = val
+        .get("country")
+        .and_then(serde_json::Value::as_str)
+        .and_then(normalize_country_code);
+    let org_raw = val.get("org").and_then(serde_json::Value::as_str);
+    let hostname = val
+        .get("hostname")
+        .and_then(serde_json::Value::as_str)
+        .and_then(sanitize_asn_text);
+    let asn = format_asn_label(org_raw, None);
+    if country_code.is_none() && asn.is_none() && hostname.is_none() {
+        return None;
+    }
+    Some(IpInfoSourceData {
+        country_code,
+        asn,
+        hostname,
+    })
+}
+
+#[allow(dead_code)]
 fn merge_ip_purity_signals(
     ipq: Option<&IpQuerySourceData>,
     ipapi: Option<&IpApiSourceData>,
+) -> IpPuritySignals {
+    merge_ip_purity_signals_v3(ipq, ipapi, None)
+}
+
+fn merge_ip_purity_signals_v3(
+    ipq: Option<&IpQuerySourceData>,
+    ipapi: Option<&IpApiSourceData>,
+    ipinfo: Option<&IpInfoSourceData>,
 ) -> IpPuritySignals {
     let mut sources_used = Vec::new();
     if ipq.is_some() {
@@ -1414,6 +1808,9 @@ fn merge_ip_purity_signals(
     }
     if ipapi.is_some() {
         sources_used.push("ip-api");
+    }
+    if ipinfo.is_some() {
+        sources_used.push("ipinfo");
     }
 
     if sources_used.is_empty() {
@@ -1430,26 +1827,36 @@ fn merge_ip_purity_signals(
 
     let ipq_cc = ipq.and_then(|d| d.country_code.as_deref());
     let ipapi_cc = ipapi.and_then(|d| d.country_code.as_deref());
-    // Conservative union for geo-blocking: if either source flags a blocked country (e.g. HK/CN
+    let ipinfo_cc = ipinfo.and_then(|d| d.country_code.as_deref());
+    // Conservative union for geo-blocking: if any source flags a blocked country (e.g. HK/CN
     // on broadcast IPs), keep the blocked country code so geo_blocked is never masked.
-    let country_code = if let Some(cc) = ipq_cc.filter(|c| is_ai_trace_country_blocked(c)) {
-        Some(cc.to_string())
-    } else if let Some(cc) = ipapi_cc.filter(|c| is_ai_trace_country_blocked(c)) {
-        Some(cc.to_string())
-    } else {
-        ipq_cc.or(ipapi_cc).map(ToString::to_string)
-    };
+    let country_code = [ipq_cc, ipapi_cc, ipinfo_cc]
+        .into_iter()
+        .flatten()
+        .find(|c| is_ai_trace_country_blocked(c))
+        .or_else(|| ipq_cc.or(ipapi_cc).or(ipinfo_cc))
+        .map(ToString::to_string);
+
     let ip_asn = ipq
         .and_then(|d| d.asn.clone())
-        .or_else(|| ipapi.and_then(|d| d.asn.clone()));
+        .or_else(|| ipapi.and_then(|d| d.asn.clone()))
+        .or_else(|| ipinfo.and_then(|d| d.asn.clone()));
     let risk_score = ipq.and_then(|d| d.risk_score);
 
     let is_proxy_flag =
         ipapi.and_then(|d| d.proxy) == Some(true) || ipq.and_then(|d| d.is_proxy) == Some(true);
     let is_tor_flag = ipq.and_then(|d| d.is_tor) == Some(true);
     let is_vpn_flag = ipq.and_then(|d| d.is_vpn) == Some(true);
+    let rdns_is_residential = ipinfo
+        .and_then(|d| d.hostname.as_deref())
+        .is_some_and(is_residential_rdns_hostname);
+    let asn_looks_datacenter = ip_asn
+        .as_deref()
+        .is_some_and(is_known_datacenter_asn_text)
+        && !rdns_is_residential;
     let is_hosting_flag = ipq.and_then(|d| d.is_datacenter) == Some(true)
-        || ipapi.and_then(|d| d.hosting) == Some(true);
+        || ipapi.and_then(|d| d.hosting) == Some(true)
+        || asn_looks_datacenter;
 
     let is_proxy_risk = is_proxy_flag || is_tor_flag || risk_score.is_some_and(|s| s >= 80);
     let is_datacenter = is_hosting_flag || is_vpn_flag;
@@ -1482,7 +1889,8 @@ fn merge_ip_purity_signals(
     let any_proxy_confirmed_false = ipq.is_some_and(|d| d.is_proxy == Some(false))
         || ipapi.is_some_and(|d| d.proxy == Some(false));
     let any_dc_confirmed_false = ipq.is_some_and(|d| d.is_datacenter == Some(false))
-        || ipapi.is_some_and(|d| d.hosting == Some(false));
+        || ipapi.is_some_and(|d| d.hosting == Some(false))
+        || rdns_is_residential;
 
     let (ip_risk_level, ip_clean) = if is_proxy_risk {
         ("proxy_risk".to_string(), Some(false))
@@ -1505,8 +1913,8 @@ fn merge_ip_purity_signals(
     }
 }
 
-/// Query dual credential-free IP risk sources (`api.ipquery.io` + `ip-api.com`) concurrently
-/// within a strict 4-second overall budget through the caller's proxied `client`.
+/// Query triple credential-free IP risk sources (`api.ipquery.io` + `ip-api.com` + `ipinfo.io`)
+/// concurrently within a strict 4-second overall budget through the caller's proxied `client`.
 pub async fn query_ip_purity_signals(client: &reqwest::Client) -> IpPuritySignals {
     let work = async {
         let ipq_fut = async {
@@ -1533,8 +1941,21 @@ pub async fn query_ip_purity_signals(client: &reqwest::Client) -> IpPuritySignal
             let body = String::from_utf8_lossy(&bytes);
             parse_ipapi_json(status, &body)
         };
-        let (ipq, ipapi) = tokio::join!(ipq_fut, ipapi_fut);
-        merge_ip_purity_signals(ipq.as_ref(), ipapi.as_ref())
+        let ipinfo_fut = async {
+            let resp = client
+                .get(IPINFO_JSON_URL)
+                .header(reqwest::header::USER_AGENT, PROBE_BROWSER_UA)
+                .timeout(Duration::from_millis(3000))
+                .send()
+                .await
+                .ok()?;
+            let status = resp.status().as_u16();
+            let bytes = drain_capped_body(resp, 16 * 1024).await.ok()?;
+            let body = String::from_utf8_lossy(&bytes);
+            parse_ipinfo_json(status, &body)
+        };
+        let (ipq, ipapi, ipinfo) = tokio::join!(ipq_fut, ipapi_fut, ipinfo_fut);
+        merge_ip_purity_signals_v3(ipq.as_ref(), ipapi.as_ref(), ipinfo.as_ref())
     };
 
     match tokio::time::timeout(Duration::from_secs(4), work).await {
@@ -1636,8 +2057,18 @@ async fn run_builtin_ai_semantic_unlock_probe(
     node_id: &str,
     def: &ProbeDefinition,
     site_key: &str,
+    shared_l1: Option<&L1SharedProbeContext>,
 ) -> ProbeResultRecord {
     let timeout = Duration::from_millis(def.timeout_ms.max(500));
+
+    let shared_ip_purity = shared_l1.and_then(|ctx| ctx.ip_purity.clone());
+    let resolve_ip_purity = |precomputed: Option<IpPuritySignals>| async move {
+        if let Some(sig) = precomputed {
+            sig
+        } else {
+            query_ip_purity_signals(client).await
+        }
+    };
 
     let (unlocked, latency_ms, detail, ip_purity): (
         bool,
@@ -1654,7 +2085,7 @@ async fn run_builtin_ai_semantic_unlock_probe(
                 let body = String::from_utf8_lossy(&bytes);
                 parse_cloudflare_trace_loc(&body)
             };
-            let api_fut = async {
+            let msg_fut = async {
                 let started = Instant::now();
                 match client
                     .post(CLAUDE_API_MESSAGES_URL)
@@ -1675,14 +2106,36 @@ async fn run_builtin_ai_semantic_unlock_probe(
                     Err(_) => (None, None, None),
                 }
             };
+            let models_fut = async {
+                match client
+                    .get(CLAUDE_API_MODELS_URL)
+                    .header("anthropic-version", "2023-06-01")
+                    .timeout(timeout)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let bytes = drain_capped_body(resp, 16 * 1024).await.unwrap_or_default();
+                        let body = String::from_utf8_lossy(&bytes).into_owned();
+                        (Some(status), Some(body))
+                    }
+                    Err(_) => (None, None),
+                }
+            };
+            let ip_fut = resolve_ip_purity(shared_ip_purity.clone());
 
-            let (trace_loc, (api_status, api_body, api_ms)) = tokio::join!(trace_fut, api_fut);
-            let (ok, detail) = evaluate_claude_semantic_unlock(
+            let (trace_loc, (msg_status, msg_body, api_ms), (models_status, models_body), ip_sig) =
+                tokio::join!(trace_fut, msg_fut, models_fut, ip_fut);
+            let (ok, detail) = evaluate_claude_code_semantic_unlock(
                 trace_loc.as_deref(),
-                api_status,
-                api_body.as_deref(),
+                msg_status,
+                msg_body.as_deref(),
+                models_status,
+                models_body.as_deref(),
+                &ip_sig,
             );
-            (ok, api_ms, detail, None)
+            (ok, api_ms, detail, Some(ip_sig))
         }
         "builtin_unlock_chatgpt" => {
             let trace_fut = async {
@@ -1711,8 +2164,14 @@ async fn run_builtin_ai_semantic_unlock_probe(
                     Err(_) => (None, None, None),
                 }
             };
-            let ab_fut = async {
-                match client.get(CHATGPT_AB_URL).timeout(timeout).send().await {
+            let codex_fut = async {
+                match client
+                    .get(CHATGPT_CODEX_USAGE_URL)
+                    .header(reqwest::header::USER_AGENT, PROBE_BROWSER_UA)
+                    .timeout(timeout)
+                    .send()
+                    .await
+                {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
                         let bytes = drain_capped_body(resp, 16 * 1024).await.unwrap_or_default();
@@ -1722,23 +2181,27 @@ async fn run_builtin_ai_semantic_unlock_probe(
                     Err(_) => (None, None),
                 }
             };
+            let ip_fut = resolve_ip_purity(shared_ip_purity.clone());
 
-            let (trace_loc, (api_status, api_body, api_ms), (ab_status, ab_body)) =
-                tokio::join!(trace_fut, api_fut, ab_fut);
-            let (ok, detail) = evaluate_chatgpt_semantic_unlock_with_ab(
+            let (trace_loc, (api_status, api_body, api_ms), (codex_status, codex_body), ip_sig) =
+                tokio::join!(trace_fut, api_fut, codex_fut, ip_fut);
+            let (ok, detail) = evaluate_chatgpt_codex_semantic_unlock(
                 trace_loc.as_deref(),
                 api_status,
                 api_body.as_deref(),
-                ab_status,
-                ab_body.as_deref(),
+                codex_status,
+                codex_body.as_deref(),
+                &ip_sig,
             );
-            (ok, api_ms, detail, None)
+            (ok, api_ms, detail, Some(ip_sig))
         }
         "builtin_unlock_gemini" => {
-            let api_fut = async {
+            let app_fut = async {
                 let started = Instant::now();
                 match client
-                    .get(GEMINI_API_MODELS_CHECK_URL)
+                    .get(GEMINI_APP_URL)
+                    .header(reqwest::header::USER_AGENT, PROBE_BROWSER_UA)
+                    .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
                     .timeout(timeout)
                     .send()
                     .await
@@ -1746,51 +2209,51 @@ async fn run_builtin_ai_semantic_unlock_probe(
                     Ok(resp) => {
                         let status = resp.status().as_u16();
                         let elapsed_ms = round2(started.elapsed().as_secs_f64() * 1000.0);
-                        let bytes = drain_capped_body(resp, 32 * 1024).await.unwrap_or_default();
+                        let final_url = resp.url().to_string();
+                        let bytes = drain_capped_body(resp, 160 * 1024).await.unwrap_or_default();
                         let body = String::from_utf8_lossy(&bytes).into_owned();
-                        (Some(status), Some(body), Some(elapsed_ms))
+                        (Some(status), Some(final_url), Some(body), Some(elapsed_ms))
                     }
-                    Err(_) => (None, None, None),
+                    Err(_) => (None, None, None, None),
                 }
             };
-            let aistudio_fut = async {
-                let Ok(resp) = client
-                    .get(DEFAULT_AI_STUDIO_URL)
+            let cloudcode_fut = async {
+                match client
+                    .post(ANTIGRAVITY_CLOUDCODE_URL)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body("{}")
                     .timeout(timeout)
                     .send()
                     .await
-                else {
-                    return (None, None, None);
-                };
-                let status = resp.status().as_u16();
-                let loc_header = resp
-                    .headers()
-                    .get(LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .map(ToString::to_string);
-                let final_url = resp.url().to_string();
-                let redirect_loc = loc_header.or_else(|| {
-                    if is_ai_studio_restricted_location(&final_url) {
-                        Some(final_url)
-                    } else {
-                        None
+                {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let bytes = drain_capped_body(resp, 16 * 1024).await.unwrap_or_default();
+                        let body = String::from_utf8_lossy(&bytes).into_owned();
+                        (Some(status), Some(body))
                     }
-                });
-                let bytes = drain_capped_body(resp, 32 * 1024).await.unwrap_or_default();
-                let body = String::from_utf8_lossy(&bytes).into_owned();
-                (Some(status), redirect_loc, Some(body))
+                    Err(_) => (None, None),
+                }
             };
+            let ip_fut = resolve_ip_purity(shared_ip_purity.clone());
 
-            let ((api_status, api_body, api_ms), (ai_status, ai_redirect, ai_body)) =
-                tokio::join!(api_fut, aistudio_fut);
-            let (ok, detail) = evaluate_gemini_semantic_unlock(
-                api_status,
-                api_body.as_deref(),
-                ai_status,
-                ai_redirect.as_deref(),
-                ai_body.as_deref(),
+            let (
+                (app_status, app_final_url, app_body, app_ms),
+                (cc_status, cc_body),
+                ip_sig,
+            ) = tokio::join!(app_fut, cloudcode_fut, ip_fut);
+            let (ok, detail) = evaluate_gemini_antigravity_semantic_unlock(
+                app_status,
+                app_final_url.as_deref(),
+                app_body.as_deref(),
+                cc_status,
+                cc_body.as_deref(),
+                shared_l1.and_then(|ctx| ctx.google_clean),
+                shared_l1.and_then(|ctx| ctx.yt_gl.as_deref()),
+                shared_l1.and_then(|ctx| ctx.cf_loc.as_deref()),
+                &ip_sig,
             );
-            (ok, api_ms, detail, None)
+            (ok, app_ms, detail, Some(ip_sig))
         }
         "builtin_unlock_windsurf" => {
             let api_fut = async {
@@ -1833,9 +2296,35 @@ async fn run_builtin_ai_semantic_unlock_probe(
                     Err(_) => (WindsurfApiResponseSignals::default(), None),
                 }
             };
-            let ip_fut = query_ip_purity_signals(client);
-            let ((api_signals, api_ms), ip_signals) = tokio::join!(api_fut, ip_fut);
-            let (ok, detail) = evaluate_windsurf_semantic_unlock(&api_signals, &ip_signals);
+            let devin_fut = async {
+                match client
+                    .get(DEVIN_APP_URL)
+                    .header(reqwest::header::USER_AGENT, PROBE_BROWSER_UA)
+                    .timeout(timeout)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let bytes = drain_capped_body(resp, 8 * 1024).await.unwrap_or_default();
+                        let body = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                        let blocked = matches!(status, 403 | 451)
+                            || WINDSURF_BLOCK_MARKERS.iter().any(|m| body.contains(m));
+                        Some(!blocked && status < 500)
+                    }
+                    Err(_) => None,
+                }
+            };
+            let ip_fut = resolve_ip_purity(shared_ip_purity.clone());
+            let ((api_signals, api_ms), devin_ok, ip_signals) =
+                tokio::join!(api_fut, devin_fut, ip_fut);
+            let (mut ok, mut detail) = evaluate_windsurf_semantic_unlock(&api_signals, &ip_signals);
+            if devin_ok == Some(false) {
+                ok = false;
+                detail.push_str(", devin=blocked");
+            } else if devin_ok == Some(true) {
+                detail.push_str(", devin=ok");
+            }
             (ok, api_ms, detail, Some(ip_signals))
         }
         _ => (
@@ -1890,6 +2379,15 @@ pub async fn run_unlock_regex_probe(
     node_id: &str,
     def: &ProbeDefinition,
 ) -> ProbeResultRecord {
+    run_unlock_regex_probe_with_context(client, node_id, def, None).await
+}
+
+pub async fn run_unlock_regex_probe_with_context(
+    client: &reqwest::Client,
+    node_id: &str,
+    def: &ProbeDefinition,
+    shared_l1: Option<&L1SharedProbeContext>,
+) -> ProbeResultRecord {
     let site_key = infer_unlock_site_key(def);
 
     let has_body_regex = def
@@ -1907,7 +2405,8 @@ pub async fn run_unlock_regex_probe(
         )
         && !is_loopback_url(&def.target_url)
     {
-        return run_builtin_ai_semantic_unlock_probe(client, node_id, def, &site_key).await;
+        return run_builtin_ai_semantic_unlock_probe(client, node_id, def, &site_key, shared_l1)
+            .await;
     }
     let method = match parse_http_method(&def.method) {
         Ok(m) => m,
@@ -2843,7 +3342,16 @@ mod tests {
         );
         assert!(!ok);
 
-        // Gemini: API_KEY_INVALID + clean AI Studio (even with doc link mentioning "available regions") -> unlocked
+        // Gemini / Antigravity: cloudcode 401 UNAUTHENTICATED + eligible Gemini app shell (even with doc link mentioning "available regions") -> unlocked
+        let (ok, _) = evaluate_gemini_semantic_unlock(
+            Some(401),
+            Some(r#"{"error":{"code":401,"status":"UNAUTHENTICATED"}}"#),
+            Some(200),
+            Some("https://gemini.google.com/app"),
+            Some(r#"<html><script>window.WIZ_global_data={"45631641":true};</script><a href="/docs">See available regions</a></html>"#),
+        );
+        assert!(ok);
+        // Gemini: fake API_KEY_INVALID 400 without live app eligibility must NEVER false-green
         let (ok, _) = evaluate_gemini_semantic_unlock(
             Some(400),
             Some(r#"{"error":{"status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#),
@@ -2851,11 +3359,11 @@ mod tests {
             None,
             Some(r#"<html><a href="/docs">See available regions</a></html>"#),
         );
-        assert!(ok);
-        // Gemini: API_KEY_INVALID + AI Studio body exact geo-block phrase -> blocked
+        assert!(!ok);
+        // Gemini: app body exact geo-block phrase -> blocked
         let (ok, _) = evaluate_gemini_semantic_unlock(
-            Some(400),
-            Some(r#"{"error":{"status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#),
+            Some(401),
+            Some(r#"{"error":{"code":401,"status":"UNAUTHENTICATED"}}"#),
             Some(200),
             None,
             Some("Gemini is not currently supported in this area"),
@@ -2863,17 +3371,17 @@ mod tests {
         assert!(!ok);
         // Gemini: User location is not supported -> blocked
         let (ok, _) = evaluate_gemini_semantic_unlock(
-            Some(400),
+            Some(403),
             Some(r#"{"error":{"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}"#),
             Some(200),
             None,
-            Some("ok"),
+            Some("45631641"),
         );
         assert!(!ok);
-        // Gemini: API key invalid BUT AI Studio redirects to available_regions -> blocked
+        // Gemini: redirects to available_regions -> blocked
         let (ok, _) = evaluate_gemini_semantic_unlock(
-            Some(400),
-            Some("API key not valid. Please pass a valid API key."),
+            Some(401),
+            Some(r#"{"error":{"code":401,"status":"UNAUTHENTICATED"}}"#),
             Some(302),
             Some("https://ai.google.dev/available_regions"),
             Some(""),
@@ -3586,5 +4094,157 @@ mod tests {
         let med_sig = merge_ip_purity_signals(Some(&med_risk_ipq), None);
         assert_eq!(med_sig.ip_risk_level, "datacenter");
         assert_eq!(med_sig.ip_clean, Some(false));
+    }
+
+    #[test]
+    fn gemini_antigravity_blocks_google_cn_and_hk_and_requires_app_plus_cloudcode() {
+        let clean_tw = IpPuritySignals {
+            country_code: Some("TW".to_string()),
+            ip_clean: Some(true),
+            ip_risk_level: "clean".to_string(),
+            ip_asn: Some("AS3462 HiNet".to_string()),
+            ..Default::default()
+        };
+        let valid_app = Some("<html><script>window.WIZ_global_data={\"45631641\":true};</script></html>");
+        let valid_cc = Some(r#"{"error":{"code":401,"message":"Request is missing required authentication credential.","status":"UNAUTHENTICATED"}}"#);
+
+        // 1. Clean TW node with live Gemini app + Cloud Code 401 -> unlocked.
+        let (ok, detail) = evaluate_gemini_antigravity_semantic_unlock(
+            Some(200),
+            Some("https://gemini.google.com/app"),
+            valid_app,
+            Some(401),
+            valid_cc,
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &clean_tw,
+        );
+        assert!(ok, "clean TW Gemini+Antigravity must pass: {detail}");
+        assert!(detail.contains("reason=ok_clean"), "detail={detail}");
+
+        // 2. Node flagged google_clean=false (送中 / HK) MUST NEVER light up Gemini green!
+        let (ok_dirty, detail_dirty) = evaluate_gemini_antigravity_semantic_unlock(
+            Some(200),
+            Some("https://gemini.google.com/app"),
+            valid_app,
+            Some(401),
+            valid_cc,
+            Some(false),
+            Some("HK"),
+            Some("HK"),
+            &clean_tw,
+        );
+        assert!(!ok_dirty, "google_clean=false MUST hard-block Gemini: {detail_dirty}");
+        assert!(detail_dirty.contains("reason=google_cn_restricted"), "detail={detail_dirty}");
+
+        // 3. Antigravity Cloud Code backend 403 geo-blocked -> MUST fail even if app shell returned 200.
+        let (ok_cc403, _) = evaluate_gemini_antigravity_semantic_unlock(
+            Some(200),
+            Some("https://gemini.google.com/app"),
+            valid_app,
+            Some(403),
+            Some(r#"{"error":{"status":"PERMISSION_DENIED","message":"User location is not supported"}}"#),
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &clean_tw,
+        );
+        assert!(!ok_cc403);
+    }
+
+    #[test]
+    fn claude_code_and_chatgpt_codex_enforce_real_apis_and_ip_purity_risk() {
+        let clean_tw = IpPuritySignals {
+            country_code: Some("TW".to_string()),
+            ip_clean: Some(true),
+            ip_risk_level: "clean".to_string(),
+            ip_asn: Some("AS3462 HiNet".to_string()),
+            ..Default::default()
+        };
+        let proxy_cz = IpPuritySignals {
+            country_code: Some("CZ".to_string()),
+            ip_clean: Some(false),
+            ip_risk_level: "proxy_risk".to_string(),
+            ip_asn: Some("AS50338 GamerHost".to_string()),
+            ip_risk_flags: Some("proxy,datacenter".to_string()),
+            ..Default::default()
+        };
+        let dc_jp = IpPuritySignals {
+            country_code: Some("JP".to_string()),
+            ip_clean: Some(false),
+            ip_risk_level: "datacenter".to_string(),
+            ip_asn: Some("AS20473 Vultr".to_string()),
+            ip_risk_flags: Some("datacenter".to_string()),
+            ..Default::default()
+        };
+        let anth_401 = Some(r#"{"type":"error","error":{"type":"authentication_error","message":"x-api-key header is required"}}"#);
+
+        // 1. Claude Code: clean TW + dual Anthropic 401 -> unlocked & ok_clean.
+        let (ok_cc, d_cc) = evaluate_claude_code_semantic_unlock(
+            Some("TW"),
+            Some(401),
+            anth_401,
+            Some(401),
+            anth_401,
+            &clean_tw,
+        );
+        assert!(ok_cc, "clean TW Claude Code must pass: {d_cc}");
+        assert!(d_cc.contains("reason=ok_clean"), "d={d_cc}");
+
+        // 2. Claude Code on proxy_risk IP (e.g. CZ GamerHost) -> blocked with high_risk_proxy_ip!
+        let (ok_risk, d_risk) = evaluate_claude_code_semantic_unlock(
+            Some("CZ"),
+            Some(401),
+            anth_401,
+            Some(401),
+            anth_401,
+            &proxy_cz,
+        );
+        assert!(!ok_risk, "proxy_risk IP must be flagged blocked for Claude Code: {d_risk}");
+        assert!(d_risk.contains("reason=high_risk_proxy_ip"), "d={d_risk}");
+
+        // 3. Claude Code on ordinary datacenter IP -> unlocked with ok_datacenter_advisory.
+        let (ok_dc, d_dc) = evaluate_claude_code_semantic_unlock(
+            Some("JP"),
+            Some(401),
+            anth_401,
+            Some(401),
+            anth_401,
+            &dc_jp,
+        );
+        assert!(ok_dc, "datacenter IP should remain usable with advisory: {d_dc}");
+        assert!(d_dc.contains("reason=ok_datacenter_advisory"), "d={d_dc}");
+
+        // 4. ChatGPT / Codex: real codex/usage 401 passes, 403 blocks!
+        let oai_401 = Some(r#"{"error":{"message":"You didn't provide an API key."}}"#);
+        let (ok_gpt, _) = evaluate_chatgpt_codex_semantic_unlock(
+            Some("TW"),
+            Some(401),
+            oai_401,
+            Some(401),
+            Some(r#"{"detail":"Unauthorized"}"#),
+            &clean_tw,
+        );
+        assert!(ok_gpt);
+
+        let (ok_gpt_403, _) = evaluate_chatgpt_codex_semantic_unlock(
+            Some("TW"),
+            Some(401),
+            oai_401,
+            Some(403),
+            Some("Access denied"),
+            &clean_tw,
+        );
+        assert!(!ok_gpt_403, "Codex 403 must not pass");
+
+        // 5. Triple-source ipinfo.io datacenter ASN detection (BAGE CLOUD) vs residential rDNS (HiNet).
+        let bage_info = parse_ipinfo_json(
+            200,
+            r#"{"country":"SG","org":"AS63150 BAGE CLOUD LLC"}"#,
+        )
+        .unwrap();
+        let bage_sig = merge_ip_purity_signals_v3(None, None, Some(&bage_info));
+        assert_eq!(bage_sig.ip_risk_level, "datacenter");
     }
 }

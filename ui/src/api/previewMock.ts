@@ -397,6 +397,8 @@ const MOCK_PREACCEL_RELAYS: PreAccelRelay[] = [
     last_mbps: 18.6,
     last_up_mbps: 18.6,
     last_down_mbps: 94.2,
+    last_direct_up_mbps: 46.8,
+    last_direct_down_mbps: 168.4,
     last_speed_ref_node: "JP-Tokyo-01 · 1x",
   },
   {
@@ -416,6 +418,8 @@ const MOCK_PREACCEL_RELAYS: PreAccelRelay[] = [
     last_mbps: null,
     last_up_mbps: null,
     last_down_mbps: null,
+    last_direct_up_mbps: null,
+    last_direct_down_mbps: null,
     last_speed_ref_node: null,
   },
 ];
@@ -2228,9 +2232,13 @@ export const previewApi = {
           const latencyMs = Math.max(12, Math.round(r.last_probe_ms ?? (isPrimary ? 19 : 28)));
           const upMbps = isPrimary ? 18.6 : 12.4;
           const downMbps = isPrimary ? 94.2 : 76.8;
+          const directUpMbps = isPrimary ? 46.8 : 34.5;
+          const directDownMbps = isPrimary ? 168.4 : 132.0;
           r.last_probe_ms = latencyMs;
           r.last_up_mbps = upMbps;
           r.last_down_mbps = downMbps;
+          r.last_direct_up_mbps = directUpMbps;
+          r.last_direct_down_mbps = directDownMbps;
           r.last_mbps = upMbps;
           r.last_speed_ref_node = chosenNode ? chosenNode.name : null;
           return {
@@ -2241,6 +2249,8 @@ export const previewApi = {
             chain_latency_ms: chosenNode ? latencyMs + 138 : null,
             up_mbps: upMbps,
             down_mbps: downMbps,
+            direct_up_mbps: directUpMbps,
+            direct_down_mbps: directDownMbps,
             mode: chosenNode ? "via_node" : "relay_direct",
             reference_node_name: chosenNode ? chosenNode.name : null,
             error: null,

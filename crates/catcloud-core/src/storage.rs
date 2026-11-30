@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Current SQLite schema version tracked via `PRAGMA user_version`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 6;
+pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 /// Strategy used by `Storage::update_subscription_nodes_with_mode` when updating an existing
 /// subscription group with newly fetched, captured, or imported nodes.
@@ -288,6 +288,10 @@ impl Storage {
                     "INTEGER NOT NULL DEFAULT 0",
                 )?;
                 ensure_column_exists(tx, "preaccel_relays", "last_speed_ref_node", "TEXT")?;
+            }
+            if current < 7 {
+                ensure_column_exists(tx, "preaccel_relays", "last_direct_up_mbps", "REAL")?;
+                ensure_column_exists(tx, "preaccel_relays", "last_direct_down_mbps", "REAL")?;
             }
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION as i64)?;
             Ok(())
@@ -1606,7 +1610,7 @@ impl Storage {
             SELECT id, name, provider, region, server, port, protocol,
                    password, sni, skip_cert_verify, priority, expires_at,
                    enabled, last_probe_ms, last_mbps, last_up_mbps, last_down_mbps,
-                   supports_ipv6, last_speed_ref_node
+                   supports_ipv6, last_speed_ref_node, last_direct_up_mbps, last_direct_down_mbps
             FROM preaccel_relays
             WHERE id = ?1
             ",
@@ -1622,7 +1626,7 @@ impl Storage {
             SELECT id, name, provider, region, server, port, protocol,
                    password, sni, skip_cert_verify, priority, expires_at,
                    enabled, last_probe_ms, last_mbps, last_up_mbps, last_down_mbps,
-                   supports_ipv6, last_speed_ref_node
+                   supports_ipv6, last_speed_ref_node, last_direct_up_mbps, last_direct_down_mbps
             FROM preaccel_relays
             WHERE enabled = 1
             ORDER BY priority ASC, id ASC
@@ -1632,7 +1636,7 @@ impl Storage {
             SELECT id, name, provider, region, server, port, protocol,
                    password, sni, skip_cert_verify, priority, expires_at,
                    enabled, last_probe_ms, last_mbps, last_up_mbps, last_down_mbps,
-                   supports_ipv6, last_speed_ref_node
+                   supports_ipv6, last_speed_ref_node, last_direct_up_mbps, last_direct_down_mbps
             FROM preaccel_relays
             ORDER BY priority ASC, id ASC
             "
@@ -1699,6 +1703,30 @@ impl Storage {
         last_down_mbps: Option<f64>,
         last_speed_ref_node: Option<Option<&str>>,
     ) -> CatResult<bool> {
+        self.update_preaccel_dual_speed_metrics(
+            id,
+            last_probe_ms,
+            None,
+            None,
+            last_up_mbps,
+            last_down_mbps,
+            last_speed_ref_node,
+        )
+    }
+
+    /// Update both direct-relay theoretical throughput (`last_direct_up_mbps`/`last_direct_down_mbps`)
+    /// and two-hop end-to-end throughput via overseas node (`last_up_mbps`/`last_down_mbps`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_preaccel_dual_speed_metrics(
+        &self,
+        id: &str,
+        last_probe_ms: Option<f64>,
+        last_direct_up_mbps: Option<f64>,
+        last_direct_down_mbps: Option<f64>,
+        last_up_mbps: Option<f64>,
+        last_down_mbps: Option<f64>,
+        last_speed_ref_node: Option<Option<&str>>,
+    ) -> CatResult<bool> {
         let (update_ref_flag, ref_val): (i64, Option<&str>) = match last_speed_ref_node {
             None => (0, None),
             Some(None) => (1, None),
@@ -1711,15 +1739,19 @@ impl Storage {
             "
             UPDATE preaccel_relays
             SET last_probe_ms = COALESCE(?2, last_probe_ms),
-                last_up_mbps = COALESCE(?3, last_up_mbps),
-                last_down_mbps = COALESCE(?4, last_down_mbps),
-                last_mbps = COALESCE(?3, last_mbps),
-                last_speed_ref_node = CASE WHEN ?5 != 0 THEN ?6 ELSE last_speed_ref_node END
+                last_direct_up_mbps = COALESCE(?3, last_direct_up_mbps),
+                last_direct_down_mbps = COALESCE(?4, last_direct_down_mbps),
+                last_up_mbps = COALESCE(?5, last_up_mbps),
+                last_down_mbps = COALESCE(?6, last_down_mbps),
+                last_mbps = COALESCE(?5, COALESCE(?3, last_mbps)),
+                last_speed_ref_node = CASE WHEN ?7 != 0 THEN ?8 ELSE last_speed_ref_node END
             WHERE id = ?1
             ",
             params![
                 id,
                 last_probe_ms,
+                last_direct_up_mbps,
+                last_direct_down_mbps,
                 last_up_mbps,
                 last_down_mbps,
                 update_ref_flag,
@@ -2112,8 +2144,8 @@ fn upsert_preaccel_relay_with_conn(conn: &Connection, relay: &PreAccelRelay) -> 
             id, name, provider, region, server, port, protocol,
             password, sni, skip_cert_verify, priority, expires_at,
             enabled, last_probe_ms, last_mbps, last_up_mbps, last_down_mbps,
-            supports_ipv6, last_speed_ref_node
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+            supports_ipv6, last_speed_ref_node, last_direct_up_mbps, last_direct_down_mbps
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             provider = excluded.provider,
@@ -2131,6 +2163,8 @@ fn upsert_preaccel_relay_with_conn(conn: &Connection, relay: &PreAccelRelay) -> 
             last_mbps = excluded.last_mbps,
             last_up_mbps = excluded.last_up_mbps,
             last_down_mbps = excluded.last_down_mbps,
+            last_direct_up_mbps = excluded.last_direct_up_mbps,
+            last_direct_down_mbps = excluded.last_direct_down_mbps,
             supports_ipv6 = excluded.supports_ipv6,
             last_speed_ref_node = CASE
                 WHEN excluded.last_speed_ref_node IS NOT NULL THEN excluded.last_speed_ref_node
@@ -2166,6 +2200,8 @@ fn upsert_preaccel_relay_with_conn(conn: &Connection, relay: &PreAccelRelay) -> 
             relay.last_down_mbps,
             bool_to_int(relay.supports_ipv6),
             normalized_speed_ref,
+            relay.last_direct_up_mbps,
+            relay.last_direct_down_mbps,
         ],
     )?;
     Ok(())
@@ -2609,6 +2645,8 @@ fn row_to_preaccel_relay(row: &Row<'_>) -> rusqlite::Result<PreAccelRelay> {
         last_mbps: row.get(14)?,
         last_up_mbps: row.get(15)?,
         last_down_mbps: row.get(16)?,
+        last_direct_up_mbps: row.get(19)?,
+        last_direct_down_mbps: row.get(20)?,
         supports_ipv6: supports_ipv6 != 0,
         last_speed_ref_node: row.get(18)?,
     })
@@ -3162,6 +3200,8 @@ mod tests {
             last_mbps: Some(92.0),
             last_up_mbps: Some(85.0),
             last_down_mbps: Some(180.0),
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
             last_speed_ref_node: Some("TW-Ref-01".to_string()),
             supports_ipv6: false,
         };
@@ -3183,6 +3223,8 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
             last_speed_ref_node: None,
             supports_ipv6: true,
         };

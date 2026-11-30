@@ -412,39 +412,8 @@ function SpeedTestRowInner({
       </td>
 
       {/* Latency */}
-      <td className="w-[78px] px-1.5 py-2 cc-mono cc-tabular text-[11px]">
-        {isCooldown ? (
-          <div>
-            <span
-              className="inline-flex items-center gap-1.5 whitespace-nowrap font-semibold text-[var(--amber)]"
-              title={latTooltip}
-            >
-              <span
-                className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--amber)]"
-                aria-hidden="true"
-              />
-              <span>
-                {cooldownRemainingSec > 0
-                  ? formatI18nTemplate(dict.latency.cooldownSec, {
-                      sec: cooldownRemainingSec,
-                    })
-                  : dict.latency.cooldownActive}
-              </span>
-            </span>
-            {snap?.keepalive_60s_ok !== null &&
-              snap?.keepalive_60s_ok !== undefined && (
-                <div
-                  className={`mt-0.5 whitespace-nowrap text-[10px] font-medium ${
-                    snap.keepalive_60s_ok
-                      ? "text-[var(--green)]"
-                      : "text-[var(--red)]"
-                  }`}
-                >
-                  {snap.keepalive_60s_ok ? "长连接稳" : "长连接断"}
-                </div>
-              )}
-          </div>
-        ) : resolvedLatency.state !== "untested" || snap ? (
+      <td className="w-[84px] px-1.5 py-2 cc-mono cc-tabular text-[11px]">
+        {resolvedLatency.state !== "untested" || snap || isCooldown ? (
           <div>
             <span
               className="inline-flex items-center gap-1.5 whitespace-nowrap font-semibold"
@@ -471,6 +440,18 @@ function SpeedTestRowInner({
                     : "--"}
               </span>
             </span>
+            {isCooldown && (
+              <div
+                className="mt-0.5 whitespace-nowrap text-[9.5px] font-medium text-[var(--amber)]"
+                title={latTooltip}
+              >
+                {cooldownRemainingSec > 0
+                  ? formatI18nTemplate(dict.latency.cooldownSec, {
+                      sec: cooldownRemainingSec,
+                    })
+                  : dict.latency.cooldownActive}
+              </div>
+            )}
             {snap?.keepalive_60s_ok !== null &&
               snap?.keepalive_60s_ok !== undefined && (
                 <div
@@ -566,8 +547,8 @@ function SpeedTestRowInner({
         </div>
       </td>
 
-      {/* AI Unlocks (2x2 compact micro-grid with Windsurf 4-state & per_probe_detail hover) */}
-      <td className="w-[126px] px-1 py-2">
+      {/* AI Unlocks (2x2 compact micro-grid with 4-state real software status & per_probe_detail hover) */}
+      <td className="w-[144px] px-1 py-2">
         {hasUnlockData ? (
           <div className="grid w-full grid-cols-2 gap-0.5">
             {aiBadges.map((badge) => {

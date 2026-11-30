@@ -295,6 +295,8 @@ pub fn export_share_bundle_zip_bytes_with_groups(
                 r.last_mbps = None;
                 r.last_up_mbps = None;
                 r.last_down_mbps = None;
+                r.last_direct_up_mbps = None;
+                r.last_direct_down_mbps = None;
                 r.last_speed_ref_node = None;
                 r
             })
@@ -1133,6 +1135,8 @@ mod tests {
             last_mbps: Some(180.0),
             last_up_mbps: Some(125.0),
             last_down_mbps: Some(180.0),
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
             last_speed_ref_node: Some("TW-Ref-01".to_string()),
             supports_ipv6: false,
         }

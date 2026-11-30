@@ -1340,6 +1340,8 @@ export function PreAccelPage() {
                     validChainMs={validChainMs}
                     chainLatencyLabel={dict.preaccel.chainLatencyLabel}
                     pinPrimaryBtnLabel={dict.preaccel.pinPrimaryBtn}
+                    speedDirectShort={dict.preaccel.speedDirectShort}
+                    speedDirectTooltip={dict.preaccel.speedDirectTooltip}
                     speedViaNodeShort={dict.preaccel.speedViaNodeShort}
                     speedViaNodeTooltip={dict.preaccel.speedViaNodeTooltip}
                     onToggleRelay={onToggleRelayCard}

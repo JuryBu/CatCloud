@@ -16,7 +16,6 @@ use catcloud_core::probe::FunnelTier;
 use catcloud_core::probe::IsolatedProbeCore;
 use catcloud_core::probe::ProbeRegistry;
 use catcloud_core::probe::run_funnel_for_node;
-use catcloud_core::strategy::health_pool::RuntimeDualHealth;
 use serde::Deserialize;
 use serde::Serialize;
 use tauri::AppHandle;
@@ -273,7 +272,18 @@ pub async fn run_isolated_probes(
     );
 
     const BATCH_SIZE: usize = 12;
-    const CONCURRENCY: usize = 4;
+    // Bandwidth tests (L2 upload/download) must run strictly serially (concurrency = 1) so
+    // sandbox probing never saturates the host's physical uplink and degrades live proxy traffic.
+    // Lightweight L0/L1 latency & unlock checks use bounded concurrency = 3.
+    let includes_bandwidth = resolved_tier == FunnelTier::L2ThroughputAndKeepalive
+        && registry.list().iter().any(|d| {
+            matches!(
+                d.kind,
+                catcloud_core::models::ProbeKind::Upload
+                    | catcloud_core::models::ProbeKind::Download
+            )
+        });
+    let effective_concurrency: usize = if includes_bandwidth { 1 } else { 3 };
 
     for chunk in target_nodes.chunks(BATCH_SIZE) {
         if *cancel_rx.borrow() {
@@ -310,7 +320,7 @@ pub async fn run_isolated_probes(
             }
         };
 
-        let sem = Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
+        let sem = Arc::new(tokio::sync::Semaphore::new(effective_concurrency));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(
             String,
             String,
@@ -507,9 +517,10 @@ pub async fn run_isolated_probes(
         });
     }
 
-    // Engage strategy engine immediately after fresh probe snapshots are persisted:
-    // only reconcile when in Group route mode and the target group is in the active compiled set,
-    // so Single-node mode or pruned inactive groups never emit phantom switch toasts.
+    // Keep sandbox probing strictly non-disruptive to live proxy traffic:
+    // ONLY initialize a group's active node when the core is NOT running or the group has no
+    // valid active node yet. Never silently switch away from the user's live active node just
+    // because a sandbox benchmark finished.
     let latest_cfg = state.snapshot_config();
     if !snapshots.is_empty() && latest_cfg.route_mode == RouteTargetMode::Group {
         let core_running = state.snapshot_runtime().running;
@@ -528,13 +539,30 @@ pub async fn run_isolated_probes(
             .storage
             .lock()
             .ok()
-            .and_then(|db| db.list_multi_groups().ok())
-            .map(|groups| {
-                select_reconcilable_active_group_ids(
+            .and_then(|db| {
+                let groups = db.list_multi_groups().ok()?;
+                let nodes = db.list_node_summaries().ok()?;
+                let candidates = select_reconcilable_active_group_ids(
                     &latest_cfg,
                     &groups,
                     compiled_group_ids.as_ref(),
-                )
+                );
+                let filtered: Vec<String> = candidates
+                    .into_iter()
+                    .filter(|gid| {
+                        if !core_running {
+                            return true;
+                        }
+                        groups
+                            .iter()
+                            .find(|g| &g.id == gid)
+                            .and_then(|g| {
+                                crate::commands::resolve_valid_group_active_node_summary(g, &nodes)
+                            })
+                            .is_none()
+                    })
+                    .collect();
+                Some(filtered)
             })
             .unwrap_or_default();
 
@@ -599,12 +627,14 @@ pub(in crate::commands) struct IsolatedProbeBatchSummary {
 }
 
 
-/// Update the runtime `node_health_pool` after an isolated probe run ONLY when this run actually
-/// executed at least one `ProbeKind::Latency` probe:
-/// - Latency ran and passed (matching `ProbeSnapshot::from_results_with_kinds` priority:
-///   `builtin_latency` first, then last latency record) -> clear stale failure/cooldown penalties
-///   via `reset_node_health` WITHOUT fabricating a background watchdog `FullHealthy` entry.
-/// - Latency ran and failed -> reset stale healthy state and mark node `Failed` into cooldown.
+/// Keep the runtime `node_health_pool` strictly isolated from sandbox probe failures while still
+/// preventing stale cached watchdog entries from masking fresh manual probe outcomes:
+/// - Latency ran and passed -> clear stale failure/cooldown penalties via `reset_node_health`
+///   WITHOUT fabricating a background watchdog `FullHealthy` entry.
+/// - Latency ran and failed -> clear any stale cached green health latency via `reset_node_health`
+///   WITHOUT injecting a live watchdog `Failed` cooldown (cooldowns belong exclusively to the live
+///   service watchdog so sandbox probing never pollutes active routing or floods the table with
+///   confusing `Cooldown Xs` timers).
 /// - No Latency probe ran (e.g. unlock-only or bandwidth-only run) -> leave existing health pool
 ///   untouched so healthy nodes are never wiped.
 pub(in crate::commands) fn update_node_health_pool_after_isolated_probe(
@@ -612,31 +642,18 @@ pub(in crate::commands) fn update_node_health_pool_after_isolated_probe(
     node_id: &str,
     records: &[catcloud_core::models::ProbeResultRecord],
     latency_probe_ids: &HashSet<String>,
-    merged_snap: &ProbeSnapshot,
+    _merged_snap: &ProbeSnapshot,
 ) {
     if latency_probe_ids.is_empty() {
         return;
     }
-    let latency_records: Vec<&catcloud_core::models::ProbeResultRecord> = records
+    let has_latency_record = records
         .iter()
-        .filter(|r| latency_probe_ids.contains(&r.probe_id))
-        .collect();
-    if latency_records.is_empty() {
+        .any(|r| latency_probe_ids.contains(&r.probe_id));
+    if !has_latency_record {
         return;
     }
-    let chosen_latency = latency_records
-        .iter()
-        .rev()
-        .copied()
-        .find(|r| r.probe_id == "builtin_latency")
-        .or_else(|| latency_records.last().copied());
-    let latency_passed = chosen_latency.is_some_and(|r| r.ok) && merged_snap.ok;
-    if latency_passed {
-        state.reset_node_health(node_id);
-    } else {
-        state.reset_node_health(node_id);
-        state.record_node_health_probe(node_id, RuntimeDualHealth::Failed, None);
-    }
+    state.reset_node_health(node_id);
 }
 
 

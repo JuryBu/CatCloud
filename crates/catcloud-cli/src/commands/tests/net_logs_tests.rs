@@ -728,6 +728,8 @@ async fn status_and_net_doctor_emit_preaccel_transport_diagnostics_and_sanitize_
         last_mbps: None,
         last_up_mbps: None,
         last_down_mbps: None,
+        last_direct_up_mbps: None,
+        last_direct_down_mbps: None,
         last_speed_ref_node: None,
     })
     .expect("upsert relay");

@@ -317,6 +317,43 @@ async function main() {
       failures.push(`Update modal Markdown raw syntax leak: ${JSON.stringify(mdCheck)}`);
     }
 
+    // Check 5: Domestic PreAccel page shows dual-metric relay speeds (theoretical direct + via node)
+    await navigateAndWait(cdp, `${baseUrl}/`, "nav");
+    const preaccelCheck = await cdp.evalJson(`(async () => {
+      const btn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("国内提速")
+      );
+      if (!btn) return { ok: false, reason: "preaccel nav button not found" };
+      btn.click();
+      await new Promise((r) => setTimeout(r, 350));
+      const text = document.body.innerText || "";
+      const hasDirectLabel = text.includes("直连理论");
+      const hasViaNode = text.includes("经 JP-Tokyo-01");
+      const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return { ok: hasDirectLabel && hasViaNode && !overflow, hasDirectLabel, hasViaNode, overflow };
+    })()`);
+    if (!preaccelCheck.ok) {
+      failures.push(`PreAccel dual-metric card check failed: ${JSON.stringify(preaccelCheck)}`);
+    }
+
+    // Check 6: Speed-test page renders 4-state AI badges cleanly without horizontal clipping
+    const speedCheck = await cdp.evalJson(`(async () => {
+      const btn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("节点与测速")
+      );
+      if (!btn) return { ok: false, reason: "speed-test nav button not found" };
+      btn.click();
+      await new Promise((r) => setTimeout(r, 450));
+      const text = document.body.innerText || "";
+      const hasAiBadges = text.includes("Gemini") && text.includes("Claude") && text.includes("ChatGPT");
+      const hasLegacyCooldownLeak = /冷却\\s*\\d+s/.test(text);
+      const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return { ok: hasAiBadges && !hasLegacyCooldownLeak && !overflow, hasAiBadges, hasLegacyCooldownLeak, overflow };
+    })()`);
+    if (!speedCheck.ok) {
+      failures.push(`Speed-test page check failed: ${JSON.stringify(speedCheck)}`);
+    }
+
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
     if (failures.length > 0) {
       console.error(`DYNAMIC UI CHECK FAILED (${failures.length} issue(s)) in ${elapsedSec}s:`);
@@ -324,7 +361,7 @@ async function main() {
       process.exitCode = 1;
     } else {
       console.log(
-        `DYNAMIC UI CHECK PASSED (4/4 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown) in ${elapsedSec}s`
+        `DYNAMIC UI CHECK PASSED (6/6 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges) in ${elapsedSec}s`
       );
     }
   } finally {

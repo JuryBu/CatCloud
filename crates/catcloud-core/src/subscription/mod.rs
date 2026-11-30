@@ -20,11 +20,12 @@ pub use migrator::{
     remove_subscription_migrated_rules, scan_local_clients, scan_path_readonly,
 };
 pub use parser::{
-    DEFAULT_SUBSCRIPTION_TIMEOUT, DEFAULT_SUBSCRIPTION_USER_AGENT, FetchOptions,
-    FetchedSubscription, MAX_SUBSCRIPTION_BYTES, ParsedSubscription, SubscriptionPayloadFormat,
-    SubscriptionUserInfo, apply_parsed_subscription, detect_is_443_native, detect_region_code,
-    extract_auto_tags, extract_multiplier, fetch_and_parse_subscription,
-    fetch_and_parse_subscription_with_fallback, fetch_and_parse_subscription_with_options,
+    COMPAT_FALLBACK_USER_AGENTS, DEFAULT_SUBSCRIPTION_TIMEOUT, DEFAULT_SUBSCRIPTION_USER_AGENT,
+    FetchOptions, FetchedSubscription, MAX_SUBSCRIPTION_BYTES, ParsedSubscription,
+    SubscriptionPayloadFormat, SubscriptionUserInfo, apply_parsed_subscription,
+    detect_is_443_native, detect_region_code, extract_auto_tags, extract_multiplier,
+    fetch_and_parse_subscription, fetch_and_parse_subscription_with_fallback,
+    fetch_and_parse_subscription_with_fallback_meta, fetch_and_parse_subscription_with_options,
     fetch_subscription_url, fetch_subscription_url_with_fallback,
     fetch_subscription_url_with_fallback_timeout, normalize_protocol, parse_subscription_payload,
     parse_userinfo_header,
@@ -875,5 +876,69 @@ rules:
         assert!(timeout_err.to_string().contains("timed out"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ua_compat_fallback_recovers_nodes_when_panel_returns_empty_proxies() {
+        let valid_yaml = concat!(
+            "proxies:\n",
+            "  - name: \"TW Home AnyTLS 1x\"\n",
+            "    type: anytls\n",
+            "    server: 203.0.113.90\n",
+            "    port: 443\n",
+            "    password: \"placeholder-pass\"\n"
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local UA mock listener");
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]).to_ascii_lowercase();
+                let body = if req.contains("flclash/") {
+                    valid_yaml
+                } else {
+                    "proxies: []\nrules:\n  - MATCH,DIRECT\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        assert!(
+            DEFAULT_SUBSCRIPTION_USER_AGENT.contains("clash-verge/"),
+            "default UA must advertise modern clash-verge compatibility"
+        );
+
+        let sub = SubscriptionRecord {
+            id: "sub-ua-fallback".to_string(),
+            name: "Compat UA Feed".to_string(),
+            kind: SubscriptionKind::Url,
+            url_or_cmd: format!("http://127.0.0.1:{port}/sub"),
+            ..Default::default()
+        };
+        let (parsed, _proxy, fallback_ua) = fetch_and_parse_subscription_with_fallback_meta(
+            &sub,
+            Duration::from_secs(3),
+            &[None],
+            &FetchOptions::default(),
+        )
+        .await
+        .expect("fallback UA must recover nodes when primary UA receives empty proxies");
+        handle.abort();
+
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.nodes[0].protocol, "anytls");
+        assert_eq!(fallback_ua.as_deref(), Some("FlClash/v0.8.80"));
     }
 }

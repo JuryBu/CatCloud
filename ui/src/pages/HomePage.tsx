@@ -194,7 +194,7 @@ function getProbeAiBadges(snap: ProbeSnapshot | undefined): {
   const display = measured.filter(
     (item) =>
       item.unlocked ||
-      item.windsurfState === "proxy_risk" ||
+      item.state === "proxy_risk" ||
       item.windsurfState === "legacy_retest"
   );
   return { unlocked, display, anyMeasured: measured.length > 0 };

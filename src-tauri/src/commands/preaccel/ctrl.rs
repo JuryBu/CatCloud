@@ -126,11 +126,21 @@ pub(in crate::commands) fn preserve_relay_speed_ref_on_edit(
         relay.last_mbps = None;
         relay.last_up_mbps = None;
         relay.last_down_mbps = None;
+        relay.last_direct_up_mbps = None;
+        relay.last_direct_down_mbps = None;
         relay.last_speed_ref_node = None;
     } else if !has_speed_metrics {
         relay.last_speed_ref_node = None;
     } else if incoming_ref_empty {
         relay.last_speed_ref_node = old_relay.last_speed_ref_node.clone();
+    }
+    if endpoint_unchanged {
+        if relay.last_direct_up_mbps.is_none() {
+            relay.last_direct_up_mbps = old_relay.last_direct_up_mbps;
+        }
+        if relay.last_direct_down_mbps.is_none() {
+            relay.last_direct_down_mbps = old_relay.last_direct_down_mbps;
+        }
     }
 }
 

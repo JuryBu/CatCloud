@@ -2,13 +2,14 @@ import type { ExitIpInfo, ProbeSnapshot } from "../api/tauri";
 
 export type AiSiteId = "gemini" | "chatgpt" | "claude" | "windsurf";
 export type AiBadgeTone = "green" | "amber" | "red" | "muted";
-export type WindsurfUnlockState =
+export type AiUnlockState =
   | "clean"
   | "datacenter"
   | "proxy_risk"
   | "blocked"
   | "legacy_retest"
   | "untested";
+export type WindsurfUnlockState = AiUnlockState;
 
 export interface WindsurfUnlockDisplay {
   state: WindsurfUnlockState;
@@ -31,6 +32,7 @@ export interface AiSiteBadgeDisplay {
   shortLabel: string;
   dotLabel: string;
   tone: AiBadgeTone;
+  state: AiUnlockState;
   measured: boolean;
   unlocked: boolean;
   tooltip: string;
@@ -136,16 +138,16 @@ export function resolveWindsurfUnlockDisplay(
   if (unlockedRaw === false) {
     return {
       state: "blocked",
-      tone: "muted",
-      label: "Windsurf",
-      shortLabel: "WSF",
-      dotLabel: "WSF",
+      tone: "red",
+      label: "WSF·受限",
+      shortLabel: "WSF·受限",
+      dotLabel: "WSF×",
       measured: true,
       unlocked: false,
       isClean: false,
       isRisk: false,
       isLegacyRetest: false,
-      tooltip: `Windsurf / Devin 受限或推理网关不可达。${extraSuffix}`,
+      tooltip: `Windsurf / Devin 实测受限：推理网关或地区未通过检测。${extraSuffix}`,
     };
   }
 
@@ -218,23 +220,143 @@ export function resolveWindsurfUnlockDisplay(
   };
 }
 
-function buildStandardAiTooltip(
-  name: string,
-  val: boolean | undefined,
+function buildMetaSuffix(
+  snap: ProbeSnapshot | undefined,
   detail: string | undefined,
   extraLines: string[] = []
 ): string {
-  const status =
-    val === true ? "实测可用" : val === false ? "实测受限 / 不可用" : "尚未测速";
-  const lines = [`${name}：${status}`];
-  const trimmedDetail = detail?.trim();
-  if (trimmedDetail) {
-    lines.push(`探测详情：${trimmedDetail}`);
-  }
+  const parts: string[] = [];
+  const asn = snap?.ip_asn?.trim();
+  const flagsText = formatRiskFlagsHuman(snap?.ip_risk_flags);
+  if (asn) parts.push(`自治域：${asn}`);
+  if (flagsText) parts.push(`风险标记：${flagsText}`);
   for (const line of extraLines) {
-    if (line.trim()) lines.push(line.trim());
+    if (line.trim()) parts.push(line.trim());
   }
-  return lines.join("\n");
+  const trimmedDetail = detail?.trim();
+  if (trimmedDetail) parts.push(`探测详情：${trimmedDetail}`);
+  return parts.length > 0 ? `\n${parts.join("\n")}` : "";
+}
+
+function resolveStandardAiBadge(params: {
+  id: "gemini" | "chatgpt" | "claude";
+  name: string;
+  appLabel: string;
+  shortPrefix: string;
+  dotPrefix: string;
+  val: boolean | undefined;
+  detail: string | undefined;
+  snap: ProbeSnapshot | undefined;
+  extraLines?: string[];
+  forceBlockedReason?: string | null;
+  datacenterRiskHint: string;
+  proxyRiskHint: string;
+}): AiSiteBadgeDisplay {
+  const {
+    id,
+    name,
+    appLabel,
+    shortPrefix,
+    dotPrefix,
+    val,
+    detail,
+    snap,
+    extraLines = [],
+    forceBlockedReason = null,
+    datacenterRiskHint,
+    proxyRiskHint,
+  } = params;
+  const riskLevel = normalizeRiskLevel(snap?.ip_risk_level);
+  const metaSuffix = buildMetaSuffix(snap, detail, extraLines);
+  const measured = val !== undefined || Boolean(forceBlockedReason);
+
+  if (forceBlockedReason) {
+    return {
+      id,
+      name,
+      label: `${shortPrefix}·受限`,
+      shortLabel: `${shortPrefix}·受限`,
+      dotLabel: `${dotPrefix}×`,
+      tone: "red",
+      state: "blocked",
+      measured: true,
+      unlocked: false,
+      tooltip: `${appLabel} 实测受限：${forceBlockedReason}${metaSuffix}`,
+    };
+  }
+
+  if (measured && riskLevel === "proxy_risk") {
+    return {
+      id,
+      name,
+      label: `${shortPrefix}·风控`,
+      shortLabel: `${shortPrefix}·风控`,
+      dotLabel: `${dotPrefix}!`,
+      tone: "red",
+      state: "proxy_risk",
+      measured: true,
+      unlocked: false,
+      tooltip: `${appLabel} 高危代理风控：${proxyRiskHint}${metaSuffix}`,
+    };
+  }
+
+  if (val === undefined) {
+    return {
+      id,
+      name,
+      label: name,
+      shortLabel: shortPrefix,
+      dotLabel: dotPrefix,
+      tone: "muted",
+      state: "untested",
+      measured: false,
+      unlocked: false,
+      tooltip: `${appLabel}：尚未测速，请运行「测延迟 + 送中/AI」核验真实软件连通与出口纯净度。`,
+    };
+  }
+
+  if (val === false) {
+    return {
+      id,
+      name,
+      label: `${shortPrefix}·受限`,
+      shortLabel: `${shortPrefix}·受限`,
+      dotLabel: `${dotPrefix}×`,
+      tone: "red",
+      state: "blocked",
+      measured: true,
+      unlocked: false,
+      tooltip: `${appLabel} 实测受限：对应官方接口或地区校验未通过。${metaSuffix}`,
+    };
+  }
+
+  if (riskLevel === "datacenter" || snap?.ip_clean === false) {
+    return {
+      id,
+      name,
+      label: `${shortPrefix}·机房`,
+      shortLabel: `${shortPrefix}·机房`,
+      dotLabel: dotPrefix,
+      tone: "amber",
+      state: "datacenter",
+      measured: true,
+      unlocked: true,
+      tooltip: `${appLabel} 可用（机房提醒）：${datacenterRiskHint}${metaSuffix}`,
+    };
+  }
+
+  return {
+    id,
+    name,
+    label: name,
+    shortLabel: shortPrefix,
+    dotLabel: dotPrefix,
+    tone: "green",
+    state: "clean",
+    measured: true,
+    unlocked: true,
+    tooltip: `${appLabel} 纯净可用：核心接口、地区资格与出口 IP 均通过核验。${metaSuffix}`,
+  };
 }
 
 export function getNodeAiBadgeDisplays(
@@ -259,53 +381,56 @@ export function getNodeAiBadgeDisplays(
   }
   const wsf = resolveWindsurfUnlockDisplay(snap);
 
+  const geminiForceBlocked =
+    snap?.google_clean === false
+      ? "当前节点谷歌送中或处于受限地区，无法正常使用 Gemini / 反重力（Antigravity）。"
+      : null;
+
   return [
-    {
+    resolveStandardAiBadge({
       id: "gemini",
       name: "Gemini",
-      label: "Gemini",
-      shortLabel: "Gemini",
-      dotLabel: "G",
-      tone: geminiVal === true ? "green" : "muted",
-      measured: geminiVal !== undefined,
-      unlocked: geminiVal === true,
-      tooltip: buildStandardAiTooltip(
-        "Gemini / AI Studio",
-        geminiVal,
-        details.builtin_unlock_gemini ?? details.builtin_google_cn,
-        geminiExtras
-      ),
-    },
-    {
+      appLabel: "Gemini / 反重力 (Antigravity)",
+      shortPrefix: "Gemini",
+      dotPrefix: "G",
+      val: geminiVal,
+      detail: details.builtin_unlock_gemini ?? details.builtin_google_cn,
+      snap,
+      extraLines: geminiExtras,
+      forceBlockedReason: geminiForceBlocked,
+      datacenterRiskHint:
+        "Gemini 与反重力接口可达，但出口为数据中心/机房段，高峰期可能触发验证码或地区漂移，优先选纯净住宅节点。",
+      proxyRiskHint:
+        "出口被三源情报识别为高危代理/滥用 IP，使用 Gemini / 反重力易遇风控拦截，已拦截不亮绿灯。",
+    }),
+    resolveStandardAiBadge({
       id: "chatgpt",
       name: "ChatGPT",
-      label: "ChatGPT",
-      shortLabel: "GPT",
-      dotLabel: "GPT",
-      tone: chatgptVal === true ? "green" : "muted",
-      measured: chatgptVal !== undefined,
-      unlocked: chatgptVal === true,
-      tooltip: buildStandardAiTooltip(
-        "ChatGPT / OpenAI",
-        chatgptVal,
-        details.builtin_unlock_chatgpt
-      ),
-    },
-    {
+      appLabel: "ChatGPT / Codex",
+      shortPrefix: "GPT",
+      dotPrefix: "GPT",
+      val: chatgptVal,
+      detail: details.builtin_unlock_chatgpt,
+      snap,
+      datacenterRiskHint:
+        "OpenAI 与 Codex 接口可达，但出口为机房段，高频调用可能触发降级或人机验证，建议优先选纯净住宅节点。",
+      proxyRiskHint:
+        "出口被识别为高危代理/滥用 IP，使用 ChatGPT / Codex 极易触发风控拦截，已拦截不亮绿灯。",
+    }),
+    resolveStandardAiBadge({
       id: "claude",
       name: "Claude",
-      label: "Claude",
-      shortLabel: "Claude",
-      dotLabel: "C",
-      tone: claudeVal === true ? "green" : "muted",
-      measured: claudeVal !== undefined,
-      unlocked: claudeVal === true,
-      tooltip: buildStandardAiTooltip(
-        "Claude / Anthropic",
-        claudeVal,
-        details.builtin_unlock_claude
-      ),
-    },
+      appLabel: "Claude / Claude Code",
+      shortPrefix: "Claude",
+      dotPrefix: "C",
+      val: claudeVal,
+      detail: details.builtin_unlock_claude,
+      snap,
+      datacenterRiskHint:
+        "Anthropic Messages/Models 接口可达，但出口属于机房/托管 IP，Claude Code 高频使用存在风控封号风险，建议优先纯净家宽节点。",
+      proxyRiskHint:
+        "出口被三源风控库标记为代理/高危滥用 IP，登录或使用 Claude Code 极易触发风控封号，已拦截不亮绿灯。",
+    }),
     {
       id: "windsurf",
       name: "Windsurf",
@@ -313,6 +438,7 @@ export function getNodeAiBadgeDisplays(
       shortLabel: wsf.shortLabel,
       dotLabel: wsf.dotLabel,
       tone: wsf.tone,
+      state: wsf.state,
       measured: wsf.measured,
       unlocked: wsf.unlocked,
       tooltip: wsf.tooltip,

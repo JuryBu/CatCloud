@@ -41,7 +41,7 @@ export function extractCardAiDots(snap: ProbeSnapshot | undefined): Array<{
     .filter(
       (b) =>
         b.unlocked ||
-        b.windsurfState === "proxy_risk" ||
+        b.state === "proxy_risk" ||
         b.windsurfState === "legacy_retest"
     )
     .map((b) => ({

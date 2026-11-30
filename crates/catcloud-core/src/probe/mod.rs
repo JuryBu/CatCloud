@@ -7,15 +7,17 @@ pub use builtins::{
     DEFAULT_AI_STUDIO_URL, DEFAULT_CF_TRACE_URL, DEFAULT_GOOGLE_204_URL, DEFAULT_GOOGLE_HOME_URL,
     DEFAULT_KEEPALIVE_INTERVALS_MS, DEFAULT_LATENCY_SAMPLES, DEFAULT_YOUTUBE_REGION_URL,
     FAST_FUSE_MIN_MBPS, FAST_FUSE_PROBE_BYTES, GoogleCleanAssessment, GoogleCleanSignals,
-    GoogleCnEndpoints, IpPuritySignals, LatencyStats, MAX_INSPECT_BODY_BYTES,
+    GoogleCnEndpoints, IpPuritySignals, L1SharedProbeContext, LatencyStats, MAX_INSPECT_BODY_BYTES,
     MAX_THROUGHPUT_PAYLOAD_BYTES, ThroughputProbeConfig, WindsurfApiResponseSignals,
     build_download_stage_url, compute_latency_stats, compute_mbps, default_keepalive_intervals,
-    evaluate_google_cleanliness, evaluate_windsurf_semantic_unlock, infer_unlock_site_key,
-    is_ai_studio_restricted_location, is_google_cn_location, is_google_sorry_or_cn_location,
-    parse_cloudflare_trace_loc, parse_youtube_gl, probe_live_google_cleanliness,
-    query_ip_purity_signals, run_download_probe, run_download_probe_with_config,
-    run_google_cn_probe, run_keepalive_probe, run_latency_probe, run_unlock_regex_probe,
-    run_upload_probe, run_upload_probe_with_config,
+    evaluate_chatgpt_codex_semantic_unlock, evaluate_claude_code_semantic_unlock,
+    evaluate_gemini_antigravity_semantic_unlock, evaluate_google_cleanliness,
+    evaluate_windsurf_semantic_unlock, infer_unlock_site_key, is_ai_studio_restricted_location,
+    is_google_cn_location, is_google_sorry_or_cn_location, parse_cloudflare_trace_loc,
+    parse_youtube_gl, probe_live_google_cleanliness, query_ip_purity_signals, run_download_probe,
+    run_download_probe_with_config, run_google_cn_probe, run_keepalive_probe, run_latency_probe,
+    run_unlock_regex_probe, run_unlock_regex_probe_with_context, run_upload_probe,
+    run_upload_probe_with_config,
 };
 pub use external::{
     ExternalProbeInput, ExternalProbeOutput, MAX_EXTERNAL_STDERR_BYTES, MAX_EXTERNAL_STDOUT_BYTES,
@@ -25,11 +27,11 @@ pub use isolated_runner::{
     CMP_ACCEL_PROXY_NAME, CMP_DIRECT_PROXY_NAME, CMP_RELAY_PROXY_NAME, DEFAULT_PROBE_NAMESERVERS,
     DEFAULT_READY_TIMEOUT, ISOLATED_BIND_HOST, ISOLATED_CORE_GOGC, ISOLATED_CORE_GOMEMLIMIT,
     IsolatedProbeCore, IsolatedProxyScheme, NodeProbeBinding, PROBE_RELAY_PROXY_NAME,
-    allocate_ephemeral_ports, build_direct_no_proxy_client, build_isolated_http_client,
-    build_isolated_http_client_with_options, build_isolated_probe_yaml,
+    RelayDualSpeedPorts, allocate_ephemeral_ports, build_direct_no_proxy_client,
+    build_isolated_http_client, build_isolated_http_client_with_options, build_isolated_probe_yaml,
     build_isolated_probe_yaml_with_preaccel, generate_controller_secret,
-    generate_preaccel_comparison_yaml, generate_preaccel_relay_speed_yaml, isolated_proxy_url,
-    resolve_unique_proxy_names,
+    generate_preaccel_comparison_yaml, generate_preaccel_relay_dual_speed_yaml,
+    generate_preaccel_relay_speed_yaml, isolated_proxy_url, resolve_unique_proxy_names,
 };
 pub use registry::{
     DEFAULT_DOWNLOAD_PAYLOAD_BYTES, DEFAULT_UPLOAD_PAYLOAD_BYTES, FunnelTier, MAX_PAYLOAD_BYTES,
@@ -105,11 +107,11 @@ pub async fn run_single_probe(
     options: &FunnelOptions,
     job_guard: Option<&JobGuard>,
 ) -> CatResult<ProbeResultRecord> {
-    run_single_probe_with_client(def, node_id, proxy_port, options, job_guard, None).await
+    run_single_probe_with_client(def, node_id, proxy_port, options, job_guard, None, None).await
 }
 
 /// Internal probe runner allowing L2 throughput probes (`Upload`/`Download`) to share a warmed
-/// Keep-Alive `reqwest::Client` so Stage-1 avoids cold TCP/TLS handshake inflation.
+/// Keep-Alive `reqwest::Client` and L1 semantic AI probes to share one per-node `L1SharedProbeContext`.
 async fn run_single_probe_with_client(
     def: &ProbeDefinition,
     node_id: &str,
@@ -117,6 +119,7 @@ async fn run_single_probe_with_client(
     options: &FunnelOptions,
     job_guard: Option<&JobGuard>,
     shared_client: Option<&reqwest::Client>,
+    shared_l1: Option<&L1SharedProbeContext>,
 ) -> CatResult<ProbeResultRecord> {
     validate_definition(def)?;
 
@@ -159,7 +162,7 @@ async fn run_single_probe_with_client(
         }
         ProbeKind::UnlockRegex => {
             let client = build_client_for_mode(proxy_port, timeout, options, true, None)?;
-            Ok(run_unlock_regex_probe(&client, node_id, def).await)
+            Ok(run_unlock_regex_probe_with_context(&client, node_id, def, shared_l1).await)
         }
         ProbeKind::Upload => {
             if let Some(client) = shared_client {
@@ -297,7 +300,8 @@ pub async fn run_funnel_for_node(
     let mut l0_any_ok = false;
     for def in &l0_defs {
         let rec =
-            execute_or_capture_error(def, node_id, proxy_port, options, job_guard, None).await?;
+            execute_or_capture_error(def, node_id, proxy_port, options, job_guard, None, None)
+                .await?;
         if rec.ok {
             l0_any_ok = true;
         }
@@ -331,14 +335,65 @@ pub async fn run_funnel_for_node(
     }
 
     // -------------------------------------------------------------------------
-    // Tier L1: Google cleanliness ground-truth & arbitrary site regex unlock
+    // Tier L1: Google cleanliness ground-truth & AI semantic unlock (with shared
+    // per-node Google cleanliness + multi-source IP purity context)
     // -------------------------------------------------------------------------
     reached_tier = FunnelTier::L1CleanAndUnlock;
     let l1_defs = registry.select_funnel_tier(FunnelTier::L1CleanAndUnlock);
     let mut google_dirty = false;
-    for def in &l1_defs {
+    let mut shared_l1 = L1SharedProbeContext::default();
+
+    let needs_shared_ip_purity = !options.bypass_proxy_for_loopback_test
+        && l1_defs.iter().any(|d| {
+            d.kind == ProbeKind::UnlockRegex
+                && matches!(
+                    d.id.trim(),
+                    "builtin_unlock_claude"
+                        | "builtin_unlock_chatgpt"
+                        | "builtin_unlock_gemini"
+                        | "builtin_unlock_windsurf"
+                )
+        });
+    if needs_shared_ip_purity {
+        if let Ok(ip_client) =
+            build_client_for_mode(proxy_port, Duration::from_secs(4), options, true, None)
+        {
+            shared_l1.ip_purity = Some(query_ip_purity_signals(&ip_client).await);
+        }
+    }
+
+    // Run GoogleCn probes first so Gemini/Antigravity always receives live Google cleanliness
+    // ground truth (`google_clean`, `yt_gl`, `cf_loc`) regardless of registry ordering.
+    for def in l1_defs.iter().filter(|d| d.kind == ProbeKind::GoogleCn) {
         let rec =
-            execute_or_capture_error(def, node_id, proxy_port, options, job_guard, None).await?;
+            execute_or_capture_error(def, node_id, proxy_port, options, job_guard, None, None)
+                .await?;
+        if rec.google_clean == Some(false) {
+            google_dirty = true;
+        }
+        if rec.google_clean.is_some() {
+            shared_l1.google_clean = rec.google_clean;
+        }
+        if rec.yt_gl.is_some() {
+            shared_l1.yt_gl = rec.yt_gl.clone();
+        }
+        if rec.cf_loc.is_some() {
+            shared_l1.cf_loc = rec.cf_loc.clone();
+        }
+        records.push(rec);
+    }
+
+    for def in l1_defs.iter().filter(|d| d.kind != ProbeKind::GoogleCn) {
+        let rec = execute_or_capture_error(
+            def,
+            node_id,
+            proxy_port,
+            options,
+            job_guard,
+            None,
+            Some(&shared_l1),
+        )
+        .await?;
         if rec.google_clean == Some(false) {
             google_dirty = true;
         }
@@ -404,9 +459,16 @@ pub async fn run_funnel_for_node(
         } else {
             None
         };
-        let rec =
-            execute_or_capture_error(def, node_id, proxy_port, options, job_guard, tp_client)
-                .await?;
+        let rec = execute_or_capture_error(
+            def,
+            node_id,
+            proxy_port,
+            options,
+            job_guard,
+            tp_client,
+            None,
+        )
+        .await?;
         records.push(rec);
     }
 
@@ -429,9 +491,18 @@ async fn execute_or_capture_error(
     options: &FunnelOptions,
     job_guard: Option<&JobGuard>,
     shared_client: Option<&reqwest::Client>,
+    shared_l1: Option<&L1SharedProbeContext>,
 ) -> CatResult<ProbeResultRecord> {
-    match run_single_probe_with_client(def, node_id, proxy_port, options, job_guard, shared_client)
-        .await
+    match run_single_probe_with_client(
+        def,
+        node_id,
+        proxy_port,
+        options,
+        job_guard,
+        shared_client,
+        shared_l1,
+    )
+    .await
     {
         Ok(rec) => Ok(rec),
         Err(CatError::Security(msg)) => Err(CatError::Security(msg)),

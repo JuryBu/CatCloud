@@ -1135,7 +1135,8 @@ fn stage22_isolated_probe_health_pool_and_throughput_ok_guards() {
         "non-Latency probe run must preserve existing node_health_pool latency"
     );
 
-    // 2. Running a Latency probe that FAILS MUST reset stale latency and mark node Failed.
+    // 2. Running a sandbox Latency probe that FAILS clears stale cached healthy latency
+    //    WITHOUT injecting a live watchdog `Failed` cooldown into `node_health_pool`.
     let fail_lat_rec = catcloud_core::models::ProbeResultRecord {
         node_id: "n1".to_string(),
         probe_id: "builtin_latency".to_string(),
@@ -1157,9 +1158,9 @@ fn stage22_isolated_probe_health_pool_and_throughput_ok_guards() {
     );
     let pool_after_fail = state.snapshot_node_health_pool();
     assert_eq!(pool_after_fail.live_latency_ms("n1"), None);
-    assert_eq!(
-        pool_after_fail.get("n1").and_then(|e| e.last_health),
-        Some(RuntimeDualHealth::Failed)
+    assert!(
+        pool_after_fail.get("n1").is_none(),
+        "sandbox probe failure must NOT inject live watchdog cooldown into node_health_pool"
     );
 
     // 3. Running a Latency probe that SUCCEEDS clears stale Failed/cooldown state via

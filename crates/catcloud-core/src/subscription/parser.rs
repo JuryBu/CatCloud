@@ -20,7 +20,19 @@ pub const MAX_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Default User-Agent advertised when fetching remote subscription URLs.
-pub const DEFAULT_SUBSCRIPTION_USER_AGENT: &str = "CatCloud/0.1 (clash.meta; mihomo)";
+/// Includes `clash-verge/v2.2.3` + `mihomo` compatibility tokens so modern Xboard/V2Board/AnyTLS
+/// panels emit full Clash Meta/Mihomo node lists (including AnyTLS/VLESS-Reality/Hysteria2)
+/// instead of returning an empty legacy `proxies: []` template.
+pub const DEFAULT_SUBSCRIPTION_USER_AGENT: &str = "CatCloud/0.1 (clash-verge/v2.2.3; mihomo)";
+
+/// Ordered compatibility User-Agent fallbacks tried automatically only when the primary UA yields
+/// an empty node list (`proxies: []`) or an unparseable client-filtered payload.
+pub const COMPAT_FALLBACK_USER_AGENTS: &[&str] = &[
+    "clash-verge/v2.2.3",
+    "FlClash/v0.8.80",
+    "clash.meta/1.19.1",
+    "v2rayN/7.0",
+];
 
 /// Parsed quota and expiration metadata from the `Subscription-Userinfo` HTTP header.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1738,13 +1750,51 @@ pub async fn fetch_and_parse_subscription_with_options(
     fetched.parse(&sub.id)
 }
 
-/// Fetch and parse a subscription trying `proxy_candidates` in order (direct / local proxy / system proxy).
-pub async fn fetch_and_parse_subscription_with_fallback(
+fn should_retry_subscription_with_compat_ua(err: &CatError) -> bool {
+    match err {
+        CatError::Validation(msg) => {
+            msg.contains("proxies 为空")
+                || msg.contains("缺少 proxies")
+                || msg.contains("未找到任何可用节点")
+                || msg.contains("未找到任何可用的代理节点")
+                || msg.contains("未解析到任何有效节点")
+                || msg.contains("返回内容为空")
+                || msg.contains("返回了网页而非节点列表")
+        }
+        CatError::Config(msg) => {
+            msg.contains("HTTP 403")
+                || msg.contains("返回内容为空")
+                || msg.contains("返回了网页而非节点列表")
+        }
+        _ => false,
+    }
+}
+
+fn build_compat_fallback_user_agents(primary_ua: &str) -> Vec<&'static str> {
+    let primary_lower = primary_ua.trim().to_ascii_lowercase();
+    COMPAT_FALLBACK_USER_AGENTS
+        .iter()
+        .copied()
+        .filter(|ua| {
+            let candidate_lower = ua.to_ascii_lowercase();
+            candidate_lower != primary_lower && !primary_lower.contains(&candidate_lower)
+        })
+        .collect()
+}
+
+/// Fetch and parse a subscription trying `proxy_candidates` in order (direct / local proxy / system proxy),
+/// and returning `(parsed, used_proxy, fallback_user_agent_used)`.
+///
+/// If the primary User-Agent yields a valid HTTP response whose parsed node list is empty (e.g.
+/// panels filtering out AnyTLS/VLESS nodes for unrecognized Clash UAs and returning `proxies: []`),
+/// automatically retries with standard compatibility User-Agents (`FlClash`, `clash.meta`, `v2rayN`).
+/// If all fallbacks fail, returns the primary error so exact diagnostics are preserved.
+pub async fn fetch_and_parse_subscription_with_fallback_meta(
     sub: &SubscriptionRecord,
     timeout: Duration,
     proxy_candidates: &[Option<String>],
     base_opts: &FetchOptions,
-) -> CatResult<ParsedSubscription> {
+) -> CatResult<(ParsedSubscription, Option<String>, Option<String>)> {
     if sub.id.trim().is_empty() {
         return Err(CatError::Validation("订阅标识不能为空".to_string()));
     }
@@ -1753,17 +1803,72 @@ pub async fn fetch_and_parse_subscription_with_fallback(
         return Err(CatError::Validation("订阅链接或路径不能为空".to_string()));
     }
     if sub.kind == SubscriptionKind::File {
-        return read_local_subscription_file(&sub.id, source);
+        let parsed = read_local_subscription_file(&sub.id, source)?;
+        return Ok((parsed, None, None));
     }
     let normalized_url = normalize_subscription_input_url(source);
-    let fetched = fetch_subscription_url_with_fallback_timeout(
-        &normalized_url,
+    let primary_res: CatResult<(ParsedSubscription, Option<String>)> = match
+        fetch_subscription_url_with_fallback_timeout(
+            &normalized_url,
+            timeout,
+            proxy_candidates,
+            base_opts,
+        )
+        .await
+    {
+        Ok(fetched) => {
+            let used_proxy = fetched.used_proxy.clone();
+            fetched.parse(&sub.id).map(|parsed| (parsed, used_proxy))
+        }
+        Err(err) => Err(err),
+    };
+
+    match primary_res {
+        Ok((parsed, used_proxy)) => Ok((parsed, used_proxy, None)),
+        Err(primary_err) => {
+            if !should_retry_subscription_with_compat_ua(&primary_err) {
+                return Err(primary_err);
+            }
+            for fallback_ua in build_compat_fallback_user_agents(&base_opts.user_agent) {
+                let mut alt_opts = base_opts.clone();
+                alt_opts.user_agent = fallback_ua.to_string();
+                let Ok(fetched) = fetch_subscription_url_with_fallback_timeout(
+                    &normalized_url,
+                    timeout,
+                    proxy_candidates,
+                    &alt_opts,
+                )
+                .await
+                else {
+                    continue;
+                };
+                let used_proxy = fetched.used_proxy.clone();
+                if let Ok(parsed) = fetched.parse(&sub.id) {
+                    if !parsed.nodes.is_empty() {
+                        return Ok((parsed, used_proxy, Some(fallback_ua.to_string())));
+                    }
+                }
+            }
+            Err(primary_err)
+        }
+    }
+}
+
+/// Fetch and parse a subscription trying `proxy_candidates` in order (direct / local proxy / system proxy).
+pub async fn fetch_and_parse_subscription_with_fallback(
+    sub: &SubscriptionRecord,
+    timeout: Duration,
+    proxy_candidates: &[Option<String>],
+    base_opts: &FetchOptions,
+) -> CatResult<ParsedSubscription> {
+    let (parsed, _, _) = fetch_and_parse_subscription_with_fallback_meta(
+        sub,
         timeout,
         proxy_candidates,
         base_opts,
     )
     .await?;
-    fetched.parse(&sub.id)
+    Ok(parsed)
 }
 
 /// Atomically persist a validated `ParsedSubscription` into SQLite while preserving

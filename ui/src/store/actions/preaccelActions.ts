@@ -862,6 +862,14 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
                       matched.up_mbps !== null ? matched.up_mbps : r.last_up_mbps ?? null,
                     last_down_mbps:
                       matched.down_mbps !== null ? matched.down_mbps : r.last_down_mbps ?? null,
+                    last_direct_up_mbps:
+                      matched.direct_up_mbps !== undefined && matched.direct_up_mbps !== null
+                        ? matched.direct_up_mbps
+                        : (r.last_direct_up_mbps ?? null),
+                    last_direct_down_mbps:
+                      matched.direct_down_mbps !== undefined && matched.direct_down_mbps !== null
+                        ? matched.direct_down_mbps
+                        : (r.last_direct_down_mbps ?? null),
                     last_mbps:
                       matched.up_mbps !== null
                         ? matched.up_mbps
@@ -901,6 +909,13 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
                   4600
                 );
               } else {
+                const directParts: string[] = [];
+                if (hasValidSpeed(item.direct_up_mbps)) {
+                  directParts.push(`↑${item.direct_up_mbps.toFixed(1)}`);
+                }
+                if (hasValidSpeed(item.direct_down_mbps)) {
+                  directParts.push(`↓${item.direct_down_mbps.toFixed(1)}`);
+                }
                 const speedParts: string[] = [];
                 if (hasValidSpeed(item.up_mbps)) {
                   speedParts.push(`↑${item.up_mbps.toFixed(1)} Mbps`);
@@ -917,11 +932,18 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
                 }
                 const msText = msPieces.length > 0 ? `（${msPieces.join(" / ")}）` : "";
                 const refHint = formatSpeedRefHint(item.mode, item.reference_node_name);
+                const summaryChunks: string[] = [];
+                if (directParts.length > 0) {
+                  summaryChunks.push(`直连理论 ${directParts.join(" ")} Mbps`);
+                }
                 if (speedParts.length > 0) {
+                  summaryChunks.push(`${speedParts.join(" · ")}${refHint}`);
+                }
+                if (summaryChunks.length > 0) {
                   core.pushToast(
-                    `「${relayName}」测速完成：${speedParts.join(" · ")}${refHint}${msText}`,
+                    `「${relayName}」测速完成：${summaryChunks.join(" ｜ ")}${msText}`,
                     "ok",
-                    4600
+                    5200
                   );
                 } else {
                   core.pushToast(

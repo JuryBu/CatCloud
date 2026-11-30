@@ -24,6 +24,8 @@ pub(super) fn sample_anytls_relay_with_dirty_sni() -> PreAccelRelay {
         last_mbps: None,
         last_up_mbps: None,
         last_down_mbps: None,
+        last_direct_up_mbps: None,
+        last_direct_down_mbps: None,
         last_speed_ref_node: None,
         supports_ipv6: false,
     }
@@ -48,6 +50,8 @@ pub(super) fn sample_vless_relay_with_dirty_sni() -> PreAccelRelay {
         last_mbps: None,
         last_up_mbps: None,
         last_down_mbps: None,
+        last_direct_up_mbps: None,
+        last_direct_down_mbps: None,
         last_speed_ref_node: None,
         supports_ipv6: false,
     }

@@ -1333,6 +1333,253 @@ pub fn generate_preaccel_relay_speed_yaml(
     Ok(yaml)
 }
 
+/// Dual loopback listener ports allocated for a single domestic relay inside one isolated
+/// Mihomo probe sandbox:
+/// - `direct_port` always binds directly to `cc-rs-relay-{i}` (single-hop relay theoretical speed);
+/// - `chain_port` optionally binds to `cc-rs-chain-{i}` (`dialer-proxy: cc-rs-relay-{i}` ->
+///   overseas reference node) for actual two-hop end-to-end speed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayDualSpeedPorts {
+    pub relay_id: String,
+    pub direct_port: u16,
+    pub chain_port: Option<u16>,
+}
+
+/// Generate an isolated Mihomo YAML exposing both single-hop direct listeners (`cc-rs-direct-{i}`)
+/// and optional two-hop chained listeners (`cc-rs-chain-listener-{i}`) for every domestic relay
+/// inside one lightweight sandbox core.
+pub fn generate_preaccel_relay_dual_speed_yaml(
+    relays: &[PreAccelRelay],
+    reference_node: Option<&ProxyNode>,
+    dual_ports: &[RelayDualSpeedPorts],
+    controller_port: u16,
+    secret: &str,
+    dns_servers: &[String],
+) -> CatResult<String> {
+    if controller_port == 0 {
+        return Err(CatError::Validation(
+            "relay dual speed controller_port must be non-zero".into(),
+        ));
+    }
+    if secret.trim().is_empty() {
+        return Err(CatError::Validation(
+            "relay dual speed controller secret cannot be empty".into(),
+        ));
+    }
+    if relays.is_empty() {
+        return Err(CatError::Validation(
+            "relay dual speed test requires at least one domestic relay".into(),
+        ));
+    }
+    if dual_ports.len() != relays.len() {
+        return Err(CatError::Validation(format!(
+            "relay dual speed port count ({}) must match relay count ({})",
+            dual_ports.len(),
+            relays.len()
+        )));
+    }
+
+    let mut used_ports: HashSet<u16> = HashSet::with_capacity(relays.len() * 2 + 1);
+    used_ports.insert(controller_port);
+    for entry in dual_ports {
+        if entry.direct_port == 0 || !used_ports.insert(entry.direct_port) {
+            return Err(CatError::Validation(format!(
+                "invalid or duplicate direct port {} for relay `{}`",
+                entry.direct_port, entry.relay_id
+            )));
+        }
+        if let Some(cp) = entry.chain_port {
+            if cp == 0 || !used_ports.insert(cp) {
+                return Err(CatError::Validation(format!(
+                    "invalid or duplicate chain port {cp} for relay `{}`",
+                    entry.relay_id
+                )));
+            }
+        }
+    }
+
+    let resolved_ns = sanitize_isolated_probe_nameservers(dns_servers);
+    let ns_yaml: Vec<YamlValue> = resolved_ns.iter().cloned().map(YamlValue::from).collect();
+    let bootstrap_ns_yaml: Vec<YamlValue> = DEFAULT_PROBE_BOOTSTRAP_NAMESERVERS
+        .iter()
+        .map(|s| YamlValue::from(*s))
+        .collect();
+
+    let mut root = Mapping::new();
+    root.insert(YamlValue::from("mixed-port"), YamlValue::from(0u16));
+    root.insert(YamlValue::from("allow-lan"), YamlValue::from(false));
+    root.insert(
+        YamlValue::from("bind-address"),
+        YamlValue::from(ISOLATED_BIND_HOST),
+    );
+    root.insert(YamlValue::from("mode"), YamlValue::from("rule"));
+    root.insert(YamlValue::from("log-level"), YamlValue::from("warning"));
+    root.insert(YamlValue::from("ipv6"), YamlValue::from(false));
+    root.insert(YamlValue::from("geodata-mode"), YamlValue::from(false));
+    root.insert(
+        YamlValue::from("external-controller"),
+        YamlValue::from(format!("{ISOLATED_BIND_HOST}:{controller_port}")),
+    );
+    root.insert(YamlValue::from("secret"), YamlValue::from(secret));
+
+    let mut profile = Mapping::new();
+    profile.insert(YamlValue::from("store-selected"), YamlValue::from(false));
+    profile.insert(YamlValue::from("store-fake-ip"), YamlValue::from(false));
+    root.insert(YamlValue::from("profile"), YamlValue::Mapping(profile));
+
+    let mut tun = Mapping::new();
+    tun.insert(YamlValue::from("enable"), YamlValue::from(false));
+    root.insert(YamlValue::from("tun"), YamlValue::Mapping(tun));
+
+    let mut dns = Mapping::new();
+    dns.insert(YamlValue::from("enable"), YamlValue::from(true));
+    dns.insert(YamlValue::from("ipv6"), YamlValue::from(false));
+    dns.insert(
+        YamlValue::from("enhanced-mode"),
+        YamlValue::from("redir-host"),
+    );
+    dns.insert(
+        YamlValue::from("default-nameserver"),
+        YamlValue::Sequence(bootstrap_ns_yaml),
+    );
+    dns.insert(
+        YamlValue::from("proxy-server-nameserver"),
+        YamlValue::Sequence(ns_yaml.clone()),
+    );
+    dns.insert(
+        YamlValue::from("nameserver"),
+        YamlValue::Sequence(ns_yaml),
+    );
+    root.insert(YamlValue::from("dns"), YamlValue::Mapping(dns));
+
+    let chain_ref_base: Option<Mapping> = reference_node
+        .filter(|node| !node.is_udp_only_transport())
+        .map(|node| -> CatResult<Mapping> {
+            let mut base = match serde_yaml_ng::to_value(&node.raw_config)? {
+                YamlValue::Mapping(map) => map,
+                _ => Mapping::new(),
+            };
+            base.remove("dialer-proxy");
+            base.remove("dialer_proxy");
+            if !base.contains_key("type") && !node.protocol.trim().is_empty() {
+                base.insert(
+                    YamlValue::from("type"),
+                    YamlValue::from(node.protocol.as_str()),
+                );
+            }
+            if !base.contains_key("server") && !node.server.trim().is_empty() {
+                base.insert(
+                    YamlValue::from("server"),
+                    YamlValue::from(node.server.as_str()),
+                );
+            }
+            if !base.contains_key("port") && node.port > 0 {
+                base.insert(YamlValue::from("port"), YamlValue::from(node.port));
+            }
+            sanitize_business_node_transport(&mut base, &node.protocol);
+            Ok(base)
+        })
+        .transpose()?;
+
+    let mut proxies_seq: Vec<YamlValue> = Vec::with_capacity(relays.len() * 2);
+    let mut listeners_seq: Vec<YamlValue> = Vec::with_capacity(relays.len() * 2);
+    let mut any_chained_ref = false;
+
+    for (i, (relay, entry)) in relays.iter().zip(dual_ports.iter()).enumerate() {
+        if relay.server.trim().is_empty() || relay.port == 0 {
+            return Err(CatError::Validation(format!(
+                "domestic relay `{}` must specify a valid server and port",
+                relay.id
+            )));
+        }
+        let relay_name = format!("cc-rs-relay-{i}");
+        proxies_seq.push(compile_relay_to_mihomo_yaml(relay, &relay_name)?);
+
+        let mut direct_listener = Mapping::new();
+        direct_listener.insert(
+            YamlValue::from("name"),
+            YamlValue::from(format!("cc-rs-direct-{i}")),
+        );
+        direct_listener.insert(YamlValue::from("type"), YamlValue::from("mixed"));
+        direct_listener.insert(YamlValue::from("port"), YamlValue::from(entry.direct_port));
+        direct_listener.insert(
+            YamlValue::from("listen"),
+            YamlValue::from(ISOLATED_BIND_HOST),
+        );
+        direct_listener.insert(
+            YamlValue::from("proxy"),
+            YamlValue::from(relay_name.as_str()),
+        );
+        listeners_seq.push(YamlValue::Mapping(direct_listener));
+
+        if let Some(chain_port) = entry.chain_port {
+            if can_chain_relay_with_reference_node(relay, reference_node) {
+                if let Some(ref base_map) = chain_ref_base {
+                    let chain_name = format!("cc-rs-chain-{i}");
+                    let mut chain_map = base_map.clone();
+                    chain_map.insert(
+                        YamlValue::from("name"),
+                        YamlValue::from(chain_name.as_str()),
+                    );
+                    chain_map.insert(
+                        YamlValue::from("dialer-proxy"),
+                        YamlValue::from(relay_name.as_str()),
+                    );
+                    proxies_seq.push(YamlValue::Mapping(chain_map));
+                    any_chained_ref = true;
+
+                    let mut chain_listener = Mapping::new();
+                    chain_listener.insert(
+                        YamlValue::from("name"),
+                        YamlValue::from(format!("cc-rs-chain-listener-{i}")),
+                    );
+                    chain_listener.insert(YamlValue::from("type"), YamlValue::from("mixed"));
+                    chain_listener.insert(YamlValue::from("port"), YamlValue::from(chain_port));
+                    chain_listener.insert(
+                        YamlValue::from("listen"),
+                        YamlValue::from(ISOLATED_BIND_HOST),
+                    );
+                    chain_listener.insert(
+                        YamlValue::from("proxy"),
+                        YamlValue::from(chain_name.as_str()),
+                    );
+                    listeners_seq.push(YamlValue::Mapping(chain_listener));
+                }
+            }
+        }
+    }
+
+    root.insert(YamlValue::from("proxies"), YamlValue::Sequence(proxies_seq));
+    root.insert(
+        YamlValue::from("listeners"),
+        YamlValue::Sequence(listeners_seq),
+    );
+
+    let mut rules_seq: Vec<YamlValue> = Vec::new();
+    let mut seen_rules: HashSet<String> = HashSet::new();
+    for relay in relays {
+        if let Some(rule) = host_to_direct_rule(&relay.server) {
+            if seen_rules.insert(rule.to_ascii_lowercase()) {
+                rules_seq.push(YamlValue::from(rule));
+            }
+        }
+    }
+    if any_chained_ref {
+        if let Some(node) = reference_node {
+            if let Some(rule) = host_to_direct_rule(&node.server) {
+                if seen_rules.insert(rule.to_ascii_lowercase()) {
+                    rules_seq.push(YamlValue::from(rule));
+                }
+            }
+        }
+    }
+    rules_seq.push(YamlValue::from("MATCH,DIRECT"));
+    root.insert(YamlValue::from("rules"), YamlValue::Sequence(rules_seq));
+
+    let yaml = serde_yaml_ng::to_string(&YamlValue::Mapping(root))?;
+    Ok(yaml)
+}
+
 fn can_chain_relay_with_reference_node(
     relay: &PreAccelRelay,
     reference_node: Option<&ProxyNode>,
@@ -2195,6 +2442,179 @@ impl IsolatedProbeCore {
         Ok((core, relay_ports))
     }
 
+    /// Spawn a single isolated Mihomo sandbox exposing BOTH single-hop direct listeners (for relay
+    /// theoretical max bandwidth) AND optional two-hop chained listeners via `reference_node`
+    /// (for actual end-to-end bandwidth through the active overseas node).
+    pub async fn spawn_for_preaccel_relay_dual_speeds(
+        mihomo_bin: &Path,
+        temp_dir: &Path,
+        job_guard: &JobGuard,
+        relays: &[PreAccelRelay],
+        reference_node: Option<&ProxyNode>,
+        dns_servers: &[String],
+        ready_timeout: Duration,
+    ) -> CatResult<(Self, Vec<RelayDualSpeedPorts>)> {
+        if !mihomo_bin.is_file() {
+            return Err(CatError::NotFound(format!(
+                "isolated probe mihomo binary not found: {}",
+                mihomo_bin.display()
+            )));
+        }
+        if relays.is_empty() {
+            return Err(CatError::Validation(
+                "cannot spawn relay dual speed probe core with an empty relay list".into(),
+            ));
+        }
+
+        let chain_flags: Vec<bool> = relays
+            .iter()
+            .map(|r| can_chain_relay_with_reference_node(r, reference_node))
+            .collect();
+        let total_chain_ports = chain_flags.iter().filter(|&&v| v).count();
+        let ports = allocate_ephemeral_ports(1 + relays.len() + total_chain_ports)?;
+        let controller_port = ports[0];
+        let mut cursor = 1usize;
+        let mut dual_ports = Vec::with_capacity(relays.len());
+        for (relay, &can_chain) in relays.iter().zip(chain_flags.iter()) {
+            let direct_port = ports[cursor];
+            cursor += 1;
+            let chain_port = if can_chain {
+                let cp = ports[cursor];
+                cursor += 1;
+                Some(cp)
+            } else {
+                None
+            };
+            dual_ports.push(RelayDualSpeedPorts {
+                relay_id: relay.id.clone(),
+                direct_port,
+                chain_port,
+            });
+        }
+        let secret = generate_controller_secret();
+
+        let yaml = generate_preaccel_relay_dual_speed_yaml(
+            relays,
+            reference_node,
+            &dual_ports,
+            controller_port,
+            &secret,
+            dns_servers,
+        )?;
+
+        let work_dir = temp_dir.join(format!("catcloud-relay-dual-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&work_dir)?;
+        let config_path = work_dir.join("isolated-relay-dual-speed.yaml");
+        let log_path = work_dir.join("probe-core.log");
+
+        let mut cleanup_guard = SpawnCleanupGuard {
+            config_path: config_path.clone(),
+            work_dir: work_dir.clone(),
+            child: None,
+            armed: true,
+        };
+
+        std::fs::write(&config_path, yaml.as_bytes())?;
+
+        let stderr_stdio = match std::fs::File::create(&log_path) {
+            Ok(file) => Stdio::from(file),
+            Err(_) => Stdio::null(),
+        };
+
+        let probe_bin = prepare_probe_core_binary(mihomo_bin, temp_dir)?;
+        let norm_bin = crate::paths::normalize_os_path(&probe_bin);
+        let norm_work = crate::paths::normalize_os_path(&work_dir);
+        let norm_cfg = crate::paths::normalize_os_path(&config_path);
+
+        let mut cmd = Command::new(&norm_bin);
+        cmd.arg("-d")
+            .arg(&norm_work)
+            .arg("-f")
+            .arg(&norm_cfg)
+            .env("GOMEMLIMIT", ISOLATED_CORE_GOMEMLIMIT)
+            .env("GOGC", ISOLATED_CORE_GOGC)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr_stdio)
+            .kill_on_drop(true);
+        JobGuard::configure_tokio_command(&mut cmd);
+
+        let child = cmd.spawn().map_err(|err| {
+            CatError::Process(format!(
+                "failed to spawn isolated relay dual speed core `{}`: {err}",
+                probe_bin.display()
+            ))
+        })?;
+        cleanup_guard.child = Some(child);
+
+        if let Err(err) = job_guard.assign_tokio_child(
+            cleanup_guard
+                .child
+                .as_mut()
+                .expect("child assigned to spawn cleanup guard"),
+        ) {
+            if let Some(mut c) = cleanup_guard.child.take() {
+                let _ = c.kill().await;
+                let _ = c.wait().await;
+            }
+            remove_work_dir_async(&config_path, &work_dir).await;
+            cleanup_guard.armed = false;
+            return Err(err);
+        }
+
+        let child_pid = cleanup_guard.child.as_ref().and_then(Child::id);
+
+        if let Err(err) = wait_for_controller_ready(
+            controller_port,
+            &secret,
+            cleanup_guard
+                .child
+                .as_mut()
+                .expect("child held by spawn cleanup guard"),
+            &log_path,
+            ready_timeout,
+        )
+        .await
+        {
+            if let Some(mut c) = cleanup_guard.child.take() {
+                let _ = c.kill().await;
+                let _ = c.wait().await;
+            }
+            remove_work_dir_async(&config_path, &work_dir).await;
+            cleanup_guard.armed = false;
+            return Err(err);
+        }
+
+        let mut ordered_bindings = Vec::with_capacity(dual_ports.len());
+        let mut bindings_by_node = HashMap::with_capacity(dual_ports.len());
+        for (i, entry) in dual_ports.iter().enumerate() {
+            let binding = NodeProbeBinding {
+                node_id: entry.relay_id.clone(),
+                proxy_name: format!("cc-rs-relay-{i}"),
+                listen_port: entry.direct_port,
+            };
+            bindings_by_node.insert(entry.relay_id.clone(), binding.clone());
+            ordered_bindings.push(binding);
+        }
+
+        let child = cleanup_guard.child.take();
+        cleanup_guard.armed = false;
+
+        let core = Self {
+            child,
+            child_pid,
+            controller_port,
+            secret,
+            config_path,
+            work_dir,
+            bindings_by_node,
+            ordered_bindings,
+            cleaned_up: false,
+        };
+
+        Ok((core, dual_ports))
+    }
+
     pub fn controller_port(&self) -> u16 {
         self.controller_port
     }
@@ -2548,6 +2968,8 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
             last_speed_ref_node: None,
         };
         let mut node = sample_node("n-overseas", "JP-8443");
@@ -2645,6 +3067,8 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
             last_speed_ref_node: None,
         };
 
@@ -2856,6 +3280,8 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
             last_speed_ref_node: None,
         };
         let relay_b = PreAccelRelay {
@@ -2877,6 +3303,8 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
             last_speed_ref_node: None,
         };
         let relays = vec![relay_a, relay_b];
@@ -3012,6 +3440,8 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
             last_speed_ref_node: None,
         };
         let mut tcp_node = sample_node("n-hy2-tcp", "JP-TCP-8443");
@@ -3111,6 +3541,8 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
             last_speed_ref_node: None,
         };
         let mut relay_a_udp = relay_a_tcp.clone();
@@ -3314,6 +3746,8 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
             last_speed_ref_node: None,
         };
         let mut relay_v6 = relay_v4.clone();
@@ -3498,6 +3932,8 @@ mod tests {
             last_mbps: None,
             last_up_mbps: None,
             last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
             last_speed_ref_node: None,
             supports_ipv6: false,
         };

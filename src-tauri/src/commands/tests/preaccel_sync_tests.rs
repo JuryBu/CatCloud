@@ -640,6 +640,8 @@ fn relay_speed_latency_split_never_pollutes_last_probe_ms_with_two_hop_latency()
         chain_latency_ms: chain_ms3,
         up_mbps: Some(88.5),
         down_mbps: Some(172.0),
+        direct_up_mbps: Some(156.2),
+        direct_down_mbps: Some(312.4),
         mode: "via_node".to_string(),
         reference_node_name: Some("TW 台北 01".to_string()),
         error: None,

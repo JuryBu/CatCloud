@@ -474,6 +474,8 @@ export interface PreAccelRelay {
   last_mbps: number | null;
   last_up_mbps?: number | null;
   last_down_mbps?: number | null;
+  last_direct_up_mbps?: number | null;
+  last_direct_down_mbps?: number | null;
   last_speed_ref_node?: string | null;
   supports_ipv6?: boolean;
 }
@@ -720,6 +722,8 @@ export interface PreAccelSpeedTestResult {
   chain_latency_ms?: number | null;
   up_mbps: number | null;
   down_mbps: number | null;
+  direct_up_mbps?: number | null;
+  direct_down_mbps?: number | null;
   mode: "via_node" | "relay_direct";
   reference_node_name: string | null;
   error: string | null;

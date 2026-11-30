@@ -34,6 +34,8 @@ export interface RelayCardItemProps {
   validChainMs: number | null;
   chainLatencyLabel: string;
   pinPrimaryBtnLabel: string;
+  speedDirectShort: string;
+  speedDirectTooltip: string;
   speedViaNodeShort: string;
   speedViaNodeTooltip: string;
   onToggleRelay: (id: string) => void;
@@ -59,6 +61,8 @@ export const RelayCardItem = memo(function RelayCardItem({
   validChainMs,
   chainLatencyLabel,
   pinPrimaryBtnLabel,
+  speedDirectShort,
+  speedDirectTooltip,
   speedViaNodeShort,
   speedViaNodeTooltip,
   onToggleRelay,
@@ -68,10 +72,13 @@ export const RelayCardItem = memo(function RelayCardItem({
   onSpeedTestRelay,
   onRequestDeleteRelay,
 }: RelayCardItemProps) {
+  const hasDirectUpSpeed = hasValidSpeed(relay.last_direct_up_mbps);
+  const hasDirectDownSpeed = hasValidSpeed(relay.last_direct_down_mbps);
+  const hasDirectSpeed = hasDirectUpSpeed || hasDirectDownSpeed;
   const hasUpSpeed = hasValidSpeed(relay.last_up_mbps);
   const hasDownSpeed = hasValidSpeed(relay.last_down_mbps);
   const hasLegacySpeed = !hasUpSpeed && !hasDownSpeed && hasValidSpeed(relay.last_mbps);
-  const hasAnySpeed = hasUpSpeed || hasDownSpeed || hasLegacySpeed;
+  const hasChainSpeed = hasUpSpeed || hasDownSpeed || hasLegacySpeed;
   const speedRefNode = (relay.last_speed_ref_node ?? "").trim();
   const expiry = computeExpiryInfo(relay.expires_at);
   const hasUrgentExpiry = expiry.tone === "warn" || expiry.tone === "expired";
@@ -181,7 +188,7 @@ export const RelayCardItem = memo(function RelayCardItem({
           </div>
         </div>
 
-        {/* 实时直连延迟 + 真实上下行（经海外对比延迟收进悬停提示保持首屏清爽） */}
+        {/* 实时直连延迟 + 双口径上下行（直连理论上限 + 经当前海外节点实际速率） */}
         <div className="shrink-0 text-right">
           <div
             className="whitespace-nowrap cc-mono cc-tabular text-base font-bold leading-tight"
@@ -196,11 +203,40 @@ export const RelayCardItem = memo(function RelayCardItem({
               ? formatLatencyDisplay(relay.last_probe_ms, "--")
               : "待测速"}
           </div>
-          {hasUpSpeed || hasDownSpeed ? (
+          {hasDirectSpeed && (
             <div
-              title="实测中转速率（单位 Mbps，8 Mbps ≈ 1 MB/s）"
+              title={speedDirectTooltip}
               className="mt-0.5 flex items-center justify-end gap-1.5 whitespace-nowrap cc-mono cc-tabular text-[11px] font-semibold"
             >
+              <span className="rounded bg-[var(--green-soft)] px-1 py-px font-sans text-[9.5px] font-medium text-[var(--green)]">
+                {speedDirectShort}
+              </span>
+              {hasDirectUpSpeed && (
+                <span className="text-[var(--coral)]">
+                  ↑{relay.last_direct_up_mbps!.toFixed(1)} Mbps
+                </span>
+              )}
+              {hasDirectDownSpeed && (
+                <span className="text-[var(--sky)]">
+                  ↓{relay.last_direct_down_mbps!.toFixed(1)} Mbps
+                </span>
+              )}
+            </div>
+          )}
+          {hasUpSpeed || hasDownSpeed ? (
+            <div
+              title={
+                speedRefNode
+                  ? speedViaNodeTooltip.replace("{node}", () => speedRefNode)
+                  : "实测经海外落地节点整链速率（单位 Mbps，8 Mbps ≈ 1 MB/s）"
+              }
+              className="mt-0.5 flex items-center justify-end gap-1.5 whitespace-nowrap cc-mono cc-tabular text-[11px] font-semibold"
+            >
+              {speedRefNode && (
+                <span className="max-w-[116px] truncate font-sans text-[9.5px] font-normal text-[var(--muted)]">
+                  {speedViaNodeShort.replace("{node}", () => speedRefNode)}
+                </span>
+              )}
               {hasUpSpeed && (
                 <span className="text-[var(--coral)]">↑{relay.last_up_mbps!.toFixed(1)} Mbps</span>
               )}
@@ -215,12 +251,12 @@ export const RelayCardItem = memo(function RelayCardItem({
             >
               ↑{relay.last_mbps!.toFixed(1)} Mbps
             </div>
-          ) : (
+          ) : !hasDirectSpeed ? (
             <div className="mt-0.5 whitespace-nowrap text-[10px] text-[var(--muted)]">
               {relay.last_probe_ms !== null ? "直连延迟" : "直连实时延迟"}
             </div>
-          )}
-          {hasAnySpeed && speedRefNode && (
+          ) : null}
+          {!hasDirectSpeed && hasChainSpeed && !hasUpSpeed && !hasDownSpeed && speedRefNode && (
             <div
               title={speedViaNodeTooltip.replace("{node}", () => speedRefNode)}
               className="mt-0.5 ml-auto max-w-[196px] truncate text-[10px] text-[var(--muted)]"
