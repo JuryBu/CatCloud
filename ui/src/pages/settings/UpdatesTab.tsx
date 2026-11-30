@@ -23,6 +23,7 @@ import {
   formatErrorMessage,
 } from "../../api/tauri";
 import { AppSelect } from "../../components/AppSelect";
+import { ReleaseNotesMarkdown } from "../../components/ReleaseNotesMarkdown";
 import { type UiLanguage, formatI18nTemplate, type useUiDict } from "../../i18n";
 
 type UiDict = ReturnType<typeof useUiDict>;
@@ -485,12 +486,17 @@ export function UpdatesTab({
             </div>
 
             {updateInfo.notes?.trim() && (
-              <div className="rounded-lg border border-[var(--line)] bg-[var(--surface)]/80 px-3 py-2">
-                <div className="mb-1 text-[10px] font-medium text-[var(--muted)]">
+              <div className="rounded-lg border border-[var(--line)] bg-[var(--surface)]/80 px-3 py-2.5">
+                <div className="mb-1.5 text-[10.5px] font-semibold text-[var(--text-secondary)]">
                   {dict.settings.updateNotesTitle}
                 </div>
-                <div className="cc-selectable max-h-24 overflow-y-auto whitespace-pre-wrap text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                  {updateInfo.notes.trim()}
+                <div className="cc-selectable max-h-40 overflow-y-auto pr-1">
+                  <ReleaseNotesMarkdown
+                    markdown={updateInfo.notes.trim()}
+                    compact
+                    collapseDownloadGuide
+                    downloadGuideLabel={dict.updateModal.downloadGuideToggle}
+                  />
                 </div>
               </div>
             )}

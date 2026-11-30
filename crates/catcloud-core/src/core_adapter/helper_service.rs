@@ -1481,22 +1481,24 @@ mod win_impl {
 
     fn interpret_action_result(
         action_label: &str,
-        result_path: &Path,
+        candidate_paths: &[PathBuf],
         exit_code: u32,
     ) -> CatResult<bool> {
-        if let Ok(raw) = std::fs::read_to_string(result_path) {
-            if let Ok(parsed) = serde_json::from_str::<ActionResultFile>(&raw) {
-                if parsed.ok && exit_code == 0 {
-                    return Ok(true);
+        for result_path in candidate_paths {
+            if let Ok(raw) = std::fs::read_to_string(result_path) {
+                if let Ok(parsed) = serde_json::from_str::<ActionResultFile>(&raw) {
+                    if parsed.ok && exit_code == 0 {
+                        return Ok(true);
+                    }
+                    let detail = parsed
+                        .error
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| parsed.code.filter(|s| !s.trim().is_empty()))
+                        .unwrap_or_else(|| format!("exit code {exit_code}"));
+                    return Err(CatError::Process(format!(
+                        "{action_label} failed: {detail}"
+                    )));
                 }
-                let detail = parsed
-                    .error
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| parsed.code.filter(|s| !s.trim().is_empty()))
-                    .unwrap_or_else(|| format!("exit code {exit_code}"));
-                return Err(CatError::Process(format!(
-                    "{action_label} failed: {detail}"
-                )));
             }
         }
 
@@ -1507,6 +1509,16 @@ mod win_impl {
                 "{action_label} exited with code {exit_code}"
             )))
         }
+    }
+
+    fn action_result_candidate_paths(nonce: &str) -> Vec<PathBuf> {
+        let prod_root = production_service_root();
+        let filename = format!("last-result-{nonce}.json");
+        let mut out = vec![prod_root.join(&filename)];
+        if let Some(parent) = prod_root.parent() {
+            out.push(parent.join(&filename));
+        }
+        out
     }
 
     pub(super) fn install_or_upgrade_elevated(
@@ -1537,8 +1549,12 @@ mod win_impl {
         let Some(exit_code) = run_elevated_and_wait(service_exe, &args, 30_000)? else {
             return Ok(false);
         };
-        let result_path = production_service_root().join(format!("last-result-{nonce}.json"));
-        interpret_action_result("install/upgrade CatCloudHelperService", &result_path, exit_code)
+        let candidates = action_result_candidate_paths(&nonce);
+        interpret_action_result(
+            "install/upgrade CatCloudHelperService",
+            &candidates,
+            exit_code,
+        )
     }
 
     pub(super) fn sync_core_elevated(service_exe: &Path, mihomo_exe: &Path) -> CatResult<bool> {
@@ -1563,8 +1579,8 @@ mod win_impl {
         let Some(exit_code) = run_elevated_and_wait(service_exe, &args, 30_000)? else {
             return Ok(false);
         };
-        let result_path = production_service_root().join(format!("last-result-{nonce}.json"));
-        interpret_action_result("sync CatCloudHelperService core", &result_path, exit_code)
+        let candidates = action_result_candidate_paths(&nonce);
+        interpret_action_result("sync CatCloudHelperService core", &candidates, exit_code)
     }
 
     pub(super) fn uninstall_elevated(service_exe: &Path) -> CatResult<bool> {
@@ -1588,7 +1604,11 @@ mod win_impl {
         let Some(exit_code) = run_elevated_and_wait(service_exe, &args, 30_000)? else {
             return Ok(false);
         };
-        interpret_action_result("uninstall CatCloudHelperService", &result_path, exit_code)
+        interpret_action_result(
+            "uninstall CatCloudHelperService",
+            &[result_path],
+            exit_code,
+        )
     }
 }
 

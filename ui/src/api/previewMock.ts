@@ -481,8 +481,20 @@ const MOCK_UPDATE_VERSION = "0.1.6";
 const MOCK_UPDATE_SHA256 =
   "8f4e2a91c6d07b3f5e1a84c29d0b7e63f1a24c8b9e0d3f5a7c1b2d4e6f8a9012";
 const MOCK_UPDATE_SIZE_BYTES = 28_521_267;
-const MOCK_UPDATE_NOTES =
-  "• 新增后台静默预下载与开屏更新询问弹窗，支持便携版热更新与安装版向导拉起。\n• 支持「跳过此版本」并立即删除预下载包释放磁盘空间。\n• Added SHA-256 verified background pre-download & launch update prompt.";
+const MOCK_UPDATE_NOTES = [
+  "> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**",
+  "> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.1.7-windows-x64-setup.exe`（安装版）或 `CatCloud-0.1.7-windows-x64-portable.zip`（绿色便携版，解压即用）",
+  "> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.1.7-windows-arm64-setup.exe` 或 `CatCloud-0.1.7-windows-arm64-portable.zip`",
+  "> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.1.7-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.1.7-macos-x64.dmg`",
+  "> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版",
+  "",
+  "### 修复 Windows 一次性授权虚拟网卡后台服务安装失败",
+  "- **修复服务安装 SDDL 语法错误导致 `exited with code 1`**：将安装器全部受保护目录与文件 SDDL 的 `RX` 修正为 Windows 标准 `FRFX`，解决首次点击「一键安装后台服务并开启」直接失败的问题。",
+  "- **补齐低完整性内核探活目录遍历权与失败原因精确回传**：探活期间自动为 `staging\\` 赋予临时非继承遍历权并无条件恢复；早期安装失败结果自动回退写入受保护父目录并被客户端回读展示，不再吞成模糊错误码。",
+  "",
+  "### 更新说明页面 Markdown 完整渲染",
+  "- **预下载更新弹窗与设置页完整渲染排版**：支持标题、列表、加粗、`行内代码` 与安全外链，并在应用内自动折叠首段多平台选包指引，首屏直接展示本次更新重点。",
+].join("\n");
 
 function setMockSkippedVersion(ver: string | null): void {
   mockConfig.update.skipped_version = ver;

@@ -409,6 +409,7 @@ export const zhCN = {
     kindInstaller: "系统安装包",
     shaVerified: "SHA-256",
     notesTitle: "本次更新说明",
+    downloadGuideToggle: "各平台手动选包指引（当前系统已自动匹配，点此展开）",
     elevatedInstallerHint: "当前以管理员权限运行，安装向导将继承当前管理员权限；安装完成后若虚拟网卡未自动恢复，请重新提权开启。",
     installerWinHint: "点击后将安全关闭当前应用并启动官方安装向导。",
     installerMacHint: "点击后将打开已校验的磁盘映像供你替换安装，当前代理继续运行。",

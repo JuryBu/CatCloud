@@ -416,6 +416,7 @@ export const ja: DeepStringDict<TranslationDict> = {
     kindInstaller: "システムインストーラー",
     shaVerified: "SHA-256",
     notesTitle: "主な変更点",
+    downloadGuideToggle: "各プラットフォーム向け手動選択ガイド（現在の環境は自動判定済み）",
     elevatedInstallerHint: "現在管理者権限で実行中のため、インストーラーも管理者権限を引き継ぎます。更新後に仮想 NIC が自動復旧しない場合は再度権限付きで有効にしてください。",
     installerWinHint: "クリックするとアプリを安全に終了し、公式セットアップウィザードを起動します。",
     installerMacHint: "検証済みディスクイメージを開きます。現在のプロキシ通信は継続されます。",

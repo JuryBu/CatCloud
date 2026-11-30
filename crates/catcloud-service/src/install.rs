@@ -90,9 +90,9 @@ const JOB_OBJECT_UILIMIT_ALL: u32 = 0x0000_00FF;
 const STAGING_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 /// Protected DACL for `%ProgramData%\CatCloud` when writing cross-account OTS UAC uninstall
 /// result markers: `SY`/`BA` get full inheritable access, while `Authenticated Users` (`AU`)
-/// receive non-inheritable `RX` on the parent directory alone so standard users can read the
-/// sanitized uninstall status marker without weakening any child directory ACL.
-const UNINSTALL_PARENT_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;RX;;;AU)";
+/// receive non-inheritable `FRFX` (Read & Execute) on the parent directory alone so standard
+/// users can read the sanitized uninstall status marker without weakening any child directory ACL.
+const UNINSTALL_PARENT_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FRFX;;;AU)";
 const UNINSTALL_RESULT_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;AU)";
 const LOW_IL_SID: &str = "S-1-16-4096";
 
@@ -142,15 +142,47 @@ pub fn current_module_exe_path() -> Result<PathBuf, String> {
 }
 
 fn service_root_dir_sddl(user_sid: &str) -> String {
-    format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RX;;;{user_sid})")
+    // Note: Windows SDDL uses `FRFX` (`FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`);
+    // `RX` is an icacls shorthand and fails ConvertStringSecurityDescriptorToSecurityDescriptorW
+    // with `ERROR_INVALID_ACL (1336)`.
+    format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;{user_sid})")
 }
 
 fn service_binary_file_sddl(user_sid: &str) -> String {
-    format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RX;;;{user_sid})")
+    format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{user_sid})")
 }
 
 fn service_readable_json_sddl(user_sid: &str) -> String {
     format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{user_sid})")
+}
+
+fn probe_staging_dir_sddl(cur_user_sid: &str) -> String {
+    // Non-inheritable traverse-only (`FX`) for the current user during Low IL `-v` probe so
+    // `CreateProcessAsUserW` can traverse `staging\` even after `DISABLE_MAX_PRIVILEGE` removes
+    // `SeChangeNotifyPrivilege` and `BUILTIN\Administrators` is marked deny-only.
+    format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FX;;;{cur_user_sid})")
+}
+
+fn probe_file_temp_sddl(cur_user_sid: &str) -> String {
+    format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{cur_user_sid})")
+}
+
+/// Write an action result JSON into `<service_root>\last-result-<nonce>.json`, falling back to
+/// `%ProgramData%\CatCloud\last-result-<nonce>.json` if `<service_root>` does not yet exist so
+/// callers always receive the real diagnostic error instead of a bare exit code.
+fn write_action_result_with_fallback(
+    service_root: &Path,
+    user_sid: &str,
+    nonce: &str,
+    result: &HelperActionResult,
+) {
+    if write_protected_action_result(service_root, user_sid, nonce, result).is_ok() {
+        return;
+    }
+    if let Some(parent_catcloud) = service_root.parent() {
+        let _ = ensure_protected_dir_elevated(parent_catcloud, UNINSTALL_PARENT_DIR_SDDL);
+        let _ = write_protected_action_result(parent_catcloud, user_sid, nonce, result);
+    }
 }
 
 /// Execute `--install --source-mihomo <path> --user-sid <sid> [--result-nonce <32hex>]`.
@@ -177,7 +209,7 @@ pub fn run_install(
             Ok((ver, sha)) => HelperActionResult::success("install", Some(ver.clone()), Some(sha.clone())),
             Err(e) => HelperActionResult::failure("install", e.clone()),
         };
-        let _ = write_protected_action_result(&service_root, &user_sid, nonce, &action_res);
+        write_action_result_with_fallback(&service_root, &user_sid, nonce, &action_res);
     }
 
     res.map(|_| ())
@@ -361,7 +393,7 @@ pub fn run_sync_core(source_mihomo: &Path, result_nonce: Option<&str>) -> Result
             }
             Err(e) => HelperActionResult::failure("sync_core", e.clone()),
         };
-        let _ = write_protected_action_result(&service_root, &user_sid, nonce, &action_res);
+        write_action_result_with_fallback(&service_root, &user_sid, nonce, &action_res);
     }
 
     res.map(|_| ())
@@ -749,16 +781,33 @@ fn build_probe_minimal_environment_block() -> (Vec<u16>, PathBuf) {
     (block, sys32)
 }
 
+struct StagingAclRestoreGuard(Option<PathBuf>);
+impl Drop for StagingAclRestoreGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = ensure_protected_dir_elevated(&dir, STAGING_DIR_SDDL);
+        }
+    }
+}
+
 /// Run `<staged_mihomo> -v` inside a hardened Low IL (`S-1-16-4096`) `DISABLE_MAX_PRIVILEGE` +
 /// deny-only `BUILTIN\Administrators` restricted token, single-process Job Object
 /// (`ActiveProcessLimit = 1`), and minimal `CREATE_UNICODE_ENVIRONMENT` block with a strict
 /// 2-second timeout and 8 KiB output cap.
 fn probe_mihomo_version_low_il(staged_mihomo: &Path) -> Result<String, String> {
-    // Temporarily grant current process user SID `RX` on the single staged file so the
-    // restricted token (whose `BUILTIN\Administrators` group is marked deny-only) can execute it.
-    // Immediately afterwards, callers either replace its ACL via `atomic_move_and_lock` or delete it.
+    // Temporarily grant current process user SID traverse-only (`FX`) on `staging\` and `FRFX`
+    // on the single staged file so the restricted token (whose `BUILTIN\Administrators` group is
+    // deny-only and `SeChangeNotifyPrivilege` is stripped) can traverse & execute it. Both ACLs
+    // are restored unconditionally before returning.
     let cur_user_sid = current_process_user_sid_string()?;
-    let probe_file_sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RX;;;{cur_user_sid})");
+    let staging_parent = staged_mihomo.parent().map(Path::to_path_buf);
+    if let Some(ref dir) = staging_parent {
+        let temp_dir_sddl = probe_staging_dir_sddl(&cur_user_sid);
+        ensure_protected_dir_elevated(dir, &temp_dir_sddl)?;
+    }
+    let _staging_restore = StagingAclRestoreGuard(staging_parent);
+
+    let probe_file_sddl = probe_file_temp_sddl(&cur_user_sid);
     lock_existing_file_acl_ba(staged_mihomo, &probe_file_sddl)?;
 
     let mut cur_tok_raw: HANDLE = std::ptr::null_mut();
@@ -1323,4 +1372,47 @@ fn delete_scm_service_if_exists() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win_acl::OwnedSecurityDescriptor;
+
+    #[test]
+    fn all_production_install_sddl_strings_parse_cleanly_on_win32() {
+        let sample_sid = "S-1-5-21-100-200-300-1001";
+        let sddls = [
+            ("STAGING_DIR_SDDL", STAGING_DIR_SDDL.to_string()),
+            (
+                "UNINSTALL_PARENT_DIR_SDDL",
+                UNINSTALL_PARENT_DIR_SDDL.to_string(),
+            ),
+            (
+                "UNINSTALL_RESULT_FILE_SDDL",
+                UNINSTALL_RESULT_FILE_SDDL.to_string(),
+            ),
+            ("service_root_dir_sddl", service_root_dir_sddl(sample_sid)),
+            (
+                "service_binary_file_sddl",
+                service_binary_file_sddl(sample_sid),
+            ),
+            (
+                "service_readable_json_sddl",
+                service_readable_json_sddl(sample_sid),
+            ),
+            ("probe_staging_dir_sddl", probe_staging_dir_sddl(sample_sid)),
+            ("probe_file_temp_sddl", probe_file_temp_sddl(sample_sid)),
+        ];
+        for (label, sddl) in sddls {
+            assert!(
+                !sddl.contains(";RX;"),
+                "{label} must never use invalid icacls shorthand `RX`: {sddl}"
+            );
+            let sd = OwnedSecurityDescriptor::from_sddl(&sddl)
+                .unwrap_or_else(|e| panic!("{label} failed Win32 SDDL parse (`{sddl}`): {e}"));
+            sd.extract_dacl()
+                .unwrap_or_else(|e| panic!("{label} failed DACL extraction: {e}"));
+        }
+    }
 }

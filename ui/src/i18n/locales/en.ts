@@ -416,6 +416,7 @@ export const en: DeepStringDict<TranslationDict> = {
     kindInstaller: "System Installer",
     shaVerified: "SHA-256",
     notesTitle: "What's New",
+    downloadGuideToggle: "Manual download guide for all platforms (auto-matched for this device)",
     elevatedInstallerHint: "CatCloud is currently running as administrator; the installer will inherit elevated privileges. If TUN does not restore automatically afterward, re-enable it with admin elevation.",
     installerWinHint: "CatCloud will safely exit and launch the official setup wizard.",
     installerMacHint: "Opens the verified disk image so you can drag-replace the app while proxy stays online.",

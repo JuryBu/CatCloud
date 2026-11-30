@@ -23,6 +23,7 @@ import { normalizeUiLanguage, useUiDict } from "../i18n";
 import { appActions, useAppSelector } from "../store/appStore";
 import { resolvePlatformOs } from "../utils/platform";
 import { buildReleasesFallbackUrl } from "../utils/releaseUrl";
+import { ReleaseNotesMarkdown } from "./ReleaseNotesMarkdown";
 
 function formatPackageSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "";
@@ -355,8 +356,12 @@ export function UpdateReadyModal() {
                   </button>
                 )}
               </div>
-              <div className="cc-selectable max-h-48 overflow-y-auto whitespace-pre-wrap break-words pr-1 text-xs leading-relaxed text-[var(--text-secondary)]">
-                {notesText}
+              <div className="cc-selectable max-h-56 overflow-y-auto pr-1">
+                <ReleaseNotesMarkdown
+                  markdown={notesText}
+                  collapseDownloadGuide
+                  downloadGuideLabel={dict.updateModal.downloadGuideToggle}
+                />
               </div>
             </div>
           )}
