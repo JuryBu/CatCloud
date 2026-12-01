@@ -1435,3 +1435,83 @@ fn stage23_bug2_default_group_refill_and_single_node_remap_guards() {
     drop(state);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn resolve_prev_main_route_close_spec_closes_cross_mode_and_preserves_same_exit() {
+    // 1. Multi-group -> Single node (different node): MUST drain entire old primary group!
+    let prev_group = PrevMainRouteSnapshot {
+        route_mode: RouteTargetMode::Group,
+        group_name: "测试多选组".to_string(),
+        independent_routing: false,
+        active_node_id: Some("node-tw-trojan".to_string()),
+        active_proxy_name: Some("台湾 04 Trojan".to_string()),
+    };
+    assert_eq!(
+        resolve_prev_main_route_close_spec(
+            &prev_group,
+            RouteTargetMode::Single,
+            SINGLE_NODE_GROUP_NAME,
+            Some("node-tw-anytls"),
+        ),
+        Some(("测试多选组".to_string(), None))
+    );
+
+    // 2. Multi-group -> Single node (exact same node pinned): keep live connections untouched.
+    assert_eq!(
+        resolve_prev_main_route_close_spec(
+            &prev_group,
+            RouteTargetMode::Single,
+            SINGLE_NODE_GROUP_NAME,
+            Some("node-tw-trojan"),
+        ),
+        None
+    );
+
+    // 3. Single node -> Multi-group (different node): MUST drain SINGLE_NODE_GROUP_NAME!
+    let prev_single = PrevMainRouteSnapshot {
+        route_mode: RouteTargetMode::Single,
+        group_name: SINGLE_NODE_GROUP_NAME.to_string(),
+        independent_routing: false,
+        active_node_id: Some("node-tag-tw01".to_string()),
+        active_proxy_name: Some("台湾 01".to_string()),
+    };
+    assert_eq!(
+        resolve_prev_main_route_close_spec(
+            &prev_single,
+            RouteTargetMode::Group,
+            "测试多选组",
+            Some("node-tw-anytls"),
+        ),
+        Some((SINGLE_NODE_GROUP_NAME.to_string(), None))
+    );
+
+    // 4. Single node A -> Single node B: narrows closure to old single node proxy.
+    assert_eq!(
+        resolve_prev_main_route_close_spec(
+            &prev_single,
+            RouteTargetMode::Single,
+            SINGLE_NODE_GROUP_NAME,
+            Some("node-tag-tw02"),
+        ),
+        Some((SINGLE_NODE_GROUP_NAME.to_string(), Some("台湾 01".to_string())))
+    );
+
+    // 5. Independent-routing primary group -> Group B: narrows closure to old active node so
+    //    unrelated traffic on that independent group isn't blanket-wiped.
+    let prev_indep = PrevMainRouteSnapshot {
+        route_mode: RouteTargetMode::Group,
+        group_name: "AI 专线".to_string(),
+        independent_routing: true,
+        active_node_id: Some("node-a".to_string()),
+        active_proxy_name: Some("节点 A".to_string()),
+    };
+    assert_eq!(
+        resolve_prev_main_route_close_spec(
+            &prev_indep,
+            RouteTargetMode::Group,
+            "测试多选组",
+            Some("node-b"),
+        ),
+        Some(("AI 专线".to_string(), Some("节点 A".to_string())))
+    );
+}

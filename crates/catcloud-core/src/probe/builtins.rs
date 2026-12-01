@@ -1396,7 +1396,15 @@ pub fn evaluate_gemini_antigravity_semantic_unlock(
                 (false, format!("unexpected(status={status})"))
             }
         }
-        None => (false, "request_failed".to_string()),
+        None => {
+            let err_tag = gemini_app_body
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match err_tag {
+                Some(tag) => (false, format!("request_failed({tag})")),
+                None => (false, "request_failed".to_string()),
+            }
+        }
     };
 
     let (cc_ok, cc_reason) = match cloudcode_status {
@@ -1843,8 +1851,8 @@ fn merge_ip_purity_signals_v3(
         .or_else(|| ipinfo.and_then(|d| d.asn.clone()));
     let risk_score = ipq.and_then(|d| d.risk_score);
 
-    let is_proxy_flag =
-        ipapi.and_then(|d| d.proxy) == Some(true) || ipq.and_then(|d| d.is_proxy) == Some(true);
+    let ipq_proxy_flag = ipq.and_then(|d| d.is_proxy) == Some(true);
+    let ipapi_proxy_flag = ipapi.and_then(|d| d.proxy) == Some(true);
     let is_tor_flag = ipq.and_then(|d| d.is_tor) == Some(true);
     let is_vpn_flag = ipq.and_then(|d| d.is_vpn) == Some(true);
     let rdns_is_residential = ipinfo
@@ -1858,12 +1866,19 @@ fn merge_ip_purity_signals_v3(
         || ipapi.and_then(|d| d.hosting) == Some(true)
         || asn_looks_datacenter;
 
-    let is_proxy_risk = is_proxy_flag || is_tor_flag || risk_score.is_some_and(|s| s >= 80);
-    let is_datacenter = is_hosting_flag || is_vpn_flag;
+    // Reserve hard `proxy_risk` (red block across all 4 AI services) for authoritative high-risk
+    // confirmation (ipquery is_proxy=true, Tor exit, or risk_score >= 80). ip-api.com routinely
+    // tags ordinary commercial transit/airport ASNs (e.g. AS38136 Akari with ipquery risk_score=0)
+    // as `proxy: true`; classify lone ip-api proxy flags as `datacenter` advisory (ip_clean=false)
+    // so usable nodes display an amber IDC warning without false-killing Gemini/ChatGPT/failover.
+    let is_proxy_risk = ipq_proxy_flag || is_tor_flag || risk_score.is_some_and(|s| s >= 80);
+    let is_datacenter = is_hosting_flag || is_vpn_flag || ipapi_proxy_flag;
 
     let mut flags: Vec<String> = Vec::new();
-    if is_proxy_flag {
+    if ipq_proxy_flag {
         flags.push("proxy".to_string());
+    } else if ipapi_proxy_flag {
+        flags.push("proxy_hint".to_string());
     }
     if is_tor_flag {
         flags.push("tor".to_string());
@@ -2210,11 +2225,26 @@ async fn run_builtin_ai_semantic_unlock_probe(
                         let status = resp.status().as_u16();
                         let elapsed_ms = round2(started.elapsed().as_secs_f64() * 1000.0);
                         let final_url = resp.url().to_string();
-                        let bytes = drain_capped_body(resp, 160 * 1024).await.unwrap_or_default();
+                        let bytes = drain_capped_body(resp, 192 * 1024).await.unwrap_or_default();
                         let body = String::from_utf8_lossy(&bytes).into_owned();
                         (Some(status), Some(final_url), Some(body), Some(elapsed_ms))
                     }
-                    Err(_) => (None, None, None, None),
+                    Err(err) => {
+                        let tag = if err.is_timeout() {
+                            "timeout"
+                        } else if err.is_connect() {
+                            "connect"
+                        } else if err.is_redirect() {
+                            "redirect"
+                        } else if err.is_decode() {
+                            "decode"
+                        } else if err.is_body() {
+                            "body"
+                        } else {
+                            "http"
+                        };
+                        (None, None, Some(tag.to_string()), None)
+                    }
                 }
             };
             let cloudcode_fut = async {
@@ -3936,21 +3966,85 @@ mod tests {
             body: Some(r#"{"code":"unknown","message":"unsupported media type"}"#.to_string()),
         };
 
-        // 1. Akari proxy=true (exact training-machine bug): MUST fail unlocked=false + proxy_risk!
+        // 1a. Authoritative high-risk proxy (ipquery is_proxy=true / Tor / risk_score>=80):
+        //     MUST fail unlocked=false + proxy_risk across all 4 AI services!
+        let high_risk_ipq = parse_ipquery_json(
+            200,
+            r#"{"isp":{"asn":"AS38136","org":"Akari Networks"},"location":{"country_code":"TW"},"risk":{"is_proxy":true,"is_vpn":false,"is_tor":false,"is_datacenter":true,"risk_score":85}}"#,
+        )
+        .unwrap();
         let akari_ipapi = parse_ipapi_json(
             200,
             r#"{"status":"success","countryCode":"TW","as":"AS38136 Akari Networks","proxy":true,"hosting":true,"mobile":false}"#,
         )
         .unwrap();
-        let akari_sig = merge_ip_purity_signals(None, Some(&akari_ipapi));
-        assert_eq!(akari_sig.ip_risk_level, "proxy_risk");
-        assert_eq!(akari_sig.ip_clean, Some(false));
-        let (ok, detail) = evaluate_windsurf_semantic_unlock(&ok_codeium_api, &akari_sig);
-        assert!(!ok, "Akari proxy=true MUST NOT pass Windsurf semantic unlock: {detail}");
+        let akari_high_sig = merge_ip_purity_signals(Some(&high_risk_ipq), Some(&akari_ipapi));
+        assert_eq!(akari_high_sig.ip_risk_level, "proxy_risk");
+        assert_eq!(akari_high_sig.ip_clean, Some(false));
+        let (ok, detail) = evaluate_windsurf_semantic_unlock(&ok_codeium_api, &akari_high_sig);
+        assert!(!ok, "authoritative proxy_risk MUST NOT pass Windsurf semantic unlock: {detail}");
         assert!(detail.starts_with("semantic_windsurf: "), "detail={detail}");
         assert!(detail.contains("reason=high_risk_proxy_ip"), "detail={detail}");
         assert!(detail.contains("ip_risk=proxy_risk"), "detail={detail}");
         assert!(detail.contains("AS38136 Akari Networks"), "detail={detail}");
+
+        // 1b. Lone ip-api proxy=true while ipquery reports clean commercial IDC (is_proxy=false,
+        //     risk_score=0, is_datacenter=true) or is unavailable MUST classify as `datacenter`
+        //     advisory (ip_clean=false) instead of false-killing usable airport relays as red proxy_risk.
+        let benign_idc_ipq = parse_ipquery_json(
+            200,
+            r#"{"isp":{"asn":"AS38136","org":"Akari Networks"},"location":{"country_code":"TW"},"risk":{"is_proxy":false,"is_vpn":false,"is_tor":false,"is_datacenter":true,"risk_score":0}}"#,
+        )
+        .unwrap();
+        let akari_idc_sig = merge_ip_purity_signals(Some(&benign_idc_ipq), Some(&akari_ipapi));
+        assert_eq!(akari_idc_sig.ip_risk_level, "datacenter");
+        assert_eq!(akari_idc_sig.ip_clean, Some(false));
+        let (ok_idc, detail_idc) = evaluate_windsurf_semantic_unlock(&ok_codeium_api, &akari_idc_sig);
+        assert!(ok_idc, "benign IDC with lone ip-api proxy=true should stay unlocked advisory: {detail_idc}");
+        assert!(detail_idc.contains("reason=ok_datacenter_advisory"), "detail={detail_idc}");
+
+        let lone_ipapi_sig = merge_ip_purity_signals(None, Some(&akari_ipapi));
+        assert_eq!(lone_ipapi_sig.ip_risk_level, "datacenter");
+        assert_eq!(lone_ipapi_sig.ip_clean, Some(false));
+        assert!(
+            lone_ipapi_sig
+                .ip_risk_flags
+                .as_deref()
+                .unwrap_or("")
+                .contains("proxy_hint"),
+            "flags={:?}",
+            lone_ipapi_sig.ip_risk_flags
+        );
+
+        // 1c. Gemini semantic unlock preserves concise error tag when app request fails, and
+        //     passes with datacenter advisory on benign IDC IPs.
+        let (gem_fail, gem_fail_detail) = evaluate_gemini_antigravity_semantic_unlock(
+            None,
+            None,
+            Some("timeout"),
+            Some(401),
+            Some("UNAUTHENTICATED"),
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &akari_idc_sig,
+        );
+        assert!(!gem_fail);
+        assert!(gem_fail_detail.contains("app=request_failed(timeout)"), "detail={gem_fail_detail}");
+
+        let (gem_ok, gem_ok_detail) = evaluate_gemini_antigravity_semantic_unlock(
+            Some(200),
+            Some("https://gemini.google.com/app"),
+            Some("<html><script>WIZ_global_data={\"45631641\":true,\"url\":\"gemini.google.com\"}</script></html>"),
+            Some(401),
+            Some("UNAUTHENTICATED"),
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &akari_idc_sig,
+        );
+        assert!(gem_ok, "benign IDC must pass Gemini with datacenter advisory: {gem_ok_detail}");
+        assert!(gem_ok_detail.contains("reason=ok_datacenter_advisory"), "detail={gem_ok_detail}");
 
         // 2. Ordinary airport node: ipquery is_vpn=true + risk_score=35, ip-api proxy=false, hosting=true
         //    MUST be classified as `datacenter` (NOT proxy_risk) and unlocked=true so ordinary
@@ -4246,5 +4340,65 @@ mod tests {
         .unwrap();
         let bage_sig = merge_ip_purity_signals_v3(None, None, Some(&bage_info));
         assert_eq!(bage_sig.ip_risk_level, "datacenter");
+    }
+
+    #[tokio::test]
+    async fn live_gemini_and_ip_purity_via_optional_env_proxy() {
+        let Some(port_raw) = std::env::var("CATCLOUD_LIVE_GEMINI_PROXY_PORT").ok() else {
+            // Offline/CI default: verify direct client builder succeeds with enlarged H2 header budget.
+            let client = crate::probe::isolated_runner::build_direct_no_proxy_client(
+                Duration::from_secs(5),
+                true,
+                None,
+            )
+            .expect("direct client with 128KiB H2 header limit");
+            drop(client);
+            return;
+        };
+        let port: u16 = port_raw.trim().parse().expect("valid proxy port");
+        let client = crate::probe::isolated_runner::build_isolated_http_client_with_options(
+            port,
+            Duration::from_secs(12),
+            crate::probe::isolated_runner::IsolatedProxyScheme::HttpConnect,
+            true,
+            None,
+        )
+        .expect("isolated proxy client");
+
+        let ip_sig = query_ip_purity_signals(&client).await;
+        println!(
+            "[LIVE_PROBE] ip_purity: risk={} ip_clean={:?} cc={:?} asn={:?} flags={:?}",
+            ip_sig.ip_risk_level, ip_sig.ip_clean, ip_sig.country_code, ip_sig.ip_asn, ip_sig.ip_risk_flags
+        );
+        let shared = L1SharedProbeContext {
+            google_clean: Some(true),
+            yt_gl: Some("TW".to_string()),
+            cf_loc: Some("TW".to_string()),
+            ip_purity: Some(ip_sig.clone()),
+        };
+
+        let reg = crate::probe::ProbeRegistry::with_builtins();
+        for probe_id in [
+            "builtin_unlock_gemini",
+            "builtin_unlock_chatgpt",
+            "builtin_unlock_claude",
+            "builtin_unlock_windsurf",
+        ] {
+            let def = reg.get(probe_id).expect("builtin probe def");
+            let rec = run_unlock_regex_probe_with_context(&client, "live-node", def, Some(&shared)).await;
+            println!("[LIVE_PROBE] {probe_id}: ok={} detail={:?}", rec.ok, rec.detail);
+            let detail = rec.detail.as_deref().unwrap_or("");
+            if probe_id == "builtin_unlock_gemini" {
+                assert!(
+                    detail.contains("app=ok(status=200,eligible)"),
+                    "real gemini.google.com/app with >30KiB CSP headers MUST succeed: {detail}"
+                );
+            }
+            assert!(
+                rec.ok,
+                "live {probe_id} through usable proxy must unlock: {detail}"
+            );
+        }
+        assert_ne!(ip_sig.ip_risk_level, "proxy_risk");
     }
 }

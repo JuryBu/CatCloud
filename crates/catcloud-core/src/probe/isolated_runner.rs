@@ -1628,7 +1628,10 @@ pub fn build_isolated_http_client_with_options(
         .no_proxy()
         .proxy(proxy)
         .timeout(timeout)
-        .connect_timeout(timeout.min(Duration::from_secs(10)));
+        .connect_timeout(timeout.min(Duration::from_secs(10)))
+        // Google Gemini web responses carry >30 KiB CSP/reporting headers, exceeding hyper/h2's
+        // default 16 KiB SETTINGS_MAX_HEADER_LIST_SIZE and causing 100% request failures on H2.
+        .http2_max_header_list_size(128 * 1024);
 
     if !follow_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::none());
@@ -1654,7 +1657,9 @@ pub fn build_direct_no_proxy_client(
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .timeout(timeout)
-        .connect_timeout(timeout.min(Duration::from_secs(5)));
+        .connect_timeout(timeout.min(Duration::from_secs(5)))
+        // Match isolated client header budget so loopback tests can verify >30 KiB HTTP/2 headers.
+        .http2_max_header_list_size(128 * 1024);
 
     if !follow_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::none());

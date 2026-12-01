@@ -277,6 +277,142 @@ pub async fn switch_next_best_internal(
 }
 
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PrevMainRouteSnapshot {
+    pub(super) route_mode: RouteTargetMode,
+    pub(super) group_name: String,
+    pub(super) independent_routing: bool,
+    pub(super) active_node_id: Option<String>,
+    pub(super) active_proxy_name: Option<String>,
+}
+
+/// Determine which lingering connections on the previous main route must be closed when the
+/// user switches the primary outbound route (Single <-> Group, Group A -> Group B, or Single A -> B).
+/// Returns `Some((group_name, optional_node_name))` only when the effective exit node actually changes,
+/// and never closes connections belonging to unrelated `independent_routing` groups.
+pub(super) fn resolve_prev_main_route_close_spec(
+    prev: &PrevMainRouteSnapshot,
+    next_mode: RouteTargetMode,
+    next_group_name: &str,
+    next_node_id: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let prev_group = prev.group_name.trim();
+    if prev_group.is_empty() {
+        return None;
+    }
+    let same_exit_node = match (prev.active_node_id.as_deref(), next_node_id) {
+        (Some(a), Some(b)) if !a.trim().is_empty() && a.trim() == b.trim() => true,
+        _ => false,
+    };
+    if same_exit_node {
+        return None;
+    }
+    let same_route_bucket = prev.route_mode == next_mode
+        && prev_group == next_group_name.trim();
+    if prev.route_mode == RouteTargetMode::Single {
+        // Switching away from single-node mode (or between single nodes): when leaving Single
+        // mode altogether, drain all connections bound to SINGLE_NODE_GROUP_NAME; within Single
+        // mode, close the previous single node (or all if previous name is unavailable).
+        let node_filter = if same_route_bucket {
+            prev.active_proxy_name.clone()
+        } else {
+            None
+        };
+        Some((prev_group.to_string(), node_filter))
+    } else if prev.independent_routing {
+        // Previous main group also carries its own independent routing rules: narrow closure to
+        // its previous active proxy so unrelated healthy nodes stay untouched.
+        Some((prev_group.to_string(), prev.active_proxy_name.clone()))
+    } else if same_route_bucket {
+        Some((prev_group.to_string(), prev.active_proxy_name.clone()))
+    } else {
+        // Leaving a non-independent primary multi-group (e.g. Group -> Single or Group A -> B):
+        // close every connection still chained through the previous primary group so long-lived
+        // HTTP/2 pools (such as AI IDEs) never stay pinned to a broken old node.
+        Some((prev_group.to_string(), None))
+    }
+}
+
+fn snapshot_prev_main_route(
+    state: &AppState,
+    prev_cfg: &AppConfig,
+    db: &catcloud_core::storage::Storage,
+) -> Option<PrevMainRouteSnapshot> {
+    if prev_cfg.route_mode == RouteTargetMode::Single {
+        let prev_single_id = prev_cfg
+            .active_single_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let prev_proxy_name = prev_single_id.as_deref().and_then(|pid| {
+            let fallback = db
+                .get_node(pid)
+                .ok()
+                .flatten()
+                .map(|n| n.name)
+                .unwrap_or_default();
+            let resolved = state.resolve_compiled_proxy_name(pid, &fallback);
+            if !resolved.is_empty() {
+                Some(resolved)
+            } else if !fallback.is_empty() {
+                Some(fallback)
+            } else {
+                None
+            }
+        });
+        Some(PrevMainRouteSnapshot {
+            route_mode: RouteTargetMode::Single,
+            group_name: SINGLE_NODE_GROUP_NAME.to_string(),
+            independent_routing: false,
+            active_node_id: prev_single_id,
+            active_proxy_name: prev_proxy_name,
+        })
+    } else {
+        let active_gid = prev_cfg
+            .active_group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let prev_group = active_gid
+            .and_then(|aid| db.get_multi_group(aid).ok().flatten())
+            .or_else(|| db.list_multi_groups().ok().and_then(|mut v| v.drain(..).next()))?;
+        let gname = prev_group.name.trim();
+        if gname.is_empty() {
+            return None;
+        }
+        let prev_active_id = prev_group
+            .active_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let prev_proxy_name = prev_active_id.as_deref().and_then(|pid| {
+            let fallback = db
+                .get_node(pid)
+                .ok()
+                .flatten()
+                .map(|n| n.name)
+                .unwrap_or_default();
+            let resolved = state.resolve_compiled_proxy_name(pid, &fallback);
+            if !resolved.is_empty() {
+                Some(resolved)
+            } else if !fallback.is_empty() {
+                Some(fallback)
+            } else {
+                None
+            }
+        });
+        Some(PrevMainRouteSnapshot {
+            route_mode: RouteTargetMode::Group,
+            group_name: gname.to_string(),
+            independent_routing: prev_group.independent_routing,
+            active_node_id: prev_active_id,
+            active_proxy_name: prev_proxy_name,
+        })
+    }
+}
+
 async fn select_single_node_with_closed(
     app: &AppHandle,
     state: &AppState,
@@ -290,47 +426,33 @@ async fn select_single_node_with_closed(
     let _cfg_guard = state.config_transition_lock.lock().await;
 
     let prev_cfg = state.snapshot_config();
-    let prev_single_id = if prev_cfg.route_mode == RouteTargetMode::Single {
-        prev_cfg
+    let was_single = prev_cfg.route_mode == RouteTargetMode::Single
+        && prev_cfg
             .active_single_node_id
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    } else {
-        None
-    };
+            .is_some_and(|s| !s.trim().is_empty());
 
-    let (node, prev_node_fallback_name) = {
+    let (node, prev_main_route) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let node = db
             .get_node(trimmed)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("未找到指定节点（{trimmed}）"))?;
-        let prev_name = prev_single_id
-            .as_deref()
-            .and_then(|pid| db.get_node(pid).ok().flatten())
-            .map(|n| n.name);
-        (node, prev_name)
+        let prev_route = snapshot_prev_main_route(state, &prev_cfg, &db);
+        (node, prev_route)
     };
     if !node.enabled {
         return Err("该节点已停用，请先启用或选择其它节点".to_string());
     }
 
-    let was_single = prev_single_id.is_some();
-    let switched_node = prev_single_id.as_deref() != Some(node.id.as_str());
-    let prev_proxy_name = if switched_node {
-        prev_single_id
-            .as_deref()
-            .map(|pid| {
-                let fallback = prev_node_fallback_name.as_deref().unwrap_or("");
-                state.resolve_compiled_proxy_name(pid, fallback)
-            })
-            .filter(|s| !s.is_empty())
-            .or(prev_node_fallback_name)
-    } else {
-        None
-    };
+    let close_spec = prev_main_route.as_ref().and_then(|prev| {
+        resolve_prev_main_route_close_spec(
+            prev,
+            RouteTargetMode::Single,
+            SINGLE_NODE_GROUP_NAME,
+            Some(node.id.as_str()),
+        )
+    });
 
     let mut cfg = (*prev_cfg).clone();
     cfg.route_mode = RouteTargetMode::Single;
@@ -380,15 +502,12 @@ async fn select_single_node_with_closed(
                 }
             }
         }
-        // Close lingering long-lived connections from the previous node so AI IDEs / browsers
-        // immediately bind to the newly selected single node.
-        if switched_node {
+        // Close lingering long-lived connections from the previous main route (whether Single or
+        // Multi-Group) so AI IDEs / browsers immediately rebind to the newly selected single node.
+        if let Some((ref old_group, ref old_node)) = close_spec {
             if let Ok(closed) = state
                 .adapter
-                .close_connections_for_group_or_node(
-                    Some(SINGLE_NODE_GROUP_NAME),
-                    prev_proxy_name.as_deref(),
-                )
+                .close_connections_for_group_or_node(Some(old_group.as_str()), old_node.as_deref())
                 .await
             {
                 closed_connections = closed;
@@ -430,7 +549,8 @@ async fn select_group_node_core(
 ) -> Result<SwitchResultDto, String> {
     let _switching_guard = SwitchingActiveGuard::enter(app, state);
     let _cfg_guard = state.config_transition_lock.lock().await;
-    let (mut group, prev_group, target_node, prev_id, prev_node_name, snap) = {
+    let prev_cfg = state.snapshot_config();
+    let (mut group, prev_group, target_node, prev_id, prev_node_name, snap, prev_main_route) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let group = db
             .get_multi_group(&group_id)
@@ -451,7 +571,8 @@ async fn select_group_node_core(
         let snap = db
             .get_probe_snapshot(&target_node.id, group.primary_probe_id.as_deref())
             .map_err(|e| e.to_string())?;
-        (group, prev_group, target_node, prev_id, prev_node_name, snap)
+        let prev_route = snapshot_prev_main_route(state, &prev_cfg, &db);
+        (group, prev_group, target_node, prev_id, prev_node_name, snap, prev_route)
     };
 
     let mut members_changed = false;
@@ -467,7 +588,6 @@ async fn select_group_node_core(
         db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
     }
 
-    let prev_cfg = state.snapshot_config();
     let effective_activate_group = should_activate_group_on_node_select(
         activate_group,
         group.independent_routing,
@@ -550,6 +670,31 @@ async fn select_group_node_core(
                 .await
             {
                 closed_connections = closed;
+            }
+            // When switching primary route (e.g. Single -> Group or Group A -> Group B), also close
+            // lingering connections on the previous primary route so clients don't stay pinned to it.
+            if route_cfg_changed {
+                if let Some((ref old_group, ref old_node)) = prev_main_route.as_ref().and_then(|prev| {
+                    resolve_prev_main_route_close_spec(
+                        prev,
+                        RouteTargetMode::Group,
+                        &group.name,
+                        Some(target_node.id.as_str()),
+                    )
+                }) {
+                    if old_group != &group.name {
+                        if let Ok(extra_closed) = state
+                            .adapter
+                            .close_connections_for_group_or_node(
+                                Some(old_group.as_str()),
+                                old_node.as_deref(),
+                            )
+                            .await
+                        {
+                            closed_connections = closed_connections.saturating_add(extra_closed);
+                        }
+                    }
+                }
             }
         }
     }
@@ -887,6 +1032,20 @@ pub async fn set_active_group(
     let was_single = prev_cfg.route_mode == RouteTargetMode::Single;
     let group_changed = prev_cfg.active_group_id.as_deref() != Some(trimmed.as_str());
     let changed = was_single || group_changed;
+    let (prev_main_route, target_active_node_id) = {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        let prev_route = snapshot_prev_main_route(&state, &prev_cfg, &db);
+        let next_active_id = reconciled
+            .as_ref()
+            .map(|sw| sw.active_node_id.clone())
+            .or_else(|| {
+                db.get_multi_group(&trimmed)
+                    .ok()
+                    .flatten()
+                    .and_then(|g| g.active_node_id)
+            });
+        (prev_route, next_active_id)
+    };
 
     let mut cfg = (*prev_cfg).clone();
     cfg.route_mode = RouteTargetMode::Group;
@@ -895,6 +1054,7 @@ pub async fn set_active_group(
     if let Ok(mut guard) = state.config.write() {
         *guard = Arc::new(cfg.clone());
     }
+    let mut closed_connections = 0usize;
     if changed {
         if let Some(outcome) = trigger_reload_if_running(&app, &state, was_single).await {
             if outcome.rejected {
@@ -911,6 +1071,27 @@ pub async fn set_active_group(
                 return Err(format!("切换活跃路线分组失败，核心配置重载未通过：{detail}"));
             }
         }
+        if state.adapter.has_live_controller().await {
+            if let Some((ref old_group, ref old_node)) = prev_main_route.as_ref().and_then(|prev| {
+                resolve_prev_main_route_close_spec(
+                    prev,
+                    RouteTargetMode::Group,
+                    &group_name,
+                    target_active_node_id.as_deref(),
+                )
+            }) {
+                if let Ok(closed) = state
+                    .adapter
+                    .close_connections_for_group_or_node(
+                        Some(old_group.as_str()),
+                        old_node.as_deref(),
+                    )
+                    .await
+                {
+                    closed_connections = closed;
+                }
+            }
+        }
     } else if let Some(ref sw) = reconciled {
         if state.adapter.has_live_controller().await {
             let target_proxy =
@@ -925,7 +1106,7 @@ pub async fn set_active_group(
         state.log_app_event(
             "info",
             "路线组",
-            &format!("已切换活跃路线分组至「{group_name}」"),
+            &format!("已切换活跃路线分组至「{group_name}」（断开旧连接 {closed_connections} 条）"),
         );
     }
     sync_tray_and_window_side_effects(&app, &state, &cfg);

@@ -478,19 +478,19 @@ const initialPreviewTunServiceVersion: string | null =
     ? null
     : initialPreviewTunServiceStatus === "service_outdated"
       ? "0.2.0"
-      : "0.2.1";
+      : "0.2.2";
 let mockProcessElevated = false;
 let mockAppErrorDismissed = false;
 
-const MOCK_UPDATE_VERSION = "0.2.1";
+const MOCK_UPDATE_VERSION = "0.2.2";
 const MOCK_UPDATE_SHA256 =
   "8f4e2a91c6d07b3f5e1a84c29d0b7e63f1a24c8b9e0d3f5a7c1b2d4e6f8a9012";
 const MOCK_UPDATE_SIZE_BYTES = 28_521_267;
 const MOCK_UPDATE_NOTES = [
   "> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**",
-  "> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.2.1-windows-x64-setup.exe`（安装版）或 `CatCloud-0.2.1-windows-x64-portable.zip`（绿色便携版，解压即用）",
-  "> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.2.1-windows-arm64-setup.exe` 或 `CatCloud-0.2.1-windows-arm64-portable.zip`",
-  "> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.2.1-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.2.1-macos-x64.dmg`",
+  "> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.2.2-windows-x64-setup.exe`（安装版）或 `CatCloud-0.2.2-windows-x64-portable.zip`（绿色便携版，解压即用）",
+  "> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.2.2-windows-arm64-setup.exe` 或 `CatCloud-0.2.2-windows-arm64-portable.zip`",
+  "> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.2.2-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.2.2-macos-x64.dmg`",
   "> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版",
   "",
   "### 修复 Windows 后台提权服务 TUN 启动 502 超时与可诊断性（Issue #6）",

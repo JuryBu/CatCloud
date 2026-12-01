@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.2.2] - 2026-12-01
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.2.2-windows-x64-setup.exe`（安装版）或 `CatCloud-0.2.2-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.2.2-windows-arm64-setup.exe` 或 `CatCloud-0.2.2-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.2.2-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.2.2-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 修复跨模式切换节点旧连接残留、Gemini 全员误判受限与商业专线误杀风控
+- **彻底修复单节点与多选组互切不断开旧长连接**：修复从多选组点击「用它」切至单节点、从单节点切回多选组以及切换不同活跃主路线分组时，仅清理新路由桶而漏清原活跃主路由存量连接的问题；现在只要实际出口节点发生变化，会自动断开原主路由下的存量 HTTP/2 长连接（不误伤独立分流组），彻底避免客户端仍粘在原失效节点上持续报地区受限或断流。
+- **修复 `Gemini` 检测撞穿 HTTP/2 16 KiB 响应头上限导致的全局误报受限**：Google Gemini 网页返回的 CSP 与上报响应头超过 `30 KiB`，突破 `reqwest`/`hyper` 默认 `16 KiB` HTTP/2 上限导致探测全部失败；现已将探测客户端 `http2_max_header_list_size` 放宽至 `128 KiB`、扩大响应体检测窗口至 `192 KiB`，并在网络异常时保留明确错误类别而不再静默吞错。
+- **校准四家 AI 的 IP 风险分层，避免商业机房专线被一刀切标红风控**：高危红牌风控（`proxy_risk`）仅针对权威高危确认（`ipquery` 确认 `is_proxy` / `is_tor` 或高风险分 `>= 80`）；对于 `ipquery` 判定低风险 0 分、仅 `ip-api` 单源标记 `proxy: true` 的普通商业机房/专线节点，统一归为琥珀色「机房提醒」（`datacenter`、`ip_clean=false`），清晰提示非住宅家宽风险而不再误杀正常可用的 Gemini / ChatGPT / 自动切优备选池。
+
 ## [0.2.1] - 2026-12-01
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
