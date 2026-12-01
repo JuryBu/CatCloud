@@ -629,3 +629,10 @@ export function resolvePreAccelSummary(
     tone: "amber",
   };
 }
+
+export {
+  isUdpOnlyProtocol,
+  resolveNodePreAccelDisposition,
+  type NodePreAccelDisposition,
+  type NodePreAccelDispositionKind,
+} from "./nodePreAccelDisposition";

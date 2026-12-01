@@ -25,7 +25,6 @@ import {
   selectIsProbeEngineBusy,
   useAppSelector,
 } from "../store/appStore";
-import { hasVerifiedAiUnlock } from "../utils/aiUnlockDisplay";
 import {
   GEMINI_GATE_EXPR,
   HARD_GATE_PRESETS,
@@ -65,6 +64,13 @@ import {
 } from "./multi-group/GroupFilterBar";
 import { GroupNodeCard } from "./multi-group/GroupNodeCard";
 import { GroupSidebarList } from "./multi-group/GroupSidebarList";
+import {
+  type AiFilterTier,
+  type PreAccelNodeFilter,
+  countActiveAdvancedMetricFilters,
+  nodeMatchesMetricCriteria,
+  parseOptionalPositiveNumber,
+} from "./multi-group/nodeMetricFilter";
 
 const NODE_PAGE_SIZE_OPTIONS = [24, 48, 96] as const;
 
@@ -110,6 +116,11 @@ export function MultiGroupPage() {
   const runtimeActiveNodeId = useAppSelector((s) => s.runtime.active_node_id);
   const runtimeActiveNodeName = useAppSelector((s) => s.runtime.active_node_name);
   const runtimeNodeHealthHints = useAppSelector((s) => s.runtime.node_health_hints);
+  const configPreaccelEnabled = useAppSelector((s) => s.config.preaccel.enabled);
+  const configSkip443Native = useAppSelector((s) => s.config.preaccel.skip_443_native);
+  const hasEnabledPreaccelRelay = useAppSelector((s) =>
+    s.preAccelRelays.some((r) => r.enabled)
+  );
   const isGroupMode = runtimeRouteMode !== "single";
   const initialized = useAppSelector((s) => s.initialized);
   const probingNodeIds = useAppSelector((s) => s.bgTasks.groups.probingNodeIds);
@@ -181,10 +192,35 @@ export function MultiGroupPage() {
     false,
     isBoolPref
   );
-  const [filterAiReady, setFilterAiReady] = usePersistedState<boolean>(
-    "multigroup.filterAiReady",
+  const [filterNoRegionMismatch, setFilterNoRegionMismatch] = usePersistedState<boolean>(
+    "multigroup.filterNoRegionMismatch",
     false,
     isBoolPref
+  );
+  const [filterAiTier, setFilterAiTier] = usePersistedState<AiFilterTier>(
+    "multigroup.filterAiTier",
+    "any",
+    oneOfPref(["any", "any_ai", "all4_unlocked", "all4_clean"] as const)
+  );
+  const [filterPreaccel, setFilterPreaccel] = usePersistedState<PreAccelNodeFilter>(
+    "multigroup.filterPreaccel",
+    "any",
+    oneOfPref(["any", "relayed_or_443", "relayed_only", "exclude_bare_udp"] as const)
+  );
+  const [minUpInput, setMinUpInput] = usePersistedState<string>(
+    "multigroup.minUpInput",
+    "",
+    isStringPref
+  );
+  const [minDownInput, setMinDownInput] = usePersistedState<string>(
+    "multigroup.minDownInput",
+    "",
+    isStringPref
+  );
+  const [maxLatencyInput, setMaxLatencyInput] = usePersistedState<string>(
+    "multigroup.maxLatencyInput",
+    "",
+    isStringPref
   );
   const [moreFiltersOpen, setMoreFiltersOpen] = usePersistedState<boolean>(
     "multigroup.moreFiltersOpen",
@@ -198,6 +234,8 @@ export function MultiGroupPage() {
     oneOfPref(NODE_PAGE_SIZE_OPTIONS)
   );
   const [confirmClearMembers, setConfirmClearMembers] = useState(false);
+  const [confirmReplaceWithFiltered, setConfirmReplaceWithFiltered] = useState(false);
+  const replaceConfirmTimerRef = useRef<number | null>(null);
   const [switchingNext, setSwitchingNext] = useState(false);
   const [selectingNodeId, setSelectingNodeId] = useState<string | null>(null);
 
@@ -276,6 +314,9 @@ export function MultiGroupPage() {
   useEffect(() => {
     return () => {
       if (clearConfirmTimerRef.current !== null) window.clearTimeout(clearConfirmTimerRef.current);
+      if (replaceConfirmTimerRef.current !== null) {
+        window.clearTimeout(replaceConfirmTimerRef.current);
+      }
     };
   }, []);
 
@@ -418,7 +459,12 @@ export function MultiGroupPage() {
     filterRegion,
     sortMode,
     filterGoogleClean,
-    filterAiReady,
+    filterNoRegionMismatch,
+    filterAiTier,
+    filterPreaccel,
+    minUpInput,
+    minDownInput,
+    maxLatencyInput,
   ]);
 
   // Debounced backend authoritative formula validation in Tauri runtime (only when advanced panel is open)
@@ -548,10 +594,41 @@ export function MultiGroupPage() {
     [effectiveSelectedMemberIds]
   );
 
+  const metricCriteria = useMemo(
+    () => ({
+      googleClean: filterGoogleClean,
+      noRegionMismatch: filterNoRegionMismatch,
+      aiTier: filterAiTier,
+      preaccelFilter: filterPreaccel,
+      minUpMbps: parseOptionalPositiveNumber(minUpInput),
+      minDownMbps: parseOptionalPositiveNumber(minDownInput),
+      maxLatencyMs: parseOptionalPositiveNumber(maxLatencyInput),
+    }),
+    [
+      filterGoogleClean,
+      filterNoRegionMismatch,
+      filterAiTier,
+      filterPreaccel,
+      minUpInput,
+      minDownInput,
+      maxLatencyInput,
+    ]
+  );
+
+  const preaccelFilterContext = useMemo(
+    () => ({
+      enabled: configPreaccelEnabled,
+      skip443Native: configSkip443Native,
+      hasEnabledRelay: hasEnabledPreaccelRelay,
+    }),
+    [configPreaccelEnabled, configSkip443Native, hasEnabledPreaccelRelay]
+  );
+
   const moreFilterActiveCount =
     (selectedSubId !== "all" ? 1 : 0) +
     (filterContinent !== "all" || filterRegion !== "all" ? 1 : 0) +
-    (sortMode !== "default" ? 1 : 0);
+    (sortMode !== "default" ? 1 : 0) +
+    countActiveAdvancedMetricFilters(metricCriteria);
 
   const hasAnyActiveFilter =
     Boolean(searchQuery) ||
@@ -559,7 +636,12 @@ export function MultiGroupPage() {
     filterContinent !== "all" ||
     filterRegion !== "all" ||
     filterGoogleClean ||
-    filterAiReady ||
+    filterNoRegionMismatch ||
+    filterAiTier !== "any" ||
+    filterPreaccel !== "any" ||
+    metricCriteria.minUpMbps !== null ||
+    metricCriteria.minDownMbps !== null ||
+    metricCriteria.maxLatencyMs !== null ||
     sortMode !== "default";
 
   const handleResetFilters = () => {
@@ -568,8 +650,14 @@ export function MultiGroupPage() {
     setFilterContinent("all");
     setFilterRegion("all");
     setFilterGoogleClean(false);
-    setFilterAiReady(false);
+    setFilterNoRegionMismatch(false);
+    setFilterAiTier("any");
+    setFilterPreaccel("any");
+    setMinUpInput("");
+    setMinDownInput("");
+    setMaxLatencyInput("");
     setSortMode("default");
+    setConfirmReplaceWithFiltered(false);
     setNodePage(1);
   };
 
@@ -578,7 +666,14 @@ export function MultiGroupPage() {
   const memberActiveId =
     viewMode === "members" ? (selectedGroup?.active_node_id ?? null) : null;
   const needsLiveProbes =
-    viewMode === "members" || sortMode !== "default" || filterGoogleClean || filterAiReady;
+    viewMode === "members" ||
+    sortMode !== "default" ||
+    filterGoogleClean ||
+    filterNoRegionMismatch ||
+    filterAiTier !== "any" ||
+    metricCriteria.minUpMbps !== null ||
+    metricCriteria.minDownMbps !== null ||
+    metricCriteria.maxLatencyMs !== null;
   const activeFilterProbes = needsLiveProbes ? probes : null;
 
   const filteredNodes = useMemo(() => {
@@ -589,10 +684,15 @@ export function MultiGroupPage() {
       if (!nodeMatchesContinentAndRegion(node, filterContinent, filterRegion)) {
         return false;
       }
-      if (filterGoogleClean && activeFilterProbes?.[node.id]?.google_clean !== true) {
-        return false;
-      }
-      if (filterAiReady && !hasVerifiedAiUnlock(activeFilterProbes?.[node.id])) {
+      if (
+        !nodeMatchesMetricCriteria(
+          node,
+          activeFilterProbes?.[node.id],
+          runtimeNodeHealthHints?.[node.id],
+          metricCriteria,
+          preaccelFilterContext
+        )
+      ) {
         return false;
       }
       if (q) {
@@ -682,8 +782,8 @@ export function MultiGroupPage() {
     enabledNodes,
     viewMode,
     sortMode,
-    filterGoogleClean,
-    filterAiReady,
+    metricCriteria,
+    preaccelFilterContext,
     memberFilterSet,
     selectedSubId,
     filterContinent,
@@ -985,6 +1085,45 @@ export function MultiGroupPage() {
       selectedGroup.id,
       nextIds,
       `已将 ${unjoinedInFilterIds.length} 个节点加入「${formatGroupDisplayName(selectedGroup.name)}」`
+    );
+  };
+
+  const handleReplaceWithFiltered = () => {
+    if (!selectedGroup || filteredNodes.length === 0) return;
+    if (!confirmReplaceWithFiltered) {
+      setConfirmReplaceWithFiltered(true);
+      if (replaceConfirmTimerRef.current !== null) {
+        window.clearTimeout(replaceConfirmTimerRef.current);
+      }
+      replaceConfirmTimerRef.current = window.setTimeout(() => {
+        setConfirmReplaceWithFiltered(false);
+        replaceConfirmTimerRef.current = null;
+      }, 4000);
+      return;
+    }
+    setConfirmReplaceWithFiltered(false);
+    if (replaceConfirmTimerRef.current !== null) {
+      window.clearTimeout(replaceConfirmTimerRef.current);
+      replaceConfirmTimerRef.current = null;
+    }
+    const nextIdList = filteredNodes.map((n) => n.id);
+    const nextIdSet = new Set(nextIdList);
+    // Keep live active node in group if it's currently serving traffic to prevent unintended disconnects
+    const protectedActiveId =
+      selectedGroup.active_node_id &&
+      selectedGroup.member_node_ids.includes(selectedGroup.active_node_id)
+        ? selectedGroup.active_node_id
+        : null;
+    let keptActiveExtra = false;
+    if (protectedActiveId && !nextIdSet.has(protectedActiveId) && nodeById.has(protectedActiveId)) {
+      nextIdList.unshift(protectedActiveId);
+      keptActiveExtra = true;
+    }
+    const suffix = keptActiveExtra ? "（已保留当前正在用节点防断流）" : "";
+    void persistGroupMembers(
+      selectedGroup.id,
+      nextIdList,
+      `已将「${formatGroupDisplayName(selectedGroup.name)}」更新为筛选出的 ${filteredNodes.length} 个节点${suffix}`
     );
   };
 
@@ -1542,8 +1681,18 @@ export function MultiGroupPage() {
             effectiveMemberCount={effectiveSelectedMemberIds.length}
             filterGoogleClean={filterGoogleClean}
             setFilterGoogleClean={setFilterGoogleClean}
-            filterAiReady={filterAiReady}
-            setFilterAiReady={setFilterAiReady}
+            filterNoRegionMismatch={filterNoRegionMismatch}
+            setFilterNoRegionMismatch={setFilterNoRegionMismatch}
+            filterAiTier={filterAiTier}
+            setFilterAiTier={setFilterAiTier}
+            filterPreaccel={filterPreaccel}
+            setFilterPreaccel={setFilterPreaccel}
+            minUpInput={minUpInput}
+            setMinUpInput={setMinUpInput}
+            minDownInput={minDownInput}
+            setMinDownInput={setMinDownInput}
+            maxLatencyInput={maxLatencyInput}
+            setMaxLatencyInput={setMaxLatencyInput}
             moreFiltersOpen={moreFiltersOpen}
             setMoreFiltersOpen={setMoreFiltersOpen}
             moreFilterActiveCount={moreFilterActiveCount}
@@ -1568,6 +1717,8 @@ export function MultiGroupPage() {
             setSortMode={setSortMode}
             unjoinedInFilterCount={unjoinedInFilterIds.length}
             onAddFilteredToGroup={handleAddFilteredToGroup}
+            confirmReplaceWithFiltered={confirmReplaceWithFiltered}
+            onReplaceWithFiltered={handleReplaceWithFiltered}
             confirmClearMembers={confirmClearMembers}
             hasProtectedActiveMember={hasProtectedActiveMember}
             onClearGroupMembers={handleClearGroupMembers}
@@ -1618,6 +1769,9 @@ export function MultiGroupPage() {
                       hardGates={selectedGroup.hard_gates}
                       isActive={isActive}
                       isLiveActive={isActive && isRuntimeActiveGroup}
+                      preaccelEnabled={configPreaccelEnabled}
+                      skip443Native={configSkip443Native}
+                      hasEnabledRelay={hasEnabledPreaccelRelay}
                       isMember={memberIdSet.has(node.id)}
                       isProbing={probingNodeIdSet.has(node.id)}
                       isSelecting={selectingNodeId === node.id}

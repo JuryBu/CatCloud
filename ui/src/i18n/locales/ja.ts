@@ -270,7 +270,7 @@ export const ja: DeepStringDict<TranslationDict> = {
   preaccel: {
     title: "国内高速化",
     subtitle: "国内の高速中継入口を通じてアップロード速度制限を回避し、CatCloud 本体のプロキシがオンでもオフでも既存プロキシを高速化できます。",
-    skip443Hint: "オフにすると、CatCloud 本体だけでなくサードパーティ製プロキシの海外 443 ノードも国内中継経由で高速化されます（国内直結サイトと通常のブラウザ HTTPS は自動除外）。",
+    skip443Hint: "オン時はネイティブ 443 ノードが海外へ直接接続します。夜間混雑で遅い場合はオフにすると CatCloud 本体および他社製プロキシの海外 443 ノードも国内中継経由で高速化されます（国内直結サイトと通常のブラウザ HTTPS は自動除外）。",
     dispatchLabel: "配信方式",
     dispatchAutoLb: "マルチクラウド帯域分散（推奨）",
     dispatchFallback: "単線フェイルオーバー",

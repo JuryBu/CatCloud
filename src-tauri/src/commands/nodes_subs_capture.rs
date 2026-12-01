@@ -473,20 +473,25 @@ pub async fn merge_subscriptions(
     new_target_name: Option<String>,
     deduplicate: Option<bool>,
     convert_target_to_migrated: Option<bool>,
+    traffic_policy: Option<String>,
 ) -> Result<MergeSubscriptionsResult, String> {
     let clean_name = new_target_name
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let parsed_traffic_policy =
+        catcloud_core::storage::MergeTrafficPolicy::parse_opt(traffic_policy.as_deref())
+            .map_err(|e| e.to_string())?;
     let outcome = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
-        db.merge_subscriptions(
+        db.merge_subscriptions_with_policy(
             &source_sub_id,
             &target_sub_id,
             clean_name.as_deref(),
             deduplicate.unwrap_or(true),
             convert_target_to_migrated.unwrap_or(false),
+            parsed_traffic_policy,
         )
         .map_err(|e| e.to_string())?
     };

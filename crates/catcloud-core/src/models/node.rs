@@ -716,7 +716,7 @@ impl ProbeDefinition {
                 method: "POST".to_string(),
                 expected_status: Some(200),
                 body_regex: None,
-                payload_bytes: Some(512 * 1024),
+                payload_bytes: Some(2 * 1024 * 1024),
                 timeout_ms: 12000,
                 builtin: true,
             },

@@ -354,6 +354,82 @@ async function main() {
       failures.push(`Speed-test page check failed: ${JSON.stringify(speedCheck)}`);
     }
 
+    // Check 7: Logs page header must stay horizontal (never vertically squished into 1-char columns)
+    for (const [w, h] of [[1200, 780], [960, 680]]) {
+      await cdp.send("Emulation.setDeviceMetricsOverride", {
+        width: w,
+        height: h,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      const logsCheck = await cdp.evalJson(`(async () => {
+        const moreBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+          (b.textContent || "").includes("更多工具")
+        );
+        let logsBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+          (b.textContent || "").trim() === "运行日志"
+        );
+        if (!logsBtn && moreBtn) {
+          moreBtn.click();
+          await new Promise((r) => setTimeout(r, 150));
+          logsBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+            (b.textContent || "").trim() === "运行日志"
+          );
+        }
+        if (!logsBtn) return { ok: false, reason: "logs nav button not found" };
+        logsBtn.click();
+        await new Promise((r) => setTimeout(r, 350));
+        const h1 = document.querySelector("main h1");
+        const desc = h1 ? h1.closest("section")?.querySelector("p") : null;
+        if (!h1) return { ok: false, reason: "logs h1 not found" };
+        const r1 = h1.getBoundingClientRect();
+        const rp = desc ? desc.getBoundingClientRect() : null;
+        const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+        return {
+          ok: r1.height <= 36 && r1.width >= 40 && (!rp || rp.height <= 64) && !overflow,
+          h1Rect: { w: Math.round(r1.width), h: Math.round(r1.height) },
+          pRect: rp ? { w: Math.round(rp.width), h: Math.round(rp.height) } : null,
+          overflow,
+        };
+      })()`);
+      if (!logsCheck.ok) {
+        failures.push(`Logs page header layout check failed at ${w}x${h}: ${JSON.stringify(logsCheck)}`);
+      }
+    }
+
+    // Check 8: Multi-group pro metric filters (all4 clean / no region mismatch / rate thresholds)
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200,
+      height: 780,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    const mgCheck = await cdp.evalJson(`(async () => {
+      const btn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("智能多选组")
+      );
+      if (!btn) return { ok: false, reason: "multi-group nav button not found" };
+      btn.click();
+      await new Promise((r) => setTimeout(r, 350));
+      const text = document.body.innerText || "";
+      const hasAll4 = text.includes("四家全绿");
+      const hasNoOffset = text.includes("无地区偏移");
+      const moreBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("更多筛选")
+      );
+      if (moreBtn && moreBtn.getAttribute("aria-expanded") !== "true") {
+        moreBtn.click();
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      const hasUpInput = Boolean(document.querySelector('input[aria-label="最低上传速率（Mbps）"]'));
+      const hasDownInput = Boolean(document.querySelector('input[aria-label="最低下载速率（Mbps）"]'));
+      const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return { ok: hasAll4 && hasNoOffset && hasUpInput && hasDownInput && !overflow, hasAll4, hasNoOffset, hasUpInput, hasDownInput, overflow };
+    })()`);
+    if (!mgCheck.ok) {
+      failures.push(`Multi-group pro filter check failed: ${JSON.stringify(mgCheck)}`);
+    }
+
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
     if (failures.length > 0) {
       console.error(`DYNAMIC UI CHECK FAILED (${failures.length} issue(s)) in ${elapsedSec}s:`);
@@ -361,7 +437,7 @@ async function main() {
       process.exitCode = 1;
     } else {
       console.log(
-        `DYNAMIC UI CHECK PASSED (6/6 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges) in ${elapsedSec}s`
+        `DYNAMIC UI CHECK PASSED (8/8 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters) in ${elapsedSec}s`
       );
     }
   } finally {

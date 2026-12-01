@@ -475,6 +475,7 @@ export const catcloudApi = {
     newTargetName?: string | null;
     deduplicate?: boolean;
     convertTargetToMigrated?: boolean;
+    trafficPolicy?: "keep_target" | "keep_source" | "sum_traffic" | "clear";
   }): Promise<MergeSubscriptionsResult> {
     if (isTauriEnv()) {
       return tauriInvokeOrThrow<MergeSubscriptionsResult>("merge_subscriptions", {
@@ -483,6 +484,7 @@ export const catcloudApi = {
         newTargetName: params.newTargetName?.trim() || null,
         deduplicate: params.deduplicate ?? true,
         convertTargetToMigrated: params.convertTargetToMigrated ?? false,
+        trafficPolicy: params.trafficPolicy ?? "keep_target",
       });
     }
     const { previewApi } = await loadPreviewMock();

@@ -1791,12 +1791,36 @@ export const previewApi = {
     newTargetName?: string | null;
     deduplicate?: boolean;
     convertTargetToMigrated?: boolean;
+    trafficPolicy?: "keep_target" | "keep_source" | "sum_traffic" | "clear";
   }): Promise<MergeSubscriptionsResult> {
+    const source = mockSubscriptions.find((s) => s.id === params.sourceSubId);
     const target = mockSubscriptions.find((s) => s.id === params.targetSubId);
     if (!target) throw new Error("未找到目标组");
     if (params.newTargetName?.trim()) {
           target.name = params.newTargetName.trim();
         }
+    const policy = params.trafficPolicy ?? "keep_target";
+    if (policy === "keep_source" && source) {
+      target.traffic_used_bytes = source.traffic_used_bytes;
+      target.traffic_total_bytes = source.traffic_total_bytes;
+      target.expires_at = source.expires_at;
+    } else if (policy === "sum_traffic" && source) {
+      target.traffic_used_bytes = (target.traffic_used_bytes ?? 0) + (source.traffic_used_bytes ?? 0);
+      target.traffic_total_bytes = (target.traffic_total_bytes ?? 0) + (source.traffic_total_bytes ?? 0);
+      if (target.expires_at && source.expires_at) {
+        const dt = Date.parse(target.expires_at);
+        const ds = Date.parse(source.expires_at);
+        target.expires_at = Number.isFinite(dt) && Number.isFinite(ds)
+          ? (dt <= ds ? target.expires_at : source.expires_at)
+          : target.expires_at;
+      } else {
+        target.expires_at = target.expires_at ?? source.expires_at;
+      }
+    } else if (policy === "clear") {
+      target.traffic_used_bytes = 0;
+      target.traffic_total_bytes = 0;
+      target.expires_at = null;
+    }
     const targetNodes = mockNodes.filter((n) => n.sub_id === params.targetSubId);
     const sourceNodes = mockNodes.filter((n) => n.sub_id === params.sourceSubId);
     const seen = new Set(

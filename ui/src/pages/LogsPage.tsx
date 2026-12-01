@@ -1041,41 +1041,41 @@ export function LogsPage() {
 
   return (
     <div className="space-y-4">
-      {/* 顶部标题与操作栏 */}
-      <section className="cc-card cc-glass flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4">
-        <div className="flex min-w-0 flex-1 items-center gap-3">
+      {/* 顶部标题与操作栏（上下双行结构，防止按钮挤压标题成竖排） */}
+      <section className="cc-card cc-glass flex flex-col gap-3 rounded-2xl p-4">
+        <div className="flex min-w-0 items-start gap-3">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--accent)]">
             <ScrollText className="h-5 w-5" />
           </div>
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-sm font-semibold text-[var(--text)]">{dict.nav.logs}</h1>
-              <span className="cc-mono rounded-full border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]">
+              <h1 className="whitespace-nowrap text-sm font-semibold text-[var(--text)]">{dict.nav.logs}</h1>
+              <span className="cc-mono whitespace-nowrap rounded-full border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]">
                 {entries.length} / {MAX_LOG_LINES} 条
               </span>
               {paused ? (
-                <span className="rounded-full bg-[var(--amber-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--amber)]">
+                <span className="whitespace-nowrap rounded-full bg-[var(--amber-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--amber)]">
                   已暂停{bufferedWhilePaused > 0 ? `（新增 +${bufferedWhilePaused} 条）` : ""}
                 </span>
               ) : !runtimeRunning ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--muted)]">
+                <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--muted)]">
                   <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--muted)] opacity-60" />
                   代理核心未启动（开启代理后自动接收日志）
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--green-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--green)]">
+                <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-[var(--green-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--green)]">
                   <span className="cc-pulse-dot h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--green)]" />
                   实时更新中
                 </span>
               )}
             </div>
-            <p className="mt-0.5 text-xs text-[var(--muted)]">
+            <p className="mt-1 text-xs leading-relaxed text-[var(--muted)]">
               最多保留最近 {MAX_LOG_LINES} 条记录，默认先展示最新 {DEFAULT_RENDER_LIMIT} 条保持流畅；复制和导出时会自动隐藏隐私信息。
             </p>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--line)]/50 pt-2.5">
           <button
             type="button"
             disabled={copyingAiDiag}

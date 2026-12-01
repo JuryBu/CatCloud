@@ -2715,6 +2715,28 @@ pub async fn run_upload_probe_with_config(
     }
 }
 
+/// Build a deterministic high-entropy payload so upload throughput tests are never inflated
+/// by transparent compression or trivial buffer folding along the proxy path.
+fn generate_incompressible_upload_payload(payload_bytes: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; payload_bytes];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ (payload_bytes as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mut chunks = buf.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    let rem = chunks.into_remainder();
+    if !rem.is_empty() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        rem.copy_from_slice(&state.to_le_bytes()[..rem.len()]);
+    }
+    buf
+}
+
 async fn execute_upload_transfer(
     client: &reqwest::Client,
     method: Method,
@@ -2723,7 +2745,7 @@ async fn execute_upload_transfer(
     expected_status: Option<u16>,
     timeout: Duration,
 ) -> CatResult<(f64, f64)> {
-    let payload = vec![b'C'; payload_bytes];
+    let payload = generate_incompressible_upload_payload(payload_bytes);
     let started = Instant::now();
     let resp = client
         .request(method, url)
@@ -4400,5 +4422,17 @@ mod tests {
             );
         }
         assert_ne!(ip_sig.ip_risk_level, "proxy_risk");
+    }
+
+    #[test]
+    fn incompressible_upload_payload_has_exact_length_and_high_byte_diversity() {
+        let p = generate_incompressible_upload_payload(16 * 1024 + 5);
+        assert_eq!(p.len(), 16 * 1024 + 5);
+        let unique: std::collections::HashSet<u8> = p.iter().copied().collect();
+        assert!(
+            unique.len() >= 240,
+            "upload payload should cover nearly all byte values, got {}",
+            unique.len()
+        );
     }
 }

@@ -40,6 +40,39 @@ pub struct SubscriptionNodesUpdateResult {
     pub id_remap: HashMap<String, String>,
 }
 
+/// Strategy for reconciling subscription traffic quota and expiry metadata when merging two
+/// subscription groups (`source` into `target`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeTrafficPolicy {
+    /// Preserve the target subscription's existing traffic usage, total quota, and expiry date.
+    #[default]
+    KeepTarget,
+    /// Adopt the source subscription's traffic usage, total quota, and expiry date onto the target.
+    KeepSource,
+    /// Sum both subscriptions' traffic usage and total quota, picking the earlier expiry date.
+    SumTraffic,
+    /// Clear traffic usage, total quota, and expiry date on the merged subscription.
+    Clear,
+}
+
+impl MergeTrafficPolicy {
+    pub fn parse_opt(raw: Option<&str>) -> CatResult<Self> {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::KeepTarget);
+        };
+        match trimmed.to_ascii_lowercase().as_str() {
+            "keep_target" => Ok(Self::KeepTarget),
+            "keep_source" => Ok(Self::KeepSource),
+            "sum_traffic" => Ok(Self::SumTraffic),
+            "clear" => Ok(Self::Clear),
+            other => Err(CatError::Validation(format!(
+                "无效的合并流量统计策略：{other}（支持 keep_target / keep_source / sum_traffic / clear）"
+            ))),
+        }
+    }
+}
+
 /// Summary returned by `Storage::merge_subscriptions`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MergeSubscriptionsResult {
@@ -725,6 +758,25 @@ impl Storage {
         deduplicate: bool,
         convert_target_to_migrated: bool,
     ) -> CatResult<MergeSubscriptionsResult> {
+        self.merge_subscriptions_with_policy(
+            source_sub_id,
+            target_sub_id,
+            new_target_name,
+            deduplicate,
+            convert_target_to_migrated,
+            MergeTrafficPolicy::KeepTarget,
+        )
+    }
+
+    pub fn merge_subscriptions_with_policy(
+        &self,
+        source_sub_id: &str,
+        target_sub_id: &str,
+        new_target_name: Option<&str>,
+        deduplicate: bool,
+        convert_target_to_migrated: bool,
+        traffic_policy: MergeTrafficPolicy,
+    ) -> CatResult<MergeSubscriptionsResult> {
         let src_id = source_sub_id.trim();
         let tgt_id = target_sub_id.trim();
         if src_id.is_empty() || tgt_id.is_empty() {
@@ -746,13 +798,26 @@ impl Storage {
 
         let tx = self.conn.unchecked_transaction()?;
 
-        // Step 1: Verify both subscriptions exist.
-        if !subscription_exists_in_tx(&tx, src_id)? {
-            return Err(CatError::NotFound(format!("未找到源订阅：{src_id}")));
-        }
-        if !subscription_exists_in_tx(&tx, tgt_id)? {
-            return Err(CatError::NotFound(format!("未找到目标订阅：{tgt_id}")));
-        }
+        // Step 1: Verify both subscriptions exist and snapshot their traffic/expiry metadata
+        // before deleting the source subscription.
+        let load_meta = |id: &str| -> CatResult<Option<(u64, u64, Option<String>)>> {
+            tx.query_row(
+                "SELECT traffic_used, traffic_total, expires_at FROM subscriptions WHERE id = ?1",
+                params![id],
+                |r| {
+                    let used: i64 = r.get(0)?;
+                    let total: i64 = r.get(1)?;
+                    let exp: Option<String> = r.get(2)?;
+                    Ok((used.max(0) as u64, total.max(0) as u64, exp))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        };
+        let (src_used, src_total, src_expires) = load_meta(src_id)?
+            .ok_or_else(|| CatError::NotFound(format!("未找到源订阅：{src_id}")))?;
+        let (tgt_used, tgt_total, tgt_expires) = load_meta(tgt_id)?
+            .ok_or_else(|| CatError::NotFound(format!("未找到目标订阅：{tgt_id}")))?;
 
         // Step 2: Load nodes and compute physical fingerprints for deduplication.
         let target_nodes = load_nodes_for_subscription_in_tx(&tx, tgt_id)?;
@@ -835,6 +900,53 @@ impl Storage {
                 ",
                 params![tgt_id, SubscriptionKind::Migrated.as_str()],
             )?;
+        }
+
+        // Step 5b: Reconcile traffic statistics and expiry date according to user-selected policy.
+        match traffic_policy {
+            MergeTrafficPolicy::KeepTarget => {}
+            MergeTrafficPolicy::KeepSource => {
+                tx.execute(
+                    "
+                    UPDATE subscriptions
+                    SET traffic_used = ?2,
+                        traffic_total = ?3,
+                        expires_at = ?4,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                    WHERE id = ?1
+                    ",
+                    params![tgt_id, src_used as i64, src_total as i64, src_expires],
+                )?;
+            }
+            MergeTrafficPolicy::SumTraffic => {
+                let merged_used = tgt_used.saturating_add(src_used);
+                let merged_total = tgt_total.saturating_add(src_total);
+                let merged_expires = pick_earlier_expiry(tgt_expires.as_deref(), src_expires.as_deref());
+                tx.execute(
+                    "
+                    UPDATE subscriptions
+                    SET traffic_used = ?2,
+                        traffic_total = ?3,
+                        expires_at = ?4,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                    WHERE id = ?1
+                    ",
+                    params![tgt_id, merged_used as i64, merged_total as i64, merged_expires],
+                )?;
+            }
+            MergeTrafficPolicy::Clear => {
+                tx.execute(
+                    "
+                    UPDATE subscriptions
+                    SET traffic_used = 0,
+                        traffic_total = 0,
+                        expires_at = NULL,
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                    WHERE id = ?1
+                    ",
+                    params![tgt_id],
+                )?;
+            }
         }
 
         // Step 6: Delete now-empty source subscription (zero unintended cascade deletes).
@@ -2366,12 +2478,56 @@ fn seed_builtin_probes_in_tx(tx: &Transaction<'_>) -> CatResult<usize> {
                         ],
                     )?;
                 }
+                // Upgrade legacy default `builtin_upload` from 512 KiB to 2 MiB so stage-2 sustained
+                // upload benchmarking runs cleanly (bypassing short-burst token buckets) without
+                // overwriting user-customized upload URLs or custom payload sizes.
+                "builtin_upload" => {
+                    if let Some(target_bytes) = def.payload_bytes {
+                        tx.execute(
+                            "
+                            UPDATE probe_definitions
+                            SET payload_bytes = ?2
+                            WHERE id = ?1
+                              AND builtin = 1
+                              AND target_url = ?3
+                              AND payload_bytes = 524288
+                            ",
+                            params![def.id, target_bytes as i64, def.target_url],
+                        )?;
+                    }
+                }
                 _ => {}
             }
         }
         inserted += changed;
     }
     Ok(inserted)
+}
+
+fn pick_earlier_expiry(a: Option<&str>, b: Option<&str>) -> Option<String> {
+    fn clean(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|s| !s.is_empty())
+    }
+    match (clean(a), clean(b)) {
+        (None, None) => None,
+        (Some(x), None) => Some(x.to_string()),
+        (None, Some(y)) => Some(y.to_string()),
+        (Some(x), Some(y)) => {
+            match (
+                chrono::DateTime::parse_from_rfc3339(x),
+                chrono::DateTime::parse_from_rfc3339(y),
+            ) {
+                (Ok(dx), Ok(dy)) => {
+                    if dx <= dy {
+                        Some(x.to_string())
+                    } else {
+                        Some(y.to_string())
+                    }
+                }
+                _ => Some(if x <= y { x } else { y }.to_string()),
+            }
+        }
+    }
 }
 
 /// Normalize parseable RFC 3339 timestamps into fixed-width UTC microsecond strings
@@ -5681,5 +5837,118 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_builtin_probes_upgrades_legacy_512k_upload_without_touching_custom() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        storage.seed_builtin_probes().unwrap();
+        let initial = storage.get_probe_definition("builtin_upload").unwrap().unwrap();
+        assert_eq!(initial.payload_bytes, Some(2 * 1024 * 1024));
+
+        // Simulate legacy 512 KiB default row -> must upgrade cleanly to 2 MiB.
+        storage
+            .conn
+            .execute(
+                "UPDATE probe_definitions SET payload_bytes = 524288 WHERE id = 'builtin_upload'",
+                [],
+            )
+            .unwrap();
+        storage.seed_builtin_probes().unwrap();
+        let upgraded = storage.get_probe_definition("builtin_upload").unwrap().unwrap();
+        assert_eq!(upgraded.payload_bytes, Some(2 * 1024 * 1024));
+
+        // User-customized payload size (e.g. 1 MiB) must NOT be clobbered.
+        storage
+            .conn
+            .execute(
+                "UPDATE probe_definitions SET payload_bytes = 1048576 WHERE id = 'builtin_upload'",
+                [],
+            )
+            .unwrap();
+        storage.seed_builtin_probes().unwrap();
+        let custom = storage.get_probe_definition("builtin_upload").unwrap().unwrap();
+        assert_eq!(custom.payload_bytes, Some(1024 * 1024));
+    }
+
+    #[test]
+    fn merge_subscriptions_with_policy_reconciles_traffic_and_expiry() {
+        let storage = Storage::open_in_memory().unwrap();
+        let make_sub = |id: &str, name: &str, used: u64, total: u64, exp: Option<&str>| {
+            SubscriptionRecord {
+                id: id.to_string(),
+                name: name.to_string(),
+                kind: SubscriptionKind::Url,
+                url_or_cmd: format!("https://example.invalid/{id}"),
+                refresh_interval_sec: 3600,
+                traffic_used_bytes: used,
+                traffic_total_bytes: total,
+                expires_at: exp.map(str::to_string),
+                etag: None,
+                last_ok_at: None,
+                last_error: None,
+                enabled: true,
+            }
+        };
+
+        // 1. KeepSource transfers source quota onto target without traffic.
+        storage
+            .upsert_subscription(&make_sub("s1", "Tag", 60, 250, Some("2027-02-22T00:00:00Z")))
+            .unwrap();
+        storage
+            .upsert_subscription(&make_sub("t1", "Luoyun", 0, 0, None))
+            .unwrap();
+        storage
+            .merge_subscriptions_with_policy(
+                "s1",
+                "t1",
+                None,
+                true,
+                false,
+                MergeTrafficPolicy::KeepSource,
+            )
+            .unwrap();
+        let t1 = storage.get_subscription("t1").unwrap().unwrap();
+        assert_eq!(t1.traffic_used_bytes, 60);
+        assert_eq!(t1.traffic_total_bytes, 250);
+        assert_eq!(t1.expires_at.as_deref(), Some("2027-02-22T00:00:00Z"));
+
+        // 2. SumTraffic sums quota and picks the earlier expiry date.
+        storage
+            .upsert_subscription(&make_sub("s2", "Shark", 20, 200, Some("2026-12-12T00:00:00Z")))
+            .unwrap();
+        storage
+            .merge_subscriptions_with_policy(
+                "s2",
+                "t1",
+                None,
+                true,
+                false,
+                MergeTrafficPolicy::SumTraffic,
+            )
+            .unwrap();
+        let t1_sum = storage.get_subscription("t1").unwrap().unwrap();
+        assert_eq!(t1_sum.traffic_used_bytes, 80);
+        assert_eq!(t1_sum.traffic_total_bytes, 450);
+        assert_eq!(t1_sum.expires_at.as_deref(), Some("2026-12-12T00:00:00Z"));
+
+        // 3. Clear resets traffic and expiry.
+        storage
+            .upsert_subscription(&make_sub("s3", "Extra", 10, 50, None))
+            .unwrap();
+        storage
+            .merge_subscriptions_with_policy(
+                "s3",
+                "t1",
+                None,
+                true,
+                false,
+                MergeTrafficPolicy::Clear,
+            )
+            .unwrap();
+        let t1_cleared = storage.get_subscription("t1").unwrap().unwrap();
+        assert_eq!(t1_cleared.traffic_used_bytes, 0);
+        assert_eq!(t1_cleared.traffic_total_bytes, 0);
+        assert_eq!(t1_cleared.expires_at, None);
     }
 }

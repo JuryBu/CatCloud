@@ -17,6 +17,7 @@ import {
   resolveNodeDisplayLatency,
 } from "../../utils/latencyDisplay";
 import { getRegionLabel, resolveNodeRegionCode } from "../../utils/regions";
+import { resolveNodePreAccelDisposition } from "../../utils/preaccelStatus";
 
 export function formatLatencyTone(ms: number): string {
   if (ms <= 140) return "var(--green)";
@@ -105,6 +106,9 @@ export interface GroupNodeCardProps {
   isSelecting: boolean;
   isProbeEngineBusy: boolean;
   benchmarkRunning: boolean;
+  preaccelEnabled?: boolean;
+  skip443Native?: boolean;
+  hasEnabledRelay?: boolean;
   dict: ReturnType<typeof useUiDict>;
   onToggleMembership: (node: ProxyNode) => void;
   onProbeSingleNode: (node: ProxyNode) => void;
@@ -124,6 +128,9 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   isSelecting,
   isProbeEngineBusy,
   benchmarkRunning,
+  preaccelEnabled = false,
+  skip443Native = true,
+  hasEnabledRelay = false,
   dict,
   onToggleMembership,
   onProbeSingleNode,
@@ -136,6 +143,13 @@ export const GroupNodeCard = memo(function GroupNodeCard({
     [node, snap, hardGates]
   );
   const aiDots = useMemo(() => extractCardAiDots(snap), [snap]);
+  const preaccelDisp = useMemo(
+    () =>
+      preaccelEnabled && hasEnabledRelay
+        ? resolveNodePreAccelDisposition(node, true, skip443Native, true)
+        : null,
+    [node, preaccelEnabled, skip443Native, hasEnabledRelay]
+  );
   const regionCode = resolveNodeRegionCode(node);
   const isHighMult = node.multiplier > 1.05;
   const isLowMult = node.multiplier < 0.95;
@@ -239,6 +253,21 @@ export const GroupNodeCard = memo(function GroupNodeCard({
             title={formatGoogleRegionTooltip(snap, regionCode)}
           >
             地区有偏差
+          </span>
+        )}
+
+        {preaccelDisp && preaccelDisp.shortTag && (
+          <span
+            title={preaccelDisp.detailText}
+            className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+              preaccelDisp.kind === "active_relayed"
+                ? "bg-[var(--green-soft)] text-[var(--green)]"
+                : preaccelDisp.kind === "skipped_udp_only" && !node.is_443_native
+                  ? "bg-[var(--amber-soft)] text-[var(--amber)]"
+                  : "bg-[var(--bg-elevated)] text-[var(--muted)]"
+            }`}
+          >
+            {preaccelDisp.shortTag}
           </span>
         )}
 

@@ -27,6 +27,8 @@ import { appActions, appStore, useAppSelector } from "../store/appStore";
 import {
   DeleteSubscriptionModal,
   MergeSubscriptionsModal,
+  type MergeTrafficPolicy,
+  resolveDefaultMergeTrafficPolicy,
 } from "./nodes-subs/SubModals";
 import { SubscriptionCardsSection } from "./nodes-subs/SubscriptionCardsSection";
 import {
@@ -127,6 +129,8 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
   const [mergeTargetSubId, setMergeTargetSubId] = useState<string>("");
   const [mergeNewName, setMergeNewName] = useState<string>("");
   const [mergeDedup, setMergeDedup] = useState<boolean>(true);
+  const [mergeTrafficPolicy, setMergeTrafficPolicy] =
+    useState<MergeTrafficPolicy>("keep_target");
   const [mergingSubs, setMergingSubs] = useState<boolean>(false);
   const [mergeError, setMergeError] = useState<string | null>(null);
 
@@ -169,6 +173,7 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
     setMergeTargetSubId(target.id);
     setMergeNewName(target.name);
     setMergeDedup(true);
+    setMergeTrafficPolicy(resolveDefaultMergeTrafficPolicy(source, target));
     setMergeError(null);
     setMergeModalOpen(true);
   }, []);
@@ -701,6 +706,7 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
         targetSubId: mergeTargetSubId,
         newTargetName: mergeNewName.trim() || targetSub?.name || null,
         deduplicate: mergeDedup,
+        trafficPolicy: mergeTrafficPolicy,
       });
       await appActions.refreshAllData();
       setMergeModalOpen(false);
@@ -924,13 +930,18 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
     (nextSource: string) => {
       setMergeSourceSubId(nextSource);
       setMergeError(null);
+      let effectiveTargetId = mergeTargetSubId;
       if (nextSource === mergeTargetSubId) {
         const altTarget = subscriptions.find((s) => s.id !== nextSource);
         if (altTarget) {
+          effectiveTargetId = altTarget.id;
           setMergeTargetSubId(altTarget.id);
           setMergeNewName(altTarget.name);
         }
       }
+      const nextSrcObj = subscriptions.find((s) => s.id === nextSource);
+      const nextTgtObj = subscriptions.find((s) => s.id === effectiveTargetId);
+      setMergeTrafficPolicy(resolveDefaultMergeTrafficPolicy(nextSrcObj, nextTgtObj));
     },
     [mergeTargetSubId, subscriptions]
   );
@@ -941,10 +952,16 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
       setMergeError(null);
       const found = subscriptions.find((s) => s.id === nextTarget);
       if (found) setMergeNewName(found.name);
+      let effectiveSourceId = mergeSourceSubId;
       if (nextTarget === mergeSourceSubId) {
         const altSource = subscriptions.find((s) => s.id !== nextTarget);
-        if (altSource) setMergeSourceSubId(altSource.id);
+        if (altSource) {
+          effectiveSourceId = altSource.id;
+          setMergeSourceSubId(altSource.id);
+        }
       }
+      const nextSrcObj = subscriptions.find((s) => s.id === effectiveSourceId);
+      setMergeTrafficPolicy(resolveDefaultMergeTrafficPolicy(nextSrcObj, found));
     },
     [mergeSourceSubId, subscriptions]
   );
@@ -1510,12 +1527,14 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
         targetSubId={mergeTargetSubId}
         newName={mergeNewName}
         dedup={mergeDedup}
+        trafficPolicy={mergeTrafficPolicy}
         busy={mergingSubs}
         error={mergeError}
         onChangeSource={handleChangeMergeSource}
         onChangeTarget={handleChangeMergeTarget}
         onChangeNewName={setMergeNewName}
         onChangeDedup={setMergeDedup}
+        onChangeTrafficPolicy={setMergeTrafficPolicy}
         onClose={closeMergeModal}
         onConfirm={handleConfirmMergeSubs}
       />

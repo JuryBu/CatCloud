@@ -82,7 +82,10 @@ import {
   resolveNodeDisplayLatency,
 } from "../utils/latencyDisplay";
 import { resolvePlatformOs } from "../utils/platform";
-import { resolvePreAccelSummary } from "../utils/preaccelStatus";
+import {
+  resolveNodePreAccelDisposition,
+  resolvePreAccelSummary,
+} from "../utils/preaccelStatus";
 import {
   isWinServiceModeSupported,
   resolveTunNeedsAuthLabel,
@@ -1050,6 +1053,38 @@ export function HomePage() {
     hasEnabledRelay,
     uiLang
   );
+  const activeNodePreAccelDisp = useMemo(
+    () =>
+      resolveNodePreAccelDisposition(
+        activeNodeRecord,
+        preaccelSummary.enabled,
+        config.preaccel.skip_443_native,
+        hasEnabledRelay
+      ),
+    [
+      activeNodeRecord,
+      preaccelSummary.enabled,
+      config.preaccel.skip_443_native,
+      hasEnabledRelay,
+    ]
+  );
+  const useActiveNodePreAccelPill =
+    preaccelSummary.proxyActive &&
+    preaccelSummary.enabled &&
+    hasEnabledRelay &&
+    Boolean(activeNodeRecord) &&
+    activeNodePreAccelDisp.kind !== "disabled";
+  const heroPreAccelTone = useActiveNodePreAccelPill
+    ? activeNodePreAccelDisp.tone
+    : preaccelSummary.tone;
+  const heroPreAccelBadgeText = useActiveNodePreAccelPill
+    ? activeNodePreAccelDisp.badgeText
+    : preaccelSummary.subBadgeText && preaccelSummary.proxyActive
+      ? `${preaccelSummary.badgeText} · ${preaccelSummary.subBadgeText}`
+      : preaccelSummary.badgeText;
+  const heroPreAccelDetailText = useActiveNodePreAccelPill
+    ? activeNodePreAccelDisp.detailText
+    : preaccelSummary.detailText;
   const isProxyEnabled = preaccelSummary.proxyActive;
   const preaccelNeedsElevation =
     preaccelSummary.enabled &&
@@ -2153,36 +2188,33 @@ export function HomePage() {
                           : "自动优选"}
                     </span>
 
-                    {/* Domestic Pre-Acceleration Status Tag */}
+                    {/* Domestic Pre-Acceleration Status Tag (node-aware when proxy is active) */}
                     {(preaccelSummary.enabled || preaccelSummary.realWinDivertActive) && (
                       <button
                         type="button"
                         onClick={() => appActions.setNav("preaccel")}
                         className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[11px] font-semibold transition-opacity hover:opacity-90 ${
-                          preaccelSummary.tone === "green"
+                          heroPreAccelTone === "green"
                             ? "border-[var(--green)]/50 bg-[var(--green-soft)]"
-                            : preaccelSummary.tone === "accent"
+                            : heroPreAccelTone === "accent"
                               ? "border-[var(--accent)]/55 bg-[var(--accent-soft)] text-[var(--accent)]"
-                              : "border-[var(--amber)]/55 bg-[var(--amber-soft)] text-[var(--amber)]"
+                              : heroPreAccelTone === "muted"
+                                ? "border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--muted)]"
+                                : "border-[var(--amber)]/55 bg-[var(--amber-soft)] text-[var(--amber)]"
                         }`}
                         style={
-                          preaccelSummary.tone === "green"
+                          heroPreAccelTone === "green"
                             ? { color: "color-mix(in srgb, var(--green) 78%, var(--text))" }
                             : undefined
                         }
-                        title={`${preaccelSummary.detailText} · 点击前往国内提速页查看`}
+                        title={`${heroPreAccelDetailText} · 点击前往国内提速页查看`}
                       >
-                        {preaccelSummary.verifyState === "probing" ? (
+                        {preaccelSummary.verifyState === "probing" && !useActiveNodePreAccelPill ? (
                           <RefreshCw className="h-3 w-3 shrink-0 animate-spin" />
                         ) : (
                           <Zap className="h-3 w-3 shrink-0" />
                         )}
-                        <span>
-                          {preaccelSummary.badgeText}
-                          {preaccelSummary.subBadgeText && preaccelSummary.proxyActive
-                            ? ` · ${preaccelSummary.subBadgeText}`
-                            : ""}
-                        </span>
+                        <span>{heroPreAccelBadgeText}</span>
                       </button>
                     )}
 

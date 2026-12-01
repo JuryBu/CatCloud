@@ -1,19 +1,24 @@
 import {
   AlertTriangle,
   ArrowUpDown,
+  CheckCircle2,
   ChevronDown,
   Filter,
+  Globe,
   Plus,
+  Replace,
   RotateCcw,
   Search,
   ShieldCheck,
   Sparkles,
   X,
+  Zap,
 } from "lucide-react";
 import { AppSelect } from "../../components/AppSelect";
 import { ContinentRegionFilter } from "../../components/ContinentRegionFilter";
 import { formatI18nTemplate, type useUiDict } from "../../i18n";
 import type { ContinentId, buildContinentRegionStats } from "../../utils/regions";
+import type { AiFilterTier, PreAccelNodeFilter } from "./nodeMetricFilter";
 
 type ContinentRegionStats = ReturnType<typeof buildContinentRegionStats>;
 
@@ -30,8 +35,18 @@ export interface GroupFilterBarProps {
   effectiveMemberCount: number;
   filterGoogleClean: boolean;
   setFilterGoogleClean: (updater: (v: boolean) => boolean) => void;
-  filterAiReady: boolean;
-  setFilterAiReady: (updater: (v: boolean) => boolean) => void;
+  filterNoRegionMismatch: boolean;
+  setFilterNoRegionMismatch: (updater: (v: boolean) => boolean) => void;
+  filterAiTier: AiFilterTier;
+  setFilterAiTier: (v: AiFilterTier) => void;
+  filterPreaccel: PreAccelNodeFilter;
+  setFilterPreaccel: (v: PreAccelNodeFilter) => void;
+  minUpInput: string;
+  setMinUpInput: (v: string) => void;
+  minDownInput: string;
+  setMinDownInput: (v: string) => void;
+  maxLatencyInput: string;
+  setMaxLatencyInput: (v: string) => void;
   moreFiltersOpen: boolean;
   setMoreFiltersOpen: (updater: (v: boolean) => boolean) => void;
   moreFilterActiveCount: number;
@@ -50,6 +65,8 @@ export interface GroupFilterBarProps {
   setSortMode: (v: NodeSortMode) => void;
   unjoinedInFilterCount: number;
   onAddFilteredToGroup: () => void;
+  confirmReplaceWithFiltered: boolean;
+  onReplaceWithFiltered: () => void;
   confirmClearMembers: boolean;
   hasProtectedActiveMember: boolean;
   onClearGroupMembers: () => void;
@@ -69,8 +86,18 @@ export function GroupFilterBar({
   effectiveMemberCount,
   filterGoogleClean,
   setFilterGoogleClean,
-  filterAiReady,
-  setFilterAiReady,
+  filterNoRegionMismatch,
+  setFilterNoRegionMismatch,
+  filterAiTier,
+  setFilterAiTier,
+  filterPreaccel,
+  setFilterPreaccel,
+  minUpInput,
+  setMinUpInput,
+  minDownInput,
+  setMinDownInput,
+  maxLatencyInput,
+  setMaxLatencyInput,
   moreFiltersOpen,
   setMoreFiltersOpen,
   moreFilterActiveCount,
@@ -89,6 +116,8 @@ export function GroupFilterBar({
   setSortMode,
   unjoinedInFilterCount,
   onAddFilteredToGroup,
+  confirmReplaceWithFiltered,
+  onReplaceWithFiltered,
   confirmClearMembers,
   hasProtectedActiveMember,
   onClearGroupMembers,
@@ -99,8 +128,12 @@ export function GroupFilterBar({
   totalNodePages,
   dict,
 }: GroupFilterBarProps) {
+  const isAll4Clean = filterAiTier === "all4_clean";
+  const isAnyAi = filterAiTier === "any_ai";
+
   return (
     <div className="cc-card cc-glass space-y-2.5 rounded-2xl px-4 py-3">
+      {/* Row 1: Search + View Mode + Quick One-Click Quality Presets + More Filters */}
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative min-w-[160px] flex-1">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
@@ -165,11 +198,41 @@ export function GroupFilterBar({
 
         <button
           type="button"
-          aria-pressed={filterAiReady}
-          onClick={() => setFilterAiReady((v) => !v)}
-          title="仅看已测出支持 ChatGPT / Gemini / Claude / Windsurf 任一 AI 的节点"
+          aria-pressed={filterNoRegionMismatch}
+          onClick={() => setFilterNoRegionMismatch((v) => !v)}
+          title="仅看谷歌正常且不同站点出口地区无偏差的节点"
           className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-            filterAiReady
+            filterNoRegionMismatch
+              ? "border-[var(--green)]/60 bg-[var(--green-soft)] text-[var(--green)]"
+              : "border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--green)]/50 hover:text-[var(--text)]"
+          }`}
+        >
+          <Globe className="h-3.5 w-3.5 shrink-0" />
+          <span>无地区偏移</span>
+        </button>
+
+        <button
+          type="button"
+          aria-pressed={isAll4Clean}
+          onClick={() => setFilterAiTier(isAll4Clean ? "any" : "all4_clean")}
+          title="仅看 Gemini / ChatGPT / Claude / Windsurf 四家全部纯净全绿（无风控、无机房）的住宅家宽节点"
+          className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            isAll4Clean
+              ? "border-[var(--green)]/65 bg-[var(--green-soft)] text-[var(--green)]"
+              : "border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--green)]/50 hover:text-[var(--text)]"
+          }`}
+        >
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+          <span>四家全绿</span>
+        </button>
+
+        <button
+          type="button"
+          aria-pressed={isAnyAi}
+          onClick={() => setFilterAiTier(isAnyAi ? "any" : "any_ai")}
+          title="仅看已测出支持 ChatGPT / Gemini / Claude / Windsurf 任一 AI 的节点（含机房可用）"
+          className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            isAnyAi
               ? "border-[var(--accent)]/60 bg-[var(--accent-soft)] text-[var(--accent)]"
               : "border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--accent)]/50 hover:text-[var(--text)]"
           }`}
@@ -218,8 +281,9 @@ export function GroupFilterBar({
         )}
       </div>
 
+      {/* Collapsible Advanced Filters: Source / Region / Sort + Pro Metric Thresholds */}
       {moreFiltersOpen && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)]/60 pt-2.5">
+        <div className="space-y-2.5 border-t border-[var(--line)]/60 pt-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex shrink-0 items-center gap-1.5">
               <Filter className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
@@ -273,35 +337,89 @@ export function GroupFilterBar({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            {viewMode === "all" && unjoinedInFilterCount > 0 && (
-              <button
-                type="button"
-                onClick={onAddFilteredToGroup}
-                className="inline-flex items-center gap-1 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-1.5 text-xs font-medium text-[var(--accent)] transition-opacity hover:opacity-85"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>当前筛选全加入 ({unjoinedInFilterCount})</span>
-              </button>
-            )}
+          {/* Pro metric thresholds row: AI tier, preaccel mode, min upload/download, max latency */}
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--line)]/70 bg-[var(--bg-elevated)]/55 px-3 py-2">
+            <div className="inline-flex shrink-0 items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+              <AppSelect
+                aria-label="按 AI 纯净度筛选"
+                size="sm"
+                value={filterAiTier}
+                onChange={(v) => setFilterAiTier(v as AiFilterTier)}
+                options={[
+                  { value: "any", label: "AI 解锁：不限" },
+                  { value: "any_ai", label: "AI 解锁：任一可用" },
+                  { value: "all4_unlocked", label: "AI 解锁：四家全通（含机房）" },
+                  { value: "all4_clean", label: "AI 解锁：四家全绿（纯净家宽）" },
+                ]}
+                className="w-[198px]"
+              />
+            </div>
 
-            {effectiveMemberCount > 0 && (
-              <button
-                type="button"
-                onClick={onClearGroupMembers}
-                className={`rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  confirmClearMembers
-                    ? "border-[var(--red)] bg-[var(--red-soft)] text-[var(--red)]"
-                    : "border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--red)]/50 hover:text-[var(--red)]"
-                }`}
-              >
-                {confirmClearMembers
-                  ? hasProtectedActiveMember
-                    ? dict.groups.confirmBelowHint
-                    : "再点一次确认清空"
-                  : "清空本组"}
-              </button>
-            )}
+            <div className="inline-flex shrink-0 items-center gap-1.5">
+              <Zap className="h-3.5 w-3.5 shrink-0 text-[var(--green)]" />
+              <AppSelect
+                aria-label="按国内提速状态筛选"
+                size="sm"
+                value={filterPreaccel}
+                onChange={(v) => setFilterPreaccel(v as PreAccelNodeFilter)}
+                options={[
+                  { value: "any", label: "国内提速：不限" },
+                  { value: "relayed_only", label: "仅已走 443 提速" },
+                  { value: "relayed_or_443", label: "已提速或原生 443" },
+                  { value: "exclude_bare_udp", label: "排除裸连非 443 UDP" },
+                ]}
+                className="w-[164px]"
+              />
+            </div>
+
+            <label className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+              <span className="whitespace-nowrap">上传 ≥</span>
+              <input
+                type="number"
+                min={0}
+                step={1}
+                inputMode="decimal"
+                value={minUpInput}
+                onChange={(e) => setMinUpInput(e.target.value)}
+                placeholder="不限"
+                aria-label="最低上传速率（Mbps）"
+                className="cc-mono h-7 w-16 rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              />
+              <span className="text-[10px] text-[var(--muted)]">Mbps</span>
+            </label>
+
+            <label className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+              <span className="whitespace-nowrap">下载 ≥</span>
+              <input
+                type="number"
+                min={0}
+                step={1}
+                inputMode="decimal"
+                value={minDownInput}
+                onChange={(e) => setMinDownInput(e.target.value)}
+                placeholder="不限"
+                aria-label="最低下载速率（Mbps）"
+                className="cc-mono h-7 w-16 rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              />
+              <span className="text-[10px] text-[var(--muted)]">Mbps</span>
+            </label>
+
+            <label className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+              <span className="whitespace-nowrap">延迟 ≤</span>
+              <input
+                type="number"
+                min={0}
+                step={10}
+                inputMode="numeric"
+                value={maxLatencyInput}
+                onChange={(e) => setMaxLatencyInput(e.target.value)}
+                placeholder="不限"
+                aria-label="最大延迟（ms）"
+                className="cc-mono h-7 w-16 rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              />
+              <span className="text-[10px] text-[var(--muted)]">ms</span>
+            </label>
           </div>
         </div>
       )}
@@ -334,6 +452,7 @@ export function GroupFilterBar({
         </div>
       )}
 
+      {/* Bottom Legend + Always-Visible One-Click Batch Actions */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
         <div className="flex flex-wrap items-center gap-3">
           <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
@@ -352,6 +471,58 @@ export function GroupFilterBar({
             · 匹配 {filteredCount} 个
             {totalNodePages > 1 ? `（第 ${safeNodePage}/${totalNodePages} 页）` : ""}
           </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {viewMode === "all" && unjoinedInFilterCount > 0 && (
+            <button
+              type="button"
+              onClick={onAddFilteredToGroup}
+              className="inline-flex items-center gap-1 whitespace-nowrap rounded-xl bg-[var(--accent)] px-2.5 py-1 text-xs font-semibold text-[var(--accent-ink)] shadow-xs transition-opacity hover:opacity-90"
+              title="将当前筛选匹配且尚未入组的节点一键全部加入本组"
+            >
+              <Plus className="h-3.5 w-3.5 shrink-0" />
+              <span>一键全加入本组 (+{unjoinedInFilterCount})</span>
+            </button>
+          )}
+
+          {hasAnyActiveFilter && filteredCount > 0 && (
+            <button
+              type="button"
+              onClick={onReplaceWithFiltered}
+              className={`inline-flex items-center gap-1 whitespace-nowrap rounded-xl border px-2.5 py-1 text-xs font-medium transition-colors ${
+                confirmReplaceWithFiltered
+                  ? "border-[var(--amber)] bg-[var(--amber-soft)] text-[var(--amber)]"
+                  : "border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              }`}
+              title="用当前筛选出的节点直接替换本组成员（自动保留正在使用的节点防止断流）"
+            >
+              <Replace className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {confirmReplaceWithFiltered
+                  ? `再点确认仅留这 ${filteredCount} 个`
+                  : `仅留筛选结果 (${filteredCount})`}
+              </span>
+            </button>
+          )}
+
+          {effectiveMemberCount > 0 && (
+            <button
+              type="button"
+              onClick={onClearGroupMembers}
+              className={`whitespace-nowrap rounded-xl border px-2.5 py-1 text-xs font-medium transition-colors ${
+                confirmClearMembers
+                  ? "border-[var(--red)] bg-[var(--red-soft)] text-[var(--red)]"
+                  : "border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--red)]/50 hover:text-[var(--red)]"
+              }`}
+            >
+              {confirmClearMembers
+                ? hasProtectedActiveMember
+                  ? dict.groups.confirmBelowHint
+                  : "再点一次确认清空"
+                : "清空本组"}
+            </button>
+          )}
         </div>
       </div>
     </div>
