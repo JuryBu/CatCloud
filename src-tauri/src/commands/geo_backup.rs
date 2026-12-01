@@ -64,7 +64,7 @@ fn inspect_geodata_file(runtime_dir: &std::path::Path, candidates: &[&str]) -> s
 
 pub(in crate::commands) fn collect_geodata_status(runtime_dir: &std::path::Path) -> serde_json::Value {
     serde_json::json!({
-        "country_mmdb": inspect_geodata_file(runtime_dir, &["Country.mmdb", "country.mmdb"]),
+        "country_mmdb": inspect_geodata_file(runtime_dir, &["Country.mmdb", "country.mmdb", "geoip.metadb"]),
         "geoip_dat": inspect_geodata_file(runtime_dir, &["geoip.dat", "GeoIP.dat"]),
         "geosite_dat": inspect_geodata_file(runtime_dir, &["geosite.dat", "GeoSite.dat"]),
         "asn_mmdb": inspect_geodata_file(runtime_dir, &["GeoLite2-ASN.mmdb", "geolite2-asn.mmdb", "asn.mmdb"]),

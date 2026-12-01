@@ -309,7 +309,13 @@ async fn dispatch_rpc_command(
                     started_at: snap.started_at,
                     ..HelperRpcResponse::default()
                 },
-                Err(err) => HelperRpcResponse::err(err.code, err.message),
+                Err(err) => {
+                    let mut resp = HelperRpcResponse::err(err.code, err.message);
+                    if let Some(tail) = err.stderr_tail.filter(|s| !s.trim().is_empty()) {
+                        resp.stderr_tail = Some(tail);
+                    }
+                    resp
+                }
             }
         }
         HelperRpcCommand::ReloadCore {
@@ -341,7 +347,13 @@ async fn dispatch_rpc_command(
                     started_at: snap.started_at,
                     ..HelperRpcResponse::default()
                 },
-                Err(err) => HelperRpcResponse::err(err.code, err.message),
+                Err(err) => {
+                    let mut resp = HelperRpcResponse::err(err.code, err.message);
+                    if let Some(tail) = err.stderr_tail.filter(|s| !s.trim().is_empty()) {
+                        resp.stderr_tail = Some(tail);
+                    }
+                    resp
+                }
             }
         }
         HelperRpcCommand::StopCore {

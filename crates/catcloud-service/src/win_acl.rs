@@ -154,6 +154,13 @@ impl SendHandle {
     pub fn is_valid(&self) -> bool {
         !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE
     }
+
+    /// Relinquish ownership and return the raw handle without closing it.
+    pub fn into_raw(mut self) -> HANDLE {
+        let h = self.0;
+        self.0 = std::ptr::null_mut();
+        h
+    }
 }
 
 impl Drop for SendHandle {

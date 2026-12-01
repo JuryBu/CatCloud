@@ -1305,10 +1305,15 @@ mod win_impl {
         };
 
         if !ping.ok {
-            let err_msg = ping
-                .error
-                .clone()
-                .unwrap_or_else(|| "helper service Ping returned ok=false".into());
+            let err_msg = match (
+                ping.code.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                ping.error.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                (Some(c), Some(e)) if !e.contains(c) => format!("[{c}] {e}"),
+                (_, Some(e)) => e.to_string(),
+                (Some(c), None) => format!("[{c}]"),
+                (None, None) => "helper service Ping returned ok=false".to_string(),
+            };
             let status = if ping
                 .code
                 .as_deref()
@@ -1549,11 +1554,15 @@ mod win_impl {
                     if parsed.ok && exit_code == 0 {
                         return Ok(true);
                     }
-                    let detail = parsed
-                        .error
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| parsed.code.filter(|s| !s.trim().is_empty()))
-                        .unwrap_or_else(|| format!("exit code {exit_code}"));
+                    let detail = match (
+                        parsed.code.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                        parsed.error.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    ) {
+                        (Some(c), Some(e)) if !e.contains(c) => format!("[{c}] {e}"),
+                        (_, Some(e)) => e.to_string(),
+                        (Some(c), None) => format!("[{c}]"),
+                        (None, None) => format!("exit code {exit_code}"),
+                    };
                     return Err(CatError::Process(format!(
                         "{action_label} failed: {detail}"
                     )));

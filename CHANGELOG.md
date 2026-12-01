@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.2.1] - 2026-12-01
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.2.1-windows-x64-setup.exe`（安装版）或 `CatCloud-0.2.1-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.2.1-windows-arm64-setup.exe` 或 `CatCloud-0.2.1-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.2.1-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.2.1-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 修复 Windows 后台提权服务 TUN 启动 502 超时与可诊断性（Issue #6）
+- **合并捕获 Mihomo `stdout + stderr` 与真实退出码**：`CatCloudHelperService` 与桌面直启模式均改为合并采集 `mihomo.exe` 的 `stdout` 与 `stderr`（Mihomo v1.19.34 默认日志及 `level=fatal` 输出至 `stdout`），进程意外早退时同步记录 Win32 退出码，不再出现空日志盲盒；同时严格隔离前置校验失败与热重载增量输出，避免混入上一次会话的陈旧日志。
+- **消除启动轮询 2 秒回环盲等与早退漏检**：后台服务控制面代理上游建连超时收紧至 `600ms` 并接入核心存活探针，核心早退时秒返 `HTTP 503`；启动就绪探测引入单次短超时、HTTP 401/403 立即早退、14 秒服务冷启宽限窗与每 `300ms` 活性复检，彻底消除旧版 6 秒仅探 3 次就误杀慢冷启核心的问题。
+- **补齐 `geoip.metadb` 同步与 UTF-8 BOM 兼容**：后台服务 GeoData 同步白名单、配置编译器与 GeoData 状态检测同步识别 `geoip.metadb`，避免无 `Country.mmdb` 时内核在冷启阶段同步联网下载阻塞控制面监听；YAML 安全净化器自动剥离前导 UTF-8 BOM，并在最小安全环境变量中补全系统 `System32\Wbem` 路径。
+- **完整透传结构化错误码并新增「虚拟网卡提权方式」回退切换**：后台服务启动、重载、热切交接与安装报错全链路保留 `[ERR:*]` 错误码与真实内核致命原因（不再误包装成 `-t` 配置校验失败）；设置页「常规与代理」新增「虚拟网卡提权方式」分段开关，支持在「后台提权服务（推荐）」与「传统管理员重启」间随时一键切换，无需卸载服务。
+
+### 修复总览页流量走势图窗口最小化还原后中间断空
+- **WebView2 还原三层自愈补拉**：在原有 `visibilitychange` 基础上补充 `window.focus` 兜底监听（含图表自身重绘恢复）、实时流量样本间隔超 5 秒自动节流补拉后端环形缓冲、以及隐藏期间托盘启核与跨会话校验，彻底解决最小化还原后曲线中间留白一段的问题。
+
 ## [0.2.0] - 2026-11-30
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

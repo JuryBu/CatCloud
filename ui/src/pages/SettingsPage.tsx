@@ -55,6 +55,7 @@ interface SettingsSessionDraftCache {
   draftDirty: boolean;
   extDirty: boolean;
   appendRulesDirty: boolean;
+  tunServiceModeDirty: boolean;
   coreBinaryPath: string;
   yamlPreview: string | null;
   yamlSha: string | null;
@@ -67,6 +68,7 @@ let settingsDraftCache: SettingsSessionDraftCache = {
   draftDirty: false,
   extDirty: false,
   appendRulesDirty: false,
+  tunServiceModeDirty: false,
   coreBinaryPath: "",
   yamlPreview: null,
   yamlSha: null,
@@ -80,6 +82,7 @@ function clearSettingsDirtyDraftCache(): void {
     draftDirty: false,
     extDirty: false,
     appendRulesDirty: false,
+    tunServiceModeDirty: false,
   };
 }
 
@@ -135,6 +138,9 @@ export function SettingsPage() {
         preaccel: structuredClone(storeConfig.preaccel),
         system_proxy_enabled: storeConfig.system_proxy_enabled,
         tun_enabled: storeConfig.tun_enabled,
+        tun_service_mode: settingsDraftCache.tunServiceModeDirty
+          ? settingsDraftCache.draft.tun_service_mode
+          : storeConfig.tun_service_mode,
         proxy_mode: storeConfig.proxy_mode,
         update: {
           ...settingsDraftCache.draft.update,
@@ -161,6 +167,9 @@ export function SettingsPage() {
   const [appendRulesDirty, setAppendRulesDirty] = useState<boolean>(
     () => settingsDraftCache.appendRulesDirty
   );
+  const [tunServiceModeDirty, setTunServiceModeDirty] = useState<boolean>(
+    () => settingsDraftCache.tunServiceModeDirty
+  );
   const [saving, setSaving] = useState(false);
   const [yamlPreview, setYamlPreview] = useState<string | null>(
     () => settingsDraftCache.yamlPreview
@@ -176,6 +185,8 @@ export function SettingsPage() {
   extDirtyRef.current = extDirty;
   const appendRulesDirtyRef = useRef(appendRulesDirty);
   appendRulesDirtyRef.current = appendRulesDirty;
+  const tunServiceModeDirtyRef = useRef(tunServiceModeDirty);
+  tunServiceModeDirtyRef.current = tunServiceModeDirty;
   const savedExtRef = useRef<ExtendedSettings | null>(null);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -193,6 +204,7 @@ export function SettingsPage() {
       draftDirty,
       extDirty,
       appendRulesDirty,
+      tunServiceModeDirty,
       coreBinaryPath,
       yamlPreview,
       yamlSha,
@@ -207,6 +219,7 @@ export function SettingsPage() {
     draftDirty,
     extDirty,
     appendRulesDirty,
+    tunServiceModeDirty,
     dirty,
     coreBinaryPath,
     yamlPreview,
@@ -222,6 +235,9 @@ export function SettingsPage() {
         preaccel: structuredClone(storeConfig.preaccel),
         system_proxy_enabled: storeConfig.system_proxy_enabled,
         tun_enabled: storeConfig.tun_enabled,
+        tun_service_mode: tunServiceModeDirtyRef.current
+          ? prev.tun_service_mode
+          : storeConfig.tun_service_mode,
         proxy_mode: storeConfig.proxy_mode,
         update: {
           ...prev.update,
@@ -292,6 +308,10 @@ export function SettingsPage() {
   const patchDraft = (patch: Partial<AppConfig>) => {
     setDraft((prev) => ({ ...prev, ...patch }));
     setDraftDirty(true);
+    if ("tun_service_mode" in patch) {
+      tunServiceModeDirtyRef.current = true;
+      setTunServiceModeDirty(true);
+    }
   };
 
   const patchExt = <K extends keyof ExtendedSettings>(k: K, v: ExtendedSettings[K]) => {
@@ -358,6 +378,9 @@ export function SettingsPage() {
         proxy_mode: latestStoreConfig.proxy_mode,
         system_proxy_enabled: latestStoreConfig.system_proxy_enabled,
         tun_enabled: latestStoreConfig.tun_enabled,
+        tun_service_mode: tunServiceModeDirtyRef.current
+          ? draft.tun_service_mode
+          : latestStoreConfig.tun_service_mode,
         memory_tier: tierFromMb(draft.gomemlimit_mb),
         personalization: latestStoreConfig.personalization,
         preaccel: structuredClone(latestStoreConfig.preaccel),
@@ -419,10 +442,12 @@ export function SettingsPage() {
       dirtyRef.current = false;
       extDirtyRef.current = false;
       appendRulesDirtyRef.current = false;
+      tunServiceModeDirtyRef.current = false;
       clearSettingsDirtyDraftCache();
       setDraftDirty(false);
       setExtDirty(false);
       setAppendRulesDirty(false);
+      setTunServiceModeDirty(false);
       if (extLoaded) {
         savedExtRef.current = structuredClone(ext);
       }
@@ -447,10 +472,12 @@ export function SettingsPage() {
     dirtyRef.current = false;
     extDirtyRef.current = false;
     appendRulesDirtyRef.current = false;
+    tunServiceModeDirtyRef.current = false;
     clearSettingsDirtyDraftCache();
     setDraftDirty(false);
     setExtDirty(false);
     setAppendRulesDirty(false);
+    setTunServiceModeDirty(false);
     appActions.patchSessionDraft("settings", { hasDirtyDrafts: false });
     setDraft(structuredClone(latestStoreConfig));
     if (savedExtRef.current) {

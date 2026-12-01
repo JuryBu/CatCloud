@@ -63,6 +63,7 @@ export function SystemTab({
     null
   );
   const tunAdminPromptBusy = useAppSelector((s) => s.tunAdminPromptBusy);
+  const committedServiceMode = useAppSelector((s) => Boolean(s.config.tun_service_mode));
   const uiLang = normalizeUiLanguage(draft.personalization.ui_language);
   const dict = useUiDict(uiLang);
 
@@ -77,6 +78,9 @@ export function SystemTab({
     isWindows &&
     serviceStatus !== "unsupported" &&
     (runtime.tun_service_available !== false || winServiceInstalled);
+  const draftServiceMode = Boolean(draft.tun_service_mode);
+  const usingAdminFallbackWithRunningService =
+    isWindows && serviceStatus === "running" && !committedServiceMode;
   const serviceBusy = tunAdminPromptBusy || serviceAction !== null;
 
   useEffect(() => {
@@ -122,7 +126,9 @@ export function SystemTab({
   };
 
   const tunSwitchDesc = runtime.tun_needs_elevation
-    ? winServiceSupported
+    ? usingAdminFallbackWithRunningService
+      ? dict.tunService.modeAdminFallbackDesc
+      : winServiceSupported
       ? isWinServiceSyncStatus(serviceStatus)
         ? dict.tunService.descNeedsSync
         : serviceStatus === "stopped"
@@ -139,55 +145,65 @@ export function SystemTab({
         ? "需要为代理核心授予网络权限，开启时将弹出系统授权提示（界面保持普通用户）"
         : platformOs === "macos"
           ? "需要 macOS 系统安全授权，开启时将弹出授权指引"
-          : winServiceSupported
-            ? dict.tunService.descSetup
-            : "需要管理员权限，开启时将弹出系统授权提示（UAC）";
+          : usingAdminFallbackWithRunningService
+            ? dict.tunService.modeAdminFallbackDesc
+            : winServiceSupported
+              ? dict.tunService.descSetup
+              : "需要管理员权限，开启时将弹出系统授权提示（UAC）";
 
   const tunSwitchBadgeText = runtime.tun_needs_elevation
-    ? winServiceSupported
-      ? isWinServiceSyncStatus(serviceStatus)
-        ? dict.tunService.badgeNeedsSync
-        : serviceStatus === "stopped"
-          ? dict.tunService.badgeStopped
-          : isWinServiceRepairStatus(serviceStatus)
-            ? dict.tunService.badgeRepair
-            : dict.tunService.badgeNeedsService
-      : "未生效 · 需提权"
+    ? usingAdminFallbackWithRunningService
+      ? dict.tunService.badgeAdminFallback
+      : winServiceSupported
+        ? isWinServiceSyncStatus(serviceStatus)
+          ? dict.tunService.badgeNeedsSync
+          : serviceStatus === "stopped"
+            ? dict.tunService.badgeStopped
+            : isWinServiceRepairStatus(serviceStatus)
+              ? dict.tunService.badgeRepair
+              : dict.tunService.badgeNeedsService
+        : "未生效 · 需提权"
     : runtime.tun_admin_ready
       ? isWindows && runtime.tun_privilege_source === "service"
         ? dict.tunService.badgeReady
         : "权限就绪"
       : platformOs === "linux"
         ? "需授核心权限"
-        : winServiceSupported
-          ? dict.tunService.badgeNeedsSetup
-          : "需授权";
+        : usingAdminFallbackWithRunningService
+          ? dict.tunService.badgeAdminFallback
+          : winServiceSupported
+            ? dict.tunService.badgeNeedsSetup
+            : "需授权";
 
   const tunBannerText =
     platformOs === "linux"
       ? "虚拟网卡未生效，需授予核心网络权限"
-      : winServiceSupported
-        ? isWinServiceSyncStatus(serviceStatus)
-          ? dict.tunService.bannerNeedsSync
-          : serviceStatus === "stopped"
-            ? dict.tunService.bannerStopped
-            : isWinServiceRepairStatus(serviceStatus)
-              ? dict.tunService.bannerRepair
-              : dict.tunService.bannerNeedsSetup
-        : "虚拟网卡未生效，需以管理员身份重启";
+      : usingAdminFallbackWithRunningService
+        ? dict.tunService.bannerAdminFallback
+        : winServiceSupported
+          ? isWinServiceSyncStatus(serviceStatus)
+            ? dict.tunService.bannerNeedsSync
+            : serviceStatus === "stopped"
+              ? dict.tunService.bannerStopped
+              : isWinServiceRepairStatus(serviceStatus)
+                ? dict.tunService.bannerRepair
+                : dict.tunService.bannerNeedsSetup
+          : "虚拟网卡未生效，需以管理员身份重启";
 
   const tunBannerBtnText =
     platformOs === "linux"
       ? "授权核心权限"
-      : winServiceSupported
-        ? isWinServiceSyncStatus(serviceStatus)
-          ? dict.tunService.bannerBtnSync
-          : serviceStatus === "stopped"
-            ? dict.tunService.bannerBtnStart
-            : isWinServiceRepairStatus(serviceStatus)
-              ? dict.tunService.bannerBtnRepair
-              : dict.tunService.bannerBtnSetup
-        : "以管理员重启生效";
+      : usingAdminFallbackWithRunningService
+        ? dict.tunService.bannerBtnChooseMode
+        : winServiceSupported
+          ? isWinServiceSyncStatus(serviceStatus)
+            ? dict.tunService.bannerBtnSync
+            : serviceStatus === "stopped"
+              ? dict.tunService.bannerBtnStart
+              : isWinServiceRepairStatus(serviceStatus)
+                ? dict.tunService.bannerBtnRepair
+                : dict.tunService.bannerBtnSetup
+          : "以管理员重启生效";
 
   const repairBtnLabel = isWinServiceSyncStatus(serviceStatus)
     ? dict.tunService.btnSync
@@ -197,7 +213,9 @@ export function SystemTab({
 
   const serviceRowLabel =
     serviceStatus === "running"
-      ? dict.tunService.rowRunning
+      ? usingAdminFallbackWithRunningService
+        ? dict.tunService.rowRunningAdminFallback
+        : dict.tunService.rowRunning
       : !winServiceInstalled
         ? dict.tunService.rowNotInstalled
         : isWinServiceSyncStatus(serviceStatus)
@@ -430,6 +448,21 @@ export function SystemTab({
                   </>
                 )}
               </div>
+            </div>
+          )}
+          {isWindows && winServiceInstalled && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface)]/70 px-3 py-2">
+              <div className="text-xs font-medium text-[var(--text)]">
+                {dict.tunService.modeLabel}
+              </div>
+              <SegButtons<"service" | "admin">
+                value={draftServiceMode ? "service" : "admin"}
+                onChange={(v) => patchDraft({ tun_service_mode: v === "service" })}
+                options={[
+                  ["service", dict.tunService.modeServiceOpt],
+                  ["admin", dict.tunService.modeAdminOpt],
+                ]}
+              />
             </div>
           )}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface)]/70 px-3 py-2">

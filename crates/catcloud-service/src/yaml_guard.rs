@@ -163,7 +163,15 @@ pub fn sanitize_runtime_yaml(
         ));
     }
 
-    let mut root: Value = serde_yaml_ng::from_slice(raw_bytes).map_err(|e| {
+    let clean_bytes = raw_bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw_bytes);
+    if clean_bytes.is_empty() {
+        return Err(YamlGuardError::new(
+            "ERR:INVALID_CONFIG",
+            "YAML configuration is empty",
+        ));
+    }
+
+    let mut root: Value = serde_yaml_ng::from_slice(clean_bytes).map_err(|e| {
         YamlGuardError::new("ERR:INVALID_CONFIG", format!("failed to parse YAML: {e}"))
     })?;
 
@@ -998,5 +1006,19 @@ proxies:
         -----END CERTIFICATE-----
 "#;
         assert!(sanitize_runtime_yaml(ok_pem.as_bytes(), &default_opts()).is_ok());
+    }
+
+    #[test]
+    fn sanitize_strips_utf8_bom_and_rejects_bom_only_input() {
+        let mut with_bom = b"\xEF\xBB\xBF".to_vec();
+        with_bom.extend_from_slice(b"mode: rule\nmixed-port: 17890\n");
+        let sanitized = sanitize_runtime_yaml(&with_bom, &default_opts())
+            .expect("UTF-8 BOM-prefixed YAML must parse cleanly");
+        assert!(sanitized.contains("mode: rule"));
+
+        let bom_only = b"\xEF\xBB\xBF   \r\n";
+        let err = sanitize_runtime_yaml(bom_only, &default_opts())
+            .expect_err("BOM-only whitespace YAML must be rejected");
+        assert_eq!(err.code, "ERR:INVALID_CONFIG");
     }
 }

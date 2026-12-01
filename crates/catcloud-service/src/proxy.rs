@@ -23,7 +23,13 @@ const MAX_PATCH_CONFIGS_BODY_BYTES: usize = 16 * 1024;
 const MAX_GENERIC_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_PROXY_CONNS: usize = 64;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bounded loopback upstream connect timeout (`600ms`).
+/// A listening loopback controller connects in `<1ms`, whereas an unready port on Windows
+/// otherwise stalls `TcpStream::connect` for ~2.0s per SYN retry cycle.
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_millis(600);
+
+/// Optional lock-free liveness predicate returning `false` once the managed core process exits.
+pub type CoreLivenessProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Running handle for the client-facing filtered HTTP/WS controller proxy.
 pub struct FilteredProxyHandle {
@@ -42,6 +48,19 @@ impl FilteredProxyHandle {
         client_secret: String,
         internal_secret: String,
     ) -> Result<Self, String> {
+        Self::start_with_liveness(client_port, internal_port, client_secret, internal_secret, None)
+            .await
+    }
+
+    /// Bind `127.0.0.1:<client_port>` with an optional core-liveness probe so requests return
+    /// an immediate, distinguishable `503` if the managed Mihomo process has already exited.
+    pub async fn start_with_liveness(
+        client_port: u16,
+        internal_port: u16,
+        client_secret: String,
+        internal_secret: String,
+        core_alive: Option<CoreLivenessProbe>,
+    ) -> Result<Self, String> {
         let bind_addr = SocketAddr::from(([127, 0, 0, 1], client_port));
         let listener = TcpListener::bind(bind_addr)
             .await
@@ -57,6 +76,7 @@ impl FilteredProxyHandle {
             client_secret: Arc::clone(&secret_lock),
             internal_secret,
             conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS)),
+            core_alive,
         });
 
         let task = tokio::spawn(async move {
@@ -120,6 +140,7 @@ struct ProxySharedState {
     client_secret: Arc<RwLock<String>>,
     internal_secret: String,
     conn_limit: Arc<Semaphore>,
+    core_alive: Option<CoreLivenessProbe>,
 }
 
 /// Decision returned by the HTTP method/path allowlist policy.
@@ -810,19 +831,31 @@ async fn handle_proxy_connection(stream: TcpStream, state: Arc<ProxySharedState>
     let mut client = reader.into_inner();
 
     // 4. Connect to the service-private internal Mihomo controller.
+    // Fast-fail with 503 if the managed core process has already exited so callers never
+    // stall on Windows loopback SYN retries against a dead internal port.
+    if state.core_alive.as_ref().is_some_and(|alive| !alive()) {
+        let _ = write_simple_http_error(
+            &mut client,
+            503,
+            "Service Unavailable",
+            "Managed core process has exited",
+        )
+        .await;
+        return;
+    }
+
     let Ok(Ok(mut upstream)) = tokio::time::timeout(
         UPSTREAM_CONNECT_TIMEOUT,
         TcpStream::connect(state.internal_addr),
     )
     .await
     else {
-        let _ = write_simple_http_error(
-            &mut client,
-            502,
-            "Bad Gateway",
-            "Internal core controller is unavailable",
-        )
-        .await;
+        let (status, reason, msg) = if state.core_alive.as_ref().is_some_and(|alive| !alive()) {
+            (503, "Service Unavailable", "Managed core process has exited")
+        } else {
+            (502, "Bad Gateway", "Internal core controller is unavailable")
+        };
+        let _ = write_simple_http_error(&mut client, status, reason, msg).await;
         return;
     };
 
@@ -1562,6 +1595,82 @@ mod tests {
 
         proxy.shutdown().await;
         mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_distinguishes_502_starting_from_503_dead_core_immediately() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        // Allocate an unused loopback port so upstream TCP connect fails with ECONNREFUSED.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed_port = closed_listener.local_addr().expect("addr").port();
+        drop(closed_listener);
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let probe_flag = Arc::clone(&alive);
+        let liveness: CoreLivenessProbe = Arc::new(move || probe_flag.load(Ordering::SeqCst));
+
+        let proxy = FilteredProxyHandle::start_with_liveness(
+            0,
+            closed_port,
+            "secret-503-test".to_string(),
+            "internal-secret".to_string(),
+            Some(liveness),
+        )
+        .await
+        .expect("start filtered proxy with liveness");
+        let proxy_addr = proxy.listen_addr;
+
+        // 1. Core alive + upstream not listening yet -> 502 Bad Gateway within bounded connect timeout
+        //    (must NOT stall for 2.03s Windows loopback SYN retries!).
+        let req = "GET /version HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-503-test\r\n\r\n";
+        let t_502 = Instant::now();
+        let resp_alive = raw_http(proxy_addr, req).await;
+        let elapsed_502 = t_502.elapsed();
+        assert!(
+            resp_alive.starts_with("HTTP/1.1 502"),
+            "expected 502 while core is alive & booting, got: {resp_alive}"
+        );
+        assert!(
+            elapsed_502.as_millis() < 1200,
+            "502 must fail fast under 600ms UPSTREAM_CONNECT_TIMEOUT, took {:?}",
+            elapsed_502
+        );
+
+        // 2. Core dies DURING the connect attempt -> returns 503 (post-connect liveness check).
+        let alive_mid = Arc::clone(&alive);
+        let flip_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            alive_mid.store(false, Ordering::SeqCst);
+        });
+        let resp_mid = raw_http(proxy_addr, req).await;
+        let _ = flip_task.await;
+        assert!(
+            resp_mid.starts_with("HTTP/1.1 503") || resp_mid.starts_with("HTTP/1.1 502"),
+            "mid-connect transition must cleanly yield 502 or 503, got: {resp_mid}"
+        );
+
+        // 3. Core process already exited -> immediate 503 Service Unavailable (< 200ms).
+        alive.store(false, Ordering::SeqCst);
+        let t0 = Instant::now();
+        let resp_dead = raw_http(proxy_addr, req).await;
+        let elapsed = t0.elapsed();
+        assert!(
+            resp_dead.starts_with("HTTP/1.1 503"),
+            "expected 503 after core exits, got: {resp_dead}"
+        );
+        assert!(
+            resp_dead.contains("Managed core process has exited"),
+            "expected clear core-exited body, got: {resp_dead}"
+        );
+        assert!(
+            elapsed.as_millis() < 250,
+            "503 short-circuit must return immediately without waiting for TCP connect, took {:?}",
+            elapsed
+        );
+
+        proxy.shutdown().await;
     }
 
     async fn raw_http(addr: SocketAddr, payload: &str) -> String {

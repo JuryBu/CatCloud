@@ -477,25 +477,25 @@ const initialPreviewTunServiceVersion: string | null =
   initialPreviewTunServiceStatus === "unsupported"
     ? null
     : initialPreviewTunServiceStatus === "service_outdated"
-      ? "0.1.9"
-      : "0.2.0";
+      ? "0.2.0"
+      : "0.2.1";
 let mockProcessElevated = false;
 let mockAppErrorDismissed = false;
 
-const MOCK_UPDATE_VERSION = "0.2.0";
+const MOCK_UPDATE_VERSION = "0.2.1";
 const MOCK_UPDATE_SHA256 =
   "8f4e2a91c6d07b3f5e1a84c29d0b7e63f1a24c8b9e0d3f5a7c1b2d4e6f8a9012";
 const MOCK_UPDATE_SIZE_BYTES = 28_521_267;
 const MOCK_UPDATE_NOTES = [
   "> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**",
-  "> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.2.0-windows-x64-setup.exe`（安装版）或 `CatCloud-0.2.0-windows-x64-portable.zip`（绿色便携版，解压即用）",
-  "> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.2.0-windows-arm64-setup.exe` 或 `CatCloud-0.2.0-windows-arm64-portable.zip`",
-  "> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.2.0-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.2.0-macos-x64.dmg`",
+  "> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.2.1-windows-x64-setup.exe`（安装版）或 `CatCloud-0.2.1-windows-x64-portable.zip`（绿色便携版，解压即用）",
+  "> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.2.1-windows-arm64-setup.exe` 或 `CatCloud-0.2.1-windows-arm64-portable.zip`",
+  "> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.2.1-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.2.1-macos-x64.dmg`",
   "> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版",
   "",
-  "### 全模式 0ms 断流无感热切升级（后台服务 + 桌面直启双覆盖）",
-  "- **外层壳子原地换新、代理核心全程不断流**：升级或热切时若 `mihomo` 内核二进制未变化，自动启用零断流交接认领（后台提权服务 30 秒宽限看门狗 + 密钥原子轮换；桌面直启模式动态撤防并由新壳重新纳管 `CoreJobGuard`），保留现有代理连接、虚拟网卡与系统代理 0ms 中断。",
-  "- **新增开发者本地一键热切命令**：`catcloud update hotswap --from <build_dir_or_zip> --silent` 支持直接从本地构建目录或便携包无感热切进运行中的便携实例。",
+  "### 修复 Windows 后台提权服务 TUN 启动 502 超时与可诊断性（Issue #6）",
+  "- 合并采集 `mihomo.exe` 的 `stdout + stderr` 与 Win32 退出码，收紧代理建连超时并在核心早退时秒返 `HTTP 503`，同步补齐 `geoip.metadb` 白名单与 UTF-8 BOM 剥离。",
+  "- 设置页新增「虚拟网卡提权方式」分段开关，支持在「后台提权服务（推荐）」与「传统管理员重启」间随时免卸载切换。",
 ].join("\n");
 
 function setMockSkippedVersion(ver: string | null): void {
@@ -587,6 +587,7 @@ let mockConfig: AppConfig = {
   ...structuredClone(DEFAULT_APP_CONFIG),
   system_proxy_enabled: previewTunNeedsAdmin ? true : DEFAULT_APP_CONFIG.system_proxy_enabled,
   tun_enabled: previewTunNeedsAdmin ? true : DEFAULT_APP_CONFIG.tun_enabled,
+  tun_service_mode: initialPreviewTunServiceRunning,
 };
 let mockFullConfig: FullAppConfig = {
   allow_lan: false,
@@ -3240,6 +3241,7 @@ export const previewApi = {
     mockRuntime.last_error = null;
     mockRuntime.tun_privilege_source = "service";
     mockRuntime.tun_admin_ready = true;
+    mockConfig.tun_service_mode = true;
     mockFullConfig.tun = {
           ...(mockFullConfig.tun ?? {}),
           service_mode: true,
@@ -3272,6 +3274,7 @@ export const previewApi = {
     if (!elevated) {
           mockConfig.tun_enabled = false;
         }
+    mockConfig.tun_service_mode = false;
     mockFullConfig.tun = {
           ...(mockFullConfig.tun ?? {}),
           enabled: mockConfig.tun_enabled,

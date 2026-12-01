@@ -52,6 +52,7 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   proxy_guard_interval_sec: 30,
   tun_enabled: false,
   tun_stack_mode: "mixed",
+  tun_service_mode: false,
   unified_delay: true,
   ipv6_core_enabled: false,
   ipv6_dns_enabled: false,

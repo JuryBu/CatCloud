@@ -2118,6 +2118,7 @@ fn stage29_service_snapshot_ttl_cache_and_anti_false_green_runtime_projection() 
     let storage = Storage::open_in_memory().unwrap();
     let mut cfg = AppConfig::default();
     cfg.tun.enabled = true;
+    cfg.tun.service_mode = true;
     cfg.system_proxy.enabled = false;
     let state = AppState::new(
         paths,
@@ -2197,4 +2198,126 @@ fn stage29_service_snapshot_ttl_cache_and_anti_false_green_runtime_projection() 
 
     drop(state);
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn tun_service_mode_toggle_controls_service_privilege_and_dto_roundtrip() {
+    let tmp = std::env::temp_dir().join(format!(
+        "catcloud_v021_service_mode_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let paths = AppPaths::from_data_dir(tmp.clone(), true).unwrap();
+    let storage = Storage::open_in_memory().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.tun.enabled = true;
+    cfg.tun.service_mode = false;
+    let state = AppState::new(
+        paths,
+        cfg.clone(),
+        storage,
+        Arc::new(JobGuard::new().unwrap()),
+    );
+
+    // Even when CatCloudHelperService is running, `tun.service_mode == false` must opt out
+    // of Service privilege so users can cleanly fall back to classic admin relaunch.
+    state.store_tun_service_snapshot(TunServiceSnapshot {
+        status: TunServiceStatus::Running,
+        service_available: true,
+        service_binary_path: Some(PathBuf::from("catcloud-service.exe")),
+        service_version: Some("0.2.1".to_string()),
+        protocol_version: Some(1),
+        mihomo_version: Some("v1.19.34".to_string()),
+        mihomo_sha256: Some("deadbeef".to_string()),
+        running_core_pid: None,
+        detail: None,
+    });
+
+    #[cfg(target_os = "windows")]
+    if !default_platform().capabilities().is_elevated {
+        assert_eq!(
+            crate::commands::tray_runtime::resolve_tun_privilege_source_for_config(&state, &cfg),
+            TunPrivilegeSource::None
+        );
+        let mut cfg_svc = cfg.clone();
+        cfg_svc.tun.service_mode = true;
+        assert_eq!(
+            crate::commands::tray_runtime::resolve_tun_privilege_source_for_config(&state, &cfg_svc),
+            TunPrivilegeSource::Service
+        );
+    }
+
+    // UiAppConfigDto round-trips `tun_service_mode`, while `None` preserves existing value.
+    let mut dto = UiAppConfigDto::from(&cfg);
+    assert_eq!(dto.tun_service_mode, Some(false));
+    dto.tun_service_mode = Some(true);
+    let mut updated = cfg.clone();
+    apply_ui_dto(&mut updated, &dto);
+    assert!(updated.tun.service_mode);
+
+    dto.tun_service_mode = None;
+    apply_ui_dto(&mut updated, &dto);
+    assert!(
+        updated.tun.service_mode,
+        "omitted tun_service_mode must preserve existing value"
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn format_mihomo_error_preserves_helper_service_context_and_codes() {
+    // 1. Real `mihomo.rs` StartCore compacted single-line stream with LEADING `level=info`
+    //    before `level=fatal` (must NEVER hijack the message with `Start initial configuration`).
+    let svc_start_compacted = "启动代理核心失败：通过后台提权服务启动核心失败：[ERR:START_FAILED] failed to spawn（内核输出：time=\"2026-12-01T14:00:00Z\" level=info msg=\"Start initial configuration in progress\" | time=\"2026-12-01T14:00:00Z\" level=fatal msg=\"Parse config error: invalid tun stack\" | [catcloud-service] managed mihomo exited (exit_code=1, hex=0x00000001)）";
+    let fmt1 = format_mihomo_error_for_user(svc_start_compacted);
+    assert!(
+        fmt1.contains("后台提权服务") && fmt1.contains("[ERR:START_FAILED]"),
+        "must preserve helper service prefix & error code, got: {fmt1}"
+    );
+    assert!(
+        fmt1.contains("Parse config error: invalid tun stack"),
+        "must extract level=fatal msg, not leading level=info, got: {fmt1}"
+    );
+    assert!(
+        !fmt1.contains("Start initial configuration"),
+        "must NOT be hijacked by leading level=info msg, got: {fmt1}"
+    );
+    assert!(
+        !fmt1.starts_with("代理核心配置校验未通过："),
+        "must NOT mislabel helper-service failure as `-t` validation failure: {fmt1}"
+    );
+
+    // 2. Real `mihomo.rs` service premature-exit format (`在启动阶段提前退出：...`).
+    let svc_premature = "后台提权服务托管的代理核心在启动阶段提前退出：time=\"2026-12-01\" level=info msg=\"Start initial configuration in progress\" | time=\"2026-12-01\" level=fatal msg=\"bind: address already in use\"";
+    let fmt2 = format_mihomo_error_for_user(svc_premature);
+    assert!(
+        fmt2.starts_with("后台提权服务托管的代理核心在启动阶段提前退出（核心报错：bind: address already in use）"),
+        "unexpected premature-exit format: {fmt2}"
+    );
+
+    // 3. Real `mihomo.rs` ReloadCore format (`；核心输出：...`).
+    let svc_reload = "后台提权服务拒绝核心配置热重载：[ERR:RELOAD_FAILED] PUT /configs returned 400；核心输出：time=\"2026-12-01\" level=error msg=\"rule target [MISSING] not found\"";
+    let fmt3 = format_mihomo_error_for_user(svc_reload);
+    assert!(
+        fmt3.contains("[ERR:RELOAD_FAILED]") && fmt3.contains("rule target [MISSING] not found"),
+        "reload error must preserve code and fatal detail, got: {fmt3}"
+    );
+
+    // 4. Local L3 restart failure must NOT be mislabeled as `-t` config validation failure.
+    let l3_err = "L3 core restart failed: Mihomo controller did not become ready within 8.0s: timeout (output: time=\"2026-12-01\" level=info msg=\"Start initial\" | time=\"2026-12-01\" level=fatal msg=\"tun device busy\")";
+    let fmt4 = format_mihomo_error_for_user(l3_err);
+    assert!(
+        fmt4.contains("L3 core restart failed") && fmt4.contains("tun device busy"),
+        "L3 failure must preserve restart context and fatal reason, got: {fmt4}"
+    );
+    assert!(!fmt4.starts_with("代理核心配置校验未通过："));
+
+    // 5. Standard `-t` preflight formatting must remain intact.
+    let preflight_err = "Mihomo `-t` pre-flight check failed:\ntime=\"2026-12-01\" level=info msg=\"Start initial\" | time=\"2026-12-01\" level=error msg=\"proxy [BAD] not found\"";
+    let preflight_fmt = format_mihomo_error_for_user(preflight_err);
+    assert!(
+        preflight_fmt.contains("配置引用了不存在的代理节点或分组"),
+        "standard `-t` preflight formatting must remain intact, got: {preflight_fmt}"
+    );
 }

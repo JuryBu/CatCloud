@@ -26,11 +26,21 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use url::Url;
 
-/// Maximum wait window for Mihomo's external controller to come online after spawning.
-const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(6);
+/// Maximum wait window for a local Mihomo core's external controller to come online after spawning.
+const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Maximum wait window for a helper-service-managed Mihomo core (allows extra headroom for
+/// Wintun/WFP/GeoData cold start while premature exits are still detected within ~300ms).
+const SERVICE_STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(14);
+
+/// Minimum interval between `status` liveness RPCs while waiting for a helper-service core to start.
+const SERVICE_LIVENESS_CHECK_INTERVAL: Duration = Duration::from_millis(300);
 
 /// Polling interval while waiting for `/version` during core startup.
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Bounded in-memory ring buffer capacity (16 KiB) capturing merged stdout+stderr for local cores.
+const LOCAL_OUTPUT_RING_CAPACITY: usize = 16 * 1024;
 
 /// Hard upper limit (64 KiB) for captured stdout/stderr during `mihomo -t` config verification.
 const MAX_VERIFY_OUTPUT_BYTES: usize = 64 * 1024;
@@ -956,13 +966,134 @@ enum ManagedCoreProcess {
 
 /// Minimum-privilege routing rule (A-P0-4):
 /// Only route to `CatCloudHelperService` on Windows when TUN is explicitly requested,
-/// the current process is NOT elevated, and the helper service is running and verified ready.
-/// Pure System Proxy mode (`!req.config.tun.enabled`) NEVER runs under `LocalSystem`.
+/// `tun.service_mode` is enabled, the current process is NOT elevated, and the helper service
+/// is running and verified ready. Pure System Proxy mode (`!req.config.tun.enabled`) NEVER runs
+/// under `LocalSystem`, and setting `tun.service_mode = false` provides a clean fallback to
+/// traditional elevated relaunch without uninstalling the service.
+pub(crate) fn should_use_helper_service_flags(
+    is_windows: bool,
+    tun_enabled: bool,
+    service_mode: bool,
+    is_elevated: bool,
+    service_ready: bool,
+) -> bool {
+    is_windows && tun_enabled && service_mode && !is_elevated && service_ready
+}
+
 fn should_use_helper_service(req: &CoreStartRequest) -> bool {
-    cfg!(target_os = "windows")
-        && req.config.tun.enabled
-        && !crate::platform::default_platform().capabilities().is_elevated
-        && is_helper_service_ready_fast(Some(&req.binary_path))
+    if !cfg!(target_os = "windows")
+        || !req.config.tun.enabled
+        || !req.config.tun.service_mode
+        || crate::platform::default_platform().capabilities().is_elevated
+    {
+        return false;
+    }
+    should_use_helper_service_flags(
+        true,
+        req.config.tun.enabled,
+        req.config.tun.service_mode,
+        false,
+        is_helper_service_ready_fast(Some(&req.binary_path)),
+    )
+}
+
+/// Format structured helper service RPC failure details preserving BOTH `code` and `error`
+/// so operators and logs can immediately distinguish `ERR:START_FAILED`, `ERR:UNSAFE_CONFIG_PATH`,
+/// `ERR:CORE_MISMATCH`, `ERR:INVALID_CONFIG`, etc.
+pub(crate) fn format_helper_rpc_error_detail(
+    code: Option<&str>,
+    error: Option<&str>,
+) -> String {
+    let clean_code = code.map(str::trim).filter(|s| !s.is_empty());
+    let clean_err = error.map(str::trim).filter(|s| !s.is_empty());
+    match (clean_code, clean_err) {
+        (Some(c), Some(e)) => {
+            if e.contains(c) {
+                e.to_string()
+            } else {
+                format!("[{c}] {e}")
+            }
+        }
+        (Some(c), None) => format!("[{c}]"),
+        (None, Some(e)) => e.to_string(),
+        (None, None) => "服务返回未知错误".to_string(),
+    }
+}
+
+/// Bounded in-memory ring buffer capturing merged stdout+stderr of a locally spawned Mihomo core
+/// without unbounded disk growth.
+struct BoundedOutputRing {
+    buf: std::collections::VecDeque<u8>,
+    capacity: usize,
+}
+
+impl BoundedOutputRing {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buf: std::collections::VecDeque::with_capacity(capacity.min(4096)),
+            capacity,
+        }
+    }
+
+    fn push_bytes(&mut self, data: &[u8]) {
+        if self.capacity == 0 || data.is_empty() {
+            return;
+        }
+        if data.len() >= self.capacity {
+            self.buf.clear();
+            let tail = &data[data.len() - self.capacity..];
+            self.buf.extend(tail.iter().copied());
+            return;
+        }
+        let excess = (self.buf.len() + data.len()).saturating_sub(self.capacity);
+        if excess > 0 {
+            self.buf.drain(..excess);
+        }
+        self.buf.extend(data.iter().copied());
+    }
+
+    fn snapshot_utf8(&self) -> String {
+        let bytes: Vec<u8> = self.buf.iter().copied().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+fn spawn_local_output_drainer<R>(reader: R, ring: Arc<std::sync::Mutex<BoundedOutputRing>>)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut reader = reader;
+        let mut chunk = [0u8; 2048];
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.push_bytes(&chunk[..n]);
+                }
+            }
+        }
+    });
+}
+
+fn snapshot_and_persist_local_output_tail(
+    ring: &Option<Arc<std::sync::Mutex<BoundedOutputRing>>>,
+    stderr_log_path: &Path,
+) -> String {
+    let Some(ring_arc) = ring.as_ref() else {
+        return String::new();
+    };
+    let raw = ring_arc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot_utf8();
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let _ = std::fs::write(stderr_log_path, raw.as_bytes());
+    compact_stderr_text(&raw, MAX_STARTUP_STDERR_TAIL_BYTES)
 }
 
 fn read_yaml_tun_enabled_flag(config_path: &Path) -> bool {
@@ -1395,7 +1526,7 @@ impl MihomoAdapter {
         let stderr_log_path = req.working_dir.join(MIHOMO_STDERR_LOG_FILENAME);
 
         let use_service = should_use_helper_service(&req);
-        let (managed_proc, pid, proc_start_ts, stderr_captured) = if use_service {
+        let (managed_proc, pid, proc_start_ts, local_output_ring) = if use_service {
             // Clear any stale stderr file before starting a service-managed core.
             let _ = std::fs::write(&stderr_log_path, b"");
             let expected_sha =
@@ -1413,11 +1544,10 @@ impl MihomoAdapter {
             let rpc_resp = match rpc_start_core(&start_params).await {
                 Ok(resp) if resp.ok => resp,
                 Ok(resp) => {
-                    let err_detail = resp
-                        .error
-                        .filter(|s| !s.trim().is_empty())
-                        .or(resp.code)
-                        .unwrap_or_else(|| "服务返回未知错误".to_string());
+                    let err_detail = format_helper_rpc_error_detail(
+                        resp.code.as_deref(),
+                        resp.error.as_deref(),
+                    );
                     let tail = if let Some(inline_tail) =
                         resp.stderr_tail.filter(|s| !s.trim().is_empty())
                     {
@@ -1429,7 +1559,7 @@ impl MihomoAdapter {
                     let msg = if tail.is_empty() {
                         format!("通过后台提权服务启动代理核心失败：{err_detail}")
                     } else {
-                        format!("通过后台提权服务启动代理核心失败：{err_detail}（stderr：{tail}）")
+                        format!("通过后台提权服务启动代理核心失败：{err_detail}（内核输出：{tail}）")
                     };
                     let mut guard = self.state.lock().await;
                     guard.last_error = Some(msg.clone());
@@ -1440,7 +1570,7 @@ impl MihomoAdapter {
                     let msg = if tail.is_empty() {
                         format!("调用后台提权服务启动核心失败：{err}")
                     } else {
-                        format!("调用后台提权服务启动核心失败：{err}（stderr：{tail}）")
+                        format!("调用后台提权服务启动核心失败：{err}（内核输出：{tail}）")
                     };
                     let mut guard = self.state.lock().await;
                     guard.last_error = Some(msg.clone());
@@ -1464,10 +1594,10 @@ impl MihomoAdapter {
                 },
                 Some(svc_pid),
                 svc_start_ts,
-                false,
+                None,
             )
         } else {
-            let (stderr_stdio, captured) = open_mihomo_stderr_stdio(&stderr_log_path);
+            let _ = std::fs::write(&stderr_log_path, b"");
             let mut cmd = Command::new(&norm_bin);
             cmd.arg("-d")
                 .arg(&norm_work)
@@ -1477,8 +1607,8 @@ impl MihomoAdapter {
                 .env("GOGC", &gogc)
                 .env("GODEBUG", "madvdontneed=1")
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(stderr_stdio);
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             CoreJobGuard::configure_tokio_command(&mut cmd);
 
             let mut child = cmd.spawn().map_err(|e| {
@@ -1487,6 +1617,18 @@ impl MihomoAdapter {
                     req.binary_path.display()
                 ))
             })?;
+
+            // Drain both stdout (where Mihomo writes all logs & Fatalln) and stderr into a
+            // bounded 16 KiB in-memory ring buffer so pipes never block and disk never grows.
+            let output_ring = Arc::new(std::sync::Mutex::new(BoundedOutputRing::new(
+                LOCAL_OUTPUT_RING_CAPACITY,
+            )));
+            if let Some(stdout_pipe) = child.stdout.take() {
+                spawn_local_output_drainer(stdout_pipe, Arc::clone(&output_ring));
+            }
+            if let Some(stderr_pipe) = child.stderr.take() {
+                spawn_local_output_drainer(stderr_pipe, Arc::clone(&output_ring));
+            }
 
             if let Err(err) = self.core_job_guard.assign_tokio_child(&mut child) {
                 let _ = child.start_kill();
@@ -1500,7 +1642,7 @@ impl MihomoAdapter {
                 ManagedCoreProcess::Local(child),
                 local_pid,
                 local_start_ts,
-                captured,
+                Some(output_ring),
             )
         };
 
@@ -1580,13 +1722,17 @@ impl MihomoAdapter {
             .store(false, Ordering::Release);
 
         // Wait until the controller REST API responds to `/version` or process exits prematurely.
-        let deadline = Instant::now() + STARTUP_READY_TIMEOUT;
+        let ready_timeout = if use_service {
+            SERVICE_STARTUP_READY_TIMEOUT
+        } else {
+            STARTUP_READY_TIMEOUT
+        };
+        let deadline = Instant::now() + ready_timeout;
         let mut ready_version: Option<String> = None;
         let mut last_probe_err: Option<String> = None;
-        let mut poll_iter: u32 = 0;
+        let mut last_svc_liveness_check: Option<Instant> = None;
 
         while Instant::now() < deadline {
-            poll_iter = poll_iter.wrapping_add(1);
             if !use_service {
                 let mut guard = self.state.lock().await;
                 if let Some(ManagedCoreProcess::Local(child_ref)) = guard.managed_process.as_mut() {
@@ -1598,45 +1744,20 @@ impl MihomoAdapter {
                             self.core_job_guard.unregister_pid(p);
                         }
                         remove_runtime_controller_meta(&req.working_dir);
-                        let stderr_tail = read_captured_stderr_tail(
+                        drop(guard);
+                        // Give the async stdout/stderr drainer tasks a brief slice to flush final lines.
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let output_tail = snapshot_and_persist_local_output_tail(
+                            &local_output_ring,
                             &stderr_log_path,
-                            stderr_captured,
-                            MAX_STARTUP_STDERR_TAIL_BYTES,
                         );
-                        let msg = if stderr_tail.is_empty() {
+                        let msg = if output_tail.is_empty() {
                             format!(
                                 "Mihomo exited prematurely during startup with status {exit_status}"
                             )
                         } else {
                             format!(
-                                "Mihomo exited prematurely during startup with status {exit_status}: {stderr_tail}"
-                            )
-                        };
-                        guard.last_error = Some(msg.clone());
-                        return Err(CatError::Core(msg));
-                    }
-                }
-            } else if poll_iter % 5 == 0 {
-                if let Ok(svc_st) = rpc_status(Duration::from_millis(400)).await {
-                    if svc_st.ok && (!svc_st.is_running() || svc_st.pid != pid) {
-                        {
-                            let mut guard = self.state.lock().await;
-                            guard.managed_process = None;
-                            guard.pid = None;
-                            guard.process_start_time_unix = None;
-                            guard.started_instant = None;
-                            guard.tun_active_in_core = false;
-                        }
-                        self.managed_service_process_flag
-                            .store(false, Ordering::Release);
-                        remove_runtime_controller_meta(&req.working_dir);
-                        let tail =
-                            fetch_and_persist_service_stderr_tail(&stderr_log_path).await;
-                        let msg = if tail.is_empty() {
-                            "后台提权服务托管的代理核心在启动阶段提前退出".to_string()
-                        } else {
-                            format!(
-                                "后台提权服务托管的代理核心在启动阶段提前退出：{tail}"
+                                "Mihomo exited prematurely during startup with status {exit_status}: {output_tail}"
                             )
                         };
                         let mut guard = self.state.lock().await;
@@ -1646,56 +1767,121 @@ impl MihomoAdapter {
                 }
             }
 
-            match self.fetch_version().await {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let probe_timeout = Duration::from_millis(750).min(remaining);
+            match self.fetch_version_with_timeout(probe_timeout).await {
                 Ok(ver) => {
                     ready_version = Some(ver);
                     break;
                 }
                 Err(e) => {
-                    last_probe_err = Some(e.to_string());
+                    let err_str = e.to_string();
+                    // Fail fast on HTTP 401/403 (secret mismatch or port hijacked by another core)
+                    // instead of wasting the entire 8s-14s startup window.
+                    if err_str.contains("HTTP 401") || err_str.contains("HTTP 403") {
+                        let _ = self.stop_process_unlocked().await;
+                        let msg = if use_service {
+                            format!("后台提权服务核心控制面鉴权失败或端口被占用：{err_str}")
+                        } else {
+                            format!("Mihomo controller authentication failed or port conflict: {err_str}")
+                        };
+                        let mut guard = self.state.lock().await;
+                        guard.last_error = Some(msg.clone());
+                        return Err(CatError::Core(msg));
+                    }
+                    let proxy_reported_exit = err_str.contains("HTTP 503");
+                    last_probe_err = Some(err_str);
+
+                    if use_service {
+                        let should_check_liveness = proxy_reported_exit
+                            || last_svc_liveness_check.map_or(true, |ts| {
+                                ts.elapsed() >= SERVICE_LIVENESS_CHECK_INTERVAL
+                            });
+                        if should_check_liveness {
+                            last_svc_liveness_check = Some(Instant::now());
+                            if let Ok(svc_st) = rpc_status(Duration::from_millis(400)).await {
+                                if svc_st.ok && (!svc_st.is_running() || svc_st.pid != pid) {
+                                    {
+                                        let mut guard = self.state.lock().await;
+                                        guard.managed_process = None;
+                                        guard.pid = None;
+                                        guard.process_start_time_unix = None;
+                                        guard.started_instant = None;
+                                        guard.tun_active_in_core = false;
+                                    }
+                                    self.managed_service_process_flag
+                                        .store(false, Ordering::Release);
+                                    remove_runtime_controller_meta(&req.working_dir);
+                                    // Brief pause if exit was instantaneous so the service output
+                                    // drainer finishes capturing the final fatal line & exit code.
+                                    let inline_tail = svc_st
+                                        .stderr_tail
+                                        .filter(|s| !s.trim().is_empty());
+                                    let tail = if let Some(raw_tail) = inline_tail {
+                                        let _ = std::fs::write(&stderr_log_path, raw_tail.as_bytes());
+                                        compact_stderr_text(&raw_tail, MAX_STARTUP_STDERR_TAIL_BYTES)
+                                    } else {
+                                        tokio::time::sleep(Duration::from_millis(40)).await;
+                                        fetch_and_persist_service_stderr_tail(&stderr_log_path).await
+                                    };
+                                    let msg = if tail.is_empty() {
+                                        "后台提权服务托管的代理核心在启动阶段提前退出".to_string()
+                                    } else {
+                                        format!(
+                                            "后台提权服务托管的代理核心在启动阶段提前退出：{tail}"
+                                        )
+                                    };
+                                    let mut guard = self.state.lock().await;
+                                    guard.last_error = Some(msg.clone());
+                                    return Err(CatError::Core(msg));
+                                }
+                            }
+                        }
+                    }
+
                     tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
                 }
             }
         }
 
         let Some(version) = ready_version else {
-            let stderr_tail = if use_service {
+            let service_tail = if use_service {
                 fetch_and_persist_service_stderr_tail(&stderr_log_path).await
             } else {
                 String::new()
             };
             let _ = self.stop_process_unlocked().await;
             let detail = last_probe_err.unwrap_or_else(|| "controller timeout".to_string());
-            let final_stderr = if use_service {
-                stderr_tail
+            let final_output = if use_service {
+                service_tail
             } else {
-                read_captured_stderr_tail(
-                    &stderr_log_path,
-                    stderr_captured,
-                    MAX_STARTUP_STDERR_TAIL_BYTES,
-                )
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                snapshot_and_persist_local_output_tail(&local_output_ring, &stderr_log_path)
             };
-            let msg = if final_stderr.is_empty() {
+            let msg = if final_output.is_empty() {
                 if use_service {
                     format!(
                         "后台提权服务核心控制面在 {:.1}s 内未就绪：{detail}",
-                        STARTUP_READY_TIMEOUT.as_secs_f32()
+                        ready_timeout.as_secs_f32()
                     )
                 } else {
                     format!(
                         "Mihomo controller did not become ready within {:.1}s: {detail}",
-                        STARTUP_READY_TIMEOUT.as_secs_f32()
+                        ready_timeout.as_secs_f32()
                     )
                 }
             } else if use_service {
                 format!(
-                    "后台提权服务核心控制面在 {:.1}s 内未就绪：{detail}（stderr：{final_stderr}）",
-                    STARTUP_READY_TIMEOUT.as_secs_f32()
+                    "后台提权服务核心控制面在 {:.1}s 内未就绪：{detail}（内核输出：{final_output}）",
+                    ready_timeout.as_secs_f32()
                 )
             } else {
                 format!(
-                    "Mihomo controller did not become ready within {:.1}s: {detail} (stderr: {final_stderr})",
-                    STARTUP_READY_TIMEOUT.as_secs_f32()
+                    "Mihomo controller did not become ready within {:.1}s: {detail} (output: {final_output})",
+                    ready_timeout.as_secs_f32()
                 )
             };
             let mut guard = self.state.lock().await;
@@ -1959,11 +2145,10 @@ impl MihomoAdapter {
                 })
                 .await?;
                 if !resp.ok {
-                    let detail = resp
-                        .error
-                        .filter(|s| !s.trim().is_empty())
-                        .or(resp.code)
-                        .unwrap_or_else(|| "helper service rejected PrepareHandoff".into());
+                    let detail = format_helper_rpc_error_detail(
+                        resp.code.as_deref(),
+                        resp.error.as_deref(),
+                    );
                     return Err(CatError::Core(format!(
                         "helper service PrepareHandoff failed: {detail}"
                     )));
@@ -2125,11 +2310,10 @@ impl MihomoAdapter {
                     })
                     .await?;
                     if !resp.ok || !resp.is_running() || resp.pid != Some(ticket.pid) {
-                        let detail = resp
-                            .error
-                            .filter(|s| !s.trim().is_empty())
-                            .or(resp.code)
-                            .unwrap_or_else(|| "ClaimHandoff rejected or core exited".into());
+                        let detail = format_helper_rpc_error_detail(
+                            resp.code.as_deref(),
+                            resp.error.as_deref(),
+                        );
                         return Err(CatError::Core(format!(
                             "failed to claim service core handoff: {detail}"
                         )));
@@ -2501,22 +2685,50 @@ impl MihomoAdapter {
                 .ok_or_else(|| {
                     CatError::Core("cannot resolve working directory for service ReloadCore".into())
                 })?;
-            let resp = rpc_reload_core(&ReloadCoreRpcParams {
+            let reload_stderr_path = work_dir.join("mihomo-stderr.log");
+            let resp = match rpc_reload_core(&ReloadCoreRpcParams {
                 working_dir: work_dir,
                 config_path: canonical_path.clone(),
                 next_controller_secret: clean_next_secret.map(str::to_string),
                 expected_pid,
             })
             .await
-            .map_err(|e| CatError::Core(format!("通过后台提权服务热重载核心配置失败：{e}")))?;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let tail = fetch_and_persist_service_stderr_tail(&reload_stderr_path).await;
+                    let suffix = if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("；核心输出：{tail}")
+                    };
+                    return Err(CatError::Core(format!(
+                        "通过后台提权服务热重载核心配置失败：{e}{suffix}"
+                    )));
+                }
+            };
             if !resp.ok {
-                let err_detail = resp
-                    .error
-                    .filter(|s| !s.trim().is_empty())
-                    .or(resp.code)
-                    .unwrap_or_else(|| "unknown error".to_string());
+                let err_detail = format_helper_rpc_error_detail(
+                    resp.code.as_deref(),
+                    resp.error.as_deref(),
+                );
+                let tail_suffix = resp
+                    .stderr_tail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|raw| {
+                        let _ = std::fs::write(&reload_stderr_path, raw.as_bytes());
+                        let compact = compact_stderr_text(raw, MAX_STARTUP_STDERR_TAIL_BYTES);
+                        if compact.is_empty() {
+                            String::new()
+                        } else {
+                            format!("；核心输出：{compact}")
+                        }
+                    })
+                    .unwrap_or_default();
                 return Err(CatError::Core(format!(
-                    "后台提权服务拒绝核心配置热重载：{err_detail}"
+                    "后台提权服务拒绝核心配置热重载：{err_detail}{tail_suffix}"
                 )));
             }
         } else {
@@ -2921,9 +3133,21 @@ impl MihomoAdapter {
 
     /// Query the running core version string via `GET /version`.
     pub async fn fetch_version(&self) -> CatResult<String> {
+        self.fetch_version_with_timeout(Duration::from_secs(15)).await
+    }
+
+    /// Query the running core version string via `GET /version` with a bounded per-probe timeout
+    /// (prevents Windows loopback SYN retries or stalled upstream accepts from starving startup polling).
+    pub async fn fetch_version_with_timeout(&self, timeout: Duration) -> CatResult<String> {
         let (base_url, secret) = self.controller_endpoint().await;
         let url = format!("{base_url}/version");
-        let resp = self.http.get(&url).bearer_auth(&secret).send().await?;
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&secret)
+            .timeout(timeout)
+            .send()
+            .await?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -3259,6 +3483,7 @@ fn build_controller_http_client() -> CatResult<reqwest::Client> {
 /// Open and truncate `mihomo-stderr.log` for the child process, returning `(stdio, captured)`.
 /// When opening or truncating fails (e.g. file locked or permission denied), degrades to
 /// `Stdio::null()` with `captured == false` so startup failure diagnostics skip reading stale logs.
+#[cfg(test)]
 fn open_mihomo_stderr_stdio(log_path: &Path) -> (Stdio, bool) {
     match std::fs::OpenOptions::new()
         .create(true)
@@ -3271,6 +3496,7 @@ fn open_mihomo_stderr_stdio(log_path: &Path) -> (Stdio, bool) {
     }
 }
 
+#[cfg(test)]
 fn read_captured_stderr_tail(log_path: &Path, stderr_captured: bool, max_bytes: usize) -> String {
     if !stderr_captured {
         return String::new();
@@ -3278,6 +3504,7 @@ fn read_captured_stderr_tail(log_path: &Path, stderr_captured: bool, max_bytes: 
     read_stderr_tail(log_path, max_bytes)
 }
 
+#[cfg(test)]
 fn read_stderr_tail(log_path: &Path, max_bytes: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -4593,5 +4820,45 @@ mod tests {
         drop(tunnel);
         echo_task.abort();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn helper_service_flags_respect_service_mode_and_error_detail_preserves_code() {
+        assert!(should_use_helper_service_flags(true, true, true, false, true));
+        assert!(
+            !should_use_helper_service_flags(true, true, false, false, true),
+            "tun.service_mode=false must disable helper service routing for clean admin-relaunch fallback"
+        );
+        assert!(!should_use_helper_service_flags(true, false, true, false, true));
+        assert!(!should_use_helper_service_flags(true, true, true, true, true));
+        assert!(!should_use_helper_service_flags(true, true, true, false, false));
+        assert!(!should_use_helper_service_flags(false, true, true, false, true));
+
+        assert_eq!(
+            format_helper_rpc_error_detail(Some("ERR:START_FAILED"), Some("core exited")),
+            "[ERR:START_FAILED] core exited"
+        );
+        assert_eq!(
+            format_helper_rpc_error_detail(
+                Some("ERR:START_FAILED"),
+                Some("[ERR:START_FAILED] already tagged")
+            ),
+            "[ERR:START_FAILED] already tagged"
+        );
+        assert_eq!(
+            format_helper_rpc_error_detail(Some("ERR:TIMEOUT"), None),
+            "[ERR:TIMEOUT]"
+        );
+        assert_eq!(
+            format_helper_rpc_error_detail(None, Some("raw msg")),
+            "raw msg"
+        );
+
+        let mut ring = BoundedOutputRing::new(10);
+        ring.push_bytes(b"123456");
+        ring.push_bytes(b"7890abcd");
+        assert_eq!(ring.snapshot_utf8(), "567890abcd");
+        ring.push_bytes(b"XYZ0123456789!");
+        assert_eq!(ring.snapshot_utf8(), "123456789!");
     }
 }

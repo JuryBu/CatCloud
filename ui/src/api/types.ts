@@ -177,6 +177,7 @@ export interface AppConfig {
   proxy_guard_interval_sec: number;
   tun_enabled: boolean;
   tun_stack_mode: TunStackMode;
+  tun_service_mode?: boolean;
   unified_delay: boolean;
   ipv6_core_enabled: boolean;
   ipv6_dns_enabled: boolean;

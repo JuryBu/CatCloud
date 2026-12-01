@@ -17,6 +17,7 @@ import {
   isTauriEnv,
 } from "../api/tauri";
 import { detectNavigatorOs } from "../utils/platform";
+import { isTrafficSampleGap } from "../utils/trafficGap";
 import {
   detectNavFromHash,
   detectWindowModeFromLocation,
@@ -123,7 +124,7 @@ const initialPreviewTunServiceVersion: string | null =
     ? null
     : initialPreviewTunServiceStatus === "service_outdated"
       ? "0.1.9"
-      : "0.2.0";
+      : "0.2.1";
 const initialPrefs = loadCachedUiPrefs();
 const initialConfig: AppConfig = runningInTauri
   ? {
@@ -147,6 +148,7 @@ const initialConfig: AppConfig = runningInTauri
         ? true
         : DEFAULT_APP_CONFIG.system_proxy_enabled,
       tun_enabled: previewTunNeedsAdmin ? true : DEFAULT_APP_CONFIG.tun_enabled,
+      tun_service_mode: initialPreviewTunServiceStatus === "running",
       personalization: {
         ...DEFAULT_APP_CONFIG.personalization,
         ...initialPrefs,
@@ -220,7 +222,7 @@ const initialRuntime: CoreRuntimeInfo = runningInTauri
       tun_service_status: initialDetectedOs === "windows" ? "not_installed" : "unsupported",
       tun_service_available: initialDetectedOs === "windows",
       tun_service_version: null,
-      app_version: "0.2.0",
+      app_version: "0.2.1",
       os_label: initialOsLabel,
       autostart_enabled: false,
       portable_mode: false,
@@ -266,7 +268,7 @@ const initialRuntime: CoreRuntimeInfo = runningInTauri
       tun_service_status: initialPreviewTunServiceStatus,
       tun_service_available: initialPreviewTunServiceAvailable,
       tun_service_version: initialPreviewTunServiceVersion,
-      app_version: "0.2.0",
+      app_version: "0.2.1",
       os_label: "Windows 11 x64",
       autostart_enabled: true,
       portable_mode: true,
@@ -360,6 +362,8 @@ const inFlightTasks = new Map<string, Promise<unknown>>();
 let latestTrafficSnapshot: TrafficSample = initialTraffic;
 let trafficVersionCounter = initialTrafficVersion;
 let trafficDirtyWhileHidden = false;
+let trafficGapDetectedWhileHidden = false;
+let trafficSessionEpoch = 0;
 let stateDirtyWhileHidden = false;
 
 // Shared lightweight coordination primitives
@@ -373,6 +377,7 @@ let knownLatencyProbeIds: Set<string> = new Set(["builtin_latency"]);
 let probePendingQueue: string[] = [];
 let probePauseRequested = false;
 let probeBatchFlusher: (() => void) | null = null;
+let trafficGapHandler: ((gapMs: number) => void) | null = null;
 let bootStarted = false;
 let startupPageApplied = false;
 let userNavigatedManually = false;
@@ -434,6 +439,8 @@ function flushHiddenPending(): void {
     };
     flushedTraffic = true;
   }
+  const hadHiddenTrafficGap = trafficGapDetectedWhileHidden;
+  trafficGapDetectedWhileHidden = false;
   if (stateDirtyWhileHidden) {
     stateDirtyWhileHidden = false;
     emitState();
@@ -441,15 +448,25 @@ function flushHiddenPending(): void {
   if (flushedTraffic) {
     emitTraffic();
   }
+  if (hadHiddenTrafficGap) {
+    trafficGapHandler?.(0);
+  }
 }
 
 function recordLiveTrafficSample(sample: TrafficSample): void {
+  const prevTs =
+    trafficBuffer.length > 0 ? trafficBuffer.tsAt(trafficBuffer.length - 1) : 0;
+  const hasGap = isTrafficSampleGap(prevTs, sample.timestamp_ms);
   trafficBuffer.push(sample.up_bps, sample.down_bps, sample.timestamp_ms);
   latestTrafficSnapshot = sample;
   trafficVersionCounter += 1;
   if (isDocumentHidden()) {
-    // Avoid cloning the entire AppState every second while minimized/hidden.
+    // Avoid cloning the entire AppState every second while minimized/hidden, but remember
+    // any gap observed while hidden so window restore/focus immediately backfills it.
     trafficDirtyWhileHidden = true;
+    if (hasGap) {
+      trafficGapDetectedWhileHidden = true;
+    }
     return;
   }
   trafficDirtyWhileHidden = false;
@@ -459,9 +476,14 @@ function recordLiveTrafficSample(sample: TrafficSample): void {
     trafficVersion: trafficVersionCounter,
   };
   emitTraffic();
+  if (hasGap) {
+    trafficGapHandler?.(sample.timestamp_ms - prevTs);
+  }
 }
 
 function recordTrafficStopSample(forceEmit = false): void {
+  trafficSessionEpoch += 1;
+  trafficGapDetectedWhileHidden = false;
   const stopTs = Date.now();
   if (trafficBuffer.length > 0) {
     trafficBuffer.push(0, 0, stopTs);
@@ -491,6 +513,8 @@ function recordTrafficStopSample(forceEmit = false): void {
 }
 
 function resetTrafficSession(forceEmit = false): void {
+  trafficSessionEpoch += 1;
+  trafficGapDetectedWhileHidden = false;
   trafficBuffer.clear();
   const freshSample: TrafficSample = { ...EMPTY_TRAFFIC, timestamp_ms: Date.now() };
   latestTrafficSnapshot = freshSample;
@@ -805,11 +829,14 @@ function resetCoreRuntimeOnDispose(): void {
   probePendingQueue = [];
   probePauseRequested = false;
   probeBatchFlusher = null;
+  trafficGapHandler = null;
   activeMascotTaskCount = 0;
   bootStarted = false;
   startupPageApplied = false;
   userNavigatedManually = false;
   trafficDirtyWhileHidden = false;
+  trafficGapDetectedWhileHidden = false;
+  trafficSessionEpoch += 1;
   stateDirtyWhileHidden = false;
   disposeWallpaperCache();
 }
@@ -841,6 +868,9 @@ export const storeCore = {
   },
   getLatestTraffic(): TrafficSample {
     return latestTrafficSnapshot;
+  },
+  getTrafficSessionEpoch(): number {
+    return trafficSessionEpoch;
   },
   recordLiveTrafficSample,
   recordTrafficStopSample,
@@ -878,6 +908,9 @@ export const storeCore = {
   },
   registerProbeBatchFlusher(flusher: (() => void) | null): void {
     probeBatchFlusher = flusher;
+  },
+  registerTrafficGapHandler(handler: ((gapMs: number) => void) | null): void {
+    trafficGapHandler = handler;
   },
   flushProbeBatch(): void {
     probeBatchFlusher?.();

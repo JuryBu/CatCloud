@@ -621,7 +621,7 @@ fn inspect_geodata_file(runtime_dir: &std::path::Path, candidates: &[&str]) -> V
 
 pub(super) fn collect_geodata_status(runtime_dir: &std::path::Path) -> Value {
     json!({
-        "country_mmdb": inspect_geodata_file(runtime_dir, &["Country.mmdb", "country.mmdb"]),
+        "country_mmdb": inspect_geodata_file(runtime_dir, &["Country.mmdb", "country.mmdb", "geoip.metadb"]),
         "geoip_dat": inspect_geodata_file(runtime_dir, &["geoip.dat", "GeoIP.dat"]),
         "geosite_dat": inspect_geodata_file(runtime_dir, &["geosite.dat", "GeoSite.dat"]),
         "asn_mmdb": inspect_geodata_file(runtime_dir, &["GeoLite2-ASN.mmdb", "geolite2-asn.mmdb", "asn.mmdb"]),
@@ -637,7 +637,7 @@ pub(super) async fn build_status_payload(paths: &AppPaths) -> Result<(Value, Str
         .ok()
         .and_then(|r| r.path);
     let service_snap = probe_cli_tun_service_snapshot(paths, mihomo_bin.as_deref());
-    let service_ready = service_snap.is_ready();
+    let service_ready = cfg.tun.service_mode && service_snap.is_ready();
     let tun_privilege_source =
         resolve_cli_tun_privilege_source(&caps, mihomo_bin.as_deref(), service_ready);
     let tun_privilege_ready = tun_privilege_source != TunPrivilegeSource::None;

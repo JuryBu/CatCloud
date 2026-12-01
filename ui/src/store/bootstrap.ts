@@ -13,6 +13,10 @@ import {
   normalizePreAccelInstallState,
   normalizePreAccelVerifyState,
 } from "../utils/preaccelStatus";
+import {
+  canTriggerAutoTrafficBackfill,
+  isTrafficTailStaleOnFocus,
+} from "../utils/trafficGap";
 import { type StoreCore, alignConfigWithRuntimeTun, mergeIncomingAppConfig } from "./core";
 import { createProbeProgressBatcher } from "./probeBatcher";
 import {
@@ -66,6 +70,7 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
   let nodesRefreshSeq = 0;
   let themeClockTimer: number | null = null;
   let trafficBackfillInFlight = false;
+  let lastAutoTrafficBackfillAt = 0;
   let globalPreAccelDirtyWhileHidden = false;
 
   const probeBatcher = createProbeProgressBatcher(core);
@@ -179,9 +184,21 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
   async function backfillTrafficHistory(coreRunning: boolean): Promise<void> {
     if (!isTauriEnv() || !coreRunning || trafficBackfillInFlight) return;
     trafficBackfillInFlight = true;
+    lastAutoTrafficBackfillAt = Date.now();
+    const startEpoch = core.getTrafficSessionEpoch();
     try {
       const history = await catcloudApi.getTrafficHistory();
-      if (history.length === 0) return;
+      if (
+        !core.isBootStarted() ||
+        !core.getState().runtime.running ||
+        core.getTrafficSessionEpoch() !== startEpoch
+      ) {
+        return;
+      }
+      if (history.length === 0) {
+        lastAutoTrafficBackfillAt = 0;
+        return;
+      }
 
       const trafficBuffer = core.getTrafficBuffer();
       const merged = new Map<number, { up: number; down: number; ts: number }>();
@@ -238,6 +255,7 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
           };
       core.commitBackfilledTraffic(nextLatest);
     } catch {
+      lastAutoTrafficBackfillAt = 0;
       /* ignore optional history backfill failure on older backend */
     } finally {
       trafficBackfillInFlight = false;
@@ -254,6 +272,54 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
     }));
     const cur = core.getState();
     applyPersonalizationToDom(cur.resolvedTheme, cur.config.personalization, nextWindowMode);
+  }
+
+  function triggerThrottledTrafficBackfill(): void {
+    if (!isTauriEnv() || !core.isBootStarted() || !core.getState().runtime.running) {
+      return;
+    }
+    const now = Date.now();
+    if (!canTriggerAutoTrafficBackfill(lastAutoTrafficBackfillAt, now)) {
+      return;
+    }
+    void backfillTrafficHistory(true);
+  }
+
+  /**
+   * Focus restoration guard (complements `visibilitychange` on Windows WebView2 where
+   * restoring a minimized/tray-hidden window may fire `focus` without firing `visibilitychange`):
+   * flush deferred updates (including hidden-period gaps), reconcile runtime if the core was
+   * started via tray while hidden, and backfill backend traffic ring buffer when empty or stale.
+   */
+  function handleWindowFocus(): void {
+    if (core.isDocumentHidden() || !core.isBootStarted()) {
+      return;
+    }
+    core.flushHiddenPending();
+    if (!isTauriEnv()) {
+      return;
+    }
+    const running = core.getState().runtime.running;
+    if (running) {
+      const buf = core.getTrafficBuffer();
+      const lastTs = buf.length > 0 ? buf.tsAt(buf.length - 1) : 0;
+      if (buf.length === 0 || isTrafficTailStaleOnFocus(lastTs, Date.now())) {
+        triggerThrottledTrafficBackfill();
+      }
+      return;
+    }
+    const now = Date.now();
+    if (!canTriggerAutoTrafficBackfill(lastAutoTrafficBackfillAt, now)) {
+      return;
+    }
+    lastAutoTrafficBackfillAt = now;
+    void (async () => {
+      const latestRuntime = await deps.refreshRuntime();
+      if (!core.isBootStarted()) return;
+      if (latestRuntime?.running) {
+        void backfillTrafficHistory(true);
+      }
+    })();
   }
 
   /**
@@ -602,6 +668,9 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
     if (core.isBootStarted()) return;
     core.setBootStarted(true);
     core.registerProbeBatchFlusher(probeBatcher.flush);
+    core.registerTrafficGapHandler(() => {
+      triggerThrottledTrafficBackfill();
+    });
 
     const initState = core.getState();
     applyPersonalizationToDom(
@@ -613,6 +682,7 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
     if (typeof window !== "undefined") {
       window.addEventListener("hashchange", handleHashChange);
       window.addEventListener("storage", handleStorageSync);
+      window.addEventListener("focus", handleWindowFocus);
       document.addEventListener("visibilitychange", handleVisibilityChange);
 
       themeClockTimer = window.setInterval(() => {
@@ -1029,10 +1099,13 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
       }
       window.removeEventListener("hashchange", handleHashChange);
       window.removeEventListener("storage", handleStorageSync);
+      window.removeEventListener("focus", handleWindowFocus);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     }
 
     probeBatcher.dispose();
+    core.registerTrafficGapHandler(null);
+    lastAutoTrafficBackfillAt = 0;
     globalPreAccelDirtyWhileHidden = false;
 
     groupsRefreshSeq += 1;

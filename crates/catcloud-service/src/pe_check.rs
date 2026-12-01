@@ -19,6 +19,7 @@ pub const MAX_VERSION_PROBE_OUTPUT_BYTES: usize = 8 * 1024;
 pub const ALLOWED_GEODATA_FILES: &[&str] = &[
     "geosite.dat",
     "geoip.dat",
+    "geoip.metadb",
     "Country.mmdb",
     "ASN.mmdb",
     "GeoLite2-ASN.mmdb",
@@ -345,5 +346,23 @@ mod tests {
             Path::new(r"C:\CatCloudTest\Data\runtime.yaml"),
         )
         .is_err());
+    }
+
+    #[test]
+    fn allowed_geodata_files_includes_geoip_metadb_for_mihomo_cold_start() {
+        for expected in [
+            "Country.mmdb",
+            "geoip.metadb",
+            "geoip.dat",
+            "geosite.dat",
+            "ASN.mmdb",
+        ] {
+            assert!(
+                ALLOWED_GEODATA_FILES
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(expected)),
+                "ALLOWED_GEODATA_FILES must include {expected}"
+            );
+        }
     }
 }

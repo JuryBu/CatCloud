@@ -325,9 +325,10 @@ pub(crate) fn is_proxy_takeover_active(
 }
 
 
-/// Return `true` only when TUN is configured ON AND the current process/binary holds TUN privileges.
+/// Return `true` only when TUN is configured ON AND the current process/binary holds TUN privileges
+/// under the provided configuration (respecting `cfg.tun.service_mode`).
 pub fn effective_tun_enabled(state: &AppState, cfg: &AppConfig) -> bool {
-    cfg.tun.enabled && is_tun_privilege_ready(state)
+    cfg.tun.enabled && is_tun_privilege_ready_for_config(state, cfg)
 }
 
 
@@ -354,7 +355,7 @@ pub(in crate::commands) fn config_may_have_tun(state: &AppState, cfg: &AppConfig
 /// Return `true` when the user configured TUN ON (`cfg.tun.enabled == true`) but current privileges
 /// are insufficient so TUN cannot genuinely take effect.
 pub fn tun_needs_elevation(state: &AppState, cfg: &AppConfig) -> bool {
-    cfg.tun.enabled && !is_tun_privilege_ready(state)
+    cfg.tun.enabled && !is_tun_privilege_ready_for_config(state, cfg)
 }
 
 
@@ -362,7 +363,7 @@ pub fn tun_needs_elevation(state: &AppState, cfg: &AppConfig) -> bool {
 /// without ever mutating the persisted `config.json` intent.
 pub(in crate::commands) fn effective_config_for_runtime(state: &AppState, cfg: &AppConfig) -> AppConfig {
     let mut eff = cfg.clone();
-    if eff.tun.enabled && !is_tun_privilege_ready(state) {
+    if eff.tun.enabled && !is_tun_privilege_ready_for_config(state, cfg) {
         eff.tun.enabled = false;
     }
     eff
@@ -887,26 +888,28 @@ pub(in crate::commands) fn build_tray_visual_state_with_verify_override(
 }
 
 
-/// Resolve the active OS privilege source enabling TUN virtual NIC creation:
+/// Resolve the active OS privilege source enabling TUN virtual NIC creation for a specific `cfg`:
 /// - Windows: elevated process (`ElevatedProcess`) takes precedence; otherwise ready
-///   `CatCloudHelperService` (`Service`); otherwise `None`.
+///   `CatCloudHelperService` (`Service`) when `cfg.tun.service_mode` is enabled; otherwise `None`.
 /// - Linux: root process (`ElevatedProcess`), or Mihomo binary with `cap_net_admin` (`LinuxCap`).
 /// - macOS / other: elevated process (`ElevatedProcess`) or `None`.
-pub fn resolve_tun_privilege_source(state: &AppState) -> TunPrivilegeSource {
+pub fn resolve_tun_privilege_source_for_config(
+    state: &AppState,
+    cfg: &AppConfig,
+) -> TunPrivilegeSource {
     if default_platform().capabilities().is_elevated {
         return TunPrivilegeSource::ElevatedProcess;
     }
     #[cfg(target_os = "windows")]
     {
-        if state.cached_tun_service_snapshot().is_ready() {
+        if cfg.tun.service_mode && state.cached_tun_service_snapshot().is_ready() {
             return TunPrivilegeSource::Service;
         }
     }
     #[cfg(target_os = "linux")]
     {
-        let cfg = state.snapshot_config();
         let extra = state.extra_binary_candidates();
-        if let Ok(res) = resolve_mihomo_binary(&cfg, &state.paths, &extra, false) {
+        if let Ok(res) = resolve_mihomo_binary(cfg, &state.paths, &extra, false) {
             if let Some(bin_path) = res.path {
                 if catcloud_core::platform::linux::has_mihomo_tun_capability(&bin_path) {
                     return TunPrivilegeSource::LinuxCap;
@@ -916,14 +919,27 @@ pub fn resolve_tun_privilege_source(state: &AppState) -> TunPrivilegeSource {
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        let _ = state;
+        let _ = (state, cfg);
     }
     TunPrivilegeSource::None
 }
 
 
+/// Resolve the active OS privilege source enabling TUN virtual NIC creation for the current config.
+pub fn resolve_tun_privilege_source(state: &AppState) -> TunPrivilegeSource {
+    let cfg = state.snapshot_config();
+    resolve_tun_privilege_source_for_config(state, &cfg)
+}
+
+
+/// Return `true` when TUN virtual NIC privileges are satisfied under `cfg`.
+pub fn is_tun_privilege_ready_for_config(state: &AppState, cfg: &AppConfig) -> bool {
+    resolve_tun_privilege_source_for_config(state, cfg) != TunPrivilegeSource::None
+}
+
+
 /// Return `true` when TUN virtual NIC privileges are satisfied on the current OS:
-/// - Windows: current process is elevated OR `CatCloudHelperService` is ready (`Running`).
+/// - Windows: current process is elevated OR (`cfg.tun.service_mode` AND `CatCloudHelperService` is ready).
 /// - Linux: process is root OR the resolved Mihomo core binary carries `cap_net_admin` file
 ///   capabilities so TUN works without running the desktop GUI as root.
 /// - macOS: current process is elevated (`is_elevated`).
@@ -1219,10 +1235,14 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
     let svc_snap = state.cached_tun_service_snapshot();
     let tun_priv_source = if caps.is_elevated {
         TunPrivilegeSource::ElevatedProcess
-    } else if cfg!(target_os = "windows") && svc_snap.is_ready() {
-        TunPrivilegeSource::Service
+    } else if cfg!(target_os = "windows") {
+        if cfg.tun.service_mode && svc_snap.is_ready() {
+            TunPrivilegeSource::Service
+        } else {
+            TunPrivilegeSource::None
+        }
     } else {
-        resolve_tun_privilege_source(state)
+        resolve_tun_privilege_source_for_config(state, &cfg)
     };
     let tun_admin_ready = tun_priv_source != TunPrivilegeSource::None;
     let eff_tun_by_priv = cfg.tun.enabled && tun_admin_ready;
@@ -1527,23 +1547,68 @@ fn extract_rule_snippet(text: &str) -> Option<String> {
 
 
 /// Condense verbose Mihomo `-t` / core stderr output into a concise, readable Chinese message
-/// suitable for UI toasts (extracting `level=error msg="..."` and stripping `time=... level=info`
-/// log prefixes as well as temporary `.tmp` absolute file paths).
+/// suitable for UI toasts (extracting `level=error` / `level=fatal` `msg="..."` across both
+/// newline-separated and ` | `-compacted streams, stripping `time=... level=info` prefixes and
+/// temporary `.tmp` paths), while preserving helper-service / startup / L3-restart context and
+/// `[ERR:...]` diagnostic codes instead of mislabeling them as `-t` validation failures.
 pub(in crate::commands) fn format_mihomo_error_for_user(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "核心配置校验未通过，请检查节点与分流规则配置".to_string();
     }
 
+    let is_service_or_start_err = trimmed.contains("后台提权服务")
+        || trimmed.starts_with("启动代理核心失败")
+        || trimmed.starts_with("通过后台提权服务")
+        || trimmed.contains("L3 core restart failed")
+        || trimmed.contains("L2 hot reload failed")
+        || trimmed.contains("Mihomo exited prematurely")
+        || trimmed.contains("Mihomo controller did not become ready")
+        || trimmed.starts_with("启动对比测速核心失败")
+        || trimmed.starts_with("启动中转上下行测速核心失败");
+
+    // Split by both newlines and `compact_stderr_text`'s `" | "` joiner, and search for `msg=`
+    // strictly AFTER the `level=error` / `level=fatal` token so an earlier `level=info msg=...`
+    // on the same compacted line can never hijack the extracted error reason.
     let mut extracted_msg: Option<String> = None;
-    for line in trimmed.lines() {
-        let l = line.trim();
-        let lower = l.to_ascii_lowercase();
-        if lower.contains("level=error") || lower.contains("level=fatal") {
-            if let Some(msg) = extract_logfmt_msg(l) {
-                extracted_msg = Some(msg);
+    for raw_line in trimmed.lines() {
+        for seg in raw_line.split(" | ") {
+            let s = seg.trim();
+            let lower = s.to_ascii_lowercase();
+            let lvl_pos = lower
+                .find("level=fatal")
+                .or_else(|| lower.find("level=error"));
+            if let Some(pos) = lvl_pos {
+                if let Some(msg) = extract_logfmt_msg(&s[pos..]) {
+                    extracted_msg = Some(msg);
+                }
             }
         }
+    }
+
+    if is_service_or_start_err {
+        if let Some(msg) = extracted_msg {
+            let cleaned_core = strip_config_file_test_failed_prefix(&msg);
+            if !cleaned_core.is_empty() {
+                let prefix = trimmed
+                    .split_once("；核心输出：")
+                    .or_else(|| trimmed.split_once("; 核心输出："))
+                    .or_else(|| trimmed.split_once("（内核输出："))
+                    .or_else(|| trimmed.split_once("；stderr："))
+                    .or_else(|| trimmed.split_once("(output:"))
+                    .map(|(head, _)| head.trim())
+                    .or_else(|| {
+                        trimmed
+                            .find("在启动阶段提前退出：")
+                            .map(|idx| trimmed[..idx + "在启动阶段提前退出".len()].trim())
+                    })
+                    .filter(|head| !head.is_empty());
+                if let Some(head) = prefix {
+                    return format!("{head}（核心报错：{cleaned_core}）");
+                }
+            }
+        }
+        return trimmed.to_string();
     }
 
     let core_detail = if let Some(msg) = extracted_msg {

@@ -65,7 +65,9 @@ pub fn compile_mihomo_config_with_runtime_dir(
             let geoip = if cfg.geodata.geodata_mode {
                 dir.join("geoip.dat").is_file() || dir.join("GeoIP.dat").is_file()
             } else {
-                dir.join("Country.mmdb").is_file() || dir.join("country.mmdb").is_file()
+                dir.join("Country.mmdb").is_file()
+                    || dir.join("country.mmdb").is_file()
+                    || dir.join("geoip.metadb").is_file()
             };
             (geosite, geoip)
         }
@@ -1186,4 +1188,51 @@ fn reconcile_post_override_dialer_and_tun_mtu(
     }
 
     (total_dialers, effective_mtu)
+}
+
+#[cfg(test)]
+mod geoip_metadb_tests {
+    use super::*;
+    use crate::models::AppConfig;
+
+    #[test]
+    fn compiler_recognizes_geoip_metadb_without_country_mmdb() {
+        let tmp = std::env::temp_dir().join(format!(
+            "catcloud_geoip_metadb_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Only place `geoip.metadb` (no `Country.mmdb` or `geoip.dat`).
+        std::fs::write(tmp.join("geoip.metadb"), b"placeholder-metadb").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.geodata.geodata_mode = false;
+        cfg.rules_override.domestic_direct_enabled = true;
+        let ports = crate::core_adapter::port_guard::AllocatedPorts {
+            bind_host: "127.0.0.1".to_string(),
+            mixed_port: 17890,
+            controller_port: 19090,
+            dns_port: 11053,
+            shifted: Vec::new(),
+        };
+        let empty_filter = HashMap::new();
+        let input = CompileInput {
+            config: &cfg,
+            nodes: &[],
+            groups: &[],
+            relays: &[],
+            controller_secret: "test-secret",
+            allocated_ports: &ports,
+            extra_prepend_rules: &[],
+            extra_fake_ip_filters: &[],
+            group_filtered_members: &empty_filter,
+        };
+        let compiled = compile_mihomo_config_with_runtime_dir(&input, Some(&tmp))
+            .expect("compile with geoip.metadb");
+        assert!(
+            compiled.yaml.contains("GEOIP,CN,DIRECT"),
+            "compiler must recognize geoip.metadb as available GeoIP database"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

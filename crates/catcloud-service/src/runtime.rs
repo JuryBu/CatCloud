@@ -2,14 +2,14 @@
 //!
 //! Enforces strict runtime isolation:
 //! - Runs `mihomo.exe` exclusively inside the protected `<service_root>\runtime\` directory.
-//! - Synchronizes only 4 whitelisted GeoData files (`<= 64 MiB`, non-reparse) read-only.
+//! - Synchronizes only whitelisted GeoData files (`<= 64 MiB`, non-reparse) read-only.
 //! - Runs every config through the YAML AST sanitizer before writing `<runtime>\runtime.yaml`.
 //! - Hosts a per-core filtered HTTP/WS proxy on `127.0.0.1:<controller_port>` forwarding to a
 //!   service-private ephemeral internal port and secret.
 //! - Spawns each core suspended (`CREATE_SUSPENDED | CREATE_NO_WINDOW`), attempts to drop
 //!   redundant high-impact token privileges, binds to a dedicated anonymous Job Object
 //!   (`KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION | UILIMIT_ALL`), and resumes.
-//! - Captures `stderr` into a 16 KiB in-memory ring buffer (zero writes to user directories).
+//! - Captures merged `stdout+stderr` into a 16 KiB in-memory ring buffer (zero writes to user dirs).
 //! - Runs an event-driven `OpenProcess(SYNCHRONIZE)` + `WaitForMultipleObjects` owner watchdog
 //!   for sub-10ms orphan reclamation.
 
@@ -42,13 +42,15 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::TcpListener as StdTcpListener;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, FILETIME, GENERIC_READ,
-    GENERIC_WRITE, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LUID,
-    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION,
+    ERROR_USER_MAPPED_FILE, FILETIME, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LUID, STILL_ACTIVE, SetHandleInformation,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, DuplicateTokenEx, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
@@ -70,10 +72,10 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
-    CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, GetProcessTimes, INFINITE,
-    OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOW, SetEvent, TerminateProcess, WaitForMultipleObjects,
-    WaitForSingleObject,
+    CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes,
+    INFINITE, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOW, SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 const STDERR_RING_CAPACITY: usize = 16 * 1024;
@@ -110,11 +112,12 @@ const ALLOWED_SYSTEM_ENV_KEYS: &[&str] = &[
     "WINDIR",
 ];
 
-/// Bounded in-memory ring buffer capturing `mihomo.exe` stderr without touching user disks.
+/// Bounded in-memory ring buffer capturing `mihomo.exe` merged stdout+stderr without touching user disks.
 #[derive(Debug)]
 pub struct StderrRingBuffer {
     buf: VecDeque<u8>,
     capacity: usize,
+    total_written: u64,
 }
 
 impl StderrRingBuffer {
@@ -122,17 +125,24 @@ impl StderrRingBuffer {
         Self {
             buf: VecDeque::with_capacity(capacity.min(4096)),
             capacity,
+            total_written: 0,
         }
     }
 
     pub fn clear(&mut self) {
         self.buf.clear();
+        self.total_written = 0;
+    }
+
+    pub fn total_written(&self) -> u64 {
+        self.total_written
     }
 
     pub fn push_bytes(&mut self, data: &[u8]) {
         if self.capacity == 0 || data.is_empty() {
             return;
         }
+        self.total_written = self.total_written.saturating_add(data.len() as u64);
         if data.len() >= self.capacity {
             self.buf.clear();
             let tail = &data[data.len() - self.capacity..];
@@ -148,6 +158,18 @@ impl StderrRingBuffer {
 
     pub fn snapshot_utf8(&self) -> String {
         let bytes: Vec<u8> = self.buf.iter().copied().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Return only bytes written after `since_written` (clamped to current ring buffer bounds).
+    pub fn snapshot_since_utf8(&self, since_written: u64) -> String {
+        let delta = self.total_written.saturating_sub(since_written) as usize;
+        if delta == 0 || self.buf.is_empty() {
+            return String::new();
+        }
+        let take = delta.min(self.buf.len());
+        let skip = self.buf.len() - take;
+        let bytes: Vec<u8> = self.buf.iter().skip(skip).copied().collect();
         String::from_utf8_lossy(&bytes).into_owned()
     }
 }
@@ -214,11 +236,13 @@ pub struct CoreStatusSnapshot {
     pub started_at: Option<String>,
 }
 
-/// Structured runtime operation error mapping directly to RPC `code` + `error`.
+/// Structured runtime operation error mapping directly to RPC `code` + `error`
+/// (with optional current-attempt `stderr_tail` attached only when a core was actually spawned/reloaded).
 #[derive(Debug, Clone)]
 pub struct RuntimeError {
     pub code: &'static str,
     pub message: String,
+    pub stderr_tail: Option<String>,
 }
 
 impl RuntimeError {
@@ -226,7 +250,15 @@ impl RuntimeError {
         Self {
             code,
             message: message.into(),
+            stderr_tail: None,
         }
+    }
+
+    pub fn with_stderr_tail(mut self, tail: String) -> Self {
+        if !tail.trim().is_empty() {
+            self.stderr_tail = Some(tail);
+        }
+        self
     }
 }
 
@@ -241,6 +273,9 @@ struct RunningCoreInstance {
     started_at: String,
     job_handle: SendHandle,
     process_handle: SendHandle,
+    core_alive: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+    output_thread: Option<std::thread::JoinHandle<()>>,
     proxy: FilteredProxyHandle,
     watchdog_cancel: Option<SendHandle>,
     watchdog_thread: Option<std::thread::JoinHandle<()>>,
@@ -250,7 +285,11 @@ struct RunningCoreInstance {
 impl RunningCoreInstance {
     fn is_process_alive(&self) -> bool {
         // SAFETY: Non-blocking liveness poll (`timeout = 0`) on owned process handle.
-        unsafe { WaitForSingleObject(self.process_handle.0, 0) == WAIT_TIMEOUT }
+        let alive = unsafe { WaitForSingleObject(self.process_handle.0, 0) == WAIT_TIMEOUT };
+        if !alive {
+            self.core_alive.store(false, Ordering::Release);
+        }
+        alive
     }
 
     fn snapshot(&self) -> CoreStatusSnapshot {
@@ -336,7 +375,7 @@ impl CoreRuntimeManager {
         };
 
         if let Some(dead) = stale {
-            teardown_instance(dead, false).await;
+            teardown_instance(dead, false, false).await;
         }
         snap
     }
@@ -432,7 +471,7 @@ impl CoreRuntimeManager {
             guard.take()
         };
         if let Some(old_inst) = prev {
-            teardown_instance(old_inst, true).await;
+            teardown_instance(old_inst, true, true).await;
         }
 
         // 8. Prepare protected `<service_root>\runtime\` & `\tmp`, sync whitelisted GeoData,
@@ -456,17 +495,24 @@ impl CoreRuntimeManager {
         )
         .map_err(|e| RuntimeError::new("ERR:START_FAILED", e))?;
 
-        // 9. Reset stderr ring buffer and start filtered HTTP/WS proxy on client_port.
+        // 9. Reset output ring buffer and start filtered HTTP/WS proxy on client_port with
+        //    lock-free core liveness awareness (immediate 503 if the core exits prematurely).
         {
             let mut ring = self.stderr_ring.lock().unwrap_or_else(|e| e.into_inner());
             ring.clear();
         }
+        let core_alive = Arc::new(AtomicBool::new(true));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let core_alive_for_proxy = Arc::clone(&core_alive);
+        let liveness_probe: crate::proxy::CoreLivenessProbe =
+            Arc::new(move || core_alive_for_proxy.load(Ordering::Acquire));
 
-        let proxy = FilteredProxyHandle::start(
+        let proxy = FilteredProxyHandle::start_with_liveness(
             client_port,
             internal_port,
             input.client_controller_secret.clone(),
             internal_secret.clone(),
+            Some(liveness_probe),
         )
         .await
         .map_err(|e| RuntimeError::new("ERR:START_FAILED", e))?;
@@ -481,11 +527,15 @@ impl CoreRuntimeManager {
             gomemlimit,
             gogc,
             Arc::clone(&self.stderr_ring),
+            Arc::clone(&core_alive),
+            Arc::clone(&stopping),
         ) {
             Ok(s) => s,
             Err(e) => {
+                stopping.store(true, Ordering::Release);
+                core_alive.store(false, Ordering::Release);
                 proxy.shutdown().await;
-                return Err(RuntimeError::new("ERR:START_FAILED", e));
+                return Err(RuntimeError::new("ERR:START_FAILED", e).with_stderr_tail(self.stderr_tail()));
             }
         };
 
@@ -503,11 +553,19 @@ impl CoreRuntimeManager {
             ) {
                 Ok((cancel, thread)) => (Some(cancel), Some(thread)),
                 Err(e) => {
+                    stopping.store(true, Ordering::Release);
+                    core_alive.store(false, Ordering::Release);
                     unsafe {
                         let _ = TerminateJobObject(spawned.job_handle.0, 1);
                     }
+                    if let Some(out_t) = spawned.output_thread {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = out_t.join();
+                        })
+                        .await;
+                    }
                     proxy.shutdown().await;
-                    return Err(RuntimeError::new("ERR:START_FAILED", e));
+                    return Err(RuntimeError::new("ERR:START_FAILED", e).with_stderr_tail(self.stderr_tail()));
                 }
             }
         } else {
@@ -525,6 +583,9 @@ impl CoreRuntimeManager {
             started_at,
             job_handle: spawned.job_handle,
             process_handle: spawned.process_handle,
+            core_alive,
+            stopping,
+            output_thread: spawned.output_thread,
             proxy,
             watchdog_cancel,
             watchdog_thread,
@@ -557,12 +618,12 @@ impl CoreRuntimeManager {
                 let dead = guard.take();
                 drop(guard);
                 if let Some(d) = dead {
-                    teardown_instance(d, false).await;
+                    teardown_instance(d, false, false).await;
                 }
-                return Err(RuntimeError::new(
-                    "ERR:NOT_RUNNING",
-                    "managed core process has already exited",
-                ));
+                return Err(
+                    RuntimeError::new("ERR:NOT_RUNNING", "managed core process has already exited")
+                        .with_stderr_tail(self.stderr_tail()),
+                );
             }
             if let Some(exp_pid) = input.expected_pid {
                 if inst.pid != exp_pid {
@@ -614,6 +675,12 @@ impl CoreRuntimeManager {
         )
         .map_err(|e| RuntimeError::new("ERR:RELOAD_FAILED", e))?;
 
+        let ring_mark = self
+            .stderr_ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_written();
+
         internal_put_reload_config(
             internal_port,
             &internal_secret,
@@ -621,7 +688,14 @@ impl CoreRuntimeManager {
             Duration::from_secs(4),
         )
         .await
-        .map_err(|e| RuntimeError::new("ERR:RELOAD_FAILED", e))?;
+        .map_err(|e| {
+            let delta_tail = self
+                .stderr_ring
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot_since_utf8(ring_mark);
+            RuntimeError::new("ERR:RELOAD_FAILED", e).with_stderr_tail(delta_tail)
+        })?;
 
         let mut guard = self.active.lock().await;
         let Some(inst) = guard.as_mut() else {
@@ -678,7 +752,7 @@ impl CoreRuntimeManager {
                 drop(guard);
                 if let Some(d) = dead {
                     let old_pid = d.pid;
-                    teardown_instance(d, false).await;
+                    teardown_instance(d, false, false).await;
                     return (
                         CoreStatusSnapshot {
                             running: false,
@@ -727,7 +801,7 @@ impl CoreRuntimeManager {
 
         if let Some(inst) = to_stop {
             let stopped_pid = inst.pid;
-            teardown_instance(inst, input.disable_tun_first).await;
+            teardown_instance(inst, input.disable_tun_first, true).await;
             return (
                 CoreStatusSnapshot {
                     running: false,
@@ -788,12 +862,12 @@ impl CoreRuntimeManager {
                 let dead = guard.take();
                 drop(guard);
                 if let Some(d) = dead {
-                    teardown_instance(d, false).await;
+                    teardown_instance(d, false, false).await;
                 }
-                return Err(RuntimeError::new(
-                    "ERR:NOT_RUNNING",
-                    "managed core process has already exited",
-                ));
+                return Err(
+                    RuntimeError::new("ERR:NOT_RUNNING", "managed core process has already exited")
+                        .with_stderr_tail(self.stderr_tail()),
+                );
             }
             if let Some(exp_pid) = input.expected_pid {
                 if inst.pid != exp_pid {
@@ -922,12 +996,12 @@ impl CoreRuntimeManager {
                 let dead = guard.take();
                 drop(guard);
                 if let Some(d) = dead {
-                    teardown_instance(d, false).await;
+                    teardown_instance(d, false, false).await;
                 }
-                return Err(RuntimeError::new(
-                    "ERR:NOT_RUNNING",
-                    "managed core process has already exited",
-                ));
+                return Err(
+                    RuntimeError::new("ERR:NOT_RUNNING", "managed core process has already exited")
+                        .with_stderr_tail(self.stderr_tail()),
+                );
             }
             let Some(ref pending) = inst.pending_handoff else {
                 return Err(RuntimeError::new(
@@ -1032,7 +1106,7 @@ impl CoreRuntimeManager {
             }
         };
         if let Some(inst) = expired_inst {
-            teardown_instance(inst, true).await;
+            teardown_instance(inst, true, true).await;
         }
     }
 
@@ -1108,7 +1182,17 @@ async fn disarm_watchdog_pair(
     drop(cancel_guard);
 }
 
-async fn teardown_instance(mut inst: RunningCoreInstance, disable_tun_first: bool) {
+async fn teardown_instance(
+    mut inst: RunningCoreInstance,
+    disable_tun_first: bool,
+    intentional_stop: bool,
+) {
+    // Only mark intentional teardown when actively stopping the core so an already-exited
+    // process still lets its output reader thread record the real Win32 exit code & fatal lines.
+    if intentional_stop {
+        inst.stopping.store(true, Ordering::Release);
+    }
+
     // 1. Disarm watchdog first and keep `cancel_guard` open until the watchdog thread finishes.
     disarm_watchdog_pair(inst.watchdog_cancel.take(), inst.watchdog_thread.take()).await;
 
@@ -1144,6 +1228,20 @@ async fn teardown_instance(mut inst: RunningCoreInstance, disable_tun_first: boo
         }
     })
     .await;
+
+    // Join the output reader thread so final fatal lines & Win32 exit code finish draining into
+    // `stderr_ring` before returning and no stale reader thread can leak into a subsequent StartCore.
+    if let Some(out_thread) = inst.output_thread.take() {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::task::spawn_blocking(move || {
+                let _ = out_thread.join();
+            }),
+        )
+        .await;
+    }
+
+    inst.core_alive.store(false, Ordering::Release);
 }
 
 fn validate_and_resolve_user_paths(
@@ -1417,6 +1515,7 @@ struct SpawnedMihomo {
     process_start_time_unix: u64,
     job_handle: SendHandle,
     process_handle: SendHandle,
+    output_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 fn create_isolated_core_job() -> Result<SendHandle, String> {
@@ -1552,7 +1651,7 @@ fn build_minimal_environment_block(
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| r"C:\Windows".to_string());
-    let safe_path = format!(r"{sys_root}\System32;{sys_root}");
+    let safe_path = format!(r"{sys_root}\System32;{sys_root};{sys_root}\System32\Wbem");
     let tmp_str = strip_verbatim_prefix(runtime_tmp_dir)
         .to_string_lossy()
         .into_owned();
@@ -1612,33 +1711,58 @@ fn spawn_managed_mihomo(
     gomemlimit_mib: u64,
     gogc: u32,
     stderr_ring: Arc<StdMutex<StderrRingBuffer>>,
+    core_alive: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
 ) -> Result<SpawnedMihomo, String> {
     let job = create_isolated_core_job()?;
 
-    // Create anonymous stderr pipe: write end inheritable, read end strictly non-inheritable.
+    // Create anonymous merged stdout+stderr pipe: write ends inheritable, read end strictly
+    // non-inheritable. Mihomo writes all `Infoln`/`Warnln`/`Errorln`/`Fatalln` diagnostics to
+    // `os.Stdout` (only Go panics write `os.Stderr`), so capturing both into the bounded 16 KiB
+    // in-memory ring buffer eliminates blank startup diagnostics without touching user disks.
     let pipe_sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: std::ptr::null_mut(),
         bInheritHandle: 1,
     };
-    let mut stderr_read_raw: HANDLE = std::ptr::null_mut();
+    let mut output_read_raw: HANDLE = std::ptr::null_mut();
     let mut stderr_write_raw: HANDLE = std::ptr::null_mut();
-    if unsafe { CreatePipe(&mut stderr_read_raw, &mut stderr_write_raw, &pipe_sa, 16 * 1024) } == 0
+    if unsafe { CreatePipe(&mut output_read_raw, &mut stderr_write_raw, &pipe_sa, 16 * 1024) } == 0
     {
         let err = unsafe { GetLastError() };
-        return Err(format!("CreatePipe(stderr) failed (win32_err={err})"));
+        return Err(format!("CreatePipe(output) failed (win32_err={err})"));
     }
-    let stderr_read = OwnedHandle(stderr_read_raw);
+    let output_read = OwnedHandle(output_read_raw);
     let stderr_write = OwnedHandle(stderr_write_raw);
-    if unsafe { SetHandleInformation(stderr_read.0, HANDLE_FLAG_INHERIT, 0) } == 0 {
+    if unsafe { SetHandleInformation(output_read.0, HANDLE_FLAG_INHERIT, 0) } == 0 {
         let err = unsafe { GetLastError() };
         return Err(format!(
-            "SetHandleInformation(stderr_read, !INHERIT) failed (win32_err={err})"
+            "SetHandleInformation(output_read, !INHERIT) failed (win32_err={err})"
         ));
     }
 
+    let mut stdout_write_raw: HANDLE = std::ptr::null_mut();
+    // SAFETY: Duplicates inheritable anonymous pipe write handle for `hStdOutput`.
+    if unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            stderr_write.0,
+            GetCurrentProcess(),
+            &mut stdout_write_raw,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    } == 0
+    {
+        let err = unsafe { GetLastError() };
+        return Err(format!(
+            "DuplicateHandle(stdout_write) failed (win32_err={err})"
+        ));
+    }
+    let stdout_write = OwnedHandle(stdout_write_raw);
+
     let nul_in = open_inheritable_nul_handle(GENERIC_READ)?;
-    let nul_out = open_inheritable_nul_handle(GENERIC_WRITE)?;
 
     let clean_exe = strip_verbatim_prefix(mihomo_exe);
     let clean_runtime = strip_verbatim_prefix(runtime_root);
@@ -1658,7 +1782,7 @@ fn spawn_managed_mihomo(
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = nul_in.0;
-    si.hStdOutput = nul_out.0;
+    si.hStdOutput = stdout_write.0;
     si.hStdError = stderr_write.0;
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1715,10 +1839,10 @@ fn spawn_managed_mihomo(
         }
     }
 
-    // Close child-inherited write ends immediately in parent so stderr reader sees EOF on exit.
+    // Close child-inherited write ends immediately in parent so output reader sees EOF on exit.
     drop(stderr_write);
+    drop(stdout_write);
     drop(nul_in);
-    drop(nul_out);
 
     let proc_handle = SendHandle(pi.hProcess);
     let thread_handle = OwnedHandle(pi.hThread);
@@ -1747,13 +1871,37 @@ fn spawn_managed_mihomo(
 
     let process_start_time_unix = query_process_start_time_unix(proc_handle.0);
 
-    // Spawn dedicated lightweight reader thread draining stderr into the 16 KiB ring buffer.
-    let raw_read = stderr_read.into_raw() as usize;
-    let _ = std::thread::Builder::new()
-        .name("catcloud-svc-stderr".to_string())
+    // Duplicate a non-inheritable query/wait handle for the output drainer thread so unexpected
+    // exits immediately flip `core_alive = false` and record the exact Win32 exit code.
+    let mut proc_dup_raw: HANDLE = std::ptr::null_mut();
+    let proc_dup_opt = if unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            proc_handle.0,
+            GetCurrentProcess(),
+            &mut proc_dup_raw,
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            0,
+        )
+    } != 0
+        && !proc_dup_raw.is_null()
+    {
+        Some(SendHandle(proc_dup_raw))
+    } else {
+        None
+    };
+
+    // Spawn dedicated lightweight reader thread draining merged stdout+stderr into the 16 KiB ring.
+    // Transfer the pipe read handle inside `SendHandle` so spawn failure closes it cleanly without leaking.
+    let read_guard = SendHandle(output_read.into_raw());
+    let stopping_for_thread = Arc::clone(&stopping);
+    let core_alive_for_thread = Arc::clone(&core_alive);
+    let output_thread = std::thread::Builder::new()
+        .name("catcloud-svc-output".to_string())
         .spawn(move || {
             // SAFETY: Transfers unique ownership of the non-inheritable anonymous pipe read end.
-            let mut file = unsafe { std::fs::File::from_raw_handle(raw_read as HANDLE) };
+            let mut file = unsafe { std::fs::File::from_raw_handle(read_guard.into_raw()) };
             let mut chunk = [0u8; 2048];
             loop {
                 match file.read(&mut chunk) {
@@ -1764,13 +1912,47 @@ fn spawn_managed_mihomo(
                     }
                 }
             }
-        });
+            if let Some(proc_dup) = proc_dup_opt {
+                if !stopping_for_thread.load(Ordering::Acquire) {
+                    let exited =
+                        unsafe { WaitForSingleObject(proc_dup.0, 1000) == WAIT_OBJECT_0 };
+                    if exited {
+                        let mut code: u32 = STILL_ACTIVE as u32;
+                        if unsafe { GetExitCodeProcess(proc_dup.0, &mut code) } != 0
+                            && code != STILL_ACTIVE as u32
+                        {
+                            let note = format!(
+                                "\n[catcloud-service] managed mihomo exited (exit_code={code}, hex=0x{code:08x})\n"
+                            );
+                            let mut ring =
+                                stderr_ring.lock().unwrap_or_else(|e| e.into_inner());
+                            ring.push_bytes(note.as_bytes());
+                        }
+                        // Flip `core_alive = false` AFTER recording exit code so fast 503 callers
+                        // reading `stderr_tail` immediately observe both fatal logs and exit code.
+                        core_alive_for_thread.store(false, Ordering::Release);
+                    }
+                }
+                drop(proc_dup);
+            } else if !stopping_for_thread.load(Ordering::Acquire) {
+                core_alive_for_thread.store(false, Ordering::Release);
+            }
+        })
+        .map_err(|e| {
+            stopping.store(true, Ordering::Release);
+            core_alive.store(false, Ordering::Release);
+            unsafe {
+                let _ = TerminateJobObject(job.0, 1);
+            }
+            format!("failed to spawn output reader thread: {e}")
+        })?;
 
     Ok(SpawnedMihomo {
         pid,
         process_start_time_unix,
         job_handle: job,
         process_handle: proc_handle,
+        output_thread: Some(output_thread),
     })
 }
 

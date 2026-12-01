@@ -617,6 +617,9 @@ export function buildMergedSettingsPatch(
     },
     tun: {
       stack_mode: draft.tun_stack_mode,
+      ...(typeof draft.tun_service_mode === "boolean"
+        ? { service_mode: draft.tun_service_mode }
+        : {}),
     },
     dns: {
       ...extDns,

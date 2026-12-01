@@ -47,7 +47,7 @@ use crate::commands::tray_runtime::emit_config_updated;
 use crate::commands::tray_runtime::format_mihomo_error_for_user;
 use crate::commands::tray_runtime::has_enabled_nodes;
 use crate::commands::tray_runtime::has_non_empty_inline_override_yaml;
-use crate::commands::tray_runtime::is_tun_privilege_ready;
+use crate::commands::tray_runtime::is_tun_privilege_ready_for_config;
 use crate::commands::tray_runtime::tun_needs_admin_error_message;
 
 #[tauri::command]
@@ -97,18 +97,22 @@ where
         normalize_ui_language(&next.personalization.language).to_string()
     };
 
-    let mut tun_ready = is_tun_privilege_ready(state);
-    if !old.tun.enabled && next.tun.enabled && !tun_ready {
+    let mut old_tun_ready = is_tun_privilege_ready_for_config(state, &old);
+    let mut next_tun_ready = is_tun_privilege_ready_for_config(state, &next);
+    if ((!old.tun.enabled && next.tun.enabled) || (!old.tun.service_mode && next.tun.service_mode))
+        && !next_tun_ready
+    {
         let _ = state.refresh_tun_service_snapshot_async(true).await;
-        tun_ready = is_tun_privilege_ready(state);
+        old_tun_ready = is_tun_privilege_ready_for_config(state, &old);
+        next_tun_ready = is_tun_privilege_ready_for_config(state, &next);
     }
-    let old_eff_tun = old.tun.enabled && tun_ready;
-    let next_eff_tun = next.tun.enabled && tun_ready;
+    let old_eff_tun = old.tun.enabled && old_tun_ready;
+    let next_eff_tun = next.tun.enabled && next_tun_ready;
     let was_core_running =
         state.snapshot_runtime().running || state.adapter.has_live_controller().await;
     let was_tun_active = was_core_running && old_eff_tun;
 
-    if !old.tun.enabled && next.tun.enabled && !tun_ready {
+    if !old.tun.enabled && next.tun.enabled && !next_tun_ready {
         return Err(tun_needs_admin_error_message());
     }
 
@@ -124,6 +128,7 @@ where
 
     if (!old.system_proxy.enabled && next.system_proxy.enabled)
         || (!old.tun.enabled && next.tun.enabled)
+        || (!old_eff_tun && next_eff_tun)
     {
         if !has_enabled_nodes(state)? {
             return Err("暂无可用节点，请先导入订阅".to_string());
@@ -133,10 +138,6 @@ where
     let disabling_all_proxy = (old.system_proxy.enabled || old_eff_tun)
         && !next.system_proxy.enabled
         && !next_eff_tun;
-
-    if old_eff_tun && !next.tun.enabled && state.adapter.has_live_controller().await {
-        let _ = state.adapter.disable_tun_gracefully().await;
-    }
 
     config::save(&state.paths, &next).map_err(|e| format!("保存配置文件失败：{e}"))?;
     if let Ok(mut guard) = state.config.write() {
@@ -154,6 +155,11 @@ where
         && !latest_before_stop.system_proxy.enabled
         && !latest_eff_tun
     {
+        // Gracefully disable TUN only once we have committed to stopping the core (never
+        // before preflight validation on reload paths, so rejected reloads roll back cleanly).
+        if old_eff_tun && state.adapter.has_live_controller().await {
+            let _ = state.adapter.disable_tun_gracefully().await;
+        }
         // Clear OS proxy before stopping main core so host internet is never blackholed.
         if old.system_proxy.enabled {
             let _ = clear_system_proxy_if_owned_with_hint(state, true);
@@ -238,9 +244,11 @@ where
         }
     }
 
-    let now_core_running =
-        state.snapshot_runtime().running || state.adapter.has_live_controller().await;
-    let now_tun_active = now_core_running && effective_tun_enabled(state, &next);
+    let rt_now = state.snapshot_runtime();
+    let now_core_running = rt_now.running || state.adapter.has_live_controller().await;
+    let now_tun_active = now_core_running
+        && effective_tun_enabled(state, &next)
+        && (!rt_now.managed_by_service || rt_now.tun_active_in_core);
     let preaccel_changed = should_sync_standalone_preaccel_on_config_change(&old, &next);
 
     if !next.preaccel.enabled

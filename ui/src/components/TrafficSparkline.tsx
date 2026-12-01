@@ -358,11 +358,21 @@ export function TrafficSparkline({
   const lastRenderedVersionRef = useRef<number>(liveVersion);
 
   useEffect(() => {
-    const onVisibility = () => {
+    const syncVisibility = () => {
       setIsVisible(document.visibilityState === "visible");
     };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
+    const onFocus = () => {
+      // Windows WebView2 can restore a minimized window with `focus` without firing `visibilitychange`.
+      if (typeof document === "undefined" || !document.hidden) {
+        setIsVisible(true);
+      }
+    };
+    document.addEventListener("visibilitychange", syncVisibility);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibility);
+      window.removeEventListener("focus", onFocus);
+    };
   }, []);
 
   const redrawPaused = Boolean(paused) || !isVisible || !sparklineEnabled;

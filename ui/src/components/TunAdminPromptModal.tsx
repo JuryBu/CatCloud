@@ -51,7 +51,16 @@ export function TunAdminPromptModal() {
   }
 
   const serviceStatus = runtime.tun_service_status;
-  const winServiceCopy = isWinServiceSyncStatus(serviceStatus)
+  const winServiceCopy =
+    serviceStatus === "running"
+      ? {
+          ariaLabel: dict.tunPrompt.winServiceAria,
+          title: dict.tunPrompt.winServiceSwitchTitle,
+          desc: dict.tunPrompt.winServiceSwitchDesc,
+          actionLabel: dict.tunPrompt.winServiceSwitchAction,
+          busyLabel: dict.tunPrompt.winServiceSwitchBusy,
+        }
+      : isWinServiceSyncStatus(serviceStatus)
     ? {
         ariaLabel: dict.tunPrompt.winServiceAria,
         title: dict.tunPrompt.winServiceSyncTitle,

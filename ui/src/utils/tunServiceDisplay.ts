@@ -49,6 +49,9 @@ export function resolveTunNeedsAuthLabel(
   if (!isWinServiceModeSupported(platformOs, serviceAvailable, serviceStatus)) {
     return compact ? dict.home.tunNeedsAdminShort : dict.home.tunNeedsAdmin;
   }
+  if (serviceStatus === "running") {
+    return compact ? dict.home.tunNeedsAdminShort : dict.home.tunNeedsAdmin;
+  }
   if (isWinServiceSyncStatus(serviceStatus)) {
     return compact ? dict.home.tunServiceSyncShort : dict.home.tunServiceSync;
   }
@@ -72,6 +75,9 @@ export function resolveTunNeedsAuthHover(
 ): string {
   if (!isWinServiceModeSupported(platformOs, serviceAvailable, serviceStatus)) {
     return dict.home.tunNeedsAdminHover;
+  }
+  if (serviceStatus === "running") {
+    return dict.tunService.hintAdminFallbackClick;
   }
   if (isWinServiceSyncStatus(serviceStatus)) {
     return dict.home.tunServiceSyncHover;
@@ -112,6 +118,9 @@ export function resolveTunToggleTooltip(
       return dict.tunService.hintNeedsAuthMacos;
     }
     if (winService) {
+      if (opts.serviceStatus === "running") {
+        return dict.tunService.hintAdminFallbackClick;
+      }
       if (isWinServiceSyncStatus(opts.serviceStatus)) {
         return dict.tunService.hintSyncClick;
       }
@@ -138,6 +147,9 @@ export function resolveTunToggleTooltip(
     return dict.tunService.hintEnableMacos;
   }
   if (winService) {
+    if (opts.serviceStatus === "running") {
+      return dict.tunService.hintAdminFallbackClick;
+    }
     if (isWinServiceSyncStatus(opts.serviceStatus)) {
       return dict.tunService.hintSyncClick;
     }
@@ -159,6 +171,9 @@ export function resolveWinServiceShortStatePhrase(
   dict: UiDict,
   serviceStatus?: TunServiceStatusKind
 ): string {
+  if (serviceStatus === "running") {
+    return dict.tunService.shortPhraseAdminFallback;
+  }
   if (isWinServiceSyncStatus(serviceStatus)) {
     return dict.tunService.shortPhraseSync;
   }

@@ -14,25 +14,24 @@ import { buildPendingExitIp } from "../types";
 
 function mergeServiceStatusIntoRuntime(
   runtime: CoreRuntimeInfo,
-  svc: TunServiceStatusDto
+  svc: TunServiceStatusDto,
+  serviceModeEnabled: boolean
 ): CoreRuntimeInfo {
-  const nextPrivilegeSource =
-    svc.status === "running"
-      ? "service"
-      : runtime.tun_privilege_source === "service"
-        ? "none"
-        : runtime.tun_privilege_source;
-  const nextAdminReady =
-    svc.status === "running"
-      ? true
-      : runtime.tun_privilege_source === "elevated_process" ||
-          runtime.tun_privilege_source === "linux_cap"
-        ? runtime.tun_admin_ready
-        : false;
-  const nextNeedsElevation =
-    svc.status === "running"
-      ? false
-      : Boolean(runtime.tun_configured) && !nextAdminReady && !runtime.tun_enabled;
+  const serviceActive = svc.status === "running" && serviceModeEnabled;
+  const nextPrivilegeSource = serviceActive
+    ? "service"
+    : runtime.tun_privilege_source === "service"
+      ? "none"
+      : runtime.tun_privilege_source;
+  const nextAdminReady = serviceActive
+    ? true
+    : runtime.tun_privilege_source === "elevated_process" ||
+        runtime.tun_privilege_source === "linux_cap"
+      ? runtime.tun_admin_ready
+      : false;
+  const nextNeedsElevation = serviceActive
+    ? false
+    : Boolean(runtime.tun_configured) && !nextAdminReady && !runtime.tun_enabled;
   return {
     ...runtime,
     tun_service_status: svc.status,
@@ -254,7 +253,11 @@ export function createProxyCoreActions(core: StoreCore) {
         const svc = await catcloudApi.getTunServiceStatus();
         core.setState((prev) => ({
           ...prev,
-          runtime: mergeServiceStatusIntoRuntime(prev.runtime, svc),
+          runtime: mergeServiceStatusIntoRuntime(
+            prev.runtime,
+            svc,
+            Boolean(prev.config.tun_service_mode)
+          ),
         }));
         return svc;
       } catch {
@@ -525,12 +528,14 @@ export function createProxyCoreActions(core: StoreCore) {
           // bypasses the stale cached prompt and enables TUN immediately in place.
           try {
             const svc = await catcloudApi.getTunServiceStatus();
-            if (svc.status === "running") {
+            const serviceModeEnabled = Boolean(core.getState().config.tun_service_mode);
+            if (svc.status === "running" && serviceModeEnabled) {
               const freshRuntime = await catcloudApi.getRuntimeInfo().catch(() => null);
               core.setState((prev) => {
+                const useSvc = Boolean(prev.config.tun_service_mode);
                 const nextRuntime = freshRuntime
-                  ? mergeServiceStatusIntoRuntime(freshRuntime, svc)
-                  : mergeServiceStatusIntoRuntime(prev.runtime, svc);
+                  ? mergeServiceStatusIntoRuntime(freshRuntime, svc, useSvc)
+                  : mergeServiceStatusIntoRuntime(prev.runtime, svc, useSvc);
                 return {
                   ...prev,
                   config: alignConfigWithRuntimeTun(prev.config, nextRuntime),
@@ -540,7 +545,11 @@ export function createProxyCoreActions(core: StoreCore) {
             } else {
               core.setState((prev) => ({
                 ...prev,
-                runtime: mergeServiceStatusIntoRuntime(prev.runtime, svc),
+                runtime: mergeServiceStatusIntoRuntime(
+                  prev.runtime,
+                  svc,
+                  Boolean(prev.config.tun_service_mode)
+                ),
               }));
               openTunAdminPrompt(null);
               return false;
@@ -591,6 +600,10 @@ export function createProxyCoreActions(core: StoreCore) {
               ...prev.runtime,
               tun_admin_ready: false,
               tun_enabled: false,
+              tun_privilege_source:
+                prev.runtime.tun_privilege_source === "service"
+                  ? "none"
+                  : prev.runtime.tun_privilege_source,
               tun_needs_elevation: Boolean(prev.runtime.tun_configured ?? prev.config.tun_enabled),
             },
             ...(prev.tunAdminPromptBusy

@@ -976,6 +976,8 @@ pub struct UiAppConfigDto {
     pub proxy_guard_interval_sec: u64,
     pub tun_enabled: bool,
     pub tun_stack_mode: TunStackMode,
+    #[serde(default)]
+    pub tun_service_mode: Option<bool>,
     pub unified_delay: bool,
     pub ipv6_core_enabled: bool,
     pub ipv6_dns_enabled: bool,
@@ -1078,6 +1080,7 @@ impl From<&AppConfig> for UiAppConfigDto {
             proxy_guard_interval_sec: cfg.system_proxy.proxy_guard.interval_sec,
             tun_enabled: cfg.tun.enabled,
             tun_stack_mode: cfg.tun.stack_mode.clone(),
+            tun_service_mode: Some(cfg.tun.service_mode),
             unified_delay: cfg.unified_delay,
             ipv6_core_enabled: cfg.core_ipv6,
             ipv6_dns_enabled: cfg.dns.ipv6,
@@ -1145,6 +1148,9 @@ pub(in crate::commands) fn apply_ui_dto(cfg: &mut AppConfig, dto: &UiAppConfigDt
     cfg.system_proxy.proxy_guard.interval_sec = dto.proxy_guard_interval_sec;
     cfg.tun.enabled = dto.tun_enabled;
     cfg.tun.stack_mode = dto.tun_stack_mode.clone();
+    if let Some(service_mode) = dto.tun_service_mode {
+        cfg.tun.service_mode = service_mode;
+    }
     cfg.unified_delay = dto.unified_delay;
     cfg.core_ipv6 = dto.ipv6_core_enabled;
     cfg.dns.ipv6 = dto.ipv6_dns_enabled;
