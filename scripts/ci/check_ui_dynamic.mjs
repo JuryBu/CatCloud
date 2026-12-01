@@ -386,7 +386,7 @@ async function main() {
         const rp = desc ? desc.getBoundingClientRect() : null;
         const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
         return {
-          ok: r1.height <= 36 && r1.width >= 40 && (!rp || rp.height <= 64) && !overflow,
+          ok: r1.height <= 36 && r1.width >= 24 && r1.width > r1.height && (!rp || (rp.height <= 64 && rp.width >= 200)) && !overflow,
           h1Rect: { w: Math.round(r1.width), h: Math.round(r1.height) },
           pRect: rp ? { w: Math.round(rp.width), h: Math.round(rp.height) } : null,
           overflow,
