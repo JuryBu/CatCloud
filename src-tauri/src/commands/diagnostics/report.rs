@@ -115,6 +115,12 @@ pub(in crate::commands) fn resolve_local_cli_path(state: &AppState) -> std::path
 }
 
 
+fn is_tun_lan_bypass_active(cfg: &AppConfig, tun_active: bool) -> bool {
+    catcloud_core::core_adapter::config_compiler::is_effective_tun_lan_bypass_enabled(
+        cfg, tun_active,
+    )
+}
+
 fn format_memory_tier_label(tier: &MemoryLimitTier) -> &'static str {
     match tier {
         MemoryLimitTier::Auto => "auto",
@@ -661,10 +667,12 @@ fn build_ai_diagnostics_markdown(
                 .unwrap_or("off");
             build_preaccel_transport_diagnostics(cfg, fallback_mtu, fallback_mode)
         });
+    let tun_lan_bypass = is_tun_lan_bypass_active(cfg, tun_active);
     let preaccel_transport_summary = format!(
-        "effective_mode=`{}`, effective_tun_mtu=`{}`, anytls_tfo={}, min_idle_session={}, keep_alive_idle={}s, keep_alive_interval={}s, expected_probe_status=`{}`, lb_strategy=`{}`, probe_interval={}s",
+        "effective_mode=`{}`, effective_tun_mtu=`{}`, tun_lan_bypass={}, anytls_tfo={}, min_idle_session={}, keep_alive_idle={}s, keep_alive_interval={}s, expected_probe_status=`{}`, lb_strategy=`{}`, probe_interval={}s",
         app_log::sanitize_log_line(&transport_diag.effective_mode),
         transport_diag.effective_tun_mtu,
+        tun_lan_bypass,
         transport_diag.anytls_tfo,
         transport_diag.anytls_min_idle_session,
         transport_diag.keep_alive_idle_sec,

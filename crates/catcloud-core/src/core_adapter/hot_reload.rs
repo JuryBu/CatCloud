@@ -155,6 +155,7 @@ pub fn classify_config_diff(old: &AppConfig, new: &AppConfig) -> ReloadLevel {
         || old.port_guard_auto_shift != new.port_guard_auto_shift
         || old.tun.enabled != new.tun.enabled
         || (new.tun.enabled && old.tun != new.tun)
+        || (new.tun.enabled && old.dns.fake_ip_range.trim() != new.dns.fake_ip_range.trim())
         || old.core_runtime.kernel_kind != new.core_runtime.kernel_kind
         || old.core_runtime.custom_binary_path != new.core_runtime.custom_binary_path
         || old.core_runtime.memory_tier != new.core_runtime.memory_tier
@@ -258,6 +259,7 @@ struct CoordinatorState {
     last_snapshot_fingerprint: Option<String>,
     last_allocated_ports: Option<AllocatedPorts>,
     last_effective_tun_mtu: Option<u16>,
+    last_tun_route_exclude: Option<Vec<String>>,
     controller_secret: Option<String>,
     last_binary_path: Option<PathBuf>,
     last_node_count: usize,
@@ -305,6 +307,33 @@ pub fn read_runtime_yaml_tun_mtu(runtime_yaml_path: &Path) -> Option<u16> {
 /// Public alias for inspecting the live `tun.mtu` value directly from an on-disk `runtime.yaml` path.
 pub fn read_live_tun_mtu_from_path(path: &Path) -> Option<u16> {
     read_runtime_yaml_tun_mtu(path)
+}
+
+/// Extract normalized `tun.route-exclude-address` string entries from a compiled YAML document.
+pub fn compiled_tun_route_exclude(doc: &serde_yaml_ng::Value) -> Vec<String> {
+    doc.get("tun")
+        .and_then(|t| t.get("route-exclude-address"))
+        .and_then(|v| v.as_sequence())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Inspect on-disk `runtime.yaml` to recover the active `tun.route-exclude-address` list when TUN
+/// is enabled (returns `Some(vec![])` when TUN is enabled without an explicit exclusion list).
+pub fn read_live_tun_route_exclude_from_path(path: &Path) -> Option<Vec<String>> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let mut doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).ok()?;
+    let _ = doc.apply_merge();
+    if !compiled_tun_enabled(&doc) {
+        return None;
+    }
+    Some(compiled_tun_route_exclude(&doc))
 }
 
 /// Enforce `tun.enable = false` on a final compiled configuration when the current process lacks
@@ -491,6 +520,7 @@ impl HotReloadCoordinator {
             prev_snapshot_fp,
             prev_ports,
             prev_effective_tun_mtu,
+            prev_tun_route_exclude,
             prev_secret,
             prev_bin,
             prev_node_count,
@@ -504,6 +534,7 @@ impl HotReloadCoordinator {
                 guard.last_snapshot_fingerprint.clone(),
                 guard.last_allocated_ports.clone(),
                 guard.last_effective_tun_mtu,
+                guard.last_tun_route_exclude.clone(),
                 guard.controller_secret.clone(),
                 guard.last_binary_path.clone(),
                 guard.last_node_count,
@@ -677,11 +708,12 @@ impl HotReloadCoordinator {
             );
         }
 
-        // 6b. When compiled TUN is enabled (including via `inline_override_yaml`) and the compiled
-        //     effective TUN MTU crosses (e.g. 1500 <-> 1400 when dialer-proxy wrapping activates or
-        //     deactivates), escalate to L3CoreRestart so Wintun / virtual NIC MTU changes cleanly,
-        //     strictly honoring `allow_l3_restart`.
+        // 6b. When compiled TUN is enabled (including via `inline_override_yaml`) and either the
+        //     compiled effective TUN MTU crosses (e.g. 1500 <-> 1400) or `tun.route-exclude-address`
+        //     changes (e.g. due to `dns.fake-ip-range` or override changes), escalate to
+        //     L3CoreRestart so Wintun / virtual NIC routes rebuild cleanly under `allow_l3_restart`.
         let mut compiled_tun_is_enabled = compiled_tun_enabled(&compiled.value);
+        let mut compiled_route_exclude = compiled_tun_route_exclude(&compiled.value);
         let live_runtime_yaml_path = self.runtime_yaml_path();
         let live_prev_tun_mtu = prev_effective_tun_mtu.or_else(|| {
             if current_status.running || prev_cfg.is_some() {
@@ -693,17 +725,37 @@ impl HotReloadCoordinator {
                 None
             }
         });
+        let live_prev_tun_route_exclude = prev_tun_route_exclude.or_else(|| {
+            if current_status.running || prev_cfg.is_some() {
+                read_live_tun_route_exclude_from_path(&live_runtime_yaml_path)
+            } else {
+                None
+            }
+        });
         let effective_tun_mtu_changed = compiled_tun_is_enabled
             && live_prev_tun_mtu
                 .is_some_and(|prev_mtu| prev_mtu != compiled.stats.effective_tun_mtu);
-        if effective_tun_mtu_changed && level != ReloadLevel::L3CoreRestart {
+        let effective_tun_route_exclude_changed = compiled_tun_is_enabled
+            && live_prev_tun_route_exclude
+                .as_ref()
+                .is_some_and(|prev_excl| prev_excl != &compiled_route_exclude);
+        if (effective_tun_mtu_changed || effective_tun_route_exclude_changed)
+            && level != ReloadLevel::L3CoreRestart
+        {
             if !options.allow_l3_restart {
+                let detail = if effective_tun_mtu_changed {
+                    format!(
+                        "effective TUN MTU changed ({} -> {})",
+                        live_prev_tun_mtu.unwrap_or(DEFAULT_LIVE_TUN_MTU),
+                        compiled.stats.effective_tun_mtu
+                    )
+                } else {
+                    "effective TUN route-exclude-address changed".to_string()
+                };
                 return rejected_outcome(
                     ReloadLevel::L3CoreRestart,
                     format!(
-                        "L3 core restart is required because effective TUN MTU changed ({} -> {}), but allow_l3_restart is disabled; active core and runtime.yaml were left untouched",
-                        live_prev_tun_mtu.unwrap_or(DEFAULT_LIVE_TUN_MTU),
-                        compiled.stats.effective_tun_mtu
+                        "L3 core restart is required because {detail}, but allow_l3_restart is disabled; active core and runtime.yaml were left untouched"
                     ),
                 );
             }
@@ -717,7 +769,7 @@ impl HotReloadCoordinator {
                     return rejected_outcome(
                         ReloadLevel::L3CoreRestart,
                         format!(
-                            "port_guard rejected L3 port allocation for effective TUN MTU change: {err}"
+                            "port_guard rejected L3 port allocation for effective TUN change: {err}"
                         ),
                     );
                 }
@@ -748,7 +800,7 @@ impl HotReloadCoordinator {
                         return rejected_outcome(
                             ReloadLevel::L3CoreRestart,
                             format!(
-                                "YAML recompilation failed after L3 MTU port allocation: {err}"
+                                "YAML recompilation failed after L3 TUN port allocation: {err}"
                             ),
                         );
                     }
@@ -758,7 +810,7 @@ impl HotReloadCoordinator {
                         return rejected_outcome(
                             ReloadLevel::L3CoreRestart,
                             format!(
-                                "failed to enforce tun.enable=false after L3 MTU recompilation: {err}"
+                                "failed to enforce tun.enable=false after L3 TUN recompilation: {err}"
                             ),
                         );
                     }
@@ -774,10 +826,11 @@ impl HotReloadCoordinator {
                     );
                     return rejected_outcome(
                         ReloadLevel::L3CoreRestart,
-                        format!("代理配置静态预检未通过（L3 MTU 重载）：{summary}"),
+                        format!("代理配置静态预检未通过（L3 TUN 重载）：{summary}"),
                     );
                 }
                 compiled_tun_is_enabled = compiled_tun_enabled(&compiled.value);
+                compiled_route_exclude = compiled_tun_route_exclude(&compiled.value);
             }
         }
 
@@ -796,6 +849,8 @@ impl HotReloadCoordinator {
             let mut guard = self.state.lock().await;
             guard.last_effective_tun_mtu = compiled_tun_is_enabled
                 .then_some(compiled.stats.effective_tun_mtu);
+            guard.last_tun_route_exclude = compiled_tun_is_enabled
+                .then_some(compiled_route_exclude);
             guard.last_applied_config = Some(effective_cfg);
             return ReloadOutcome {
                 applied: false,
@@ -1080,6 +1135,8 @@ impl HotReloadCoordinator {
             let mut guard = self.state.lock().await;
             guard.last_effective_tun_mtu = compiled_tun_is_enabled
                 .then_some(compiled.stats.effective_tun_mtu);
+            guard.last_tun_route_exclude = compiled_tun_is_enabled
+                .then_some(compiled_route_exclude);
             guard.last_applied_config = Some(effective_cfg);
             guard.last_compiled_hash = Some(compiled.sha256.clone());
             guard.last_snapshot_fingerprint = Some(current_snapshot_fp);
@@ -2903,6 +2960,76 @@ mod tests {
                 .contains("effective TUN MTU changed (1500 -> 1400)"),
             "expected omitted-mtu 1500 -> 1400 escalation, got: {:?}",
             out_omitted_mtu.error
+        );
+
+        let _ = std::fs::remove_dir_all(&paths.root_data_dir);
+    }
+
+    #[tokio::test]
+    async fn tun_fake_ip_range_and_route_exclude_changes_escalate_to_l3_restart() {
+        let mut old_cfg = AppConfig::default();
+        old_cfg.tun.enabled = true;
+        let mut new_cfg = old_cfg.clone();
+        new_cfg.dns.fake_ip_range = "10.20.0.1/16".to_string();
+        assert_eq!(
+            classify_config_diff(&old_cfg, &new_cfg),
+            ReloadLevel::L3CoreRestart,
+            "changing dns.fake_ip_range while TUN is enabled must escalate to L3CoreRestart"
+        );
+
+        let mut no_tun_old = old_cfg.clone();
+        no_tun_old.tun.enabled = false;
+        let mut no_tun_new = new_cfg.clone();
+        no_tun_new.tun.enabled = false;
+        assert_eq!(
+            classify_config_diff(&no_tun_old, &no_tun_new),
+            ReloadLevel::L2HotReload,
+            "changing dns.fake_ip_range while TUN is disabled stays L2HotReload"
+        );
+
+        let paths = temp_paths("tun-route-exclude-l3");
+        let mut cfg = AppConfig::default();
+        cfg.tun.enabled = true;
+        save(&paths, &cfg).unwrap();
+
+        let adapter = Arc::new(MihomoAdapter::new(Arc::new(JobGuard::new().unwrap())).unwrap());
+        let coordinator = HotReloadCoordinator::new(paths.clone(), adapter);
+        let snapshot = DiskReloadSnapshot::default();
+
+        let out1 = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                verify_with_binary: false,
+                allow_l3_restart: true,
+                allow_tun: true,
+                snapshot_override: Some(snapshot.clone()),
+                ..Default::default()
+            })
+            .await;
+        assert!(out1.applied, "baseline TUN apply failed: {:?}", out1.error);
+
+        // Overriding tun.route-exclude-address via inline_override_yaml must also trigger L3 gate.
+        cfg.rules_override.inline_override_yaml =
+            Some("tun:\n  route-exclude-address: []\n".to_string());
+        save(&paths, &cfg).unwrap();
+        let out_l3 = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                verify_with_binary: false,
+                allow_l3_restart: false,
+                allow_tun: true,
+                snapshot_override: Some(snapshot),
+                ..Default::default()
+            })
+            .await;
+        assert!(out_l3.rejected);
+        assert_eq!(out_l3.level, ReloadLevel::L3CoreRestart);
+        assert!(
+            out_l3
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("route-exclude-address changed"),
+            "unexpected error: {:?}",
+            out_l3.error
         );
 
         let _ = std::fs::remove_dir_all(&paths.root_data_dir);

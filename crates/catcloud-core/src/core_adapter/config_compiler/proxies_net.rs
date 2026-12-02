@@ -907,6 +907,140 @@ pub fn should_emit_tun_device_name(target_os: &str, device_name: &str) -> bool {
     }
 }
 
+/// Standard private / LAN / link-local / CGNAT CIDR blocks excluded from TUN routing so
+/// LAN discovery traffic (e.g. Windows Delivery Optimization `:7680`), local NAS/printers,
+/// and campus portal gateways bypass TUN directly over the physical interface without
+/// triggering `dial DIRECT ... i/o timeout` log storms under `strict-route: true`.
+const TUN_PRIVATE_ROUTE_EXCLUDE_CIDRS: &[&str] = &[
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+fn parse_cidr_range(cidr: &str) -> Option<(IpAddr, u8)> {
+    let trimmed = cidr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip = ip_part.trim().parse::<IpAddr>().ok()?;
+        let prefix = prefix_part.trim().parse::<u8>().ok()?;
+        let max_prefix = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            return None;
+        }
+        Some((ip, prefix))
+    } else {
+        let ip = trimmed.parse::<IpAddr>().ok()?;
+        let prefix = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        Some((ip, prefix))
+    }
+}
+
+fn cidrs_overlap(a: &str, b: &str) -> bool {
+    let (Some((ip_a, p_a)), Some((ip_b, p_b))) = (parse_cidr_range(a), parse_cidr_range(b)) else {
+        return false;
+    };
+    let min_prefix = p_a.min(p_b);
+    match (ip_a, ip_b) {
+        (IpAddr::V4(v4_a), IpAddr::V4(v4_b)) => {
+            if min_prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - min_prefix);
+            (u32::from(v4_a) & mask) == (u32::from(v4_b) & mask)
+        }
+        (IpAddr::V6(v6_a), IpAddr::V6(v6_b)) => {
+            if min_prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - min_prefix);
+            (u128::from(v6_a) & mask) == (u128::from(v6_b) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// Build the `tun.route-exclude-address` CIDR list, automatically omitting any private subnet
+/// that overlaps with any configured Fake-IP range (`fake-ip-range` and/or `fake-ip-range6`) so
+/// custom IPv4/IPv6 Fake-IP pools are never routed outside TUN.
+pub fn build_tun_route_exclude_addresses_for_ranges(fake_ip_ranges: &[&str]) -> Vec<&'static str> {
+    let active_ranges: Vec<&str> = fake_ip_ranges
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    TUN_PRIVATE_ROUTE_EXCLUDE_CIDRS
+        .iter()
+        .copied()
+        .filter(|cidr| !active_ranges.iter().any(|range| cidrs_overlap(cidr, range)))
+        .collect()
+}
+
+/// Build the `tun.route-exclude-address` CIDR list for a single `fake_ip_range` CIDR.
+pub fn build_tun_route_exclude_addresses(fake_ip_range: &str) -> Vec<&'static str> {
+    build_tun_route_exclude_addresses_for_ranges(&[fake_ip_range])
+}
+
+/// Evaluate whether effective TUN LAN private-CIDR bypass is active for diagnostics reporting,
+/// honoring `tun_active`, `cfg.tun.auto_route`, and any explicit `inline_override_yaml` override
+/// for `tun.route-exclude-address` or `dns.fake-ip-range`/`fake-ip-range6`.
+pub fn is_effective_tun_lan_bypass_enabled(cfg: &AppConfig, tun_active: bool) -> bool {
+    if !tun_active || !cfg.tun.auto_route {
+        return false;
+    }
+    let mut v4_range = cfg.dns.fake_ip_range.trim().to_string();
+    let mut v6_range: Option<String> = None;
+    if let Some(inline_yaml) = cfg
+        .rules_override
+        .inline_override_yaml
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clean = inline_yaml.strip_prefix('\u{feff}').unwrap_or(inline_yaml);
+        if let Ok(mut parsed) = serde_yaml_ng::from_str::<Value>(clean) {
+            let _ = parsed.apply_merge();
+            if let Some(tun_map) = parsed.get("tun").and_then(Value::as_mapping) {
+                if let Some(explicit) = tun_map.get("route-exclude-address") {
+                    return explicit
+                        .as_sequence()
+                        .is_some_and(|seq| !seq.is_empty());
+                }
+            }
+            if let Some(dns_map) = parsed.get("dns").and_then(Value::as_mapping) {
+                if let Some(v4) = dns_map.get("fake-ip-range").and_then(Value::as_str) {
+                    v4_range = v4.trim().to_string();
+                }
+                if let Some(v6) = dns_map.get("fake-ip-range6").and_then(Value::as_str) {
+                    let trimmed = v6.trim();
+                    if !trimmed.is_empty() {
+                        v6_range = Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut ranges: Vec<&str> = Vec::with_capacity(2);
+    if !v4_range.is_empty() {
+        ranges.push(v4_range.as_str());
+    }
+    if let Some(ref v6) = v6_range {
+        ranges.push(v6.as_str());
+    }
+    !build_tun_route_exclude_addresses_for_ranges(&ranges).is_empty()
+}
+
 pub(super) fn build_tun_section(cfg: &AppConfig, effective_mtu: u16) -> Mapping {
     let tun = &cfg.tun;
     let mut map = Mapping::new();
@@ -920,6 +1054,13 @@ pub(super) fn build_tun_section(cfg: &AppConfig, effective_mtu: u16) -> Mapping 
     insert_bool(&mut map, "strict-route", tun.strict_route);
     insert_bool(&mut map, "endpoint-independent-nat", false);
     insert_u64(&mut map, "mtu", u64::from(effective_mtu));
+    let route_exclude = build_tun_route_exclude_addresses(&cfg.dns.fake_ip_range);
+    if !route_exclude.is_empty() {
+        map.insert(
+            str_val("route-exclude-address"),
+            string_seq(route_exclude.into_iter()),
+        );
+    }
     map.insert(
         str_val("dns-hijack"),
         string_seq(tun.dns_hijack.iter().map(String::as_str)),

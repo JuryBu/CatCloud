@@ -42,7 +42,9 @@ pub use rules::{
     rewrite_mihomo_rule_target,
 };
 pub use proxies_net::{
-    build_node_proxy_mapping, sanitize_business_node_transport, should_emit_tun_device_name,
+    build_node_proxy_mapping, build_tun_route_exclude_addresses,
+    build_tun_route_exclude_addresses_for_ranges, is_effective_tun_lan_bypass_enabled,
+    sanitize_business_node_transport, should_emit_tun_device_name,
 };
 pub use validation::{
     apply_yaml_merge_patch, format_static_validation_summary_zh, validate_compiled_yaml,

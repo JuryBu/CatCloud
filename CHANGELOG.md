@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.2.4] - 2026-12-02
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.2.4-windows-x64-setup.exe`（安装版）或 `CatCloud-0.2.4-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.2.4-windows-arm64-setup.exe` 或 `CatCloud-0.2.4-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.2.4-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.2.4-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 高吞吐守护双盲区根修与 TUN 私网直通降噪
+- **高吞吐期间不再漏掉已确认的断流风暴**：修复高速上传或下载（`>= 256 KiB/s`）时背景守护先排空风暴队列又被高吞吐保护直接跳过、导致断流风暴告警被静默丢弃的问题，并修复多独立分流组场景下前序非风暴组触发高吞吐中断时误跳过后续待处理风暴组的问题；高吞吐期间触发风暴自动切优时强制保留存量健康连接，不中断正在进行的传输。
+- **修复短暂断网自愈后高吞吐下挂假死红标数分钟**：当网络短暂中断后迅速恢复并持续跑高吞吐流量时，背景守护现会对仍处于失败、降级、冷却退避或观察期的现役活跃节点放行低频只读恢复探活（20 秒节流，不叠加罚分、不干扰传输），自动把 Mihomo 与界面状态完整推进回健康绿标，并同步解除对应分组退避提示与刷新托盘状态。
+- **TUN 虚拟网卡新增标准私网直通排除并自动避让 Fake-IP**：编译 TUN 配置时自动生成 `tun.route-exclude-address`（覆盖 RFC 1918 私网、CGNAT、链路本地与 ULA 地址段），消除严格路由下 Windows 传递优化（`:7680`）等局域网探测流量反复刷屏 `i/o timeout` 日志的问题；自动检测并与 `dns.fake-ip-range` / `dns.fake-ip-range6`（含内联 YAML 覆写后）错开冲突，支持通过内联覆写显式自定义或设空关闭；同步将该字段与 `fake-ip-range` 变更纳入 L3 温和重建门控与 AI 脱敏诊断摘要（`tun_lan_bypass`）。
+
 ## [0.2.3] - 2026-12-01
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

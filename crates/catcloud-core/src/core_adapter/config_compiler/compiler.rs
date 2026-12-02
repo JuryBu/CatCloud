@@ -1007,6 +1007,7 @@ pub fn compile_mihomo_config_with_runtime_dir(
     //    mutating the base configuration on error.
     let mut final_value = Value::Mapping(root);
     let mut applied_override_patch = false;
+    let mut override_explicit_route_exclude = false;
     if matches!(
         cfg.rules_override.override_mode,
         OverrideMode::MergePatch | OverrideMode::Both
@@ -1025,6 +1026,9 @@ pub fn compile_mihomo_config_with_runtime_dir(
                     patch_path.display()
                 ))
             })?;
+            if override_yaml_specifies_tun_route_exclude(&patch_yaml) {
+                override_explicit_route_exclude = true;
+            }
             final_value = apply_yaml_merge_patch(&final_value, &patch_yaml)?;
             applied_override_patch = true;
         }
@@ -1039,6 +1043,9 @@ pub fn compile_mihomo_config_with_runtime_dir(
         cfg.rules_override
             .validate_inline_override_yaml()
             .map_err(CatError::Validation)?;
+        if override_yaml_specifies_tun_route_exclude(inline_yaml) {
+            override_explicit_route_exclude = true;
+        }
         final_value = apply_yaml_merge_patch(&final_value, inline_yaml).map_err(|e| {
             CatError::Validation(format!(
                 "内联 YAML 覆写片段应用失败（基础配置未被破坏）：{e}"
@@ -1059,6 +1066,13 @@ pub fn compile_mihomo_config_with_runtime_dir(
     let (final_dialer_wrapped_proxies, final_effective_tun_mtu) =
         reconcile_post_override_dialer_and_tun_mtu(&mut final_value, effective_tun_mtu);
     dialer_wrapped_proxies = final_dialer_wrapped_proxies;
+
+    // Re-reconcile `tun.route-exclude-address` against final `dns.fake-ip-range` and
+    // `dns.fake-ip-range6` after overrides unless the user explicitly customized
+    // `tun.route-exclude-address` in their override patch (allowing `[]` as an opt-out escape hatch).
+    if applied_override_patch && !override_explicit_route_exclude {
+        reconcile_post_override_tun_route_exclude(&mut final_value);
+    }
 
     let yaml = serde_yaml_ng::to_string(&final_value)?;
     let validation = validate_compiled_yaml(&yaml, &relay_servers_for_validation)?;
@@ -1188,6 +1202,64 @@ fn reconcile_post_override_dialer_and_tun_mtu(
     }
 
     (total_dialers, effective_mtu)
+}
+
+fn override_yaml_specifies_tun_route_exclude(raw_yaml: &str) -> bool {
+    let trimmed = raw_yaml.strip_prefix('\u{feff}').unwrap_or(raw_yaml).trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(mut parsed) = serde_yaml_ng::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    let _ = parsed.apply_merge();
+    parsed
+        .as_mapping()
+        .and_then(|root| root.get("tun"))
+        .and_then(Value::as_mapping)
+        .is_some_and(|tun| tun.contains_key("route-exclude-address"))
+}
+
+fn reconcile_post_override_tun_route_exclude(final_value: &mut Value) {
+    let Some(root_map) = final_value.as_mapping_mut() else {
+        return;
+    };
+    let dns_fake_ip_v4 = root_map
+        .get("dns")
+        .and_then(Value::as_mapping)
+        .and_then(|dns| dns.get("fake-ip-range"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let dns_fake_ip_v6 = root_map
+        .get("dns")
+        .and_then(Value::as_mapping)
+        .and_then(|dns| dns.get("fake-ip-range6"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let mut ranges: Vec<&str> = Vec::with_capacity(2);
+    if let Some(ref v4) = dns_fake_ip_v4 {
+        ranges.push(v4.as_str());
+    }
+    if let Some(ref v6) = dns_fake_ip_v6 {
+        ranges.push(v6.as_str());
+    }
+
+    let excludes = super::proxies_net::build_tun_route_exclude_addresses_for_ranges(&ranges);
+    if let Some(tun_map) = root_map.get_mut("tun").and_then(Value::as_mapping_mut) {
+        if excludes.is_empty() {
+            tun_map.shift_remove("route-exclude-address");
+        } else {
+            tun_map.insert(
+                str_val("route-exclude-address"),
+                string_seq(excludes.into_iter()),
+            );
+        }
+    }
 }
 
 #[cfg(test)]

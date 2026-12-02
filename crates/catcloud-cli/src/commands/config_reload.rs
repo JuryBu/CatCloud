@@ -950,6 +950,12 @@ pub(super) fn build_live_baseline_config_from_runtime(
                                     baseline.dns.ipv6 = b;
                                 }
                             }
+                            "fake-ip-range" => {
+                                let range = unquote_yaml_scalar(val);
+                                if !range.trim().is_empty() {
+                                    baseline.dns.fake_ip_range = range.trim().to_string();
+                                }
+                            }
                             _ => {}
                         },
                         _ => {}
@@ -1084,6 +1090,12 @@ fn summarize_l3_diff_reasons(old: &AppConfig, new: &AppConfig) -> Vec<String> {
         reasons.push(format!("tun.enabled: {} -> {}", old.tun.enabled, new.tun.enabled));
     } else if new.tun.enabled && old.tun != new.tun {
         reasons.push("tun settings changed (stack/mtu/route/device)".to_string());
+    }
+    if new.tun.enabled && old.dns.fake_ip_range.trim() != new.dns.fake_ip_range.trim() {
+        reasons.push(format!(
+            "dns.fake_ip_range changed while TUN enabled ({} -> {})",
+            old.dns.fake_ip_range, new.dns.fake_ip_range
+        ));
     }
     if old.core_runtime.kernel_kind != new.core_runtime.kernel_kind
         || old.core_runtime.custom_binary_path != new.core_runtime.custom_binary_path
@@ -1587,6 +1599,29 @@ pub(super) async fn run_config_reload_inner_with_options(
                     requires_l3_restart = true;
                     let reason = format!("tun.effective_mtu ({live_mtu} -> {next_mtu})");
                     if !diff_reasons.iter().any(|r| r.contains("tun.effective_mtu")) {
+                        diff_reasons.push(reason);
+                    }
+                }
+            }
+            if let Some(live_route_exclude) =
+                catcloud_core::core_adapter::read_live_tun_route_exclude_from_path(
+                    &runtime_yaml_path,
+                )
+            {
+                let next_route_exclude =
+                    catcloud_core::core_adapter::compiled_tun_route_exclude(&compiled.value);
+                if live_route_exclude != next_route_exclude {
+                    classified_level = ReloadLevel::L3CoreRestart;
+                    requires_l3_restart = true;
+                    let reason = format!(
+                        "tun.route-exclude-address ({} -> {} entries)",
+                        live_route_exclude.len(),
+                        next_route_exclude.len()
+                    );
+                    if !diff_reasons
+                        .iter()
+                        .any(|r| r.contains("tun.route-exclude-address"))
+                    {
                         diff_reasons.push(reason);
                     }
                 }

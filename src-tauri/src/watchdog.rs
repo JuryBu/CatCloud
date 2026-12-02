@@ -1112,6 +1112,46 @@ async fn probe_node_batch_bounded(
     results
 }
 
+const WATCHDOG_HIGH_THROUGHPUT_RECOVERY_REFRESH_COOLDOWN: Duration = Duration::from_secs(20);
+
+/// Guard #1 policy: high-throughput traffic suppresses routine periodic probing and background
+/// sweeps, but MUST NEVER silently swallow confirmed session-storm alerts (`!pending_storms.is_empty()`).
+fn should_suppress_watchdog_for_high_throughput(
+    high_throughput: bool,
+    has_pending_storms: bool,
+) -> bool {
+    high_throughput && !has_pending_storms
+}
+
+/// Guard #1 recovery exception: while high-throughput traffic is active (e.g. immediately after a
+/// brief host internet blip self-heals), allow a throttled read-only probe for any active node
+/// that still needs recovery attention (`cooldown`, `backoff_stage`, `penalty_score`, `probation`,
+/// or `last_health == Failed/Degraded`) so both Mihomo Controller and CatCloud's `NodeHealthPool`
+/// progress cleanly through the full recovery streak & probation back to `"healthy"` (~20-25s per
+/// tick) without ever penalizing or switching live transfers.
+fn should_run_high_throughput_recovery_refresh(
+    needs_recovery: bool,
+    last_refresh_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !needs_recovery {
+        return false;
+    }
+    last_refresh_at.is_none_or(|prev| {
+        now.saturating_duration_since(prev) >= WATCHDOG_HIGH_THROUGHPUT_RECOVERY_REFRESH_COOLDOWN
+    })
+}
+
+fn node_entry_needs_high_throughput_recovery(
+    entry: &catcloud_core::strategy::RuntimeNodeHealth,
+) -> bool {
+    entry.needs_recovery_attention()
+        || matches!(
+            entry.last_health,
+            Some(RuntimeDualHealth::Failed | RuntimeDualHealth::Degraded)
+        )
+}
+
 fn is_watchdog_high_throughput(st: &AppState) -> bool {
     let cached = st
         .cached_metrics
@@ -1126,6 +1166,149 @@ fn is_watchdog_high_throughput(st: &AppState) -> bool {
     let cutoff_ms = now_ms.saturating_sub(commands::WATCHDOG_HIGH_THROUGHPUT_WINDOW_MS.max(0));
     let (peak_up, peak_down) = st.telemetry.traffic_peak_since(cutoff_ms);
     peak_up.max(peak_down) >= threshold
+}
+
+fn snapshot_node_needs_high_throughput_recovery(st: &AppState, node_id: &str) -> bool {
+    st.node_health_pool
+        .read()
+        .ok()
+        .and_then(|pool| pool.get(node_id).map(node_entry_needs_high_throughput_recovery))
+        .unwrap_or(false)
+}
+
+fn snapshot_node_in_cooldown(st: &AppState, node_id: &str, now: Instant) -> bool {
+    st.node_health_pool
+        .read()
+        .ok()
+        .and_then(|pool| pool.get(node_id).map(|entry| entry.is_in_cooldown(now)))
+        .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput(
+    app_h: &tauri::AppHandle,
+    st: &AppState,
+    cfg: &catcloud_core::models::AppConfig,
+    http_client: &reqwest::Client,
+    ctrl_host: &str,
+    controller_port: u16,
+    secret: &str,
+    last_refresh_at: &mut HashMap<String, Instant>,
+    failed_group_backoff_until: &mut HashMap<String, Instant>,
+) {
+    let targets: Vec<(String, String, Vec<String>)> = st
+        .storage
+        .lock()
+        .ok()
+        .map(|db| {
+            let nodes = db.list_node_summaries().unwrap_or_default();
+            if nodes.is_empty() {
+                return Vec::new();
+            }
+            let mut out: Vec<(String, String, Vec<String>)> = Vec::new();
+            let mut index_by_node: HashMap<String, usize> = HashMap::new();
+            if cfg.route_mode == RouteTargetMode::Single {
+                let active = cfg
+                    .active_single_node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|id| nodes.iter().find(|n| n.id == id && n.enabled))
+                    .or_else(|| nodes.iter().find(|n| n.enabled));
+                if let Some(node) = active {
+                    let compiled = st.resolve_compiled_proxy_name(&node.id, &node.name);
+                    out.push((node.id.clone(), compiled, Vec::new()));
+                }
+            } else {
+                let groups = db.list_multi_groups().unwrap_or_default();
+                let primary_gid = cfg
+                    .active_group_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|aid| groups.iter().find(|g| g.id == aid).map(|g| g.id.clone()))
+                    .or_else(|| groups.first().map(|g| g.id.clone()));
+                for g in &groups {
+                    let is_primary = primary_gid.as_deref() == Some(g.id.as_str());
+                    if !(is_primary || g.independent_routing) {
+                        continue;
+                    }
+                    if let Some(active_node) =
+                        commands::resolve_valid_group_active_node_summary(g, &nodes)
+                    {
+                        if let Some(&idx) = index_by_node.get(&active_node.id) {
+                            if !out[idx].2.contains(&g.id) {
+                                out[idx].2.push(g.id.clone());
+                            }
+                        } else {
+                            let compiled = st
+                                .resolve_compiled_proxy_name(&active_node.id, &active_node.name);
+                            index_by_node.insert(active_node.id.clone(), out.len());
+                            out.push((active_node.id.clone(), compiled, vec![g.id.clone()]));
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+
+    let now = Instant::now();
+    let active_ids: HashSet<&str> = targets.iter().map(|(id, _, _)| id.as_str()).collect();
+    last_refresh_at.retain(|id, _| active_ids.contains(id.as_str()));
+
+    let mut refreshed_any = false;
+    for (node_id, compiled_proxy, group_ids) in targets {
+        if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
+            break;
+        }
+        let needs_recovery = snapshot_node_needs_high_throughput_recovery(st, &node_id);
+        if !should_run_high_throughput_recovery_refresh(
+            needs_recovery,
+            last_refresh_at.get(&node_id).copied(),
+            now,
+        ) {
+            continue;
+        }
+        last_refresh_at.insert(node_id.clone(), now);
+        // Single-shot read-only probe (no retries, no penalty on failure): clears stale
+        // Mihomo Controller `alive=false` and advances CatCloud `NodeHealthPool` recovery streak
+        // / probation cleanly back to `"healthy"` without interrupting live transfers.
+        let health = probe_compiled_proxy_dual_health(
+            http_client,
+            ctrl_host,
+            controller_port,
+            secret,
+            &compiled_proxy,
+            WATCHDOG_ACTIVE_PROBE_TIMEOUT_MS,
+        )
+        .await;
+        if let DualProbeHealth::FullHealthy(avg_ms) = health {
+            st.record_node_health_probe(
+                &node_id,
+                RuntimeDualHealth::FullHealthy,
+                Some(avg_ms as f64),
+            );
+            let after_now = Instant::now();
+            if !snapshot_node_in_cooldown(st, &node_id, after_now) {
+                for gid in &group_ids {
+                    failed_group_backoff_until.remove(gid);
+                    st.set_group_backoff_until(gid, None);
+                }
+            }
+            refreshed_any = true;
+            tracing::info!(
+                node_id = %node_id,
+                proxy = %compiled_proxy,
+                delay_ms = avg_ms,
+                "group strategy watchdog progressed stale unhealthy recovery via read-only high-throughput probe"
+            );
+        }
+    }
+    if refreshed_any {
+        commands::emit_runtime_snapshot(app_h, st);
+        commands::refresh_tray(app_h, st);
+    }
 }
 
 pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
@@ -1151,6 +1334,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
         let mut last_checked_node: HashMap<String, String> = HashMap::new();
         let mut recently_switched_out_until: HashMap<(String, String), Instant> = HashMap::new();
         let mut storm_strikes: HashMap<(String, String), VecDeque<Instant>> = HashMap::new();
+        let mut last_ht_recovery_refresh_at: HashMap<String, Instant> = HashMap::new();
         let mut watchdog_snapshot: Option<WatchdogStateSnapshot> = None;
 
         loop {
@@ -1178,47 +1362,38 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             if st.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
-            let mut pending_storms = st.drain_session_storm_alerts();
 
-            // Skip health checks while isolated speed probes are saturating local bandwidth.
+            // Skip health checks while isolated speed probes are saturating local bandwidth
+            // (do NOT drain pending storm alerts here so real storms survive brief probes).
             if st.probe_running.load(Ordering::SeqCst) {
                 continue;
             }
 
             let cfg = st.snapshot_config();
             if cfg.proxy_mode == ProxyMode::Direct {
+                let _ = st.drain_session_storm_alerts();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 continue;
             }
 
             if !st.adapter.has_live_controller().await {
+                let _ = st.drain_session_storm_alerts();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 continue;
             }
             let rt = st.adapter.runtime_status().await;
             if !rt.running {
+                let _ = st.drain_session_storm_alerts();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 continue;
             }
 
-            // Guard #1: suppress probing & reset failure counters whenever sustained high-throughput
-            // traffic (>= 256 KiB/s within the 10s sliding window) is active, protecting large
-            // uploads/downloads from spurious mid-transfer failover even while minimized.
-            if is_watchdog_high_throughput(&st) {
-                consecutive_fail_counts.clear();
-                consecutive_degraded_counts.clear();
-                tracing::debug!(
-                    "group strategy watchdog skipped round: active high-throughput transfer detected"
-                );
-                continue;
-            }
-
-            if woken_by_storm && pending_storms.is_empty() {
-                continue;
-            }
+            let mut pending_storms = st.drain_session_storm_alerts();
+            let high_throughput = is_watchdog_high_throughput(&st);
+            let has_pending_storms = !pending_storms.is_empty();
 
             let secret = st.adapter.controller_secret().await;
             let ctrl_host = match rt.controller_host.trim() {
@@ -1227,12 +1402,60 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 h => h.to_string(),
             };
 
+            // Guard #1: suppress routine probing & reset failure counters whenever sustained
+            // high-throughput traffic (>= 256 KiB/s within the 10s sliding window) is active and
+            // no session-storm alert is pending. Still allow a throttled read-only recovery probe
+            // for active nodes stuck in Failed/Degraded so post-outage red badges self-clear.
+            if should_suppress_watchdog_for_high_throughput(high_throughput, has_pending_storms) {
+                consecutive_fail_counts.clear();
+                consecutive_degraded_counts.clear();
+                maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput(
+                    &app_h,
+                    &st,
+                    &cfg,
+                    &http_client,
+                    &ctrl_host,
+                    rt.controller_port,
+                    &secret,
+                    &mut last_ht_recovery_refresh_at,
+                    &mut failed_group_backoff_until,
+                )
+                .await;
+                tracing::debug!(
+                    "group strategy watchdog skipped routine round: active high-throughput transfer detected"
+                );
+                continue;
+            }
+
+            if woken_by_storm && !has_pending_storms {
+                continue;
+            }
+
+            // When high throughput is active and we only bypassed Guard #1 due to a confirmed
+            // session storm, restrict this round strictly to storm-affected groups and skip
+            // unrelated read-only / background sweeps.
+            let storm_only_round = woken_by_storm || (high_throughput && has_pending_storms);
+
             // Single-node mode: run one read-only dual 204 health check (no failover) so the
             // home page and floating capsule always receive fresh real-time latency.
             if cfg.route_mode == RouteTargetMode::Single {
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
-                if woken_by_storm {
+                if storm_only_round {
+                    if high_throughput {
+                        maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput(
+                            &app_h,
+                            &st,
+                            &cfg,
+                            &http_client,
+                            &ctrl_host,
+                            rt.controller_port,
+                            &secret,
+                            &mut last_ht_recovery_refresh_at,
+                            &mut failed_group_backoff_until,
+                        )
+                        .await;
+                    }
                     continue;
                 }
                 let single_target: Option<(String, String)> = st.storage.lock().ok().and_then(|db| {
@@ -1344,7 +1567,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
 
             // Read-only latency refresh for single-member groups and non-failover active groups
             // (skipped on targeted session-storm wakeups to keep storm probing zero-overhead).
-            if !woken_by_storm {
+            if !storm_only_round {
                 for group in &readonly_groups {
                 if st.shutting_down.load(Ordering::SeqCst)
                     || st.probe_running.load(Ordering::SeqCst)
@@ -1380,15 +1603,12 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             }
             }
 
+            let mut handled_any_storm_group = false;
+
             for group in failover_groups {
                 if st.shutting_down.load(Ordering::SeqCst)
                     || st.probe_running.load(Ordering::SeqCst)
                 {
-                    break;
-                }
-                if is_watchdog_high_throughput(&st) {
-                    consecutive_fail_counts.clear();
-                    consecutive_degraded_counts.clear();
                     break;
                 }
                 let g_proxy_name = if group.name.trim().is_empty() {
@@ -1406,7 +1626,20 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         None
                     }
                 });
-                if woken_by_storm && storm_alert.is_none() {
+                if storm_alert.is_some() {
+                    handled_any_storm_group = true;
+                }
+                if storm_only_round && storm_alert.is_none() {
+                    continue;
+                }
+                if storm_alert.is_none() && is_watchdog_high_throughput(&st) {
+                    if pending_storms.is_empty() {
+                        consecutive_fail_counts.clear();
+                        consecutive_degraded_counts.clear();
+                        break;
+                    }
+                    consecutive_fail_counts.remove(&group.id);
+                    consecutive_degraded_counts.remove(&group.id);
                     continue;
                 }
                 let Some(active_node) =
@@ -1452,16 +1685,22 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     {
                         break;
                     }
-                    // Guard #1 (re-check): abort penalty & failover if high-throughput transfer
-                    // started during the probe.
-                    if is_watchdog_high_throughput(&st) {
-                        consecutive_fail_counts.clear();
-                        consecutive_degraded_counts.clear();
+                    // Guard #1 (re-check): abort routine penalty & failover if high-throughput
+                    // transfer started during the probe (never suppress confirmed storm alerts or
+                    // skip remaining storm-affected groups still waiting in `pending_storms`).
+                    if storm_alert.is_none() && is_watchdog_high_throughput(&st) {
                         tracing::debug!(
                             group = %group.name,
                             "group strategy watchdog aborted penalty/failover: high-throughput transfer active"
                         );
-                        break;
+                        if pending_storms.is_empty() {
+                            consecutive_fail_counts.clear();
+                            consecutive_degraded_counts.clear();
+                            break;
+                        }
+                        consecutive_fail_counts.remove(&group.id);
+                        consecutive_degraded_counts.remove(&group.id);
+                        continue;
                     }
 
                     let (rt_health, rt_ms) = dual_health_to_runtime(health);
@@ -1625,7 +1864,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             for (cand_id, cand_name, cand_compiled) in candidates {
                                 if st.shutting_down.load(Ordering::SeqCst)
                                     || st.probe_running.load(Ordering::SeqCst)
-                                    || is_watchdog_high_throughput(&st)
+                                    || (storm_alert.is_none() && is_watchdog_high_throughput(&st))
                                 {
                                     break;
                                 }
@@ -1642,7 +1881,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 probed_this_round.insert(cand_id.clone());
                                 if st.shutting_down.load(Ordering::SeqCst)
                                     || st.probe_running.load(Ordering::SeqCst)
-                                    || is_watchdog_high_throughput(&st)
+                                    || (storm_alert.is_none() && is_watchdog_high_throughput(&st))
                                 {
                                     break;
                                 }
@@ -1663,14 +1902,21 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 // Re-check latest user config and high-throughput state right
                                 // before failover so we never interrupt active transfers or mode changes.
                                 let latest_cfg = st.snapshot_config();
+                                let ht_now = is_watchdog_high_throughput(&st);
+                                let blocked_by_ht = storm_alert.is_none() && ht_now;
                                 let aborted_by_env = latest_cfg.route_mode != RouteTargetMode::Group
                                     || latest_cfg.proxy_mode == ProxyMode::Direct
                                     || st.probe_running.load(Ordering::SeqCst)
-                                    || is_watchdog_high_throughput(&st);
+                                    || blocked_by_ht;
                                 if aborted_by_env {
-                                    if is_watchdog_high_throughput(&st) {
-                                        consecutive_fail_counts.clear();
-                                        consecutive_degraded_counts.clear();
+                                    if blocked_by_ht {
+                                        if pending_storms.is_empty() {
+                                            consecutive_fail_counts.clear();
+                                            consecutive_degraded_counts.clear();
+                                        } else {
+                                            consecutive_fail_counts.remove(&gid);
+                                            consecutive_degraded_counts.remove(&gid);
+                                        }
                                     }
                                 } else {
                                     // Guard #4: briefly re-verify DB `active_node_id` right before
@@ -1704,12 +1950,17 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         );
                                     } else {
                                         // Guard #5: smooth migration on partial degradation never
-                                        // force-kills live streams; total outage respects group's switch_mode.
-                                        let (close_old_override, keep_existing_connections) =
+                                        // force-kills live streams; storm failover during high
+                                        // throughput also preserves existing healthy transfers.
+                                        let (mut close_old_override, mut keep_existing_connections) =
                                             resolve_watchdog_switch_close_policy(
                                                 trigger,
                                                 &latest_group.switch_mode,
                                             );
+                                        if ht_now {
+                                            close_old_override = Some(false);
+                                            keep_existing_connections = true;
+                                        }
                                         let switch_res = commands::select_group_node_in_place_internal(
                                             &app_h,
                                             &st,
@@ -1967,7 +2218,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     }
                 }
 
-                if woken_by_storm {
+                if storm_only_round {
                     continue;
                 }
 
@@ -1975,9 +2226,14 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 // members (bounded concurrency <= 2, 3000ms timeout, retry-before-penalize).
                 if st.shutting_down.load(Ordering::SeqCst)
                     || st.probe_running.load(Ordering::SeqCst)
-                    || is_watchdog_high_throughput(&st)
                 {
                     break;
+                }
+                if is_watchdog_high_throughput(&st) {
+                    if pending_storms.is_empty() {
+                        break;
+                    }
+                    continue;
                 }
                 let member_ids = collect_enabled_group_member_ids_from_summaries(&group, &nodes);
                 let sweep_ids: Vec<String> = {
@@ -2026,9 +2282,14 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 // never permanently banning any node).
                 if st.shutting_down.load(Ordering::SeqCst)
                     || st.probe_running.load(Ordering::SeqCst)
-                    || is_watchdog_high_throughput(&st)
                 {
                     break;
+                }
+                if is_watchdog_high_throughput(&st) {
+                    if pending_storms.is_empty() {
+                        break;
+                    }
+                    continue;
                 }
                 let recovery_ids: Vec<String> = {
                     let now = Instant::now();
@@ -2067,6 +2328,25 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         should_emit_runtime = true;
                     }
                 }
+            }
+
+            if high_throughput
+                && !handled_any_storm_group
+                && !st.shutting_down.load(Ordering::SeqCst)
+                && !st.probe_running.load(Ordering::SeqCst)
+            {
+                maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput(
+                    &app_h,
+                    &st,
+                    &cfg,
+                    &http_client,
+                    &ctrl_host,
+                    rt.controller_port,
+                    &secret,
+                    &mut last_ht_recovery_refresh_at,
+                    &mut failed_group_backoff_until,
+                )
+                .await;
             }
 
             if should_emit_runtime && !st.shutting_down.load(Ordering::SeqCst) {
@@ -2826,4 +3106,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn high_throughput_guard_never_swallows_storms_and_allows_throttled_stale_unhealthy_recovery() {
+        // 1. Routine high-throughput rounds stay suppressed when no session storm is pending.
+        assert!(should_suppress_watchdog_for_high_throughput(true, false));
+        assert!(!should_suppress_watchdog_for_high_throughput(false, false));
+        // 2. Confirmed session-storm alerts MUST bypass high-throughput suppression.
+        assert!(!should_suppress_watchdog_for_high_throughput(true, true));
+        assert!(!should_suppress_watchdog_for_high_throughput(false, true));
+
+        // 3. During high-throughput suppression, any active node that still needs recovery
+        //    attention (Failed/Degraded/cooldown/probation) qualifies for read-only recovery
+        //    probes throttled to 20s until NodeHealthPool returns all the way to "healthy".
+        let t0 = Instant::now();
+        assert!(!should_run_high_throughput_recovery_refresh(false, None, t0));
+        assert!(should_run_high_throughput_recovery_refresh(true, None, t0));
+        assert!(!should_run_high_throughput_recovery_refresh(
+            true,
+            Some(t0),
+            t0 + Duration::from_secs(19),
+        ));
+        assert!(should_run_high_throughput_recovery_refresh(
+            true,
+            Some(t0),
+            t0 + Duration::from_secs(20),
+        ));
+
+        // 4. Full NodeHealthPool state-machine progression under sustained high throughput:
+        //    Failed (cooldown) -> FullHealthy #1 (still cooldown, must NOT stop refreshing!)
+        //    -> FullHealthy #2 (probation, still needs 1 more tick) -> FullHealthy #3 (healthy).
+        let mut pool = catcloud_core::strategy::NodeHealthPool::new();
+        pool.record_probe_result("tw04", RuntimeDualHealth::Failed, None, t0);
+        let e0 = pool.get("tw04").expect("entry exists after Failed");
+        assert_eq!(e0.status_label(t0), "cooldown");
+        assert!(node_entry_needs_high_throughput_recovery(e0));
+
+        let t1 = t0 + Duration::from_secs(25);
+        pool.record_probe_result("tw04", RuntimeDualHealth::FullHealthy, Some(141.0), t1);
+        let e1 = pool.get("tw04").expect("entry after 1st FullHealthy");
+        assert_eq!(e1.status_label(t1), "cooldown");
+        assert!(
+            node_entry_needs_high_throughput_recovery(e1),
+            "must keep refreshing after 1st FullHealthy while cooldown/backoff_stage still active"
+        );
+
+        let t2 = t1 + Duration::from_secs(25);
+        pool.record_probe_result("tw04", RuntimeDualHealth::FullHealthy, Some(138.0), t2);
+        let e2 = pool.get("tw04").expect("entry after 2nd FullHealthy");
+        assert!(!e2.is_in_cooldown(t2), "2nd FullHealthy must lift cooldown");
+        assert_eq!(e2.status_label(t2), "probation");
+        assert!(
+            node_entry_needs_high_throughput_recovery(e2),
+            "must keep refreshing through probation until fully healthy"
+        );
+
+        let t3 = t2 + Duration::from_secs(25);
+        pool.record_probe_result("tw04", RuntimeDualHealth::FullHealthy, Some(135.0), t3);
+        let e3 = pool.get("tw04").expect("entry after 3rd FullHealthy");
+        assert_eq!(e3.status_label(t3), "healthy");
+        assert!(
+            !node_entry_needs_high_throughput_recovery(e3),
+            "fully recovered healthy node must stop high-throughput recovery probes"
+        );
+    }
 }

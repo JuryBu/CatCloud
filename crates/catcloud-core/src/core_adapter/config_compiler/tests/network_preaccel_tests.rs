@@ -848,6 +848,123 @@ fn should_emit_tun_device_name_enforces_macos_utun_naming_and_allows_windows_lin
 }
 
 #[test]
+fn tun_section_emits_private_route_exclude_addresses_and_avoids_fake_ip_overlap() {
+    let mut cfg = AppConfig::default();
+    cfg.tun.enabled = true;
+    cfg.dns.fake_ip_range = "198.18.0.1/16".to_string();
+
+    let tun_map = build_tun_section(&cfg, 1500);
+    let excludes: Vec<&str> = tun_map
+        .get("route-exclude-address")
+        .and_then(Value::as_sequence)
+        .expect("route-exclude-address sequence must be emitted")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for expected in [
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "fc00::/7",
+        "fe80::/10",
+    ] {
+        assert!(
+            excludes.contains(&expected),
+            "expected private CIDR `{expected}` in tun.route-exclude-address, got {excludes:?}"
+        );
+    }
+    assert!(
+        !excludes.iter().any(|c| c.starts_with("198.18.")),
+        "default Fake-IP subnet must never be excluded from TUN"
+    );
+
+    // Custom Fake-IP range inside 10.0.0.0/8 must automatically omit 10.0.0.0/8 while preserving others.
+    cfg.dns.fake_ip_range = "10.20.0.1/16".to_string();
+    let custom_tun = build_tun_section(&cfg, 1400);
+    let custom_excludes: Vec<&str> = custom_tun
+        .get("route-exclude-address")
+        .and_then(Value::as_sequence)
+        .expect("route-exclude-address must still be emitted for non-overlapping subnets")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!custom_excludes.contains(&"10.0.0.0/8"));
+    assert!(custom_excludes.contains(&"192.168.0.0/16"));
+    assert!(custom_excludes.contains(&"172.16.0.0/12"));
+
+    // Custom IPv6 Fake-IP range inside fc00::/7 omits fc00::/7 only; bare IP without slash also works.
+    let v6_excludes = super::super::build_tun_route_exclude_addresses("fd00::1/64");
+    assert!(!v6_excludes.contains(&"fc00::/7"));
+    assert!(v6_excludes.contains(&"fe80::/10"));
+    assert!(v6_excludes.contains(&"192.168.0.0/16"));
+
+    let bare_ip_excludes = super::super::build_tun_route_exclude_addresses("10.0.0.1");
+    assert!(!bare_ip_excludes.contains(&"10.0.0.0/8"));
+    assert!(bare_ip_excludes.contains(&"192.168.0.0/16"));
+
+    // Post-override reconciliation: inline_override_yaml setting private fake-ip-range or
+    // ULA fake-ip-range6 must automatically drop conflicting route-exclude-address entries.
+    let ports = sample_ports();
+    let nodes = vec![sample_node("n1", "Node-JP-01", 443, true)];
+    let empty_filtered = HashMap::new();
+    let mut cfg_v6_override = AppConfig::default();
+    cfg_v6_override.tun.enabled = true;
+    cfg_v6_override.rules_override.inline_override_yaml = Some(
+        "dns:\n  fake-ip-range: 10.20.0.1/16\n  fake-ip-range6: fdfe:dcba:9876::1/64\n"
+            .to_string(),
+    );
+    let compiled_ov = compile_mihomo_config(&CompileInput {
+        config: &cfg_v6_override,
+        nodes: &nodes,
+        groups: &[],
+        relays: &[],
+        controller_secret: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty_filtered,
+    })
+    .expect("compile with inline fake-ip-range + fake-ip-range6 override");
+    let ov_excludes: Vec<&str> = compiled_ov.value["tun"]["route-exclude-address"]
+        .as_sequence()
+        .expect("reconciled route-exclude-address must exist")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!ov_excludes.contains(&"10.0.0.0/8"));
+    assert!(!ov_excludes.contains(&"fc00::/7"));
+    assert!(ov_excludes.contains(&"192.168.0.0/16"));
+    assert!(ov_excludes.contains(&"fe80::/10"));
+
+    // Explicit user override `tun.route-exclude-address: []` must be respected as an escape hatch.
+    let mut cfg_escape = AppConfig::default();
+    cfg_escape.tun.enabled = true;
+    cfg_escape.rules_override.inline_override_yaml =
+        Some("tun:\n  route-exclude-address: []\n".to_string());
+    let compiled_escape = compile_mihomo_config(&CompileInput {
+        config: &cfg_escape,
+        nodes: &nodes,
+        groups: &[],
+        relays: &[],
+        controller_secret: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty_filtered,
+    })
+    .expect("compile with explicit empty route-exclude-address override");
+    assert_eq!(
+        compiled_escape.value["tun"]["route-exclude-address"]
+            .as_sequence()
+            .map(Vec::len),
+        Some(0),
+        "explicit empty tun.route-exclude-address override must be preserved"
+    );
+}
+
+#[test]
 fn conservative_domestic_direct_includes_system_push_notification_domains() {
     let dir = std::env::temp_dir().join(format!(
         "catcloud-compiler-push-direct-{}",
