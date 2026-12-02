@@ -430,6 +430,115 @@ async function main() {
       failures.push(`Multi-group pro filter check failed: ${JSON.stringify(mgCheck)}`);
     }
 
+    // Check 9: Multi-group "Test Group" dropdown + unified card click semantics (card = use node, corner = add/remove)
+    const mgSemanticCheck = await cdp.evalJson(`(async () => {
+      const probeGroupBtn = document.querySelector('[data-testid="multigroup-probe-group-btn"]');
+      if (!probeGroupBtn) return { ok: false, reason: "multigroup-probe-group-btn not found" };
+      probeGroupBtn.click();
+      await new Promise((r) => setTimeout(r, 150));
+      const menu = document.querySelector('[data-testid="multigroup-probe-menu"]');
+      const allBtn = document.querySelector('[data-testid="multigroup-probe-all-btn"]');
+      const untestedBtn = document.querySelector('[data-testid="multigroup-probe-untested-btn"]');
+      if (!menu || !allBtn || !untestedBtn) {
+        return { ok: false, reason: "probe-group dropdown menu items missing" };
+      }
+      // Run group probe across all members and verify timestamps update to "刚刚"
+      allBtn.click();
+      await new Promise((r) => setTimeout(r, 950));
+      const bodyAfterProbe = document.body.innerText || "";
+      const hasJustNowAfterProbe = bodyAfterProbe.includes("刚刚");
+
+      // Test unified card semantics:
+      // 1) Click corner button on a non-member card -> joins group WITHOUT making it active
+      const cards = Array.from(document.querySelectorAll('[data-testid="group-node-card"]'));
+      const nonMemberCard = cards.find((c) => c.getAttribute("data-member") === "false");
+      let cornerToggleOk = false;
+      if (nonMemberCard) {
+        const nid = nonMemberCard.getAttribute("data-node-id");
+        const cornerBtn = nonMemberCard.querySelector('[data-testid="group-card-member-toggle"]');
+        if (cornerBtn) {
+          cornerBtn.click();
+          await new Promise((r) => setTimeout(r, 200));
+          const refreshed = document.querySelector('[data-testid="group-node-card"][data-node-id="' + nid + '"]');
+          const joinedOnly =
+            refreshed?.getAttribute("data-member") === "true" &&
+            refreshed?.getAttribute("data-active") === "false";
+          // Click corner again -> removes from group
+          const cornerBtn2 = refreshed?.querySelector('[data-testid="group-card-member-toggle"]');
+          if (cornerBtn2) {
+            cornerBtn2.click();
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          const refreshed2 = document.querySelector('[data-testid="group-node-card"][data-node-id="' + nid + '"]');
+          const removedCleanly = refreshed2?.getAttribute("data-member") === "false";
+          cornerToggleOk = Boolean(joinedOnly && removedCleanly);
+        }
+      }
+
+      // 2) Click main card body of a non-active member -> sets as active node WITHOUT removing membership
+      const inactiveMember = Array.from(document.querySelectorAll('[data-testid="group-node-card"]')).find(
+        (c) => c.getAttribute("data-member") === "true" && c.getAttribute("data-active") === "false"
+      );
+      let cardClickUseOk = false;
+      if (inactiveMember) {
+        const nid = inactiveMember.getAttribute("data-node-id");
+        inactiveMember.click();
+        await new Promise((r) => setTimeout(r, 250));
+        const refreshed = document.querySelector('[data-testid="group-node-card"][data-node-id="' + nid + '"]');
+        cardClickUseOk = Boolean(
+          refreshed?.getAttribute("data-member") === "true" &&
+          refreshed?.getAttribute("data-active") === "true"
+        );
+      }
+
+      const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return {
+        ok: hasJustNowAfterProbe && cornerToggleOk && cardClickUseOk && !overflow,
+        hasJustNowAfterProbe,
+        cornerToggleOk,
+        cardClickUseOk,
+        overflow,
+      };
+    })()`);
+    if (!mgSemanticCheck.ok) {
+      failures.push(`Multi-group probe & card semantics check failed: ${JSON.stringify(mgSemanticCheck)}`);
+    }
+
+    // Check 10: Home overview active-node "测延迟" button (success refresh + failure reason & switch-to-best bar)
+    await navigateAndWait(cdp, `${baseUrl}/`, '[data-testid="home-probe-active-node-btn"]');
+    const homeProbeOkCheck = await cdp.evalJson(`(async () => {
+      const btn = document.querySelector('[data-testid="home-probe-active-node-btn"]');
+      if (!btn) return { ok: false, reason: "home-probe-active-node-btn not found" };
+      btn.click();
+      await new Promise((r) => setTimeout(r, 300));
+      const metaText = document.querySelector('[data-testid="home-active-latency-meta"]')?.textContent || "";
+      const hasMs = /\\d+\\s*ms/.test(metaText);
+      const hasJustNow = metaText.includes("刚刚");
+      const noFailBar = !document.querySelector('[data-testid="home-active-probe-failure-bar"]');
+      const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return { ok: hasMs && hasJustNow && noFailBar && !overflow, metaText, hasMs, hasJustNow, noFailBar, overflow };
+    })()`);
+    if (!homeProbeOkCheck.ok) {
+      failures.push(`Home active-node latency probe (ok) check failed: ${JSON.stringify(homeProbeOkCheck)}`);
+    }
+
+    await navigateAndWait(cdp, `${baseUrl}/?preview_probe_fail=1`, '[data-testid="home-probe-active-node-btn"]');
+    const homeProbeFailCheck = await cdp.evalJson(`(async () => {
+      const btn = document.querySelector('[data-testid="home-probe-active-node-btn"]');
+      if (!btn) return { ok: false, reason: "home-probe-active-node-btn not found in fail mode" };
+      btn.click();
+      await new Promise((r) => setTimeout(r, 300));
+      const failBar = document.querySelector('[data-testid="home-active-probe-failure-bar"]');
+      const switchBestBtn = document.querySelector('[data-testid="home-probe-fail-switch-best-btn"]');
+      const failText = failBar?.textContent || "";
+      const hasReason = failText.includes("连接超时");
+      const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return { ok: Boolean(failBar && switchBestBtn && hasReason && !overflow), failText, hasSwitchBest: Boolean(switchBestBtn), overflow };
+    })()`);
+    if (!homeProbeFailCheck.ok) {
+      failures.push(`Home active-node latency probe (fail) check failed: ${JSON.stringify(homeProbeFailCheck)}`);
+    }
+
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
     if (failures.length > 0) {
       console.error(`DYNAMIC UI CHECK FAILED (${failures.length} issue(s)) in ${elapsedSec}s:`);
@@ -437,7 +546,7 @@ async function main() {
       process.exitCode = 1;
     } else {
       console.log(
-        `DYNAMIC UI CHECK PASSED (8/8 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters) in ${elapsedSec}s`
+        `DYNAMIC UI CHECK PASSED (10/10 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail) in ${elapsedSec}s`
       );
     }
   } finally {

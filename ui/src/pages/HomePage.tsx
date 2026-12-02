@@ -63,6 +63,7 @@ import { formatI18nTemplate, normalizeUiLanguage, useUiDict } from "../i18n";
 import {
   appActions,
   selectHasBackgroundActivity,
+  selectIsProbeEngineBusy,
   useAppSelector,
   useLatestTraffic,
 } from "../store/appStore";
@@ -81,6 +82,14 @@ import {
   hasValidUpMbps,
   resolveNodeDisplayLatency,
 } from "../utils/latencyDisplay";
+import {
+  formatExactTestedAt,
+  formatJitterLabel,
+  formatProbeFailureCategory,
+  formatRelativeTestedAt,
+  resolveLatencyTestedAtMs,
+  summarizeProbeFailureReason,
+} from "../utils/probeMetricsDisplay";
 import { resolvePlatformOs } from "../utils/platform";
 import {
   resolveNodePreAccelDisposition,
@@ -206,7 +215,8 @@ function getProbeAiBadges(snap: ProbeSnapshot | undefined): {
 function formatHomeLatencyTooltip(
   resolved: ResolvedNodeLatency,
   dict: ReturnType<typeof useUiDict>,
-  hint?: NodeHealthHint | null
+  hint?: NodeHealthHint | null,
+  snap?: ProbeSnapshot | null
 ): string {
   const key = getLatencyTooltipKey(resolved);
   const base =
@@ -218,6 +228,11 @@ function formatHomeLatencyTooltip(
           ? dict.latency.failedTooltip
           : dict.latency.untestedTooltip;
   const tags: string[] = [];
+  const jitterText =
+    resolved.ok && resolved.source === "probe" ? formatJitterLabel(snap?.jitter_ms) : null;
+  if (jitterText) tags.push(`${dict.home.jitterLabel} ${jitterText}`);
+  const exactTs = formatExactTestedAt(resolveLatencyTestedAtMs(snap, hint, resolved));
+  if (exactTs) tags.push(`${dict.home.testedAtLabel} ${exactTs}`);
   if (resolved.isProbation) tags.push(dict.latency.probationBadge);
   if (resolved.isDegraded) tags.push(dict.latency.degradedBadge);
   if (hint?.status === "cooldown" && hint.cooldown_remaining_sec > 0) {
@@ -597,6 +612,9 @@ export function HomePage() {
   const sites = useAppSelector((s) => s.quickSites);
   const checkingSites = useAppSelector((s) => s.bgTasks.home.checkingQuickSites);
   const refreshingIp = useAppSelector((s) => s.bgTasks.home.refreshingExitIp);
+  const probingActiveNode = useAppSelector((s) => s.bgTasks.home.probingActiveNode);
+  const lastActiveNodeProbe = useAppSelector((s) => s.bgTasks.home.lastActiveNodeProbe);
+  const isProbeEngineBusy = useAppSelector(selectIsProbeEngineBusy);
   const ipMasked = useAppSelector((s) => s.sessionDrafts.home.ipMasked);
   const mascotState = useAppSelector((s) => s.mascotState);
   const initialized = useAppSelector((s) => s.initialized);
@@ -633,6 +651,37 @@ export function HomePage() {
   const [nodeMenuPos, setNodeMenuPos] = useState<QuickNodeMenuPosition | null>(null);
   const [nodeSearch, setNodeSearch] = useState("");
   const [switchingNode, setSwitchingNode] = useState(false);
+  const [relativeNowMs, setRelativeNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    let timerId: number | null = null;
+    const stop = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
+    const start = () => {
+      if (timerId !== null) return;
+      timerId = window.setInterval(() => setRelativeNowMs(Date.now()), 30_000);
+    };
+    if (typeof document === "undefined" || document.visibilityState === "visible") {
+      start();
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        setRelativeNowMs(Date.now());
+        start();
+      } else {
+        stop();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
 
   const [showAddSite, setShowAddSite] = useState(false);
   const [newSiteName, setNewSiteName] = useState("");
@@ -993,8 +1042,53 @@ export function HomePage() {
   const activeLatencyTooltip = formatHomeLatencyTooltip(
     activeResolvedLatency,
     dict,
-    activeNodeHealthHint
+    activeNodeHealthHint,
+    activeNodeProbe
   );
+  const activeJitterLabel =
+    activeResolvedLatency.ok && activeResolvedLatency.source === "probe"
+      ? formatJitterLabel(activeNodeProbe?.jitter_ms)
+      : null;
+  const activeTestedAtMs = resolveLatencyTestedAtMs(
+    activeNodeProbe,
+    activeNodeHealthHint,
+    activeResolvedLatency
+  );
+  const activeTestedRelative = formatRelativeTestedAt(
+    activeTestedAtMs,
+    uiLang,
+    relativeNowMs
+  );
+  const activeNodeFailureReason = useMemo(() => {
+    if (!currentNodeId || activeResolvedLatency.ok) return null;
+    if (
+      lastActiveNodeProbe &&
+      lastActiveNodeProbe.nodeId === currentNodeId &&
+      !lastActiveNodeProbe.ok
+    ) {
+      return lastActiveNodeProbe.failureCategory
+        ? formatProbeFailureCategory(lastActiveNodeProbe.failureCategory, uiLang)
+        : dict.home.probeUnreachableHint;
+    }
+    if (activeResolvedLatency.state === "failed") {
+      return summarizeProbeFailureReason(
+        activeNodeProbe,
+        null,
+        activeNodeHealthHint,
+        uiLang
+      );
+    }
+    return null;
+  }, [
+    currentNodeId,
+    activeResolvedLatency.ok,
+    lastActiveNodeProbe,
+    activeResolvedLatency.state,
+    activeNodeProbe,
+    activeNodeHealthHint,
+    uiLang,
+    dict.home.probeUnreachableHint,
+  ]);
   const activeLatencyColor =
     activeNodeHealthHint?.status === "cooldown" && activeResolvedLatency.state === "failed"
       ? "var(--amber)"
@@ -1323,6 +1417,11 @@ export function HomePage() {
     } finally {
       setSwitchingNode(false);
     }
+  };
+
+  const handleProbeActiveNode = async () => {
+    if (!currentNodeId || probingActiveNode || isProbeEngineBusy) return;
+    await appActions.runActiveNodeLatencyProbe(currentNodeId);
   };
 
   const handleEnterWindowless = async () => {
@@ -2243,13 +2342,13 @@ export function HomePage() {
                 {/* Row 2: Direct-Jump Route Card (Single Node Card vs Two-Layer Smart Group Card) */}
                 {isSingleMode ? (
                   <div className="space-y-1.5">
-                    <button
-                      type="button"
-                      onClick={() => appActions.setNav("nodes")}
-                      className="group flex w-full items-center justify-between gap-3 rounded-2xl border border-[var(--green)]/45 bg-[var(--bg-elevated)] px-3.5 py-3 text-left transition-all hover:border-[var(--green)] hover:bg-[var(--green-soft)]/30"
-                      title="点击前往「节点与测速」挑选单个节点"
-                    >
-                      <div className="min-w-0 flex-1">
+                    <div className="group flex w-full flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[var(--green)]/45 bg-[var(--bg-elevated)] px-3.5 py-3 transition-all hover:border-[var(--green)] hover:bg-[var(--green-soft)]/30">
+                      <button
+                        type="button"
+                        onClick={() => appActions.setNav("nodes")}
+                        className="min-w-0 flex-1 text-left"
+                        title="点击前往「节点与测速」挑选单个节点"
+                      >
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="truncate text-base font-semibold tracking-tight text-[var(--text)]">
                             {displayNodeName}
@@ -2277,7 +2376,8 @@ export function HomePage() {
                             </span>
                           )}
                           <span
-                            className="inline-flex items-center gap-1.5"
+                            data-testid="home-active-latency-meta"
+                            className="inline-flex items-center gap-1"
                             title={activeLatencyTooltip}
                           >
                             <span
@@ -2292,6 +2392,16 @@ export function HomePage() {
                             >
                               {activeLatencyText}
                             </strong>
+                            {activeJitterLabel && (
+                              <span className="cc-mono text-[10.5px] text-[var(--muted)]">
+                                {activeJitterLabel}
+                              </span>
+                            )}
+                            {activeTestedRelative && (
+                              <span className="text-[10.5px] text-[var(--muted)]/85">
+                                · {activeTestedRelative}
+                              </span>
+                            )}
                           </span>
                           <span title="单位 Mbps（8 Mbps ≈ 1 MB/s）">
                             ↑{" "}
@@ -2352,13 +2462,62 @@ export function HomePage() {
                             </span>
                           )}
                         </div>
-                      </div>
+                      </button>
 
-                      <span className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-[var(--green)]/45 bg-[var(--card)] px-2.5 py-1.5 text-xs font-semibold text-[var(--green)] transition-colors group-hover:border-[var(--green)] group-hover:bg-[var(--green)] group-hover:text-[var(--accent-ink)]">
-                        <span>更换节点</span>
-                        <ArrowRight className="h-3.5 w-3.5" />
-                      </span>
-                    </button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="home-probe-active-node-btn"
+                          disabled={!currentNodeId || probingActiveNode || isProbeEngineBusy}
+                          onClick={() => void handleProbeActiveNode()}
+                          title={dict.home.probeLatencyTitle}
+                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--line-strong)] bg-[var(--card)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-55"
+                        >
+                          {probingActiveNode ? (
+                            <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+                          ) : (
+                            <Activity className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                          )}
+                          <span>
+                            {probingActiveNode
+                              ? dict.home.probingLatencyBtn
+                              : dict.home.probeLatencyBtn}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => appActions.setNav("nodes")}
+                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-[var(--green)]/45 bg-[var(--card)] px-2.5 py-1.5 text-xs font-semibold text-[var(--green)] transition-colors hover:border-[var(--green)] hover:bg-[var(--green)] hover:text-[var(--accent-ink)]"
+                        >
+                          <span>更换节点</span>
+                          <ArrowRight className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {activeNodeFailureReason && (
+                      <div
+                        data-testid="home-active-probe-failure-bar"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--red)]/35 bg-[var(--red-soft)]/40 px-3 py-1.5 text-[11px]"
+                      >
+                        <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-[var(--red)]">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">
+                            {dict.home.probeFailPrefix}
+                            {activeNodeFailureReason}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => appActions.setNav("nodes")}
+                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--red)]/45 bg-[var(--card)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--red)] transition-colors hover:bg-[var(--red)] hover:text-[var(--accent-ink)]"
+                        >
+                          <span>{dict.home.goChangeNodeBtn}</span>
+                          <ArrowRight className="h-3 w-3 shrink-0" />
+                        </button>
+                      </div>
+                    )}
 
                     {allIndependentGroups.length > 0 && (
                       <button
@@ -2442,7 +2601,8 @@ export function HomePage() {
                             )}
                           </span>
                           <span
-                            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap"
+                            data-testid="home-active-latency-meta"
+                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"
                             title={activeLatencyTooltip}
                           >
                             <span
@@ -2457,6 +2617,16 @@ export function HomePage() {
                             >
                               {activeLatencyText}
                             </strong>
+                            {activeJitterLabel && (
+                              <span className="cc-mono text-[10px] text-[var(--muted)]">
+                                {activeJitterLabel}
+                              </span>
+                            )}
+                            {activeTestedRelative && (
+                              <span className="text-[10px] text-[var(--muted)]/85">
+                                · {activeTestedRelative}
+                              </span>
+                            )}
                           </span>
                           <span
                             className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap cc-mono"
@@ -2512,40 +2682,90 @@ export function HomePage() {
                           })}
                         </div>
 
-                        <button
-                          ref={nodeMenuTriggerRef}
-                          type="button"
-                          onClick={() => {
-                            if (nodes.length === 0) {
-                              appActions.setNav("nodes");
-                              return;
-                            }
-                            if (nodeMenuOpen) {
-                              setNodeMenuOpen(false);
-                              return;
-                            }
-                            const pos = computeNodeMenuPosition();
-                            if (pos) {
-                              setNodeMenuPos(pos);
-                              setNodeMenuOpen(true);
-                            }
-                          }}
-                          aria-expanded={nodeMenuOpen}
-                          className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
-                            nodeMenuOpen
-                              ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                              : "border-[var(--line)] bg-[var(--card)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text)]"
-                          }`}
-                          title="快速切换本组内的其他出口节点"
-                        >
-                          <span>组内快选</span>
-                          <ChevronDown
-                            className={`h-3 w-3 shrink-0 transition-transform ${
-                              nodeMenuOpen ? "rotate-180" : ""
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid="home-probe-active-node-btn"
+                            disabled={!currentNodeId || probingActiveNode || isProbeEngineBusy}
+                            onClick={() => void handleProbeActiveNode()}
+                            title={dict.home.probeLatencyTitle}
+                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-55"
+                          >
+                            {probingActiveNode ? (
+                              <RefreshCw className="h-3 w-3 shrink-0 animate-spin text-[var(--accent)]" />
+                            ) : (
+                              <Activity className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                            )}
+                            <span>
+                              {probingActiveNode
+                                ? dict.home.probingLatencyBtn
+                                : dict.home.probeLatencyBtn}
+                            </span>
+                          </button>
+
+                          <button
+                            ref={nodeMenuTriggerRef}
+                            type="button"
+                            onClick={() => {
+                              if (nodes.length === 0) {
+                                appActions.setNav("nodes");
+                                return;
+                              }
+                              if (nodeMenuOpen) {
+                                setNodeMenuOpen(false);
+                                return;
+                              }
+                              const pos = computeNodeMenuPosition();
+                              if (pos) {
+                                setNodeMenuPos(pos);
+                                setNodeMenuOpen(true);
+                              }
+                            }}
+                            aria-expanded={nodeMenuOpen}
+                            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                              nodeMenuOpen
+                                ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                : "border-[var(--line)] bg-[var(--card)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text)]"
                             }`}
-                          />
-                        </button>
+                            title="快速切换本组内的其他出口节点"
+                          >
+                            <span>组内快选</span>
+                            <ChevronDown
+                              className={`h-3 w-3 shrink-0 transition-transform ${
+                                nodeMenuOpen ? "rotate-180" : ""
+                              }`}
+                            />
+                          </button>
+                        </div>
                       </div>
+
+                      {/* Zero-height when healthy; concise failure reason + 1-click switch to best in group */}
+                      {activeNodeFailureReason && (
+                        <div
+                          data-testid="home-active-probe-failure-bar"
+                          className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--red)]/30 bg-[var(--red-soft)]/40 px-3.5 py-1.5 text-[11px]"
+                        >
+                          <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-[var(--red)]">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            <span className="truncate">
+                              {dict.home.probeFailPrefix}
+                              {activeNodeFailureReason}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="home-probe-fail-switch-best-btn"
+                            disabled={switchingNode || nodes.length === 0}
+                            onClick={() => void handleSwitchNextBest()}
+                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-[var(--accent)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-55"
+                          >
+                            <Zap className="h-3 w-3 shrink-0" />
+                            <span>
+                              {switchingNode ? "正在切换…" : dict.home.switchGroupBestBtn}
+                            </span>
+                          </button>
+                        </div>
+                      )}
 
                       {/* Zero-height when clean; concise warning + 1-click clean WSF group when main exit is proxy_risk */}
                       {isActiveExitProxyRisk && (
@@ -2721,7 +2941,7 @@ export function HomePage() {
                               const latColor = isHintCooldown
                                 ? "var(--amber)"
                                 : getLatencyColor(lat, latOk);
-                              const latTooltip = formatHomeLatencyTooltip(resolvedLat, dict, hint);
+                              const latTooltip = formatHomeLatencyTooltip(resolvedLat, dict, hint, snap);
                               const nodeRegionCode = resolveNodeRegionCode(node);
                               const hasRegionTag = Boolean(
                                 nodeRegionCode && nodeRegionCode !== "UNK"

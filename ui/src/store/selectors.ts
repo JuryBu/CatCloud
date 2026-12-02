@@ -4,6 +4,7 @@ export function selectIsProbeEngineBusy(s: AppState): boolean {
   return Boolean(
     s.probeProgress.running ||
       s.bgTasks.probeLocalStarting ||
+      s.bgTasks.home.probingActiveNode ||
       s.bgTasks.preaccel.benchmark.running ||
       s.bgTasks.preaccel.relaysSpeedTestingAll ||
       s.bgTasks.preaccel.relaysSpeedTestingIds.length > 0
@@ -40,10 +41,13 @@ export function selectHasBackgroundActivity(s: AppState): BackgroundActivitySumm
   );
   const groups = Boolean(
     s.bgTasks.groups.probingNodeIds.length > 0 ||
+      s.bgTasks.groups.probingGroupId !== null ||
       s.bgTasks.groups.evaluatingGroupId !== null
   );
   const home = Boolean(
-    s.bgTasks.home.checkingQuickSites || s.bgTasks.home.refreshingExitIp
+    s.bgTasks.home.checkingQuickSites ||
+      s.bgTasks.home.refreshingExitIp ||
+      s.bgTasks.home.probingActiveNode
   );
   const settings = Boolean(
     s.bgTasks.settings.geoBusy !== null ||

@@ -1544,8 +1544,50 @@ export const previewApi = {
     const out: Record<string, ProbeSnapshot> = {};
     const activeRelay = mockRelays.find((r) => r.enabled) ?? null;
     const usedPreaccel = Boolean(usePreaccel && activeRelay);
+    const forcePreviewFail =
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("preview_probe_fail") === "1";
     for (const id of targetIds) {
           const existing = mockProbes[id];
+          if (forcePreviewFail) {
+            out[id] = {
+              node_id: id,
+              tested_at: nowIso,
+              ok: false,
+              latency_ms: null,
+              jitter_ms: null,
+              loss_pct: 100,
+              up_mbps: existing?.up_mbps ?? null,
+              down_mbps: existing?.down_mbps ?? null,
+              cf_loc: existing?.cf_loc ?? null,
+              yt_gl: existing?.yt_gl ?? null,
+              google_clean: existing?.google_clean ?? null,
+              google_risk_mismatch: existing?.google_risk_mismatch ?? false,
+              keepalive_60s_ok: existing?.keepalive_60s_ok ?? null,
+              ip_clean: existing?.ip_clean ?? null,
+              ip_risk_level: existing?.ip_risk_level ?? null,
+              ip_asn: existing?.ip_asn ?? null,
+              ip_risk_flags: existing?.ip_risk_flags ?? null,
+              unlocked_sites: existing?.unlocked_sites ?? {},
+              per_probe_ok: {
+                ...(existing?.per_probe_ok ?? {}),
+                builtin_latency: false,
+              },
+              per_probe_up_mbps: existing?.per_probe_up_mbps ?? {},
+              per_probe_down_mbps: existing?.per_probe_down_mbps ?? {},
+              per_probe_ping_ms: existing?.per_probe_ping_ms ?? {},
+              per_probe_detail: {
+                ...(existing?.per_probe_detail ?? {}),
+                builtin_latency: "operation timed out after 5000ms",
+              },
+              per_probe_tested_at: {
+                ...(existing?.per_probe_tested_at ?? {}),
+                builtin_latency: nowIso,
+              },
+            };
+            mockProbes[id] = out[id];
+            continue;
+          }
           out[id] = {
             node_id: id,
             tested_at: nowIso,
@@ -1560,6 +1602,10 @@ export const previewApi = {
             google_clean: maxTier === "latency" ? (existing?.google_clean ?? null) : (existing?.google_clean ?? true),
             google_risk_mismatch: existing?.google_risk_mismatch ?? false,
             keepalive_60s_ok: includeKeepalive ? (existing?.keepalive_60s_ok ?? true) : (existing?.keepalive_60s_ok ?? null),
+            ip_clean: existing?.ip_clean ?? true,
+            ip_risk_level: existing?.ip_risk_level ?? "clean",
+            ip_asn: existing?.ip_asn ?? null,
+            ip_risk_flags: existing?.ip_risk_flags ?? null,
             unlocked_sites:
               maxTier === "latency"
                 ? (existing?.unlocked_sites ?? {})

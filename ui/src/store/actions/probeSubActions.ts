@@ -6,6 +6,12 @@ import {
   formatErrorMessage,
   isTauriEnv,
 } from "../../api/tauri";
+import { normalizeUiLanguage } from "../../i18n";
+import {
+  classifyProbeFailureReason,
+  formatJitterLabel,
+  formatProbeFailureCategory,
+} from "../../utils/probeMetricsDisplay";
 import { mergeProbeSnapshotSafe } from "../../utils/probeSnapshotMerge";
 import { type StoreCore, alignConfigWithRuntimeTun, mergeIncomingAppConfig } from "../core";
 import { selectIsProbeEngineBusy } from "../selectors";
@@ -132,6 +138,7 @@ export function createProbeSubActions(core: StoreCore) {
       lockedOrderIds?: string[];
       maxTier?: "latency" | "unlock" | "full";
       includeKeepalive?: boolean;
+      sourceGroupId?: string;
     }): Promise<void> {
       const existing = core.inFlightTasks.get("probes:isolated");
       if (existing) {
@@ -142,8 +149,8 @@ export function createProbeSubActions(core: StoreCore) {
         core.pushToast("国内提速对比测速正在后台进行，完成后即可运行节点测速", "info");
         return;
       }
-      if (state.probeProgress.running || state.bgTasks.probeLocalStarting) {
-        core.pushToast("已有节点测速正在进行中，请稍候", "info");
+      if (selectIsProbeEngineBusy(state)) {
+        core.pushToast("已有节点测速或中转测速正在进行中，请稍候", "info");
         return;
       }
 
@@ -155,6 +162,7 @@ export function createProbeSubActions(core: StoreCore) {
 
       const tier = params.maxTier ?? "full";
       const includeKeepalive = params.includeKeepalive ?? false;
+      const sourceGroupId = params.sourceGroupId?.trim() || null;
       const nodeNameById = new Map(state.nodes.map((n) => [n.id, n.name]));
       const firstNodeName = nodeNameById.get(targetNodeIds[0]) ?? null;
       const lockedOrder =
@@ -185,6 +193,10 @@ export function createProbeSubActions(core: StoreCore) {
               probeIsPausing: false,
               probeActiveNodeIds: targetNodeIds.slice(0, Math.min(4, targetNodeIds.length)),
               probeLockedOrderIds: lockedOrder,
+              groups: {
+                ...prev.bgTasks.groups,
+                probingGroupId: sourceGroupId,
+              },
             },
           }));
 
@@ -260,6 +272,10 @@ export function createProbeSubActions(core: StoreCore) {
                     probeIsPausing: false,
                     probeActiveNodeIds: [],
                     probeLockedOrderIds: [],
+                    groups: {
+                      ...prev.bgTasks.groups,
+                      probingGroupId: null,
+                    },
                   },
                 };
               });
@@ -314,6 +330,10 @@ export function createProbeSubActions(core: StoreCore) {
                   probeIsPausing: false,
                   probeActiveNodeIds: [],
                   probeLockedOrderIds: [],
+                  groups: {
+                    ...prev.bgTasks.groups,
+                    probingGroupId: null,
+                  },
                 },
               }));
               core.pushToast(`测速执行失败：${formatErrorMessage(err)}`, "warn");
@@ -348,6 +368,10 @@ export function createProbeSubActions(core: StoreCore) {
                   probeIsPausing: false,
                   probeActiveNodeIds: [],
                   probeLockedOrderIds: [],
+                  groups: {
+                    ...prev.bgTasks.groups,
+                    probingGroupId: null,
+                  },
                 },
               }));
               if (!cancelled) {
@@ -408,15 +432,24 @@ export function createProbeSubActions(core: StoreCore) {
                     }
                     const rawSnap = res.snapshots[nodeId];
                     if (rawSnap) {
+                      const nowIso = new Date().toISOString();
                       const jitterDelta = Math.round((Math.random() - 0.5) * 14);
-                      const nextLatency =
-                        rawSnap.latency_ms !== null
+                      const nextLatency = rawSnap.ok
+                        ? rawSnap.latency_ms !== null
                           ? Math.max(18, Math.round(rawSnap.latency_ms + jitterDelta))
-                          : 78;
+                          : 78
+                        : null;
                       const streamedSnap: ProbeSnapshot = {
                         ...rawSnap,
-                        tested_at: new Date().toISOString(),
+                        tested_at: nowIso,
                         latency_ms: nextLatency,
+                        jitter_ms: rawSnap.ok
+                          ? (rawSnap.jitter_ms ?? Number((2.2 + Math.random() * 4.5).toFixed(1)))
+                          : null,
+                        per_probe_tested_at: {
+                          ...(rawSnap.per_probe_tested_at ?? {}),
+                          builtin_latency: nowIso,
+                        },
                       };
                       core.setState((prev) => ({
                         ...prev,
@@ -492,6 +525,10 @@ export function createProbeSubActions(core: StoreCore) {
             probeIsPausing: false,
             probeActiveNodeIds: [],
             probeLockedOrderIds: [],
+            groups: {
+              ...prev.bgTasks.groups,
+              probingGroupId: null,
+            },
           },
         }));
         pendingResolve?.();
@@ -521,6 +558,10 @@ export function createProbeSubActions(core: StoreCore) {
               probeIsPausing: false,
               probeActiveNodeIds: [],
               probeLockedOrderIds: [],
+              groups: {
+                ...prev.bgTasks.groups,
+                probingGroupId: null,
+              },
             },
           }));
           core.pushToast(`已暂停测速，已测完的 ${doneCount} 个节点结果已全部保留`, "info");
@@ -743,6 +784,7 @@ export function createProbeSubActions(core: StoreCore) {
           }));
           try {
             const res = await catcloudApi.runIsolatedProbes([nodeId], [], "unlock", false);
+            core.flushProbeBatch();
             if (res.snapshots && Object.keys(res.snapshots).length > 0) {
               core.setState((prev) => {
                 const nextProbes = { ...prev.probes };
@@ -836,6 +878,148 @@ export function createProbeSubActions(core: StoreCore) {
           }
         },
         { mascot: "thinking", celebrate: true }
+      );
+    },
+
+    async runActiveNodeLatencyProbe(nodeId: string): Promise<void> {
+      const trimmedId = nodeId.trim();
+      if (!trimmedId) {
+        core.pushToast("当前还没有选中的出口节点", "warn");
+        return;
+      }
+      const taskKey = "home:probeActiveNode";
+      const existing = core.inFlightTasks.get(taskKey);
+      if (existing) {
+        return existing as Promise<void>;
+      }
+      if (selectIsProbeEngineBusy(core.getState())) {
+        core.pushToast("当前已有测速或对比任务正在进行，请稍候完成后再试", "info");
+        return;
+      }
+
+      return core.runInFlight(
+        taskKey,
+        async () => {
+          core.updateBgTasks((bg) => ({
+            ...bg,
+            probeLocalStarting: true,
+            home: {
+              ...bg.home,
+              probingActiveNode: true,
+            },
+          }));
+          try {
+            const res = await catcloudApi.runIsolatedProbes([trimmedId], [], "latency", false);
+            core.flushProbeBatch();
+            const knownLatencyIds = core.getKnownLatencyProbeIds();
+            const rawSnap = res.snapshots?.[trimmedId];
+            if (res.snapshots && Object.keys(res.snapshots).length > 0) {
+              core.setState((prev) => {
+                const nextProbes = { ...prev.probes };
+                for (const [nid, incoming] of Object.entries(res.snapshots)) {
+                  nextProbes[nid] = mergeProbeSnapshotSafe(prev.probes[nid], incoming, {
+                    authoritative: isTauriEnv(),
+                    latencyProbeIds: knownLatencyIds,
+                  });
+                }
+                return { ...prev, probes: nextProbes };
+              });
+            }
+
+            const afterState = core.getState();
+            const lang = normalizeUiLanguage(afterState.config.personalization.ui_language);
+            const nodeName =
+              afterState.nodes.find((n) => n.id === trimmedId)?.name ??
+              afterState.runtime.active_node_name ??
+              trimmedId;
+            const mergedSnap = afterState.probes[trimmedId] ?? rawSnap;
+            const hint = afterState.runtime.node_health_hints?.[trimmedId];
+            const testedAt =
+              mergedSnap?.per_probe_tested_at?.builtin_latency ??
+              mergedSnap?.tested_at ??
+              new Date().toISOString();
+
+            if (mergedSnap && mergedSnap.ok && mergedSnap.latency_ms !== null) {
+              const jitterText = formatJitterLabel(mergedSnap.jitter_ms);
+              core.updateBgTasks((bg) => ({
+                ...bg,
+                home: {
+                  ...bg.home,
+                  lastActiveNodeProbe: {
+                    nodeId: trimmedId,
+                    ok: true,
+                    latencyMs: mergedSnap.latency_ms,
+                    jitterMs: mergedSnap.jitter_ms,
+                    testedAt,
+                    failureCategory: null,
+                  },
+                },
+              }));
+              core.pushToast(
+                `${nodeName}: ${Math.round(mergedSnap.latency_ms)} ms${jitterText ? ` (${jitterText})` : ""}`,
+                "ok"
+              );
+            } else {
+              const rawErr =
+                !res.core_available
+                  ? (res.errors[0] ?? "mihomo binary not ready")
+                  : (res.errors[0] ?? null);
+              const category = classifyProbeFailureReason(mergedSnap, rawErr, hint);
+              const reason = formatProbeFailureCategory(category, lang);
+              core.updateBgTasks((bg) => ({
+                ...bg,
+                home: {
+                  ...bg.home,
+                  lastActiveNodeProbe: {
+                    nodeId: trimmedId,
+                    ok: false,
+                    latencyMs: null,
+                    jitterMs: null,
+                    testedAt,
+                    failureCategory: category,
+                  },
+                },
+              }));
+              core.pushToast(`${nodeName} · ${reason}`, "warn");
+            }
+          } catch (err) {
+            core.flushProbeBatch();
+            const afterState = core.getState();
+            const lang = normalizeUiLanguage(afterState.config.personalization.ui_language);
+            const rawErr = formatErrorMessage(err);
+            const category = classifyProbeFailureReason(
+              afterState.probes[trimmedId],
+              rawErr,
+              afterState.runtime.node_health_hints?.[trimmedId]
+            );
+            const reason = formatProbeFailureCategory(category, lang);
+            core.updateBgTasks((bg) => ({
+              ...bg,
+              home: {
+                ...bg.home,
+                lastActiveNodeProbe: {
+                  nodeId: trimmedId,
+                  ok: false,
+                  latencyMs: null,
+                  jitterMs: null,
+                  testedAt: new Date().toISOString(),
+                  failureCategory: category,
+                },
+              },
+            }));
+            core.pushToast(reason, "warn");
+          } finally {
+            core.updateBgTasks((bg) => ({
+              ...bg,
+              probeLocalStarting: false,
+              home: {
+                ...bg.home,
+                probingActiveNode: false,
+              },
+            }));
+          }
+        },
+        { mascot: "searching" }
       );
     },
   };

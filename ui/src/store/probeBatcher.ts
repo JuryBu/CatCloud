@@ -92,6 +92,18 @@ export function createProbeProgressBatcher(core: StoreCore) {
             : "complete"
         : "searching";
 
+      const isSingleNodeQuickProbe =
+        !core.inFlightTasks.has("probes:isolated") &&
+        !prev.probeProgress.running &&
+        (prev.bgTasks.home.probingActiveNode || prev.bgTasks.groups.probingNodeIds.length > 0);
+
+      if (isSingleNodeQuickProbe) {
+        return {
+          ...prev,
+          probes: nextProbes,
+        };
+      }
+
       const summarySource = summaryEv ?? (hasProbeEventSummary(ev) ? ev : null);
       const nextLastProbeSummary: ProbeRunSummary | null = summarySource
         ? {
@@ -128,6 +140,12 @@ export function createProbeProgressBatcher(core: StoreCore) {
           probeActiveNodeIds: nextActiveNodeIds,
           probeLockedOrderIds: ev.done ? [] : prev.bgTasks.probeLockedOrderIds,
           probeIsPausing: ev.done ? false : prev.bgTasks.probeIsPausing,
+          groups: ev.done
+            ? {
+                ...prev.bgTasks.groups,
+                probingGroupId: null,
+              }
+            : prev.bgTasks.groups,
         },
       };
     });

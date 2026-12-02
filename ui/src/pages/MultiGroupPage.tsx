@@ -1,14 +1,18 @@
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
+  ChevronDown,
   Loader2,
   Pencil,
   Play,
   Settings2,
+  Square,
   Zap,
 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  type DynamicFilterSpec,
   type GroupEvaluationReport,
   type MultiGroup,
   type ProbeSnapshot,
@@ -124,6 +128,10 @@ export function MultiGroupPage() {
   const isGroupMode = runtimeRouteMode !== "single";
   const initialized = useAppSelector((s) => s.initialized);
   const probingNodeIds = useAppSelector((s) => s.bgTasks.groups.probingNodeIds);
+  const probingGroupId = useAppSelector((s) => s.bgTasks.groups.probingGroupId);
+  const probeProgress = useAppSelector((s) => s.probeProgress);
+  const probeActiveNodeIds = useAppSelector((s) => s.bgTasks.probeActiveNodeIds);
+  const probeIsPausing = useAppSelector((s) => s.bgTasks.probeIsPausing);
   const evaluatingGroupId = useAppSelector((s) => s.bgTasks.groups.evaluatingGroupId);
   const evalReports = useAppSelector((s) => s.bgTasks.groups.evalReports);
   const isProbeEngineBusy = useAppSelector(selectIsProbeEngineBusy);
@@ -238,6 +246,44 @@ export function MultiGroupPage() {
   const replaceConfirmTimerRef = useRef<number | null>(null);
   const [switchingNext, setSwitchingNext] = useState(false);
   const [selectingNodeId, setSelectingNodeId] = useState<string | null>(null);
+  const [groupProbeMenuOpen, setGroupProbeMenuOpen] = useState(false);
+  const [groupProbeTier, setGroupProbeTier] = usePersistedState<"latency" | "unlock" | "full">(
+    "multigroup.probeTier",
+    "unlock",
+    oneOfPref(["latency", "unlock", "full"] as const)
+  );
+  const groupProbeMenuRef = useRef<HTMLDivElement | null>(null);
+  const [relativeNowMs, setRelativeNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    let timerId: number | null = null;
+    const stop = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
+    const start = () => {
+      if (timerId !== null) return;
+      timerId = window.setInterval(() => setRelativeNowMs(Date.now()), 30_000);
+    };
+    if (typeof document === "undefined" || document.visibilityState === "visible") {
+      start();
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        setRelativeNowMs(Date.now());
+        start();
+      } else {
+        stop();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
 
   // Right strategy drawer: collapsed by default so node grid gets huge breathing room
   const [drawerOpen, setDrawerOpen] = usePersistedState<boolean>(
@@ -263,6 +309,28 @@ export function MultiGroupPage() {
   } | null>(null);
 
   const probingNodeIdSet = useMemo(() => new Set(probingNodeIds), [probingNodeIds]);
+  const probeActiveNodeIdSet = useMemo(() => new Set(probeActiveNodeIds), [probeActiveNodeIds]);
+
+  useEffect(() => {
+    if (!groupProbeMenuOpen) return;
+    const handlePointerDown = (ev: MouseEvent) => {
+      if (
+        groupProbeMenuRef.current &&
+        !groupProbeMenuRef.current.contains(ev.target as Node)
+      ) {
+        setGroupProbeMenuOpen(false);
+      }
+    };
+    const handleKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setGroupProbeMenuOpen(false);
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [groupProbeMenuOpen]);
 
   // Stable order snapshot so clicking node cards in "all" view toggles colors in-place without jumping!
   const [pinnedOrder, setPinnedOrder] = useState<{
@@ -593,6 +661,97 @@ export function MultiGroupPage() {
     () => new Set(effectiveSelectedMemberIds),
     [effectiveSelectedMemberIds]
   );
+
+  const enabledGroupMemberIds = useMemo(() => {
+    if (!selectedGroup) return [] as string[];
+    const trimmedManualIds = selectedGroup.member_node_ids
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0);
+
+    const rawFilter = selectedGroup.dynamic_filter;
+    const filter: DynamicFilterSpec | null =
+      rawFilter && typeof rawFilter === "object" ? (rawFilter as DynamicFilterSpec) : null;
+
+    const matchesDynamicFilter = (node: ProxyNode): boolean => {
+      if (!filter) return true;
+      if (Array.isArray(filter.sub_ids) && filter.sub_ids.length > 0) {
+        if (!filter.sub_ids.some((sid) => typeof sid === "string" && sid.trim() === node.sub_id)) {
+          return false;
+        }
+      }
+      if (Array.isArray(filter.region_codes) && filter.region_codes.length > 0) {
+        const nodeRegion = resolveNodeRegionCode(node).toUpperCase();
+        const rawRegion = node.region_code.trim().toUpperCase();
+        if (
+          !filter.region_codes.some((code) => {
+            if (typeof code !== "string") return false;
+            const c = code.trim().toUpperCase();
+            return c === nodeRegion || c === rawRegion;
+          })
+        ) {
+          return false;
+        }
+      }
+      if (
+        typeof filter.max_multiplier === "number" &&
+        Number.isFinite(filter.max_multiplier) &&
+        node.multiplier > filter.max_multiplier
+      ) {
+        return false;
+      }
+      if (Array.isArray(filter.protocols) && filter.protocols.length > 0) {
+        const proto = node.protocol.trim().toLowerCase();
+        if (
+          !filter.protocols.some(
+            (p) => typeof p === "string" && p.trim().toLowerCase() === proto
+          )
+        ) {
+          return false;
+        }
+      }
+      if (filter.require_443_native === true && !node.is_443_native) {
+        return false;
+      }
+      if (filter.require_google_clean === true && probes[node.id]?.google_clean === false) {
+        return false;
+      }
+      return true;
+    };
+
+    // Never fall back to full library when the user configured explicit members (even if all disabled).
+    if (trimmedManualIds.length > 0) {
+      const ids: string[] = [];
+      const seen = new Set<string>();
+      for (const id of trimmedManualIds) {
+        if (seen.has(id)) continue;
+        const node = nodeById.get(id);
+        if (node && node.enabled && matchesDynamicFilter(node)) {
+          seen.add(id);
+          ids.push(id);
+        }
+      }
+      return ids;
+    }
+
+    if (selectedGroup.dynamic_filter || selectedGroup.mode === "conditional_pool") {
+      return enabledNodes.filter(matchesDynamicFilter).map((n) => n.id);
+    }
+    return [] as string[];
+  }, [selectedGroup, nodeById, enabledNodes, probes]);
+
+  const untestedGroupMemberIds = useMemo(
+    () => enabledGroupMemberIds.filter((id) => !probes[id]),
+    [enabledGroupMemberIds, probes]
+  );
+
+  const isProbingCurrentGroup = Boolean(
+    selectedGroup && probeProgress.running && probingGroupId === selectedGroup.id
+  );
+  const isProbingAnyGroup = Boolean(probeProgress.running && probingGroupId !== null);
+
+  useEffect(() => {
+    setGroupProbeMenuOpen(false);
+  }, [selectedGroupId, isProbeEngineBusy]);
 
   const metricCriteria = useMemo(
     () => ({
@@ -1065,7 +1224,7 @@ export function MultiGroupPage() {
           prev.map((g) => (g.id === grp.id ? { ...g, active_node_id: node.id } : g))
         );
       } finally {
-        setSelectingNodeId(null);
+        setSelectingNodeId((cur) => (cur === node.id ? null : cur));
       }
     },
     [persistGroupMembers]
@@ -1075,6 +1234,32 @@ export function MultiGroupPage() {
     if (probingNodeIdSetRef.current.has(node.id) || isProbeEngineBusyRef.current) return;
     await appActions.runMultiGroupNodeProbe(node.id);
   }, []);
+
+  const handleProbeCurrentGroup = (scope: "untested" | "all") => {
+    setGroupProbeMenuOpen(false);
+    if (!selectedGroup) return;
+    if (isProbeEngineBusy) {
+      appActions.showToast("当前已有测速或对比任务正在进行，请稍候完成后再试", "info");
+      return;
+    }
+    const targetIds = scope === "untested" ? untestedGroupMemberIds : enabledGroupMemberIds;
+    if (targetIds.length === 0) {
+      appActions.showToast(
+        scope === "untested" && enabledGroupMemberIds.length > 0
+          ? dict.groups.probeGroupAllTestedHint
+          : dict.groups.probeGroupNoMembersHint,
+        "info"
+      );
+      return;
+    }
+    void appActions.runIsolatedProbesBg({
+      nodeIds: targetIds,
+      probeIds: [],
+      maxTier: groupProbeTier,
+      lockedOrderIds: enabledGroupMemberIds,
+      sourceGroupId: selectedGroup.id,
+    });
+  };
 
   const handleAddFilteredToGroup = () => {
     if (!selectedGroup || unjoinedInFilterIds.length === 0) return;
@@ -1181,7 +1366,7 @@ export function MultiGroupPage() {
   const handleSwitchNextBestInGroup = async () => {
     if (!selectedGroup || switchingNext) return;
     if (effectiveSelectedMemberIds.length === 0 && selectedGroup.mode !== "conditional_pool") {
-      appActions.showToast("当前组里还没有节点，请先点击下方节点卡片加入本组", "warn");
+      appActions.showToast("当前组里还没有节点，请先点卡片右上角「+ 加组」加入本组", "warn");
       return;
     }
     setSwitchingNext(true);
@@ -1618,12 +1803,152 @@ export function MultiGroupPage() {
                       </span>
                     </>
                   ) : (
-                    <span>本组还没有节点 · 直接点击下方任意节点卡片即可加入</span>
+                    <span>{dict.groups.emptyMembersGuide}</span>
                   )}
                 </p>
               </div>
 
               <div className="flex shrink-0 flex-wrap items-center gap-2">
+                {isProbingCurrentGroup || isProbingAnyGroup ? (
+                  <div className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-2.5 py-1.5 text-xs">
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+                    <span className="cc-mono cc-tabular whitespace-nowrap font-semibold text-[var(--accent)]">
+                      {formatI18nTemplate(dict.groups.probingGroupProgress, {
+                        done: probeProgress.completed,
+                        total: probeProgress.total,
+                      })}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="multigroup-probe-pause-btn"
+                      disabled={probeIsPausing}
+                      onClick={() => void appActions.pauseIsolatedProbesBg()}
+                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--line-strong)] bg-[var(--card)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--red)]/55 hover:text-[var(--red)] disabled:opacity-55"
+                    >
+                      <Square className="h-2.5 w-2.5 fill-current" />
+                      <span>
+                        {probeIsPausing ? dict.groups.pausingProbeBtn : dict.groups.pauseProbeBtn}
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <div ref={groupProbeMenuRef} className="relative">
+                    <button
+                      type="button"
+                      data-testid="multigroup-probe-group-btn"
+                      disabled={enabledGroupMemberIds.length === 0 || isProbeEngineBusy}
+                      aria-expanded={groupProbeMenuOpen}
+                      aria-haspopup="menu"
+                      title={
+                        enabledGroupMemberIds.length === 0
+                          ? dict.groups.probeGroupNoMembersHint
+                          : benchmarkRunning
+                            ? "国内提速对比测速正在后台进行，完成后可测本组"
+                            : isProbeEngineBusy
+                              ? "测速任务进行中，请等待当前测速完成"
+                              : dict.groups.probeGroupTitle
+                      }
+                      onClick={() => setGroupProbeMenuOpen((v) => !v)}
+                      className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${
+                        groupProbeMenuOpen
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "border-[var(--line-strong)] bg-[var(--bg-elevated)] text-[var(--text)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                      }`}
+                    >
+                      <Activity className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                      <span>{dict.groups.probeGroupBtn}</span>
+                      {enabledGroupMemberIds.length > 0 && (
+                        <span className="cc-mono rounded-full bg-[var(--card)] px-1.5 py-0.2 text-[10px] font-semibold text-[var(--text-secondary)]">
+                          {enabledGroupMemberIds.length}
+                        </span>
+                      )}
+                      <ChevronDown
+                        className={`h-3 w-3 shrink-0 transition-transform ${
+                          groupProbeMenuOpen ? "rotate-180" : ""
+                        }`}
+                      />
+                    </button>
+
+                    {groupProbeMenuOpen && (
+                      <div
+                        data-testid="multigroup-probe-menu"
+                        role="menu"
+                        className="absolute right-0 top-full z-40 mt-1.5 w-64 rounded-2xl border border-[var(--line-strong)] bg-[var(--surface)] p-2.5 text-xs shadow-lg"
+                      >
+                        <div className="mb-2">
+                          <div className="mb-1 text-[10.5px] font-medium text-[var(--muted)]">
+                            {dict.groups.probeTierLabel}
+                          </div>
+                          <div className="grid grid-cols-1 gap-1">
+                            {(
+                              [
+                                { id: "latency", label: dict.groups.probeTierLatency },
+                                { id: "unlock", label: dict.groups.probeTierUnlock },
+                                { id: "full", label: dict.groups.probeTierFull },
+                              ] as const
+                            ).map((opt) => {
+                              const selected = groupProbeTier === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => setGroupProbeTier(opt.id)}
+                                  className={`flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-[11px] font-medium transition-colors ${
+                                    selected
+                                      ? "border-[var(--accent)]/60 bg-[var(--accent-soft)] text-[var(--accent)]"
+                                      : "border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--line-strong)] hover:text-[var(--text)]"
+                                  }`}
+                                >
+                                  <span>{opt.label}</span>
+                                  {selected && (
+                                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]" />
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="space-y-1.5 border-t border-[var(--line)] pt-2">
+                          <button
+                            type="button"
+                            data-testid="multigroup-probe-untested-btn"
+                            disabled={isProbeEngineBusy || untestedGroupMemberIds.length === 0}
+                            onClick={() => handleProbeCurrentGroup("untested")}
+                            title={
+                              untestedGroupMemberIds.length === 0
+                                ? dict.groups.probeGroupAllTestedHint
+                                : undefined
+                            }
+                            className="flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-2 text-left text-[11.5px] font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <span>
+                              {formatI18nTemplate(dict.groups.probeGroupUntestedBtn, {
+                                count: untestedGroupMemberIds.length,
+                              })}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            data-testid="multigroup-probe-all-btn"
+                            disabled={isProbeEngineBusy || enabledGroupMemberIds.length === 0}
+                            onClick={() => handleProbeCurrentGroup("all")}
+                            className="flex w-full items-center justify-between gap-2 rounded-xl bg-[var(--accent)] px-2.5 py-2 text-left text-[11.5px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <span>
+                              {formatI18nTemplate(dict.groups.probeGroupAllBtn, {
+                                count: enabledGroupMemberIds.length,
+                              })}
+                            </span>
+                            <Activity className="h-3.5 w-3.5 shrink-0" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <button
                   type="button"
                   disabled={switchingNext}
@@ -1773,10 +2098,14 @@ export function MultiGroupPage() {
                       skip443Native={configSkip443Native}
                       hasEnabledRelay={hasEnabledPreaccelRelay}
                       isMember={memberIdSet.has(node.id)}
-                      isProbing={probingNodeIdSet.has(node.id)}
+                      isProbing={
+                        probingNodeIdSet.has(node.id) || probeActiveNodeIdSet.has(node.id)
+                      }
                       isSelecting={selectingNodeId === node.id}
                       isProbeEngineBusy={isProbeEngineBusy}
                       benchmarkRunning={benchmarkRunning}
+                      nowMs={relativeNowMs}
+                      lang={uiLang}
                       dict={dict}
                       onToggleMembership={handleToggleNodeMembership}
                       onProbeSingleNode={handleProbeSingleNode}
@@ -1791,7 +2120,7 @@ export function MultiGroupPage() {
                   {enabledNodes.length === 0
                     ? "节点库里还没有节点，请先去「节点与测速 → 订阅与导入」导入订阅"
                     : viewMode === "members" && effectiveSelectedMemberIds.length === 0
-                      ? "当前多选组里还没有节点，可切到「全部节点」点击卡片加入"
+                      ? dict.groups.emptyMembersFilterGuide
                       : "没有找到符合当前筛选条件的节点"}
                 </p>
                 {enabledNodes.length === 0 && (

@@ -6,14 +6,17 @@ use catcloud_core::core_adapter::config_compiler::cascade_group_name_change_in_g
 use catcloud_core::core_adapter::{BinaryResolution, resolve_mihomo_binary};
 use catcloud_core::models::{
     DEFAULT_COST_EFFECTIVE_FORMULA, FallbackPolicy, MultiGroup, MultiGroupMode, ProbeDefinition,
-    ProbeKind, SwitchMode,
+    ProbeKind, ProxyNode, SwitchMode,
 };
 use catcloud_core::probe::registry::{FunnelTier, ProbeRegistry, validate_definition};
 use catcloud_core::probe::{FunnelOptions, FunnelRunReport, IsolatedProbeCore, run_funnel_for_node};
 use catcloud_core::process_guard::{JobGuard, signal_config_reload_for_data_dir};
 use catcloud_core::sanitize::sanitize_json_value;
+use catcloud_core::storage::Storage;
 use catcloud_core::strategy::arbiter::{ArbiterGroupMemory, decide_group_action};
-use catcloud_core::strategy::evaluator::evaluate_group_candidates;
+use catcloud_core::strategy::evaluator::{
+    evaluate_dynamic_filter_for_probe, evaluate_group_candidates,
+};
 use catcloud_core::strategy::formula::validate_formula;
 use catcloud_core::strategy::health_pool::read_watchdog_state_snapshot;
 use catcloud_core::AppPaths;
@@ -111,22 +114,20 @@ pub(super) async fn handle_probe(paths: &AppPaths, as_json: bool, action: ProbeC
                 .cloned()
                 .collect();
             let probe_ids: Vec<String> = selected_probes.iter().map(|p| p.id.clone()).collect();
-            let nodes = match args.node {
-                Some(ref id) => {
-                    let node = db
-                        .get_node(id)?
-                        .with_context(|| format!("node `{id}` not found"))?;
-                    vec![node]
-                }
-                None => db
-                    .list_nodes()?
-                    .into_iter()
-                    .filter(|n| n.enabled)
-                    .collect(),
-            };
+            let resolved = resolve_probe_run_targets(
+                &db,
+                args.node.as_deref(),
+                args.group.as_deref(),
+                args.untested_only,
+            )?;
+            let nodes = resolved.nodes;
             let plan = json!({
                 "tier": &args.tier,
                 "max_tier": max_tier,
+                "group_id": &resolved.group_id,
+                "group_name": &resolved.group_name,
+                "untested_only": resolved.untested_only,
+                "skipped_tested_count": resolved.skipped_tested_count,
                 "node_count": nodes.len(),
                 "node_ids": nodes.iter().map(|n| &n.id).collect::<Vec<_>>(),
                 "probe_count": selected_probes.len(),
@@ -135,7 +136,7 @@ pub(super) async fn handle_probe(paths: &AppPaths, as_json: bool, action: ProbeC
 
             if args.dry_run {
                 let bin_res = resolve_mihomo_binary(&cfg, paths, &[], false)?;
-                let (out, human) = build_probe_run_dry_run_payload(
+                let (mut out, human) = build_probe_run_dry_run_payload(
                     &args.tier,
                     nodes.len(),
                     &probe_ids,
@@ -143,29 +144,62 @@ pub(super) async fn handle_probe(paths: &AppPaths, as_json: bool, action: ProbeC
                     &bin_res,
                     args.reveal_secrets,
                 );
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("group_id".to_string(), json!(&resolved.group_id));
+                    obj.insert("group_name".to_string(), json!(&resolved.group_name));
+                    obj.insert("untested_only".to_string(), json!(resolved.untested_only));
+                    obj.insert(
+                        "skipped_tested_count".to_string(),
+                        json!(resolved.skipped_tested_count),
+                    );
+                }
                 return emit_output(as_json, &out, &human);
             }
 
             if nodes.is_empty() {
+                let (reason, human) = if resolved.untested_only && resolved.skipped_tested_count > 0
+                {
+                    (
+                        "all candidate nodes already have probe snapshots",
+                        format!(
+                            "All candidate node(s) already tested; skipped {} node(s).",
+                            resolved.skipped_tested_count
+                        ),
+                    )
+                } else if resolved.group_id.is_some() {
+                    (
+                        "no enabled nodes available in target group to probe",
+                        "No enabled nodes available in target group to probe.".to_string(),
+                    )
+                } else {
+                    (
+                        "no enabled nodes available to probe",
+                        "No enabled nodes available to probe.".to_string(),
+                    )
+                };
                 let out = json!({
                     "ok": true,
                     "sanitized": !args.reveal_secrets,
                     "dry_run": false,
                     "executed": false,
-                    "reason": "no enabled nodes available to probe",
+                    "reason": reason,
                     "tier": &args.tier,
+                    "group_id": &resolved.group_id,
+                    "group_name": &resolved.group_name,
+                    "untested_only": resolved.untested_only,
+                    "skipped_tested_count": resolved.skipped_tested_count,
                     "node_count": 0,
                     "probe_count": selected_probes.len(),
                     "probes": &probe_ids,
                     "plan": plan,
                     "reports": [],
                 });
-                return emit_output(as_json, &out, "No enabled nodes available to probe.");
+                return emit_output(as_json, &out, &human);
             }
 
             let bin_res = resolve_mihomo_binary(&cfg, paths, &[], false)?;
             let Some(mihomo_bin) = bin_res.path else {
-                let (out, human) = build_probe_run_missing_binary_payload(
+                let (mut out, human) = build_probe_run_missing_binary_payload(
                     &args.tier,
                     nodes.len(),
                     &probe_ids,
@@ -173,6 +207,15 @@ pub(super) async fn handle_probe(paths: &AppPaths, as_json: bool, action: ProbeC
                     &bin_res,
                     args.reveal_secrets,
                 );
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("group_id".to_string(), json!(&resolved.group_id));
+                    obj.insert("group_name".to_string(), json!(&resolved.group_name));
+                    obj.insert("untested_only".to_string(), json!(resolved.untested_only));
+                    obj.insert(
+                        "skipped_tested_count".to_string(),
+                        json!(resolved.skipped_tested_count),
+                    );
+                }
                 return emit_output(as_json, &out, &human);
             };
 
@@ -310,6 +353,10 @@ pub(super) async fn handle_probe(paths: &AppPaths, as_json: bool, action: ProbeC
                 "dry_run": false,
                 "executed": true,
                 "tier": &args.tier,
+                "group_id": &resolved.group_id,
+                "group_name": &resolved.group_name,
+                "untested_only": resolved.untested_only,
+                "skipped_tested_count": resolved.skipped_tested_count,
                 "speed_unit": "Mbps",
                 "binary_path": &display_binary_path,
                 "used_preaccel": active_relay.is_some(),
@@ -414,6 +461,172 @@ pub(super) fn handle_group(paths: &AppPaths, as_json: bool, action: GroupCommand
             emit_output(as_json, &out, &human)
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ResolvedProbeTargets {
+    pub nodes: Vec<ProxyNode>,
+    pub group_id: Option<String>,
+    pub group_name: Option<String>,
+    pub untested_only: bool,
+    pub skipped_tested_count: usize,
+}
+
+/// Resolve candidate nodes for `catcloud probe run`, supporting `--node`, `--group` (by ID or
+/// exact name, covering static members and conditional dynamic pools), and `--untested-only`.
+pub(super) fn resolve_probe_run_targets(
+    db: &Storage,
+    node: Option<&str>,
+    group: Option<&str>,
+    untested_only: bool,
+) -> Result<ResolvedProbeTargets> {
+    if node.is_some() && group.is_some() {
+        anyhow::bail!("--node and --group cannot be used together");
+    }
+
+    let node_arg = match node {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!("--node cannot be empty");
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let group_arg = match group {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!("--group cannot be empty");
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    let (mut candidates, group_id, group_name) = if let Some(id) = node_arg {
+        let found = db
+            .get_node(id)?
+            .with_context(|| format!("node `{id}` not found"))?;
+        (vec![found], None, None)
+    } else if let Some(group_ref) = group_arg {
+        let target_group = match db.get_multi_group(group_ref)? {
+            Some(g) => g,
+            None => {
+                let matches: Vec<MultiGroup> = db
+                    .list_multi_groups()?
+                    .into_iter()
+                    .filter(|g| g.name.trim() == group_ref)
+                    .collect();
+                match matches.len() {
+                    0 => anyhow::bail!("multi-group `{group_ref}` not found"),
+                    1 => matches.into_iter().next().unwrap(),
+                    _ => {
+                        let ids: Vec<String> = matches.iter().map(|g| g.id.clone()).collect();
+                        anyhow::bail!(
+                            "multiple multi-groups named `{group_ref}` found; specify --group by ID ({})",
+                            ids.join(", ")
+                        );
+                    }
+                }
+            }
+        };
+
+        let all_nodes = db.list_nodes()?;
+        let enabled_by_id: HashMap<&str, &ProxyNode> = all_nodes
+            .iter()
+            .filter(|n| n.enabled)
+            .map(|n| (n.id.as_str(), n))
+            .collect();
+        let trimmed_member_ids: Vec<&str> = target_group
+            .member_node_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        // Mirror `evaluate_group_candidates` pool membership rules verbatim:
+        // - Non-empty member list restricts the base pool (ordered & deduplicated), intersected
+        //   with `dynamic_filter` whenever present.
+        // - Empty member list evaluates `dynamic_filter` across enabled nodes for all group modes,
+        //   or falls back to all enabled nodes only for unfiltered ConditionalPool groups.
+        let base_nodes: Vec<ProxyNode> = if !trimmed_member_ids.is_empty() {
+            let mut seen = HashSet::new();
+            let mut ordered = Vec::with_capacity(trimmed_member_ids.len());
+            for mid in trimmed_member_ids {
+                if seen.insert(mid) {
+                    if let Some(n) = enabled_by_id.get(mid) {
+                        ordered.push((*n).clone());
+                    }
+                }
+            }
+            ordered
+        } else if target_group.dynamic_filter.is_some()
+            || target_group.mode == MultiGroupMode::ConditionalPool
+        {
+            all_nodes.into_iter().filter(|n| n.enabled).collect()
+        } else {
+            Vec::new()
+        };
+
+        let group_nodes: Vec<ProxyNode> = if let Some(ref filter) = target_group.dynamic_filter {
+            if base_nodes.is_empty() {
+                Vec::new()
+            } else {
+                let ids: Vec<String> = base_nodes.iter().map(|n| n.id.clone()).collect();
+                let snaps = db.get_probe_snapshots_batch(
+                    &ids,
+                    target_group.primary_probe_id.as_deref(),
+                )?;
+                let primary_probe = target_group.primary_probe_id.as_deref();
+                let mut matched = Vec::with_capacity(base_nodes.len());
+                for n in base_nodes {
+                    if evaluate_dynamic_filter_for_probe(
+                        &n,
+                        snaps.get(&n.id),
+                        filter,
+                        primary_probe,
+                    )? {
+                        matched.push(n);
+                    }
+                }
+                matched
+            }
+        } else {
+            base_nodes
+        };
+
+        (
+            group_nodes,
+            Some(target_group.id),
+            Some(target_group.name),
+        )
+    } else {
+        let enabled_nodes: Vec<ProxyNode> = db
+            .list_nodes()?
+            .into_iter()
+            .filter(|n| n.enabled)
+            .collect();
+        (enabled_nodes, None, None)
+    };
+
+    let mut skipped_tested_count = 0usize;
+    if untested_only && !candidates.is_empty() {
+        let ids: Vec<String> = candidates.iter().map(|n| n.id.clone()).collect();
+        let existing_snaps = db.get_probe_snapshots_batch(&ids, None)?;
+        let before = candidates.len();
+        candidates.retain(|n| !existing_snaps.contains_key(&n.id));
+        skipped_tested_count = before.saturating_sub(candidates.len());
+    }
+
+    Ok(ResolvedProbeTargets {
+        nodes: candidates,
+        group_id,
+        group_name,
+        untested_only,
+        skipped_tested_count,
+    })
 }
 
 pub(super) fn build_probe_run_dry_run_payload(

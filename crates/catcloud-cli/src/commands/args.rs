@@ -481,8 +481,15 @@ pub struct ProbeAddArgs {
 
 #[derive(Args, Debug)]
 pub struct ProbeRunArgs {
-    #[arg(long)]
+    /// Limit probing to a single node ID (conflicts with --group)
+    #[arg(long, conflicts_with = "group")]
     pub node: Option<String>,
+    /// Limit probing to enabled members of a multi-group (group ID or exact name; conflicts with --node)
+    #[arg(long, conflicts_with = "node")]
+    pub group: Option<String>,
+    /// Only probe candidate nodes that currently have no stored probe snapshot
+    #[arg(long)]
+    pub untested_only: bool,
     #[arg(long, default_value = "l1")]
     pub tier: String,
     /// Print the probe execution plan without spawning an isolated Mihomo core

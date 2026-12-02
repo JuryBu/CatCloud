@@ -614,6 +614,8 @@ catcloud node attach-process --list --json
 # 探针管理与三档测速（注意 probe add 必填 --id --name --kind --url）
 catcloud probe list --json
 catcloud probe run --tier l1 --json
+catcloud probe run --tier l1 --group <group_id> --json
+catcloud probe run --tier l1 --group <group_id> --untested-only --json
 catcloud probe run --tier l2 --node <node_id> --json
 catcloud probe add --id custom_api --name "Custom API Upload" --kind upload --url https://example.com/up --json
 catcloud probe remove --id custom_api --json
@@ -1007,6 +1009,8 @@ catcloud node migrate --scan --json
 catcloud node attach-process --list --json
 catcloud probe list --json
 catcloud probe run --tier l1 --json
+catcloud probe run --tier l1 --group <group_id> --json
+catcloud probe run --tier l1 --group <group_id> --untested-only --json
 catcloud probe add --id custom_api --name "Custom API Upload" --kind upload --url https://example.com/up --json
 catcloud probe remove --id custom_api --json
 ```

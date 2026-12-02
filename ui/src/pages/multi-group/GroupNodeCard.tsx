@@ -1,7 +1,7 @@
 import { Activity, Check, Loader2, Play, Star } from "lucide-react";
 import { type KeyboardEvent, memo, useMemo } from "react";
 import type { NodeHealthHint, ProbeSnapshot, ProxyNode } from "../../api/tauri";
-import { formatI18nTemplate, type useUiDict } from "../../i18n";
+import { type UiLanguage, formatI18nTemplate, type useUiDict } from "../../i18n";
 import {
   type AiBadgeTone,
   formatGoogleRegionTooltip,
@@ -16,6 +16,12 @@ import {
   hasValidUpMbps,
   resolveNodeDisplayLatency,
 } from "../../utils/latencyDisplay";
+import {
+  formatExactTestedAt,
+  formatJitterLabel,
+  formatRelativeTestedAt,
+  resolveLatencyTestedAtMs,
+} from "../../utils/probeMetricsDisplay";
 import { getRegionLabel, resolveNodeRegionCode } from "../../utils/regions";
 import { resolveNodePreAccelDisposition } from "../../utils/preaccelStatus";
 
@@ -57,7 +63,8 @@ export function extractCardAiDots(snap: ProbeSnapshot | undefined): Array<{
 export function formatGroupLatencyTooltip(
   resolved: ResolvedNodeLatency,
   dict: ReturnType<typeof useUiDict>,
-  hint?: NodeHealthHint | null
+  hint?: NodeHealthHint | null,
+  snap?: ProbeSnapshot | null
 ): string {
   const tipKey = getLatencyTooltipKey(resolved);
   const base =
@@ -69,6 +76,11 @@ export function formatGroupLatencyTooltip(
           ? dict.latency.failedTooltip
           : dict.latency.untestedTooltip;
   const tags: string[] = [];
+  const jitterText =
+    resolved.ok && resolved.source === "probe" ? formatJitterLabel(snap?.jitter_ms) : null;
+  if (jitterText) tags.push(`${dict.home.jitterLabel} ${jitterText}`);
+  const exactTs = formatExactTestedAt(resolveLatencyTestedAtMs(snap, hint, resolved));
+  if (exactTs) tags.push(`${dict.home.testedAtLabel} ${exactTs}`);
   if (resolved.isProbation) tags.push(dict.latency.probationBadge);
   if (resolved.isDegraded) tags.push(dict.latency.degradedBadge);
   if (hint?.status === "cooldown") {
@@ -87,6 +99,7 @@ export function formatGroupLatencyTooltip(
 }
 
 export function handleCardKeyDown(ev: KeyboardEvent<HTMLDivElement>, onTrigger: () => void) {
+  if (ev.target !== ev.currentTarget) return;
   if (ev.key === "Enter" || ev.key === " ") {
     ev.preventDefault();
     onTrigger();
@@ -109,6 +122,8 @@ export interface GroupNodeCardProps {
   preaccelEnabled?: boolean;
   skip443Native?: boolean;
   hasEnabledRelay?: boolean;
+  nowMs?: number;
+  lang: UiLanguage;
   dict: ReturnType<typeof useUiDict>;
   onToggleMembership: (node: ProxyNode) => void;
   onProbeSingleNode: (node: ProxyNode) => void;
@@ -131,13 +146,21 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   preaccelEnabled = false,
   skip443Native = true,
   hasEnabledRelay = false,
+  nowMs,
+  lang,
   dict,
   onToggleMembership,
   onProbeSingleNode,
   onUseNode,
 }: GroupNodeCardProps) {
   const resolvedLat = resolveNodeDisplayLatency(snap, healthHint);
-  const latTooltip = formatGroupLatencyTooltip(resolvedLat, dict, healthHint);
+  const latTooltip = formatGroupLatencyTooltip(resolvedLat, dict, healthHint, snap);
+  const jitterLabel =
+    resolvedLat.ok && resolvedLat.source === "probe"
+      ? formatJitterLabel(snap?.jitter_ms)
+      : null;
+  const testedAtMs = resolveLatencyTestedAtMs(snap, healthHint, resolvedLat);
+  const testedRelative = formatRelativeTestedAt(testedAtMs, lang, nowMs);
   const gateEval = useMemo(
     () => assessNodeAgainstGates(node, snap, hardGates),
     [node, snap, hardGates]
@@ -158,20 +181,32 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   const cardClass = isLiveActive
     ? "border-2 border-[var(--green)] bg-[var(--green-soft)] shadow-sm"
     : isActive
-      ? "border-2 border-[var(--green)]/60 bg-[var(--green-soft)]/45"
+      ? "border-2 border-[var(--green)]/60 bg-[var(--green-soft)]/45 hover:border-[var(--green)]"
       : isMember
-        ? "border-2 border-[var(--accent)] bg-[var(--accent-soft)]"
+        ? "border-2 border-[var(--accent)] bg-[var(--accent-soft)] hover:shadow-xs"
         : "border border-[var(--line)] bg-[var(--card)] hover:border-[var(--line-strong)] hover:bg-[var(--card-hover)]";
+
+  const handleCardUse = () => {
+    if (isLiveActive || isSelecting) return;
+    onUseNode(node);
+  };
 
   return (
     <div
       role="button"
       tabIndex={0}
-      onClick={() => onToggleMembership(node)}
-      onKeyDown={(ev) => handleCardKeyDown(ev, () => onToggleMembership(node))}
-      className={`group relative flex cursor-pointer flex-col justify-between gap-2.5 rounded-xl p-3 transition-all ${cardClass}`}
+      data-testid="group-node-card"
+      data-node-id={node.id}
+      data-member={isMember ? "true" : "false"}
+      data-active={isActive ? "true" : "false"}
+      onClick={handleCardUse}
+      onKeyDown={(ev) => handleCardKeyDown(ev, handleCardUse)}
+      title={isLiveActive ? "当前正在使用此节点" : dict.groups.cardClickToUseTip}
+      className={`group relative flex flex-col justify-between gap-2.5 rounded-xl p-3 transition-all ${
+        isLiveActive ? "cursor-default" : "cursor-pointer"
+      } ${cardClass}`}
     >
-      {/* Top row: region badge + node name + membership badge */}
+      {/* Top row: region badge + node name + independent membership toggle corner button */}
       <div className="flex items-center justify-between gap-1.5">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <span
@@ -188,26 +223,50 @@ export const GroupNodeCard = memo(function GroupNodeCard({
           </span>
         </div>
 
-        {isLiveActive ? (
-          <span className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-full bg-[var(--green)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-ink)]">
-            <Star className="h-2.5 w-2.5 fill-current" />
-            <span>正在用</span>
-          </span>
-        ) : isActive ? (
-          <span className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-full border border-[var(--green)]/50 bg-[var(--card)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--green)]">
-            <Star className="h-2.5 w-2.5" />
-            <span>组内选定</span>
-          </span>
-        ) : isMember ? (
-          <span className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-full border border-[var(--accent)]/50 bg-[var(--card)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent)]">
-            <Check className="h-2.5 w-2.5" />
-            <span>在组内</span>
-          </span>
-        ) : (
-          <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full border border-transparent px-1.5 py-0.5 text-[10px] font-medium text-[var(--muted)] transition-colors group-hover:border-[var(--accent)]/45 group-hover:bg-[var(--accent-soft)] group-hover:text-[var(--accent)]">
-            + 加入本组
-          </span>
-        )}
+        <button
+          type="button"
+          data-testid="group-card-member-toggle"
+          onClick={(ev) => {
+            ev.stopPropagation();
+            onToggleMembership(node);
+          }}
+          onKeyDown={(ev) => ev.stopPropagation()}
+          title={
+            isLiveActive || isActive
+              ? dict.groups.cardActiveLockedTip
+              : isMember
+                ? dict.groups.cardRemoveGroupTip
+                : dict.groups.cardAddGroupTip
+          }
+          className={`inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-full px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+            isLiveActive
+              ? "bg-[var(--green)] text-[var(--accent-ink)]"
+              : isActive
+                ? "border border-[var(--green)]/50 bg-[var(--card)] text-[var(--green)]"
+                : isMember
+                  ? "border border-[var(--accent)]/55 bg-[var(--card)] text-[var(--accent)] hover:border-[var(--red)]/55 hover:bg-[var(--red-soft)] hover:text-[var(--red)]"
+                  : "border border-[var(--accent)]/40 bg-[var(--accent-soft)]/50 font-medium text-[var(--accent)] hover:border-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--accent-ink)]"
+          }`}
+        >
+          {isLiveActive ? (
+            <>
+              <Star className="h-2.5 w-2.5 fill-current" />
+              <span>正在用</span>
+            </>
+          ) : isActive ? (
+            <>
+              <Star className="h-2.5 w-2.5" />
+              <span>组内选定</span>
+            </>
+          ) : isMember ? (
+            <>
+              <Check className="h-2.5 w-2.5" />
+              <span>{dict.groups.cardInGroupBadge}</span>
+            </>
+          ) : (
+            <span>{dict.groups.cardAddGroupBtn}</span>
+          )}
+        </button>
       </div>
 
       {/* Middle row: provider + multiplier + Google clean/CN & AI unlock dots */}
@@ -309,7 +368,7 @@ export const GroupNodeCard = memo(function GroupNodeCard({
           {resolvedLat.latencyMs !== null ? (
             <span
               title={latTooltip}
-              className="cc-mono cc-tabular inline-flex items-center gap-1.5 font-semibold"
+              className="cc-mono cc-tabular inline-flex items-center gap-1 font-semibold"
               style={{ color: formatLatencyTone(resolvedLat.latencyMs) }}
             >
               <span
@@ -318,6 +377,9 @@ export const GroupNodeCard = memo(function GroupNodeCard({
                 aria-hidden="true"
               />
               <span>{Math.round(resolvedLat.latencyMs)} ms</span>
+              {jitterLabel && (
+                <span className="text-[10px] font-normal text-[var(--muted)]">{jitterLabel}</span>
+              )}
             </span>
           ) : resolvedLat.state === "failed" ? (
             <span
@@ -340,6 +402,14 @@ export const GroupNodeCard = memo(function GroupNodeCard({
                 aria-hidden="true"
               />
               <span>待测</span>
+            </span>
+          )}
+          {testedRelative && (
+            <span
+              title={latTooltip}
+              className="whitespace-nowrap text-[10px] text-[var(--muted)]/85"
+            >
+              {testedRelative}
             </span>
           )}
           {hasValidUpMbps(snap) && (
@@ -372,7 +442,11 @@ export const GroupNodeCard = memo(function GroupNodeCard({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1" onClick={(ev) => ev.stopPropagation()}>
+        <div
+          className="flex shrink-0 items-center gap-1"
+          onClick={(ev) => ev.stopPropagation()}
+          onKeyDown={(ev) => ev.stopPropagation()}
+        >
           <button
             type="button"
             disabled={isProbing || isProbeEngineBusy}

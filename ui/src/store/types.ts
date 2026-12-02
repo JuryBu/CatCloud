@@ -36,6 +36,7 @@ import type {
   AppUpdateCheckResult,
 } from "../api/tauri";
 import type { UiLanguage } from "../i18n";
+import type { ProbeFailureCategory } from "../utils/probeMetricsDisplay";
 
 export type { UiLanguage };
 
@@ -96,6 +97,15 @@ export interface ProbeRunProgressState {
   cancelled: boolean;
 }
 
+export interface ActiveNodeLatencyProbeOutcome {
+  nodeId: string;
+  ok: boolean;
+  latencyMs: number | null;
+  jitterMs: number | null;
+  testedAt: string;
+  failureCategory: ProbeFailureCategory | null;
+}
+
 export interface BgTasksState {
   preaccel: {
     benchmark: {
@@ -123,9 +133,12 @@ export interface BgTasksState {
   home: {
     checkingQuickSites: boolean;
     refreshingExitIp: boolean;
+    probingActiveNode: boolean;
+    lastActiveNodeProbe: ActiveNodeLatencyProbeOutcome | null;
   };
   groups: {
     probingNodeIds: string[];
+    probingGroupId: string | null;
     evaluatingGroupId: string | null;
     evalReports: Record<string, GroupEvaluationReport>;
   };
@@ -297,9 +310,12 @@ export function createInitialBgTasks(): BgTasksState {
     home: {
       checkingQuickSites: false,
       refreshingExitIp: false,
+      probingActiveNode: false,
+      lastActiveNodeProbe: null,
     },
     groups: {
       probingNodeIds: [],
+      probingGroupId: null,
       evaluatingGroupId: null,
       evalReports: {},
     },

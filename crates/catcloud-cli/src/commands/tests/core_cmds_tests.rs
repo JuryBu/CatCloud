@@ -34,7 +34,7 @@ use crate::commands::preaccel::{
 use crate::commands::probe_group::{
     build_group_eval_payload, build_probe_run_dry_run_payload,
     build_probe_run_missing_binary_payload, execute_group_create, execute_group_members,
-    execute_group_policy,
+    execute_group_policy, resolve_probe_run_targets,
 };
 use crate::commands::redact_helpers::{
     finalize_output_value, open_storage, read_file_with_limit, redact_preaccel_config_for_output,
@@ -1535,6 +1535,175 @@ async fn stage23_cli_preaccel_bind_rejects_enable_when_zero_enabled_relays() {
     .await
     .expect("enabling preaccel with >=1 enabled relay must succeed");
     assert!(config::load_or_init(&paths).unwrap().preaccel.enabled);
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn probe_run_group_and_untested_only_resolve_static_dynamic_and_conflicts() {
+    use catcloud_core::models::{DynamicFilterSpec, ProbeResultRecord};
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "catcloud_cli_probe_group_test_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let paths = AppPaths::from_data_dir(temp_root.clone(), true).unwrap();
+    let mut db = open_storage(&paths).unwrap();
+    db.upsert_subscription(&SubscriptionRecord {
+        id: "sub-1".to_string(),
+        name: "Test Sub".to_string(),
+        kind: SubscriptionKind::File,
+        url_or_cmd: "sub.yaml".to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let make_node = |id: &str, name: &str, region: &str, enabled: bool| ProxyNode {
+        id: id.to_string(),
+        sub_id: "sub-1".to_string(),
+        name: name.to_string(),
+        protocol: "anytls".to_string(),
+        server: "198.51.100.10".to_string(),
+        port: 443,
+        region_code: region.to_string(),
+        multiplier: 1.0,
+        raw_config: json!({}),
+        enabled,
+        ..ProxyNode::default()
+    };
+
+    db.upsert_node(&make_node("n-jp-1", "JP-01", "JP", true)).unwrap();
+    db.upsert_node(&make_node("n-tw-2", "TW-02", "TW", true)).unwrap();
+    db.upsert_node(&make_node("n-tw-disabled", "TW-Off", "TW", false)).unwrap();
+    db.upsert_node(&make_node("n-us-3", "US-03", "US", true)).unwrap();
+
+    // Seed an existing probe record for n-jp-1 so --untested-only skips it.
+    db.insert_probe_results_batch(&[ProbeResultRecord {
+        node_id: "n-jp-1".to_string(),
+        probe_id: "builtin_latency".to_string(),
+        tested_at: Utc::now().to_rfc3339(),
+        ok: true,
+        latency_ms: Some(58.0),
+        jitter_ms: Some(3.2),
+        loss_pct: Some(0.0),
+        up_mbps: None,
+        down_mbps: None,
+        cf_loc: None,
+        yt_gl: None,
+        google_clean: None,
+        keepalive_60s_ok: None,
+        unlocked_map: HashMap::new(),
+        detail: None,
+        ip_clean: None,
+        ip_risk_level: None,
+        ip_asn: None,
+        ip_risk_flags: None,
+    }])
+    .unwrap();
+
+    let static_group = MultiGroup {
+        id: "grp-asia".to_string(),
+        name: "亚洲主力组".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec![
+            "n-tw-2".to_string(),
+            "n-jp-1".to_string(),
+            "n-tw-disabled".to_string(),
+            "n-missing".to_string(),
+            "n-tw-2".to_string(),
+        ],
+        ..MultiGroup::default()
+    };
+    db.upsert_multi_group(&static_group).unwrap();
+
+    let dynamic_group = MultiGroup {
+        id: "grp-dyn-tw".to_string(),
+        name: "台湾动态池".to_string(),
+        mode: MultiGroupMode::ConditionalPool,
+        member_node_ids: Vec::new(),
+        dynamic_filter: Some(DynamicFilterSpec {
+            region_codes: vec!["TW".to_string()],
+            ..DynamicFilterSpec::default()
+        }),
+        ..MultiGroup::default()
+    };
+    db.upsert_multi_group(&dynamic_group).unwrap();
+
+    // 1. --node + --group must fail cleanly.
+    let conflict = resolve_probe_run_targets(&db, Some("n-jp-1"), Some("grp-asia"), false)
+        .expect_err("node + group must conflict");
+    assert!(conflict.to_string().contains("cannot be used together"));
+
+    // 2. Static group by ID preserves member order, deduplicates, drops disabled/missing nodes.
+    let by_id = resolve_probe_run_targets(&db, None, Some("grp-asia"), false).unwrap();
+    assert_eq!(by_id.group_id.as_deref(), Some("grp-asia"));
+    assert_eq!(by_id.group_name.as_deref(), Some("亚洲主力组"));
+    let id_list: Vec<&str> = by_id.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(id_list, vec!["n-tw-2", "n-jp-1"]);
+    assert_eq!(by_id.skipped_tested_count, 0);
+
+    // 3. Static group by exact name + --untested-only skips n-jp-1 and keeps n-tw-2.
+    let by_name_untested = resolve_probe_run_targets(&db, None, Some("亚洲主力组"), true).unwrap();
+    assert_eq!(by_name_untested.group_id.as_deref(), Some("grp-asia"));
+    assert!(by_name_untested.untested_only);
+    assert_eq!(by_name_untested.skipped_tested_count, 1);
+    let untested_ids: Vec<&str> = by_name_untested.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(untested_ids, vec!["n-tw-2"]);
+
+    // 4. Conditional dynamic pool selects matching enabled nodes only.
+    let dyn_res = resolve_probe_run_targets(&db, None, Some("grp-dyn-tw"), false).unwrap();
+    assert_eq!(dyn_res.group_id.as_deref(), Some("grp-dyn-tw"));
+    let dyn_ids: Vec<&str> = dyn_res.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(dyn_ids, vec!["n-tw-2"]);
+
+    // 5. Unknown group fails with clear error.
+    let missing = resolve_probe_run_targets(&db, None, Some("grp-nonexistent"), false)
+        .expect_err("unknown group must error");
+    assert!(missing.to_string().contains("not found"));
+
+    // 6. Blank --node "" or --group "" must fail instead of falling back to full-library scan.
+    let blank_group = resolve_probe_run_targets(&db, None, Some("   "), false)
+        .expect_err("blank --group must error");
+    assert!(blank_group.to_string().contains("cannot be empty"));
+    let blank_node = resolve_probe_run_targets(&db, Some(""), None, false)
+        .expect_err("blank --node must error");
+    assert!(blank_node.to_string().contains("cannot be empty"));
+
+    // 7. Static members + dynamic_filter intersects both (matching evaluate_group_candidates),
+    //    and non-ConditionalPool group with empty members + dynamic_filter evaluates the filter.
+    let hybrid_group = MultiGroup {
+        id: "grp-hybrid".to_string(),
+        name: "交集测试组".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-jp-1".to_string(), "n-tw-2".to_string()],
+        dynamic_filter: Some(DynamicFilterSpec {
+            region_codes: vec!["JP".to_string()],
+            ..DynamicFilterSpec::default()
+        }),
+        ..MultiGroup::default()
+    };
+    db.upsert_multi_group(&hybrid_group).unwrap();
+    let hybrid_res = resolve_probe_run_targets(&db, None, Some("grp-hybrid"), false).unwrap();
+    let hybrid_ids: Vec<&str> = hybrid_res.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(hybrid_ids, vec!["n-jp-1"]);
+
+    let sticky_filter_only = MultiGroup {
+        id: "grp-sticky-filter".to_string(),
+        name: "仅动态过滤粘性组".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: Vec::new(),
+        dynamic_filter: Some(DynamicFilterSpec {
+            region_codes: vec!["US".to_string()],
+            ..DynamicFilterSpec::default()
+        }),
+        ..MultiGroup::default()
+    };
+    db.upsert_multi_group(&sticky_filter_only).unwrap();
+    let sticky_res =
+        resolve_probe_run_targets(&db, None, Some("grp-sticky-filter"), false).unwrap();
+    let sticky_ids: Vec<&str> = sticky_res.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(sticky_ids, vec!["n-us-3"]);
 
     let _ = std::fs::remove_dir_all(&temp_root);
 }

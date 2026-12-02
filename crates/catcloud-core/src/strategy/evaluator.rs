@@ -148,11 +148,22 @@ pub fn evaluate_dynamic_filter(
     snap: Option<&ProbeSnapshot>,
     filter: &DynamicFilterSpec,
 ) -> CatResult<bool> {
+    evaluate_dynamic_filter_for_probe(node, snap, filter, None)
+}
+
+/// Evaluate whether a node matches all constraints in a [`DynamicFilterSpec`] while honoring
+/// an optional group `primary_probe_id` (matching [`evaluate_group_candidates`]).
+pub fn evaluate_dynamic_filter_for_probe(
+    node: &ProxyNode,
+    snap: Option<&ProbeSnapshot>,
+    filter: &DynamicFilterSpec,
+    primary_probe_id: Option<&str>,
+) -> CatResult<bool> {
     let parsed_expr = match filter.expr.as_deref().map(str::trim) {
         Some(raw) if !raw.is_empty() => Some(FormulaExpr::parse(raw)?),
         _ => None,
     };
-    let ctx = build_eval_context(node, snap);
+    let ctx = build_eval_context_for_probe(node, snap, primary_probe_id);
     evaluate_dynamic_filter_preparsed(node, snap, filter, parsed_expr.as_ref(), &ctx)
 }
 

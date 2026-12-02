@@ -624,6 +624,45 @@ mod tests {
             panic!("expected Probe::Run");
         };
         assert!(!args.reveal_secrets);
+        assert!(args.group.is_none());
+        assert!(!args.untested_only);
+
+        let group_probe_cli = Cli::try_parse_from([
+            "catcloud",
+            "probe",
+            "run",
+            "--tier",
+            "l1",
+            "--group",
+            "grp-ai",
+            "--untested-only",
+            "--dry-run",
+        ])
+        .expect("probe run --group --untested-only");
+        let Commands::Probe {
+            action: commands::ProbeCommand::Run(gargs),
+        } = group_probe_cli.command
+        else {
+            panic!("expected Probe::Run with --group");
+        };
+        assert_eq!(gargs.group.as_deref(), Some("grp-ai"));
+        assert!(gargs.untested_only);
+        assert_eq!(gargs.tier, "l1");
+        assert!(gargs.dry_run);
+
+        let conflict_cli = Cli::try_parse_from([
+            "catcloud",
+            "probe",
+            "run",
+            "--node",
+            "n-1",
+            "--group",
+            "grp-ai",
+        ]);
+        assert!(
+            conflict_cli.is_err(),
+            "--node and --group must be rejected at CLI parse time"
+        );
 
         let conns_cli =
             Cli::try_parse_from(["catcloud", "net", "connections"]).expect("net connections");
