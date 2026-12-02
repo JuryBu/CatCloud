@@ -1,5 +1,6 @@
 pub mod benchmark;
 pub mod campus;
+pub mod entry_geo;
 pub mod generator;
 pub mod global_tunnel;
 pub mod schema;
@@ -14,6 +15,10 @@ pub use campus::{
     CampusBypassTracker, CampusBypassTransition, CampusPortalState, build_campus_probe_client,
     build_temporary_bypass_entries, classify_portal_response, extract_host_from_url,
     probe_campus_portal, probe_campus_portal_with_fallback,
+};
+pub use entry_geo::{
+    MmdbCountryReader, classify_443_hosts_is_cn, classify_ip_is_cn, classify_ip_list_is_cn,
+    is_non_routable_or_fake_ip,
 };
 pub use generator::{
     BuiltPreAccelGroups, DEFAULT_DOMESTIC_204_FALLBACK, DEFAULT_DOMESTIC_204_PRIMARY,
@@ -352,10 +357,19 @@ mod tests {
         let mut ineligible = sample_node("n-ineligible", "198.51.100.88", 8443, false, None);
         ineligible.preaccel_eligible = false;
 
+        let mut domestic_443 = sample_node("n-native443", "entry-b.example.com", 443, true, None);
+        domestic_443.entry_is_cn = Some(true);
+        let mut overseas_443 = sample_node("n-overseas443", "entry-os.example.com", 443, true, None);
+        overseas_443.entry_is_cn = Some(false);
+        let mut forced_on_443 =
+            sample_node("n-443-forced-on", "entry-c.example.com", 443, true, Some(true));
+        forced_on_443.entry_is_cn = Some(true);
+
         let nodes = vec![
             sample_node("n-highport", "entry-a.example.com", 2053, false, None),
-            sample_node("n-native443", "entry-b.example.com", 443, true, None),
-            sample_node("n-443-forced-on", "entry-c.example.com", 443, true, Some(true)),
+            domestic_443,
+            overseas_443,
+            forced_on_443,
             sample_node("n-high-forced-off", "entry-d.example.com", 8443, false, Some(false)),
             ineligible,
         ];
@@ -365,6 +379,10 @@ mod tests {
         assert!(plan.active);
         assert_eq!(plan.dialer_for_node("n-highport"), Some(PREACCEL_SELECT_GROUP));
         assert_eq!(plan.dialer_for_node("n-native443"), None);
+        assert_eq!(
+            plan.dialer_for_node("n-overseas443"),
+            Some(PREACCEL_SELECT_GROUP)
+        );
         assert_eq!(
             plan.dialer_for_node("n-443-forced-on"),
             Some(PREACCEL_SELECT_GROUP)

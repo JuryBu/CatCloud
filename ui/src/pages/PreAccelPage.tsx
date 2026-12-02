@@ -668,8 +668,8 @@ export function PreAccelPage() {
       next,
       probeValidation.ok ? probeUrl : config.preaccel.probe_url,
       next
-        ? "已开启：已是高速通道的线路自动跳过"
-        : "已关闭：猫云及第三方代理软件的 443 海外节点均将走国内提速"
+        ? "已开启：自动跳过国内入口 443 专线（海外直连 443 仍自动提速）"
+        : "已关闭：全部 443 节点（含国内入口与第三方代理海外 443）均将走国内提速"
     );
     if (!ok) setSkip443Native(prev);
   };
@@ -1678,7 +1678,7 @@ export function PreAccelPage() {
             >
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-[var(--text)]">
-                  已是高速通道的线路自动跳过
+                  {dict.preaccel.skip443Title}
                 </div>
                 <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--muted)]">
                   {dict.preaccel.skip443Hint}

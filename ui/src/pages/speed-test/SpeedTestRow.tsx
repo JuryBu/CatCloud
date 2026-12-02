@@ -25,6 +25,7 @@ import {
   resolveNodeDisplayLatency,
 } from "../../utils/latencyDisplay";
 import { formatGroupDisplayName, getLatencyColor } from "../../utils/releaseUrl";
+import { resolveNodePreAccelDisposition } from "../../utils/preaccelStatus";
 
 export interface ProbeTimestampIdSets {
   latencyIds: ReadonlySet<string>;
@@ -149,6 +150,10 @@ export interface SpeedTestRowProps {
   isSwitchingThis: boolean;
   isProbeActionDisabled: boolean;
   isBlockedByBenchmark: boolean;
+  preaccelEnabled?: boolean;
+  skip443Native?: boolean;
+  hasEnabledRelay?: boolean;
+  isTogglingPreAccel?: boolean;
   probeTimestampIdSets: ProbeTimestampIdSets;
   dict: ReturnType<typeof useUiDict>;
   onRowMouseDown: (e: ReactMouseEvent<HTMLTableRowElement>, nodeId: string) => void;
@@ -157,6 +162,7 @@ export interface SpeedTestRowProps {
   onCheckboxClick: (e: ReactMouseEvent<HTMLInputElement>, nodeId: string) => void;
   onSwitchToNode: (node: ProxyNode) => void;
   onProbeNode: (nodeId: string, tier: "full" | "latency") => void;
+  onTogglePreAccelOverride?: (node: ProxyNode) => void;
 }
 
 function areHealthHintsEqual(
@@ -194,6 +200,10 @@ function areSpeedTestRowPropsEqual(
     prev.isSwitchingThis === next.isSwitchingThis &&
     prev.isProbeActionDisabled === next.isProbeActionDisabled &&
     prev.isBlockedByBenchmark === next.isBlockedByBenchmark &&
+    prev.preaccelEnabled === next.preaccelEnabled &&
+    prev.skip443Native === next.skip443Native &&
+    prev.hasEnabledRelay === next.hasEnabledRelay &&
+    prev.isTogglingPreAccel === next.isTogglingPreAccel &&
     prev.probeTimestampIdSets === next.probeTimestampIdSets &&
     prev.dict === next.dict &&
     prev.onRowMouseDown === next.onRowMouseDown &&
@@ -201,7 +211,8 @@ function areSpeedTestRowPropsEqual(
     prev.onRowClick === next.onRowClick &&
     prev.onCheckboxClick === next.onCheckboxClick &&
     prev.onSwitchToNode === next.onSwitchToNode &&
-    prev.onProbeNode === next.onProbeNode
+    prev.onProbeNode === next.onProbeNode &&
+    prev.onTogglePreAccelOverride === next.onTogglePreAccelOverride
   );
 }
 
@@ -220,6 +231,10 @@ function SpeedTestRowInner({
   isSwitchingThis,
   isProbeActionDisabled,
   isBlockedByBenchmark,
+  preaccelEnabled = false,
+  skip443Native = true,
+  hasEnabledRelay = false,
+  isTogglingPreAccel = false,
   probeTimestampIdSets,
   dict,
   onRowMouseDown,
@@ -228,6 +243,7 @@ function SpeedTestRowInner({
   onCheckboxClick,
   onSwitchToNode,
   onProbeNode,
+  onTogglePreAccelOverride,
 }: SpeedTestRowProps) {
   const resolvedLatency = resolveNodeDisplayLatency(snap, healthHint);
   const isCooldown =
@@ -258,6 +274,10 @@ function SpeedTestRowInner({
         snap.yt_gl.toUpperCase() !== regionCode
     );
   const isSingleActiveNode = isSingleMode && isActiveNode;
+  const preaccelDisp =
+    preaccelEnabled && hasEnabledRelay
+      ? resolveNodePreAccelDisposition(node, true, skip443Native, true)
+      : null;
   const latTooltip = formatSpeedTestLatencyTooltip(
     resolvedLatency,
     dict,
@@ -339,6 +359,48 @@ function SpeedTestRowInner({
               ? `${node.multiplier}x`
               : `${node.multiplier.toFixed(1)}x`}
           </span>
+          {preaccelDisp && preaccelDisp.shortTag && (
+            preaccelDisp.overrideToggleable && onTogglePreAccelOverride ? (
+              <button
+                type="button"
+                data-testid="speedtest-row-preaccel-toggle"
+                data-preaccel-kind={preaccelDisp.kind}
+                disabled={isTogglingPreAccel}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onTogglePreAccelOverride(node);
+                }}
+                title={preaccelDisp.detailText}
+                className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.2 text-[9.5px] font-medium transition-opacity hover:opacity-80 disabled:opacity-50 ${
+                  preaccelDisp.kind === "active_relayed"
+                    ? "bg-[var(--green-soft)] text-[var(--green)]"
+                    : preaccelDisp.kind === "skipped_443_native"
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "bg-[var(--bg-elevated)] text-[var(--muted)]"
+                }`}
+              >
+                {preaccelDisp.shortTag}
+              </button>
+            ) : (
+              <span
+                data-testid="speedtest-row-preaccel-tag"
+                data-preaccel-kind={preaccelDisp.kind}
+                title={preaccelDisp.detailText}
+                className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.2 text-[9.5px] font-medium ${
+                  preaccelDisp.kind === "active_relayed"
+                    ? "bg-[var(--green-soft)] text-[var(--green)]"
+                    : preaccelDisp.kind === "skipped_udp_only"
+                      ? "bg-[var(--amber-soft)] text-[var(--amber)]"
+                      : preaccelDisp.kind === "skipped_443_native"
+                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "bg-[var(--bg-elevated)] text-[var(--muted)]"
+                }`}
+              >
+                {preaccelDisp.shortTag}
+              </span>
+            )
+          )}
           {(() => {
             const { latencyAt, speedAt, fallbackAt } =
               resolveProbeTimestamps(snap, probeTimestampIdSets);

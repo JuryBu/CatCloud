@@ -2946,8 +2946,18 @@ export function HomePage() {
                               const hasRegionTag = Boolean(
                                 nodeRegionCode && nodeRegionCode !== "UNK"
                               );
+                              const nodePreAccelDisp =
+                                preaccelSummary.enabled && hasEnabledRelay
+                                  ? resolveNodePreAccelDisposition(
+                                      node,
+                                      true,
+                                      config.preaccel.skip_443_native,
+                                      true
+                                    )
+                                  : null;
                               const hasSecondRow =
                                 hasRegionTag ||
+                                Boolean(nodePreAccelDisp?.shortTag) ||
                                 googleState === "clean" ||
                                 googleState === "cn" ||
                                 Boolean(snap?.google_risk_mismatch) ||
@@ -3012,6 +3022,24 @@ export function HomePage() {
                                           title={getRegionLabel(nodeRegionCode)}
                                         >
                                           {nodeRegionCode}
+                                        </span>
+                                      )}
+                                      {nodePreAccelDisp?.shortTag && (
+                                        <span
+                                          data-testid="home-dropdown-preaccel-tag"
+                                          data-preaccel-kind={nodePreAccelDisp.kind}
+                                          title={nodePreAccelDisp.detailText}
+                                          className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.5 font-medium ${
+                                            nodePreAccelDisp.kind === "active_relayed"
+                                              ? "bg-[var(--green-soft)] text-[var(--green)]"
+                                              : nodePreAccelDisp.kind === "skipped_udp_only"
+                                                ? "bg-[var(--amber-soft)] text-[var(--amber)]"
+                                                : nodePreAccelDisp.kind === "skipped_443_native"
+                                                  ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                                                  : "bg-[var(--bg-elevated)] text-[var(--muted)]"
+                                          }`}
+                                        >
+                                          {nodePreAccelDisp.shortTag}
                                         </span>
                                       )}
                                       {googleState === "clean" && (

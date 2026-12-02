@@ -122,12 +122,14 @@ export interface GroupNodeCardProps {
   preaccelEnabled?: boolean;
   skip443Native?: boolean;
   hasEnabledRelay?: boolean;
+  isTogglingPreAccel?: boolean;
   nowMs?: number;
   lang: UiLanguage;
   dict: ReturnType<typeof useUiDict>;
   onToggleMembership: (node: ProxyNode) => void;
   onProbeSingleNode: (node: ProxyNode) => void;
   onUseNode: (node: ProxyNode) => void;
+  onTogglePreAccelOverride?: (node: ProxyNode) => void;
 }
 
 export const GroupNodeCard = memo(function GroupNodeCard({
@@ -146,12 +148,14 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   preaccelEnabled = false,
   skip443Native = true,
   hasEnabledRelay = false,
+  isTogglingPreAccel = false,
   nowMs,
   lang,
   dict,
   onToggleMembership,
   onProbeSingleNode,
   onUseNode,
+  onTogglePreAccelOverride,
 }: GroupNodeCardProps) {
   const resolvedLat = resolveNodeDisplayLatency(snap, healthHint);
   const latTooltip = formatGroupLatencyTooltip(resolvedLat, dict, healthHint, snap);
@@ -316,18 +320,46 @@ export const GroupNodeCard = memo(function GroupNodeCard({
         )}
 
         {preaccelDisp && preaccelDisp.shortTag && (
-          <span
-            title={preaccelDisp.detailText}
-            className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
-              preaccelDisp.kind === "active_relayed"
-                ? "bg-[var(--green-soft)] text-[var(--green)]"
-                : preaccelDisp.kind === "skipped_udp_only" && !node.is_443_native
-                  ? "bg-[var(--amber-soft)] text-[var(--amber)]"
-                  : "bg-[var(--bg-elevated)] text-[var(--muted)]"
-            }`}
-          >
-            {preaccelDisp.shortTag}
-          </span>
+          preaccelDisp.overrideToggleable && onTogglePreAccelOverride ? (
+            <button
+              type="button"
+              data-testid="group-card-preaccel-toggle"
+              data-preaccel-kind={preaccelDisp.kind}
+              disabled={isTogglingPreAccel}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onTogglePreAccelOverride(node);
+              }}
+              onKeyDown={(ev) => ev.stopPropagation()}
+              title={preaccelDisp.detailText}
+              className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium transition-opacity hover:opacity-80 disabled:opacity-50 ${
+                preaccelDisp.kind === "active_relayed"
+                  ? "bg-[var(--green-soft)] text-[var(--green)]"
+                  : preaccelDisp.kind === "skipped_443_native"
+                    ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "bg-[var(--bg-elevated)] text-[var(--muted)]"
+              }`}
+            >
+              {preaccelDisp.shortTag}
+            </button>
+          ) : (
+            <span
+              data-testid="group-card-preaccel-tag"
+              data-preaccel-kind={preaccelDisp.kind}
+              title={preaccelDisp.detailText}
+              className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                preaccelDisp.kind === "active_relayed"
+                  ? "bg-[var(--green-soft)] text-[var(--green)]"
+                  : preaccelDisp.kind === "skipped_udp_only"
+                    ? "bg-[var(--amber-soft)] text-[var(--amber)]"
+                    : preaccelDisp.kind === "skipped_443_native"
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "bg-[var(--bg-elevated)] text-[var(--muted)]"
+              }`}
+            >
+              {preaccelDisp.shortTag}
+            </span>
+          )
         )}
 
         {aiDots.length > 0 && (

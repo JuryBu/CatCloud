@@ -2816,6 +2816,7 @@ mod tests {
             region_code: "JP".to_string(),
             multiplier: 1.0,
             is_443_native: true,
+            entry_is_cn: None,
             preaccel_eligible: false,
             preaccel_override: None,
             tags: Vec::new(),
@@ -3100,10 +3101,11 @@ mod tests {
             "dialer-proxy": "stale-udp-group"
         });
 
-        // 3. Native 443 TCP node -> skipped when skip_443_native=true, accelerated when false
+        // 3. Domestic-entry native 443 TCP node -> skipped when skip_443_native=true, accelerated when false
         let mut tcp_443 = sample_node("n-tcp-443", "SG-TCP-443");
         tcp_443.port = 443;
         tcp_443.is_443_native = true;
+        tcp_443.entry_is_cn = Some(true);
         tcp_443.preaccel_eligible = true;
 
         let ports = allocate_ephemeral_ports(4).unwrap();

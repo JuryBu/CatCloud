@@ -41,6 +41,7 @@ use crate::app_log;
 use crate::commands::core_lifecycle::stop_core_internal;
 use crate::commands::core_lifecycle::trigger_reload_if_running;
 use crate::commands::groups_strategy::ensure_default_group_if_empty;
+use crate::commands::preaccel::spawn_refresh_443_entry_geo;
 use crate::commands::state::AppState;
 use crate::commands::state::SubRefreshGuard;
 use crate::commands::state::prune_node_health_pool_from_db;
@@ -76,20 +77,42 @@ pub async fn set_nodes_preaccel_override(
             ))
         }
     };
-    let count = {
+    let prev_overrides: Vec<(String, Option<bool>)> = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
-        let mut changed = 0usize;
+        let mut changed = Vec::new();
         for nid in &node_ids {
             if let Some(mut node) = db.get_node(nid).map_err(|e| e.to_string())? {
+                let prev = node.preaccel_override;
                 node.preaccel_override = parsed;
                 db.upsert_node(&node).map_err(|e| e.to_string())?;
-                changed += 1;
+                changed.push((node.id, prev));
             }
         }
         changed
     };
+    let count = prev_overrides.len();
     if count > 0 {
-        let _ = trigger_reload_if_running(&app, &state, false).await;
+        if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
+            if outcome.rejected {
+                if let Ok(db) = state.storage.lock() {
+                    for (nid, prev) in prev_overrides {
+                        if let Ok(Some(mut node)) = db.get_node(&nid) {
+                            node.preaccel_override = prev;
+                            let _ = db.upsert_node(&node);
+                        }
+                    }
+                }
+                let detail = outcome
+                    .error
+                    .as_deref()
+                    .map(format_mihomo_error_for_user)
+                    .unwrap_or_else(|| "未知原因".to_string());
+                return Err(format!("更新单节点提速策略失败，核心配置重载未通过：{detail}"));
+            }
+        }
+        emit_nodes_updated(&app);
+        let cfg = state.snapshot_config();
+        sync_tray_and_window_side_effects(&app, &state, &cfg);
     }
     Ok(count)
 }
@@ -460,6 +483,7 @@ pub async fn apply_nodes_to_existing_subscription(
     emit_nodes_updated(&app);
     emit_config_updated(&app, &cfg);
     sync_tray_and_window_side_effects(&app, &state, &cfg);
+    spawn_refresh_443_entry_geo(&app, false);
     Ok(outcome)
 }
 
@@ -524,6 +548,7 @@ pub async fn merge_subscriptions(
     emit_nodes_updated(&app);
     emit_config_updated(&app, &cfg);
     sync_tray_and_window_side_effects(&app, &state, &cfg);
+    spawn_refresh_443_entry_geo(&app, false);
     Ok(outcome)
 }
 
@@ -1186,6 +1211,7 @@ pub async fn refresh_subscription(
             emit_nodes_updated(&app);
             emit_config_updated(&app, &cfg);
             sync_tray_and_window_side_effects(&app, &state, &cfg);
+            spawn_refresh_443_entry_geo(&app, false);
             Ok(val)
         }
     }
@@ -1241,8 +1267,10 @@ pub async fn refresh_all_subscriptions(
         prune_node_health_pool_from_db(&state);
         let _ = trigger_reload_if_running(&app, &state, false).await;
         let cfg = state.snapshot_config();
+        emit_nodes_updated(&app);
         emit_config_updated(&app, &cfg);
         sync_tray_and_window_side_effects(&app, &state, &cfg);
+        spawn_refresh_443_entry_geo(&app, false);
     }
     Ok(serde_json::json!({
         "refreshed": refreshed,
@@ -1433,11 +1461,13 @@ async fn apply_migration_nodes_with_meta_internal(
         }
     }
     let cfg = state.snapshot_config();
+    emit_nodes_updated(app);
     emit_config_updated(app, &cfg);
     if created_default_group {
         emit_groups_updated(app);
     }
     sync_tray_and_window_side_effects(app, state, &cfg);
+    spawn_refresh_443_entry_geo(app, false);
     Ok(MigrationApplyOutcome {
         imported_count: count,
         sub_id,

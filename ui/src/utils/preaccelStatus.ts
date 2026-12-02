@@ -631,8 +631,10 @@ export function resolvePreAccelSummary(
 }
 
 export {
+  getNextPreAccelOverrideCycle,
   isUdpOnlyProtocol,
   resolveNodePreAccelDisposition,
   type NodePreAccelDisposition,
   type NodePreAccelDispositionKind,
+  type NodePreAccelInput,
 } from "./nodePreAccelDisposition";

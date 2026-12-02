@@ -4,6 +4,7 @@ import {
   type GlobalPreAccelScope,
   type GlobalPreAccelStatus,
   type PreAccelComparisonResult,
+  type PreAccelOverrideMode,
   type PreAccelSpeedTestResult,
   catcloudApi,
   formatErrorMessage,
@@ -1123,6 +1124,29 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
         },
         { mascot: true }
       );
+    },
+
+    async setNodesPreAccelOverride(
+      nodeIds: string[],
+      overrideMode: PreAccelOverrideMode,
+      toastMessage?: string
+    ): Promise<number> {
+      if (nodeIds.length === 0) return 0;
+      try {
+        const updated = await catcloudApi.setNodesPreAccelOverride(nodeIds, overrideMode);
+        const freshNodes = await catcloudApi.listNodes();
+        core.setState((prev) => ({
+          ...prev,
+          nodes: freshNodes,
+        }));
+        if (updated > 0 && toastMessage) {
+          core.pushToast(toastMessage, "ok", 2800);
+        }
+        return updated;
+      } catch (err) {
+        core.pushToast(`更新单节点提速策略失败：${formatErrorMessage(err)}`, "warn", 4200);
+        return 0;
+      }
     },
   };
 

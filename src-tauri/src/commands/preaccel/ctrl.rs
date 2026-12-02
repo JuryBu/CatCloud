@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use catcloud_core::config;
@@ -8,6 +7,7 @@ use catcloud_core::models::GlobalPreAccelScope;
 use catcloud_core::models::PreAccelDispatchStrategy;
 use catcloud_core::models::PreAccelRelay;
 use catcloud_core::platform::default_platform;
+use catcloud_core::preaccel::classify_443_hosts_is_cn;
 use catcloud_core::preaccel::global_tunnel::GlobalPreAccelStatus;
 #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
 use catcloud_core::preaccel::global_tunnel::build_default_windivert_proxy_candidates;
@@ -17,11 +17,11 @@ use catcloud_core::preaccel::global_tunnel::download_and_install_windivert_with_
 use catcloud_core::preaccel::global_tunnel::locate_windivert_files;
 use tauri::AppHandle;
 use tauri::Emitter;
+use tauri::Manager;
 use tauri::State;
 
 use crate::commands::core_lifecycle::trigger_reload_if_running;
 use crate::commands::state::AppState;
-#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
 use crate::commands::state::AtomicFlagResetGuard;
 use crate::commands::state::EVENT_CONFIG_UPDATED;
 use crate::commands::state::NO_ENABLED_RELAY_ERROR;
@@ -36,6 +36,7 @@ use crate::commands::system_proxy::start_global_preaccel_engine;
 use crate::commands::system_proxy::sync_running_global_preaccel_if_active;
 use crate::commands::tray_runtime::effective_tun_enabled;
 use crate::commands::tray_runtime::emit_config_updated;
+use crate::commands::tray_runtime::emit_nodes_updated;
 use crate::commands::tray_runtime::emit_preaccel_verify_override_snapshots;
 use crate::commands::tray_runtime::emit_relays_updated;
 use crate::commands::tray_runtime::emit_runtime_snapshot;
@@ -49,6 +50,121 @@ use crate::commands::tray_runtime::sync_tray_and_window_side_effects;
 pub fn list_preaccel_relays(state: State<'_, AppState>) -> Result<Vec<PreAccelRelay>, String> {
     let db = state.storage.lock().map_err(|e| e.to_string())?;
     db.list_preaccel_relays(false).map_err(|e| e.to_string())
+}
+
+
+/// Locate `Country.mmdb` (case-tolerant on Linux/macOS) inside `runtime_dir`.
+fn find_country_mmdb_path(runtime_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    for name in ["Country.mmdb", "country.mmdb"] {
+        let candidate = runtime_dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+
+/// Resolve domestic (`CN`) vs overseas entry IPs for enabled non-UDP `:443` proxy nodes,
+/// persist any changed `entry_is_cn` flags into SQLite, emit `nodes-updated`, and trigger
+/// a silent hot-reload when `preaccel.enabled && preaccel.skip_443_native` is active.
+pub async fn refresh_443_entry_geo_internal(
+    app: &AppHandle,
+    state: &AppState,
+    force_recheck_all: bool,
+) -> Result<usize, String> {
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return Ok(0);
+    }
+    if state
+        .entry_geo_refreshing
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        if force_recheck_all {
+            state.entry_geo_pending_force.store(true, Ordering::SeqCst);
+        }
+        state.entry_geo_pending.store(true, Ordering::SeqCst);
+        return Ok(0);
+    }
+    let _guard = AtomicFlagResetGuard(Arc::clone(&state.entry_geo_refreshing));
+
+    let mut total_updated = 0usize;
+    let mut current_force = force_recheck_all;
+
+    // Coalesce at most 2 passes if a concurrent subscription/geodb update queued a follow-up.
+    for _pass in 0..2 {
+        if state.shutting_down.load(Ordering::SeqCst) {
+            break;
+        }
+        let hosts = {
+            let db = state.storage.lock().map_err(|e| e.to_string())?;
+            db.list_443_servers_needing_geo(current_force)
+                .map_err(|e| e.to_string())?
+        };
+        if !hosts.is_empty() {
+            let mmdb_path = find_country_mmdb_path(&state.paths.runtime_dir);
+            let classified = classify_443_hosts_is_cn(&hosts, mmdb_path.as_deref()).await;
+            if !classified.is_empty() && !state.shutting_down.load(Ordering::SeqCst) {
+                let updated_rows = {
+                    let db = state.storage.lock().map_err(|e| e.to_string())?;
+                    db.update_nodes_entry_is_cn_by_server(&classified)
+                        .map_err(|e| e.to_string())?
+                };
+                if updated_rows > 0 {
+                    total_updated += updated_rows;
+                    let cn_hosts = classified.values().filter(|&&v| v).count();
+                    let overseas_hosts = classified.len().saturating_sub(cn_hosts);
+                    state.log_app_event(
+                        "info",
+                        "国内提速",
+                        &format!(
+                            "智能识别 443 节点入口归属完成：更新 {updated_rows} 个节点（国内专线入口主机 {cn_hosts} 个自动跳过、海外直连主机 {overseas_hosts} 个已纳管提速）"
+                        ),
+                    );
+                    emit_nodes_updated(app);
+                    let cfg = state.snapshot_config();
+                    if cfg.preaccel.enabled && cfg.preaccel.skip_443_native {
+                        let _ = trigger_reload_if_running(app, state, false).await;
+                        sync_tray_and_window_side_effects(app, state, &cfg);
+                    }
+                }
+            }
+        }
+
+        if state.entry_geo_pending.swap(false, Ordering::SeqCst) {
+            current_force = state.entry_geo_pending_force.swap(false, Ordering::SeqCst);
+            continue;
+        }
+        break;
+    }
+
+    Ok(total_updated)
+}
+
+
+/// Fire-and-forget background helper to classify any unclassified `:443` nodes without blocking
+/// startup, subscription refresh, or UI toggles.
+pub fn spawn_refresh_443_entry_geo(app: &AppHandle, force_recheck_all: bool) {
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(st) = app_handle.try_state::<AppState>() {
+            if let Err(err) = refresh_443_entry_geo_internal(&app_handle, &st, force_recheck_all).await
+            {
+                tracing::debug!("background 443 entry-IP geo classification skipped: {err}");
+            }
+        }
+    });
+}
+
+
+#[tauri::command]
+pub async fn refresh_443_entry_geo(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force_recheck_all: Option<bool>,
+) -> Result<usize, String> {
+    refresh_443_entry_geo_internal(&app, &state, force_recheck_all.unwrap_or(true)).await
 }
 
 
@@ -507,6 +623,9 @@ pub async fn toggle_preaccel_internal(
 
     sync_tray_and_window_side_effects(app, state, &cfg);
     let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&cfg));
+    if enabled && cfg.preaccel.skip_443_native {
+        spawn_refresh_443_entry_geo(app, false);
+    }
     Ok(enabled)
 }
 

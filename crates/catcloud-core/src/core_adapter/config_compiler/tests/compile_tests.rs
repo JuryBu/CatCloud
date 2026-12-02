@@ -469,6 +469,7 @@ fn dedup_proxy_names_strips_dangling_dialer_proxy_and_promotes_active_relay_with
 
     // Two providers with identical node display names + domain server + dangling dialer-proxy
     let mut n1 = sample_node("sub-a-jp", "Tokyo-01", 443, true);
+    n1.entry_is_cn = Some(true);
     n1.server = "jp-a.provider.test".to_string();
     n1.raw_config = serde_json::json!({
         "name": "Tokyo-01",
@@ -480,6 +481,7 @@ fn dedup_proxy_names_strips_dangling_dialer_proxy_and_promotes_active_relay_with
     });
 
     let mut n2 = sample_node("sub-b-jp", "Tokyo-01", 443, true);
+    n2.entry_is_cn = Some(true);
     n2.server = "198.51.100.88".to_string();
     n2.raw_config = serde_json::json!({
         "name": "Tokyo-01",
@@ -491,6 +493,7 @@ fn dedup_proxy_names_strips_dangling_dialer_proxy_and_promotes_active_relay_with
     });
 
     let mut n3 = sample_node("sub-c-self", "SelfLoop-01", 443, true);
+    n3.entry_is_cn = Some(true);
     n3.server = "198.51.100.99".to_string();
     n3.raw_config = serde_json::json!({
         "name": "SelfLoop-01",

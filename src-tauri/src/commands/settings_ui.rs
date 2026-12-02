@@ -24,6 +24,7 @@ use crate::commands::core_lifecycle::stop_core_internal;
 use crate::commands::core_lifecycle::stop_core_preserving_tun_intent_internal;
 use crate::commands::core_lifecycle::trigger_reload_if_running;
 use crate::commands::hotkeys::sync_app_side_effects;
+use crate::commands::preaccel::spawn_refresh_443_entry_geo;
 use crate::commands::state::AppState;
 #[cfg(target_os = "windows")]
 use crate::commands::state::CapsuleDragAnchor;
@@ -287,6 +288,9 @@ where
     sync_autostart_if_changed(&old, &next);
     sync_app_side_effects(app, state, &next);
     let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&next));
+    if next.preaccel.enabled && next.preaccel.skip_443_native {
+        spawn_refresh_443_entry_geo(app, false);
+    }
     Ok(next)
 }
 

@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Current SQLite schema version tracked via `PRAGMA user_version`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 7;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 /// Strategy used by `Storage::update_subscription_nodes_with_mode` when updating an existing
 /// subscription group with newly fetched, captured, or imported nodes.
@@ -326,6 +326,31 @@ impl Storage {
                 ensure_column_exists(tx, "preaccel_relays", "last_direct_up_mbps", "REAL")?;
                 ensure_column_exists(tx, "preaccel_relays", "last_direct_down_mbps", "REAL")?;
             }
+            if current < 8 {
+                tx.execute_batch(
+                    "
+                    CREATE TABLE IF NOT EXISTS nodes (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        sub_id TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        protocol TEXT NOT NULL,
+                        server TEXT NOT NULL,
+                        port INTEGER NOT NULL,
+                        raw_json TEXT NOT NULL,
+                        region_code TEXT NOT NULL DEFAULT 'UNK',
+                        multiplier REAL NOT NULL DEFAULT 1.0,
+                        is_443_native INTEGER NOT NULL DEFAULT 0,
+                        entry_is_cn INTEGER,
+                        preaccel_eligible INTEGER NOT NULL DEFAULT 1,
+                        preaccel_override INTEGER,
+                        tags_json TEXT NOT NULL DEFAULT '[]',
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                    );
+                    ",
+                )?;
+                ensure_column_exists(tx, "nodes", "entry_is_cn", "INTEGER")?;
+            }
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION as i64)?;
             Ok(())
         })
@@ -619,6 +644,13 @@ impl Storage {
                             node.preaccel_override = prev.preaccel_override;
                         }
                     }
+                    if node.entry_is_cn.is_none() {
+                        if let Some(prev) = existing_by_id.get(assigned_id) {
+                            if prev.server.trim().eq_ignore_ascii_case(node.server.trim()) {
+                                node.entry_is_cn = prev.entry_is_cn;
+                            }
+                        }
+                    }
                     upsert_node_with_conn(&tx, &node)?;
                 }
 
@@ -666,6 +698,13 @@ impl Storage {
                                 node.preaccel_override = prev.preaccel_override;
                             }
                         }
+                        if node.entry_is_cn.is_none() {
+                            if let Some(prev) = existing_by_id.get(cid) {
+                                if prev.server.trim().eq_ignore_ascii_case(node.server.trim()) {
+                                    node.entry_is_cn = prev.entry_is_cn;
+                                }
+                            }
+                        }
                         upsert_node_with_conn(&tx, &node)?;
                         updated_old_ids.insert(cid.to_string());
                         matched_indices.insert(idx);
@@ -691,6 +730,13 @@ impl Storage {
                             if node.preaccel_override.is_none() {
                                 if let Some(prev) = existing_by_id.get(&old_id) {
                                     node.preaccel_override = prev.preaccel_override;
+                                }
+                            }
+                            if node.entry_is_cn.is_none() {
+                                if let Some(prev) = existing_by_id.get(&old_id) {
+                                    if prev.server.trim().eq_ignore_ascii_case(node.server.trim()) {
+                                        node.entry_is_cn = prev.entry_is_cn;
+                                    }
                                 }
                             }
                             upsert_node_with_conn(&tx, &node)?;
@@ -1094,7 +1140,7 @@ impl Storage {
             "
             SELECT id, sub_id, name, protocol, server, port, raw_json,
                    region_code, multiplier, is_443_native, preaccel_eligible,
-                   preaccel_override, tags_json, enabled
+                   preaccel_override, tags_json, enabled, entry_is_cn
             FROM nodes
             WHERE id = ?1
             ",
@@ -1129,7 +1175,8 @@ impl Storage {
                        WHEN json_valid(raw_json) AND typeof(json_extract(raw_json, '$.ip-version')) = 'text'
                            THEN json_extract(raw_json, '$.ip-version')
                        ELSE NULL
-                   END AS raw_ip_version
+                   END AS raw_ip_version,
+                   entry_is_cn
             FROM nodes
             ORDER BY sub_id ASC, region_code ASC, multiplier ASC, name ASC
             ",
@@ -1140,6 +1187,71 @@ impl Storage {
             summaries.push(row?);
         }
         Ok(summaries)
+    }
+
+    /// Collect deduplicated normalized server hosts for enabled non-UDP native `:443` nodes
+    /// needing domestic/overseas entry-IP classification.
+    pub fn list_443_servers_needing_geo(&self, include_known: bool) -> CatResult<Vec<String>> {
+        let sql = if include_known {
+            "SELECT DISTINCT server, protocol FROM nodes WHERE enabled != 0 AND is_443_native != 0 AND TRIM(server) != ''"
+        } else {
+            "SELECT DISTINCT server, protocol FROM nodes WHERE enabled != 0 AND is_443_native != 0 AND entry_is_cn IS NULL AND TRIM(server) != ''"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut servers: Vec<String> = Vec::new();
+        for row in rows {
+            let (server, proto) = row?;
+            if matches!(
+                proto.trim().to_ascii_lowercase().as_str(),
+                "hysteria2" | "hy2" | "hysteria" | "tuic" | "wireguard"
+            ) {
+                continue;
+            }
+            let norm = normalize_server_host_key(&server);
+            if !norm.is_empty() && seen.insert(norm.clone()) {
+                servers.push(norm);
+            }
+        }
+        Ok(servers)
+    }
+
+    /// Persist `entry_is_cn` classification results for native `:443` nodes grouped by normalized
+    /// lowercase `server` host. Returns the number of rows whose `entry_is_cn` value actually changed.
+    pub fn update_nodes_entry_is_cn_by_server(
+        &self,
+        host_is_cn: &HashMap<String, bool>,
+    ) -> CatResult<usize> {
+        if host_is_cn.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut changed_total = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "
+                UPDATE nodes
+                SET entry_is_cn = ?1,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE is_443_native != 0
+                  AND LOWER(RTRIM(RTRIM(LTRIM(TRIM(server), '['), ']'), '.')) = ?2
+                  AND (entry_is_cn IS NULL OR entry_is_cn != ?1)
+                ",
+            )?;
+            for (host, &is_cn) in host_is_cn {
+                let norm = normalize_server_host_key(host);
+                if norm.is_empty() {
+                    continue;
+                }
+                let val = bool_to_int(is_cn);
+                changed_total += stmt.execute(params![val, norm])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed_total)
     }
 
     /// Return all stored node IDs via a covering primary-key index scan without touching `raw_json`.
@@ -1199,7 +1311,7 @@ impl Storage {
         let mut sql = String::from(
             "SELECT n.id, n.sub_id, n.name, n.protocol, n.server, n.port, n.raw_json,
                     n.region_code, n.multiplier, n.is_443_native, n.preaccel_eligible,
-                    n.preaccel_override, n.tags_json, n.enabled
+                    n.preaccel_override, n.tags_json, n.enabled, n.entry_is_cn
              FROM nodes n
              WHERE 1 = 1",
         );
@@ -1964,6 +2076,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     region_code TEXT NOT NULL DEFAULT 'UNK',
     multiplier REAL NOT NULL DEFAULT 1.0,
     is_443_native INTEGER NOT NULL DEFAULT 0,
+    entry_is_cn INTEGER,
     preaccel_eligible INTEGER NOT NULL DEFAULT 1,
     preaccel_override INTEGER,
     tags_json TEXT NOT NULL DEFAULT '[]',
@@ -2070,6 +2183,14 @@ CREATE INDEX IF NOT EXISTS idx_preaccel_priority ON preaccel_relays(enabled, pri
 // Row Mappers & Low-Level Helpers
 // -----------------------------------------------------------------------------
 
+fn normalize_server_host_key(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 fn upsert_node_with_conn(conn: &Connection, node: &ProxyNode) -> CatResult<()> {
     if node.id.trim().is_empty() {
         return Err(CatError::Validation("node id cannot be empty".into()));
@@ -2084,10 +2205,10 @@ fn upsert_node_with_conn(conn: &Connection, node: &ProxyNode) -> CatResult<()> {
         INSERT INTO nodes (
             id, sub_id, name, protocol, server, port, raw_json,
             region_code, multiplier, is_443_native, preaccel_eligible,
-            preaccel_override, tags_json, enabled, updated_at
+            preaccel_override, tags_json, enabled, entry_is_cn, updated_at
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-            ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+            ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
             strftime('%Y-%m-%dT%H:%M:%fZ','now')
         )
         ON CONFLICT(id) DO UPDATE SET
@@ -2104,6 +2225,13 @@ fn upsert_node_with_conn(conn: &Connection, node: &ProxyNode) -> CatResult<()> {
             preaccel_override = excluded.preaccel_override,
             tags_json = excluded.tags_json,
             enabled = excluded.enabled,
+            entry_is_cn = CASE
+                WHEN excluded.entry_is_cn IS NOT NULL THEN excluded.entry_is_cn
+                WHEN LOWER(RTRIM(RTRIM(LTRIM(TRIM(nodes.server), '['), ']'), '.'))
+                   = LOWER(RTRIM(RTRIM(LTRIM(TRIM(excluded.server), '['), ']'), '.'))
+                   THEN nodes.entry_is_cn
+                ELSE NULL
+            END,
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
         ",
         params![
@@ -2121,6 +2249,7 @@ fn upsert_node_with_conn(conn: &Connection, node: &ProxyNode) -> CatResult<()> {
             node.preaccel_override.map(bool_to_int),
             tags_json,
             bool_to_int(node.enabled),
+            node.entry_is_cn.map(bool_to_int),
         ],
     )?;
     Ok(())
@@ -2612,6 +2741,7 @@ fn row_to_node(row: &Row<'_>) -> rusqlite::Result<ProxyNode> {
     let tags_str: String = row.get(12)?;
     let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
     let enabled: i64 = row.get(13)?;
+    let entry_is_cn: Option<i64> = row.get(14)?;
 
     Ok(ProxyNode {
         id: row.get(0)?,
@@ -2624,6 +2754,7 @@ fn row_to_node(row: &Row<'_>) -> rusqlite::Result<ProxyNode> {
         region_code: row.get(7)?,
         multiplier: row.get(8)?,
         is_443_native: is_443 != 0,
+        entry_is_cn: entry_is_cn.map(|v| v != 0),
         preaccel_eligible: preaccel_eligible != 0,
         preaccel_override: preaccel_override.map(|v| v != 0),
         tags,
@@ -2637,6 +2768,7 @@ fn row_to_node_summary(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
     let preaccel_eligible: i64 = row.get(9)?;
     let preaccel_override: Option<i64> = row.get(10)?;
     let enabled: i64 = row.get(11)?;
+    let entry_is_cn: Option<i64> = row.get(13)?;
 
     Ok(NodeSummary {
         id: row.get(0)?,
@@ -2648,6 +2780,7 @@ fn row_to_node_summary(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
         region_code: row.get(6)?,
         multiplier: row.get(7)?,
         is_443_native: is_443 != 0,
+        entry_is_cn: entry_is_cn.map(|v| v != 0),
         preaccel_eligible: preaccel_eligible != 0,
         preaccel_override: preaccel_override.map(|v| v != 0),
         enabled: enabled != 0,
@@ -2831,7 +2964,7 @@ fn load_nodes_for_subscription_in_tx(
         "
         SELECT id, sub_id, name, protocol, server, port, raw_json,
                region_code, multiplier, is_443_native, preaccel_eligible,
-               preaccel_override, tags_json, enabled
+               preaccel_override, tags_json, enabled, entry_is_cn
         FROM nodes
         WHERE sub_id = ?1
         ORDER BY id ASC
@@ -3149,6 +3282,7 @@ mod tests {
             region_code: region.to_string(),
             multiplier,
             is_443_native,
+            entry_is_cn: None,
             preaccel_eligible: !is_443_native,
             preaccel_override: None,
             tags: tags.iter().map(|s| (*s).to_string()).collect(),
@@ -4158,6 +4292,7 @@ mod tests {
             region_code: "JP".to_string(),
             multiplier: 1.0,
             is_443_native: port == 443,
+            entry_is_cn: None,
             preaccel_eligible: true,
             preaccel_override: None,
             tags: vec!["ai".to_string()],
@@ -5950,5 +6085,99 @@ mod tests {
         assert_eq!(t1_cleared.traffic_used_bytes, 0);
         assert_eq!(t1_cleared.traffic_total_bytes, 0);
         assert_eq!(t1_cleared.expires_at, None);
+    }
+
+    #[test]
+    fn v7_to_v8_entry_is_cn_migration_and_bulk_host_update_preserve_overrides() {
+        let storage = Storage::open_in_memory().unwrap();
+        assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        storage
+            .upsert_subscription(&SubscriptionRecord {
+                id: "sub-443".to_string(),
+                name: "Sub443".to_string(),
+                kind: SubscriptionKind::Url,
+                url_or_cmd: "https://example.invalid/sub".to_string(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut cn_iepl = ProxyNode {
+            id: "n-cn-443".to_string(),
+            sub_id: "sub-443".to_string(),
+            name: "HK-IEPL".to_string(),
+            protocol: "vless".to_string(),
+            server: "CN-IEPL.EXAMPLE.INVALID".to_string(),
+            port: 443,
+            is_443_native: true,
+            enabled: true,
+            ..Default::default()
+        };
+        let overseas_443 = ProxyNode {
+            id: "n-os-443".to_string(),
+            sub_id: "sub-443".to_string(),
+            name: "TW-HiNet".to_string(),
+            protocol: "vless".to_string(),
+            server: "OVERSEAS-443.EXAMPLE.INVALID".to_string(),
+            port: 443,
+            is_443_native: true,
+            enabled: true,
+            ..Default::default()
+        };
+        let hy2_443 = ProxyNode {
+            id: "n-hy2-443".to_string(),
+            sub_id: "sub-443".to_string(),
+            name: "TW-HY2".to_string(),
+            protocol: "hysteria2".to_string(),
+            server: "hy2.example.invalid".to_string(),
+            port: 443,
+            is_443_native: true,
+            enabled: true,
+            ..Default::default()
+        };
+        storage.upsert_node(&cn_iepl).unwrap();
+        storage.upsert_node(&overseas_443).unwrap();
+        storage.upsert_node(&hy2_443).unwrap();
+
+        // Pure UDP nodes are excluded from 443 geo lookup.
+        let needing = storage.list_443_servers_needing_geo(false).unwrap();
+        assert_eq!(needing.len(), 2);
+        assert!(needing.contains(&"cn-iepl.example.invalid".to_string()));
+        assert!(needing.contains(&"overseas-443.example.invalid".to_string()));
+
+        let mut verdicts = HashMap::new();
+        verdicts.insert("cn-iepl.example.invalid".to_string(), true);
+        verdicts.insert("overseas-443.example.invalid".to_string(), false);
+        let updated = storage.update_nodes_entry_is_cn_by_server(&verdicts).unwrap();
+        assert_eq!(updated, 2);
+
+        // Idempotent second call changes 0 rows (prevents hot-reload loops).
+        assert_eq!(
+            storage.update_nodes_entry_is_cn_by_server(&verdicts).unwrap(),
+            0
+        );
+        assert!(storage.list_443_servers_needing_geo(false).unwrap().is_empty());
+
+        let cn_loaded = storage.get_node("n-cn-443").unwrap().unwrap();
+        let os_loaded = storage.get_node("n-os-443").unwrap().unwrap();
+        assert_eq!(cn_loaded.entry_is_cn, Some(true));
+        assert_eq!(os_loaded.entry_is_cn, Some(false));
+        assert!(!cn_loaded.should_apply_preaccel(true));
+        assert!(os_loaded.should_apply_preaccel(true));
+
+        // NodeSummary projection mirrors entry_is_cn accurately.
+        let summaries = storage.list_node_summaries().unwrap();
+        let sum_cn = summaries.iter().find(|s| s.id == "n-cn-443").unwrap();
+        let sum_os = summaries.iter().find(|s| s.id == "n-os-443").unwrap();
+        assert_eq!(sum_cn.entry_is_cn, Some(true));
+        assert!(!sum_cn.should_apply_preaccel(true));
+        assert_eq!(sum_os.entry_is_cn, Some(false));
+        assert!(sum_os.should_apply_preaccel(true));
+
+        // Re-upserting same node with entry_is_cn=None preserves cached classification if server unchanged.
+        cn_iepl.name = "HK-IEPL-Renamed".to_string();
+        cn_iepl.entry_is_cn = None;
+        storage.upsert_node(&cn_iepl).unwrap();
+        assert_eq!(storage.get_node("n-cn-443").unwrap().unwrap().entry_is_cn, Some(true));
     }
 }

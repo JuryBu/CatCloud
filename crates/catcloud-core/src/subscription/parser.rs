@@ -2867,6 +2867,7 @@ pub(crate) fn build_proxy_node(
         region_code,
         multiplier,
         is_443_native,
+        entry_is_cn: None,
         preaccel_eligible: true,
         preaccel_override: None,
         tags,

@@ -1109,6 +1109,7 @@ mod tests {
             region_code: "JP".to_string(),
             multiplier: 0.5,
             is_443_native: true,
+            entry_is_cn: None,
             preaccel_eligible: true,
             preaccel_override: None,
             tags: vec!["ai".to_string()],

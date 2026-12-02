@@ -2581,6 +2581,7 @@ mod tests {
             server: "198.51.100.44".to_string(),
             port: 443,
             is_443_native: true,
+            entry_is_cn: Some(true),
             preaccel_eligible: true,
             preaccel_override: None,
             enabled: true,

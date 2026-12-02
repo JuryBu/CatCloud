@@ -53,9 +53,11 @@ fn export_gateway_yaml_covers_all_three_profiles_redaction_ports_and_disables_tu
         sample_relay("r1", "CloudA-443", "203.0.113.10", 10),
         sample_relay("r2", "CloudB-443", "198.51.100.20", 20),
     ];
+    let mut sg_443 = sample_node("n2", "Node-SG-443", 443, true);
+    sg_443.entry_is_cn = Some(true);
     let nodes = vec![
         sample_node("n1", "Node-JP-8443", 8443, false),
-        sample_node("n2", "Node-SG-443", 443, true),
+        sg_443,
     ];
     let groups = vec![MultiGroup {
         id: "g1".to_string(),
@@ -463,6 +465,7 @@ fn export_gateway_preferred_nodes_strips_dangling_dialer_keeps_clean_rules_and_h
     let relays = vec![sample_relay("r1", "Relay-A", "203.0.113.10", 10)];
 
     let mut node_dangling = sample_node("n-dangling", "Node-443-Dangling", 443, true);
+    node_dangling.entry_is_cn = Some(true);
     node_dangling.server = "biz-node.vendor-exit.example".to_string();
     node_dangling.raw_config = serde_json::json!({
         "name": "Node-443-Dangling",
@@ -474,6 +477,7 @@ fn export_gateway_preferred_nodes_strips_dangling_dialer_keeps_clean_rules_and_h
     });
 
     let mut node_self = sample_node("n-self", "Node-443-Self", 443, true);
+    node_self.entry_is_cn = Some(true);
     node_self.server = "self-node.vendor-exit.example".to_string();
     node_self.raw_config = serde_json::json!({
         "name": "Node-443-Self",

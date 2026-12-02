@@ -97,6 +97,12 @@ pub struct ProxyNode {
     pub region_code: String,
     pub multiplier: f64,
     pub is_443_native: bool,
+    /// Intelligent entry-IP geolocation for `:443` nodes:
+    /// - `Some(true)`: entry IP resolves to China Mainland (domestic BGP/IEPL entry; skipped under
+    ///   `skip_443_native` to avoid domestic-on-domestic double-hopping).
+    /// - `Some(false)`: entry IP resolves overseas (automatically wrapped by domestic relay).
+    /// - `None`: not yet classified (conservative default: do not over-skip overseas `:443`).
+    pub entry_is_cn: Option<bool>,
     pub preaccel_eligible: bool,
     pub preaccel_override: Option<bool>,
     pub tags: Vec<String>,
@@ -116,6 +122,7 @@ impl Default for ProxyNode {
             region_code: "UNK".to_string(),
             multiplier: 1.0,
             is_443_native: false,
+            entry_is_cn: None,
             preaccel_eligible: true,
             preaccel_override: None,
             tags: Vec::new(),
@@ -141,6 +148,7 @@ pub struct NodeSummary {
     pub port: u16,
     pub multiplier: f64,
     pub is_443_native: bool,
+    pub entry_is_cn: Option<bool>,
     pub preaccel_eligible: bool,
     pub preaccel_override: Option<bool>,
     pub raw_ip_version: Option<String>,
@@ -159,6 +167,7 @@ impl Default for NodeSummary {
             port: 443,
             multiplier: 1.0,
             is_443_native: false,
+            entry_is_cn: None,
             preaccel_eligible: true,
             preaccel_override: None,
             raw_ip_version: None,
@@ -184,7 +193,7 @@ impl NodeSummary {
         if self.is_udp_only_transport() {
             return false;
         }
-        if global_skip_443_native && self.is_443_native {
+        if global_skip_443_native && self.is_443_native && self.entry_is_cn == Some(true) {
             return false;
         }
         true
@@ -220,7 +229,10 @@ impl ProxyNode {
 
     /// Resolve whether domestic pre-acceleration should wrap this node.
     /// Per-node `preaccel_override` takes precedence over global `skip_443_native`
-    /// and automatic UDP-only transport exclusion.
+    /// and automatic UDP-only transport exclusion. Under `skip_443_native`, only
+    /// `:443` nodes verified to have a China Mainland entry IP (`entry_is_cn == Some(true)`)
+    /// are automatically skipped so overseas direct `:443` nodes still benefit from
+    /// domestic pre-acceleration.
     pub fn should_apply_preaccel(&self, global_skip_443_native: bool) -> bool {
         if let Some(forced) = self.preaccel_override {
             return forced;
@@ -231,7 +243,7 @@ impl ProxyNode {
         if self.is_udp_only_transport() {
             return false;
         }
-        if global_skip_443_native && self.is_443_native {
+        if global_skip_443_native && self.is_443_native && self.entry_is_cn == Some(true) {
             return false;
         }
         true
@@ -1831,6 +1843,7 @@ mod tests {
             port: 8443,
             multiplier: 1.0,
             is_443_native: false,
+            entry_is_cn: None,
             preaccel_eligible: true,
             preaccel_override: None,
             raw_ip_version: None,

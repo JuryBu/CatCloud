@@ -107,14 +107,26 @@ describe("Multi-group pro metric filter & preaccel disposition", () => {
     assert.equal(nodeMatchesMetricCriteria(node, dcSnap, undefined, unlockedCriteria, preaccelCtx), true);
   });
 
-  it("distinguishes relayed, native-443 skipped, and bare non-443 UDP nodes honestly", () => {
+  it("distinguishes relayed, overseas-443 auto-accelerated, domestic-443 skipped, and bare UDP nodes honestly", () => {
     const relayed = makeNode({ protocol: "anytls", port: 11881, is_443_native: false });
-    const native443 = makeNode({ protocol: "anytls", port: 443, is_443_native: true });
+    const overseas443 = makeNode({
+      protocol: "vless",
+      port: 443,
+      is_443_native: true,
+      entry_is_cn: false,
+    });
+    const domestic443 = makeNode({
+      protocol: "anytls",
+      port: 443,
+      is_443_native: true,
+      entry_is_cn: true,
+    });
     const bareUdp = makeNode({ protocol: "hysteria2", port: 22881, is_443_native: false });
 
     assert.equal(resolveNodePreAccelDisposition(relayed, true, true, true).kind, "active_relayed");
-    assert.equal(resolveNodePreAccelDisposition(native443, true, true, true).kind, "skipped_443_native");
-    assert.equal(resolveNodePreAccelDisposition(native443, true, false, true).kind, "active_relayed");
+    assert.equal(resolveNodePreAccelDisposition(overseas443, true, true, true).kind, "active_relayed");
+    assert.equal(resolveNodePreAccelDisposition(domestic443, true, true, true).kind, "skipped_443_native");
+    assert.equal(resolveNodePreAccelDisposition(domestic443, true, false, true).kind, "active_relayed");
     assert.equal(resolveNodePreAccelDisposition(bareUdp, true, true, true).kind, "skipped_udp_only");
 
     // Preaccel filter `exclude_bare_udp` blocks non-443 Hysteria2 while keeping relayed and native-443 TCP
@@ -122,6 +134,7 @@ describe("Multi-group pro metric filter & preaccel disposition", () => {
     const snap = makeCleanAll4Snap();
     assert.equal(nodeMatchesMetricCriteria(bareUdp, snap, undefined, noBareUdp, preaccelCtx), false);
     assert.equal(nodeMatchesMetricCriteria(relayed, snap, undefined, noBareUdp, preaccelCtx), true);
-    assert.equal(nodeMatchesMetricCriteria(native443, snap, undefined, noBareUdp, preaccelCtx), true);
+    assert.equal(nodeMatchesMetricCriteria(overseas443, snap, undefined, noBareUdp, preaccelCtx), true);
+    assert.equal(nodeMatchesMetricCriteria(domestic443, snap, undefined, noBareUdp, preaccelCtx), true);
   });
 });

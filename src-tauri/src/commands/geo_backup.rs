@@ -24,6 +24,7 @@ use crate::commands::core_lifecycle::format_reload_level_zh;
 use crate::commands::core_lifecycle::trigger_reload_if_running;
 use crate::commands::core_lifecycle::trigger_reload_if_running_with_options;
 use crate::commands::hotkeys::sync_app_side_effects;
+use crate::commands::preaccel::spawn_refresh_443_entry_geo;
 use crate::commands::state::AppState;
 use crate::commands::state::format_bytes_human;
 use crate::commands::state::normalize_inline_override_yaml;
@@ -414,6 +415,12 @@ pub async fn refresh_geo_db(
                     "地理库已落盘，核心已停止，将在下次启动时生效",
                 );
             }
+        }
+    }
+    if updated_targets.iter().any(|t| t == "mmdb" || t == "geoip") {
+        let cfg_now = state.snapshot_config();
+        if cfg_now.preaccel.enabled && cfg_now.preaccel.skip_443_native {
+            spawn_refresh_443_entry_geo(&app, true);
         }
     }
 

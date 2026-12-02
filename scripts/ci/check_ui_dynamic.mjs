@@ -539,6 +539,84 @@ async function main() {
       failures.push(`Home active-node latency probe (fail) check failed: ${JSON.stringify(homeProbeFailCheck)}`);
     }
 
+    // Check 11: Unified preaccel disposition badges (Home quick-picker dropdown + SpeedTest table + 1-click per-node override toggle)
+    await navigateAndWait(cdp, `${baseUrl}/`, '[data-testid="home-probe-active-node-btn"]');
+    const preaccelUiCheck = await cdp.evalJson(`(async () => {
+      // 1) Open Home "组内快选" dropdown and inspect unified preaccel badges
+      const pickerBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("组内快选")
+      );
+      if (!pickerBtn) return { ok: false, reason: "home quick-picker button not found" };
+      pickerBtn.click();
+      await new Promise((r) => setTimeout(r, 250));
+      const dropTags = Array.from(document.querySelectorAll('[data-testid="home-dropdown-preaccel-tag"]')).map((el) => ({
+        text: (el.textContent || "").trim(),
+        kind: el.getAttribute("data-preaccel-kind"),
+      }));
+      const hasDropRelayed = dropTags.some((t) => t.kind === "active_relayed" && t.text === "已提速");
+      const hasDropDomestic443 = dropTags.some((t) => t.kind === "skipped_443_native" && t.text === "国内443直连");
+      const dropOverflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return {
+        ok: hasDropRelayed && hasDropDomestic443 && !dropOverflow,
+        dropTags,
+        hasDropRelayed,
+        hasDropDomestic443,
+        dropOverflow,
+      };
+    })()`);
+    if (!preaccelUiCheck.ok) {
+      failures.push(`Home quick-picker preaccel badge check failed: ${JSON.stringify(preaccelUiCheck)}`);
+    }
+
+    const speedTestPreaccelCheck = await cdp.evalJson(`(async () => {
+      const navBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("节点与测速")
+      );
+      if (!navBtn) return { ok: false, reason: "speed-test nav button not found" };
+      navBtn.click();
+      await new Promise((r) => setTimeout(r, 450));
+      const toggles = Array.from(document.querySelectorAll('[data-testid="speedtest-row-preaccel-toggle"]'));
+      const tags = Array.from(document.querySelectorAll('[data-testid="speedtest-row-preaccel-tag"]'));
+      const toggleKinds = toggles.map((el) => ({ text: (el.textContent || "").trim(), kind: el.getAttribute("data-preaccel-kind") }));
+      const tagKinds = tags.map((el) => ({ text: (el.textContent || "").trim(), kind: el.getAttribute("data-preaccel-kind") }));
+      const hasRelayed = toggleKinds.some((t) => t.kind === "active_relayed" && t.text === "已提速");
+      const hasDomestic443 = toggleKinds.some((t) => t.kind === "skipped_443_native" && t.text === "国内443直连");
+      const hasPureUdp = tagKinds.some((t) => t.kind === "skipped_udp_only" && t.text === "纯UDP·不加速");
+
+      // Click the domestic-443 toggle -> must flip to "强提速", then click again -> back to "国内443直连"
+      let toggleRoundTripOk = false;
+      const domesticBtn = toggles.find((el) => el.getAttribute("data-preaccel-kind") === "skipped_443_native");
+      if (domesticBtn) {
+        domesticBtn.click();
+        await new Promise((r) => setTimeout(r, 250));
+        const forcedBtn = Array.from(document.querySelectorAll('[data-testid="speedtest-row-preaccel-toggle"]')).find(
+          (el) => (el.textContent || "").trim() === "强提速"
+        );
+        if (forcedBtn) {
+          forcedBtn.click();
+          await new Promise((r) => setTimeout(r, 250));
+          const restored = Array.from(document.querySelectorAll('[data-testid="speedtest-row-preaccel-toggle"]')).some(
+            (el) => el.getAttribute("data-preaccel-kind") === "skipped_443_native"
+          );
+          toggleRoundTripOk = restored;
+        }
+      }
+      const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return {
+        ok: hasRelayed && hasDomestic443 && hasPureUdp && toggleRoundTripOk && !overflow,
+        toggleKinds,
+        tagKinds,
+        hasRelayed,
+        hasDomestic443,
+        hasPureUdp,
+        toggleRoundTripOk,
+        overflow,
+      };
+    })()`);
+    if (!speedTestPreaccelCheck.ok) {
+      failures.push(`SpeedTest preaccel badge & override toggle check failed: ${JSON.stringify(speedTestPreaccelCheck)}`);
+    }
+
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
     if (failures.length > 0) {
       console.error(`DYNAMIC UI CHECK FAILED (${failures.length} issue(s)) in ${elapsedSec}s:`);
@@ -546,7 +624,7 @@ async function main() {
       process.exitCode = 1;
     } else {
       console.log(
-        `DYNAMIC UI CHECK PASSED (10/10 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail) in ${elapsedSec}s`
+        `DYNAMIC UI CHECK PASSED (11/11 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail, smart-443 preaccel badges & override toggle) in ${elapsedSec}s`
       );
     }
   } finally {

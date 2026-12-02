@@ -37,6 +37,7 @@ fn sample_node(id: &str, name: &str, port: u16, is_443: bool) -> ProxyNode {
         region_code: "JP".to_string(),
         multiplier: 1.0,
         is_443_native: is_443,
+        entry_is_cn: None,
         preaccel_eligible: true,
         preaccel_override: None,
         tags: Vec::new(),

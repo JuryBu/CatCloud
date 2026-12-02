@@ -1172,6 +1172,7 @@ async fn stage23_reload_handoff_uses_desktop_ack_rejects_nonzero_and_falls_back_
             region_code: "JP".to_string(),
             multiplier: 1.0,
             is_443_native: true,
+            entry_is_cn: None,
             preaccel_eligible: false,
             preaccel_override: None,
             tags: Vec::new(),

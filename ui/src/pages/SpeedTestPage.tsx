@@ -73,6 +73,7 @@ import {
   resolveNodeRegionCode,
 } from "../utils/regions";
 import { formatGroupDisplayName } from "../utils/releaseUrl";
+import { getNextPreAccelOverrideCycle } from "../utils/preaccelStatus";
 import {
   isBoolPref,
   oneOfPref,
@@ -1841,8 +1842,32 @@ export function SpeedTestPage({
 
   const switchingNodeIdRef = useRef(switchingNodeId);
   switchingNodeIdRef.current = switchingNodeId;
+  const [togglingPreAccelNodeId, setTogglingPreAccelNodeId] = useState<string | null>(null);
+  const togglingPreAccelNodeIdRef = useRef<string | null>(null);
+  togglingPreAccelNodeIdRef.current = togglingPreAccelNodeId;
   const executeProbesRef = useRef(executeProbes);
   executeProbesRef.current = executeProbes;
+
+  const handleToggleNodePreAccelOverride = useCallback(
+    async (node: ProxyNode) => {
+      if (togglingPreAccelNodeIdRef.current) return;
+      const cycle = getNextPreAccelOverrideCycle(node, config.preaccel.skip_443_native);
+      if (!cycle) return;
+      togglingPreAccelNodeIdRef.current = node.id;
+      setTogglingPreAccelNodeId(node.id);
+      try {
+        await appActions.setNodesPreAccelOverride(
+          [node.id],
+          cycle.nextMode,
+          `${node.name}：${cycle.toastLabel}`
+        );
+      } finally {
+        togglingPreAccelNodeIdRef.current = null;
+        setTogglingPreAccelNodeId(null);
+      }
+    },
+    [config.preaccel.skip_443_native]
+  );
 
   // Always switch directly in single-node mode without mutating multi-group membership
   const handleSwitchToNode = useCallback(async (node: ProxyNode) => {
@@ -3124,6 +3149,10 @@ export function SpeedTestPage({
                     isSwitchingThis={switchingNodeId === node.id}
                     isProbeActionDisabled={isProbeActionDisabled}
                     isBlockedByBenchmark={isBlockedByBenchmark}
+                    preaccelEnabled={config.preaccel.enabled}
+                    skip443Native={config.preaccel.skip_443_native}
+                    hasEnabledRelay={hasEnabledPreAccelRelay}
+                    isTogglingPreAccel={togglingPreAccelNodeId === node.id}
                     probeTimestampIdSets={probeTimestampIdSets}
                     dict={dict}
                     onRowMouseDown={handleRowMouseDown}
@@ -3132,6 +3161,7 @@ export function SpeedTestPage({
                     onCheckboxClick={handleRowCheckboxClick}
                     onSwitchToNode={handleSwitchToNode}
                     onProbeNode={handleSingleNodeProbe}
+                    onTogglePreAccelOverride={handleToggleNodePreAccelOverride}
                   />
                 )
               )}

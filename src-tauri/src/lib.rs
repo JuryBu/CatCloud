@@ -649,6 +649,7 @@ pub fn run_with_paths(paths: AppPaths) {
             commands::refresh_subscription,
             commands::refresh_all_subscriptions,
             commands::list_preaccel_relays,
+            commands::refresh_443_entry_geo,
             commands::upsert_preaccel_relay,
             commands::delete_preaccel_relay,
             commands::toggle_preaccel,
@@ -846,6 +847,25 @@ pub fn run_with_paths(paths: AppPaths) {
             watchdog::spawn_group_strategy_watchdog(&handle);
             // Spawn background auto-update checker & portable staging loop (45s cold-start silence).
             spawn_auto_update_loop(&handle);
+            // Asynchronously classify any unclassified `:443` node entry IPs after cold startup
+            // ONLY when domestic pre-acceleration with smart `:443` skipping is actively enabled,
+            // preserving strict 0 outbound traffic on idle startup.
+            {
+                let geo_app = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let should_run = geo_app
+                        .try_state::<AppState>()
+                        .map(|st| {
+                            let cfg = st.snapshot_config();
+                            cfg.preaccel.enabled && cfg.preaccel.skip_443_native
+                        })
+                        .unwrap_or(false);
+                    if should_run {
+                        commands::spawn_refresh_443_entry_geo(&geo_app, false);
+                    }
+                });
+            }
 
             let initial_menu = commands::build_tray_menu_state(&handle, &state);
             let initial_visual = commands::build_tray_visual_state(&state);

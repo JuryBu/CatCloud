@@ -364,6 +364,7 @@ export interface ProxyNode {
   region_code: string;
   multiplier: number;
   is_443_native: boolean;
+  entry_is_cn?: boolean | null;
   preaccel_eligible?: boolean;
   preaccel_override: boolean | null;
   tags: string[];

@@ -279,7 +279,8 @@ export const en: DeepStringDict<TranslationDict> = {
   preaccel: {
     title: "Domestic Boost",
     subtitle: "Accelerate through a high-speed domestic relay to bypass broadband upload throttling and boost your proxy whether CatCloud proxy is on or off.",
-    skip443Hint: "When enabled, native :443 nodes connect directly overseas; if direct :443 paths congest during peak hours, disable this to also route :443 nodes from CatCloud and third-party cores through domestic relays (domestic direct sites and regular browser HTTPS stay untouched).",
+    skip443Title: "Smart-skip China-entry :443 lines",
+    skip443Hint: "Automatically skips native :443 nodes whose entry IP resolves inside China Mainland (avoiding domestic-on-domestic hopping), while overseas direct :443 nodes still accelerate through domestic relays automatically. You can also toggle per-node overrides in any node list.",
     dispatchLabel: "Dispatch Mode",
     dispatchAutoLb: "Multi-Cloud Load Balance (Recommended)",
     dispatchFallback: "Single-Line Failover",

@@ -30,9 +30,14 @@ fn compiles_full_dns_tun_and_domestic_preaccel_chain_with_anti_loop() {
         .push("portal.campus.test".to_string());
 
     let ports = sample_ports();
+    let mut cn_443 = sample_node("n-443", "Node-443-Native", 443, true);
+    cn_443.entry_is_cn = Some(true);
+    let mut overseas_443 = sample_node("n-443-os", "Node-443-Overseas", 443, true);
+    overseas_443.entry_is_cn = Some(false);
     let nodes = vec![
         sample_node("n-non443", "Node-8443", 8443, false),
-        sample_node("n-443", "Node-443-Native", 443, true),
+        cn_443,
+        overseas_443,
     ];
     let relays = vec![
         sample_relay("r-primary", "Relay-Primary", "203.0.113.10", 10),
@@ -142,7 +147,13 @@ fn compiles_full_dns_tun_and_domestic_preaccel_chain_with_anti_loop() {
         .unwrap();
     assert!(node_443.get("dialer-proxy").is_none());
 
-    assert_eq!(compiled.stats.dialer_wrapped_proxies, 1);
+    let node_443_os = proxies
+        .iter()
+        .find(|p| p["name"] == "Node-443-Overseas")
+        .unwrap();
+    assert_eq!(node_443_os["dialer-proxy"], PREACCEL_SELECT_GROUP_NAME);
+
+    assert_eq!(compiled.stats.dialer_wrapped_proxies, 2);
     assert_eq!(compiled.stats.skipped_443_native_proxies, 1);
 
     // Fallback group has lazy: false and domestic 204 URL

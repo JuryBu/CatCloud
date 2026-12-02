@@ -176,6 +176,11 @@ pub struct AppState {
     pub session_storm_tracker: Mutex<crate::watchdog::SessionStormTracker>,
     /// Event-driven wakeup signal allowing `telemetry_loop` to alert `watchdog` immediately.
     pub watchdog_wake_notify: Arc<tokio::sync::Notify>,
+    /// Atomic re-entrancy guard preventing overlapping background `:443` entry-IP geo refreshes.
+    pub entry_geo_refreshing: Arc<AtomicBool>,
+    /// Coalesced follow-up flag so concurrent subscription refreshes never drop newly added `:443` nodes.
+    pub entry_geo_pending: Arc<AtomicBool>,
+    pub entry_geo_pending_force: Arc<AtomicBool>,
 }
 
 
@@ -335,6 +340,9 @@ impl AppState {
             tun_service_op_in_progress: AtomicBool::new(false),
             session_storm_tracker: Mutex::new(crate::watchdog::SessionStormTracker::new()),
             watchdog_wake_notify: Arc::new(tokio::sync::Notify::new()),
+            entry_geo_refreshing: Arc::new(AtomicBool::new(false)),
+            entry_geo_pending: Arc::new(AtomicBool::new(false)),
+            entry_geo_pending_force: Arc::new(AtomicBool::new(false)),
         }
     }
 

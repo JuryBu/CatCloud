@@ -352,6 +352,7 @@ pub fn compile_mihomo_config_with_runtime_dir(
                     skipped_ipv6_proxies += 1;
                 } else if cfg.preaccel.skip_443_native
                     && node.is_443_native
+                    && node.entry_is_cn == Some(true)
                     && node.preaccel_override.is_none()
                 {
                     skipped_443_native_proxies += 1;

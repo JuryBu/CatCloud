@@ -26,6 +26,7 @@ use crate::commands::groups_strategy::ensure_default_group_if_empty;
 use crate::commands::nodes_subs_capture::parse_subscription_update_mode;
 use crate::commands::nodes_subs_capture::persist_migration_nodes;
 use crate::commands::nodes_subs_capture::remap_active_single_node_id_if_needed;
+use crate::commands::preaccel::spawn_refresh_443_entry_geo;
 use crate::commands::state::AppState;
 use crate::commands::state::prune_node_health_pool_from_db;
 use crate::commands::state::sanitize_dialog_filename_stem;
@@ -398,6 +399,9 @@ pub async fn import_share_bundle(
         emit_relays_updated(&app);
     }
     sync_tray_and_window_side_effects(&app, &state, &latest_cfg);
+    if imported_nodes > 0 && latest_cfg.preaccel.enabled && latest_cfg.preaccel.skip_443_native {
+        spawn_refresh_443_entry_geo(&app, false);
+    }
 
     Ok(ShareBundleImportOutcome {
         imported_nodes,
@@ -1267,6 +1271,9 @@ pub async fn apply_sync_import(
         emit_relays_updated(&app);
     }
     sync_tray_and_window_side_effects(&app, &state, &latest_cfg);
+    if imported_nodes > 0 && latest_cfg.preaccel.enabled && latest_cfg.preaccel.skip_443_native {
+        spawn_refresh_443_entry_geo(&app, false);
+    }
 
     Ok(ShareBundleImportOutcome {
         imported_nodes,

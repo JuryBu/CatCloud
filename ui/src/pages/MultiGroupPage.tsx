@@ -68,6 +68,7 @@ import {
 } from "./multi-group/GroupFilterBar";
 import { GroupNodeCard } from "./multi-group/GroupNodeCard";
 import { GroupSidebarList } from "./multi-group/GroupSidebarList";
+import { getNextPreAccelOverrideCycle } from "../utils/preaccelStatus";
 import {
   type AiFilterTier,
   type PreAccelNodeFilter,
@@ -246,6 +247,9 @@ export function MultiGroupPage() {
   const replaceConfirmTimerRef = useRef<number | null>(null);
   const [switchingNext, setSwitchingNext] = useState(false);
   const [selectingNodeId, setSelectingNodeId] = useState<string | null>(null);
+  const [togglingPreAccelNodeId, setTogglingPreAccelNodeId] = useState<string | null>(null);
+  const togglingPreAccelRef = useRef<string | null>(null);
+  togglingPreAccelRef.current = togglingPreAccelNodeId;
   const [groupProbeMenuOpen, setGroupProbeMenuOpen] = useState(false);
   const [groupProbeTier, setGroupProbeTier] = usePersistedState<"latency" | "unlock" | "full">(
     "multigroup.probeTier",
@@ -1627,6 +1631,27 @@ export function MultiGroupPage() {
     await appActions.runEvaluateMultiGroup(selectedGroup.id);
   };
 
+  const handleToggleNodePreAccelOverride = useCallback(
+    async (node: ProxyNode) => {
+      if (togglingPreAccelRef.current) return;
+      const cycle = getNextPreAccelOverrideCycle(node, configSkip443Native);
+      if (!cycle) return;
+      togglingPreAccelRef.current = node.id;
+      setTogglingPreAccelNodeId(node.id);
+      try {
+        await appActions.setNodesPreAccelOverride(
+          [node.id],
+          cycle.nextMode,
+          `${node.name}：${cycle.toastLabel}`
+        );
+      } finally {
+        togglingPreAccelRef.current = null;
+        setTogglingPreAccelNodeId(null);
+      }
+    },
+    [configSkip443Native]
+  );
+
   const activeNodeInSelectedGroup = selectedGroup?.active_node_id
     ? (nodeById.get(selectedGroup.active_node_id) ?? null)
     : null;
@@ -2097,6 +2122,7 @@ export function MultiGroupPage() {
                       preaccelEnabled={configPreaccelEnabled}
                       skip443Native={configSkip443Native}
                       hasEnabledRelay={hasEnabledPreaccelRelay}
+                      isTogglingPreAccel={togglingPreAccelNodeId === node.id}
                       isMember={memberIdSet.has(node.id)}
                       isProbing={
                         probingNodeIdSet.has(node.id) || probeActiveNodeIdSet.has(node.id)
@@ -2110,6 +2136,7 @@ export function MultiGroupPage() {
                       onToggleMembership={handleToggleNodeMembership}
                       onProbeSingleNode={handleProbeSingleNode}
                       onUseNode={handleUseNode}
+                      onTogglePreAccelOverride={handleToggleNodePreAccelOverride}
                     />
                   );
                 })}
