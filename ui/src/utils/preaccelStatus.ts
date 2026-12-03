@@ -148,7 +148,8 @@ export function resolvePreAccelCoreState(
   runtime: RuntimePreAccelFields | null | undefined,
   globalPreAccel: GlobalPreAccelFields | null | undefined,
   configPreAccelEnabled?: boolean,
-  hasEnabledRelay?: boolean
+  hasEnabledRelay?: boolean,
+  standaloneWinDivertEnabled = true
 ): PreAccelCoreState {
   const proxyActive = Boolean(
     runtime?.running && (runtime.system_proxy_enabled || runtime.tun_enabled)
@@ -193,7 +194,12 @@ export function resolvePreAccelCoreState(
   let installState: PreAccelInstallState =
     globalState !== "idle" ? globalState : runtimeState;
 
+  if (!standaloneWinDivertEnabled && installState === "need_elevation") {
+    installState = "ready";
+  }
+
   if (
+    standaloneWinDivertEnabled &&
     (installState === "idle" || installState === "ready") &&
     enabled &&
     hasEnabledRelay !== false &&
@@ -241,14 +247,16 @@ export function resolvePreAccelSummary(
   globalPreAccel: GlobalPreAccelFields | null | undefined,
   configPreAccelEnabled?: boolean,
   hasEnabledRelay?: boolean,
-  uiLang?: UiLanguage | string
+  uiLang?: UiLanguage | string,
+  standaloneWinDivertEnabled = true
 ): PreAccelSummary {
   const copy = getUiDictSync(normalizeCopyLang(uiLang)).preaccelStatus;
   const state = resolvePreAccelCoreState(
     runtime,
     globalPreAccel,
     configPreAccelEnabled,
-    hasEnabledRelay
+    hasEnabledRelay,
+    standaloneWinDivertEnabled
   );
   const {
     enabled,

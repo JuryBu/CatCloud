@@ -15,7 +15,7 @@ use super::rules::{
 };
 use super::proxies_net::{
     build_dns_section, build_node_proxy_mapping, build_relay_proxy_mapping, build_sniffer_section,
-    build_tun_section, select_nodes_and_groups_for_compile, strip_dangling_dialer_proxies,
+    select_nodes_and_groups_for_compile, strip_dangling_dialer_proxies,
 };
 use super::validation::{apply_yaml_merge_patch, validate_compiled_yaml};
 use crate::config::validate_config;
@@ -635,12 +635,20 @@ pub fn compile_mihomo_config_with_runtime_dir(
     dialer_wrapped_proxies = dialer_wrapped_proxies.saturating_sub(removed_preaccel_dialers);
 
     // Emit TUN section after final `dialer_wrapped_proxies` is known (never mutating `cfg.tun.mtu`).
+    // Always exclude enabled literal relay public IPs stably (independent of `cfg.preaccel.enabled`)
+    // so toggling pre-acceleration never triggers unnecessary TUN L3 restarts.
+    let enabled_relay_exclude_cidrs =
+        super::proxies_net::collect_public_relay_exclude_cidrs(&enabled_relays);
     let effective_tun_mtu = if dialer_wrapped_proxies > 0 {
         cfg.tun.mtu.min(1400)
     } else {
         cfg.tun.mtu
     };
-    let tun_map = build_tun_section(cfg, effective_tun_mtu);
+    let tun_map = super::proxies_net::build_tun_section_with_relays(
+        cfg,
+        effective_tun_mtu,
+        &enabled_relay_exclude_cidrs,
+    );
     root.insert(str_val("tun"), Value::Mapping(tun_map));
 
     root.insert(str_val("proxies"), Value::Sequence(compiled_proxies));
@@ -1009,6 +1017,7 @@ pub fn compile_mihomo_config_with_runtime_dir(
     let mut final_value = Value::Mapping(root);
     let mut applied_override_patch = false;
     let mut override_explicit_route_exclude = false;
+    let mut override_explicit_tun_inet4 = false;
     if matches!(
         cfg.rules_override.override_mode,
         OverrideMode::MergePatch | OverrideMode::Both
@@ -1030,6 +1039,9 @@ pub fn compile_mihomo_config_with_runtime_dir(
             if override_yaml_specifies_tun_route_exclude(&patch_yaml) {
                 override_explicit_route_exclude = true;
             }
+            if override_yaml_specifies_tun_inet4_address(&patch_yaml) {
+                override_explicit_tun_inet4 = true;
+            }
             final_value = apply_yaml_merge_patch(&final_value, &patch_yaml)?;
             applied_override_patch = true;
         }
@@ -1046,6 +1058,9 @@ pub fn compile_mihomo_config_with_runtime_dir(
             .map_err(CatError::Validation)?;
         if override_yaml_specifies_tun_route_exclude(inline_yaml) {
             override_explicit_route_exclude = true;
+        }
+        if override_yaml_specifies_tun_inet4_address(inline_yaml) {
+            override_explicit_tun_inet4 = true;
         }
         final_value = apply_yaml_merge_patch(&final_value, inline_yaml).map_err(|e| {
             CatError::Validation(format!(
@@ -1068,11 +1083,19 @@ pub fn compile_mihomo_config_with_runtime_dir(
         reconcile_post_override_dialer_and_tun_mtu(&mut final_value, effective_tun_mtu);
     dialer_wrapped_proxies = final_dialer_wrapped_proxies;
 
-    // Re-reconcile `tun.route-exclude-address` against final `dns.fake-ip-range` and
-    // `dns.fake-ip-range6` after overrides unless the user explicitly customized
-    // `tun.route-exclude-address` in their override patch (allowing `[]` as an opt-out escape hatch).
-    if applied_override_patch && !override_explicit_route_exclude {
-        reconcile_post_override_tun_route_exclude(&mut final_value);
+    // Re-reconcile `tun.route-exclude-address` and `tun.inet4-address` against final
+    // `dns.fake-ip-range` / `dns.fake-ip-range6` after overrides unless the user explicitly
+    // customized them in their override patch (allowing `[]` as an opt-out escape hatch).
+    if applied_override_patch {
+        if !override_explicit_route_exclude {
+            reconcile_post_override_tun_route_exclude(
+                &mut final_value,
+                &enabled_relay_exclude_cidrs,
+            );
+        }
+        if !override_explicit_tun_inet4 {
+            reconcile_post_override_tun_inet4_address(&mut final_value);
+        }
     }
 
     let yaml = serde_yaml_ng::to_string(&final_value)?;
@@ -1221,7 +1244,44 @@ fn override_yaml_specifies_tun_route_exclude(raw_yaml: &str) -> bool {
         .is_some_and(|tun| tun.contains_key("route-exclude-address"))
 }
 
-fn reconcile_post_override_tun_route_exclude(final_value: &mut Value) {
+fn override_yaml_specifies_tun_inet4_address(raw_yaml: &str) -> bool {
+    let trimmed = raw_yaml.strip_prefix('\u{feff}').unwrap_or(raw_yaml).trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(mut parsed) = serde_yaml_ng::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    let _ = parsed.apply_merge();
+    parsed
+        .as_mapping()
+        .and_then(|root| root.get("tun"))
+        .and_then(Value::as_mapping)
+        .is_some_and(|tun| tun.contains_key("inet4-address") || tun.contains_key("inet4_address"))
+}
+
+fn reconcile_post_override_tun_inet4_address(final_value: &mut Value) {
+    let Some(root_map) = final_value.as_mapping_mut() else {
+        return;
+    };
+    let dns_fake_ip_v4 = root_map
+        .get("dns")
+        .and_then(Value::as_mapping)
+        .and_then(|dns| dns.get("fake-ip-range"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let safe_addr = super::proxies_net::pick_safe_tun_inet4_address(&dns_fake_ip_v4);
+    if let Some(tun_map) = root_map.get_mut("tun").and_then(Value::as_mapping_mut) {
+        tun_map.insert(
+            str_val("inet4-address"),
+            string_seq(std::iter::once(safe_addr)),
+        );
+    }
+}
+
+fn reconcile_post_override_tun_route_exclude(final_value: &mut Value, relay_cidrs: &[String]) {
     let Some(root_map) = final_value.as_mapping_mut() else {
         return;
     };
@@ -1250,14 +1310,15 @@ fn reconcile_post_override_tun_route_exclude(final_value: &mut Value) {
         ranges.push(v6.as_str());
     }
 
-    let excludes = super::proxies_net::build_tun_route_exclude_addresses_for_ranges(&ranges);
+    let excludes =
+        super::proxies_net::build_tun_route_exclude_addresses_with_relays(&ranges, relay_cidrs);
     if let Some(tun_map) = root_map.get_mut("tun").and_then(Value::as_mapping_mut) {
         if excludes.is_empty() {
             tun_map.shift_remove("route-exclude-address");
         } else {
             tun_map.insert(
                 str_val("route-exclude-address"),
-                string_seq(excludes.into_iter()),
+                string_seq(excludes.iter().map(String::as_str)),
             );
         }
     }

@@ -679,6 +679,9 @@ export function CapsuleWindow() {
   const runtime = useAppSelector((s) => s.runtime);
   const globalPreAccel = useAppSelector((s) => s.globalPreAccel);
   const preAccelEnabledConfig = useAppSelector((s) => s.config.preaccel.enabled);
+  const standaloneWinDivertEnabled = useAppSelector(
+    (s) => s.config.preaccel.standalone_windivert_enabled !== false
+  );
   const hasEnabledRelay = useAppSelector((s) =>
     s.preAccelRelays.some((r) => r.enabled)
   );
@@ -1726,7 +1729,8 @@ export function CapsuleWindow() {
     globalPreAccel,
     preAccelEnabledConfig,
     hasEnabledRelay,
-    uiLang
+    uiLang,
+    standaloneWinDivertEnabled
   );
   const isLocalBusy = switching || togglingPreAccel;
   const statusMeta = resolveStatusAccent(

@@ -97,6 +97,9 @@ export function PreAccelPage() {
   const [savingGlobalScope, setSavingGlobalScope] = useState(false);
   const [elevatingGlobal, setElevatingGlobal] = useState(false);
   const [refreshingGlobal, setRefreshingGlobal] = useState(false);
+  const [standaloneWinDivertEnabled, setStandaloneWinDivertEnabled] = useState<boolean>(
+    config.preaccel.standalone_windivert_enabled !== false
+  );
   const [globalScope, setGlobalScope] = useState<GlobalPreAccelScope>(
     config.preaccel.global_scope ?? "proxy_apps_only"
   );
@@ -104,6 +107,11 @@ export function PreAccelPage() {
     Array.isArray(config.preaccel?.global_target_processes)
       ? config.preaccel.global_target_processes
       : [...DEFAULT_GLOBAL_TARGET_PROCESSES]
+  );
+  const [excludedProcesses, setExcludedProcesses] = useState<string[]>(() =>
+    Array.isArray(config.preaccel?.global_excluded_processes)
+      ? config.preaccel.global_excluded_processes
+      : []
   );
   const [copiedGlobalAddr, setCopiedGlobalAddr] = useState(false);
   const [skip443Native, setSkip443Native] = useState<boolean>(config.preaccel.skip_443_native);
@@ -200,6 +208,9 @@ export function PreAccelPage() {
       if (typeof config.preaccel.campus_portal_guard === "boolean") {
         setCampusPortalGuard(config.preaccel.campus_portal_guard);
       }
+      if (typeof config.preaccel.standalone_windivert_enabled === "boolean") {
+        setStandaloneWinDivertEnabled(config.preaccel.standalone_windivert_enabled);
+      }
       if (
         config.preaccel.global_scope === "proxy_apps_only" ||
         config.preaccel.global_scope === "all_non_443_tcp"
@@ -208,6 +219,9 @@ export function PreAccelPage() {
       }
       if (Array.isArray(config.preaccel.global_target_processes)) {
         setTargetProcesses(config.preaccel.global_target_processes);
+      }
+      if (Array.isArray(config.preaccel.global_excluded_processes)) {
+        setExcludedProcesses(config.preaccel.global_excluded_processes);
       }
       if (!showProbeModal) {
         setProbeUrl(config.preaccel.probe_url);
@@ -250,12 +264,17 @@ export function PreAccelPage() {
         const rawPreaccel = full.preaccel as
           | {
               campus_portal_guard?: unknown;
+              standalone_windivert_enabled?: unknown;
               global_scope?: unknown;
               global_target_processes?: unknown;
+              global_excluded_processes?: unknown;
             }
           | undefined;
         if (typeof rawPreaccel?.campus_portal_guard === "boolean") {
           setCampusPortalGuard(rawPreaccel.campus_portal_guard);
+        }
+        if (typeof rawPreaccel?.standalone_windivert_enabled === "boolean") {
+          setStandaloneWinDivertEnabled(rawPreaccel.standalone_windivert_enabled);
         }
         if (
           rawPreaccel?.global_scope === "proxy_apps_only" ||
@@ -268,6 +287,12 @@ export function PreAccelPage() {
             (item): item is string => typeof item === "string" && item.trim().length > 0
           );
           setTargetProcesses(list);
+        }
+        if (Array.isArray(rawPreaccel?.global_excluded_processes)) {
+          const list = rawPreaccel.global_excluded_processes.filter(
+            (item): item is string => typeof item === "string" && item.trim().length > 0
+          );
+          setExcludedProcesses(list);
         }
       })
       .catch(() => {
@@ -519,6 +544,34 @@ export function PreAccelPage() {
     await appActions.runVerifyGlobalPreAccel();
   };
 
+  const handleToggleStandaloneWinDivert = async (nextEnabled: boolean) => {
+    if (savingGlobalScope || nextEnabled === standaloneWinDivertEnabled) return;
+    const prev = standaloneWinDivertEnabled;
+    setStandaloneWinDivertEnabled(nextEnabled);
+    setSavingGlobalScope(true);
+    try {
+      const ok = await appActions.updateGlobalPreAccelSettings(
+        globalScope,
+        targetProcesses,
+        config.preaccel.windivert_dir ?? null,
+        excludedProcesses,
+        nextEnabled
+      );
+      if (!ok) {
+        setStandaloneWinDivertEnabled(prev);
+      } else {
+        appActions.showToast(
+          nextEnabled
+            ? "已开启底层透明加速其它代理软件（WinDivert）"
+            : "已关闭底层透明加速其它软件（仅加速 CatCloud 主代理）",
+          "ok"
+        );
+      }
+    } finally {
+      setSavingGlobalScope(false);
+    }
+  };
+
   const handleSelectGlobalScope = async (nextScope: GlobalPreAccelScope) => {
     if (savingGlobalScope || nextScope === globalScope) return;
     const prev = globalScope;
@@ -528,7 +581,9 @@ export function PreAccelPage() {
       const ok = await appActions.updateGlobalPreAccelSettings(
         nextScope,
         targetProcesses,
-        config.preaccel.windivert_dir ?? null
+        config.preaccel.windivert_dir ?? null,
+        excludedProcesses,
+        standaloneWinDivertEnabled
       );
       if (!ok) {
         setGlobalScope(prev);
@@ -576,7 +631,9 @@ export function PreAccelPage() {
       const ok = await appActions.updateGlobalPreAccelSettings(
         globalScope,
         nextList,
-        config.preaccel.windivert_dir ?? null
+        config.preaccel.windivert_dir ?? null,
+        excludedProcesses,
+        standaloneWinDivertEnabled
       );
       if (!ok) {
         setTargetProcesses(prev);
@@ -599,7 +656,9 @@ export function PreAccelPage() {
       const ok = await appActions.updateGlobalPreAccelSettings(
         globalScope,
         nextList,
-        config.preaccel.windivert_dir ?? null
+        config.preaccel.windivert_dir ?? null,
+        excludedProcesses,
+        standaloneWinDivertEnabled
       );
       if (!ok) {
         setTargetProcesses(prev);
@@ -621,12 +680,84 @@ export function PreAccelPage() {
       const ok = await appActions.updateGlobalPreAccelSettings(
         globalScope,
         defaults,
-        config.preaccel.windivert_dir ?? null
+        config.preaccel.windivert_dir ?? null,
+        excludedProcesses,
+        standaloneWinDivertEnabled
       );
       if (!ok) {
         setTargetProcesses(prev);
       } else {
         appActions.showToast("已恢复默认代理核心与传输工具列表", "ok");
+      }
+    } finally {
+      setSavingGlobalScope(false);
+    }
+  };
+
+  const handleAddExcludedProcesses = async (rawInput: string): Promise<boolean> => {
+    if (savingGlobalScope) return false;
+    const raw = rawInput.trim();
+    if (!raw) return false;
+    const entries = raw
+      .split(/[,;\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (entries.length === 0) return false;
+
+    const existingLower = new Set(excludedProcesses.map((p) => p.toLowerCase()));
+    const added: string[] = [];
+    for (const item of entries) {
+      if (!existingLower.has(item.toLowerCase())) {
+        existingLower.add(item.toLowerCase());
+        added.push(item);
+      }
+    }
+    if (added.length === 0) {
+      appActions.showToast("该进程名已在排除列表中", "info");
+      return true;
+    }
+
+    const prev = excludedProcesses;
+    const nextList = [...excludedProcesses, ...added];
+    setExcludedProcesses(nextList);
+    setSavingGlobalScope(true);
+    try {
+      const ok = await appActions.updateGlobalPreAccelSettings(
+        globalScope,
+        targetProcesses,
+        config.preaccel.windivert_dir ?? null,
+        nextList,
+        standaloneWinDivertEnabled
+      );
+      if (!ok) {
+        setExcludedProcesses(prev);
+        return false;
+      }
+      appActions.showToast(`已加入排除保护（绝不拦截）：${added.join("、")}`, "ok");
+      return true;
+    } finally {
+      setSavingGlobalScope(false);
+    }
+  };
+
+  const handleRemoveExcludedProcess = async (procName: string) => {
+    if (savingGlobalScope) return;
+    const prev = excludedProcesses;
+    const nextList = excludedProcesses.filter((p) => p !== procName);
+    setExcludedProcesses(nextList);
+    setSavingGlobalScope(true);
+    try {
+      const ok = await appActions.updateGlobalPreAccelSettings(
+        globalScope,
+        targetProcesses,
+        config.preaccel.windivert_dir ?? null,
+        nextList,
+        standaloneWinDivertEnabled
+      );
+      if (!ok) {
+        setExcludedProcesses(prev);
+      } else {
+        appActions.showToast(`已移出排除列表：${procName}`, "info");
       }
     } finally {
       setSavingGlobalScope(false);
@@ -982,7 +1113,8 @@ export function PreAccelPage() {
     globalPreAccel,
     enabled,
     hasEnabledRelay,
-    uiLang
+    uiLang,
+    standaloneWinDivertEnabled
   );
   const effectiveGlobalPort =
     globalPreAccel.socks_port ?? runtime.global_preaccel_socks_port ?? null;
@@ -1011,6 +1143,7 @@ export function PreAccelPage() {
   );
   const needsWindowsElevation =
     isWindows &&
+    standaloneWinDivertEnabled &&
     hasEnabledRelay &&
     preaccelSummary.enabled &&
     !preaccelSummary.suspendedForTun &&
@@ -1707,20 +1840,25 @@ export function PreAccelPage() {
               installBusy={installBusy}
               elevatingGlobal={elevatingGlobal}
               savingGlobalScope={savingGlobalScope}
+              standaloneWinDivertEnabled={standaloneWinDivertEnabled}
               globalScope={globalScope}
               targetProcesses={targetProcesses}
+              excludedProcesses={excludedProcesses}
               detectedSecurityProducts={detectedSecurityProducts}
               verifyCheckedClock={verifyCheckedClock}
               verifyMessageText={verifyMessageText}
               verifyStateFallbackLabel={verifyStateFallbackLabel}
               isVerifiedVerify={isVerifiedVerify}
               isDegradedVerify={isDegradedVerify}
+              onToggleStandaloneWinDivert={handleToggleStandaloneWinDivert}
               onInstallWinDivert={handleInstallWinDivert}
               onRelaunchAdminGlobal={handleRelaunchAdminGlobal}
               onSelectGlobalScope={handleSelectGlobalScope}
               onAddTargetProcesses={handleAddTargetProcesses}
               onRemoveTargetProcess={handleRemoveTargetProcess}
               onResetTargetProcesses={handleResetTargetProcesses}
+              onAddExcludedProcesses={handleAddExcludedProcesses}
+              onRemoveExcludedProcess={handleRemoveExcludedProcess}
             />
           </div>
         )}

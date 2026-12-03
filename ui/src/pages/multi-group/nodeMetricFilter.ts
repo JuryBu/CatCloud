@@ -101,7 +101,8 @@ export function nodeMatchesMetricCriteria(
     if (
       criteria.preaccelFilter === "relayed_or_443" &&
       disp.kind !== "active_relayed" &&
-      disp.kind !== "skipped_443_native"
+      disp.kind !== "skipped_443_native" &&
+      disp.kind !== "skipped_domestic_entry"
     ) {
       return false;
     }

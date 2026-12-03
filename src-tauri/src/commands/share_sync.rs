@@ -399,7 +399,7 @@ pub async fn import_share_bundle(
         emit_relays_updated(&app);
     }
     sync_tray_and_window_side_effects(&app, &state, &latest_cfg);
-    if imported_nodes > 0 && latest_cfg.preaccel.enabled && latest_cfg.preaccel.skip_443_native {
+    if imported_nodes > 0 && latest_cfg.preaccel.enabled {
         spawn_refresh_443_entry_geo(&app, false);
     }
 
@@ -1271,7 +1271,7 @@ pub async fn apply_sync_import(
         emit_relays_updated(&app);
     }
     sync_tray_and_window_side_effects(&app, &state, &latest_cfg);
-    if imported_nodes > 0 && latest_cfg.preaccel.enabled && latest_cfg.preaccel.skip_443_native {
+    if imported_nodes > 0 && latest_cfg.preaccel.enabled {
         spawn_refresh_443_entry_geo(&app, false);
     }
 

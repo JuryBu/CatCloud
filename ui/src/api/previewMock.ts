@@ -205,6 +205,21 @@ const MOCK_NODES: ProxyNode[] = [
     tags: ["clean-google", "backup-pool"],
     enabled: true,
   },
+  {
+    id: "node-hk-05",
+    sub_id: "sub-alpha",
+    name: "HK-IEPL-05 · 1x",
+    protocol: "ss",
+    server: "hk05-iepl.example.invalid",
+    port: 12022,
+    region_code: "HK",
+    multiplier: 1.0,
+    is_443_native: false,
+    entry_is_cn: true,
+    preaccel_override: null,
+    tags: ["clean-google", "iepl"],
+    enabled: true,
+  },
 ];
 
 const MOCK_UNLOCKED_ALL: Record<string, boolean> = {
@@ -2170,24 +2185,50 @@ export const previewApi = {
     return structuredClone(mockGlobalPreAccel);
   },
 
-  async updateGlobalPreAccelSettings(scope: GlobalPreAccelScope, targetProcesses: string[], windivertDir: string | null = null): Promise<GlobalPreAccelStatus> {
+  async updateGlobalPreAccelSettings(
+    scope: GlobalPreAccelScope,
+    targetProcesses: string[],
+    windivertDir: string | null = null,
+    excludedProcesses?: string[],
+    standaloneWindivertEnabled?: boolean
+  ): Promise<GlobalPreAccelStatus> {
     const cleanedProcesses = Array.from(
           new Set(targetProcesses.map((s) => s.trim()).filter(Boolean))
         );
+    const cleanedExcluded =
+      excludedProcesses !== undefined
+        ? Array.from(new Set(excludedProcesses.map((s) => s.trim()).filter(Boolean)))
+        : undefined;
     mockConfig.preaccel.global_scope = scope;
     mockConfig.preaccel.global_target_processes = cleanedProcesses;
+    if (cleanedExcluded !== undefined) {
+      mockConfig.preaccel.global_excluded_processes = cleanedExcluded;
+    }
+    if (standaloneWindivertEnabled !== undefined) {
+      mockConfig.preaccel.standalone_windivert_enabled = standaloneWindivertEnabled;
+    }
     mockConfig.preaccel.windivert_dir = windivertDir?.trim() || null;
     if (mockFullConfig.preaccel) {
           mockFullConfig.preaccel.global_scope = scope;
           mockFullConfig.preaccel.global_target_processes = cleanedProcesses;
+          if (cleanedExcluded !== undefined) {
+            mockFullConfig.preaccel.global_excluded_processes = cleanedExcluded;
+          }
+          if (standaloneWindivertEnabled !== undefined) {
+            mockFullConfig.preaccel.standalone_windivert_enabled = standaloneWindivertEnabled;
+          }
           mockFullConfig.preaccel.windivert_dir = windivertDir?.trim() || null;
         }
-    if (mockGlobalPreAccel.running && mockGlobalPreAccel.mode === "windivert") {
+    if (standaloneWindivertEnabled === false) {
+      stopMockGlobalPreAccel();
+    } else if (mockGlobalPreAccel.running && mockGlobalPreAccel.mode === "windivert") {
           mockGlobalPreAccel = {
             ...mockGlobalPreAccel,
             accelerated_processes: cleanedProcesses.slice(0, 2),
           };
-        }
+        } else if (standaloneWindivertEnabled === true && mockConfig.preaccel.enabled) {
+      startMockGlobalPreAccel();
+    }
     syncMockPreAccelRuntime();
     return structuredClone(mockGlobalPreAccel);
   },

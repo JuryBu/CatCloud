@@ -17,6 +17,8 @@ use crate::shortcuts::ShortcutAction;
 use crate::shortcuts::ShortcutBindings;
 
 use crate::commands::core_lifecycle::apply_system_proxy_internal;
+use crate::commands::core_lifecycle::check_third_party_tun_conflict_for_cfg;
+use crate::commands::core_lifecycle::format_third_party_tun_conflict_message;
 use crate::commands::core_lifecycle::set_tun_enabled_internal;
 use crate::commands::core_lifecycle::start_core_internal;
 use crate::commands::core_lifecycle::stop_core_locked;
@@ -27,6 +29,7 @@ use crate::commands::state::current_unix_ms;
 use crate::commands::state::prune_node_health_pool_from_db;
 use crate::commands::state::sync_autostart_if_changed;
 use crate::commands::system_proxy::apply_system_proxy_if_still_enabled;
+use crate::commands::system_proxy::can_auto_start_standalone_windivert;
 use crate::commands::system_proxy::clear_system_proxy_if_owned_with_hint;
 use crate::commands::system_proxy::coordinate_global_preaccel_on_tun_transition;
 use crate::commands::system_proxy::load_enabled_preaccel_relays;
@@ -40,6 +43,7 @@ use crate::commands::tray_runtime::emit_relays_updated;
 use crate::commands::tray_runtime::format_mihomo_error_for_user;
 use crate::commands::tray_runtime::handle_tun_toggle_error;
 use crate::commands::tray_runtime::has_enabled_nodes;
+use crate::commands::tray_runtime::is_live_tun_active;
 use crate::commands::tray_runtime::is_tun_privilege_ready;
 use crate::commands::tray_runtime::sync_tray_and_window_side_effects;
 use crate::commands::updater::handle_cross_process_portable_self_update;
@@ -101,7 +105,13 @@ pub fn apply_configured_shortcuts(
                 tauri::async_runtime::spawn(async move {
                     if let Some(st) = app_async.try_state::<AppState>() {
                         let cfg = st.snapshot_config();
-                        let next = !effective_tun_enabled(&st, &cfg);
+                        let rt = st.snapshot_runtime();
+                        let currently_active = if rt.running {
+                            is_live_tun_active(&st, &cfg, &rt, true)
+                        } else {
+                            effective_tun_enabled(&st, &cfg)
+                        };
+                        let next = !currently_active;
                         if let Err(err) = set_tun_enabled_internal(&app_async, &st, next).await {
                             handle_tun_toggle_error(&app_async, &err);
                         }
@@ -269,10 +279,9 @@ pub async fn apply_disk_config_hot_reload_internal(
         let _ = state.refresh_tun_service_snapshot_async(true).await;
         tun_ready = is_tun_privilege_ready(state);
     }
-    let was_core_running =
-        state.snapshot_runtime().running || state.adapter.has_live_controller().await;
-    let old_eff_tun = old_cfg.tun.enabled && tun_ready;
-    let was_tun_active = was_core_running && old_eff_tun;
+    let old_rt = state.snapshot_runtime();
+    let was_core_running = old_rt.running || state.adapter.has_live_controller().await;
+    let was_tun_active = is_live_tun_active(state, &old_cfg, &old_rt, was_core_running);
     let next_eff_tun = next_cfg.tun.enabled && tun_ready;
     let wants_core_running = next_cfg.system_proxy.enabled || next_eff_tun;
     let has_nodes = has_enabled_nodes(state).unwrap_or(false);
@@ -293,7 +302,7 @@ pub async fn apply_disk_config_hot_reload_internal(
             }
             let stop_res = {
                 let _lifecycle_guard = state.core_lifecycle_lock.lock().await;
-                stop_core_locked(app, state, !next_cfg.tun.enabled).await
+                stop_core_locked(app, state, !next_cfg.tun.enabled, true).await
             };
             if let Err(err) = stop_res {
                 if let Ok(mut guard) = state.config.write() {
@@ -318,7 +327,24 @@ pub async fn apply_disk_config_hot_reload_internal(
         } else {
             let mut pre_suspended_global_preaccel = false;
             if allow_l3_restart {
-                if !old_eff_tun && next_eff_tun {
+                if !was_tun_active && next_eff_tun {
+                    if let Some(conflict) = check_third_party_tun_conflict_for_cfg(state, &next_cfg)
+                    {
+                        let msg = format_third_party_tun_conflict_message(&conflict);
+                        state.set_third_party_tun_conflict(Some(msg.clone()));
+                        state.log_app_event("warning", "热重载", &msg);
+                        crate::commands::emit_runtime_snapshot(app, state);
+                        let ack = ConfigReloadAck {
+                            req_id,
+                            applied: false,
+                            rejected: true,
+                            level: Some("l3_core_restart".to_string()),
+                            error: Some(msg),
+                            completed_at_ms: current_unix_ms(),
+                        };
+                        persist_ack(&ack);
+                        return Ok(ack);
+                    }
                     // Suspend standalone WinDivert 443 tunnel BEFORE L3 core restart brings up TUN
                     // so WinDivert and Wintun never run concurrently for even a transient window.
                     if state.global_preaccel.status().running {
@@ -330,7 +356,7 @@ pub async fn apply_disk_config_hot_reload_internal(
                         let _ = state.global_preaccel.suspend_for_tun(active_relays).await;
                         pre_suspended_global_preaccel = true;
                     }
-                } else if old_eff_tun
+                } else if was_tun_active
                     && !next_eff_tun
                     && state.adapter.has_live_controller().await
                 {
@@ -345,7 +371,9 @@ pub async fn apply_disk_config_hot_reload_internal(
                 Some(outcome) if outcome.rejected => {
                     if pre_suspended_global_preaccel && !state.shutting_down.load(Ordering::SeqCst)
                     {
-                        if old_cfg.preaccel.enabled && !enabled_relay_ids.is_empty() {
+                        if can_auto_start_standalone_windivert(&old_cfg)
+                            && !enabled_relay_ids.is_empty()
+                        {
                             if let Err(err) = start_global_preaccel_engine(state, &old_cfg).await {
                                 state.log_app_event(
                                     "warning",
@@ -433,10 +461,11 @@ pub async fn apply_disk_config_hot_reload_internal(
                         }
                     }
 
-                    let now_core_running = state.snapshot_runtime().running
-                        || state.adapter.has_live_controller().await;
+                    let rt_now = state.snapshot_runtime();
+                    let now_core_running =
+                        rt_now.running || state.adapter.has_live_controller().await;
                     let now_tun_active =
-                        now_core_running && effective_tun_enabled(state, &next_cfg);
+                        is_live_tun_active(state, &next_cfg, &rt_now, now_core_running);
                     if pre_suspended_global_preaccel && now_tun_active && next_cfg.preaccel.enabled
                     {
                         state.log_app_event(
@@ -507,10 +536,10 @@ pub async fn apply_disk_config_hot_reload_internal(
 
     // Synchronize standalone domestic pre-acceleration 443 tunnel (never spawning WinDivert at 0 relays).
     let final_cfg = state.snapshot_config();
-    let now_core_running =
-        state.snapshot_runtime().running || state.adapter.has_live_controller().await;
-    let now_tun_active = now_core_running && effective_tun_enabled(state, &final_cfg);
-    if !final_cfg.preaccel.enabled || enabled_relay_ids.is_empty() {
+    let final_rt = state.snapshot_runtime();
+    let now_core_running = final_rt.running || state.adapter.has_live_controller().await;
+    let now_tun_active = is_live_tun_active(state, &final_cfg, &final_rt, now_core_running);
+    if !final_cfg.preaccel.wants_standalone_windivert() || enabled_relay_ids.is_empty() {
         if state.global_preaccel.status().running
             || state.global_preaccel.status().mode == "suspended_for_tun"
         {
@@ -519,12 +548,14 @@ pub async fn apply_disk_config_hot_reload_internal(
     } else if !now_tun_active {
         if state.global_preaccel.status().running {
             sync_running_global_preaccel_if_active(state, &final_cfg).await;
-        } else if let Err(err) = start_global_preaccel_engine(state, &final_cfg).await {
-            state.log_app_event(
-                "warning",
-                "国内提速",
-                &format!("磁盘热重载后拉起独立底层国内提速失败：{err}"),
-            );
+        } else if can_auto_start_standalone_windivert(&final_cfg) {
+            if let Err(err) = start_global_preaccel_engine(state, &final_cfg).await {
+                state.log_app_event(
+                    "warning",
+                    "国内提速",
+                    &format!("磁盘热重载后拉起独立底层国内提速失败：{err}"),
+                );
+            }
         }
     }
 

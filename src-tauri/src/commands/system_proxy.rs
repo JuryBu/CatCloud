@@ -36,7 +36,7 @@ use crate::commands::state::UiAppConfigDto;
 #[cfg(target_os = "windows")]
 use crate::commands::tray_runtime::config_may_have_tun;
 #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
-use crate::commands::tray_runtime::effective_tun_enabled;
+use crate::commands::tray_runtime::is_live_tun_active;
 #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
 use crate::commands::tray_runtime::sync_tray_and_window_side_effects;
 
@@ -505,6 +505,15 @@ pub fn emergency_cleanup_on_exit_bounded(state: &AppState, max_budget: Duration)
 }
 
 
+/// Return `true` when background/automatic lifecycle hooks are allowed to launch the standalone
+/// WinDivert engine without silently spawning an orphan `local_socks5` core on unprivileged Windows.
+pub(in crate::commands) fn can_auto_start_standalone_windivert(cfg: &AppConfig) -> bool {
+    let windows_elevated_or_non_win =
+        !cfg!(target_os = "windows") || default_platform().capabilities().is_elevated;
+    cfg.preaccel.wants_standalone_windivert() && windows_elevated_or_non_win
+}
+
+
 /// Coordinate standalone global pre-acceleration whenever TUN virtual NIC takeover transitions
 /// between inactive and active:
 /// - `false -> true`: suspend a running standalone 443 tunnel because TUN already routes host
@@ -549,7 +558,7 @@ pub(in crate::commands) async fn coordinate_global_preaccel_on_tun_transition(
         {
             let _ = state.global_preaccel.stop().await;
         }
-    } else if !now_tun_active && cfg.preaccel.enabled {
+    } else if !now_tun_active && can_auto_start_standalone_windivert(cfg) {
         let has_relays = load_enabled_preaccel_relays(state).is_ok_and(|relays| !relays.is_empty());
         if has_relays && !state.global_preaccel.status().running {
             match start_global_preaccel_engine(state, cfg).await {
@@ -577,6 +586,12 @@ pub(in crate::commands) async fn coordinate_global_preaccel_on_tun_transition(
         if has_relays {
             maybe_spawn_auto_windivert_download(app, state, cfg);
         }
+    } else if !now_tun_active
+        && !cfg.preaccel.wants_standalone_windivert()
+        && (state.global_preaccel.status().running
+            || state.global_preaccel.status().mode == "suspended_for_tun")
+    {
+        let _ = state.global_preaccel.stop().await;
     }
 }
 
@@ -853,6 +868,13 @@ pub(in crate::commands) async fn start_global_preaccel_engine(
 
 
 pub(in crate::commands) async fn sync_running_global_preaccel_if_active(state: &AppState, cfg: &AppConfig) {
+    if !cfg.preaccel.wants_standalone_windivert() {
+        let st = state.global_preaccel.status();
+        if st.running || st.mode == "suspended_for_tun" {
+            let _ = state.global_preaccel.stop().await;
+        }
+        return;
+    }
     if !state.global_preaccel.status().running {
         return;
     }
@@ -951,11 +973,14 @@ pub(in crate::commands) fn maybe_spawn_auto_windivert_download(app: &AppHandle, 
                         let _cfg_guard = st.config_transition_lock.lock().await;
                         let latest_cfg = st.snapshot_config();
                         let latest_rt = st.snapshot_runtime();
-                        let tun_active = (latest_rt.running
-                            || st.adapter.has_live_controller().await)
-                            && effective_tun_enabled(&st, &latest_cfg);
+                        let tun_active = is_live_tun_active(
+                            &st,
+                            &latest_cfg,
+                            &latest_rt,
+                            latest_rt.running || st.adapter.has_live_controller().await,
+                        );
                         if !st.shutting_down.load(Ordering::SeqCst)
-                            && latest_cfg.preaccel.enabled
+                            && latest_cfg.preaccel.wants_standalone_windivert()
                             && !tun_active
                         {
                             let cur_global = st.snapshot_global_preaccel();

@@ -12,17 +12,38 @@ pub mod linux;
 
 pub use common::{
     DEFAULT_LINUX_PROXY_BYPASS, DEFAULT_MACOS_PROXY_BYPASS, DEFAULT_WINDOWS_PROXY_BYPASS,
-    LinuxDesktopHint, PortListenerOwner, classify_linux_desktop,
-    find_invalid_windows_proxy_override_entries, format_gsettings_bypass_list,
-    format_kde_no_proxy_for, format_kde_proxy_url, format_shell_env_snippet,
-    get_process_start_time_unix, is_macos_ignored_network_service, is_pkexec_user_cancelled,
-    list_listening_port_owners, macos_bypass_command_args, parse_getcap_has_net_admin,
-    parse_kde_proxy_endpoint, parse_macos_network_services, render_linux_desktop_entry,
-    render_linux_desktop_entry_with_env, render_macos_launch_agent_plist,
-    resolve_persistent_linux_exe_path, resolve_persistent_linux_exe_path_with_env,
-    sanitize_linux_bypass_list, sanitize_macos_bypass_list, sanitize_shell_host,
-    sanitize_windows_bypass_list,
+    LinuxDesktopHint, PortListenerOwner, ThirdPartyTunConflict, classify_linux_desktop,
+    classify_third_party_tun_adapter, find_invalid_windows_proxy_override_entries,
+    format_gsettings_bypass_list, format_kde_no_proxy_for, format_kde_proxy_url,
+    format_shell_env_snippet, get_process_start_time_unix, is_macos_ignored_network_service,
+    is_pkexec_user_cancelled, list_listening_port_owners, macos_bypass_command_args,
+    parse_getcap_has_net_admin, parse_kde_proxy_endpoint, parse_macos_network_services,
+    render_linux_desktop_entry, render_linux_desktop_entry_with_env,
+    render_macos_launch_agent_plist, resolve_persistent_linux_exe_path,
+    resolve_persistent_linux_exe_path_with_env, sanitize_linux_bypass_list,
+    sanitize_macos_bypass_list, sanitize_shell_host, sanitize_windows_bypass_list,
 };
+
+/// Detect whether another proxy client's active virtual NIC (TUN) is currently running on this
+/// host and would conflict with CatCloud's TUN mode.
+///
+/// Always excludes CatCloud's own device names (`own_device_names`) and non-proxy virtual/VPN
+/// adapters (Tailscale, WireGuard, VMware, Hyper-V, WSL, Docker, etc.) unless they directly
+/// occupy `target_inet4_cidr`. Returns `None` on non-Windows platforms.
+pub fn detect_active_third_party_tun(
+    own_device_names: &[&str],
+    target_inet4_cidr: Option<&str>,
+) -> Option<ThirdPartyTunConflict> {
+    #[cfg(target_os = "windows")]
+    {
+        crate::preaccel::detect_active_third_party_tun_windows(own_device_names, target_inet4_cidr)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (own_device_names, target_inet4_cidr);
+        None
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemProxySpec {

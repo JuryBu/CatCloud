@@ -733,6 +733,201 @@ pub fn render_macos_launch_agent_plist(exe_path: &Path, args: &[String]) -> Stri
     )
 }
 
+/// Detected active third-party proxy virtual NIC (TUN) that would conflict with CatCloud's TUN mode.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThirdPartyTunConflict {
+    pub adapter_name: String,
+    pub description: String,
+    pub reason: String,
+    pub ipv4_addrs: Vec<String>,
+}
+
+fn parse_ipv4_cidr_subnet(cidr: &str) -> Option<(u32, u32)> {
+    let (ip_str, prefix_str) = cidr.trim().split_once('/')?;
+    let ip: std::net::Ipv4Addr = ip_str.trim().parse().ok()?;
+    let prefix: u32 = prefix_str.trim().parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let mask = if prefix == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    Some((u32::from(ip) & mask, mask))
+}
+
+fn is_valid_non_apipa_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+}
+
+fn is_fake_ip_198_18_range(ip: std::net::Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)
+}
+
+/// Pure, cross-platform classifier deciding whether an active network adapter represents a
+/// conflicting third-party proxy TUN interface.
+///
+/// Strict anti-false-positive policy:
+/// - Never flags CatCloud's own adapter names (`own_device_names`).
+/// - Never flags non-proxy VPN / virtualization / loopback adapters (Tailscale, WireGuard,
+///   ZeroTier, VMware, VirtualBox, Hyper-V, WSL, Docker, Bluetooth, Sangfor, OpenVPN, WARP, etc.)
+///   UNLESS their unicast IPv4 directly collides with `target_inet4_cidr`.
+/// - Flags an operational (`is_up == true`) adapter only when:
+///   1. Its IPv4 directly falls inside `target_inet4_cidr` (hard address collision); OR
+///   2. Its name/description matches a known third-party proxy TUN keyword (`Meta Tunnel`,
+///      `Mihomo`, `Clash`, `sing-tun`, `FlClash`, `v2rayN`, `NekoBox`, etc.) AND it holds a valid
+///      non-APIPA IPv4; OR
+///   3. Its name/description mentions `wintun` AND it holds either a `198.18.0.0/15` address OR an
+///      active `0.0.0.0/0` IPv4 default route.
+pub fn classify_third_party_tun_adapter(
+    friendly_name: &str,
+    description: &str,
+    is_up: bool,
+    ipv4_addrs: &[std::net::Ipv4Addr],
+    has_default_ipv4_route: bool,
+    own_device_names: &[&str],
+    target_inet4_cidr: Option<&str>,
+) -> Option<ThirdPartyTunConflict> {
+    if !is_up {
+        return None;
+    }
+    let trimmed_name = friendly_name.trim();
+    let trimmed_desc = description.trim();
+    if trimmed_name.is_empty() && trimmed_desc.is_empty() {
+        return None;
+    }
+
+    for own in own_device_names {
+        let own_trim = own.trim();
+        if !own_trim.is_empty() && trimmed_name.eq_ignore_ascii_case(own_trim) {
+            return None;
+        }
+    }
+
+    let combined_lower = format!("{} {}", trimmed_name, trimmed_desc).to_ascii_lowercase();
+    let addr_strings: Vec<String> = ipv4_addrs.iter().map(ToString::to_string).collect();
+
+    // Rule 1: Direct subnet collision against our target `tun.inet4-address` CIDR.
+    if let Some((target_net, target_mask)) = target_inet4_cidr.and_then(parse_ipv4_cidr_subnet) {
+        if ipv4_addrs
+            .iter()
+            .any(|ip| (u32::from(*ip) & target_mask) == target_net)
+        {
+            return Some(ThirdPartyTunConflict {
+                adapter_name: if trimmed_name.is_empty() {
+                    trimmed_desc.to_string()
+                } else {
+                    trimmed_name.to_string()
+                },
+                description: trimmed_desc.to_string(),
+                reason: format!(
+                    "目标虚拟网卡网段（{}）已被现有网卡占用",
+                    target_inet4_cidr.unwrap_or("198.19.0.1/30").trim()
+                ),
+                ipv4_addrs: addr_strings,
+            });
+        }
+    }
+
+    // Rule 2: Exclude common non-proxy virtual/VPN/enterprise adapters before heuristic checks.
+    const NON_PROXY_VIRTUAL_KEYWORDS: &[&str] = &[
+        "tailscale",
+        "wireguard",
+        "zerotier",
+        "vmware",
+        "virtualbox",
+        "hyper-v",
+        "vethernet",
+        "wsl",
+        "docker",
+        "bluetooth",
+        "loopback",
+        "npcap",
+        "sangfor",
+        "easyconnect",
+        "cisco anyconnect",
+        "fortinet",
+        "openvpn",
+        "tap-windows",
+        "nordlynx",
+        "cloudflarewarp",
+        "warp",
+        "radmin",
+        "hamachi",
+    ];
+    if NON_PROXY_VIRTUAL_KEYWORDS
+        .iter()
+        .any(|kw| combined_lower.contains(kw))
+    {
+        return None;
+    }
+
+    // Rule 3: Explicit third-party proxy TUN naming with valid non-APIPA IPv4.
+    const PROXY_TUN_KEYWORDS: &[&str] = &[
+        "meta tunnel",
+        "mihomo",
+        "clash",
+        "sing-tun",
+        "singbox",
+        "flclash",
+        "v2rayn",
+        "nekobox",
+        "nekoray",
+        "verge",
+        "hiddify",
+        "karing",
+        "shadowrocket",
+        "surge",
+        "tagtunnel",
+    ];
+    let has_valid_ipv4 = ipv4_addrs.iter().copied().any(is_valid_non_apipa_ipv4);
+    if has_valid_ipv4
+        && PROXY_TUN_KEYWORDS
+            .iter()
+            .any(|kw| combined_lower.contains(kw))
+    {
+        return Some(ThirdPartyTunConflict {
+            adapter_name: if trimmed_name.is_empty() {
+                trimmed_desc.to_string()
+            } else {
+                trimmed_name.to_string()
+            },
+            description: trimmed_desc.to_string(),
+            reason: "检测到其他代理软件的虚拟网卡（TUN）正在运行".to_string(),
+            ipv4_addrs: addr_strings,
+        });
+    }
+
+    // Rule 4: Generic Wintun adapter ONLY when occupying Fake-IP 198.18.0.0/15 or holding 0.0.0.0/0.
+    if combined_lower.contains("wintun") {
+        let holds_fake_ip = ipv4_addrs.iter().copied().any(is_fake_ip_198_18_range);
+        if holds_fake_ip || (has_default_ipv4_route && has_valid_ipv4) {
+            return Some(ThirdPartyTunConflict {
+                adapter_name: if trimmed_name.is_empty() {
+                    trimmed_desc.to_string()
+                } else {
+                    trimmed_name.to_string()
+                },
+                description: trimmed_desc.to_string(),
+                reason: if holds_fake_ip {
+                    "检测到第三方 Wintun 虚拟网卡正在占用 198.18.0.0/15 代理网段".to_string()
+                } else {
+                    "检测到第三方 Wintun 虚拟网卡正在接管系统默认路由".to_string()
+                },
+                ipv4_addrs: addr_strings,
+            });
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1067,6 +1262,108 @@ Wi-Fi
         assert_eq!(
             parse_macos_network_services(only_bt),
             vec!["Bluetooth PAN".to_string()]
+        );
+    }
+
+    #[test]
+    fn third_party_tun_classifier_detects_proxy_tun_and_ignores_non_proxy_and_own_adapters() {
+        use std::net::Ipv4Addr;
+
+        let own = ["CatCloud"];
+        let target = Some("198.19.0.1/30");
+
+        // 1. Own CatCloud adapter is always ignored even on target CIDR.
+        assert!(
+            classify_third_party_tun_adapter(
+                "CatCloud",
+                "Wintun Userspace Tunnel",
+                true,
+                &[Ipv4Addr::new(198, 19, 0, 1)],
+                true,
+                &own,
+                target,
+            )
+            .is_none()
+        );
+
+        // 2. Third-party TAG / Clash Meta Tunnel with 198.18.0.1 is flagged.
+        let meta = classify_third_party_tun_adapter(
+            "Meta",
+            "Meta Tunnel",
+            true,
+            &[Ipv4Addr::new(198, 18, 0, 1)],
+            true,
+            &own,
+            target,
+        );
+        assert!(meta.is_some());
+        assert_eq!(meta.unwrap().adapter_name, "Meta");
+
+        // 3. Tailscale / WireGuard / VMware / Hyper-V / WSL using Wintun are NOT falsely flagged
+        //    when not colliding with our target CIDR.
+        for (name, desc, ip) in [
+            ("Tailscale", "Tailscale Tunnel (Wintun)", Ipv4Addr::new(100, 64, 1, 2)),
+            ("wg0", "WireGuard Tunnel Wintun", Ipv4Addr::new(10, 8, 0, 2)),
+            ("VMware Network Adapter VMnet8", "VMware Virtual Ethernet", Ipv4Addr::new(192, 168, 200, 1)),
+            ("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", Ipv4Addr::new(172, 24, 16, 1)),
+        ] {
+            assert!(
+                classify_third_party_tun_adapter(name, desc, true, &[ip], false, &own, target)
+                    .is_none(),
+                "must not false-positive on non-proxy adapter `{name}`"
+            );
+        }
+
+        // 4. Direct subnet collision on target `198.19.0.1/30` is always caught.
+        let collide = classify_third_party_tun_adapter(
+            "OtherAdapter",
+            "Custom Virtual NIC",
+            true,
+            &[Ipv4Addr::new(198, 19, 0, 2)],
+            false,
+            &own,
+            target,
+        );
+        assert!(collide.is_some());
+
+        // 5. Generic Wintun without 198.18/15 and without default route is NOT flagged;
+        //    with 198.18.0.1 or default route IS flagged.
+        assert!(
+            classify_third_party_tun_adapter(
+                "CustomTun",
+                "Wintun Userspace Tunnel",
+                true,
+                &[Ipv4Addr::new(10, 0, 99, 1)],
+                false,
+                &own,
+                target,
+            )
+            .is_none()
+        );
+        assert!(
+            classify_third_party_tun_adapter(
+                "CustomTun",
+                "Wintun Userspace Tunnel",
+                true,
+                &[Ipv4Addr::new(10, 0, 99, 1)],
+                true,
+                &own,
+                target,
+            )
+            .is_some()
+        );
+        // 6. Disconnected adapter is ignored.
+        assert!(
+            classify_third_party_tun_adapter(
+                "Meta",
+                "Meta Tunnel",
+                false,
+                &[Ipv4Addr::new(198, 18, 0, 1)],
+                true,
+                &own,
+                target,
+            )
+            .is_none()
         );
     }
 }

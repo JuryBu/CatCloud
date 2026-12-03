@@ -594,8 +594,16 @@ pub(super) fn select_preaccel_speed_reference_node(
         }
     };
 
+    let is_domestic_entry = |n: &ProxyNode| -> bool {
+        n.entry_is_cn == Some(true) && n.preaccel_override != Some(true)
+    };
+
     if let Some(home) = homepage_node {
-        if home.enabled && !home.is_udp_only_transport() && !is_ipv6_incompatible(home) {
+        if home.enabled
+            && !home.is_udp_only_transport()
+            && !is_ipv6_incompatible(home)
+            && !is_domestic_entry(home)
+        {
             return Ok((Some(home.clone()), None));
         }
     }
@@ -635,7 +643,10 @@ pub(super) fn select_preaccel_speed_reference_node(
 
     let picked = tcp_enabled
         .iter()
-        .find(|n| !n.is_443_native && !is_info_placeholder_node(n))
+        .find(|n| !is_domestic_entry(n) && !n.is_443_native && !is_info_placeholder_node(n))
+        .or_else(|| tcp_enabled.iter().find(|n| !is_domestic_entry(n) && !is_info_placeholder_node(n)))
+        .or_else(|| tcp_enabled.iter().find(|n| !is_domestic_entry(n)))
+        .or_else(|| tcp_enabled.iter().find(|n| !n.is_443_native && !is_info_placeholder_node(n)))
         .or_else(|| tcp_enabled.iter().find(|n| !n.is_443_native))
         .or_else(|| tcp_enabled.iter().find(|n| !is_info_placeholder_node(n)))
         .or_else(|| tcp_enabled.first())
@@ -651,6 +662,10 @@ pub(super) fn select_preaccel_speed_reference_node(
                 )),
                 Some(home) if is_ipv6_incompatible(home) => Some(format!(
                     "homepage node `{}` is IPv6-only while domestic relay does not support IPv6; auto-selected `{}` as reference node",
+                    home.name, node.name
+                )),
+                Some(home) if is_domestic_entry(home) => Some(format!(
+                    "homepage node `{}` uses a domestic/direct-optimized entrance; auto-selected `{}` as reference node",
                     home.name, node.name
                 )),
                 Some(home) if !home.enabled => Some(format!(
@@ -1466,10 +1481,12 @@ pub(super) async fn build_global_preaccel_status_payload(paths: &AppPaths) -> Re
         "core_running": core_running,
         "live_tun_enabled": live_tun_enabled,
         "global_bypass_enabled": cfg.preaccel.global_bypass_enabled,
+        "standalone_windivert_enabled": cfg.preaccel.standalone_windivert_enabled,
         "global_scope": cfg.preaccel.global_scope,
         "dispatch_strategy": cfg.preaccel.dispatch_strategy,
         "lb_strategy": cfg.preaccel.lb_strategy,
         "global_target_processes": cfg.preaccel.global_target_processes,
+        "global_excluded_processes": cfg.preaccel.global_excluded_processes,
         "windivert_dir": cfg.preaccel.windivert_dir.as_deref().map(redact_path_for_display),
         "windivert_available": windivert_available,
         "windivert_dll": wd_files.as_ref().map(|(dll, _)| redact_path_for_display(&dll.to_string_lossy())),
@@ -1488,12 +1505,14 @@ pub(super) async fn build_global_preaccel_status_payload(paths: &AppPaths) -> Re
     sanitize_json_value(&mut out);
 
     let human = format!(
-        "Global Pre-Accel: enabled={} | carrier={} | standalone_running={} | suspended_for_tun={} | scope={} | dispatch={} | relays={} | windivert_ready={} | elevated={} | recommended_mode={}",
+        "Global Pre-Accel: enabled={} | standalone_windivert={} | carrier={} | standalone_running={} | suspended_for_tun={} | scope={} | excluded={} | dispatch={} | relays={} | windivert_ready={} | elevated={} | recommended_mode={}",
         cfg.preaccel.global_bypass_enabled,
+        cfg.preaccel.standalone_windivert_enabled,
         effective_carrier,
         standalone_tunnel_running,
         standalone_tunnel_suspended_for_tun,
         cfg.preaccel.global_scope.as_str(),
+        cfg.preaccel.global_excluded_processes.len(),
         cfg.preaccel.dispatch_strategy.as_str(),
         enabled_relays.len(),
         windivert_available,

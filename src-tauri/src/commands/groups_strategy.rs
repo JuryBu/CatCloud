@@ -20,6 +20,8 @@ use crate::commands::state::AppState;
 use crate::commands::state::CoreRuntimeInfoDto;
 use crate::commands::state::EVENT_STRATEGY_SWITCH;
 use crate::commands::state::SwitchResultDto;
+use crate::commands::strategy_rank::is_explicitly_google_or_gemini_restricted;
+use crate::commands::strategy_rank::is_softly_google_or_gemini_restricted;
 use crate::commands::strategy_rank::is_valid_group_member;
 use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime;
 use crate::commands::strategy_rank::sanitize_group_active_node_with_runtime;
@@ -215,25 +217,52 @@ pub async fn switch_next_best_internal(
         Instant::now(),
     ) {
         Ok(report) => {
-            if !report.healthy_candidates.is_empty() {
+            let pick_ordered = |ids: Vec<String>| -> Vec<String> {
+                let mut out = Vec::new();
+                for prefer_clean in [true, false] {
+                    for id in &ids {
+                        if is_explicitly_google_or_gemini_restricted(&group, snaps.get(id)) {
+                            continue;
+                        }
+                        if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(id)) {
+                            continue;
+                        }
+                        if !out.contains(id) {
+                            out.push(id.clone());
+                        }
+                    }
+                }
+                out
+            };
+            let healthy = pick_ordered(
                 report
                     .healthy_candidates
                     .iter()
                     .map(|c| c.node_id.clone())
-                    .collect()
-            } else if !report.gate_passed.is_empty() {
-                report
-                    .gate_passed
-                    .iter()
-                    .map(|c| c.node_id.clone())
-                    .collect()
+                    .collect(),
+            );
+            if !healthy.is_empty() {
+                healthy
             } else {
-                report
-                    .gate_rejected
-                    .iter()
-                    .filter(|c| c.ok)
-                    .map(|c| c.node_id.clone())
-                    .collect()
+                let passed = pick_ordered(
+                    report
+                        .gate_passed
+                        .iter()
+                        .map(|c| c.node_id.clone())
+                        .collect(),
+                );
+                if !passed.is_empty() {
+                    passed
+                } else {
+                    pick_ordered(
+                        report
+                            .gate_rejected
+                            .iter()
+                            .filter(|c| c.ok)
+                            .map(|c| c.node_id.clone())
+                            .collect(),
+                    )
+                }
             }
         }
         Err(_) => Vec::new(),
@@ -244,17 +273,36 @@ pub async fn switch_next_best_internal(
             .iter()
             .filter_map(|id| nodes.iter().find(|n| &n.id == id && n.enabled))
             .collect()
-    } else if group.member_node_ids.is_empty() {
-        nodes.iter().filter(|n| n.enabled).collect()
     } else {
-        nodes
-            .iter()
-            .filter(|n| n.enabled && group.member_node_ids.contains(&n.id))
-            .collect()
+        let base_pool: Vec<&ProxyNode> = if group.member_node_ids.is_empty() {
+            nodes.iter().filter(|n| n.enabled).collect()
+        } else {
+            nodes
+                .iter()
+                .filter(|n| n.enabled && group.member_node_ids.contains(&n.id))
+                .collect()
+        };
+        let mut out: Vec<&ProxyNode> = Vec::with_capacity(base_pool.len());
+        for prefer_clean in [true, false] {
+            for n in &base_pool {
+                if is_explicitly_google_or_gemini_restricted(&group, snaps.get(&n.id)) {
+                    continue;
+                }
+                if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(&n.id)) {
+                    continue;
+                }
+                if !out.iter().any(|existing| existing.id == n.id) {
+                    out.push(*n);
+                }
+            }
+        }
+        out
     };
 
     if ordered_candidates.is_empty() {
-        return Err("该分组下暂无已启用的候选节点".to_string());
+        return Err(
+            "该分组下暂无符合 Google/Gemini 纯净度要求的可用候选节点".to_string(),
+        );
     }
 
     let next = match prev_id
@@ -909,6 +957,7 @@ pub async fn reconcile_group_best_node_internal(
         }
     }
 
+    state.record_group_auto_switch(group_id);
     state.log_app_event(
         "info",
         "策略择优",

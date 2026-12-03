@@ -99,8 +99,10 @@ export interface PreAccelConfig {
   active_relay_id?: string | null;
   campus_portal_guard?: boolean;
   global_bypass_enabled?: boolean;
+  standalone_windivert_enabled?: boolean;
   global_scope?: GlobalPreAccelScope;
   global_target_processes?: string[];
+  global_excluded_processes?: string[];
   windivert_dir?: string | null;
   dispatch_strategy?: PreAccelDispatchStrategy;
   lb_strategy?: PreAccelLbStrategy;
@@ -555,6 +557,8 @@ export interface CoreRuntimeInfo {
   tun_configured?: boolean;
   tun_needs_elevation?: boolean;
   power_on_tun_degraded?: boolean;
+  tun_fallback_reason?: string | null;
+  third_party_tun_conflict?: string | null;
   tun_admin_ready: boolean;
   tun_privilege_source?: TunPrivilegeSource;
   tun_service_status?: TunServiceStatusKind;

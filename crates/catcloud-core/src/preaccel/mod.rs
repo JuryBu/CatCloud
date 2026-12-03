@@ -33,8 +33,11 @@ pub use global_tunnel::{
     NAT_CLOSING_GRACE, NAT_IDLE_TIMEOUT, NatEntry, NatKey, NatTable, SELF_TEST_DETECTED_BY,
     STANDALONE_TUNNEL_GOGC, STANDALONE_TUNNEL_GOMEMLIMIT, StandalonePreAccelTunnel,
     WINDIVERT_DOWNLOAD_URL, WINDIVERT_ZIP_SHA256, WinDivertAddress, WinDivertPaths,
-    build_security_guidance, build_self_test_probe_urls, build_windivert_filter, clamp_tcp_syn_mss,
-    classify_security_products_from_process_names, collect_enabled_relay_ipv4s,
+    MAX_RELAY_FAIL_BYPASS_ENTRIES, RELAY_BYPASS_TTL, RELAY_FAIL_THRESHOLD, RELAY_FAIL_WINDOW,
+    RelayFailBypassCache, build_security_guidance, build_self_test_probe_urls,
+    build_windivert_filter, clamp_tcp_syn_mss, classify_intercept_process,
+    classify_intercept_process_with_exclusions, classify_security_products_from_process_names,
+    collect_enabled_relay_ipv4s,
     compile_standalone_preaccel_yaml, compile_standalone_preaccel_yaml_with_interface,
     detect_host_security_products, download_and_install_windivert,
     global_preaccel_runtime_meta_path, is_physical_nic_descriptor, locate_windivert_files,
@@ -44,6 +47,8 @@ pub use global_tunnel::{
     rewrite_ipv4_tcp_to_loopback, should_intercept_process, socks5_noauth_connect_ipv4,
     verify_and_extract_windivert_zip, write_global_preaccel_runtime_meta,
 };
+#[cfg(target_os = "windows")]
+pub(crate) use windivert_win::detect_active_third_party_tun_windows;
 pub use schema::{
     EXPIRY_SOON_THRESHOLD_DAYS, MMRELAY_URI_PREFIX, PREACCEL_LB_GROUP_NAME, PhysicalRelaySelection,
     RelayExpiryStatus, RelayProtocol, RelayValidationCode, RelayValidationIssue,

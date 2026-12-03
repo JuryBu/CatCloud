@@ -38,7 +38,7 @@ use tauri::AppHandle;
 use tauri::State;
 use crate::app_log;
 
-use crate::commands::core_lifecycle::stop_core_internal;
+use crate::commands::core_lifecycle::stop_core_for_rollback_internal;
 use crate::commands::core_lifecycle::trigger_reload_if_running;
 use crate::commands::groups_strategy::ensure_default_group_if_empty;
 use crate::commands::preaccel::spawn_refresh_443_entry_geo;
@@ -305,7 +305,7 @@ pub async fn delete_subscription(
 
         if !has_remaining_enabled {
             if core_running {
-                if let Err(err) = stop_core_internal(&app, &state).await {
+                if let Err(err) = stop_core_for_rollback_internal(&app, &state, true).await {
                     state.log_app_event(
                         "warning",
                         "订阅",

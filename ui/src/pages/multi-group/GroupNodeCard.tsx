@@ -335,7 +335,8 @@ export const GroupNodeCard = memo(function GroupNodeCard({
               className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium transition-opacity hover:opacity-80 disabled:opacity-50 ${
                 preaccelDisp.kind === "active_relayed"
                   ? "bg-[var(--green-soft)] text-[var(--green)]"
-                  : preaccelDisp.kind === "skipped_443_native"
+                  : preaccelDisp.kind === "skipped_443_native" ||
+                      preaccelDisp.kind === "skipped_domestic_entry"
                     ? "bg-[var(--accent-soft)] text-[var(--accent)]"
                     : "bg-[var(--bg-elevated)] text-[var(--muted)]"
               }`}
@@ -352,7 +353,8 @@ export const GroupNodeCard = memo(function GroupNodeCard({
                   ? "bg-[var(--green-soft)] text-[var(--green)]"
                   : preaccelDisp.kind === "skipped_udp_only"
                     ? "bg-[var(--amber-soft)] text-[var(--amber)]"
-                    : preaccelDisp.kind === "skipped_443_native"
+                    : preaccelDisp.kind === "skipped_443_native" ||
+                        preaccelDisp.kind === "skipped_domestic_entry"
                       ? "bg-[var(--accent-soft)] text-[var(--accent)]"
                       : "bg-[var(--bg-elevated)] text-[var(--muted)]"
               }`}

@@ -960,11 +960,30 @@ pub(in crate::commands) fn select_comparison_overseas_node(
         .filter(|n| n.enabled && !n.is_udp_only_transport() && !is_ipv6_incompatible(n))
         .collect();
 
+    let preferred_non443_overseas: Vec<&ProxyNode> = tcp_enabled
+        .iter()
+        .copied()
+        .filter(|n| {
+            !n.is_443_native
+                && n.entry_is_cn != Some(true)
+                && !is_info_placeholder_node(n)
+                && !is_obscure_high_multiplier_node(n)
+        })
+        .collect();
     let preferred_non443: Vec<&ProxyNode> = tcp_enabled
         .iter()
         .copied()
         .filter(|n| {
             !n.is_443_native
+                && !is_info_placeholder_node(n)
+                && !is_obscure_high_multiplier_node(n)
+        })
+        .collect();
+    let preferred_any_tcp_overseas: Vec<&ProxyNode> = tcp_enabled
+        .iter()
+        .copied()
+        .filter(|n| {
+            n.entry_is_cn != Some(true)
                 && !is_info_placeholder_node(n)
                 && !is_obscure_high_multiplier_node(n)
         })
@@ -975,8 +994,15 @@ pub(in crate::commands) fn select_comparison_overseas_node(
         .filter(|n| !is_info_placeholder_node(n) && !is_obscure_high_multiplier_node(n))
         .collect();
 
-    let picked = pick_smart_from_refs(&preferred_non443)
+    let picked = pick_smart_from_refs(&preferred_non443_overseas)
+        .or_else(|| pick_smart_from_refs(&preferred_any_tcp_overseas))
+        .or_else(|| pick_smart_from_refs(&preferred_non443))
         .or_else(|| pick_smart_from_refs(&preferred_any_tcp))
+        .or_else(|| {
+            tcp_enabled.iter().copied().find(|n| {
+                !n.is_443_native && n.entry_is_cn != Some(true) && !is_info_placeholder_node(n)
+            })
+        })
         .or_else(|| {
             tcp_enabled
                 .iter()

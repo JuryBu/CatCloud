@@ -200,6 +200,9 @@ export function TitleBar() {
   const globalVerifyMessage = useAppSelector((s) => s.globalPreAccel.verify_message);
 
   const preAccelEnabledConfig = useAppSelector((s) => s.config.preaccel.enabled);
+  const standaloneWinDivertEnabled = useAppSelector(
+    (s) => s.config.preaccel.standalone_windivert_enabled !== false
+  );
   const hasEnabledRelay = useAppSelector((s) =>
     s.preAccelRelays.some((r) => r.enabled)
   );
@@ -367,7 +370,8 @@ export function TitleBar() {
     globalPreAccelFields,
     preAccelEnabledConfig,
     hasEnabledRelay,
-    uiLang
+    uiLang,
+    standaloneWinDivertEnabled
   );
 
   const badge = resolveModeBadge(

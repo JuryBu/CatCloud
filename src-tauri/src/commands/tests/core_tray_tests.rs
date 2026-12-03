@@ -2321,3 +2321,65 @@ fn format_mihomo_error_preserves_helper_service_context_and_codes() {
         "standard `-t` preflight formatting must remain intact, got: {preflight_fmt}"
     );
 }
+
+#[test]
+fn v027_tun_fallback_and_conflict_formatting_and_live_tun_check() {
+    let conflict = catcloud_core::platform::ThirdPartyTunConflict {
+        adapter_name: "Meta Tunnel".to_string(),
+        description: "Wintun Userspace Tunnel".to_string(),
+        ipv4_addrs: vec!["198.18.0.1/30".to_string()],
+        reason: "known third-party proxy TUN adapter".to_string(),
+    };
+    let conflict_msg = format_third_party_tun_conflict_message(&conflict);
+    assert!(conflict_msg.contains("Meta Tunnel"));
+    assert!(conflict_msg.contains("198.18.0.1/30"));
+
+    let already_exists_msg = format_tun_activation_failure_reason(Some(
+        "Start TUN listening error: configure tun interface: set ipv4 address: The object already exists.",
+    ));
+    assert!(already_exists_msg.contains("冲突") && already_exists_msg.contains("The object already exists"));
+
+    let denied_msg = format_tun_activation_failure_reason(Some(
+        "Start TUN listening error: Access is denied.",
+    ));
+    assert!(denied_msg.contains("权限不足"));
+
+    let fallback_msg = format_tun_activation_failure_reason(None);
+    assert!(fallback_msg.contains("虚拟网卡（TUN）未能成功激活"));
+
+    // Verify `is_live_tun_active` never reports true when live core reports `tun_active_in_core == false`.
+    let tmp = std::env::temp_dir().join(format!(
+        "catcloud_v027_live_tun_check_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let paths = AppPaths::from_data_dir(tmp.clone(), false).expect("temp paths");
+    let mut cfg = AppConfig::default();
+    cfg.tun.enabled = true;
+    cfg.system_proxy.enabled = true;
+    let state = AppState::new(
+        paths,
+        cfg.clone(),
+        Storage::open_in_memory().expect("mem db"),
+        Arc::new(JobGuard::new().expect("job guard")),
+    );
+    let mut rt = catcloud_core::core_adapter::CoreRuntimeStatus::default();
+    rt.running = true;
+    rt.tun_active_in_core = false;
+    assert!(
+        !is_live_tun_active(&state, &cfg, &rt, true),
+        "must not claim TUN active when live core reports tun_active_in_core == false"
+    );
+    // Also verify `tun_fallback_reason` surfaces on DTO and `dto.tun_enabled` is false even
+    // when the process runs elevated/non-service while `tun_active_in_core == false`.
+    state.update_cached_runtime(rt);
+    state.set_tun_fallback_reason(Some(already_exists_msg.clone()));
+    state.set_third_party_tun_conflict(Some(conflict_msg.clone()));
+    let dto = build_runtime_info_dto(&state).expect("build dto");
+    assert!(
+        !dto.tun_enabled,
+        "running core with tun_active_in_core == false must never report false-green dto.tun_enabled"
+    );
+    assert_eq!(dto.tun_fallback_reason.as_deref(), Some(already_exists_msg.as_str()));
+    assert_eq!(dto.third_party_tun_conflict.as_deref(), Some(conflict_msg.as_str()));
+    let _ = std::fs::remove_dir_all(&tmp);
+}

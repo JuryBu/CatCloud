@@ -4,15 +4,19 @@ use crate::error::{CatError, CatResult};
 use crate::models::GlobalPreAccelScope;
 use crate::platform::windows::WindowsPlatform;
 use crate::platform::{PlatformAdapter as _, SystemProxySpec};
+#[cfg(test)]
+use crate::preaccel::global_tunnel::classify_intercept_process;
 use crate::preaccel::global_tunnel::{
     ExcludedPidTracker, GlobalPreAccelMetrics, Ipv4TcpMeta, MAX_NAT_ENTRIES, NAT_IDLE_TIMEOUT,
-    NatEntry, NatPacketView, NatTable, SELF_TEST_DETECTED_BY, WinDivertAddress,
-    build_security_guidance, build_windivert_filter_with_options, clamp_tcp_syn_mss,
-    classify_intercept_process, classify_security_products_from_process_names,
-    forward_redirected_stream, is_domestic_ipv4, is_non_proxy_communication_process,
-    is_open_source_proxy_core_name, is_physical_nic_descriptor, is_system_or_self_excluded_process,
-    normalize_process_basename, parse_ipv4_tcp_packet, rewrite_ipv4_tcp_from_loopback,
-    rewrite_ipv4_tcp_to_loopback, should_intercept_port_443, validate_self_test_http_status,
+    NatEntry, NatPacketView, NatTable, RelayFailBypassCache, SELF_TEST_DETECTED_BY,
+    WinDivertAddress, build_security_guidance, build_windivert_filter_with_options,
+    clamp_tcp_syn_mss, classify_intercept_process_with_exclusions,
+    classify_security_products_from_process_names, forward_redirected_stream_with_fail_cache,
+    is_domestic_ipv4,
+    is_non_proxy_communication_process, is_open_source_proxy_core_name, is_physical_nic_descriptor,
+    is_system_or_self_excluded_process, normalize_process_basename, parse_ipv4_tcp_packet,
+    rewrite_ipv4_tcp_from_loopback, rewrite_ipv4_tcp_to_loopback, should_intercept_port_443,
+    validate_self_test_http_status,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CString, OsStr, c_void};
@@ -406,6 +410,7 @@ pub struct WinDivertEngineConfig {
     pub skip_443_native: bool,
     pub scope: GlobalPreAccelScope,
     pub target_processes: Vec<String>,
+    pub excluded_processes: Vec<String>,
     pub excluded_pids: HashSet<u32>,
     pub tunnel_pid: Option<u32>,
     pub main_core_pid: Option<u32>,
@@ -659,6 +664,12 @@ impl WinDivertEngine {
                 .map(|p| normalize_process_basename(p))
                 .filter(|p| !p.is_empty())
                 .collect();
+            let excluded_processes_lower: HashSet<String> = cfg
+                .excluded_processes
+                .iter()
+                .map(|p| normalize_process_basename(p))
+                .filter(|p| !p.is_empty())
+                .collect();
 
             let excluded_pid_tracker = Arc::new(ExcludedPidTracker::new(
                 std::process::id(),
@@ -772,6 +783,7 @@ impl WinDivertEngine {
             }
 
             let nat_table = Arc::new(NatTable::new(MAX_NAT_ENTRIES, NAT_IDLE_TIMEOUT));
+            let relay_fail_cache = Arc::new(RelayFailBypassCache::new());
             let stop_flag = Arc::new(AtomicBool::new(false));
             let (shutdown_tx, mut accept_shutdown_rx) = watch::channel(false);
             let self_test_src_port = Arc::new(AtomicU16::new(0));
@@ -782,6 +794,7 @@ impl WinDivertEngine {
             // Spawn Tokio accept loop forwarding NAT-verified loopback flows to the standalone 443
             // SOCKS5 tunnel, capped at `MAX_CONCURRENT_REDIRECT_CONNS` concurrent forwarder tasks.
             let nat_for_accept = Arc::clone(&nat_table);
+            let fail_cache_for_accept = Arc::clone(&relay_fail_cache);
             let metrics_for_accept = Arc::clone(&cfg.metrics);
             let self_test_accepted_for_accept = Arc::clone(&self_test_accepted);
             let socks_port = cfg.socks_port;
@@ -805,12 +818,13 @@ impl WinDivertEngine {
                                         continue;
                                     };
                                     let nat_ref = Arc::clone(&nat_for_accept);
+                                    let fail_cache_ref = Arc::clone(&fail_cache_for_accept);
                                     let metrics_ref = Arc::clone(&metrics_for_accept);
                                     let self_test_acc_ref = Arc::clone(&self_test_accepted_for_accept);
                                     let conn_shutdown = accept_shutdown_rx.clone();
                                     tokio::spawn(async move {
                                         let _permit = permit;
-                                        forward_redirected_stream(
+                                        forward_redirected_stream_with_fail_cache(
                                             stream,
                                             peer_addr,
                                             socks_port,
@@ -818,6 +832,7 @@ impl WinDivertEngine {
                                             metrics_ref,
                                             conn_shutdown,
                                             Some(self_test_acc_ref),
+                                            Some(fail_cache_ref),
                                         ).await;
                                     });
                                 }
@@ -882,10 +897,12 @@ impl WinDivertEngine {
                 handle: SendHandle(raw_handle),
                 stop_flag: Arc::clone(&stop_flag),
                 nat_table,
+                relay_fail_cache,
                 redirect_port,
                 skip_443_native: cfg.skip_443_native,
                 scope: cfg.scope,
                 target_processes_lower,
+                excluded_processes_lower,
                 excluded_pids: excluded_pid_tracker.shared_set(),
                 detected_proxy_pids,
                 physical_ifs: Arc::clone(&physical_ifs),
@@ -1155,10 +1172,12 @@ struct PacketWorkerContext {
     handle: SendHandle,
     stop_flag: Arc<AtomicBool>,
     nat_table: Arc<NatTable>,
+    relay_fail_cache: Arc<RelayFailBypassCache>,
     redirect_port: u16,
     skip_443_native: bool,
     scope: GlobalPreAccelScope,
     target_processes_lower: HashSet<String>,
+    excluded_processes_lower: HashSet<String>,
     excluded_pids: Arc<RwLock<HashSet<u32>>>,
     detected_proxy_pids: Arc<RwLock<HashMap<u32, &'static str>>>,
     physical_ifs: Arc<RwLock<HashSet<u32>>>,
@@ -1427,6 +1446,23 @@ fn run_packet_worker(ctx: PacketWorkerContext) {
             continue;
         }
 
+        // Fast lock-free circuit breaker: bypass `(dst_ip, dst_port)` endpoints that repeatedly
+        // failed upstream SOCKS5 dial through the domestic relay (e.g. third-party proxy domestic
+        // or broadcast-routed entrances rejecting cloud-hosted relays).
+        if ctx
+            .relay_fail_cache
+            .is_bypassed(meta.dst_ip, meta.dst_port, now)
+        {
+            let _ = ctx.nat_table.remove_active_if_matching(
+                &nat_key,
+                meta.src_ip,
+                meta.dst_ip,
+                meta.dst_port,
+            );
+            reinject_raw(&ctx.lib, ctx.handle.0, &pkt_buf[..pkt_len], &addr);
+            continue;
+        }
+
         // Guard against ephemeral port collisions (distinct source IPs on active entries, or any
         // different 4-tuple reusing a port whose prior entry is still inside the closing grace window).
         if ctx
@@ -1474,11 +1510,12 @@ fn run_packet_worker(ctx: PacketWorkerContext) {
                         .detected_proxy_pids
                         .read()
                         .unwrap_or_else(|e| e.into_inner());
-                    classify_intercept_process(
+                    classify_intercept_process_with_exclusions(
                         pid,
                         proc_name.as_deref(),
                         ctx.scope,
                         &ctx.target_processes_lower,
+                        &ctx.excluded_processes_lower,
                         &excluded_guard,
                         &detected_guard,
                     )
@@ -2417,6 +2454,84 @@ fn query_default_ipv4_route_metrics() -> HashMap<u32, u32> {
     metrics
 }
 
+/// Query all IPv4 interface indices that currently hold a TUN-style full-traffic takeover route:
+/// either default route `0.0.0.0/0` (including on-link `dwForwardNextHop == 0` routes created by
+/// Wintun/TUN) or a `/1` split-default pair (low half + high half) on the same interface.
+fn query_ipv4_tun_takeover_route_ifs() -> std::collections::HashSet<u32> {
+    let mut size: u32 = 0;
+    let first = unsafe { GetIpForwardTable(std::ptr::null_mut(), &mut size, 0) };
+    if first != ERROR_INSUFFICIENT_BUFFER && first != NO_ERROR {
+        return std::collections::HashSet::new();
+    }
+    if size == 0 {
+        return std::collections::HashSet::new();
+    }
+
+    let mut aligned_buf = vec![0u64; (size as usize).div_ceil(8).max(1)];
+    let mut buf_size = u32::try_from(aligned_buf.len().saturating_mul(8)).unwrap_or(u32::MAX);
+    let status = unsafe {
+        GetIpForwardTable(
+            aligned_buf.as_mut_ptr().cast::<MIB_IPFORWARDTABLE>(),
+            &mut buf_size,
+            0,
+        )
+    };
+    if status != NO_ERROR {
+        return std::collections::HashSet::new();
+    }
+
+    let total_bytes = (buf_size as usize).min(aligned_buf.len().saturating_mul(8));
+    let base_ptr = aligned_buf.as_ptr().cast::<u8>();
+    let header_size = std::mem::size_of::<u32>();
+    if total_bytes < header_size {
+        return std::collections::HashSet::new();
+    }
+
+    let num_entries = unsafe { std::ptr::read_unaligned(base_ptr.cast::<u32>()) } as usize;
+    let table_offset = std::mem::offset_of!(MIB_IPFORWARDTABLE, table);
+    let row_size = std::mem::size_of::<MIB_IPFORWARDROW>();
+    let mask_slash1 = u32::from_ne_bytes([128, 0, 0, 0]);
+    let dest_high_half = u32::from_ne_bytes([128, 0, 0, 0]);
+
+    let mut takeover_ifs = std::collections::HashSet::new();
+    let mut has_low_half = std::collections::HashSet::new();
+    let mut has_high_half = std::collections::HashSet::new();
+
+    for idx in 0..num_entries {
+        let Some(end_offset) = table_offset
+            .checked_add(idx.saturating_add(1).saturating_mul(row_size))
+        else {
+            break;
+        };
+        if end_offset > total_bytes {
+            break;
+        }
+        let row = unsafe {
+            std::ptr::read_unaligned(
+                base_ptr
+                    .add(table_offset + idx * row_size)
+                    .cast::<MIB_IPFORWARDROW>(),
+            )
+        };
+        if row.dwForwardDest == 0 && row.dwForwardMask == 0 {
+            takeover_ifs.insert(row.dwForwardIfIndex);
+        } else if row.dwForwardMask == mask_slash1 {
+            if row.dwForwardDest == 0 {
+                has_low_half.insert(row.dwForwardIfIndex);
+            } else if row.dwForwardDest == dest_high_half {
+                has_high_half.insert(row.dwForwardIfIndex);
+            }
+        }
+    }
+
+    for if_idx in has_low_half {
+        if has_high_half.contains(&if_idx) {
+            takeover_ifs.insert(if_idx);
+        }
+    }
+    takeover_ifs
+}
+
 /// Detect the primary active physical Ethernet or Wi-Fi exit adapter on Windows using
 /// `GetAdaptersAddresses(AF_INET)` crossed with IPv4 default route metrics.
 ///
@@ -2544,6 +2659,107 @@ pub(super) fn detect_primary_physical_interface() -> Option<PhysicalExitInterfac
 
     candidates.sort_by_key(|(tier, m1, m2, iface)| (*tier, *m1, *m2, iface.if_idx));
     candidates.into_iter().next().map(|(_, _, _, iface)| iface)
+}
+
+/// Detect whether another active third-party proxy virtual NIC (TUN) is currently running on
+/// Windows using `GetAdaptersAddresses(AF_INET)` crossed with active IPv4 default routes.
+///
+/// Strictly delegates classification to `crate::platform::classify_third_party_tun_adapter` so
+/// CatCloud's own TUN adapter and non-proxy VPN/virtual NICs (Tailscale, WireGuard, VMware,
+/// Hyper-V, WSL, Docker, etc.) are never false-positively flagged unless they directly collide
+/// with `target_inet4_cidr`.
+pub(crate) fn detect_active_third_party_tun_windows(
+    own_device_names: &[&str],
+    target_inet4_cidr: Option<&str>,
+) -> Option<crate::platform::ThirdPartyTunConflict> {
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 32 * 1024;
+    let mut aligned_buf: Vec<u64> = Vec::new();
+    let mut ok = false;
+
+    for _ in 0..4 {
+        let alloc_bytes = (size as usize).max(16 * 1024);
+        aligned_buf.resize(alloc_bytes.div_ceil(8), 0u64);
+        let mut buf_size =
+            u32::try_from(aligned_buf.len().saturating_mul(8)).unwrap_or(u32::MAX);
+
+        // SAFETY: `aligned_buf` is 8-byte aligned and holds at least `buf_size` bytes.
+        let status = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_INET),
+                flags,
+                std::ptr::null_mut(),
+                aligned_buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut buf_size,
+            )
+        };
+        if status == NO_ERROR {
+            ok = true;
+            break;
+        }
+        if status == ERROR_BUFFER_OVERFLOW || status == ERROR_INSUFFICIENT_BUFFER {
+            size = buf_size.saturating_add(8192);
+            continue;
+        }
+        return None;
+    }
+
+    if !ok || aligned_buf.is_empty() {
+        return None;
+    }
+
+    let tun_takeover_ifs = query_ipv4_tun_takeover_route_ifs();
+    let mut cur = aligned_buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    let mut steps = 0usize;
+    while !cur.is_null() && steps < 256 {
+        steps += 1;
+        // SAFETY: Linked list entries reside inside `aligned_buf` populated by Windows.
+        let adapter = unsafe { &*cur };
+        cur = adapter.Next;
+
+        if adapter.OperStatus != IfOperStatusUp {
+            continue;
+        }
+
+        let if_idx = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+        let friendly_name = unsafe { wide_ptr_to_string(adapter.FriendlyName) };
+        let description = unsafe { wide_ptr_to_string(adapter.Description) };
+
+        let mut ipv4_addrs: Vec<Ipv4Addr> = Vec::new();
+        let mut u_cur = adapter.FirstUnicastAddress;
+        let mut u_steps = 0usize;
+        while !u_cur.is_null() && u_steps < 32 {
+            u_steps += 1;
+            let unicast = unsafe { &*u_cur };
+            u_cur = unicast.Next;
+            let sa = unicast.Address;
+            if !sa.lpSockaddr.is_null()
+                && usize::try_from(sa.iSockaddrLength)
+                    .is_ok_and(|n| n >= std::mem::size_of::<SOCKADDR_IN>())
+            {
+                let sin = unsafe { std::ptr::read_unaligned(sa.lpSockaddr.cast::<SOCKADDR_IN>()) };
+                if sin.sin_family == AF_INET {
+                    let ip = Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
+                    ipv4_addrs.push(ip);
+                }
+            }
+        }
+
+        let has_default_route = if_idx > 0 && tun_takeover_ifs.contains(&if_idx);
+        if let Some(conflict) = crate::platform::classify_third_party_tun_adapter(
+            &friendly_name,
+            &description,
+            true,
+            &ipv4_addrs,
+            has_default_route,
+            own_device_names,
+            target_inet4_cidr,
+        ) {
+            return Some(conflict);
+        }
+    }
+
+    None
 }
 
 /// Read-only scan of running Windows process executable names to identify installed security /

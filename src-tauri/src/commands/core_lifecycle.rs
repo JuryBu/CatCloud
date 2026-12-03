@@ -33,7 +33,11 @@ use catcloud_core::core_adapter::resolve_helper_service_binary;
 use catcloud_core::core_adapter::sync_tun_service_core_elevated;
 #[cfg(target_os = "windows")]
 use catcloud_core::core_adapter::uninstall_tun_service_elevated;
+use catcloud_core::models::AppConfig;
 use catcloud_core::models::ProxyMode;
+use catcloud_core::platform::ThirdPartyTunConflict;
+#[cfg(not(test))]
+use catcloud_core::platform::detect_active_third_party_tun;
 use catcloud_core::AppPaths;
 use chrono::Utc;
 use tauri::AppHandle;
@@ -56,6 +60,7 @@ use crate::commands::state::summarize_connections;
 use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime;
 use crate::commands::strategy_rank::sanitize_group_active_node_with_runtime;
 use crate::commands::system_proxy::apply_system_proxy_if_still_enabled;
+use crate::commands::system_proxy::can_auto_start_standalone_windivert;
 use crate::commands::system_proxy::clear_system_proxy_if_owned_with_hint;
 use crate::commands::system_proxy::coordinate_global_preaccel_on_tun_transition;
 use crate::commands::system_proxy::load_enabled_preaccel_relays;
@@ -70,9 +75,67 @@ use crate::commands::tray_runtime::effective_tun_enabled;
 use crate::commands::tray_runtime::emit_config_updated;
 use crate::commands::tray_runtime::format_mihomo_error_for_user;
 use crate::commands::tray_runtime::has_enabled_nodes;
+use crate::commands::tray_runtime::is_live_tun_active;
 use crate::commands::tray_runtime::is_tun_privilege_ready;
 use crate::commands::tray_runtime::sync_tray_and_window_side_effects;
 use crate::commands::tray_runtime::tun_needs_admin_error_message;
+
+pub(crate) fn format_third_party_tun_conflict_message(conflict: &ThirdPartyTunConflict) -> String {
+    let addr_text = if conflict.ipv4_addrs.is_empty() {
+        "默认路由".to_string()
+    } else {
+        conflict.ipv4_addrs.join(", ")
+    };
+    format!(
+        "检测到第三方虚拟网卡「{}」（{}，网段 {}）正在运行，强行开启会引发地址/路由冲突或断网；请先关闭其他代理软件的虚拟网卡（TUN）后再开启 CatCloud 虚拟网卡",
+        conflict.adapter_name, conflict.description, addr_text
+    )
+}
+
+pub(crate) fn check_third_party_tun_conflict_for_cfg(
+    state: &AppState,
+    cfg: &AppConfig,
+) -> Option<ThirdPartyTunConflict> {
+    // Never block when CatCloud's own TUN is already active inside the live core.
+    let rt = state.snapshot_runtime();
+    if rt.running && rt.tun_active_in_core {
+        return None;
+    }
+    #[cfg(test)]
+    {
+        let _ = cfg;
+        return None;
+    }
+    #[cfg(not(test))]
+    {
+        let runtime_yaml = state.paths.runtime_dir.join("runtime.yaml");
+        let (own_name_bufs, target_cidr) =
+            catcloud_core::core_adapter::config_compiler::resolve_effective_tun_device_and_inet4(
+                cfg,
+                Some(&runtime_yaml),
+            );
+        let own_names: Vec<&str> = own_name_bufs.iter().map(String::as_str).collect();
+        detect_active_third_party_tun(&own_names, Some(&target_cidr))
+    }
+}
+
+pub(in crate::commands) fn format_tun_activation_failure_reason(last_error: Option<&str>) -> String {
+    let raw = last_error.map(str::trim).unwrap_or_default();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("already exists") || lower.contains("file exists") {
+        return "虚拟网卡地址或接口与系统中其他代理软件冲突（The object already exists），已自动回滚；请先关闭第三方代理软件的虚拟网卡后再试".to_string();
+    }
+    if lower.contains("access is denied") || lower.contains("permission denied") || lower.contains("elevation") {
+        return "虚拟网卡因权限不足未能激活，已自动回滚；请检查后台提权服务状态或以管理员身份重启".to_string();
+    }
+    if !raw.is_empty() {
+        return format!(
+            "虚拟网卡（TUN）未能成功激活，已自动回滚设置：{}",
+            format_mihomo_error_for_user(raw)
+        );
+    }
+    "代理核心已启动，但虚拟网卡（TUN）未能成功激活，已自动回滚设置；请查看运行日志或检查系统网络适配器".to_string()
+}
 
 pub(in crate::commands) fn refresh_node_proxy_name_map(state: &AppState) {
     let cfg = state.snapshot_config();
@@ -271,7 +334,28 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         .unwrap_or_else(generate_controller_secret);
 
     let tun_ready = is_tun_privilege_ready(state);
-    let eff_cfg = effective_config_for_runtime(state, &cfg);
+    let mut eff_cfg = effective_config_for_runtime(state, &cfg);
+    let mut tun_conflict_degraded_msg: Option<String> = None;
+    if eff_cfg.tun.enabled {
+        if let Some(conflict) = check_third_party_tun_conflict_for_cfg(state, &cfg) {
+            let msg = format_third_party_tun_conflict_message(&conflict);
+            state.set_third_party_tun_conflict(Some(msg.clone()));
+            if cfg.system_proxy.enabled {
+                eff_cfg.tun.enabled = false;
+                tun_conflict_degraded_msg = Some(msg.clone());
+                state.set_tun_fallback_reason(Some(msg.clone()));
+                state.log_app_event(
+                    "warning",
+                    "虚拟网卡",
+                    &format!("启动核心时{msg}，已自动降级仅开启系统代理以保护网络不断连"),
+                );
+            } else {
+                state.log_app_event("warning", "虚拟网卡", &msg);
+                crate::commands::emit_runtime_snapshot(app, state);
+                return Err(msg);
+            }
+        }
+    }
     let eff_tun = eff_cfg.tun.enabled;
     let tun_need_elev = cfg.tun.enabled && !tun_ready;
     let empty_filter = HashMap::new();
@@ -383,16 +467,50 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
     state.clear_group_backoffs();
     state.update_cached_runtime(status.clone());
     state.clear_app_error();
-    let real_tun_active =
-        status.running && eff_tun && (!status.managed_by_service || status.tun_active_in_core);
+    let real_tun_active = status.running && eff_tun && status.tun_active_in_core;
+    if real_tun_active {
+        state.set_tun_fallback_reason(None);
+        state.set_third_party_tun_conflict(None);
+    } else if eff_tun && !status.tun_active_in_core {
+        let reason = format_tun_activation_failure_reason(status.last_error.as_deref());
+        state.set_tun_fallback_reason(Some(reason.clone()));
+        state.log_app_event("warning", "虚拟网卡", &reason);
+        // Pure-TUN mode with zero system-proxy fallback must NOT leave an idle zombie core running
+        // without any traffic takeover: clean up the core immediately and report the activation error.
+        if !cfg.system_proxy.enabled {
+            state.stop_streams();
+            let _ = state.adapter.stop().await;
+            let stopped_rt = state.adapter.status().await;
+            state.update_cached_runtime(stopped_rt);
+            state.set_tun_fallback_reason(Some(reason.clone()));
+            state.set_app_error(reason.clone());
+            crate::commands::emit_runtime_snapshot(app, state);
+            sync_tray_and_window_side_effects(app, state, &cfg);
+            return Err(reason);
+        }
+    } else if tun_conflict_degraded_msg.is_some() {
+        // Keep the third-party conflict & fallback reason populated above.
+    } else if tun_need_elev && cfg.system_proxy.enabled {
+        state.set_third_party_tun_conflict(None);
+        state.set_tun_fallback_reason(Some(if cfg!(target_os = "windows") {
+            "配置已勾选虚拟网卡（TUN），但后台提权服务未就绪且当前非管理员权限，当前仅系统代理生效".to_string()
+        } else {
+            "配置已勾选虚拟网卡（TUN），但当前非管理员权限，当前仅系统代理生效".to_string()
+        }));
+    } else {
+        state.set_tun_fallback_reason(None);
+        state.set_third_party_tun_conflict(None);
+    }
     let tun_start_label = if real_tun_active {
         if status.managed_by_service {
             "开启（后台服务模式）"
         } else {
             "开启"
         }
-    } else if eff_tun && status.managed_by_service && !status.tun_active_in_core {
-        "未生效（后台服务核心虚拟网卡初始化失败）"
+    } else if tun_conflict_degraded_msg.is_some() {
+        "未生效（检测到第三方虚拟网卡冲突，已降级仅系统代理）"
+    } else if eff_tun && !status.tun_active_in_core {
+        "未生效（代理核心虚拟网卡初始化失败）"
     } else if tun_need_elev {
         if cfg!(target_os = "windows") {
             "未生效（需后台提权服务或管理员权限）"
@@ -476,7 +594,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         };
         state.global_preaccel.sync_main_core_pid(main_pid);
         if !state.shutting_down.load(Ordering::SeqCst)
-            && cfg.preaccel.enabled
+            && can_auto_start_standalone_windivert(&cfg)
             && !tun_active
             && load_enabled_preaccel_relays(state).is_ok_and(|relays| !relays.is_empty())
         {
@@ -488,6 +606,11 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                 }
             }
             maybe_spawn_auto_windivert_download(app, state, &cfg);
+        } else if !cfg.preaccel.wants_standalone_windivert()
+            && (state.global_preaccel.status().running
+                || state.global_preaccel.status().mode == "suspended_for_tun")
+        {
+            let _ = state.global_preaccel.stop().await;
         }
     }
 
@@ -633,16 +756,15 @@ pub async fn try_adopt_handoff_core_internal(
         ),
     );
 
-    // Sync standalone global pre-acceleration coordination cleanly if TUN is off and preaccel is enabled.
-    let eff_tun = eff_cfg.tun.enabled;
-    let real_tun_active =
-        status.running && eff_tun && (!status.managed_by_service || status.tun_active_in_core);
+    // Sync standalone global pre-acceleration coordination cleanly if TUN is off and standalone
+    // WinDivert is enabled.
+    let real_tun_active = is_live_tun_active(state, &cfg, &status, status.running);
     if !real_tun_active {
         state
             .global_preaccel
             .sync_main_core_pid(status.pid.filter(|&p| p > 0));
         if !state.shutting_down.load(Ordering::SeqCst)
-            && cfg.preaccel.enabled
+            && can_auto_start_standalone_windivert(&cfg)
             && load_enabled_preaccel_relays(state).is_ok_and(|relays| !relays.is_empty())
             && !state.global_preaccel.status().running
         {
@@ -693,10 +815,14 @@ async fn stop_core_for_restart_locked(state: &AppState) -> Result<(), String> {
 /// 2. Clear OS system proxy under `system_proxy_lock` (only when owned by CatCloud).
 /// 3. Persist updated `config.json`.
 /// 4. Gracefully disable TUN and stop the core subprocess.
+/// 5. Only hand off to standalone WinDivert when `allow_standalone_handoff` is true,
+///    `cfg.preaccel.wants_standalone_windivert()` is true, and on Windows the process is elevated
+///    (never silently spawning orphan WinDivert or `local_socks5` on rollback / uninstall / unprivileged stop).
 pub(in crate::commands) async fn stop_core_locked(
     app: &AppHandle,
     state: &AppState,
     clear_tun_intent: bool,
+    allow_standalone_handoff: bool,
 ) -> Result<CoreRuntimeInfoDto, String> {
     let old_cfg = state.snapshot_config();
     let was_sys_proxy_enabled = old_cfg.system_proxy.enabled;
@@ -756,6 +882,8 @@ pub(in crate::commands) async fn stop_core_locked(
     state.set_node_proxy_name_map(HashMap::new());
     state.set_compiled_group_ids(None);
     state.set_last_effective_tun_mtu(None);
+    state.set_tun_fallback_reason(None);
+    state.set_third_party_tun_conflict(None);
     let mut status = state.adapter.status().await;
     if let Some(ref proxy_err) = clear_proxy_err {
         if !state.shutting_down.load(Ordering::SeqCst) {
@@ -789,12 +917,28 @@ pub(in crate::commands) async fn stop_core_locked(
         state.log_app_event("info", "核心", "代理核心已停止，系统代理与虚拟网卡状态已复位");
     }
 
-    // If the unified domestic pre-acceleration switch remains enabled while stopping CatCloud's
-    // main proxy core, seamlessly keep or resume the lightweight standalone 443 tunnel.
-    if !state.shutting_down.load(Ordering::SeqCst)
-        && cfg.preaccel.enabled
+    // Only keep/resume the lightweight standalone 443 tunnel on intentional normal stops when the
+    // user explicitly enabled standalone WinDivert (and on Windows when elevated, preventing
+    // silent orphan local_socks5 spawns during rollbacks, uninstalls, or unprivileged stops).
+    if !allow_standalone_handoff {
+        let global_st = state.global_preaccel.status();
+        if global_st.running || global_st.mode == "suspended_for_tun" {
+            let _ = state.global_preaccel.stop().await;
+        }
+    } else if !state.shutting_down.load(Ordering::SeqCst)
+        && can_auto_start_standalone_windivert(&cfg)
         && load_enabled_preaccel_relays(state).is_ok_and(|relays| !relays.is_empty())
     {
+        if let Some(conflict) = check_third_party_tun_conflict_for_cfg(state, &cfg) {
+            state.log_app_event(
+                "warning",
+                "国内提速",
+                &format!(
+                    "检测到第三方虚拟网卡「{}」正在运行，独立底层国内提速接棒时请留意是否需要在「国内提速 → 高级设置」中将其客户端进程加入排除列表或关闭底层透明加速",
+                    conflict.adapter_name
+                ),
+            );
+        }
         if !state.global_preaccel.status().running {
             match start_global_preaccel_engine(state, &cfg).await {
                 Ok(global_st) => {
@@ -835,7 +979,7 @@ pub async fn stop_core_internal(
     state: &AppState,
 ) -> Result<CoreRuntimeInfoDto, String> {
     let _lifecycle_guard = state.core_lifecycle_lock.lock().await;
-    stop_core_locked(app, state, true).await
+    stop_core_locked(app, state, true, true).await
 }
 
 
@@ -846,7 +990,19 @@ pub(in crate::commands) async fn stop_core_preserving_tun_intent_internal(
     state: &AppState,
 ) -> Result<CoreRuntimeInfoDto, String> {
     let _lifecycle_guard = state.core_lifecycle_lock.lock().await;
-    stop_core_locked(app, state, false).await
+    stop_core_locked(app, state, false, true).await
+}
+
+
+/// Stop managed core during failure rollbacks, service uninstall transitions, or empty-node
+/// shutdowns WITHOUT ever spawning standalone WinDivert or an orphan `local_socks5` engine.
+pub(in crate::commands) async fn stop_core_for_rollback_internal(
+    app: &AppHandle,
+    state: &AppState,
+    clear_tun_intent: bool,
+) -> Result<CoreRuntimeInfoDto, String> {
+    let _lifecycle_guard = state.core_lifecycle_lock.lock().await;
+    stop_core_locked(app, state, clear_tun_intent, false).await
 }
 
 
@@ -865,7 +1021,7 @@ pub async fn disable_all_proxy_and_stop_core_internal(
     let eff_tun_was_on = effective_tun_enabled(state, &old_cfg);
     state.record_power_off_takeover_memory(sys_proxy_was_on, eff_tun_was_on);
     let _lifecycle_guard = state.core_lifecycle_lock.lock().await;
-    stop_core_locked(app, state, true).await
+    stop_core_locked(app, state, true, true).await
 }
 
 
@@ -1022,9 +1178,9 @@ pub async fn apply_system_proxy_internal(
     let _cfg_guard = state.config_transition_lock.lock().await;
     let old_cfg = state.snapshot_config();
     let old_sys_proxy_enabled = old_cfg.system_proxy.enabled;
-    let was_core_running =
-        state.snapshot_runtime().running || state.adapter.has_live_controller().await;
-    let was_tun_active = was_core_running && effective_tun_enabled(state, &old_cfg);
+    let old_rt = state.snapshot_runtime();
+    let was_core_running = old_rt.running || state.adapter.has_live_controller().await;
+    let was_tun_active = is_live_tun_active(state, &old_cfg, &old_rt, was_core_running);
 
     if !enabled {
         let was_enabled = old_sys_proxy_enabled;
@@ -1044,8 +1200,8 @@ pub async fn apply_system_proxy_internal(
         config::save(&state.paths, &cfg).map_err(|e| format!("保存系统代理状态失败：{e}"))?;
 
         let latest_before_stop = state.snapshot_config();
-        let now_core_running =
-            state.snapshot_runtime().running || state.adapter.has_live_controller().await;
+        let now_rt = state.snapshot_runtime();
+        let now_core_running = now_rt.running || state.adapter.has_live_controller().await;
         let latest_eff_tun = effective_tun_enabled(state, &latest_before_stop);
         if !latest_before_stop.system_proxy.enabled && !latest_eff_tun && now_core_running {
             stop_core_preserving_tun_intent_internal(app, state).await?;
@@ -1057,7 +1213,8 @@ pub async fn apply_system_proxy_internal(
             return Ok(false);
         }
 
-        let now_tun_active = now_core_running && latest_eff_tun;
+        let now_tun_active =
+            is_live_tun_active(state, &latest_before_stop, &now_rt, now_core_running);
         coordinate_global_preaccel_on_tun_transition(
             app,
             state,
@@ -1115,7 +1272,7 @@ pub async fn apply_system_proxy_internal(
                 && !rollback.system_proxy.enabled
                 && !effective_tun_enabled(state, &rollback)
             {
-                if let Err(stop_err) = stop_core_preserving_tun_intent_internal(app, state).await {
+                if let Err(stop_err) = stop_core_for_rollback_internal(app, state, false).await {
                     tracing::warn!("保存系统代理配置失败回滚后停止新拉起核心异常：{stop_err}");
                 }
             }
@@ -1166,7 +1323,7 @@ pub async fn apply_system_proxy_internal(
                 && !latest.system_proxy.enabled
                 && !effective_tun_enabled(state, &latest)
             {
-                if let Err(stop_err) = stop_core_preserving_tun_intent_internal(app, state).await {
+                if let Err(stop_err) = stop_core_for_rollback_internal(app, state, false).await {
                     tracing::warn!("系统代理取消后停止新拉起核心异常：{stop_err}");
                 }
             }
@@ -1187,7 +1344,7 @@ pub async fn apply_system_proxy_internal(
                 && !effective_tun_enabled(state, &rollback)
             {
                 // Lock order: already holding outer `config_transition_lock` -> inner `core_lifecycle_lock`.
-                if let Err(stop_err) = stop_core_preserving_tun_intent_internal(app, state).await {
+                if let Err(stop_err) = stop_core_for_rollback_internal(app, state, false).await {
                     tracing::warn!("写入操作系统代理失败回滚后停止新拉起核心异常：{stop_err}");
                 }
             }
@@ -1204,9 +1361,9 @@ pub async fn apply_system_proxy_internal(
     }
 
     let latest_cfg = state.snapshot_config();
-    let now_core_running =
-        state.snapshot_runtime().running || state.adapter.has_live_controller().await;
-    let now_tun_active = now_core_running && effective_tun_enabled(state, &latest_cfg);
+    let now_rt = state.snapshot_runtime();
+    let now_core_running = now_rt.running || state.adapter.has_live_controller().await;
+    let now_tun_active = is_live_tun_active(state, &latest_cfg, &now_rt, now_core_running);
     coordinate_global_preaccel_on_tun_transition(
         app,
         state,
@@ -1612,12 +1769,24 @@ pub async fn enable_proxy_power_internal(
 
     let saved_memory = state.take_power_off_takeover_memory();
     let tun_ready = is_tun_privilege_ready(state);
-    let plan = resolve_power_on_takeover_plan(saved_memory, tun_ready);
+    let mut plan = resolve_power_on_takeover_plan(saved_memory, tun_ready);
 
     let old_cfg = state.snapshot_config();
-    let was_core_running =
-        state.snapshot_runtime().running || state.adapter.has_live_controller().await;
-    let was_tun_active = was_core_running && effective_tun_enabled(state, &old_cfg);
+    let old_rt = state.snapshot_runtime();
+    let was_core_running = old_rt.running || state.adapter.has_live_controller().await;
+    let was_tun_active = is_live_tun_active(state, &old_cfg, &old_rt, was_core_running);
+
+    let mut degraded_from_tun_due_to_conflict: Option<String> = None;
+    if plan.enable_tun {
+        if let Some(conflict) = check_third_party_tun_conflict_for_cfg(state, &old_cfg) {
+            let msg = format_third_party_tun_conflict_message(&conflict);
+            plan.enable_tun = false;
+            plan.enable_sys_proxy = true;
+            degraded_from_tun_due_to_conflict = Some(msg.clone());
+            state.set_third_party_tun_conflict(Some(msg.clone()));
+            state.set_tun_fallback_reason(Some(msg));
+        }
+    }
 
     let mut next_cfg = (*old_cfg).clone();
     next_cfg.system_proxy.enabled = plan.enable_sys_proxy;
@@ -1649,7 +1818,7 @@ pub async fn enable_proxy_power_internal(
                 *guard = Arc::clone(&old_cfg);
             }
             if !old_cfg.system_proxy.enabled && !effective_tun_enabled(state, &old_cfg) {
-                let _ = stop_core_preserving_tun_intent_internal(app, state).await;
+                let _ = stop_core_for_rollback_internal(app, state, false).await;
             }
             state.restore_power_off_takeover_memory(saved_memory);
             sync_tray_and_window_side_effects(app, state, &old_cfg);
@@ -1705,7 +1874,7 @@ pub async fn enable_proxy_power_internal(
                 && !old_cfg.system_proxy.enabled
                 && !effective_tun_enabled(state, &old_cfg)
             {
-                let _ = stop_core_preserving_tun_intent_internal(app, state).await;
+                let _ = stop_core_for_rollback_internal(app, state, false).await;
             } else if !started_core_here && reloaded_tun_on_running_core {
                 if next_cfg.tun.enabled
                     && !old_cfg.tun.enabled
@@ -1725,9 +1894,13 @@ pub async fn enable_proxy_power_internal(
     }
 
     let latest_cfg = state.snapshot_config();
-    let now_core_running =
-        state.snapshot_runtime().running || state.adapter.has_live_controller().await;
-    let now_tun_active = now_core_running && effective_tun_enabled(state, &latest_cfg);
+    let now_rt = state.snapshot_runtime();
+    let now_core_running = now_rt.running || state.adapter.has_live_controller().await;
+    let now_tun_active = is_live_tun_active(state, &latest_cfg, &now_rt, now_core_running);
+    if let Some(ref msg) = degraded_from_tun_due_to_conflict {
+        state.set_third_party_tun_conflict(Some(msg.clone()));
+        state.set_tun_fallback_reason(Some(msg.clone()));
+    }
     coordinate_global_preaccel_on_tun_transition(
         app,
         state,
@@ -1738,7 +1911,13 @@ pub async fn enable_proxy_power_internal(
     )
     .await;
 
-    if plan.degraded_from_tun_due_to_privilege {
+    if let Some(ref msg) = degraded_from_tun_due_to_conflict {
+        state.log_app_event(
+            "warning",
+            "虚拟网卡",
+            &format!("上次关闭前为虚拟网卡（TUN）模式，但{msg}，已自动降级为系统代理开启"),
+        );
+    } else if plan.degraded_from_tun_due_to_privilege {
         state.log_app_event(
             "warning",
             "虚拟网卡",
@@ -1761,7 +1940,7 @@ pub async fn enable_proxy_power_internal(
     sync_tray_and_window_side_effects(app, state, &final_cfg);
     emit_config_updated(app, &final_cfg);
     let mut dto = build_runtime_info_dto(state)?;
-    if plan.degraded_from_tun_due_to_privilege {
+    if plan.degraded_from_tun_due_to_privilege || degraded_from_tun_due_to_conflict.is_some() {
         dto.power_on_tun_degraded = true;
     }
     Ok(dto)
@@ -1966,9 +2145,9 @@ pub async fn set_tun_enabled_internal(
     let _cfg_guard = state.config_transition_lock.lock().await;
     let old_cfg = state.snapshot_config();
     let old_tun_enabled = old_cfg.tun.enabled;
-    let was_core_running =
-        state.snapshot_runtime().running || state.adapter.has_live_controller().await;
-    let was_tun_active = was_core_running && effective_tun_enabled(state, &old_cfg);
+    let old_rt = state.snapshot_runtime();
+    let was_core_running = old_rt.running || state.adapter.has_live_controller().await;
+    let was_tun_active = is_live_tun_active(state, &old_cfg, &old_rt, was_core_running);
 
     if enabled {
         if !is_tun_privilege_ready(state) {
@@ -1991,6 +2170,14 @@ pub async fn set_tun_enabled_internal(
 
         if !has_enabled_nodes(state)? {
             return Err("暂无可用节点，请先导入订阅".to_string());
+        }
+
+        if let Some(conflict) = check_third_party_tun_conflict_for_cfg(state, &old_cfg) {
+            let msg = format_third_party_tun_conflict_message(&conflict);
+            state.set_third_party_tun_conflict(Some(msg.clone()));
+            state.log_app_event("warning", "虚拟网卡", &msg);
+            crate::commands::emit_runtime_snapshot(app, state);
+            return Err(msg);
         }
 
         let mut cfg = (*old_cfg).clone();
@@ -2054,29 +2241,48 @@ pub async fn set_tun_enabled_internal(
 
         let live_after_enable = state.adapter.status().await;
         state.update_cached_runtime(live_after_enable.clone());
-        if live_after_enable.running
-            && live_after_enable.managed_by_service
-            && !live_after_enable.tun_active_in_core
-        {
+        if live_after_enable.running && !live_after_enable.tun_active_in_core {
+            // Live core explicitly failed to activate TUN: always roll `tun.enabled` back to
+            // `false` (even when `old_tun_enabled` was previously `true`, e.g. after startup
+            // conflict degradation) so the rollback reload never re-enables a broken TUN.
             let mut rollback = state.clone_config();
-            rollback.tun.enabled = old_tun_enabled;
+            rollback.tun.enabled = false;
             let _ = config::save(&state.paths, &rollback);
             if let Ok(mut guard) = state.config.write() {
                 *guard = Arc::new(rollback.clone());
             }
-            let detail = "后台服务已启动核心，但虚拟网卡（TUN）未能成功激活，已自动回滚设置，请查看运行日志或检查系统网络适配器".to_string();
+            let detail =
+                format_tun_activation_failure_reason(live_after_enable.last_error.as_deref());
+            state.set_tun_fallback_reason(Some(detail.clone()));
+            state.set_app_error(detail.clone());
             state.log_app_event("error", "虚拟网卡", &detail);
-            sync_tray_and_window_side_effects(app, state, &rollback);
-            let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&rollback));
+            // Eliminate split-brain (config rolled back while a late Wintun interface still lingers):
+            // stop core cleanly when system proxy is off, or explicitly disable TUN & reload live core
+            // when system proxy remains enabled.
+            if !rollback.system_proxy.enabled {
+                let _ = stop_core_for_rollback_internal(app, state, true).await;
+            } else if state.adapter.has_live_controller().await {
+                let _ = state.adapter.disable_tun_gracefully().await;
+                let _ = trigger_reload_if_running(app, state, true).await;
+            }
+            // Restore fallback reason / app error in case stop_core_locked cleared them, and
+            // re-read the committed config snapshot so tray/UI never receive stale state.
+            state.set_tun_fallback_reason(Some(detail.clone()));
+            state.set_app_error(detail.clone());
+            let final_rollback = state.snapshot_config();
+            crate::commands::emit_runtime_snapshot(app, state);
+            sync_tray_and_window_side_effects(app, state, &final_rollback);
+            let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&final_rollback));
             return Err(detail);
         }
 
+        state.set_tun_fallback_reason(None);
+        state.set_third_party_tun_conflict(None);
         let latest_cfg = state.snapshot_config();
         let now_core_running =
             live_after_enable.running || state.adapter.has_live_controller().await;
-        let now_tun_active = now_core_running
-            && effective_tun_enabled(state, &latest_cfg)
-            && (!live_after_enable.managed_by_service || live_after_enable.tun_active_in_core);
+        let now_tun_active =
+            is_live_tun_active(state, &latest_cfg, &live_after_enable, now_core_running);
         coordinate_global_preaccel_on_tun_transition(
             app,
             state,
@@ -2102,8 +2308,10 @@ pub async fn set_tun_enabled_internal(
         return Ok(true);
     }
 
-    // Explicit manual TUN disable clears any pending power-off TUN recovery memory.
+    // Explicit manual TUN disable clears any pending power-off TUN recovery memory and fallback notices.
     state.clear_power_off_takeover_memory();
+    state.set_tun_fallback_reason(None);
+    state.set_third_party_tun_conflict(None);
 
     // Disabling TUN: gracefully release Wintun adapter & OS routes first (only if actually active), then save.
     if was_tun_active && state.adapter.has_live_controller().await {
@@ -2162,9 +2370,9 @@ pub async fn set_tun_enabled_internal(
     }
 
     let latest_cfg = state.snapshot_config();
-    let now_core_running =
-        state.snapshot_runtime().running || state.adapter.has_live_controller().await;
-    let now_tun_active = now_core_running && effective_tun_enabled(state, &latest_cfg);
+    let now_rt = state.snapshot_runtime();
+    let now_core_running = now_rt.running || state.adapter.has_live_controller().await;
+    let now_tun_active = is_live_tun_active(state, &latest_cfg, &now_rt, now_core_running);
     coordinate_global_preaccel_on_tun_transition(
         app,
         state,
@@ -2425,7 +2633,9 @@ pub async fn install_tun_service(
             }
         }
 
-        state.clear_app_error();
+        if tun_error.is_none() {
+            state.clear_app_error();
+        }
         let final_snap = state.refresh_tun_service_snapshot_async(true).await;
         let live = state.adapter.status().await;
         state.update_cached_runtime(live);
@@ -2573,8 +2783,19 @@ pub async fn uninstall_tun_service(
                 catcloud_core::core_adapter::remove_runtime_controller_meta(
                     &state.paths.runtime_dir,
                 );
-                let _ = stop_core_internal(&app, &state).await;
+                // Hold `core_lifecycle_lock` continuously across stop + restart so the lock
+                // contract of `start_core_locked` is upheld and concurrent reloads cannot race.
+                let _lifecycle_guard = state.core_lifecycle_lock.lock().await;
+                let _ = stop_core_locked(&app, &state, true, false).await;
                 if system_proxy_enabled_before {
+                    // Restore persisted `system_proxy.enabled = true` cleared by `stop_core_locked`
+                    // so `start_core_locked` cleanly re-applies the OS system proxy.
+                    let mut restored_cfg = state.clone_config();
+                    restored_cfg.system_proxy.enabled = true;
+                    let _ = config::save(&state.paths, &restored_cfg);
+                    if let Ok(mut guard) = state.config.write() {
+                        *guard = Arc::new(restored_cfg);
+                    }
                     if let Err(err) = start_core_locked(&app, &state).await {
                         state.log_app_event(
                             "warning",

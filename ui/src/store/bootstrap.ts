@@ -892,7 +892,11 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
       const preAccelChanged =
         mergedConfig.preaccel.enabled !== prevPreAccel.enabled ||
         mergedConfig.preaccel.global_bypass_enabled !== prevPreAccel.global_bypass_enabled ||
-        mergedConfig.preaccel.global_scope !== prevPreAccel.global_scope;
+        mergedConfig.preaccel.standalone_windivert_enabled !==
+          prevPreAccel.standalone_windivert_enabled ||
+        mergedConfig.preaccel.global_scope !== prevPreAccel.global_scope ||
+        JSON.stringify(mergedConfig.preaccel.global_excluded_processes ?? []) !==
+          JSON.stringify(prevPreAccel.global_excluded_processes ?? []);
       const includePrereleaseChanged =
         Boolean(mergedConfig.update.include_prerelease) !== prevIncludePrerelease;
       core.setState((prev) => ({

@@ -6,6 +6,7 @@ export type NodePreAccelDispositionKind =
   | "disabled"
   | "active_relayed"
   | "skipped_443_native"
+  | "skipped_domestic_entry"
   | "skipped_udp_only"
   | "skipped_override"
   | "skipped_ineligible";
@@ -123,6 +124,18 @@ export function resolveNodePreAccelDisposition(
       overrideToggleable: true,
     };
   }
+  if (!node.is_443_native && node.entry_is_cn === true) {
+    return {
+      kind: "skipped_domestic_entry",
+      tone: "accent",
+      badgeText: "国内优化入口直连",
+      shortTag: "国内入口直连",
+      detailText:
+        "已识别该节点入口为国内中转或低延迟直连优化入口，已自动跳过国内中转避免中转套中转超时；点击可手动强制走国内提速。",
+      canAccelerate: true,
+      overrideToggleable: true,
+    };
+  }
   if (node.is_443_native && node.entry_is_cn === false) {
     return {
       kind: "active_relayed",
@@ -151,7 +164,7 @@ export function resolveNodePreAccelDisposition(
  * Compute the next one-click per-node override mode and human-readable feedback toast.
  *
  * - Manual override (`force_on` / `force_off`) -> restore `"inherit"` (smart default).
- * - Smart-skipped domestic `:443` (`entry_is_cn === true`) -> `"force_on"`.
+ * - Smart-skipped domestic entry (`:443` or non-443 `entry_is_cn === true`) -> `"force_on"`.
  * - Smart-accelerated node -> `"force_off"`.
  */
 export function getNextPreAccelOverrideCycle(
@@ -164,7 +177,10 @@ export function getNextPreAccelOverrideCycle(
   if (node.preaccel_eligible === false || isUdpOnlyProtocol(node.protocol)) {
     return null;
   }
-  if (skip443Native && node.is_443_native && node.entry_is_cn === true) {
+  if (
+    (skip443Native && node.is_443_native && node.entry_is_cn === true) ||
+    (!node.is_443_native && node.entry_is_cn === true)
+  ) {
     return { nextMode: "force_on", toastLabel: "已设为强制走国内提速" };
   }
   return { nextMode: "force_off", toastLabel: "已单节点关闭国内提速" };

@@ -1145,7 +1145,8 @@ export function HomePage() {
     globalPreAccel,
     config.preaccel.enabled,
     hasEnabledRelay,
-    uiLang
+    uiLang,
+    config.preaccel.standalone_windivert_enabled !== false
   );
   const activeNodePreAccelDisp = useMemo(
     () =>
@@ -1180,8 +1181,15 @@ export function HomePage() {
     ? activeNodePreAccelDisp.detailText
     : preaccelSummary.detailText;
   const isProxyEnabled = preaccelSummary.proxyActive;
+  const isSysProxyOnlyMode =
+    isProxyEnabled &&
+    runtime.proxy_mode !== "direct" &&
+    runtime.system_proxy_enabled &&
+    !runtime.tun_enabled;
+  const standaloneWinDivertEnabled = config.preaccel.standalone_windivert_enabled !== false;
   const preaccelNeedsElevation =
     preaccelSummary.enabled &&
+    standaloneWinDivertEnabled &&
     hasEnabledRelay &&
     !preaccelSummary.suspendedForTun &&
     !preaccelSummary.realWinDivertActive &&
@@ -1259,6 +1267,12 @@ export function HomePage() {
     if (runtime.tun_enabled) {
       return dict.home.trafficTunOnly;
     }
+    if (runtime.third_party_tun_conflict && runtime.system_proxy_enabled) {
+      return dict.home.trafficSysProxyOnlyTunConflict;
+    }
+    if (runtime.tun_fallback_reason && runtime.system_proxy_enabled) {
+      return dict.home.trafficSysProxyOnlyTunFallback;
+    }
     if (runtime.tun_needs_elevation && runtime.system_proxy_enabled) {
       return winServiceSupported
         ? formatI18nTemplate(dict.home.trafficSysProxyOnlyTunService, {
@@ -1272,6 +1286,9 @@ export function HomePage() {
             phrase: winServiceShortPhrase,
           })
         : dict.home.trafficTunAdminClickElevate;
+    }
+    if (runtime.system_proxy_enabled && !runtime.tun_enabled) {
+      return dict.home.trafficSysProxyOnlyShort;
     }
     return dict.home.trafficProxyActive;
   })();
@@ -1533,7 +1550,7 @@ export function HomePage() {
   const connectionSubLabel = runtime.tun_enabled
     ? "虚拟网卡已接管"
     : runtime.system_proxy_enabled
-      ? "系统代理已接管"
+      ? "仅系统代理生效"
       : preaccelSummary.realWinDivertActive
         ? preaccelSummary.verifyState === "probing"
           ? "探测链路中"
@@ -2060,8 +2077,9 @@ export function HomePage() {
                   </div>
                   <p
                     title={trafficStatusSentence}
-                    className={`mt-0.5 truncate text-xs ${
-                      runtime.tun_needs_elevation && runtime.proxy_mode !== "direct"
+                    className={`mt-0.5 line-clamp-2 break-words text-xs ${
+                      (runtime.tun_needs_elevation || isSysProxyOnlyMode) &&
+                      runtime.proxy_mode !== "direct"
                         ? "font-medium text-[var(--amber)]"
                         : !isProxyEnabled && preaccelSummary.realWinDivertActive
                           ? "font-medium text-[var(--accent)]"
@@ -2074,6 +2092,46 @@ export function HomePage() {
                   </p>
                 </div>
               </button>
+
+              {/* Honest System-Proxy-Only CN IP Leak Warning Strip / Standalone TUN Conflict Notice */}
+              {(isSysProxyOnlyMode ||
+                (!runtime.tun_enabled &&
+                  Boolean(runtime.third_party_tun_conflict || runtime.tun_fallback_reason))) && (
+                <div
+                  data-testid="home-sysproxy-only-warning"
+                  className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-[var(--amber)]/50 bg-[var(--amber-soft)]/55 px-3 py-2 text-[11px] leading-relaxed"
+                >
+                  <div className="flex min-w-0 flex-1 items-start gap-2">
+                    <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--amber)]" />
+                    <div className="min-w-0 flex-1 break-words">
+                      <div className="font-semibold text-[var(--amber)]">
+                        {isSysProxyOnlyMode
+                          ? dict.home.sysProxyOnlyWarnTitle
+                          : runtime.third_party_tun_conflict
+                            ? dict.home.trafficSysProxyOnlyTunConflict
+                            : dict.home.trafficSysProxyOnlyTunFallback}
+                      </div>
+                      {(runtime.third_party_tun_conflict || runtime.tun_fallback_reason) && (
+                        <div className="mt-0.5 break-words font-medium text-[var(--text)]">
+                          {runtime.third_party_tun_conflict ?? runtime.tun_fallback_reason}
+                        </div>
+                      )}
+                      <div className="mt-0.5 break-words text-[var(--text-secondary)]">
+                        {dict.home.sysProxyOnlyWarnDesc}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="home-sysproxy-enable-tun-btn"
+                    onClick={() => void appActions.toggleTun(true)}
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--amber)]/65 bg-[var(--card)] px-2.5 py-1 text-[11px] font-semibold text-[var(--amber)] transition-colors hover:bg-[var(--amber)] hover:text-[var(--accent-ink)]"
+                  >
+                    <ShieldCheck className="h-3 w-3 shrink-0" />
+                    <span>{dict.home.enableTunNowBtn}</span>
+                  </button>
+                </div>
+              )}
 
               {/* Standalone Domestic Boost Quick Control Strip (Bug 4 & Bug 5 safe) */}
               <div
@@ -3034,7 +3092,9 @@ export function HomePage() {
                                               ? "bg-[var(--green-soft)] text-[var(--green)]"
                                               : nodePreAccelDisp.kind === "skipped_udp_only"
                                                 ? "bg-[var(--amber-soft)] text-[var(--amber)]"
-                                                : nodePreAccelDisp.kind === "skipped_443_native"
+                                                : nodePreAccelDisp.kind === "skipped_443_native" ||
+                                                    nodePreAccelDisp.kind ===
+                                                      "skipped_domestic_entry"
                                                   ? "bg-[var(--accent-soft)] text-[var(--accent)]"
                                                   : "bg-[var(--bg-elevated)] text-[var(--muted)]"
                                           }`}

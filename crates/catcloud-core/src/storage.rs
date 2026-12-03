@@ -521,6 +521,25 @@ impl Storage {
         let existing_nodes = load_nodes_for_subscription_in_tx(&tx, sub_id)?;
         let foreign_ids = load_foreign_node_ids_in_tx(&tx, sub_id)?;
 
+        // Preserve probe-verified direct-entry hosts (`entry_is_cn = 2`) across subscription
+        // refreshes even when node IDs are replaced or reallocated, without downgrading `2 -> 1`.
+        let mut existing_direct_hosts: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT LOWER(RTRIM(RTRIM(LTRIM(TRIM(server), '['), ']'), '.'))
+                 FROM nodes
+                 WHERE sub_id = ?1 AND entry_is_cn = 2 AND TRIM(server) <> ''",
+            )?;
+            let rows = stmt.query_map(params![sub_id], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                if let Ok(h) = r {
+                    if !h.is_empty() {
+                        existing_direct_hosts.insert(h);
+                    }
+                }
+            }
+        }
+
         let mut existing_by_id: HashMap<String, &ProxyNode> =
             HashMap::with_capacity(existing_nodes.len());
         let mut existing_by_fp: HashMap<String, Vec<String>> = HashMap::new();
@@ -631,7 +650,7 @@ impl Storage {
                 }
 
                 // Upsert all surviving and newly added nodes (preserving per-node preaccel_override
-                // when incoming does not explicitly specify one).
+                // and SQL-level `entry_is_cn` including probe-verified `2` without downgrading).
                 for (idx, incoming) in incoming_nodes.iter().enumerate() {
                     let Some(assigned_id) = assignments[idx].as_ref() else {
                         continue;
@@ -644,14 +663,16 @@ impl Storage {
                             node.preaccel_override = prev.preaccel_override;
                         }
                     }
-                    if node.entry_is_cn.is_none() {
-                        if let Some(prev) = existing_by_id.get(assigned_id) {
-                            if prev.server.trim().eq_ignore_ascii_case(node.server.trim()) {
-                                node.entry_is_cn = prev.entry_is_cn;
-                            }
+                    upsert_node_with_conn(&tx, &node)?;
+                    if !existing_direct_hosts.is_empty() && !node.is_udp_only_transport() {
+                        let norm_srv = normalize_server_host_key(&node.server);
+                        if existing_direct_hosts.contains(&norm_srv) {
+                            tx.execute(
+                                "UPDATE nodes SET entry_is_cn = 2 WHERE id = ?1",
+                                params![node.id],
+                            )?;
                         }
                     }
-                    upsert_node_with_conn(&tx, &node)?;
                 }
 
                 if !id_remap.is_empty() || !removed_unmapped_ids.is_empty() {
@@ -698,13 +719,6 @@ impl Storage {
                                 node.preaccel_override = prev.preaccel_override;
                             }
                         }
-                        if node.entry_is_cn.is_none() {
-                            if let Some(prev) = existing_by_id.get(cid) {
-                                if prev.server.trim().eq_ignore_ascii_case(node.server.trim()) {
-                                    node.entry_is_cn = prev.entry_is_cn;
-                                }
-                            }
-                        }
                         upsert_node_with_conn(&tx, &node)?;
                         updated_old_ids.insert(cid.to_string());
                         matched_indices.insert(idx);
@@ -732,13 +746,6 @@ impl Storage {
                                     node.preaccel_override = prev.preaccel_override;
                                 }
                             }
-                            if node.entry_is_cn.is_none() {
-                                if let Some(prev) = existing_by_id.get(&old_id) {
-                                    if prev.server.trim().eq_ignore_ascii_case(node.server.trim()) {
-                                        node.entry_is_cn = prev.entry_is_cn;
-                                    }
-                                }
-                            }
                             upsert_node_with_conn(&tx, &node)?;
                             updated_old_ids.insert(old_id);
                             continue;
@@ -759,6 +766,15 @@ impl Storage {
                     node.id = new_id;
                     node.sub_id = sub_id.to_string();
                     upsert_node_with_conn(&tx, &node)?;
+                    if !existing_direct_hosts.is_empty() && !node.is_udp_only_transport() {
+                        let norm_srv = normalize_server_host_key(&node.server);
+                        if existing_direct_hosts.contains(&norm_srv) {
+                            tx.execute(
+                                "UPDATE nodes SET entry_is_cn = 2 WHERE id = ?1",
+                                params![node.id],
+                            )?;
+                        }
+                    }
                     added_count += 1;
                 }
 
@@ -1189,13 +1205,17 @@ impl Storage {
         Ok(summaries)
     }
 
-    /// Collect deduplicated normalized server hosts for enabled non-UDP native `:443` nodes
-    /// needing domestic/overseas entry-IP classification.
+    /// Collect deduplicated normalized server hosts for enabled non-UDP nodes (both native `:443`
+    /// and non-`:443`) needing domestic/overseas entry-IP classification.
+    ///
+    /// Preserves the historical method name for compatibility; rows already marked as
+    /// probe-verified direct-preferred (`entry_is_cn = 2`) are skipped unless their `server`
+    /// changes so GeoDB refreshes never clobber broadcast-IP domestic transit verdicts.
     pub fn list_443_servers_needing_geo(&self, include_known: bool) -> CatResult<Vec<String>> {
         let sql = if include_known {
-            "SELECT DISTINCT server, protocol FROM nodes WHERE enabled != 0 AND is_443_native != 0 AND TRIM(server) != ''"
+            "SELECT DISTINCT server, protocol FROM nodes WHERE enabled != 0 AND TRIM(server) != '' AND (entry_is_cn IS NULL OR entry_is_cn != 2)"
         } else {
-            "SELECT DISTINCT server, protocol FROM nodes WHERE enabled != 0 AND is_443_native != 0 AND entry_is_cn IS NULL AND TRIM(server) != ''"
+            "SELECT DISTINCT server, protocol FROM nodes WHERE enabled != 0 AND entry_is_cn IS NULL AND TRIM(server) != ''"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], |row| {
@@ -1219,8 +1239,12 @@ impl Storage {
         Ok(servers)
     }
 
-    /// Persist `entry_is_cn` classification results for native `:443` nodes grouped by normalized
-    /// lowercase `server` host. Returns the number of rows whose `entry_is_cn` value actually changed.
+    /// Persist GeoIP `entry_is_cn` classification results (`0` = overseas, `1` = China Mainland)
+    /// for all non-UDP nodes grouped by normalized lowercase `server` host.
+    ///
+    /// Never overwrites `entry_is_cn = 2` (probe-verified direct-preferred domestic transit) so
+    /// GeoDB refreshes cannot regress broadcast-IP domestic entry hosts back to `0`.
+    /// Returns the number of rows whose `entry_is_cn` value actually changed.
     pub fn update_nodes_entry_is_cn_by_server(
         &self,
         host_is_cn: &HashMap<String, bool>,
@@ -1236,9 +1260,9 @@ impl Storage {
                 UPDATE nodes
                 SET entry_is_cn = ?1,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                WHERE is_443_native != 0
+                WHERE LOWER(TRIM(protocol)) NOT IN ('hysteria2', 'hy2', 'hysteria', 'tuic', 'wireguard')
                   AND LOWER(RTRIM(RTRIM(LTRIM(TRIM(server), '['), ']'), '.')) = ?2
-                  AND (entry_is_cn IS NULL OR entry_is_cn != ?1)
+                  AND (entry_is_cn IS NULL OR (entry_is_cn != 2 AND entry_is_cn != ?1))
                 ",
             )?;
             for (host, &is_cn) in host_is_cn {
@@ -1248,6 +1272,38 @@ impl Storage {
                 }
                 let val = bool_to_int(is_cn);
                 changed_total += stmt.execute(params![val, norm])?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed_total)
+    }
+
+    /// Persist probe-verified direct-preferred status (`entry_is_cn = 2`, mapped to `Some(true)` on
+    /// read) for normalized server hosts whose relay-wrapped probes failed while direct low-RTT
+    /// probes succeeded (such as domestic-broadcasted European IP transit entries).
+    pub fn mark_nodes_entry_direct_by_server(&self, hosts: &[String]) -> CatResult<usize> {
+        if hosts.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut changed_total = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "
+                UPDATE nodes
+                SET entry_is_cn = 2,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE LOWER(TRIM(protocol)) NOT IN ('hysteria2', 'hy2', 'hysteria', 'tuic', 'wireguard')
+                  AND LOWER(RTRIM(RTRIM(LTRIM(TRIM(server), '['), ']'), '.')) = ?1
+                  AND (entry_is_cn IS NULL OR entry_is_cn != 2)
+                ",
+            )?;
+            let mut seen = HashSet::new();
+            for host in hosts {
+                let norm = normalize_server_host_key(host);
+                if !norm.is_empty() && seen.insert(norm.clone()) {
+                    changed_total += stmt.execute(params![norm])?;
+                }
             }
         }
         tx.commit()?;
@@ -2226,6 +2282,11 @@ fn upsert_node_with_conn(conn: &Connection, node: &ProxyNode) -> CatResult<()> {
             tags_json = excluded.tags_json,
             enabled = excluded.enabled,
             entry_is_cn = CASE
+                WHEN nodes.entry_is_cn = 2
+                   AND (excluded.entry_is_cn IS NULL OR excluded.entry_is_cn = 1)
+                   AND LOWER(RTRIM(RTRIM(LTRIM(TRIM(nodes.server), '['), ']'), '.'))
+                     = LOWER(RTRIM(RTRIM(LTRIM(TRIM(excluded.server), '['), ']'), '.'))
+                   THEN 2
                 WHEN excluded.entry_is_cn IS NOT NULL THEN excluded.entry_is_cn
                 WHEN LOWER(RTRIM(RTRIM(LTRIM(TRIM(nodes.server), '['), ']'), '.'))
                    = LOWER(RTRIM(RTRIM(LTRIM(TRIM(excluded.server), '['), ']'), '.'))
@@ -6179,5 +6240,92 @@ mod tests {
         cn_iepl.entry_is_cn = None;
         storage.upsert_node(&cn_iepl).unwrap();
         assert_eq!(storage.get_node("n-cn-443").unwrap().unwrap().entry_is_cn, Some(true));
+    }
+
+    #[test]
+    fn v027_entry_is_cn_2_survives_upsert_and_subscription_refresh() {
+        let storage = Storage::open_in_memory().unwrap();
+        let sub = SubscriptionRecord {
+            id: "sub-direct-2".to_string(),
+            name: "Direct-Non443".to_string(),
+            kind: SubscriptionKind::Url,
+            url_or_cmd: "https://example.invalid/direct.yaml".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        storage.upsert_subscription(&sub).unwrap();
+
+        let mut node = ProxyNode {
+            id: "n-direct-1".to_string(),
+            sub_id: "sub-direct-2".to_string(),
+            name: "Edge-12022".to_string(),
+            protocol: "ss".to_string(),
+            server: "edge-direct.example.invalid".to_string(),
+            port: 12022,
+            is_443_native: false,
+            preaccel_eligible: true,
+            enabled: true,
+            ..Default::default()
+        };
+        storage.upsert_node(&node).unwrap();
+
+        // Mark probe-verified direct entry (`entry_is_cn = 2`).
+        let marked = storage
+            .mark_nodes_entry_direct_by_server(&["edge-direct.example.invalid".to_string()])
+            .unwrap();
+        assert_eq!(marked, 1);
+
+        // Read-modify-write (e.g. toggling per-node preaccel_override) passes `Some(true)` -> `1`
+        // into `upsert_node`, which must NOT downgrade `2 -> 1`.
+        let mut loaded = storage.get_node("n-direct-1").unwrap().unwrap();
+        assert_eq!(loaded.entry_is_cn, Some(true));
+        loaded.preaccel_override = Some(true);
+        storage.upsert_node(&loaded).unwrap();
+
+        // Subscription refresh (both ReplaceLatest & MergeDedup, including a new node on same host)
+        // must preserve `entry_is_cn = 2`.
+        node.entry_is_cn = None;
+        let node2 = ProxyNode {
+            id: "n-direct-2".to_string(),
+            sub_id: "sub-direct-2".to_string(),
+            name: "Edge-20197".to_string(),
+            protocol: "ss".to_string(),
+            server: "EDGE-DIRECT.EXAMPLE.INVALID.".to_string(),
+            port: 20197,
+            is_443_native: false,
+            preaccel_eligible: true,
+            enabled: true,
+            ..Default::default()
+        };
+        storage
+            .update_subscription_nodes_with_mode(
+                "sub-direct-2",
+                &[node.clone(), node2.clone()],
+                SubscriptionUpdateMode::ReplaceLatest,
+            )
+            .unwrap();
+        storage
+            .update_subscription_nodes_with_mode(
+                "sub-direct-2",
+                &[node.clone(), node2],
+                SubscriptionUpdateMode::MergeDedup,
+            )
+            .unwrap();
+
+        // Subsequent GeoIP refresh claiming the host is overseas (`false`) must NOT overwrite `2`.
+        let mut geo_verdicts = HashMap::new();
+        geo_verdicts.insert("edge-direct.example.invalid".to_string(), false);
+        let overwritten = storage
+            .update_nodes_entry_is_cn_by_server(&geo_verdicts)
+            .unwrap();
+        assert_eq!(overwritten, 0);
+        assert_eq!(
+            storage.get_node("n-direct-1").unwrap().unwrap().entry_is_cn,
+            Some(true)
+        );
+        assert_eq!(
+            storage.get_node("n-direct-2").unwrap().unwrap().entry_is_cn,
+            Some(true)
+        );
     }
 }

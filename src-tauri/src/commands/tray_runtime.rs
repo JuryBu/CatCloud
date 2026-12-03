@@ -332,6 +332,19 @@ pub fn effective_tun_enabled(state: &AppState, cfg: &AppConfig) -> bool {
 }
 
 
+/// Unified runtime check for whether CatCloud's own TUN virtual NIC is genuinely active inside the
+/// live Mihomo core (consistently checking `rt.running`, `effective_tun_enabled`, and
+/// `rt.tun_active_in_core` across all desktop control-plane modules).
+pub(crate) fn is_live_tun_active(
+    state: &AppState,
+    cfg: &AppConfig,
+    rt: &catcloud_core::core_adapter::CoreRuntimeStatus,
+    core_running: bool,
+) -> bool {
+    core_running && effective_tun_enabled(state, cfg) && rt.tun_active_in_core
+}
+
+
 pub(in crate::commands) fn has_non_empty_inline_override_yaml(cfg: &AppConfig) -> bool {
     cfg.rules_override
         .inline_override_yaml
@@ -560,26 +573,33 @@ fn build_tray_menu_state_with_verify_override(
         .unwrap_or(global_status.verify_latency_ms);
     let tun_priv_source = resolve_tun_privilege_source(state);
     let tun_ready = tun_priv_source != TunPrivilegeSource::None;
-    let eff_tun = if rt.running && rt.managed_by_service {
+    let eff_tun = if rt.running {
         cfg.tun.enabled && tun_ready && rt.tun_active_in_core
     } else {
         cfg.tun.enabled && tun_ready
     };
     let tun_need_elev = cfg.tun.enabled && !tun_ready;
     let tun_via_service = tun_priv_source == TunPrivilegeSource::Service;
-    let eff_tun_ready_for_takeover = if rt.running && rt.managed_by_service {
+    let eff_tun_ready_for_takeover = if rt.running {
         tun_ready && rt.tun_active_in_core
     } else {
         tun_ready
     };
     let proxy_active = is_proxy_takeover_active(rt.running, &cfg, eff_tun_ready_for_takeover);
+    let effective_install_state = if !cfg.preaccel.standalone_windivert_enabled
+        && global_status.install_state == "need_elevation"
+    {
+        "idle"
+    } else {
+        global_status.install_state.as_str()
+    };
     let global_mode_label = resolve_tray_preaccel_mode_label(
         cfg.preaccel.enabled,
         has_enabled_relays,
         proxy_active,
         global_status.running,
         global_status.is_windivert_active,
-        global_status.install_state.as_str(),
+        effective_install_state,
     );
 
     TrayMenuState {
@@ -727,14 +747,14 @@ pub(in crate::commands) fn build_tray_visual_state_with_verify_override(
     let is_direct_mode = effective_proxy_mode == ProxyMode::Direct;
     let tun_priv_source = resolve_tun_privilege_source(state);
     let tun_ready = tun_priv_source != TunPrivilegeSource::None;
-    let eff_tun = if rt.running && rt.managed_by_service {
+    let eff_tun = if rt.running {
         cfg.tun.enabled && tun_ready && rt.tun_active_in_core
     } else {
         cfg.tun.enabled && tun_ready
     };
     let tun_need_elev = cfg.tun.enabled && !tun_ready;
     let tun_via_service = tun_priv_source == TunPrivilegeSource::Service;
-    let eff_tun_ready_for_takeover = if rt.running && rt.managed_by_service {
+    let eff_tun_ready_for_takeover = if rt.running {
         tun_ready && rt.tun_active_in_core
     } else {
         tun_ready
@@ -834,7 +854,9 @@ pub(in crate::commands) fn build_tray_visual_state_with_verify_override(
         )
     {
         Some("正在准备提速组件…".to_string())
-    } else if cfg.preaccel.enabled && global_status.install_state == "need_elevation" {
+    } else if cfg.preaccel.wants_standalone_windivert()
+        && global_status.install_state == "need_elevation"
+    {
         Some("需管理员权限启用全局提速".to_string())
     } else if global_status.running {
         match global_status.socks_port {
@@ -1246,15 +1268,15 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
     };
     let tun_admin_ready = tun_priv_source != TunPrivilegeSource::None;
     let eff_tun_by_priv = cfg.tun.enabled && tun_admin_ready;
-    // Prevent false-green TUN reporting when the running core is managed by CatCloudHelperService
-    // and its live controller confirmed TUN did not activate inside the core.
-    let eff_tun = if rt.running && rt.managed_by_service {
+    // Prevent false-green TUN reporting across BOTH service-managed and elevated local cores
+    // whenever the live core controller confirmed TUN did not activate.
+    let eff_tun = if rt.running {
         eff_tun_by_priv && rt.tun_active_in_core
     } else {
         eff_tun_by_priv
     };
     let tun_need_elev = cfg.tun.enabled && !tun_admin_ready;
-    let eff_tun_ready_for_takeover = if rt.running && rt.managed_by_service {
+    let eff_tun_ready_for_takeover = if rt.running {
         tun_admin_ready && rt.tun_active_in_core
     } else {
         tun_admin_ready
@@ -1409,6 +1431,12 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
         portable_mode: state.paths.is_portable,
         last_update_check: cfg.update.last_checked_at.clone(),
         last_error: state.last_app_error_snapshot(),
+        tun_fallback_reason: if !eff_tun {
+            state.tun_fallback_reason_snapshot()
+        } else {
+            None
+        },
+        third_party_tun_conflict: state.third_party_tun_conflict_snapshot(),
     })
 }
 

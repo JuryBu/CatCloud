@@ -34,13 +34,13 @@ use crate::commands::system_proxy::maybe_spawn_auto_windivert_download;
 use crate::commands::system_proxy::relaunch_self_with_elevation_flags;
 use crate::commands::system_proxy::start_global_preaccel_engine;
 use crate::commands::system_proxy::sync_running_global_preaccel_if_active;
-use crate::commands::tray_runtime::effective_tun_enabled;
 use crate::commands::tray_runtime::emit_config_updated;
 use crate::commands::tray_runtime::emit_nodes_updated;
 use crate::commands::tray_runtime::emit_preaccel_verify_override_snapshots;
 use crate::commands::tray_runtime::emit_relays_updated;
 use crate::commands::tray_runtime::emit_runtime_snapshot;
 use crate::commands::tray_runtime::format_mihomo_error_for_user;
+use crate::commands::tray_runtime::is_live_tun_active;
 use crate::commands::tray_runtime::is_proxy_takeover_active;
 use crate::commands::tray_runtime::is_tun_privilege_ready;
 use crate::commands::tray_runtime::refresh_tray;
@@ -119,12 +119,12 @@ pub async fn refresh_443_entry_geo_internal(
                         "info",
                         "国内提速",
                         &format!(
-                            "智能识别 443 节点入口归属完成：更新 {updated_rows} 个节点（国内专线入口主机 {cn_hosts} 个自动跳过、海外直连主机 {overseas_hosts} 个已纳管提速）"
+                            "智能识别节点入口归属完成：更新 {updated_rows} 个节点（国内专线/直连入口主机 {cn_hosts} 个自动跳过、海外直连主机 {overseas_hosts} 个已纳管提速）"
                         ),
                     );
                     emit_nodes_updated(app);
                     let cfg = state.snapshot_config();
-                    if cfg.preaccel.enabled && cfg.preaccel.skip_443_native {
+                    if cfg.preaccel.enabled {
                         let _ = trigger_reload_if_running(app, state, false).await;
                         sync_tray_and_window_side_effects(app, state, &cfg);
                     }
@@ -451,11 +451,11 @@ pub async fn toggle_preaccel_internal(
     let old_preaccel_enabled = old_cfg.preaccel.enabled;
     let old_preaccel_global = old_cfg.preaccel.global_bypass_enabled;
     let mut cfg = (*old_cfg).clone();
-    let core_running =
-        state.snapshot_runtime().running || state.adapter.has_live_controller().await;
+    let rt_now = state.snapshot_runtime();
+    let core_running = rt_now.running || state.adapter.has_live_controller().await;
     let tun_ready = is_tun_privilege_ready(state);
     let proxy_active = is_proxy_takeover_active(core_running, &cfg, tun_ready);
-    let tun_active = core_running && cfg.tun.enabled && tun_ready;
+    let tun_active = is_live_tun_active(state, &cfg, &rt_now, core_running);
 
     if enabled {
         // Hard zero-relay gate: NEVER persist `preaccel.enabled = true` or spawn WinDivert
@@ -480,6 +480,13 @@ pub async fn toggle_preaccel_internal(
         }
 
         cfg.preaccel.sync_unified_enabled(true);
+        // When user turns ON domestic pre-acceleration while main proxy is OFF ("pure preaccel
+        // standalone mode"), automatically re-enable standalone WinDivert so toggling the master
+        // switch behaves intuitively even if the user previously turned off standalone WinDivert
+        // while running CatCloud's main proxy.
+        if !proxy_active && !cfg.preaccel.standalone_windivert_enabled {
+            cfg.preaccel.standalone_windivert_enabled = true;
+        }
         config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
         if let Ok(mut guard) = state.config.write() {
             *guard = Arc::new(cfg.clone());
@@ -490,10 +497,10 @@ pub async fn toggle_preaccel_internal(
             let _ = trigger_reload_if_running(app, state, false).await;
         }
 
-        // 2. When TUN is not already taking over all host traffic, ensure the standalone
-        //    lightweight 443 engine is running (WinDivert excludes CatCloud's full PID tree
-        //    so running alongside system-proxy mode has zero self-loop).
-        if !tun_active {
+        // 2. When TUN is not already taking over all host traffic AND standalone WinDivert is
+        //    enabled, ensure the standalone lightweight 443 engine is running (WinDivert excludes
+        //    CatCloud's full PID tree and user-excluded processes).
+        if !tun_active && cfg.preaccel.wants_standalone_windivert() {
             #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
             let wd_present =
                 locate_windivert_files(&state.paths, cfg.preaccel.windivert_dir.as_deref())
@@ -594,6 +601,17 @@ pub async fn toggle_preaccel_internal(
                     state.global_preaccel.set_install_state("need_elevation");
                 }
             }
+        } else if !tun_active {
+            if state.global_preaccel.status().running
+                || state.global_preaccel.status().mode == "suspended_for_tun"
+            {
+                let _ = state.global_preaccel.stop().await;
+            }
+            state.log_app_event(
+                "info",
+                "国内提速",
+                "已开启国内 443 提速（仅加速猫猫主代理，未启用底层 WinDivert 拦截第三方软件）",
+            );
         } else {
             let active_relays: Vec<String> = load_enabled_preaccel_relays(state)
                 .unwrap_or_default()
@@ -602,7 +620,9 @@ pub async fn toggle_preaccel_internal(
                 .collect();
             let _ = state.global_preaccel.suspend_for_tun(active_relays).await;
             state.log_app_event("info", "国内提速", "已开启国内 443 提速（虚拟网卡主核心统一生效）");
-            maybe_spawn_auto_windivert_download(app, state, &cfg);
+            if cfg.preaccel.wants_standalone_windivert() {
+                maybe_spawn_auto_windivert_download(app, state, &cfg);
+            }
         }
     } else {
         cfg.preaccel.sync_unified_enabled(false);
@@ -623,7 +643,7 @@ pub async fn toggle_preaccel_internal(
 
     sync_tray_and_window_side_effects(app, state, &cfg);
     let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&cfg));
-    if enabled && cfg.preaccel.skip_443_native {
+    if enabled {
         spawn_refresh_443_entry_geo(app, false);
     }
     Ok(enabled)
@@ -676,9 +696,12 @@ pub async fn update_global_preaccel_settings(
     scope: String,
     target_processes: Vec<String>,
     windivert_dir: Option<String>,
+    excluded_processes: Option<Vec<String>>,
+    standalone_windivert_enabled: Option<bool>,
 ) -> Result<GlobalPreAccelStatus, String> {
     let parsed_scope = parse_global_preaccel_scope(&scope)?;
     let normalized_processes = normalize_global_target_processes(target_processes);
+    let normalized_excluded = excluded_processes.map(normalize_global_target_processes);
     let normalized_dir = windivert_dir
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -687,6 +710,12 @@ pub async fn update_global_preaccel_settings(
     let mut cfg = state.clone_config();
     cfg.preaccel.global_scope = parsed_scope;
     cfg.preaccel.global_target_processes = normalized_processes;
+    if let Some(excluded) = normalized_excluded {
+        cfg.preaccel.global_excluded_processes = excluded;
+    }
+    if let Some(standalone_flag) = standalone_windivert_enabled {
+        cfg.preaccel.standalone_windivert_enabled = standalone_flag;
+    }
     cfg.preaccel.windivert_dir = normalized_dir;
 
     config::save(&state.paths, &cfg).map_err(|e| format!("保存底层全局提速设置失败：{e}"))?;
@@ -695,14 +724,19 @@ pub async fn update_global_preaccel_settings(
     }
 
     let was_running = state.global_preaccel.status().running;
-    let core_running =
-        state.snapshot_runtime().running || state.adapter.has_live_controller().await;
-    let tun_active = core_running && effective_tun_enabled(&state, &cfg);
-    let status = if was_running && cfg.preaccel.enabled && !tun_active {
+    let rt_now = state.snapshot_runtime();
+    let core_running = rt_now.running || state.adapter.has_live_controller().await;
+    let tun_active = is_live_tun_active(&state, &cfg, &rt_now, core_running);
+    let status = if !cfg.preaccel.wants_standalone_windivert() {
+        if was_running || state.global_preaccel.status().mode == "suspended_for_tun" {
+            let _ = state.global_preaccel.stop().await;
+        }
+        state.snapshot_global_preaccel()
+    } else if !tun_active {
         let relays = load_enabled_preaccel_relays(&state)?;
         if relays.is_empty() {
             state.snapshot_global_preaccel()
-        } else {
+        } else if was_running {
             let excluded_pids = collect_excluded_pids_for_global_preaccel(&state);
             match state
                 .global_preaccel
@@ -724,6 +758,25 @@ pub async fn update_global_preaccel_settings(
                     return Err(err.to_string());
                 }
             }
+        } else if standalone_windivert_enabled == Some(true) {
+            match start_global_preaccel_engine(&state, &cfg).await {
+                Ok(st) => {
+                    log_global_preaccel_verify_status(&state, "开启独立底层提速启动", &st);
+                    st
+                }
+                Err(err) => {
+                    state.log_app_event(
+                        "warning",
+                        "国内提速",
+                        &format!("开启独立底层提速引擎失败：{err}"),
+                    );
+                    sync_tray_and_window_side_effects(&app, &state, &cfg);
+                    let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&cfg));
+                    return Err(err);
+                }
+            }
+        } else {
+            state.snapshot_global_preaccel()
         }
     } else {
         state.snapshot_global_preaccel()
@@ -733,9 +786,15 @@ pub async fn update_global_preaccel_settings(
         "info",
         "国内提速",
         &format!(
-            "已更新底层全局提速设置（范围：{}，目标进程 {} 个）",
+            "已更新底层全局提速设置（独立透明加速：{}，范围：{}，额外纳入 {} 个，排除进程 {} 个）",
+            if cfg.preaccel.standalone_windivert_enabled {
+                "开启"
+            } else {
+                "关闭"
+            },
             cfg.preaccel.global_scope.as_str(),
-            cfg.preaccel.global_target_processes.len()
+            cfg.preaccel.global_target_processes.len(),
+            cfg.preaccel.global_excluded_processes.len()
         ),
     );
     sync_tray_and_window_side_effects(&app, &state, &cfg);
@@ -826,11 +885,11 @@ pub async fn install_windivert_driver(
             let _cfg_guard = state.config_transition_lock.lock().await;
             let latest_cfg = state.snapshot_config();
             let latest_rt = state.snapshot_runtime();
-            let tun_active = (latest_rt.running || state.adapter.has_live_controller().await)
-                && effective_tun_enabled(&state, &latest_cfg);
+            let core_running = latest_rt.running || state.adapter.has_live_controller().await;
+            let tun_active = is_live_tun_active(&state, &latest_cfg, &latest_rt, core_running);
             let current = state.snapshot_global_preaccel();
             if !state.shutting_down.load(Ordering::SeqCst)
-                && latest_cfg.preaccel.enabled
+                && latest_cfg.preaccel.wants_standalone_windivert()
                 && !tun_active
             {
                 if current.running && !current.is_windivert_active {
@@ -939,8 +998,8 @@ pub async fn verify_global_preaccel(
     let cfg = state.snapshot_config();
     let rt = state.snapshot_runtime();
     let core_running = rt.running || state.adapter.has_live_controller().await;
-    let tun_active = core_running && effective_tun_enabled(&state, &cfg);
-    if !cfg.preaccel.enabled || tun_active {
+    let tun_active = is_live_tun_active(&state, &cfg, &rt, core_running);
+    if !cfg.preaccel.wants_standalone_windivert() || tun_active {
         return Ok(state.snapshot_global_preaccel());
     }
 

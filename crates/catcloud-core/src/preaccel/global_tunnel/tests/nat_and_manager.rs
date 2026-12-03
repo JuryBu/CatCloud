@@ -1036,6 +1036,7 @@ async fn global_preaccel_runtime_meta_suspend_for_tun_stop_and_drop_lifecycle() 
 fn windivert_runtime_fingerprint_skips_restart_when_unchanged_and_restarts_on_changes() {
     let base_relays = vec![Ipv4Addr::new(203, 0, 113, 10), Ipv4Addr::new(198, 51, 100, 20)];
     let base_procs = vec!["mihomo.exe".to_string(), "ssh.exe".to_string()];
+    let base_excluded = vec!["clash-meta-serv.exe".to_string()];
     let mut base_pids = HashSet::new();
     base_pids.insert(1001);
     base_pids.insert(2002);
@@ -1047,6 +1048,7 @@ fn windivert_runtime_fingerprint_skips_restart_when_unchanged_and_restarts_on_ch
         true,
         GlobalPreAccelScope::ProxyAppsOnly,
         &base_procs,
+        &base_excluded,
         &base_pids,
     );
     // Reordered inputs and uppercase process names normalize to the identical fingerprint.
@@ -1057,6 +1059,7 @@ fn windivert_runtime_fingerprint_skips_restart_when_unchanged_and_restarts_on_ch
         true,
         GlobalPreAccelScope::ProxyAppsOnly,
         &["SSH.EXE".to_string(), "mihomo.exe".to_string()],
+        &["CLASH-META-SERV.EXE".to_string()],
         &base_pids,
     );
     assert_eq!(fp1, fp_same);
@@ -1064,6 +1067,19 @@ fn windivert_runtime_fingerprint_skips_restart_when_unchanged_and_restarts_on_ch
     assert!(!should_skip_windivert_restart(true, Some(&fp1), Some(&fp_same)));
     assert!(!should_skip_windivert_restart(false, None, Some(&fp_same)));
     assert!(!should_skip_windivert_restart(false, Some(&fp1), None));
+
+    // Changing excluded processes must invalidate the fingerprint so WinDivert rebuilds.
+    let fp_diff_excluded = WinDivertRuntimeFingerprint::from_inputs(
+        PathBuf::from(r"C:\CatCloud\bin\WinDivert64.dll"),
+        Some(PathBuf::from(r"C:\CatCloud\bin\WinDivert64.sys")),
+        &base_relays,
+        true,
+        GlobalPreAccelScope::ProxyAppsOnly,
+        &base_procs,
+        &["clash-meta-serv.exe".to_string(), "custom-vpn.exe".to_string()],
+        &base_pids,
+    );
+    assert!(!should_skip_windivert_restart(false, Some(&fp1), Some(&fp_diff_excluded)));
 
     // Any static config change must invalidate the fingerprint and force restart.
     let fp_diff_dll = WinDivertRuntimeFingerprint::from_inputs(
@@ -1073,6 +1089,7 @@ fn windivert_runtime_fingerprint_skips_restart_when_unchanged_and_restarts_on_ch
         true,
         GlobalPreAccelScope::ProxyAppsOnly,
         &base_procs,
+        &base_excluded,
         &base_pids,
     );
     assert!(!should_skip_windivert_restart(false, Some(&fp1), Some(&fp_diff_dll)));
@@ -1084,6 +1101,7 @@ fn windivert_runtime_fingerprint_skips_restart_when_unchanged_and_restarts_on_ch
         true,
         GlobalPreAccelScope::ProxyAppsOnly,
         &base_procs,
+        &base_excluded,
         &base_pids,
     );
     assert!(!should_skip_windivert_restart(false, Some(&fp1), Some(&fp_diff_sys)));
@@ -1095,6 +1113,7 @@ fn windivert_runtime_fingerprint_skips_restart_when_unchanged_and_restarts_on_ch
         true,
         GlobalPreAccelScope::ProxyAppsOnly,
         &base_procs,
+        &base_excluded,
         &base_pids,
     );
     assert!(!should_skip_windivert_restart(false, Some(&fp1), Some(&fp_none_sys)));
@@ -1106,6 +1125,7 @@ fn windivert_runtime_fingerprint_skips_restart_when_unchanged_and_restarts_on_ch
         false,
         GlobalPreAccelScope::ProxyAppsOnly,
         &base_procs,
+        &base_excluded,
         &base_pids,
     );
     assert!(!should_skip_windivert_restart(false, Some(&fp1), Some(&fp_diff_skip443)));
@@ -1117,6 +1137,7 @@ fn windivert_runtime_fingerprint_skips_restart_when_unchanged_and_restarts_on_ch
         true,
         GlobalPreAccelScope::AllNon443Tcp,
         &base_procs,
+        &base_excluded,
         &base_pids,
     );
     assert!(!should_skip_windivert_restart(false, Some(&fp1), Some(&fp_diff_scope)));
@@ -1128,6 +1149,7 @@ fn windivert_runtime_fingerprint_skips_restart_when_unchanged_and_restarts_on_ch
         true,
         GlobalPreAccelScope::ProxyAppsOnly,
         &["mihomo.exe".to_string(), "scp.exe".to_string()],
+        &base_excluded,
         &base_pids,
     );
     assert!(!should_skip_windivert_restart(false, Some(&fp1), Some(&fp_diff_procs)));
@@ -1141,9 +1163,102 @@ fn windivert_runtime_fingerprint_skips_restart_when_unchanged_and_restarts_on_ch
         true,
         GlobalPreAccelScope::ProxyAppsOnly,
         &base_procs,
+        &base_excluded,
         &changed_pids,
     );
     assert!(!should_skip_windivert_restart(false, Some(&fp1), Some(&fp_diff_pids)));
+}
+
+#[test]
+fn excluded_processes_override_proxy_listener_open_core_and_all_non_443_scope() {
+    let mut targets = HashSet::new();
+    targets.insert("clash-meta-serv.exe".to_string());
+    let mut excluded = HashSet::new();
+    excluded.insert("clash-meta-serv.exe".to_string());
+    let excluded_pids = HashSet::new();
+    let mut detected = HashMap::new();
+    detected.insert(21004, "local_proxy_listener");
+
+    // Without exclusion, `clash-meta-serv.exe` would match detected listener / open_core_name.
+    let empty_excluded = HashSet::new();
+    assert_eq!(
+        classify_intercept_process_with_exclusions(
+            21004,
+            Some("clash-meta-serv.exe"),
+            GlobalPreAccelScope::ProxyAppsOnly,
+            &targets,
+            &empty_excluded,
+            &excluded_pids,
+            &detected,
+        ),
+        Some("local_proxy_listener")
+    );
+
+    // With exclusion blacklist, it is strictly bypassed even in AllNon443Tcp scope.
+    assert_eq!(
+        classify_intercept_process_with_exclusions(
+            21004,
+            Some(r"C:\Apps\ThirdParty\clash-meta-serv.exe"),
+            GlobalPreAccelScope::AllNon443Tcp,
+            &targets,
+            &excluded,
+            &excluded_pids,
+            &detected,
+        ),
+        None
+    );
+
+    // Non-excluded proxy core still gets accelerated normally.
+    assert_eq!(
+        classify_intercept_process_with_exclusions(
+            30001,
+            Some("mihomo.exe"),
+            GlobalPreAccelScope::ProxyAppsOnly,
+            &targets,
+            &excluded,
+            &excluded_pids,
+            &detected,
+        ),
+        Some("open_core_name")
+    );
+}
+
+#[test]
+fn relay_fail_bypass_cache_trips_on_two_failures_resets_on_success_and_expires() {
+    let cache = RelayFailBypassCache::new();
+    let dst_ip = Ipv4Addr::new(45, 141, 171, 108);
+    let dst_port = 12022;
+    let other_port = 20197;
+    let t0 = Instant::now();
+
+    assert!(!cache.is_bypassed(dst_ip, dst_port, t0));
+    assert_eq!(cache.active_bypass_len(), 0);
+
+    // First failure does not trip bypass yet.
+    assert!(!cache.record_failure(dst_ip, dst_port, t0));
+    assert!(!cache.is_bypassed(dst_ip, dst_port, t0 + Duration::from_secs(1)));
+
+    // Second failure within 60s trips 10-minute bypass for exact (ip, port) only.
+    assert!(cache.record_failure(dst_ip, dst_port, t0 + Duration::from_secs(5)));
+    assert_eq!(cache.active_bypass_len(), 1);
+    assert!(cache.is_bypassed(dst_ip, dst_port, t0 + Duration::from_secs(10)));
+    assert!(!cache.is_bypassed(dst_ip, other_port, t0 + Duration::from_secs(10)));
+
+    // Expires after RELAY_BYPASS_TTL (600s).
+    assert!(!cache.is_bypassed(dst_ip, dst_port, t0 + RELAY_BYPASS_TTL + Duration::from_secs(10)));
+
+    // Success clears bypass state immediately.
+    cache.record_success(dst_ip, dst_port);
+    assert_eq!(cache.active_bypass_len(), 0);
+    assert!(!cache.is_bypassed(dst_ip, dst_port, t0 + Duration::from_secs(10)));
+
+    // Re-trip and verify clear() wipes everything.
+    cache.record_failure(dst_ip, dst_port, t0);
+    assert!(cache.record_failure(dst_ip, dst_port, t0 + Duration::from_secs(1)));
+    assert_eq!(cache.active_bypass_len(), 1);
+    cache.clear();
+    assert_eq!(cache.active_bypass_len(), 0);
+    assert!(!cache.is_bypassed(dst_ip, dst_port, t0 + Duration::from_secs(2)));
 }
 
 #[test]
@@ -1357,4 +1472,27 @@ fn nat_table_prune_expired_clear_and_shrink_to_fit_release_excess_capacity() {
     assert!(!table.may_contain_port(31023));
     table.shrink_to_fit();
     assert_eq!(table.len(), 0);
+}
+
+#[test]
+fn relay_fail_bypass_cache_lazily_prunes_expired_entries_and_restores_zero_active_count() {
+    let cache = RelayFailBypassCache::new();
+    let t0 = Instant::now();
+    let bad_ip = Ipv4Addr::new(198, 51, 100, 77);
+    let healthy_ip = Ipv4Addr::new(203, 0, 113, 88);
+
+    assert!(!cache.record_failure(bad_ip, 12022, t0));
+    assert!(cache.record_failure(bad_ip, 12022, t0 + Duration::from_secs(1)));
+    assert_eq!(cache.active_bypass_len(), 1);
+    assert!(cache.is_bypassed(bad_ip, 12022, t0 + Duration::from_secs(5)));
+
+    // Healthy endpoint success must not clear unrelated bypassed endpoint.
+    cache.record_success(healthy_ip, 443);
+    assert_eq!(cache.active_bypass_len(), 1);
+
+    // Once TTL (600s) elapses, checking any endpoint lazily prunes expired entries so
+    // `active_bypass_len()` drops back to 0 and lock-free fast-path resumes.
+    let after_ttl = t0 + Duration::from_secs(610);
+    assert!(!cache.is_bypassed(healthy_ip, 443, after_ttl));
+    assert_eq!(cache.active_bypass_len(), 0);
 }

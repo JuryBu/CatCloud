@@ -873,15 +873,31 @@ pub struct PreAccelConfig {
     /// main proxy is disabled, transparently accelerating third-party proxy cores or CLI tools.
     #[serde(default)]
     pub global_bypass_enabled: bool,
+    /// Independent toggle controlling whether the standalone WinDivert transparent interceptor
+    /// for third-party proxy apps is allowed to run when TUN is inactive or the main core stops.
+    /// Defaults to `true` for backward compatibility with existing configs, while allowing users
+    /// to disable third-party WinDivert interception without turning off CatCloud's in-core 443
+    /// pre-acceleration (`enabled`).
+    #[serde(default = "default_standalone_windivert_enabled")]
+    pub standalone_windivert_enabled: bool,
     /// Traffic scope for the standalone global :443 pre-acceleration engine.
     #[serde(default)]
     pub global_scope: GlobalPreAccelScope,
     /// Executable filenames accelerated when `global_scope == GlobalPreAccelScope::ProxyAppsOnly`.
     #[serde(default = "default_global_target_processes")]
     pub global_target_processes: Vec<String>,
+    /// High-priority executable exclusion blacklist (case-insensitive) that WinDivert must NEVER
+    /// intercept, taking precedence over dynamic local proxy listener detection and open-source
+    /// core name matching (e.g., excluding third-party clients like `clash-meta-serv.exe`).
+    #[serde(default)]
+    pub global_excluded_processes: Vec<String>,
     /// Optional custom directory containing `WinDivert64.dll` (or `WinDivert.dll`) and `WinDivert64.sys`.
     #[serde(default)]
     pub windivert_dir: Option<String>,
+}
+
+fn default_standalone_windivert_enabled() -> bool {
+    true
 }
 
 impl Default for PreAccelConfig {
@@ -899,8 +915,10 @@ impl Default for PreAccelConfig {
             campus_portal_guard: true,
             campus_direct_domains: Vec::new(),
             global_bypass_enabled: false,
+            standalone_windivert_enabled: true,
             global_scope: GlobalPreAccelScope::ProxyAppsOnly,
             global_target_processes: default_global_target_processes(),
+            global_excluded_processes: Vec::new(),
             windivert_dir: None,
         }
     }
@@ -926,6 +944,13 @@ impl PreAccelConfig {
     /// Return whether the unified domestic pre-acceleration master switch is enabled.
     pub fn is_unified_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Return whether standalone/WinDivert pre-acceleration for third-party apps is enabled.
+    /// Requires both the master pre-acceleration switch (`enabled`) and the independent
+    /// `standalone_windivert_enabled` toggle.
+    pub fn wants_standalone_windivert(&self) -> bool {
+        self.enabled && self.standalone_windivert_enabled
     }
 }
 

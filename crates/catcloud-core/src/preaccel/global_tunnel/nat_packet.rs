@@ -572,15 +572,19 @@ pub fn is_open_source_proxy_core_name(raw: &str) -> bool {
 /// 1. Unconditionally exclude `pid == 0`, `pid == 4`, every PID in `excluded_pids` (CatCloud full
 ///    descendant tree, standalone tunnel, main core), unresolvable/empty process names, and
 ///    `SYSTEM_AND_SELF_EXCLUDED_PROCESSES` / `catcloud*`.
-/// 2. Accept dynamic runtime proxy hosts (`detected_proxy_pids`).
-/// 3. Accept generic open-source proxy core stems (`OPEN_SOURCE_PROXY_CORE_STEMS`).
-/// 4. Accept explicitly configured user target executables (`target_processes_lower`).
-/// 5. In `AllNon443Tcp` scope, accept remaining public non-443 TCP flows as `"scope_all"`.
-pub fn classify_intercept_process(
+/// 2. Unconditionally exclude user-configured `excluded_processes_lower` (highest user precedence,
+///    overriding `detected_proxy_pids`, `OPEN_SOURCE_PROXY_CORE_STEMS`, `target_processes_lower`,
+///    and `AllNon443Tcp`).
+/// 3. Accept dynamic runtime proxy hosts (`detected_proxy_pids`).
+/// 4. Accept generic open-source proxy core stems (`OPEN_SOURCE_PROXY_CORE_STEMS`).
+/// 5. Accept explicitly configured user target executables (`target_processes_lower`).
+/// 6. In `AllNon443Tcp` scope, accept remaining public non-443 TCP flows as `"scope_all"`.
+pub fn classify_intercept_process_with_exclusions(
     pid: u32,
     process_name: Option<&str>,
     scope: GlobalPreAccelScope,
     target_processes_lower: &HashSet<String>,
+    excluded_processes_lower: &HashSet<String>,
     excluded_pids: &HashSet<u32>,
     detected_proxy_pids: &HashMap<u32, &'static str>,
 ) -> Option<&'static str> {
@@ -592,6 +596,9 @@ pub fn classify_intercept_process(
     // Windows PPL protected system processes) so they never bypass system exclusions.
     let lower = normalize_process_basename(name);
     if is_system_or_self_excluded_process(&lower) {
+        return None;
+    }
+    if !excluded_processes_lower.is_empty() && excluded_processes_lower.contains(&lower) {
         return None;
     }
     if let Some(&detected_reason) = detected_proxy_pids.get(&pid) {
@@ -607,6 +614,28 @@ pub fn classify_intercept_process(
         GlobalPreAccelScope::ProxyAppsOnly => None,
         GlobalPreAccelScope::AllNon443Tcp => Some("scope_all"),
     }
+}
+
+/// Backward-compatible wrapper around [`classify_intercept_process_with_exclusions`] with an empty
+/// user process exclusion blacklist.
+pub fn classify_intercept_process(
+    pid: u32,
+    process_name: Option<&str>,
+    scope: GlobalPreAccelScope,
+    target_processes_lower: &HashSet<String>,
+    excluded_pids: &HashSet<u32>,
+    detected_proxy_pids: &HashMap<u32, &'static str>,
+) -> Option<&'static str> {
+    let empty_excluded: HashSet<String> = HashSet::new();
+    classify_intercept_process_with_exclusions(
+        pid,
+        process_name,
+        scope,
+        target_processes_lower,
+        &empty_excluded,
+        excluded_pids,
+        detected_proxy_pids,
+    )
 }
 
 /// Pure policy check deciding whether an outbound TCP flow from `(pid, process_name)` should
@@ -1938,6 +1967,179 @@ pub async fn socks5_noauth_connect_ipv4(
     Ok(())
 }
 
+/// Maximum number of `(dst_ip, dst_port)` failure/bypass records retained by [`RelayFailBypassCache`].
+pub const MAX_RELAY_FAIL_BYPASS_ENTRIES: usize = 512;
+
+/// Sliding window for counting consecutive relay dial failures to the same `(dst_ip, dst_port)`.
+pub const RELAY_FAIL_WINDOW: Duration = Duration::from_secs(60);
+
+/// Consecutive relay dial failures within [`RELAY_FAIL_WINDOW`] required to engage direct bypass.
+pub const RELAY_FAIL_THRESHOLD: u32 = 2;
+
+/// Duration a tripped `(dst_ip, dst_port)` bypass entry stays active before re-trying the relay.
+pub const RELAY_BYPASS_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, Copy)]
+struct RelayFailEntry {
+    fail_count: u32,
+    first_fail_at: Instant,
+    last_fail_at: Instant,
+    bypass_until: Option<Instant>,
+}
+
+/// Bounded `(dst_ip, dst_port)` relay-failure circuit breaker for standalone WinDivert forwarding.
+///
+/// Uses a lock-free `AtomicUsize` active-bypass sentinel so the packet worker SYN hot path pays
+/// zero lock overhead when no destinations are currently tripped. When a destination fails
+/// `socks5_noauth_connect_ipv4` twice within 60 seconds (excluding self-test and shutdown), it is
+/// bypassed straight to the physical NIC for 10 minutes so third-party proxy clients with
+/// relay-incompatible domestic/broadcast entrances are never blackholed.
+#[derive(Debug)]
+pub struct RelayFailBypassCache {
+    active_bypass_count: AtomicUsize,
+    entries: std::sync::RwLock<HashMap<(Ipv4Addr, u16), RelayFailEntry>>,
+}
+
+impl Default for RelayFailBypassCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RelayFailBypassCache {
+    pub fn new() -> Self {
+        Self {
+            active_bypass_count: AtomicUsize::new(0),
+            entries: std::sync::RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn recount_active_bypasses(map: &HashMap<(Ipv4Addr, u16), RelayFailEntry>, now: Instant) -> usize {
+        map.values()
+            .filter(|e| e.bypass_until.is_some_and(|until| until > now))
+            .count()
+    }
+
+    /// Lock-free fast check on the SYN hot path: returns `true` when `(dst_ip, dst_port)` is
+    /// currently inside an active direct-bypass TTL window. Lazily prunes expired bypass entries
+    /// via non-blocking `try_write` so `active_bypass_count` returns to 0 after TTL expiration.
+    #[inline]
+    pub fn is_bypassed(&self, dst_ip: Ipv4Addr, dst_port: u16, now: Instant) -> bool {
+        if self.active_bypass_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let (hit, needs_prune) = {
+            let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(&(dst_ip, dst_port)) {
+                match entry.bypass_until {
+                    Some(until) if until > now => (true, false),
+                    Some(_) => (false, true),
+                    None => (false, false),
+                }
+            } else {
+                // Check cheaply if any active bypass expired when table is small so idle expired
+                // entries do not permanently pin `active_bypass_count > 0`.
+                let any_expired = guard
+                    .values()
+                    .any(|e| e.bypass_until.is_some_and(|until| until <= now));
+                (false, any_expired)
+            }
+        };
+        if needs_prune {
+            if let Ok(mut guard) = self.entries.try_write() {
+                guard.retain(|_, v| {
+                    v.bypass_until.is_some_and(|until| until > now)
+                        || now.saturating_duration_since(v.last_fail_at) < RELAY_FAIL_WINDOW
+                });
+                let active = Self::recount_active_bypasses(&guard, now);
+                self.active_bypass_count.store(active, Ordering::Release);
+            }
+        }
+        hit
+    }
+
+    /// Record a genuine upstream SOCKS5 dial failure for `(dst_ip, dst_port)`.
+    /// Returns `true` when this failure newly activates or re-activates a 10-minute bypass.
+    pub fn record_failure(&self, dst_ip: Ipv4Addr, dst_port: u16, now: Instant) -> bool {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        let key = (dst_ip, dst_port);
+        if guard.len() >= MAX_RELAY_FAIL_BYPASS_ENTRIES && !guard.contains_key(&key) {
+            guard.retain(|_, v| {
+                v.bypass_until.is_some_and(|until| until > now)
+                    || now.saturating_duration_since(v.last_fail_at) < RELAY_FAIL_WINDOW
+            });
+            if guard.len() >= MAX_RELAY_FAIL_BYPASS_ENTRIES {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_fail_at)
+                    .map(|(k, _)| *k)
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+
+        let entry = guard.entry(key).or_insert(RelayFailEntry {
+            fail_count: 0,
+            first_fail_at: now,
+            last_fail_at: now,
+            bypass_until: None,
+        });
+
+        let was_bypassed = entry.bypass_until.is_some_and(|until| until > now);
+        if now.saturating_duration_since(entry.first_fail_at) > RELAY_FAIL_WINDOW {
+            entry.fail_count = 1;
+            entry.first_fail_at = now;
+        } else {
+            entry.fail_count = entry.fail_count.saturating_add(1);
+        }
+        entry.last_fail_at = now;
+
+        let mut newly_tripped = false;
+        if entry.fail_count >= RELAY_FAIL_THRESHOLD {
+            entry.bypass_until = Some(now + RELAY_BYPASS_TTL);
+            if !was_bypassed {
+                newly_tripped = true;
+            }
+        }
+
+        let active = Self::recount_active_bypasses(&guard, now);
+        self.active_bypass_count.store(active, Ordering::Release);
+        newly_tripped
+    }
+
+    /// Reset failure/bypass tracking for `(dst_ip, dst_port)` after a successful relay handshake.
+    /// Always checks membership under a shared read lock first so healthy connections never
+    /// contend on the write lock against the WinDivert packet hot path.
+    pub fn record_success(&self, dst_ip: Ipv4Addr, dst_port: u16) {
+        let key = (dst_ip, dst_port);
+        {
+            let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+            if !guard.contains_key(&key) {
+                return;
+            }
+        }
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if guard.remove(&key).is_some() {
+            let active = Self::recount_active_bypasses(&guard, Instant::now());
+            self.active_bypass_count.store(active, Ordering::Release);
+        }
+    }
+
+    /// Clear all recorded failure and bypass entries (e.g. when relays change or engine restarts).
+    pub fn clear(&self) {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        guard.shrink_to_fit();
+        self.active_bypass_count.store(0, Ordering::Release);
+    }
+
+    /// Return the number of currently active bypassed endpoints (primarily for tests/diagnostics).
+    pub fn active_bypass_len(&self) -> usize {
+        self.active_bypass_count.load(Ordering::Acquire)
+    }
+}
+
 /// Forward an accepted loopback-reflected TCP connection through the standalone :443 SOCKS5 tunnel.
 ///
 /// Security invariant: any connection whose `(peer_ip, peer_port)` is not registered in
@@ -1946,7 +2148,36 @@ pub async fn socks5_noauth_connect_ipv4(
     any(not(target_os = "windows"), target_arch = "aarch64"),
     allow(dead_code)
 )]
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(in crate::preaccel) async fn forward_redirected_stream(
+    client_stream: TcpStream,
+    peer_addr: SocketAddr,
+    socks_port: u16,
+    nat_table: Arc<NatTable>,
+    metrics: Arc<GlobalPreAccelMetrics>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    self_test_accepted: Option<Arc<AtomicU64>>,
+) {
+    forward_redirected_stream_with_fail_cache(
+        client_stream,
+        peer_addr,
+        socks_port,
+        nat_table,
+        metrics,
+        shutdown_rx,
+        self_test_accepted,
+        None,
+    )
+    .await;
+}
+
+#[cfg_attr(
+    any(not(target_os = "windows"), target_arch = "aarch64"),
+    allow(dead_code)
+)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::preaccel) async fn forward_redirected_stream_with_fail_cache(
     mut client_stream: TcpStream,
     peer_addr: SocketAddr,
     socks_port: u16,
@@ -1954,6 +2185,7 @@ pub(in crate::preaccel) async fn forward_redirected_stream(
     metrics: Arc<GlobalPreAccelMetrics>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     self_test_accepted: Option<Arc<AtomicU64>>,
+    relay_fail_cache: Option<Arc<RelayFailBypassCache>>,
 ) {
     if *shutdown_rx.borrow() {
         return;
@@ -2026,12 +2258,33 @@ pub(in crate::preaccel) async fn forward_redirected_stream(
         Ok(inner) => inner,
         Err(_) => Err(CatError::Core("SOCKS5 握手超时".to_string())),
     } {
+        if !is_self_test && !*shutdown_rx.borrow() {
+            if let Some(ref fail_cache) = relay_fail_cache {
+                if fail_cache.record_failure(entry.orig_dst_ip, entry.orig_dst_port, Instant::now())
+                {
+                    tracing::warn!(
+                        "global preaccel auto-bypassed {}:{} (process={}) for {}s after {} consecutive relay dial failures: {err}",
+                        entry.orig_dst_ip,
+                        entry.orig_dst_port,
+                        entry.process_name,
+                        RELAY_BYPASS_TTL.as_secs(),
+                        RELAY_FAIL_THRESHOLD,
+                    );
+                }
+            }
+        }
         tracing::debug!(
             "global preaccel SOCKS5 CONNECT to {}:{} failed: {err}",
             entry.orig_dst_ip,
             entry.orig_dst_port
         );
         return;
+    }
+
+    if !is_self_test {
+        if let Some(ref fail_cache) = relay_fail_cache {
+            fail_cache.record_success(entry.orig_dst_ip, entry.orig_dst_port);
+        }
     }
 
     if *shutdown_rx.borrow() {

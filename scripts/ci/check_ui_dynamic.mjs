@@ -617,6 +617,188 @@ async function main() {
       failures.push(`SpeedTest preaccel badge & override toggle check failed: ${JSON.stringify(speedTestPreaccelCheck)}`);
     }
 
+    // Check 12: v0.2.7 reliability & coexistence UI (honest sys-proxy-only CN leak warning at 1200x780 & 920x620,
+    // non-443 domestic entry badge + toggle roundtrip, standalone WinDivert switch & excluded process blacklist)
+    await navigateAndWait(cdp, `${baseUrl}/`, '[data-testid="home-probe-active-node-btn"]');
+    const v027HomeWarnCheck = await cdp.evalJson(`(() => {
+      const warnBox = document.querySelector('[data-testid="home-sysproxy-only-warning"]');
+      const enableBtn = document.querySelector('[data-testid="home-sysproxy-enable-tun-btn"]');
+      const warnText = warnBox?.textContent || "";
+      const bodyText = document.body.innerText || "";
+      const hasQuicHint = warnText.includes("QUIC") && warnText.includes("国内 IP");
+      const noMisleadingGreen = !bodyText.includes("已接管电脑网络流量");
+      const overflow1200 = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return {
+        ok: Boolean(warnBox && enableBtn && hasQuicHint && noMisleadingGreen && !overflow1200),
+        hasWarn: Boolean(warnBox),
+        hasEnableBtn: Boolean(enableBtn),
+        hasQuicHint,
+        noMisleadingGreen,
+        overflow1200,
+      };
+    })()`);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 920,
+      height: 620,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    const v027NarrowOverflow = await cdp.evalJson(`(() => {
+      const warnBox = document.querySelector('[data-testid="home-sysproxy-only-warning"]');
+      const rect = warnBox ? warnBox.getBoundingClientRect() : null;
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        warnFits: Boolean(rect && rect.height >= 20 && rect.right <= window.innerWidth + 1),
+      };
+    })()`);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200,
+      height: 780,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    if (
+      !v027HomeWarnCheck.ok ||
+      v027NarrowOverflow.scrollWidth > v027NarrowOverflow.innerWidth + 1 ||
+      !v027NarrowOverflow.warnFits
+    ) {
+      failures.push(
+        `v0.2.7 Home sys-proxy-only CN warning check failed: ${JSON.stringify({ v027HomeWarnCheck, v027NarrowOverflow })}`
+      );
+    }
+
+    const v027Non443AndWinDivertCheck = await cdp.evalJson(`(async () => {
+      const nodesNav = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("节点与测速")
+      );
+      if (!nodesNav) return { ok: false, reason: "nodes nav not found" };
+      nodesNav.click();
+      await new Promise((r) => setTimeout(r, 400));
+      const toggles = Array.from(document.querySelectorAll('[data-testid="speedtest-row-preaccel-toggle"]'));
+      const non443Btn = toggles.find(
+        (el) =>
+          el.getAttribute("data-preaccel-kind") === "skipped_domestic_entry" &&
+          (el.textContent || "").trim() === "国内入口直连"
+      );
+      let non443ToggleOk = false;
+      if (non443Btn) {
+        non443Btn.click();
+        await new Promise((r) => setTimeout(r, 250));
+        const forced = Array.from(document.querySelectorAll('[data-testid="speedtest-row-preaccel-toggle"]')).find(
+          (el) => (el.textContent || "").trim() === "强提速"
+        );
+        if (forced) {
+          forced.click();
+          await new Promise((r) => setTimeout(r, 250));
+          non443ToggleOk = Array.from(
+            document.querySelectorAll('[data-testid="speedtest-row-preaccel-toggle"]')
+          ).some((el) => el.getAttribute("data-preaccel-kind") === "skipped_domestic_entry");
+        }
+      }
+
+      const preaccelNav = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("国内提速")
+      );
+      if (!preaccelNav) return { ok: false, reason: "preaccel nav not found" };
+      preaccelNav.click();
+      await new Promise((r) => setTimeout(r, 400));
+      const advBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("高级设置")
+      );
+      if (advBtn && !document.querySelector('[data-testid="standalone-windivert-toggle"]')) {
+        advBtn.click();
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      const standaloneToggle = document.querySelector('[data-testid="standalone-windivert-toggle"]');
+      const excludedBox = document.querySelector('[data-testid="windivert-excluded-processes-box"]');
+      // Real toggle roundtrip for standalone WinDivert switch (verifies notice shown & contradictory admin CTA hidden when OFF)
+      let standaloneRoundtripOk = false;
+      if (standaloneToggle) {
+        const beforeChecked = standaloneToggle.getAttribute("aria-checked");
+        standaloneToggle.click();
+        await new Promise((r) => setTimeout(r, 250));
+        const afterOff = document.querySelector('[data-testid="standalone-windivert-toggle"]')?.getAttribute("aria-checked");
+        const hasDisabledNotice = Boolean(document.querySelector('[data-testid="windivert-standalone-disabled-notice"]'));
+        const noContradictoryAdminBtn = !document.querySelector('[data-testid="windivert-relaunch-admin-btn"]');
+        document.querySelector('[data-testid="standalone-windivert-toggle"]')?.click();
+        await new Promise((r) => setTimeout(r, 250));
+        const afterRestore = document.querySelector('[data-testid="standalone-windivert-toggle"]')?.getAttribute("aria-checked");
+        standaloneRoundtripOk =
+          beforeChecked === "true" &&
+          afterOff === "false" &&
+          hasDisabledNotice &&
+          noContradictoryAdminBtn &&
+          afterRestore === "true";
+      }
+
+      // Real add & remove chip roundtrip for excluded processes blacklist
+      let excludedRoundtripOk = false;
+      const input = document.querySelector('[data-testid="windivert-excluded-input"]');
+      const submitBtn = document.querySelector('[data-testid="windivert-excluded-submit"]');
+      if (input && submitBtn) {
+        const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+        nativeSetter?.call(input, "custom-third-party.exe");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 120));
+        submitBtn.click();
+        await new Promise((r) => setTimeout(r, 250));
+        const removeBtn = document.querySelector('button[aria-label="移出排除 custom-third-party.exe"]');
+        if (removeBtn) {
+          removeBtn.click();
+          await new Promise((r) => setTimeout(r, 250));
+          excludedRoundtripOk = !document.querySelector('button[aria-label="移出排除 custom-third-party.exe"]');
+        }
+      }
+
+      const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return {
+        ok: Boolean(
+          non443Btn &&
+          non443ToggleOk &&
+          standaloneToggle &&
+          excludedBox &&
+          standaloneRoundtripOk &&
+          excludedRoundtripOk &&
+          !overflow
+        ),
+        hasNon443: Boolean(non443Btn),
+        non443ToggleOk,
+        hasStandaloneToggle: Boolean(standaloneToggle),
+        hasExcludedBox: Boolean(excludedBox),
+        standaloneRoundtripOk,
+        excludedRoundtripOk,
+        overflow,
+      };
+    })()`);
+    // Narrow 920x620 viewport check on WinDivertDiagPanel itself
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 920,
+      height: 620,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    const v027WinDivertNarrow = await cdp.evalJson(`({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    })`);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200,
+      height: 780,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    if (
+      !v027Non443AndWinDivertCheck.ok ||
+      v027WinDivertNarrow.scrollWidth > v027WinDivertNarrow.innerWidth + 1
+    ) {
+      failures.push(
+        `v0.2.7 non-443 domestic badge & WinDivert exclusion UI check failed: ${JSON.stringify({ v027Non443AndWinDivertCheck, v027WinDivertNarrow })}`
+      );
+    }
+
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
     if (failures.length > 0) {
       console.error(`DYNAMIC UI CHECK FAILED (${failures.length} issue(s)) in ${elapsedSec}s:`);
@@ -624,7 +806,7 @@ async function main() {
       process.exitCode = 1;
     } else {
       console.log(
-        `DYNAMIC UI CHECK PASSED (11/11 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail, smart-443 preaccel badges & override toggle) in ${elapsedSec}s`
+        `DYNAMIC UI CHECK PASSED (12/12 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail, smart-443 preaccel badges & override toggle, v0.2.7 sysproxy CN warning + non-443 domestic badge + WinDivert exclusion UI) in ${elapsedSec}s`
       );
     }
   } finally {

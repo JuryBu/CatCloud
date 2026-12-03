@@ -29,9 +29,11 @@ pub(super) use driver_guard::WINDIVERT_ARM64_UNSUPPORTED_MSG;
 
 pub use nat_packet::{
     AcceleratedProcessStat, DOMESTIC_PUBLIC_DNS_IPV4S, GlobalPreAccelMetrics, Ipv4TcpMeta,
-    MAX_NAT_ENTRIES, NAT_CLOSING_GRACE, NAT_IDLE_TIMEOUT, NatEntry, NatKey, NatPacketView,
-    NatTable, SELF_TEST_DETECTED_BY, build_windivert_filter, build_windivert_filter_with_options,
-    clamp_tcp_syn_mss, classify_intercept_process, collect_enabled_relay_ipv4s, is_domestic_ipv4,
+    MAX_NAT_ENTRIES, MAX_RELAY_FAIL_BYPASS_ENTRIES, NAT_CLOSING_GRACE, NAT_IDLE_TIMEOUT, NatEntry,
+    NatKey, NatPacketView, NatTable, RELAY_BYPASS_TTL, RELAY_FAIL_THRESHOLD, RELAY_FAIL_WINDOW,
+    RelayFailBypassCache, SELF_TEST_DETECTED_BY, build_windivert_filter,
+    build_windivert_filter_with_options, clamp_tcp_syn_mss, classify_intercept_process,
+    classify_intercept_process_with_exclusions, collect_enabled_relay_ipv4s, is_domestic_ipv4,
     is_non_proxy_communication_process, is_open_source_proxy_core_name,
     is_physical_nic_descriptor, is_system_or_self_excluded_process, normalize_process_basename,
     parse_ipv4_tcp_packet, rewrite_ipv4_tcp_dst, rewrite_ipv4_tcp_from_loopback,
@@ -44,7 +46,13 @@ use nat_packet::MAX_PROCESS_STATS;
     any(not(target_os = "windows"), target_arch = "aarch64"),
     allow(unused_imports)
 )]
-pub(super) use nat_packet::{ExcludedPidTracker, forward_redirected_stream};
+pub(super) use nat_packet::{ExcludedPidTracker, forward_redirected_stream_with_fail_cache};
+#[cfg(test)]
+#[cfg_attr(
+    any(not(target_os = "windows"), target_arch = "aarch64"),
+    allow(unused_imports)
+)]
+pub(super) use nat_packet::forward_redirected_stream;
 
 pub use manager::{
     GlobalPreAccelManager, GlobalPreAccelStatus, STANDALONE_TUNNEL_GOGC,

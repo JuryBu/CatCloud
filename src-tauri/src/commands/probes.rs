@@ -23,14 +23,54 @@ use tauri::Emitter;
 use tauri::State;
 
 use crate::commands::core_lifecycle::refresh_node_proxy_name_map;
+use crate::commands::core_lifecycle::trigger_reload_if_running;
 use crate::commands::groups_strategy::reconcile_group_best_node_internal;
 use crate::commands::groups_strategy::select_reconcilable_active_group_ids;
 use crate::commands::state::AppState;
 use crate::commands::state::EVENT_PROBE_PROGRESS;
 use crate::commands::tray_runtime::ProbeRunningGuard;
+use crate::commands::tray_runtime::emit_nodes_updated;
 use crate::commands::tray_runtime::has_existing_enabled_active_relay;
 use crate::commands::tray_runtime::is_preaccel_pool_lb_effective;
 use crate::commands::tray_runtime::sync_tray_and_window_side_effects;
+
+/// Hard maximum direct latency (ms) to auto-classify a server host as a domestic/low-RTT direct
+/// entry (`entry_is_cn = 2`) when pre-accelerated L0 failed while the relay itself is verified alive.
+pub(in crate::commands) const AUTO_DIRECT_ENTRY_MAX_LATENCY_MS: f64 = 80.0;
+
+fn normalize_probe_server_host(server: &str) -> String {
+    server
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn is_ipv6_literal_host(server: &str) -> bool {
+    let trimmed = server.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+pub(in crate::commands) fn is_node_eligible_for_auto_direct_retry(
+    node: &ProxyNode,
+    skip_443_native: bool,
+) -> bool {
+    node.preaccel_override.is_none()
+        && node.should_apply_preaccel(skip_443_native)
+        && !node.is_udp_only_transport()
+        && !is_ipv6_literal_host(&node.server)
+}
+
+pub(in crate::commands) fn should_persist_auto_direct_entry(
+    relay_confirmed_alive: bool,
+    direct_l0_ok: bool,
+    direct_latency_ms: Option<f64>,
+) -> bool {
+    relay_confirmed_alive
+        && direct_l0_ok
+        && direct_latency_ms.is_some_and(|ms| ms.is_finite() && ms > 0.0 && ms <= AUTO_DIRECT_ENTRY_MAX_LATENCY_MS)
+}
 
 #[tauri::command]
 pub fn list_probe_definitions(state: State<'_, AppState>) -> Result<Vec<ProbeDefinition>, String> {
@@ -256,6 +296,9 @@ pub async fn run_isolated_probes(
     let mut snapshots: HashMap<String, ProbeSnapshot> = HashMap::new();
     let mut summary_acc = IsolatedProbeRunAccumulator::default();
     let mut errors: Vec<String> = Vec::new();
+    let mut confirmed_direct_hosts: HashSet<String> = HashSet::new();
+    let mut auto_direct_hosts: HashSet<String> = HashSet::new();
+    let can_auto_direct_retry = used_preaccel && !latency_probe_ids.is_empty();
     state.log_app_event(
         "info",
         "后台测速",
@@ -285,11 +328,28 @@ pub async fn run_isolated_probes(
         });
     let effective_concurrency: usize = if includes_bandwidth { 1 } else { 3 };
 
-    for chunk in target_nodes.chunks(BATCH_SIZE) {
+    for raw_chunk in target_nodes.chunks(BATCH_SIZE) {
         if *cancel_rx.borrow() {
             cancelled = true;
             break;
         }
+
+        // Reuse hosts already confirmed as domestic/low-RTT direct entries in earlier chunks of
+        // this same run so subsequent chunks avoid repeating full pre-accelerated timeouts.
+        let chunk_buf: Vec<ProxyNode> = raw_chunk
+            .iter()
+            .map(|n| {
+                let mut cloned = n.clone();
+                if cloned.preaccel_override.is_none()
+                    && cloned.entry_is_cn != Some(true)
+                    && confirmed_direct_hosts.contains(&normalize_probe_server_host(&cloned.server))
+                {
+                    cloned.entry_is_cn = Some(true);
+                }
+                cloned
+            })
+            .collect();
+        let chunk = chunk_buf.as_slice();
 
         let probe_core = match tokio::select! {
             biased;
@@ -319,6 +379,31 @@ pub async fn run_isolated_probes(
                 break;
             }
         };
+
+        let wrapped_node_ids: HashSet<String> = if used_preaccel {
+            chunk
+                .iter()
+                .filter(|n| n.should_apply_preaccel(cfg.preaccel.skip_443_native))
+                .map(|n| n.id.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let auto_retry_eligible_ids: HashSet<String> = if can_auto_direct_retry {
+            chunk
+                .iter()
+                .filter(|n| is_node_eligible_for_auto_direct_retry(n, cfg.preaccel.skip_443_native))
+                .map(|n| n.id.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let mut chunk_final_results: HashMap<
+            String,
+            (ProbeSnapshot, Vec<catcloud_core::models::ProbeResultRecord>),
+        > = HashMap::with_capacity(chunk.len());
+        let mut failed_wrapped_auto_ids: HashSet<String> = HashSet::new();
+        let mut chunk_wrapped_l0_ok = false;
 
         let sem = Arc::new(tokio::sync::Semaphore::new(effective_concurrency));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(
@@ -391,11 +476,27 @@ pub async fn run_isolated_probes(
 
             match outcome {
                 Ok(report) => {
-                    summary_acc.record_node(
-                        &report.snapshot,
-                        Some(&report.records),
-                        &latency_probe_ids,
-                    );
+                    let l0_ok = if !latency_probe_ids.is_empty() {
+                        report
+                            .records
+                            .iter()
+                            .any(|r| latency_probe_ids.contains(&r.probe_id) && r.ok)
+                    } else {
+                        report.snapshot.ok
+                            && report
+                                .snapshot
+                                .latency_ms
+                                .is_some_and(|v| v.is_finite() && v > 0.0)
+                    };
+                    if wrapped_node_ids.contains(&nid) {
+                        if l0_ok {
+                            chunk_wrapped_l0_ok = true;
+                        } else if auto_retry_eligible_ids.contains(&nid) {
+                            failed_wrapped_auto_ids.insert(nid.clone());
+                        }
+                    }
+                    chunk_final_results
+                        .insert(nid.clone(), (report.snapshot.clone(), report.records.clone()));
                     // Persist new probe records then read back the merged full snapshot from SQLite
                     // so fast latency checks never wipe previously measured upload/download/unlock data.
                     let snap = if let Ok(mut db) = state.storage.lock() {
@@ -470,9 +571,255 @@ pub async fn run_isolated_probes(
                 let _ = h.await;
             }
         }
+        // Verify end-to-end relay forwarding BEFORE shutting down `probe_core` whenever every
+        // wrapped node in this chunk failed L0, so dead/auth-broken relays never falsely persist
+        // `entry_is_cn = 2` on nearby overseas nodes.
+        let chunk_relay_confirmed_alive = if !cancelled
+            && can_auto_direct_retry
+            && !failed_wrapped_auto_ids.is_empty()
+        {
+            if chunk_wrapped_l0_ok {
+                true
+            } else {
+                probe_core
+                    .probe_relay_e2e_alive(preaccel_relays.len(), Duration::from_secs(2))
+                    .await
+            }
+        } else {
+            false
+        };
         let _ = probe_core.shutdown().await;
+
+        // Auto-direct fallback contrast re-probe for domestic/optimized non-443 entries that
+        // time out when wrapped through domestic cloud relays (relay-on-relay rejection):
+        // only enabled when latency probes are selected; re-probes L0-failed auto-wrapped nodes
+        // without preaccel, replaces their failed results when direct succeeds, and only persists
+        // `entry_is_cn = 2` when the relay itself passed E2E forwarding verification in this chunk
+        // AND direct latency <= 80ms.
+        if !cancelled && can_auto_direct_retry && !failed_wrapped_auto_ids.is_empty() {
+            let direct_retry_nodes: Vec<ProxyNode> = chunk
+                .iter()
+                .filter(|n| failed_wrapped_auto_ids.contains(&n.id))
+                .cloned()
+                .collect();
+            if !direct_retry_nodes.is_empty() {
+                let direct_core_res = tokio::select! {
+                    biased;
+                    _ = cancel_rx.wait_for(|&c| c) => Err("cancelled".to_string()),
+                    res = IsolatedProbeCore::spawn_with_options_and_preaccel_pool(
+                        &mihomo_bin,
+                        &temp_root,
+                        &state.job_guard,
+                        &direct_retry_nodes,
+                        &[],
+                        DEFAULT_READY_TIMEOUT,
+                        &[],
+                        effective_probe_dispatch_strategy,
+                        cfg.preaccel.lb_strategy,
+                        cfg.preaccel.skip_443_native,
+                    ) => res.map_err(|e| e.to_string())
+                };
+                match direct_core_res {
+                    Ok(direct_core) => {
+                        let d_sem = Arc::new(tokio::sync::Semaphore::new(effective_concurrency));
+                        let (d_tx, mut d_rx) = tokio::sync::mpsc::channel::<(
+                            String,
+                            String,
+                            String,
+                            Result<catcloud_core::probe::FunnelRunReport, String>,
+                        )>(direct_retry_nodes.len().max(1));
+                        let mut d_spawned = 0usize;
+                        let mut d_handles = Vec::with_capacity(direct_retry_nodes.len());
+                        for node in &direct_retry_nodes {
+                            let Some(port) = direct_core.port_for_node(&node.id) else {
+                                continue;
+                            };
+                            d_spawned += 1;
+                            let sem_ref = Arc::clone(&d_sem);
+                            let reg_ref = Arc::clone(&registry);
+                            let opt_ref = Arc::clone(&options);
+                            let job_ref = Arc::clone(&state.job_guard);
+                            let mut worker_cancel_rx = cancel_rx.clone();
+                            let tx_ref = d_tx.clone();
+                            let nid = node.id.clone();
+                            let nname = node.name.clone();
+                            let nserver = node.server.clone();
+                            d_handles.push(tokio::spawn(async move {
+                                let permit = tokio::select! {
+                                    biased;
+                                    _ = worker_cancel_rx.wait_for(|&c| c) => return,
+                                    p = sem_ref.acquire_owned() => match p {
+                                        Ok(p) => p,
+                                        Err(_) => return,
+                                    }
+                                };
+                                if *worker_cancel_rx.borrow() {
+                                    drop(permit);
+                                    return;
+                                }
+                                let res = tokio::select! {
+                                    biased;
+                                    _ = worker_cancel_rx.wait_for(|&c| c) => {
+                                        drop(permit);
+                                        return;
+                                    }
+                                    r = run_funnel_for_node(&reg_ref, &nid, port, &opt_ref, Some(&job_ref), None) => {
+                                        r.map_err(|e| e.to_string())
+                                    }
+                                };
+                                drop(permit);
+                                let _ = tx_ref.send((nid, nname, nserver, res)).await;
+                            }));
+                        }
+                        drop(d_tx);
+
+                        let mut d_received = 0usize;
+                        let mut candidate_direct_persist: Vec<(String, Option<f64>)> = Vec::new();
+                        while d_received < d_spawned {
+                            let item = tokio::select! {
+                                biased;
+                                _ = cancel_rx.wait_for(|&c| c) => {
+                                    cancelled = true;
+                                    break;
+                                }
+                                it = d_rx.recv() => it,
+                            };
+                            let Some((nid, nname, nserver, outcome)) = item else {
+                                cancelled |= *cancel_rx.borrow();
+                                break;
+                            };
+                            d_received += 1;
+                            if let Ok(report) = outcome {
+                                let direct_l0_ok = if !latency_probe_ids.is_empty() {
+                                    report
+                                        .records
+                                        .iter()
+                                        .any(|r| latency_probe_ids.contains(&r.probe_id) && r.ok)
+                                } else {
+                                    report.snapshot.ok
+                                        && report
+                                            .snapshot
+                                            .latency_ms
+                                            .is_some_and(|v| v.is_finite() && v > 0.0)
+                                };
+                                if direct_l0_ok {
+                                    let direct_latency_ms = report.snapshot.latency_ms;
+                                    chunk_final_results.insert(
+                                        nid.clone(),
+                                        (report.snapshot.clone(), report.records.clone()),
+                                    );
+                                    let snap = if let Ok(mut db) = state.storage.lock() {
+                                        if !report.records.is_empty() {
+                                            let _ = db.insert_probe_results_batch(&report.records);
+                                        }
+                                        db.get_probe_snapshot(&nid, None)
+                                            .ok()
+                                            .flatten()
+                                            .unwrap_or(report.snapshot)
+                                    } else {
+                                        report.snapshot
+                                    };
+                                    update_node_health_pool_after_isolated_probe(
+                                        &state,
+                                        &nid,
+                                        &report.records,
+                                        &latency_probe_ids,
+                                        &snap,
+                                    );
+                                    snapshots.insert(nid.clone(), snap.clone());
+                                    let _ = app.emit(
+                                        EVENT_PROBE_PROGRESS,
+                                        serde_json::json!({
+                                            "node_id": nid,
+                                            "node_name": nname,
+                                            "completed": completed_count,
+                                            "total": total_count,
+                                            "cancelled": false,
+                                            "done": false,
+                                            "snapshot": snap,
+                                            "error": null
+                                        }),
+                                    );
+                                    candidate_direct_persist.push((nserver, direct_latency_ms));
+                                }
+                            }
+                            if *cancel_rx.borrow() {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                        if cancelled {
+                            for h in &d_handles {
+                                h.abort();
+                            }
+                            let _ = tokio::time::timeout(Duration::from_millis(150), async {
+                                for h in d_handles {
+                                    let _ = h.await;
+                                }
+                            })
+                            .await;
+                        } else {
+                            for h in d_handles {
+                                let _ = h.await;
+                            }
+                        }
+                        let _ = direct_core.shutdown().await;
+
+                        if !cancelled {
+                            for (srv, lat) in candidate_direct_persist {
+                                if should_persist_auto_direct_entry(
+                                    chunk_relay_confirmed_alive,
+                                    true,
+                                    lat,
+                                ) {
+                                    confirmed_direct_hosts.insert(normalize_probe_server_host(&srv));
+                                    auto_direct_hosts.insert(srv);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) if err == "cancelled" => {
+                        cancelled = true;
+                    }
+                    Err(err) => {
+                        tracing::debug!("direct fallback contrast probe skipped: {err}");
+                    }
+                }
+            }
+        }
+
+        // Record each node's final outcome for this chunk exactly once into `summary_acc`.
+        for (snap, recs) in chunk_final_results.values() {
+            summary_acc.record_node(snap, Some(recs.as_slice()), &latency_probe_ids);
+        }
+
         if cancelled {
             break;
+        }
+    }
+
+    if !auto_direct_hosts.is_empty() {
+        let host_list: Vec<String> = auto_direct_hosts.into_iter().collect();
+        let marked_rows = state
+            .storage
+            .lock()
+            .ok()
+            .and_then(|db| db.mark_nodes_entry_direct_by_server(&host_list).ok())
+            .unwrap_or(0);
+        if marked_rows > 0 {
+            state.log_app_event(
+                "info",
+                "国内提速",
+                &format!(
+                    "测速直连对照复测识别出 {} 个国内/低延迟直连入口主机（共更新 {} 个节点），已自动标记直连免中转",
+                    host_list.len(),
+                    marked_rows
+                ),
+            );
+            emit_nodes_updated(&app);
+            if state.snapshot_runtime().running || state.adapter.has_live_controller().await {
+                let _ = trigger_reload_if_running(&app, &state, false).await;
+            }
         }
     }
 

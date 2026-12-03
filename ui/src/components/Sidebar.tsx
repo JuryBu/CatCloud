@@ -235,6 +235,9 @@ export function Sidebar() {
   const isZh = uiLang === "zh-CN";
   const mascotState = useAppSelector((s) => s.mascotState);
   const preAccelEnabledConfig = useAppSelector((s) => s.config.preaccel.enabled);
+  const standaloneWinDivertEnabled = useAppSelector(
+    (s) => s.config.preaccel.standalone_windivert_enabled !== false
+  );
   const hasEnabledRelay = useAppSelector((s) =>
     s.preAccelRelays.some((r) => r.enabled)
   );
@@ -435,7 +438,8 @@ export function Sidebar() {
     globalPreAccelFields,
     preAccelEnabledConfig,
     hasEnabledRelay,
-    uiLang
+    uiLang,
+    standaloneWinDivertEnabled
   );
   const statusCopy = SIDEBAR_STATUS_COPY[uiLang];
   const preaccelWithRelay = preaccelSummary.enabled && hasEnabledRelay;

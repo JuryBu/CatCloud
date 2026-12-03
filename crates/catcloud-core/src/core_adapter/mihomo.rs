@@ -1022,6 +1022,7 @@ pub(crate) fn format_helper_rpc_error_detail(
 
 /// Bounded in-memory ring buffer capturing merged stdout+stderr of a locally spawned Mihomo core
 /// without unbounded disk growth.
+#[derive(Debug)]
 struct BoundedOutputRing {
     buf: std::collections::VecDeque<u8>,
     capacity: usize,
@@ -1141,6 +1142,48 @@ async fn fetch_and_persist_service_stderr_tail(stderr_log_path: &Path) -> String
     compact_stderr_text(&tail_raw, MAX_STARTUP_STDERR_TAIL_BYTES)
 }
 
+/// Maximum time to poll live `GET /configs` for asynchronous Wintun/TUN activation right after
+/// Mihomo controller startup or hot reload (covers cold-boot 0.89s+ adapter initialization races).
+const TUN_ACTIVATION_POLL_TIMEOUT: Duration = Duration::from_millis(3000);
+
+/// Polling interval while waiting for asynchronous TUN adapter activation.
+const TUN_ACTIVATION_POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Count occurrences of Mihomo's `Start TUN listening error` marker (case-insensitive) in raw log text.
+pub(crate) fn count_tun_listening_errors(raw: &str) -> usize {
+    raw.lines()
+        .filter(|line| line.to_ascii_lowercase().contains("start tun listening error"))
+        .count()
+}
+
+/// Extract the latest `Start TUN listening error` line from raw Mihomo stdout/stderr text,
+/// trimmed and bounded to 280 bytes for human-readable diagnostics.
+pub(crate) fn extract_latest_tun_listening_error(raw: &str) -> Option<String> {
+    let line = raw
+        .lines()
+        .rev()
+        .find(|line| line.to_ascii_lowercase().contains("start tun listening error"))?
+        .trim();
+    if line.is_empty() {
+        return None;
+    }
+    let extracted = if let Some(idx) = line.to_ascii_lowercase().find("start tun listening error") {
+        line[idx..].trim_end_matches('"').trim()
+    } else {
+        line
+    };
+    let max_bytes = 280;
+    if extracted.len() <= max_bytes {
+        Some(extracted.to_string())
+    } else {
+        let mut end = max_bytes;
+        while end > 0 && !extracted.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(format!("{}...", &extracted[..end]))
+    }
+}
+
 #[derive(Debug)]
 struct MihomoRuntimeState {
     managed_process: Option<ManagedCoreProcess>,
@@ -1170,6 +1213,7 @@ struct MihomoRuntimeState {
     external_managed_by_service: bool,
     detach_on_drop: bool,
     tun_active_in_core: bool,
+    local_output_ring: Option<Arc<std::sync::Mutex<BoundedOutputRing>>>,
 }
 
 impl Default for MihomoRuntimeState {
@@ -1202,6 +1246,7 @@ impl Default for MihomoRuntimeState {
             external_managed_by_service: false,
             detach_on_drop: false,
             tun_active_in_core: false,
+            local_output_ring: None,
         }
     }
 }
@@ -1715,6 +1760,7 @@ impl MihomoAdapter {
             guard.external_managed_by_service = false;
             guard.detach_on_drop = req.detach_on_drop;
             guard.tun_active_in_core = false;
+            guard.local_output_ring = local_output_ring.clone();
         }
         self.managed_service_process_flag
             .store(use_service, Ordering::Release);
@@ -1889,22 +1935,31 @@ impl MihomoAdapter {
             return Err(CatError::Core(msg));
         };
 
-        // Query live `GET /configs` to verify whether TUN is truly active inside the running core
-        // (eliminates false green indicators when YAML or OS privileges suppressed TUN).
-        let tun_active_in_core = tokio::time::timeout(
-            Duration::from_millis(800),
-            self.fetch_configs(),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .map(|live| live.tun_enable)
-        .unwrap_or_else(|| read_yaml_tun_enabled_flag(&req.config_path));
+        // Poll live `GET /configs` to verify whether TUN actually activated inside the running core
+        // (eliminating both cold-boot 0.89s+ async race false-rollbacks and false-green YAML fallbacks).
+        let base_url =
+            format_http_base_url(&req.controller_host, req.allocated_ports.controller_port);
+        let expected_tun_enabled =
+            req.config.tun.enabled || read_yaml_tun_enabled_flag(&req.config_path);
+        let (tun_active_in_core, tun_activation_error) = self
+            .poll_live_tun_activation(
+                &base_url,
+                &req.controller_secret,
+                expected_tun_enabled,
+                use_service,
+                local_output_ring.as_ref(),
+                0,
+                Some(&stderr_log_path),
+            )
+            .await;
 
         {
             let mut guard = self.state.lock().await;
             guard.version = Some(version);
             guard.tun_active_in_core = tun_active_in_core;
+            if let Some(tun_err) = tun_activation_error {
+                guard.last_error = Some(tun_err);
+            }
         }
 
         // Persist ephemeral loopback controller metadata under the current user's privilege.
@@ -1922,8 +1977,6 @@ impl MihomoAdapter {
         );
 
         // Replay persisted `select` group selections immediately after startup.
-        let base_url =
-            format_http_base_url(&req.controller_host, req.allocated_ports.controller_port);
         for (group, proxy) in &req.active_selections {
             let _ = self
                 .send_select_group_proxy(&base_url, &req.controller_secret, group, proxy)
@@ -1931,6 +1984,106 @@ impl MihomoAdapter {
         }
 
         Ok(self.runtime_status().await)
+    }
+
+    /// Bounded live verification of TUN activation via `GET /configs`.
+    ///
+    /// - When `expected_tun_enabled == false`, performs a single bounded query (800ms) and never
+    ///   falls back to reading the on-disk YAML.
+    /// - When `expected_tun_enabled == true`, polls up to `TUN_ACTIVATION_POLL_TIMEOUT` (3000ms,
+    ///   150ms interval), immediately returning `(true, None)` once `tun.enable == true` or
+    ///   short-circuiting with `(false, Some(err))` as soon as a *new* `Start TUN listening error`
+    ///   line appears after `baseline_tun_error_count`.
+    #[allow(clippy::too_many_arguments)]
+    async fn poll_live_tun_activation(
+        &self,
+        base_url: &str,
+        secret: &str,
+        expected_tun_enabled: bool,
+        is_service_managed: bool,
+        local_output_ring: Option<&Arc<std::sync::Mutex<BoundedOutputRing>>>,
+        baseline_tun_error_count: usize,
+        stderr_log_path: Option<&Path>,
+    ) -> (bool, Option<String>) {
+        let probe_once = |timeout: Duration| async move {
+            let url = format!("{base_url}/configs");
+            let mut req_builder = self.http.get(&url).timeout(timeout);
+            if !secret.trim().is_empty() {
+                req_builder = req_builder.bearer_auth(secret.trim());
+            }
+            let resp = req_builder.send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body: serde_json::Value = resp.json().await.ok()?;
+            body.get("tun")
+                .and_then(|t| t.get("enable"))
+                .and_then(|v| v.as_bool())
+        };
+
+        if !expected_tun_enabled {
+            let live = probe_once(Duration::from_millis(800)).await.unwrap_or(false);
+            return (live, None);
+        }
+
+        let read_raw_output = || async {
+            if is_service_managed {
+                rpc_get_stderr_tail()
+                    .await
+                    .ok()
+                    .and_then(|r| r.stderr_tail)
+                    .unwrap_or_default()
+            } else if let Some(ring) = local_output_ring {
+                ring.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot_utf8()
+            } else {
+                String::new()
+            }
+        };
+
+        let deadline = Instant::now() + TUN_ACTIVATION_POLL_TIMEOUT;
+        loop {
+            if probe_once(Duration::from_millis(500)).await == Some(true) {
+                return (true, None);
+            }
+
+            let raw_output = read_raw_output().await;
+            if count_tun_listening_errors(&raw_output) > baseline_tun_error_count {
+                if let Some(path) = stderr_log_path {
+                    if !raw_output.trim().is_empty() {
+                        let _ = std::fs::write(path, raw_output.as_bytes());
+                    }
+                }
+                let err_summary = extract_latest_tun_listening_error(&raw_output)
+                    .unwrap_or_else(|| "Start TUN listening error".to_string());
+                return (false, Some(err_summary));
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = TUN_ACTIVATION_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+            tokio::time::sleep(wait).await;
+        }
+
+        if probe_once(Duration::from_millis(500)).await == Some(true) {
+            return (true, None);
+        }
+        let final_raw = read_raw_output().await;
+        if count_tun_listening_errors(&final_raw) > baseline_tun_error_count {
+            if let Some(path) = stderr_log_path {
+                if !final_raw.trim().is_empty() {
+                    let _ = std::fs::write(path, final_raw.as_bytes());
+                }
+            }
+            let err_summary = extract_latest_tun_listening_error(&final_raw)
+                .unwrap_or_else(|| "Start TUN listening error".to_string());
+            return (false, Some(err_summary));
+        }
+
+        (false, None)
     }
 
     /// Gracefully stop the managed Mihomo process (local child or helper-service core) if running.
@@ -1949,6 +2102,7 @@ impl MihomoAdapter {
             guard.started_instant = None;
             guard.tun_active_in_core = false;
             guard.detach_on_drop = false;
+            guard.local_output_ring = None;
             (guard.managed_process.take(), pid, working_dir)
         };
         self.managed_service_process_flag
@@ -2649,7 +2803,15 @@ impl MihomoAdapter {
     ) -> CatResult<usize> {
         let _op_guard = self.op_lock.lock().await;
 
-        let (base_url, current_secret, fallback_selections, is_service_managed, working_dir_opt, expected_pid) = {
+        let (
+            base_url,
+            current_secret,
+            fallback_selections,
+            is_service_managed,
+            working_dir_opt,
+            expected_pid,
+            local_output_ring,
+        ) = {
             let guard = self.state.lock().await;
             let svc_managed = matches!(
                 guard.managed_process,
@@ -2670,6 +2832,7 @@ impl MihomoAdapter {
                 svc_managed,
                 work_dir,
                 svc_pid,
+                guard.local_output_ring.clone(),
             )
         };
 
@@ -2678,6 +2841,35 @@ impl MihomoAdapter {
         let clean_next_secret = next_controller_secret
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let expected_tun_enabled = config_path.is_file() && read_yaml_tun_enabled_flag(config_path);
+
+        // Snapshot baseline `Start TUN listening error` count BEFORE issuing reload so the
+        // post-reload TUN poll only short-circuits on *newly emitted* errors (the helper service
+        // preserves `stderr_ring` across `ReloadCore`).
+        let baseline_tun_error_count = if expected_tun_enabled {
+            if is_service_managed {
+                rpc_get_stderr_tail()
+                    .await
+                    .ok()
+                    .and_then(|r| r.stderr_tail)
+                    .map(|raw| count_tun_listening_errors(&raw))
+                    .unwrap_or(0)
+            } else if let Some(ref ring) = local_output_ring {
+                let raw = ring
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot_utf8();
+                count_tun_listening_errors(&raw)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let reload_stderr_log_path = working_dir_opt
+            .as_deref()
+            .or_else(|| canonical_path.parent())
+            .map(|dir| dir.join(MIHOMO_STDERR_LOG_FILENAME));
 
         if is_service_managed {
             let work_dir = working_dir_opt
@@ -2862,33 +3054,20 @@ impl MihomoAdapter {
             }
         }
 
-        let live_tun_probe = if is_service_managed {
-            tokio::time::timeout(Duration::from_millis(800), async {
-                let url = format!("{base_url}/configs");
-                let mut req_builder = self.http.get(&url);
-                if !effective_secret.trim().is_empty() {
-                    req_builder = req_builder.bearer_auth(effective_secret.trim());
-                }
-                let resp = req_builder.send().await.ok()?;
-                if !resp.status().is_success() {
-                    return None;
-                }
-                let body: serde_json::Value = resp.json().await.ok()?;
-                body.get("tun")
-                    .and_then(|t| t.get("enable"))
-                    .and_then(|v| v.as_bool())
-            })
+        let (live_tun_active, tun_activation_error) = if expected_tun_enabled {
+            self.poll_live_tun_activation(
+                &base_url,
+                &effective_secret,
+                expected_tun_enabled,
+                is_service_managed,
+                local_output_ring.as_ref(),
+                baseline_tun_error_count,
+                reload_stderr_log_path.as_deref(),
+            )
             .await
-            .ok()
-            .flatten()
         } else {
-            None
+            (false, None)
         };
-        let refreshed_tun = live_tun_probe.or_else(|| {
-            config_path
-                .is_file()
-                .then(|| read_yaml_tun_enabled_flag(config_path))
-        });
 
         {
             let mut guard = self.state.lock().await;
@@ -2901,15 +3080,15 @@ impl MihomoAdapter {
                 *svc_cfg = config_path.to_path_buf();
             }
             guard.controller_secret = effective_secret;
-            if let Some(tun_live) = refreshed_tun {
-                guard.tun_active_in_core = tun_live;
-            }
+            guard.tun_active_in_core = live_tun_active;
             guard.last_reload_at = Some(Utc::now().to_rfc3339());
             guard.last_reload_level = Some(ReloadLevel::L2HotReload);
             if !active_selections.is_empty() {
                 guard.active_selections = active_selections.clone();
             }
-            if replay_errors.is_empty() {
+            if let Some(tun_err) = tun_activation_error {
+                guard.last_error = Some(tun_err);
+            } else if replay_errors.is_empty() {
                 guard.last_error = None;
             } else {
                 guard.last_error = Some(format!(
@@ -4860,5 +5039,93 @@ mod tests {
         assert_eq!(ring.snapshot_utf8(), "567890abcd");
         ring.push_bytes(b"XYZ0123456789!");
         assert_eq!(ring.snapshot_utf8(), "123456789!");
+    }
+
+    #[tokio::test]
+    async fn poll_live_tun_activation_waits_for_delayed_ready_and_short_circuits_only_on_new_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let job_guard = Arc::new(JobGuard::new().unwrap());
+        let adapter = MihomoAdapter::new(job_guard).unwrap();
+
+        // Scenario 1: Delayed TUN ready (simulating cold-boot 0.89s async Wintun startup).
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        let hits1 = Arc::new(AtomicUsize::new(0));
+        let hits1_srv = Arc::clone(&hits1);
+        let srv1 = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener1.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let n = hits1_srv.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                let enabled = n >= 3;
+                let body = format!(r#"{{"tun":{{"enable":{enabled}}}}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let ring1 = Arc::new(std::sync::Mutex::new(BoundedOutputRing::new(4096)));
+        // Pre-seed a historical error line and pass matching baseline count = 1 so it must NOT false-trip.
+        ring1
+            .lock()
+            .unwrap()
+            .push_bytes(b"time=\"2026-12-03\" level=error msg=\"Start TUN listening error: stale old error\"\n");
+        let base1 = format!("http://127.0.0.1:{port1}");
+        let (active1, err1) = adapter
+            .poll_live_tun_activation(&base1, "sec", true, false, Some(&ring1), 1, None)
+            .await;
+        srv1.abort();
+        assert!(active1, "TUN must be detected active after delayed async bring-up");
+        assert!(err1.is_none());
+        assert!(hits1.load(AtomicOrdering::SeqCst) >= 3);
+
+        // Scenario 2: New `Start TUN listening error` triggers immediate fast-fail short-circuit.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener2.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"tun":{"enable":false}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let ring2 = Arc::new(std::sync::Mutex::new(BoundedOutputRing::new(4096)));
+        ring2.lock().unwrap().push_bytes(
+            b"msg=\"Start TUN listening error: stale\"\nmsg=\"Start TUN listening error: configure tun interface: set ipv4 address: The object already exists.\"\n",
+        );
+        let t0 = Instant::now();
+        let base2 = format!("http://127.0.0.1:{port2}");
+        let (active2, err2) = adapter
+            .poll_live_tun_activation(&base2, "sec", true, false, Some(&ring2), 1, None)
+            .await;
+        srv2.abort();
+        assert!(!active2);
+        assert!(
+            t0.elapsed() < Duration::from_millis(1000),
+            "new TUN error must short-circuit quickly instead of waiting full 3s"
+        );
+        let msg = err2.expect("must capture exact new TUN listening error");
+        assert!(
+            msg.contains("The object already exists"),
+            "unexpected extracted error: {msg}"
+        );
     }
 }

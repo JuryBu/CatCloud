@@ -18,8 +18,11 @@ use tauri::Manager;
 use tauri::State;
 use crate::lifecycle;
 
+use crate::commands::core_lifecycle::check_third_party_tun_conflict_for_cfg;
+use crate::commands::core_lifecycle::format_third_party_tun_conflict_message;
 use crate::commands::core_lifecycle::schedule_global_to_rule_heap_reclaim;
 use crate::commands::core_lifecycle::start_core_internal;
+use crate::commands::core_lifecycle::stop_core_for_rollback_internal;
 use crate::commands::core_lifecycle::stop_core_internal;
 use crate::commands::core_lifecycle::stop_core_preserving_tun_intent_internal;
 use crate::commands::core_lifecycle::trigger_reload_if_running;
@@ -48,6 +51,7 @@ use crate::commands::tray_runtime::emit_config_updated;
 use crate::commands::tray_runtime::format_mihomo_error_for_user;
 use crate::commands::tray_runtime::has_enabled_nodes;
 use crate::commands::tray_runtime::has_non_empty_inline_override_yaml;
+use crate::commands::tray_runtime::is_live_tun_active;
 use crate::commands::tray_runtime::is_tun_privilege_ready_for_config;
 use crate::commands::tray_runtime::tun_needs_admin_error_message;
 
@@ -109,12 +113,21 @@ where
     }
     let old_eff_tun = old.tun.enabled && old_tun_ready;
     let next_eff_tun = next.tun.enabled && next_tun_ready;
-    let was_core_running =
-        state.snapshot_runtime().running || state.adapter.has_live_controller().await;
-    let was_tun_active = was_core_running && old_eff_tun;
+    let old_rt = state.snapshot_runtime();
+    let was_core_running = old_rt.running || state.adapter.has_live_controller().await;
+    let was_tun_active = is_live_tun_active(state, &old, &old_rt, was_core_running);
 
     if !old.tun.enabled && next.tun.enabled && !next_tun_ready {
         return Err(tun_needs_admin_error_message());
+    }
+    if !was_tun_active && next_eff_tun {
+        if let Some(conflict) = check_third_party_tun_conflict_for_cfg(state, &next) {
+            let msg = format_third_party_tun_conflict_message(&conflict);
+            state.set_third_party_tun_conflict(Some(msg.clone()));
+            state.log_app_event("warning", "虚拟网卡", &msg);
+            crate::commands::emit_runtime_snapshot(app, state);
+            return Err(msg);
+        }
     }
 
     if next.preaccel.enabled {
@@ -173,8 +186,7 @@ where
         if (old.tun.enabled || explicit_tun_disable) && !next.tun.enabled {
             state.clear_power_off_takeover_memory();
         }
-        if old.preaccel.enabled
-            && !next.preaccel.enabled
+        if !next.preaccel.wants_standalone_windivert()
             && (state.global_preaccel.status().running
                 || state.global_preaccel.status().mode == "suspended_for_tun")
         {
@@ -234,7 +246,7 @@ where
             }
             if started_core_here && !old.system_proxy.enabled && !old_eff_tun {
                 // Lock order: already holding outer `config_transition_lock` -> inner `core_lifecycle_lock`.
-                if let Err(stop_err) = stop_core_preserving_tun_intent_internal(app, state).await {
+                if let Err(stop_err) = stop_core_for_rollback_internal(app, state, false).await {
                     tracing::warn!("配置切换写入系统代理失败回滚后停止新拉起核心异常：{stop_err}");
                 }
             }
@@ -247,17 +259,19 @@ where
 
     let rt_now = state.snapshot_runtime();
     let now_core_running = rt_now.running || state.adapter.has_live_controller().await;
-    let now_tun_active = now_core_running
-        && effective_tun_enabled(state, &next)
-        && (!rt_now.managed_by_service || rt_now.tun_active_in_core);
+    let now_tun_active =
+        crate::commands::tray_runtime::is_live_tun_active(state, &next, &rt_now, now_core_running);
     let preaccel_changed = should_sync_standalone_preaccel_on_config_change(&old, &next);
 
-    if !next.preaccel.enabled
+    if !next.preaccel.wants_standalone_windivert()
         && (state.global_preaccel.status().running
             || state.global_preaccel.status().mode == "suspended_for_tun")
     {
         let _ = state.global_preaccel.stop().await;
-    } else if was_tun_active != now_tun_active || (old.preaccel.enabled != next.preaccel.enabled) {
+    } else if was_tun_active != now_tun_active
+        || (old.preaccel.wants_standalone_windivert() != next.preaccel.wants_standalone_windivert())
+        || (old.preaccel.enabled != next.preaccel.enabled)
+    {
         coordinate_global_preaccel_on_tun_transition(
             app,
             state,
@@ -268,7 +282,7 @@ where
         )
         .await;
     } else if !now_tun_active
-        && next.preaccel.enabled
+        && next.preaccel.wants_standalone_windivert()
         && state.global_preaccel.status().running
         && preaccel_changed
     {
@@ -288,7 +302,7 @@ where
     sync_autostart_if_changed(&old, &next);
     sync_app_side_effects(app, state, &next);
     let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&next));
-    if next.preaccel.enabled && next.preaccel.skip_443_native {
+    if next.preaccel.enabled {
         spawn_refresh_443_entry_geo(app, false);
     }
     Ok(next)

@@ -743,11 +743,13 @@ pub(super) struct WinDivertRuntimeFingerprint {
     skip_443_native: bool,
     scope: GlobalPreAccelScope,
     target_processes: Vec<String>,
+    excluded_processes: Vec<String>,
     static_excluded_pids: Vec<u32>,
 }
 
 #[allow(dead_code)]
 impl WinDivertRuntimeFingerprint {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn from_inputs(
         dll_path: PathBuf,
         sys_path: Option<PathBuf>,
@@ -755,6 +757,7 @@ impl WinDivertRuntimeFingerprint {
         skip_443_native: bool,
         scope: GlobalPreAccelScope,
         target_processes: &[String],
+        excluded_processes: &[String],
         static_excluded_pids: &HashSet<u32>,
     ) -> Self {
         let mut sorted_relays: Vec<Ipv4Addr> = relay_ipv4s.to_vec();
@@ -769,6 +772,14 @@ impl WinDivertRuntimeFingerprint {
         normalized_procs.sort();
         normalized_procs.dedup();
 
+        let mut normalized_excluded: Vec<String> = excluded_processes
+            .iter()
+            .map(|p| normalize_process_basename(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        normalized_excluded.sort();
+        normalized_excluded.dedup();
+
         let mut sorted_pids: Vec<u32> = static_excluded_pids.iter().copied().collect();
         sorted_pids.sort_unstable();
         sorted_pids.dedup();
@@ -780,6 +791,7 @@ impl WinDivertRuntimeFingerprint {
             skip_443_native,
             scope,
             target_processes: normalized_procs,
+            excluded_processes: normalized_excluded,
             static_excluded_pids: sorted_pids,
         }
     }
@@ -1146,6 +1158,7 @@ impl GlobalPreAccelManager {
                     cfg.preaccel.skip_443_native,
                     cfg.preaccel.global_scope,
                     &cfg.preaccel.global_target_processes,
+                    &cfg.preaccel.global_excluded_processes,
                     &static_excluded_pids,
                 );
                 let bin_dir = dll_path.parent().map(Path::to_path_buf);
@@ -1156,6 +1169,7 @@ impl GlobalPreAccelManager {
                     skip_443_native: cfg.preaccel.skip_443_native,
                     scope: cfg.preaccel.global_scope,
                     target_processes: cfg.preaccel.global_target_processes.clone(),
+                    excluded_processes: cfg.preaccel.global_excluded_processes.clone(),
                     excluded_pids: static_excluded_pids,
                     tunnel_pid: tunnel.pid(),
                     main_core_pid: synced_main_pid,
@@ -1411,6 +1425,7 @@ impl GlobalPreAccelManager {
                 cfg.preaccel.skip_443_native,
                 cfg.preaccel.global_scope,
                 &cfg.preaccel.global_target_processes,
+                &cfg.preaccel.global_excluded_processes,
                 &static_excluded_pids,
             );
             let bin_dir = dll_path.parent().map(Path::to_path_buf);
@@ -1422,6 +1437,7 @@ impl GlobalPreAccelManager {
                 skip_443_native: cfg.preaccel.skip_443_native,
                 scope: cfg.preaccel.global_scope,
                 target_processes: cfg.preaccel.global_target_processes.clone(),
+                excluded_processes: cfg.preaccel.global_excluded_processes.clone(),
                 excluded_pids: static_excluded_pids,
                 tunnel_pid,
                 main_core_pid: synced_main_pid,
@@ -1815,6 +1831,7 @@ impl GlobalPreAccelManager {
                                 cfg.preaccel.skip_443_native,
                                 cfg.preaccel.global_scope,
                                 &cfg.preaccel.global_target_processes,
+                                &cfg.preaccel.global_excluded_processes,
                                 &static_excluded_pids,
                             )
                         },

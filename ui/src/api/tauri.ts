@@ -726,20 +726,39 @@ export const catcloudApi = {
     return previewApi.toggleGlobalPreAccel(enabled);
   },
 
-  async updateGlobalPreAccelSettings(scope: GlobalPreAccelScope, targetProcesses: string[], windivertDir: string | null = null): Promise<GlobalPreAccelStatus> {
+  async updateGlobalPreAccelSettings(
+    scope: GlobalPreAccelScope,
+    targetProcesses: string[],
+    windivertDir: string | null = null,
+    excludedProcesses?: string[],
+    standaloneWindivertEnabled?: boolean
+  ): Promise<GlobalPreAccelStatus> {
     if (isTauriEnv()) {
-      const raw = await tauriInvokeOrThrow<unknown>("update_global_preaccel_settings", {
+      const payload: Record<string, unknown> = {
         scope,
         targetProcesses,
         windivertDir,
-      });
+      };
+      if (excludedProcesses !== undefined) {
+        payload.excludedProcesses = excludedProcesses;
+      }
+      if (standaloneWindivertEnabled !== undefined) {
+        payload.standaloneWindivertEnabled = standaloneWindivertEnabled;
+      }
+      const raw = await tauriInvokeOrThrow<unknown>("update_global_preaccel_settings", payload);
       if (raw && typeof raw === "object" && "running" in raw) {
         return normalizeGlobalPreAccelStatus(raw);
       }
       return catcloudApi.getGlobalPreAccelStatus();
     }
     const { previewApi } = await loadPreviewMock();
-    return previewApi.updateGlobalPreAccelSettings(scope, targetProcesses, windivertDir);
+    return previewApi.updateGlobalPreAccelSettings(
+      scope,
+      targetProcesses,
+      windivertDir,
+      excludedProcesses,
+      standaloneWindivertEnabled
+    );
   },
 
   async installWinDivertDriver(): Promise<GlobalPreAccelStatus> {

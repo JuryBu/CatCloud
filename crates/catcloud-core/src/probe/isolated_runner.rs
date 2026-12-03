@@ -2664,6 +2664,56 @@ impl IsolatedProbeCore {
         build_isolated_http_client(port, timeout)
     }
 
+    /// Perform an end-to-end forwarding verification through this isolated core's compiled
+    /// domestic pre-acceleration relay proxies (strictly excluding `DIRECT`) by asking Mihomo's
+    /// local controller to issue a domestic 204 HTTP check over each relay proxy.
+    ///
+    /// Returns `true` only when at least one real relay authenticates and forwards the 204 check
+    /// end-to-end with a positive delay, preventing false-positive `entry_is_cn = 2` persistence
+    /// when a relay is dead, out of credit, or rejecting auth while still completing TCP/TLS.
+    pub async fn probe_relay_e2e_alive(&self, relay_count: usize, timeout: Duration) -> bool {
+        if relay_count == 0 {
+            return false;
+        }
+        let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(timeout + Duration::from_millis(400))
+            .build()
+        else {
+            return false;
+        };
+        let timeout_ms = timeout.as_millis().clamp(400, 5000);
+        let probe_url = crate::preaccel::generator::DEFAULT_DOMESTIC_204_PRIMARY;
+        let encoded_url = url::form_urlencoded::byte_serialize(probe_url.as_bytes())
+            .collect::<String>();
+        let mut names: Vec<String> = Vec::with_capacity(relay_count.min(6) + 1);
+        for idx in 0..relay_count.min(6) {
+            names.push(format!("catcloud-probe-relay-{idx}"));
+        }
+        names.push(PROBE_RELAY_PROXY_NAME.to_string());
+
+        for name in names {
+            let url = format!(
+                "http://{}:{}/proxies/{}/delay?url={}&timeout={}",
+                ISOLATED_BIND_HOST, self.controller_port, name, encoded_url, timeout_ms
+            );
+            let mut req = client.get(&url);
+            if !self.secret.is_empty() {
+                req = req.header("Authorization", format!("Bearer {}", self.secret));
+            }
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<serde_json::Value>().await {
+                        if val.get("delay").and_then(|v| v.as_u64()).is_some_and(|d| d > 0) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Deterministically terminate the isolated core child process, reap it, and remove all
     /// temporary YAML/log files leaving zero residue and zero interference with active traffic.
     pub async fn shutdown(mut self) -> CatResult<()> {

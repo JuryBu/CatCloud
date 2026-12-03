@@ -1518,3 +1518,179 @@ fn resolve_prev_main_route_close_spec_closes_cross_mode_and_preserves_same_exit(
         Some(("AI 专线".to_string(), Some("节点 A".to_string())))
     );
 }
+
+#[test]
+fn v027_strategy_rank_blocks_explicitly_google_or_gemini_restricted_fallback() {
+    let nodes = vec![
+        ProxyNode {
+            id: "n-active".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW-Active".to_string(),
+            enabled: true,
+            ..Default::default()
+        },
+        ProxyNode {
+            id: "n-gemini-bad".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW-Gemini-Blocked".to_string(),
+            enabled: true,
+            ..Default::default()
+        },
+        ProxyNode {
+            id: "n-google-cn".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW-Google-CN".to_string(),
+            enabled: true,
+            ..Default::default()
+        },
+        ProxyNode {
+            id: "n-clean".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW-Clean".to_string(),
+            enabled: true,
+            ..Default::default()
+        },
+    ];
+
+    let mut snaps = HashMap::new();
+    snaps.insert(
+        "n-gemini-bad".to_string(),
+        ProbeSnapshot {
+            node_id: "n-gemini-bad".to_string(),
+            ok: true,
+            latency_ms: Some(25.0),
+            up_mbps: Some(200.0),
+            down_mbps: Some(500.0),
+            google_clean: Some(true),
+            unlocked_sites: HashMap::from([("gemini".to_string(), false)]),
+            ..Default::default()
+        },
+    );
+    snaps.insert(
+        "n-google-cn".to_string(),
+        ProbeSnapshot {
+            node_id: "n-google-cn".to_string(),
+            ok: true,
+            latency_ms: Some(20.0),
+            up_mbps: Some(220.0),
+            down_mbps: Some(500.0),
+            google_clean: Some(false),
+            unlocked_sites: HashMap::from([("gemini".to_string(), true)]),
+            ..Default::default()
+        },
+    );
+
+    // 1. Group with google_clean + gemini hard gates and ONLY restricted backups ->
+    //    Tier 4/5 MUST return None / empty instead of re-admitting restricted nodes!
+    let mut strict_group = MultiGroup {
+        id: "g-ai".to_string(),
+        name: "AI纯净组".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        hard_gates: vec![
+            "google_clean == 1".to_string(),
+            "site_unlocked(\"gemini\") == 1".to_string(),
+        ],
+        member_node_ids: vec![
+            "n-active".to_string(),
+            "n-gemini-bad".to_string(),
+            "n-google-cn".to_string(),
+        ],
+        active_node_id: Some("n-active".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        pick_best_group_candidate(&strict_group, &nodes, &snaps, Some("n-active")),
+        None,
+        "pick_best_group_candidate must never re-admit explicitly Google-dirty or Gemini-restricted backups"
+    );
+    assert!(
+        pick_group_candidates_with_cooldown(
+            &strict_group,
+            &nodes,
+            &snaps,
+            Some("n-active"),
+            &HashSet::new(),
+            4,
+        )
+        .is_empty(),
+        "pick_group_candidates_with_cooldown must return empty when all backups fail Google/Gemini gates"
+    );
+    assert!(
+        reconcile_group_best_node_in_memory(&mut strict_group, &nodes, &snaps).is_none(),
+        "reconcile_group_best_node_in_memory must not switch unprobed active node onto restricted backups"
+    );
+
+    // 2. Plain group without explicit hard gates still prefers non-restricted node over faster restricted nodes.
+    snaps.insert(
+        "n-clean".to_string(),
+        ProbeSnapshot {
+            node_id: "n-clean".to_string(),
+            ok: true,
+            latency_ms: Some(90.0),
+            up_mbps: Some(30.0),
+            down_mbps: Some(80.0),
+            google_clean: None,
+            ..Default::default()
+        },
+    );
+    let plain_group = MultiGroup {
+        id: "g-plain".to_string(),
+        name: "普通组".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        hard_gates: vec!["keepalive_ok == 1".to_string()],
+        member_node_ids: vec![
+            "n-active".to_string(),
+            "n-gemini-bad".to_string(),
+            "n-google-cn".to_string(),
+            "n-clean".to_string(),
+        ],
+        active_node_id: Some("n-active".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        pick_best_group_candidate(&plain_group, &nodes, &snaps, Some("n-active")).as_deref(),
+        Some("n-clean"),
+        "Tier 4/5 fallback must prefer unprobed/non-restricted node over faster restricted nodes"
+    );
+}
+
+#[test]
+fn v027_auto_direct_retry_eligibility_and_persistence_gates() {
+    let ss_auto = ProxyNode {
+        id: "n-ss".to_string(),
+        protocol: "ss".to_string(),
+        server: "198.51.100.10".to_string(),
+        port: 12022,
+        is_443_native: false,
+        entry_is_cn: None,
+        preaccel_eligible: true,
+        preaccel_override: None,
+        ..Default::default()
+    };
+    assert!(is_node_eligible_for_auto_direct_retry(&ss_auto, true));
+
+    // Manual override (ForceOn / ForceOff), UDP-only, IPv6-only, or already marked CN are excluded.
+    let mut forced_on = ss_auto.clone();
+    forced_on.preaccel_override = Some(true);
+    assert!(!is_node_eligible_for_auto_direct_retry(&forced_on, true));
+
+    let mut udp_node = ss_auto.clone();
+    udp_node.protocol = "hysteria2".to_string();
+    assert!(!is_node_eligible_for_auto_direct_retry(&udp_node, true));
+
+    let mut ipv6_node = ss_auto.clone();
+    ipv6_node.server = "2001:db8::1".to_string();
+    assert!(!is_node_eligible_for_auto_direct_retry(&ipv6_node, true));
+
+    let mut already_cn = ss_auto.clone();
+    already_cn.entry_is_cn = Some(true);
+    assert!(!is_node_eligible_for_auto_direct_retry(&already_cn, true));
+
+    // Persistence gates: requires relay confirmed alive + direct L0 ok + latency <= 80ms.
+    assert!(should_persist_auto_direct_entry(true, true, Some(18.5)));
+    assert!(should_persist_auto_direct_entry(true, true, Some(80.0)));
+    assert!(!should_persist_auto_direct_entry(false, true, Some(18.5)));
+    assert!(!should_persist_auto_direct_entry(true, true, Some(81.0)));
+    assert!(!should_persist_auto_direct_entry(true, false, Some(18.5)));
+    assert!(!should_persist_auto_direct_entry(true, true, None));
+}

@@ -971,7 +971,66 @@ fn cidrs_overlap(a: &str, b: &str) -> bool {
     }
 }
 
-/// Build the `tun.route-exclude-address` CIDR list, automatically omitting any private subnet
+/// Candidate non-default IPv4 `/30` subnets for CatCloud's Wintun adapter (`tun.inet4-address`).
+///
+/// Starting at `198.19.0.1/30` avoids colliding with third-party Clash / Mihomo / TAG clients
+/// that default to `198.18.0.1/30` (`set ipv4 address: The object already exists`), while staying
+/// inside RFC 2544 (`198.18.0.0/15`) so existing Fake-IP/LAN filters remain 100% compatible.
+const TUN_INET4_ADDRESS_CANDIDATES: &[&str] = &[
+    "198.19.0.1/30",
+    "198.19.254.1/30",
+    "198.18.254.1/30",
+    "172.19.0.1/30",
+];
+
+/// Pick a safe non-overlapping `tun.inet4-address` `/30` CIDR against the active `fake-ip-range`
+/// (avoiding both Mihomo's default `198.18.0.1/30` collision and any user-customized Fake-IP pool).
+pub fn pick_safe_tun_inet4_address(fake_ip_range: &str) -> &'static str {
+    let trimmed = fake_ip_range.trim();
+    if trimmed.is_empty() {
+        return TUN_INET4_ADDRESS_CANDIDATES[0];
+    }
+    for &candidate in TUN_INET4_ADDRESS_CANDIDATES {
+        if !cidrs_overlap(candidate, trimmed) {
+            return candidate;
+        }
+    }
+    TUN_INET4_ADDRESS_CANDIDATES[0]
+}
+
+/// Collect deduplicated public literal IP CIDRs (`/32` for IPv4, `/128` for IPv6) from enabled
+/// domestic pre-acceleration relays so host traffic to those relay servers (including co-hosted
+/// services or SSH) bypasses Wintun directly over the physical NIC (MTU 1500, zero TUN copy).
+pub fn collect_public_relay_exclude_cidrs(relays: &[&PreAccelRelay]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for relay in relays {
+        if !relay.enabled {
+            continue;
+        }
+        let raw = relay
+            .server
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let Ok(ip) = raw.parse::<IpAddr>() else {
+            continue;
+        };
+        if crate::preaccel::entry_geo::is_non_routable_or_fake_ip(ip) {
+            continue;
+        }
+        let cidr = match ip {
+            IpAddr::V4(v4) => format!("{v4}/32"),
+            IpAddr::V6(v6) => format!("{v6}/128"),
+        };
+        if seen.insert(cidr.clone()) {
+            out.push(cidr);
+        }
+    }
+    out
+}
+
+/// Build the `tun.route-exclude-address` CIDR list, automatically omitting any subnet
 /// that overlaps with any configured Fake-IP range (`fake-ip-range` and/or `fake-ip-range6`) so
 /// custom IPv4/IPv6 Fake-IP pools are never routed outside TUN.
 pub fn build_tun_route_exclude_addresses_for_ranges(fake_ip_ranges: &[&str]) -> Vec<&'static str> {
@@ -985,6 +1044,34 @@ pub fn build_tun_route_exclude_addresses_for_ranges(fake_ip_ranges: &[&str]) -> 
         .copied()
         .filter(|cidr| !active_ranges.iter().any(|range| cidrs_overlap(cidr, range)))
         .collect()
+}
+
+/// Build `tun.route-exclude-address` combining standard private/LAN CIDRs with public literal
+/// domestic relay CIDRs (`/32` / `/128`), deduplicated and filtered against active Fake-IP ranges.
+pub fn build_tun_route_exclude_addresses_with_relays(
+    fake_ip_ranges: &[&str],
+    relay_cidrs: &[String],
+) -> Vec<String> {
+    let active_ranges: Vec<&str> = fake_ip_ranges
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut out: Vec<String> = build_tun_route_exclude_addresses_for_ranges(&active_ranges)
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    let mut seen: HashSet<String> = out.iter().cloned().collect();
+    for cidr in relay_cidrs {
+        let trimmed = cidr.trim();
+        if trimmed.is_empty() || active_ranges.iter().any(|range| cidrs_overlap(trimmed, range)) {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 /// Build the `tun.route-exclude-address` CIDR list for a single `fake_ip_range` CIDR.
@@ -1041,7 +1128,116 @@ pub fn is_effective_tun_lan_bypass_enabled(cfg: &AppConfig, tun_active: bool) ->
     !build_tun_route_exclude_addresses_for_ranges(&ranges).is_empty()
 }
 
+/// Resolve all effective own TUN adapter names (including user override / live `runtime.yaml`
+/// `tun.device`) and the effective IPv4 TUN address CIDR (respecting explicit override
+/// `tun.inet4-address` or `dns.fake-ip-range`) for third-party TUN conflict detection.
+pub fn resolve_effective_tun_device_and_inet4(
+    cfg: &AppConfig,
+    runtime_yaml_path: Option<&std::path::Path>,
+) -> (Vec<String>, String) {
+    let mut own_names: Vec<String> = Vec::new();
+    let mut push_name = |raw: &str| {
+        let t = raw.trim();
+        if !t.is_empty() && !own_names.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            own_names.push(t.to_string());
+        }
+    };
+    push_name(&cfg.tun.device_name);
+    push_name("CatCloud");
+
+    let mut effective_fake_ip = cfg.dns.fake_ip_range.clone();
+    let mut explicit_inet4: Option<String> = None;
+
+    let mut inspect_yaml_doc = |doc: &Value, prefer_inet4: bool| {
+        if let Some(dns_map) = doc.get("dns").and_then(Value::as_mapping) {
+            if let Some(v4) = dns_map
+                .get("fake-ip-range")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                effective_fake_ip = v4.to_string();
+            }
+        }
+        if let Some(tun_map) = doc.get("tun").and_then(Value::as_mapping) {
+            if let Some(dev) = tun_map.get("device").and_then(Value::as_str) {
+                push_name(dev);
+            }
+            if prefer_inet4 {
+                if let Some(val) = tun_map.get("inet4-address") {
+                    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        explicit_inet4 = Some(s.to_string());
+                    } else if let Some(seq) = val.as_sequence() {
+                        if let Some(s) = seq
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .find(|s| !s.is_empty())
+                        {
+                            explicit_inet4 = Some(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if let Some(path) = runtime_yaml_path {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+            if let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(clean) {
+                let _ = doc.apply_merge();
+                // Inspect live runtime.yaml for custom `tun.device` without letting an old
+                // compiled `inet4-address` override the newly chosen config's target CIDR.
+                inspect_yaml_doc(&doc, false);
+            }
+        }
+    }
+
+    if let Some(inline_yaml) = cfg
+        .rules_override
+        .inline_override_yaml
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clean = inline_yaml.strip_prefix('\u{feff}').unwrap_or(inline_yaml);
+        if let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(clean) {
+            let _ = doc.apply_merge();
+            inspect_yaml_doc(&doc, true);
+        }
+    }
+    if let Some(merge_path) = cfg
+        .rules_override
+        .override_merge_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(raw) = std::fs::read_to_string(merge_path) {
+            let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+            if let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(clean) {
+                let _ = doc.apply_merge();
+                inspect_yaml_doc(&doc, true);
+            }
+        }
+    }
+
+    let target_cidr = explicit_inet4
+        .unwrap_or_else(|| pick_safe_tun_inet4_address(&effective_fake_ip).to_string());
+    (own_names, target_cidr)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build_tun_section(cfg: &AppConfig, effective_mtu: u16) -> Mapping {
+    build_tun_section_with_relays(cfg, effective_mtu, &[])
+}
+
+pub(super) fn build_tun_section_with_relays(
+    cfg: &AppConfig,
+    effective_mtu: u16,
+    relay_exclude_cidrs: &[String],
+) -> Mapping {
     let tun = &cfg.tun;
     let mut map = Mapping::new();
     insert_bool(&mut map, "enable", tun.enabled);
@@ -1049,16 +1245,22 @@ pub(super) fn build_tun_section(cfg: &AppConfig, effective_mtu: u16) -> Mapping 
     if should_emit_tun_device_name(std::env::consts::OS, &tun.device_name) {
         insert_str(&mut map, "device", tun.device_name.trim());
     }
+    let safe_inet4 = pick_safe_tun_inet4_address(&cfg.dns.fake_ip_range);
+    map.insert(
+        str_val("inet4-address"),
+        string_seq(std::iter::once(safe_inet4)),
+    );
     insert_bool(&mut map, "auto-route", tun.auto_route);
     insert_bool(&mut map, "auto-detect-interface", tun.auto_detect_interface);
     insert_bool(&mut map, "strict-route", tun.strict_route);
     insert_bool(&mut map, "endpoint-independent-nat", false);
     insert_u64(&mut map, "mtu", u64::from(effective_mtu));
-    let route_exclude = build_tun_route_exclude_addresses(&cfg.dns.fake_ip_range);
+    let route_exclude =
+        build_tun_route_exclude_addresses_with_relays(&[&cfg.dns.fake_ip_range], relay_exclude_cidrs);
     if !route_exclude.is_empty() {
         map.insert(
             str_val("route-exclude-address"),
-            string_seq(route_exclude.into_iter()),
+            string_seq(route_exclude.iter().map(String::as_str)),
         );
     }
     map.insert(

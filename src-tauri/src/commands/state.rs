@@ -160,6 +160,13 @@ pub struct AppState {
     pub last_log_level: RwLock<CoreLogLevel>,
     pub app_logger: Arc<RotatingAppLogger>,
     pub last_app_error: RwLock<Option<String>>,
+    /// Human-readable reason explaining why TUN fell back to system-proxy-only mode (e.g. Wintun
+    /// activation failure or address/route collision), surfaced prominently on the home dashboard.
+    pub tun_fallback_reason: RwLock<Option<String>>,
+    /// Human-readable third-party active proxy TUN conflict summary cached for home UI warnings.
+    pub third_party_tun_conflict: RwLock<Option<String>>,
+    /// Shared per-group automatic switch cooldown timestamps across watchdog & storm-guard paths.
+    pub group_last_auto_switch_at: RwLock<HashMap<String, Instant>>,
     pub started_at: Instant,
     /// In-memory `(was_sys_proxy, was_eff_tun)` takeover combination captured before power-off
     /// (never persisted to disk; cold startup always begins with `None`).
@@ -332,6 +339,9 @@ impl AppState {
             last_log_level: RwLock::new(initial_log_level),
             app_logger,
             last_app_error: RwLock::new(None),
+            tun_fallback_reason: RwLock::new(None),
+            third_party_tun_conflict: RwLock::new(None),
+            group_last_auto_switch_at: RwLock::new(HashMap::new()),
             started_at: Instant::now(),
             power_off_takeover_memory: Mutex::new(None),
             pending_nav: Mutex::new(None),
@@ -433,6 +443,12 @@ impl AppState {
         }
     }
 
+    pub fn set_app_error(&self, err: impl Into<String>) {
+        if let Ok(mut guard) = self.last_app_error.write() {
+            *guard = Some(err.into());
+        }
+    }
+
     pub fn snapshot_global_preaccel(&self) -> GlobalPreAccelStatus {
         let custom_dir = self.snapshot_config().preaccel.windivert_dir.clone();
         self.global_preaccel
@@ -444,6 +460,60 @@ impl AppState {
             .read()
             .ok()
             .and_then(|g| g.clone())
+    }
+
+    pub fn set_tun_fallback_reason(&self, reason: Option<String>) {
+        let normalized = reason
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Ok(mut guard) = self.tun_fallback_reason.write() {
+            *guard = normalized;
+        }
+    }
+
+    pub fn tun_fallback_reason_snapshot(&self) -> Option<String> {
+        self.tun_fallback_reason
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub fn set_third_party_tun_conflict(&self, conflict: Option<String>) {
+        let normalized = conflict
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Ok(mut guard) = self.third_party_tun_conflict.write() {
+            *guard = normalized;
+        }
+    }
+
+    pub fn third_party_tun_conflict_snapshot(&self) -> Option<String> {
+        self.third_party_tun_conflict
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub fn record_group_auto_switch(&self, group_id: &str) {
+        let trimmed = group_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.group_last_auto_switch_at.write() {
+            guard.insert(trimmed.to_string(), Instant::now());
+        }
+    }
+
+    pub fn group_last_auto_switch_elapsed(&self, group_id: &str) -> Option<Duration> {
+        let trimmed = group_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.group_last_auto_switch_at
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(trimmed).copied())
+            .map(|ts| ts.elapsed())
     }
 
     pub fn core_session_generation(&self) -> u64 {
@@ -1012,9 +1082,13 @@ pub struct UiPreAccelDto {
     #[serde(default)]
     pub global_bypass_enabled: Option<bool>,
     #[serde(default)]
+    pub standalone_windivert_enabled: Option<bool>,
+    #[serde(default)]
     pub global_scope: Option<GlobalPreAccelScope>,
     #[serde(default)]
     pub global_target_processes: Option<Vec<String>>,
+    #[serde(default)]
+    pub global_excluded_processes: Option<Vec<String>>,
     #[serde(default)]
     pub windivert_dir: Option<String>,
     #[serde(default)]
@@ -1103,8 +1177,10 @@ impl From<&AppConfig> for UiAppConfigDto {
                 fallback_probe_url: cfg.preaccel.fallback_probe_url.clone(),
                 campus_portal_guard: Some(cfg.preaccel.campus_portal_guard),
                 global_bypass_enabled: Some(cfg.preaccel.enabled),
+                standalone_windivert_enabled: Some(cfg.preaccel.standalone_windivert_enabled),
                 global_scope: Some(cfg.preaccel.global_scope),
                 global_target_processes: Some(cfg.preaccel.global_target_processes.clone()),
+                global_excluded_processes: Some(cfg.preaccel.global_excluded_processes.clone()),
                 windivert_dir: cfg.preaccel.windivert_dir.clone(),
                 active_relay_id: cfg.preaccel.active_relay_id.clone(),
                 dispatch_strategy: Some(cfg.preaccel.dispatch_strategy),
@@ -1217,6 +1293,10 @@ pub(in crate::commands) fn apply_ui_dto(cfg: &mut AppConfig, dto: &UiAppConfigDt
             .campus_portal_guard
             .unwrap_or(cfg.preaccel.campus_portal_guard),
         global_bypass_enabled: dto.preaccel.enabled,
+        standalone_windivert_enabled: dto
+            .preaccel
+            .standalone_windivert_enabled
+            .unwrap_or(cfg.preaccel.standalone_windivert_enabled),
         global_scope: dto
             .preaccel
             .global_scope
@@ -1226,6 +1306,11 @@ pub(in crate::commands) fn apply_ui_dto(cfg: &mut AppConfig, dto: &UiAppConfigDt
             .global_target_processes
             .clone()
             .unwrap_or_else(|| cfg.preaccel.global_target_processes.clone()),
+        global_excluded_processes: dto
+            .preaccel
+            .global_excluded_processes
+            .clone()
+            .unwrap_or_else(|| cfg.preaccel.global_excluded_processes.clone()),
         windivert_dir: match dto.preaccel.windivert_dir.as_deref() {
             Some(raw) => {
                 let trimmed = raw.trim();
@@ -1363,6 +1448,10 @@ pub struct CoreRuntimeInfoDto {
     pub last_update_check: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub tun_fallback_reason: Option<String>,
+    #[serde(default)]
+    pub third_party_tun_conflict: Option<String>,
 }
 
 

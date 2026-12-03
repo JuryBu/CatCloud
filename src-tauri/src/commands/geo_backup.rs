@@ -20,7 +20,9 @@ use chrono::Utc;
 use tauri::AppHandle;
 use tauri::State;
 
+use crate::commands::core_lifecycle::check_third_party_tun_conflict_for_cfg;
 use crate::commands::core_lifecycle::format_reload_level_zh;
+use crate::commands::core_lifecycle::format_third_party_tun_conflict_message;
 use crate::commands::core_lifecycle::trigger_reload_if_running;
 use crate::commands::core_lifecycle::trigger_reload_if_running_with_options;
 use crate::commands::hotkeys::sync_app_side_effects;
@@ -36,7 +38,9 @@ use crate::commands::tray_runtime::emit_config_updated;
 use crate::commands::tray_runtime::emit_groups_updated;
 use crate::commands::tray_runtime::emit_relays_updated;
 use crate::commands::tray_runtime::format_mihomo_error_for_user;
+use crate::commands::tray_runtime::is_live_tun_active;
 use crate::commands::tray_runtime::is_tun_privilege_ready;
+use crate::commands::tray_runtime::is_tun_privilege_ready_for_config;
 
 fn inspect_geodata_file(runtime_dir: &std::path::Path, candidates: &[&str]) -> serde_json::Value {
     for name in candidates {
@@ -419,7 +423,7 @@ pub async fn refresh_geo_db(
     }
     if updated_targets.iter().any(|t| t == "mmdb" || t == "geoip") {
         let cfg_now = state.snapshot_config();
-        if cfg_now.preaccel.enabled && cfg_now.preaccel.skip_443_native {
+        if cfg_now.preaccel.enabled {
             spawn_refresh_443_entry_geo(&app, true);
         }
     }
@@ -915,9 +919,34 @@ pub async fn import_backup_bundle(
     bundle_json: String,
 ) -> Result<serde_json::Value, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
+    let old_cfg = state.snapshot_config();
+    let old_rt = state.snapshot_runtime();
+    let was_core_running = old_rt.running || state.adapter.has_live_controller().await;
+    let was_tun_active = is_live_tun_active(&state, &old_cfg, &old_rt, was_core_running);
     let applied = prepare_and_apply_backup_bundle_core(&state, &bundle_json)?;
 
     prune_node_health_pool_from_db(&state);
+    let restored_cfg = state.snapshot_config();
+    let restored_eff_tun =
+        restored_cfg.tun.enabled && is_tun_privilege_ready_for_config(&state, &restored_cfg);
+    if was_core_running && !was_tun_active && restored_eff_tun {
+        if let Some(conflict) = check_third_party_tun_conflict_for_cfg(&state, &restored_cfg) {
+            let msg = format_third_party_tun_conflict_message(&conflict);
+            state.set_third_party_tun_conflict(Some(msg.clone()));
+            let _ = rollback_backup_restore_core(&state, &applied);
+            let latest_cfg = state.snapshot_config();
+            emit_config_updated(&app, &latest_cfg);
+            if applied.restored_groups > 0 {
+                emit_groups_updated(&app);
+            }
+            if applied.restored_relays > 0 {
+                emit_relays_updated(&app);
+            }
+            sync_app_side_effects(&app, &state, &latest_cfg);
+            crate::commands::emit_runtime_snapshot(&app, &state);
+            return Err(format!("恢复备份取消（已自动回滚）：{msg}"));
+        }
+    }
     let reload_outcome = trigger_reload_if_running(&app, &state, true).await;
     if let Err(err) =
         finalize_backup_restore_reload_outcome(&state, &applied, reload_outcome.as_ref())

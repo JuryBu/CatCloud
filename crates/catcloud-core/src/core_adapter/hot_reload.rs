@@ -180,7 +180,7 @@ pub fn classify_config_diff(old: &AppConfig, new: &AppConfig) -> ReloadLevel {
         || old.rules_override.block_quic_udp_443 != new.rules_override.block_quic_udp_443
         || old.rules_override.domestic_direct_enabled != new.rules_override.domestic_direct_enabled
         || old.geodata != new.geodata
-        || old.preaccel != new.preaccel
+        || preaccel_affects_main_core(&old.preaccel, &new.preaccel)
         || old.core_runtime.store_selected != new.core_runtime.store_selected
         || old.core_runtime.store_fake_ip != new.core_runtime.store_fake_ip
         || old.core_runtime.compile_all_nodes != new.core_runtime.compile_all_nodes;
@@ -190,6 +190,28 @@ pub fn classify_config_diff(old: &AppConfig, new: &AppConfig) -> ReloadLevel {
     }
 
     ReloadLevel::L1Rest
+}
+
+/// Returns true when any `PreAccelConfig` field affecting the compiled main Mihomo core YAML
+/// changed, ignoring standalone WinDivert-only settings (`standalone_windivert_enabled`,
+/// `global_bypass_enabled`, `global_scope`, `global_target_processes`,
+/// `global_excluded_processes`, `windivert_dir`) so tweaking third-party process exclusions or
+/// standalone WinDivert switches does not trigger an unnecessary main-core hot reload.
+fn preaccel_affects_main_core(
+    old: &crate::models::PreAccelConfig,
+    new: &crate::models::PreAccelConfig,
+) -> bool {
+    old.enabled != new.enabled
+        || old.skip_443_native != new.skip_443_native
+        || old.probe_url != new.probe_url
+        || old.fallback_probe_url != new.fallback_probe_url
+        || old.probe_interval_sec != new.probe_interval_sec
+        || old.active_relay_id != new.active_relay_id
+        || old.auto_failover != new.auto_failover
+        || old.dispatch_strategy != new.dispatch_strategy
+        || old.lb_strategy != new.lb_strategy
+        || old.campus_portal_guard != new.campus_portal_guard
+        || old.campus_direct_domains != new.campus_direct_domains
 }
 
 /// Returns true if any core-relevant setting (including `proxy_mode`) changed between `old` and `new`.
@@ -260,6 +282,7 @@ struct CoordinatorState {
     last_allocated_ports: Option<AllocatedPorts>,
     last_effective_tun_mtu: Option<u16>,
     last_tun_route_exclude: Option<Vec<String>>,
+    last_tun_inet4_address: Option<Vec<String>>,
     controller_secret: Option<String>,
     last_binary_path: Option<PathBuf>,
     last_node_count: usize,
@@ -324,7 +347,9 @@ pub fn compiled_tun_route_exclude(doc: &serde_yaml_ng::Value) -> Vec<String> {
 }
 
 /// Inspect on-disk `runtime.yaml` to recover the active `tun.route-exclude-address` list when TUN
-/// is enabled (returns `Some(vec![])` when TUN is enabled without an explicit exclusion list).
+/// is enabled and the key is explicitly present (returns `None` when TUN is disabled or the key is
+/// omitted in a minimal/legacy `runtime.yaml`, while still returning `Some(vec![])` for an
+/// explicit `route-exclude-address: []`).
 pub fn read_live_tun_route_exclude_from_path(path: &Path) -> Option<Vec<String>> {
     let raw = std::fs::read_to_string(path).ok()?;
     let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -333,7 +358,46 @@ pub fn read_live_tun_route_exclude_from_path(path: &Path) -> Option<Vec<String>>
     if !compiled_tun_enabled(&doc) {
         return None;
     }
+    doc.get("tun")?.get("route-exclude-address")?;
     Some(compiled_tun_route_exclude(&doc))
+}
+
+/// Extract normalized `tun.inet4-address` string entries from a compiled YAML document.
+pub fn compiled_tun_inet4_address(doc: &serde_yaml_ng::Value) -> Vec<String> {
+    let Some(val) = doc.get("tun").and_then(|t| t.get("inet4-address")) else {
+        return Vec::new();
+    };
+    match val {
+        serde_yaml_ng::Value::Sequence(seq) => seq
+            .iter()
+            .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .map(ToString::to_string)
+            .collect(),
+        serde_yaml_ng::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed.to_string()]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Inspect on-disk `runtime.yaml` to recover the active `tun.inet4-address` list when TUN is
+/// enabled and the key is explicitly present (returns `None` when TUN is disabled or the key is
+/// omitted in a legacy/minimal `runtime.yaml`).
+pub fn read_live_tun_inet4_address_from_path(path: &Path) -> Option<Vec<String>> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let mut doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).ok()?;
+    let _ = doc.apply_merge();
+    if !compiled_tun_enabled(&doc) {
+        return None;
+    }
+    doc.get("tun")?.get("inet4-address")?;
+    Some(compiled_tun_inet4_address(&doc))
 }
 
 /// Enforce `tun.enable = false` on a final compiled configuration when the current process lacks
@@ -441,11 +505,23 @@ impl HotReloadCoordinator {
                 }
             })
         });
+        let seeded_tun_route_exclude = cfg
+            .tun
+            .enabled
+            .then(|| read_live_tun_route_exclude_from_path(&runtime_yaml_path))
+            .flatten();
+        let seeded_tun_inet4_address = cfg
+            .tun
+            .enabled
+            .then(|| read_live_tun_inet4_address_from_path(&runtime_yaml_path))
+            .flatten();
         let mut guard = self.state.lock().await;
         guard.last_applied_config = Some(cfg);
         guard.last_compiled_hash = Some(compiled_hash);
         guard.last_allocated_ports = Some(allocated_ports);
         guard.last_effective_tun_mtu = seeded_tun_mtu;
+        guard.last_tun_route_exclude = seeded_tun_route_exclude;
+        guard.last_tun_inet4_address = seeded_tun_inet4_address;
         guard.controller_secret = Some(controller_secret);
         if status.binary_path.is_some() {
             guard.last_binary_path = status.binary_path;
@@ -521,6 +597,7 @@ impl HotReloadCoordinator {
             prev_ports,
             prev_effective_tun_mtu,
             prev_tun_route_exclude,
+            prev_tun_inet4_address,
             prev_secret,
             prev_bin,
             prev_node_count,
@@ -535,6 +612,7 @@ impl HotReloadCoordinator {
                 guard.last_allocated_ports.clone(),
                 guard.last_effective_tun_mtu,
                 guard.last_tun_route_exclude.clone(),
+                guard.last_tun_inet4_address.clone(),
                 guard.controller_secret.clone(),
                 guard.last_binary_path.clone(),
                 guard.last_node_count,
@@ -709,11 +787,12 @@ impl HotReloadCoordinator {
         }
 
         // 6b. When compiled TUN is enabled (including via `inline_override_yaml`) and either the
-        //     compiled effective TUN MTU crosses (e.g. 1500 <-> 1400) or `tun.route-exclude-address`
-        //     changes (e.g. due to `dns.fake-ip-range` or override changes), escalate to
-        //     L3CoreRestart so Wintun / virtual NIC routes rebuild cleanly under `allow_l3_restart`.
+        //     compiled effective TUN MTU crosses (e.g. 1500 <-> 1400), `tun.route-exclude-address`
+        //     changes, or `tun.inet4-address` changes, escalate to L3CoreRestart so Wintun /
+        //     virtual NIC routes rebuild cleanly under `allow_l3_restart`.
         let mut compiled_tun_is_enabled = compiled_tun_enabled(&compiled.value);
         let mut compiled_route_exclude = compiled_tun_route_exclude(&compiled.value);
+        let mut compiled_inet4_address = compiled_tun_inet4_address(&compiled.value);
         let live_runtime_yaml_path = self.runtime_yaml_path();
         let live_prev_tun_mtu = prev_effective_tun_mtu.or_else(|| {
             if current_status.running || prev_cfg.is_some() {
@@ -732,6 +811,13 @@ impl HotReloadCoordinator {
                 None
             }
         });
+        let live_prev_tun_inet4_address = prev_tun_inet4_address.or_else(|| {
+            if current_status.running || prev_cfg.is_some() {
+                read_live_tun_inet4_address_from_path(&live_runtime_yaml_path)
+            } else {
+                None
+            }
+        });
         let effective_tun_mtu_changed = compiled_tun_is_enabled
             && live_prev_tun_mtu
                 .is_some_and(|prev_mtu| prev_mtu != compiled.stats.effective_tun_mtu);
@@ -739,7 +825,13 @@ impl HotReloadCoordinator {
             && live_prev_tun_route_exclude
                 .as_ref()
                 .is_some_and(|prev_excl| prev_excl != &compiled_route_exclude);
-        if (effective_tun_mtu_changed || effective_tun_route_exclude_changed)
+        let effective_tun_inet4_address_changed = compiled_tun_is_enabled
+            && live_prev_tun_inet4_address
+                .as_ref()
+                .is_some_and(|prev_addr| prev_addr != &compiled_inet4_address);
+        if (effective_tun_mtu_changed
+            || effective_tun_route_exclude_changed
+            || effective_tun_inet4_address_changed)
             && level != ReloadLevel::L3CoreRestart
         {
             if !options.allow_l3_restart {
@@ -749,6 +841,8 @@ impl HotReloadCoordinator {
                         live_prev_tun_mtu.unwrap_or(DEFAULT_LIVE_TUN_MTU),
                         compiled.stats.effective_tun_mtu
                     )
+                } else if effective_tun_inet4_address_changed {
+                    "effective TUN inet4-address changed".to_string()
                 } else {
                     "effective TUN route-exclude-address changed".to_string()
                 };
@@ -831,6 +925,7 @@ impl HotReloadCoordinator {
                 }
                 compiled_tun_is_enabled = compiled_tun_enabled(&compiled.value);
                 compiled_route_exclude = compiled_tun_route_exclude(&compiled.value);
+                compiled_inet4_address = compiled_tun_inet4_address(&compiled.value);
             }
         }
 
@@ -851,6 +946,8 @@ impl HotReloadCoordinator {
                 .then_some(compiled.stats.effective_tun_mtu);
             guard.last_tun_route_exclude = compiled_tun_is_enabled
                 .then_some(compiled_route_exclude);
+            guard.last_tun_inet4_address = compiled_tun_is_enabled
+                .then_some(compiled_inet4_address);
             guard.last_applied_config = Some(effective_cfg);
             return ReloadOutcome {
                 applied: false,
@@ -1137,6 +1234,8 @@ impl HotReloadCoordinator {
                 .then_some(compiled.stats.effective_tun_mtu);
             guard.last_tun_route_exclude = compiled_tun_is_enabled
                 .then_some(compiled_route_exclude);
+            guard.last_tun_inet4_address = compiled_tun_is_enabled
+                .then_some(compiled_inet4_address);
             guard.last_applied_config = Some(effective_cfg);
             guard.last_compiled_hash = Some(compiled.sha256.clone());
             guard.last_snapshot_fingerprint = Some(current_snapshot_fp);
@@ -3033,6 +3132,63 @@ mod tests {
             out_l3.error
         );
 
+        // Overriding tun.inet4-address via inline_override_yaml must also trigger L3 gate.
+        cfg.rules_override.inline_override_yaml =
+            Some("tun:\n  inet4-address:\n    - 198.19.254.1/30\n".to_string());
+        save(&paths, &cfg).unwrap();
+        let out_inet4_l3 = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                verify_with_binary: false,
+                allow_l3_restart: false,
+                allow_tun: true,
+                snapshot_override: Some(DiskReloadSnapshot::default()),
+                ..Default::default()
+            })
+            .await;
+        assert!(out_inet4_l3.rejected);
+        assert_eq!(out_inet4_l3.level, ReloadLevel::L3CoreRestart);
+        assert!(
+            out_inet4_l3
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("inet4-address changed"),
+            "unexpected error: {:?}",
+            out_inet4_l3.error
+        );
+
         let _ = std::fs::remove_dir_all(&paths.root_data_dir);
+    }
+
+    #[test]
+    fn windivert_only_preaccel_changes_do_not_trigger_main_core_hot_reload() {
+        let base = AppConfig::default();
+        let mut modified = base.clone();
+        modified.preaccel.standalone_windivert_enabled = false;
+        modified.preaccel.global_bypass_enabled = true;
+        modified.preaccel.global_scope = crate::models::GlobalPreAccelScope::AllNon443Tcp;
+        modified
+            .preaccel
+            .global_target_processes
+            .push("custom.exe".to_string());
+        modified
+            .preaccel
+            .global_excluded_processes
+            .push("clash-meta-serv.exe".to_string());
+        modified.preaccel.windivert_dir = Some(r"C:\Temp\WinDivert".to_string());
+
+        assert_eq!(
+            classify_config_diff(&base, &modified),
+            ReloadLevel::L1Rest,
+            "WinDivert-only preaccel tweaks must not trigger a main Mihomo core hot reload"
+        );
+
+        // Main-core-relevant preaccel fields still trigger L2HotReload.
+        let mut main_core_change = base.clone();
+        main_core_change.preaccel.enabled = true;
+        assert_eq!(
+            classify_config_diff(&base, &main_core_change),
+            ReloadLevel::L2HotReload
+        );
     }
 }

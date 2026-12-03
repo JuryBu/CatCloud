@@ -15,7 +15,7 @@ use crate::commands::state::CachedRealtimeMetrics;
 
 /// Return whether `node_id` is an enabled, valid member of `group`.
 /// When `group.member_node_ids` is non-empty, the node MUST appear in `member_node_ids`.
-pub(in crate::commands) fn is_valid_group_member(group: &MultiGroup, node_id: &str, nodes: &[ProxyNode]) -> bool {
+pub(crate) fn is_valid_group_member(group: &MultiGroup, node_id: &str, nodes: &[ProxyNode]) -> bool {
     let trimmed = node_id.trim();
     if trimmed.is_empty() {
         return false;
@@ -159,6 +159,44 @@ pub fn pick_best_group_candidate(
 }
 
 
+/// Return `true` when `snap` explicitly failed a Google purity or Gemini unlock check that is
+/// required by `group.hard_gates` or protected by `FallbackPolicy::StrictCircuitBreak`.
+/// Unprobed (`None`) fields are never blocked so unprobed pools and legacy ranking stay intact.
+pub(crate) fn is_explicitly_google_or_gemini_restricted(
+    group: &MultiGroup,
+    snap: Option<&ProbeSnapshot>,
+) -> bool {
+    let Some(snap) = snap else {
+        return false;
+    };
+    let google_bad = snap.google_clean == Some(false);
+    let gemini_bad = snap.unlocked_sites.get("gemini") == Some(&false);
+    if !google_bad && !gemini_bad {
+        return false;
+    }
+    let gates_lower: Vec<String> = group
+        .hard_gates
+        .iter()
+        .map(|g| g.to_ascii_lowercase())
+        .collect();
+    let requires_google = gates_lower.iter().any(|g| g.contains("google_clean"));
+    let requires_gemini = gates_lower
+        .iter()
+        .any(|g| g.contains("gemini") || g.contains("ai_studio"));
+    if (requires_google && google_bad) || (requires_gemini && gemini_bad) {
+        return true;
+    }
+    group.fallback_policy == catcloud_core::models::FallbackPolicy::StrictCircuitBreak
+}
+
+/// Soft preference filter for Tier 4/5 fallback: avoid selecting explicitly Google-dirty or
+/// Gemini-restricted nodes whenever any non-restricted candidate is still available.
+pub(in crate::commands) fn is_softly_google_or_gemini_restricted(snap: Option<&ProbeSnapshot>) -> bool {
+    snap.is_some_and(|s| {
+        s.google_clean == Some(false) || s.unlocked_sites.get("gemini") == Some(&false)
+    })
+}
+
 pub fn pick_best_group_candidate_with_runtime(
     group: &MultiGroup,
     nodes: &[ProxyNode],
@@ -169,43 +207,69 @@ pub fn pick_best_group_candidate_with_runtime(
 ) -> Option<String> {
     let excluded = exclude_node_id.map(str::trim).filter(|s| !s.is_empty());
     let allowed = |id: &str| excluded != Some(id) && is_valid_group_member(group, id, nodes);
+    let fallback_allowed = |id: &str| {
+        allowed(id) && !is_explicitly_google_or_gemini_restricted(group, snaps.get(id))
+    };
 
     if let Ok(report) = evaluate_group_candidates_with_runtime(group, nodes, snaps, health_pool, now)
     {
-        if let Some(best) = report
-            .healthy_candidates
-            .iter()
-            .find(|c| allowed(&c.node_id))
-        {
-            return Some(best.node_id.clone());
-        }
-        if let Some(best) = report
-            .gate_passed
-            .iter()
-            .find(|c| c.ok && allowed(&c.node_id))
-        {
-            return Some(best.node_id.clone());
-        }
-        if !group.hard_gates.is_empty() || health_pool.is_some() {
-            if let Some(best) = report.gate_passed.iter().find(|c| allowed(&c.node_id)) {
+        for prefer_clean in [true, false] {
+            if let Some(best) = report.healthy_candidates.iter().find(|c| {
+                fallback_allowed(&c.node_id)
+                    && (!prefer_clean
+                        || !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id)))
+            }) {
                 return Some(best.node_id.clone());
             }
         }
+        for prefer_clean in [true, false] {
+            if let Some(best) = report.gate_passed.iter().find(|c| {
+                c.ok && fallback_allowed(&c.node_id)
+                    && (!prefer_clean
+                        || !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id)))
+            }) {
+                return Some(best.node_id.clone());
+            }
+        }
+        if !group.hard_gates.is_empty() || health_pool.is_some() {
+            for prefer_clean in [true, false] {
+                if let Some(best) = report.gate_passed.iter().find(|c| {
+                    fallback_allowed(&c.node_id)
+                        && (!prefer_clean
+                            || !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id)))
+                }) {
+                    return Some(best.node_id.clone());
+                }
+            }
+        }
         // Fallback when all candidates failed hard gates (e.g. unprobed `keepalive_ok == 1`):
-        // keep honoring the descending score list (`gate_rejected`) rather than skipping scoring
-        // and blindly falling back to `member_node_ids[0]`.
+        // never re-admit nodes explicitly proven Google-dirty or Gemini-restricted against the
+        // group's gates/circuit-break policy, and prefer non-restricted candidates first.
+        if let Some(best) = report.gate_rejected.iter().find(|c| {
+            c.ok && fallback_allowed(&c.node_id)
+                && !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
+        }) {
+            return Some(best.node_id.clone());
+        }
         if let Some(best) = report
             .gate_rejected
             .iter()
-            .find(|c| c.ok && allowed(&c.node_id))
+            .find(|c| c.ok && fallback_allowed(&c.node_id))
         {
             return Some(best.node_id.clone());
         }
         let allowed_rejected: Vec<_> = report
             .gate_rejected
             .iter()
-            .filter(|c| allowed(&c.node_id))
+            .filter(|c| fallback_allowed(&c.node_id))
             .collect();
+        if let Some(best) = allowed_rejected.iter().find(|c| {
+            snaps.contains_key(&c.node_id)
+                && c.score.is_finite()
+                && !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
+        }) {
+            return Some(best.node_id.clone());
+        }
         if let Some(best) = allowed_rejected
             .iter()
             .find(|c| snaps.contains_key(&c.node_id) && c.score.is_finite())
@@ -216,6 +280,12 @@ pub fn pick_best_group_candidate_with_runtime(
             if first.score.is_finite()
                 && (!last.score.is_finite() || (first.score - last.score).abs() > 1e-9)
             {
+                if let Some(clean_first) = allowed_rejected.iter().find(|c| {
+                    c.score.is_finite()
+                        && !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
+                }) {
+                    return Some(clean_first.node_id.clone());
+                }
                 return Some(first.node_id.clone());
             }
         }
@@ -243,19 +313,23 @@ pub fn pick_best_group_candidate_with_runtime(
         return None;
     }
 
-    if let Some(ex) = excluded {
-        if let Some(idx) = enabled_members.iter().position(|&id| id == ex) {
-            if enabled_members.len() <= 1 {
-                return None;
+    let start_idx = excluded
+        .and_then(|ex| enabled_members.iter().position(|&id| id == ex))
+        .map(|idx| (idx + 1) % enabled_members.len())
+        .unwrap_or(0);
+    for prefer_clean in [true, false] {
+        for offset in 0..enabled_members.len() {
+            let id = enabled_members[(start_idx + offset) % enabled_members.len()];
+            if !fallback_allowed(id) {
+                continue;
             }
-            return Some(enabled_members[(idx + 1) % enabled_members.len()].to_string());
+            if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(id)) {
+                continue;
+            }
+            return Some(id.to_string());
         }
     }
-
-    enabled_members
-        .into_iter()
-        .find(|&id| excluded != Some(id))
-        .map(str::to_string)
+    None
 }
 
 
@@ -315,14 +389,22 @@ fn collect_ranked_group_candidates(
             && !(exclude_pool_cooldowns && health_pool.is_some_and(|p| p.is_in_cooldown(id, now)))
             && is_valid_group_member(group, id, nodes)
     };
+    let fallback_allowed = |id: &str| {
+        allowed(id) && !is_explicitly_google_or_gemini_restricted(group, snaps.get(id))
+    };
 
     let mut out: Vec<String> = Vec::with_capacity(max_candidates);
     let mut seen: HashSet<String> = HashSet::new();
-    let mut push_if_allowed = |id: &str| -> bool {
+    let mut push_candidate = |id: &str, fallback_only: bool| -> bool {
         if out.len() >= max_candidates {
             return true;
         }
-        if allowed(id) && seen.insert(id.to_string()) {
+        let ok = if fallback_only {
+            fallback_allowed(id)
+        } else {
+            allowed(id)
+        };
+        if ok && seen.insert(id.to_string()) {
             out.push(id.to_string());
         }
         out.len() >= max_candidates
@@ -330,60 +412,100 @@ fn collect_ranked_group_candidates(
 
     if let Ok(report) = evaluate_group_candidates_with_runtime(group, nodes, snaps, health_pool, now)
     {
-        // Tier 1: highest-scoring healthy candidates.
-        for c in &report.healthy_candidates {
-            if push_if_allowed(&c.node_id) {
-                return out;
+        // Tier 1: highest-scoring healthy candidates (prefer non-Google/Gemini-restricted first).
+        for prefer_clean in [true, false] {
+            for c in &report.healthy_candidates {
+                if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(&c.node_id)) {
+                    continue;
+                }
+                if push_candidate(&c.node_id, true) {
+                    return out;
+                }
             }
         }
         // Tier 2: highest-scoring ok gate-passing candidates.
-        for c in report.gate_passed.iter().filter(|c| c.ok) {
-            if push_if_allowed(&c.node_id) {
-                return out;
+        for prefer_clean in [true, false] {
+            for c in report.gate_passed.iter().filter(|c| c.ok) {
+                if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(&c.node_id)) {
+                    continue;
+                }
+                if push_candidate(&c.node_id, true) {
+                    return out;
+                }
             }
         }
         // Tier 3: remaining gate-passing candidates when static hard gates are configured
         // or a runtime health pool is active (preserving shortest-cooldown fallback order).
         if !group.hard_gates.is_empty() || health_pool.is_some() {
-            for c in &report.gate_passed {
-                if push_if_allowed(&c.node_id) {
-                    return out;
+            for prefer_clean in [true, false] {
+                for c in &report.gate_passed {
+                    if prefer_clean
+                        && is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
+                    {
+                        continue;
+                    }
+                    if push_candidate(&c.node_id, true) {
+                        return out;
+                    }
                 }
             }
         }
-        // Tier 4: gate-rejected candidates preserving ok -> probed finite score -> distinct score order.
-        for c in report.gate_rejected.iter().filter(|c| c.ok) {
-            if push_if_allowed(&c.node_id) {
-                return out;
+        // Tier 4: gate-rejected candidates preserving ok -> probed finite score -> distinct score
+        // order, while strictly excluding nodes proven Google-dirty / Gemini-restricted against
+        // group gates or circuit-break policy and preferring non-restricted nodes first.
+        for prefer_clean in [true, false] {
+            for c in report.gate_rejected.iter().filter(|c| c.ok) {
+                if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(&c.node_id)) {
+                    continue;
+                }
+                if push_candidate(&c.node_id, true) {
+                    return out;
+                }
             }
         }
         let allowed_rejected: Vec<_> = report
             .gate_rejected
             .iter()
-            .filter(|c| allowed(&c.node_id))
+            .filter(|c| fallback_allowed(&c.node_id))
             .collect();
-        for c in allowed_rejected
-            .iter()
-            .filter(|c| snaps.contains_key(&c.node_id) && c.score.is_finite())
-        {
-            if push_if_allowed(&c.node_id) {
-                return out;
+        for prefer_clean in [true, false] {
+            for c in allowed_rejected
+                .iter()
+                .filter(|c| snaps.contains_key(&c.node_id) && c.score.is_finite())
+            {
+                if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(&c.node_id)) {
+                    continue;
+                }
+                if push_candidate(&c.node_id, true) {
+                    return out;
+                }
             }
         }
         if let (Some(first), Some(last)) = (allowed_rejected.first(), allowed_rejected.last()) {
             if first.score.is_finite()
                 && (!last.score.is_finite() || (first.score - last.score).abs() > 1e-9)
             {
-                for c in &allowed_rejected {
-                    if c.score.is_finite() && push_if_allowed(&c.node_id) {
-                        return out;
+                for prefer_clean in [true, false] {
+                    for c in &allowed_rejected {
+                        if !c.score.is_finite() {
+                            continue;
+                        }
+                        if prefer_clean
+                            && is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
+                        {
+                            continue;
+                        }
+                        if push_candidate(&c.node_id, true) {
+                            return out;
+                        }
                     }
                 }
             }
         }
     }
 
-    // Tier 5: fall back to enabled member order starting right after `active_node_id`.
+    // Tier 5: fall back to enabled member order starting right after `active_node_id`, still
+    // respecting explicit Google/Gemini gate restrictions and preferring non-restricted members.
     let mut enabled_members: Vec<&str> = Vec::new();
     let mut member_seen: HashSet<&str> = HashSet::new();
     if !group.member_node_ids.is_empty() {
@@ -410,10 +532,15 @@ fn collect_ranked_group_candidates(
         .and_then(|aid| enabled_members.iter().position(|&id| id == aid))
         .map(|idx| (idx + 1) % enabled_members.len())
         .unwrap_or(0);
-    for offset in 0..enabled_members.len() {
-        let id = enabled_members[(start_idx + offset) % enabled_members.len()];
-        if push_if_allowed(id) {
-            break;
+    for prefer_clean in [true, false] {
+        for offset in 0..enabled_members.len() {
+            let id = enabled_members[(start_idx + offset) % enabled_members.len()];
+            if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(id)) {
+                continue;
+            }
+            if push_candidate(id, true) {
+                return out;
+            }
         }
     }
 
@@ -521,11 +648,23 @@ pub fn sanitize_group_active_node_with_runtime(
             return false;
         }
         let next = pick_best_group_candidate_with_runtime(group, nodes, snaps, None, health_pool, now);
+        let mut modified = false;
         if group.active_node_id != next {
-            group.active_node_id = next;
-            return true;
+            group.active_node_id = next.clone();
+            modified = true;
         }
-        return false;
+        if next.is_none()
+            && group.fallback_policy == catcloud_core::models::FallbackPolicy::StrictCircuitBreak
+            && nodes.iter().any(|n| {
+                is_valid_group_member(group, &n.id, nodes)
+                    && is_explicitly_google_or_gemini_restricted(group, snaps.get(&n.id))
+            })
+            && group.state != catcloud_core::models::MultiGroupState::CircuitOpen
+        {
+            group.state = catcloud_core::models::MultiGroupState::CircuitOpen;
+            modified = true;
+        }
+        return modified;
     }
 
     // Even for dynamic/empty-member groups, clear stale references to deleted or disabled nodes.
@@ -627,18 +766,42 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
     let best = report
         .healthy_candidates
         .iter()
-        .find(|c| is_valid_group_member(group, &c.node_id, nodes))
-        .or_else(|| {
-            report
-                .gate_passed
-                .iter()
-                .find(|c| c.ok && is_valid_group_member(group, &c.node_id, nodes))
+        .find(|c| {
+            is_valid_group_member(group, &c.node_id, nodes)
+                && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
+                && !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
         })
         .or_else(|| {
-            report
-                .gate_rejected
-                .iter()
-                .find(|c| c.ok && is_valid_group_member(group, &c.node_id, nodes))
+            report.healthy_candidates.iter().find(|c| {
+                is_valid_group_member(group, &c.node_id, nodes)
+                    && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
+            })
+        })
+        .or_else(|| {
+            report.gate_passed.iter().find(|c| {
+                c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                    && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
+                    && !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
+            })
+        })
+        .or_else(|| {
+            report.gate_passed.iter().find(|c| {
+                c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                    && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
+            })
+        })
+        .or_else(|| {
+            report.gate_rejected.iter().find(|c| {
+                c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                    && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
+                    && !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
+            })
+        })
+        .or_else(|| {
+            report.gate_rejected.iter().find(|c| {
+                c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                    && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
+            })
         })?;
 
     if best.node_id == cur_id {

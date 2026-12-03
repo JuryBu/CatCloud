@@ -211,7 +211,8 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
         nextRt,
         nextGlobal,
         nextCfg.preaccel.enabled,
-        latestRelays.some((r) => r.enabled)
+        latestRelays.some((r) => r.enabled),
+        nextCfg.preaccel.standalone_windivert_enabled !== false
       );
       const os = resolvePlatformOs(nextRt.os_label);
 
@@ -388,13 +389,17 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
     async updateGlobalPreAccelSettings(
       scope: GlobalPreAccelScope,
       targetProcesses: string[],
-      windivertDir: string | null = core.getState().config.preaccel.windivert_dir ?? null
+      windivertDir: string | null = core.getState().config.preaccel.windivert_dir ?? null,
+      excludedProcesses?: string[],
+      standaloneWindivertEnabled?: boolean
     ): Promise<boolean> {
       try {
         const nextGlobal = await catcloudApi.updateGlobalPreAccelSettings(
           scope,
           targetProcesses,
-          windivertDir
+          windivertDir,
+          excludedProcesses,
+          standaloneWindivertEnabled
         );
         const [cfgRes, rtRes] = await Promise.allSettled([
           catcloudApi.getConfig(),
@@ -411,6 +416,12 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
                     ...prev.config.preaccel,
                     global_scope: scope,
                     global_target_processes: targetProcesses,
+                    ...(excludedProcesses !== undefined
+                      ? { global_excluded_processes: excludedProcesses }
+                      : {}),
+                    ...(standaloneWindivertEnabled !== undefined
+                      ? { standalone_windivert_enabled: standaloneWindivertEnabled }
+                      : {}),
                     windivert_dir: windivertDir,
                   },
                 },
@@ -419,7 +430,7 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
         }));
         return true;
       } catch (err) {
-        core.pushToast(`保存国内提速范围失败：${formatErrorMessage(err)}`, "warn", 4000);
+        core.pushToast(`保存国内提速设置失败：${formatErrorMessage(err)}`, "warn", 4000);
         return false;
       }
     },

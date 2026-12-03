@@ -847,8 +847,8 @@ pub fn run_with_paths(paths: AppPaths) {
             watchdog::spawn_group_strategy_watchdog(&handle);
             // Spawn background auto-update checker & portable staging loop (45s cold-start silence).
             spawn_auto_update_loop(&handle);
-            // Asynchronously classify any unclassified `:443` node entry IPs after cold startup
-            // ONLY when domestic pre-acceleration with smart `:443` skipping is actively enabled,
+            // Asynchronously classify any unclassified node entry IPs after cold startup
+            // ONLY when domestic pre-acceleration is actively enabled,
             // preserving strict 0 outbound traffic on idle startup.
             {
                 let geo_app = handle.clone();
@@ -856,10 +856,7 @@ pub fn run_with_paths(paths: AppPaths) {
                     tokio::time::sleep(Duration::from_millis(1200)).await;
                     let should_run = geo_app
                         .try_state::<AppState>()
-                        .map(|st| {
-                            let cfg = st.snapshot_config();
-                            cfg.preaccel.enabled && cfg.preaccel.skip_443_native
-                        })
+                        .map(|st| st.snapshot_config().preaccel.enabled)
                         .unwrap_or(false);
                     if should_run {
                         commands::spawn_refresh_443_entry_geo(&geo_app, false);
@@ -916,9 +913,16 @@ pub fn run_with_paths(paths: AppPaths) {
                         tauri::async_runtime::spawn(async move {
                             if let Some(st) = app_async.try_state::<AppState>() {
                                 let cfg = st.snapshot_config();
-                                // Use effective (privileged) TUN state so clicking TUN while unprivileged
-                                // triggers NEEDS_ADMIN elevation flow instead of silently disabling intent.
-                                let next_enabled = !commands::effective_tun_enabled(&st, &cfg);
+                                let rt = st.snapshot_runtime();
+                                // Use live TUN activation state so clicking TUN while unprivileged or
+                                // after conflict/activation fallback attempts to enable TUN instead of
+                                // silently turning off the user's intent.
+                                let currently_active = if rt.running {
+                                    commands::is_live_tun_active(&st, &cfg, &rt, true)
+                                } else {
+                                    commands::effective_tun_enabled(&st, &cfg)
+                                };
+                                let next_enabled = !currently_active;
                                 if let Err(err) = commands::set_tun_enabled_internal(
                                     &app_async,
                                     &st,
@@ -1080,6 +1084,21 @@ pub fn run_with_paths(paths: AppPaths) {
                                 return;
                             }
                             let old_cfg = st.snapshot_config();
+                            if let Some(conflict) =
+                                commands::check_third_party_tun_conflict_for_cfg(&st, &old_cfg)
+                            {
+                                let msg =
+                                    commands::format_third_party_tun_conflict_message(&conflict);
+                                st.set_third_party_tun_conflict(Some(msg.clone()));
+                                st.set_app_error(msg.clone());
+                                st.log_app_event(
+                                    "warning",
+                                    "虚拟网卡",
+                                    &format!("--enable-tun 启动跳过：{msg}"),
+                                );
+                                commands::emit_runtime_snapshot(&auto_handle, &st);
+                                return;
+                            }
                             let mut next_cfg = (*old_cfg).clone();
                             next_cfg.tun.enabled = true;
                             if let Err(err) = config::save(&st.paths, &next_cfg) {
@@ -1116,6 +1135,16 @@ pub fn run_with_paths(paths: AppPaths) {
                         }
 
                         if enable_global_preaccel_flag {
+                            {
+                                let mut cfg_for_wd = st.clone_config();
+                                if !cfg_for_wd.preaccel.standalone_windivert_enabled {
+                                    cfg_for_wd.preaccel.standalone_windivert_enabled = true;
+                                    let _ = config::save(&st.paths, &cfg_for_wd);
+                                    if let Ok(mut guard) = st.config.write() {
+                                        *guard = Arc::new(cfg_for_wd);
+                                    }
+                                }
+                            }
                             match commands::toggle_global_preaccel_internal(&auto_handle, &st, true)
                                 .await
                             {
@@ -1183,7 +1212,7 @@ pub fn run_with_paths(paths: AppPaths) {
                                 "auto-start core skipped: system_proxy and effective tun are both disabled"
                             );
                             if !enable_global_preaccel_flag
-                                && cfg.preaccel.enabled
+                                && cfg.preaccel.wants_standalone_windivert()
                                 && !st.global_preaccel.status().running
                             {
                                 match commands::toggle_global_preaccel_internal(

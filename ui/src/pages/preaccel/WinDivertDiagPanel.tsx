@@ -25,20 +25,25 @@ export interface WinDivertDiagPanelProps {
   installBusy: boolean;
   elevatingGlobal: boolean;
   savingGlobalScope: boolean;
+  standaloneWinDivertEnabled: boolean;
   globalScope: GlobalPreAccelScope;
   targetProcesses: string[];
+  excludedProcesses: string[];
   detectedSecurityProducts: string[];
   verifyCheckedClock: string | null;
   verifyMessageText: string | null;
   verifyStateFallbackLabel: string;
   isVerifiedVerify: boolean;
   isDegradedVerify: boolean;
+  onToggleStandaloneWinDivert: (enabled: boolean) => Promise<void>;
   onInstallWinDivert: () => Promise<void>;
   onRelaunchAdminGlobal: () => Promise<void>;
   onSelectGlobalScope: (scope: GlobalPreAccelScope) => Promise<void>;
   onAddTargetProcesses: (rawInput: string) => Promise<boolean>;
   onRemoveTargetProcess: (procName: string) => Promise<void>;
   onResetTargetProcesses: () => Promise<void>;
+  onAddExcludedProcesses: (rawInput: string) => Promise<boolean>;
+  onRemoveExcludedProcess: (procName: string) => Promise<void>;
 }
 
 export function WinDivertDiagPanel({
@@ -50,22 +55,28 @@ export function WinDivertDiagPanel({
   installBusy,
   elevatingGlobal,
   savingGlobalScope,
+  standaloneWinDivertEnabled,
   globalScope,
   targetProcesses,
+  excludedProcesses,
   detectedSecurityProducts,
   verifyCheckedClock,
   verifyMessageText,
   verifyStateFallbackLabel,
   isVerifiedVerify,
   isDegradedVerify,
+  onToggleStandaloneWinDivert,
   onInstallWinDivert,
   onRelaunchAdminGlobal,
   onSelectGlobalScope,
   onAddTargetProcesses,
   onRemoveTargetProcess,
   onResetTargetProcesses,
+  onAddExcludedProcesses,
+  onRemoveExcludedProcess,
 }: WinDivertDiagPanelProps) {
   const [newProcessInput, setNewProcessInput] = useState("");
+  const [newExcludedInput, setNewExcludedInput] = useState("");
   const [copiedShellKind, setCopiedShellKind] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -111,8 +122,75 @@ export function WinDivertDiagPanel({
     }
   };
 
+  const handleAddExcludedFormSubmit = async (ev: FormEvent) => {
+    ev.preventDefault();
+    if (savingGlobalScope) return;
+    const raw = newExcludedInput.trim();
+    if (!raw) return;
+    const cleared = await onAddExcludedProcesses(raw);
+    if (cleared) {
+      setNewExcludedInput("");
+    }
+  };
+
+  const liveDetectedProcs = Array.from(
+    new Set(
+      [
+        ...(globalPreAccel.process_stats ?? []).map((s) => s.process_name),
+        ...(globalPreAccel.accelerated_processes ?? []),
+      ]
+        .map((p) => p.trim())
+        .filter(Boolean)
+    )
+  );
+  const excludedLowerSet = new Set(excludedProcesses.map((p) => p.toLowerCase()));
+
   return (
     <>
+      {/* 4.15 独立开关：底层透明加速其它代理软件（WinDivert） */}
+      {isWindows && (
+        <button
+          type="button"
+          role="switch"
+          data-testid="standalone-windivert-toggle"
+          aria-checked={standaloneWinDivertEnabled}
+          disabled={savingGlobalScope}
+          onClick={() => void onToggleStandaloneWinDivert(!standaloneWinDivertEnabled)}
+          className="flex w-full items-center justify-between gap-4 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-4 py-3 text-left transition-colors hover:border-[var(--line-strong)] disabled:opacity-65"
+        >
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold text-[var(--text)]">
+                底层透明加速其它代理软件（WinDivert）
+              </span>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                  standaloneWinDivertEnabled
+                    ? "bg-[var(--green-soft)] text-[var(--green)]"
+                    : "bg-[var(--card)] text-[var(--muted)]"
+                }`}
+              >
+                {standaloneWinDivertEnabled ? "已开启" : "已关闭（仅加速猫云）"}
+              </span>
+            </div>
+            <div className="mt-0.5 text-[11px] leading-relaxed text-[var(--muted)]">
+              关闭后仅对 CatCloud 自身主代理节点启用国内提速，绝不拦截 Clash / Sing-box 等第三方自带中转的客户端进程。
+            </div>
+          </div>
+          <span
+            className={`inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors ${
+              standaloneWinDivertEnabled ? "bg-[var(--accent)]" : "bg-[var(--line-strong)]"
+            }`}
+          >
+            <span
+              className={`h-4 w-4 rounded-full bg-[var(--card)] transition-transform ${
+                standaloneWinDivertEnabled ? "translate-x-4" : "translate-x-0"
+              }`}
+            />
+          </span>
+        </button>
+      )}
+
       {/* 4.2 驱动状态 / 重装诊断（Windows）或 本地独立通道终端命令（macOS / Linux） */}
       {isWindows ? (
         <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)]/75 p-4">
@@ -185,11 +263,12 @@ export function WinDivertDiagPanel({
                 </span>
               </button>
 
-              {!globalPreAccel.is_elevated && (
+              {!globalPreAccel.is_elevated && standaloneWinDivertEnabled && (
                 <button
                   type="button"
                   disabled={elevatingGlobal}
                   onClick={() => void onRelaunchAdminGlobal()}
+                  data-testid="windivert-relaunch-admin-btn"
                   className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-60"
                 >
                   {elevatingGlobal ? (
@@ -202,6 +281,15 @@ export function WinDivertDiagPanel({
               )}
             </div>
           </div>
+
+          {!standaloneWinDivertEnabled && (
+            <div
+              data-testid="windivert-standalone-disabled-notice"
+              className="rounded-lg border border-[var(--line)] bg-[var(--card)]/65 px-3 py-2 text-[11px] text-[var(--muted)]"
+            >
+              已关闭「底层透明加速其它代理软件（WinDivert）」，不会拦截其它代理客户端；下方组件、排除列表与纳入规则将在重新开启后生效。
+            </div>
+          )}
 
           {/* 紧凑一行环境诊断信息：物理出口网卡 + 安全环境标签 + 上次探测时间与结论 */}
           <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5 rounded-lg border border-[var(--line)] bg-[var(--card)]/75 px-3 py-2 text-[11px]">
@@ -378,15 +466,101 @@ export function WinDivertDiagPanel({
             </button>
           </div>
 
+          {/* 排除进程黑名单（绝不拦截，优先级最高，保护自带国内入口/中转的第三方客户端） */}
+          <div
+            data-testid="windivert-excluded-processes-box"
+            className="rounded-xl border border-[var(--amber)]/35 bg-[var(--bg-elevated)]/75 p-3.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="text-xs font-medium text-[var(--text)]">
+                  排除进程（绝不拦截，优先级最高 · 当前 {excludedProcesses.length} 项）
+                </span>
+                <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--muted)]">
+                  加入此列表的进程将绝对跳过 WinDivert 拦截（优先级高于自动识别），用于保护自带国内入口/中转的第三方客户端（如 clash-meta-serv.exe）。
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-2.5 flex flex-wrap gap-1.5">
+              {excludedProcesses.map((proc) => (
+                <span
+                  key={proc}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--amber)]/45 bg-[var(--amber-soft)]/50 px-2 py-1 cc-mono text-[11px] text-[var(--amber)]"
+                >
+                  <span>{proc}</span>
+                  <button
+                    type="button"
+                    disabled={savingGlobalScope}
+                    onClick={() => void onRemoveExcludedProcess(proc)}
+                    className="rounded p-0.5 text-[var(--amber)] transition-colors hover:bg-[var(--card)] hover:text-[var(--red)] disabled:opacity-45"
+                    aria-label={`移出排除 ${proc}`}
+                    title={`移出排除 ${proc}`}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+              {excludedProcesses.length === 0 && (
+                <span className="text-[11px] text-[var(--muted)]">
+                  暂无排除进程；若第三方自带中转客户端开提速超时，可将其进程名加入此处一键保护
+                </span>
+              )}
+            </div>
+
+            {liveDetectedProcs.some((p) => !excludedLowerSet.has(p.toLowerCase())) && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--muted)]">
+                <span>实时检测到进程（点一下加入排除）：</span>
+                {liveDetectedProcs
+                  .filter((p) => !excludedLowerSet.has(p.toLowerCase()))
+                  .map((proc) => (
+                    <button
+                      key={proc}
+                      type="button"
+                      disabled={savingGlobalScope}
+                      onClick={() => void onAddExcludedProcesses(proc)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 py-0.5 cc-mono text-[10.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--amber)] hover:text-[var(--amber)] disabled:opacity-50"
+                    >
+                      <Plus className="h-2.5 w-2.5" />
+                      <span>{proc}</span>
+                    </button>
+                  ))}
+              </div>
+            )}
+
+            <form
+              onSubmit={(ev) => void handleAddExcludedFormSubmit(ev)}
+              className="mt-2.5 flex flex-wrap items-center gap-2"
+            >
+              <input
+                type="text"
+                data-testid="windivert-excluded-input"
+                value={newExcludedInput}
+                onChange={(e) => setNewExcludedInput(e.target.value)}
+                placeholder="输入要排除的进程名（如 clash-meta-serv.exe, clash-verge.exe）"
+                className="cc-mono min-w-[220px] flex-1 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--amber)]"
+              />
+              <button
+                type="submit"
+                data-testid="windivert-excluded-submit"
+                disabled={savingGlobalScope || !newExcludedInput.trim()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-[var(--amber)]/65 bg-[var(--amber-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--amber)] transition-colors hover:bg-[var(--amber)] hover:text-[var(--accent-ink)] disabled:opacity-50"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>加入排除</span>
+              </button>
+            </form>
+          </div>
+
           {globalScope === "proxy_apps_only" && (
             <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)]/75 p-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <span className="text-xs font-medium text-[var(--text)]">
-                    自定义额外 / 排除进程名（当前 {targetProcesses.length} 项）
+                    额外纳入进程（自动识别之外补充 · 当前 {targetProcesses.length} 项）
                   </span>
                   <p className="mt-0.5 text-[11px] text-[var(--muted)]">
-                    运行时会自动识别代理核心；如需额外补充指定程序或点 × 移除不想包含的进程，可在此调整。
+                    运行时会自动识别代理核心；如需额外补充指定程序走国内提速，可在此添加或恢复默认。
                   </p>
                 </div>
                 <button

@@ -412,9 +412,18 @@ fn is_non_routable_or_fake_v6(v6: Ipv6Addr) -> bool {
 /// Classify a single IP address as China Mainland (`Some(true)`), overseas/cross-border
 /// (`Some(false)` — including `TW`, `HK`, `MO`, `JP`, `SG`, `US`, `EU`), or unclassifiable
 /// (`None` for Fake-IP/private/non-routable addresses).
+///
+/// For IPv4, the built-in compact China Mainland CIDR table (`is_domestic_ipv4`) is checked first
+/// so stale or mislabeled MMDB entries cannot falsely classify known mainland IPv4 blocks as
+/// overseas; otherwise `Country.mmdb` is consulted.
 pub fn classify_ip_is_cn(ip: IpAddr, mmdb: Option<&MmdbCountryReader>) -> Option<bool> {
     if is_non_routable_or_fake_ip(ip) {
         return None;
+    }
+    if let IpAddr::V4(v4) = ip {
+        if is_domestic_ipv4(v4) {
+            return Some(true);
+        }
     }
     if let Some(reader) = mmdb {
         if let Some(iso) = reader.lookup_iso_code(ip) {
@@ -422,7 +431,7 @@ pub fn classify_ip_is_cn(ip: IpAddr, mmdb: Option<&MmdbCountryReader>) -> Option
         }
     }
     match ip {
-        IpAddr::V4(v4) => Some(is_domestic_ipv4(v4)),
+        IpAddr::V4(_) => Some(false),
         IpAddr::V6(_) => None,
     }
 }

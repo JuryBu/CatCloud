@@ -184,19 +184,14 @@ impl NodeSummary {
     /// Resolve whether domestic pre-acceleration should wrap this node (matching
     /// [`ProxyNode::should_apply_preaccel`]).
     pub fn should_apply_preaccel(&self, global_skip_443_native: bool) -> bool {
-        if let Some(forced) = self.preaccel_override {
-            return forced;
-        }
-        if !self.preaccel_eligible {
-            return false;
-        }
-        if self.is_udp_only_transport() {
-            return false;
-        }
-        if global_skip_443_native && self.is_443_native && self.entry_is_cn == Some(true) {
-            return false;
-        }
-        true
+        resolve_should_apply_preaccel(
+            self.preaccel_override,
+            self.preaccel_eligible,
+            &self.protocol,
+            self.is_443_native,
+            self.entry_is_cn,
+            global_skip_443_native,
+        )
     }
 
     /// Returns true when this summary row appears to be a subscription informational banner
@@ -220,6 +215,44 @@ fn is_udp_only_protocol(protocol: &str) -> bool {
     )
 }
 
+/// Shared single-source-of-truth decision for whether a business node should be wrapped by
+/// domestic pre-acceleration (`NodeSummary` and `ProxyNode` both delegate here so compiled
+/// configs and tray/UI MTU projections never drift apart).
+///
+/// Precedence:
+/// 1. Explicit per-node `preaccel_override` (`Some(true)` / `Some(false)`) always wins.
+/// 2. Ineligible nodes (`!preaccel_eligible`) or UDP/QUIC-only transports (`hysteria2`, `tuic`,
+///    `wireguard`) are never wrapped by default.
+/// 3. Native `:443` nodes verified as China Mainland domestic entries (`entry_is_cn == Some(true)`)
+///    are skipped when `global_skip_443_native == true` (while overseas direct `:443` nodes stay
+///    accelerated).
+/// 4. Non-`:443` nodes verified as China Mainland / direct-optimized domestic entries
+///    (`entry_is_cn == Some(true)`, via GeoIP or probe-verified direct fallback) are skipped
+///    automatically to avoid relay-over-relay timeouts.
+pub(crate) fn resolve_should_apply_preaccel(
+    preaccel_override: Option<bool>,
+    preaccel_eligible: bool,
+    protocol: &str,
+    is_443_native: bool,
+    entry_is_cn: Option<bool>,
+    global_skip_443_native: bool,
+) -> bool {
+    if let Some(forced) = preaccel_override {
+        return forced;
+    }
+    if !preaccel_eligible || is_udp_only_protocol(protocol) {
+        return false;
+    }
+    if is_443_native {
+        if global_skip_443_native && entry_is_cn == Some(true) {
+            return false;
+        }
+    } else if entry_is_cn == Some(true) {
+        return false;
+    }
+    true
+}
+
 impl ProxyNode {
     /// Returns true for UDP/QUIC-only proxy transports (such as Hysteria2, TUIC, WireGuard)
     /// that must not be wrapped by TCP-only `:443` domestic relays by default.
@@ -228,25 +261,16 @@ impl ProxyNode {
     }
 
     /// Resolve whether domestic pre-acceleration should wrap this node.
-    /// Per-node `preaccel_override` takes precedence over global `skip_443_native`
-    /// and automatic UDP-only transport exclusion. Under `skip_443_native`, only
-    /// `:443` nodes verified to have a China Mainland entry IP (`entry_is_cn == Some(true)`)
-    /// are automatically skipped so overseas direct `:443` nodes still benefit from
-    /// domestic pre-acceleration.
+    /// Per-node `preaccel_override` takes precedence over automatic exclusion rules.
     pub fn should_apply_preaccel(&self, global_skip_443_native: bool) -> bool {
-        if let Some(forced) = self.preaccel_override {
-            return forced;
-        }
-        if !self.preaccel_eligible {
-            return false;
-        }
-        if self.is_udp_only_transport() {
-            return false;
-        }
-        if global_skip_443_native && self.is_443_native && self.entry_is_cn == Some(true) {
-            return false;
-        }
-        true
+        resolve_should_apply_preaccel(
+            self.preaccel_override,
+            self.preaccel_eligible,
+            &self.protocol,
+            self.is_443_native,
+            self.entry_is_cn,
+            global_skip_443_native,
+        )
     }
 }
 

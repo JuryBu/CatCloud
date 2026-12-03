@@ -1626,6 +1626,28 @@ pub(super) async fn run_config_reload_inner_with_options(
                     }
                 }
             }
+            if let Some(live_inet4) =
+                catcloud_core::core_adapter::read_live_tun_inet4_address_from_path(
+                    &runtime_yaml_path,
+                )
+            {
+                let next_inet4 =
+                    catcloud_core::core_adapter::compiled_tun_inet4_address(&compiled.value);
+                if live_inet4 != next_inet4 {
+                    classified_level = ReloadLevel::L3CoreRestart;
+                    requires_l3_restart = true;
+                    let reason = format!(
+                        "tun.inet4-address ({:?} -> {:?})",
+                        live_inet4, next_inet4
+                    );
+                    if !diff_reasons
+                        .iter()
+                        .any(|r| r.contains("tun.inet4-address"))
+                    {
+                        diff_reasons.push(reason);
+                    }
+                }
+            }
         }
         if !compiled.validation.ok {
             let summary = sanitize_log_line(
@@ -1763,6 +1785,38 @@ pub(super) async fn run_config_reload_inner_with_options(
         });
         sanitize_json_value(&mut out);
         return Ok((false, out, msg));
+    }
+
+    // Pre-check third-party active proxy TUN conflict before offline `--allow-restart` TUN bring-up
+    // (skip when `has_caps_override` is set by unit tests or when CatCloud's own TUN is already live).
+    if !has_caps_override && !live_tun_enabled && effective_allow_l3_restart && effective_cfg.tun.enabled {
+        let runtime_yaml = paths.runtime_dir.join("runtime.yaml");
+        let (own_name_bufs, target_cidr) =
+            catcloud_core::core_adapter::config_compiler::resolve_effective_tun_device_and_inet4(
+                &effective_cfg,
+                Some(&runtime_yaml),
+            );
+        let own_names: Vec<&str> = own_name_bufs.iter().map(String::as_str).collect();
+        if let Some(conflict) =
+            catcloud_core::platform::detect_active_third_party_tun(&own_names, Some(&target_cidr))
+        {
+            let msg = format!(
+                "检测到第三方虚拟网卡「{}」正在运行（{}），已阻止本次虚拟网卡（TUN）重启以避免路由或网段冲突；请先关闭对方虚拟网卡后再重试",
+                conflict.adapter_name, conflict.reason
+            );
+            let mut out = json!({
+                "ok": false,
+                "sanitized": true,
+                "dry_run": false,
+                "core_not_running": !core_running,
+                "hot_reloaded": false,
+                "validated_and_written": false,
+                "third_party_tun_conflict": &conflict,
+                "error": &msg,
+            });
+            sanitize_json_value(&mut out);
+            return Ok((false, out, msg));
+        }
     }
 
     let adapter = if running_service_core {
