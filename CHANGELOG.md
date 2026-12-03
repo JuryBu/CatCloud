@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.2.9] - 2026-12-04
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.2.9-windows-x64-setup.exe`（安装版）或 `CatCloud-0.2.9-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.2.9-windows-arm64-setup.exe` 或 `CatCloud-0.2.9-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.2.9-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.2.9-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 非 443 提速误杀根治、热重载强制断旧连与运行时保号守卫三连加固
+- **恢复全部非 443 高端口国内入口节点的 443 国内提速**：
+  - 精确拆分 GeoIP 国内入口识别（`entry_is_cn = 1`）与实测中转排斥降级（`entry_direct_verified`，即 `entry_is_cn = 2`），同步修齐 SQLite UPSERT / 订阅刷新、编译器计数、桌面与 CLI 提速测速选靶及前端状态判定；
+  - 原生 `:443` 国内入口继续自动跳过避免双跳；所有非 `:443` 高端口节点（即便入口 IP 位于国内）默认继续享受国内 `:443` 提速以绕开运营商非 443 端口限速，仅当挂中转实测失败且直连畅通时才自动降级直连。
+- **跨进程热重载 / CLI 切组严格执行「强制断开旧连接」**：
+  - 新增 Mihomo Controller 只读组选中查询，在桌面端外部磁盘热重载与 CLI 直接热重载 L2 路径中，针对配置为 `ForceCloseOld` 的多选组对比切换前后真实选中节点，切离后立即清理旧节点上的存量长连接（同时不干扰应用内单次切换的 `close_old` 选项与断连计数）。
+- **运行时 AI 账号保号守卫三连加固**：
+  - **校准内核真实出口**：在非阻塞锁保护与数据库 CAS 校验下自动核对 Mihomo Controller 实际 `.now`，防止外部切节点导致数据库与真实流量脱节，校准后同步通知界面刷新；同时修复切节点后分组全脏退避未清除的遗留问题；
+  - **应急跨脏池全候选扫描**：当前节点确认风险时，从仅查前 4 个升级为按每批 4 个、总上限 16 个与 35 秒有界预算跨脏池扫描，并在扫描截断/冷却/未决状态下绝不误触发 `StrictCircuitBreak -> REJECT`；
+  - **高分旧红标节点自动复查解封**：常规巡检（零额外子进程）与应急候选枯竭时自动顺带复查超过 30 分钟冷却期的高上传旧红标成员（严格尊重 `ConditionalPool` 动态过滤器与全探针时间戳冷却），已恢复干净的高速节点自动解封重回候选池。
+- **总览页节点名称中段省略保留尾标**：
+  - 新增字素簇安全（不劈裂国旗 Emoji）且按显示宽度权重计算的 `formatCompactNodeName`，覆盖总览单节点、主力多选组及并行独立分流组卡片并补齐完整悬浮提示，清晰区分同前缀不同尾标节点（如 `| 2x` 与 `| 2x [A]`）。
+
 ## [0.2.8] - 2026-12-03
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

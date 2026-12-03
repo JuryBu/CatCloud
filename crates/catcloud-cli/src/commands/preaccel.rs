@@ -595,7 +595,14 @@ pub(super) fn select_preaccel_speed_reference_node(
     };
 
     let is_domestic_entry = |n: &ProxyNode| -> bool {
-        n.entry_is_cn == Some(true) && n.preaccel_override != Some(true)
+        if n.preaccel_override == Some(true) {
+            return false;
+        }
+        if n.is_443_native {
+            n.entry_is_cn == Some(true) || n.entry_direct_verified
+        } else {
+            n.entry_direct_verified
+        }
     };
 
     if let Some(home) = homepage_node {

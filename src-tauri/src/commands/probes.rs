@@ -343,10 +343,11 @@ pub async fn run_isolated_probes(
             .map(|n| {
                 let mut cloned = n.clone();
                 if cloned.preaccel_override.is_none()
-                    && cloned.entry_is_cn != Some(true)
+                    && !cloned.entry_direct_verified
                     && confirmed_direct_hosts.contains(&normalize_probe_server_host(&cloned.server))
                 {
                     cloned.entry_is_cn = Some(true);
+                    cloned.entry_direct_verified = true;
                 }
                 cloned
             })

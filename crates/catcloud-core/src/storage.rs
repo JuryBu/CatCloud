@@ -720,6 +720,15 @@ impl Storage {
                             }
                         }
                         upsert_node_with_conn(&tx, &node)?;
+                        if !existing_direct_hosts.is_empty() && !node.is_udp_only_transport() {
+                            let norm_srv = normalize_server_host_key(&node.server);
+                            if existing_direct_hosts.contains(&norm_srv) {
+                                tx.execute(
+                                    "UPDATE nodes SET entry_is_cn = 2 WHERE id = ?1",
+                                    params![node.id],
+                                )?;
+                            }
+                        }
                         updated_old_ids.insert(cid.to_string());
                         matched_indices.insert(idx);
                     }
@@ -747,6 +756,15 @@ impl Storage {
                                 }
                             }
                             upsert_node_with_conn(&tx, &node)?;
+                            if !existing_direct_hosts.is_empty() && !node.is_udp_only_transport() {
+                                let norm_srv = normalize_server_host_key(&node.server);
+                                if existing_direct_hosts.contains(&norm_srv) {
+                                    tx.execute(
+                                        "UPDATE nodes SET entry_is_cn = 2 WHERE id = ?1",
+                                        params![node.id],
+                                    )?;
+                                }
+                            }
                             updated_old_ids.insert(old_id);
                             continue;
                         }
@@ -2310,7 +2328,11 @@ fn upsert_node_with_conn(conn: &Connection, node: &ProxyNode) -> CatResult<()> {
             node.preaccel_override.map(bool_to_int),
             tags_json,
             bool_to_int(node.enabled),
-            node.entry_is_cn.map(bool_to_int),
+            if node.entry_direct_verified {
+                Some(2i64)
+            } else {
+                node.entry_is_cn.map(bool_to_int)
+            },
         ],
     )?;
     Ok(())
@@ -2816,6 +2838,7 @@ fn row_to_node(row: &Row<'_>) -> rusqlite::Result<ProxyNode> {
         multiplier: row.get(8)?,
         is_443_native: is_443 != 0,
         entry_is_cn: entry_is_cn.map(|v| v != 0),
+        entry_direct_verified: entry_is_cn == Some(2),
         preaccel_eligible: preaccel_eligible != 0,
         preaccel_override: preaccel_override.map(|v| v != 0),
         tags,
@@ -2842,6 +2865,7 @@ fn row_to_node_summary(row: &Row<'_>) -> rusqlite::Result<NodeSummary> {
         multiplier: row.get(7)?,
         is_443_native: is_443 != 0,
         entry_is_cn: entry_is_cn.map(|v| v != 0),
+        entry_direct_verified: entry_is_cn == Some(2),
         preaccel_eligible: preaccel_eligible != 0,
         preaccel_override: preaccel_override.map(|v| v != 0),
         enabled: enabled != 0,
@@ -3344,6 +3368,7 @@ mod tests {
             multiplier,
             is_443_native,
             entry_is_cn: None,
+            entry_direct_verified: false,
             preaccel_eligible: !is_443_native,
             preaccel_override: None,
             tags: tags.iter().map(|s| (*s).to_string()).collect(),
@@ -4354,6 +4379,7 @@ mod tests {
             multiplier: 1.0,
             is_443_native: port == 443,
             entry_is_cn: None,
+            entry_direct_verified: false,
             preaccel_eligible: true,
             preaccel_override: None,
             tags: vec!["ai".to_string()],

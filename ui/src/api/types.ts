@@ -438,6 +438,7 @@ export interface ProxyNode {
   multiplier: number;
   is_443_native: boolean;
   entry_is_cn?: boolean | null;
+  entry_direct_verified?: boolean;
   preaccel_eligible?: boolean;
   preaccel_override: boolean | null;
   tags: string[];

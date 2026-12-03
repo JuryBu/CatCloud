@@ -508,6 +508,7 @@ fn apply_migration_nodes_rebinds_ids_without_primary_key_collision() {
             multiplier: 1.0,
             is_443_native: true,
             entry_is_cn: None,
+            entry_direct_verified: false,
             preaccel_eligible: true,
             preaccel_override: None,
             tags: Vec::new(),
@@ -531,6 +532,7 @@ fn apply_migration_nodes_rebinds_ids_without_primary_key_collision() {
             multiplier: 1.0,
             is_443_native: true,
             entry_is_cn: None,
+            entry_direct_verified: false,
             preaccel_eligible: true,
             preaccel_override: None,
             tags: Vec::new(),
@@ -554,6 +556,7 @@ fn apply_migration_nodes_rebinds_ids_without_primary_key_collision() {
             multiplier: 1.0,
             is_443_native: true,
             entry_is_cn: None,
+            entry_direct_verified: false,
             preaccel_eligible: true,
             preaccel_override: None,
             tags: Vec::new(),
@@ -1663,6 +1666,7 @@ fn v027_auto_direct_retry_eligibility_and_persistence_gates() {
         port: 12022,
         is_443_native: false,
         entry_is_cn: None,
+        entry_direct_verified: false,
         preaccel_eligible: true,
         preaccel_override: None,
         ..Default::default()
@@ -1682,9 +1686,22 @@ fn v027_auto_direct_retry_eligibility_and_persistence_gates() {
     ipv6_node.server = "2001:db8::1".to_string();
     assert!(!is_node_eligible_for_auto_direct_retry(&ipv6_node, true));
 
-    let mut already_cn = ss_auto.clone();
-    already_cn.entry_is_cn = Some(true);
-    assert!(!is_node_eligible_for_auto_direct_retry(&already_cn, true));
+    // Non-443 GeoIP domestic entry (entry_is_cn=1, entry_direct_verified=false) remains wrapped
+    // by domestic :443 pre-acceleration and therefore stays eligible for direct contrast retry;
+    // only probe-verified direct fallback (entry_direct_verified=true) or domestic :443 is excluded.
+    let mut geo_cn_non443 = ss_auto.clone();
+    geo_cn_non443.entry_is_cn = Some(true);
+    geo_cn_non443.entry_direct_verified = false;
+    assert!(is_node_eligible_for_auto_direct_retry(&geo_cn_non443, true));
+
+    let mut direct_verified_non443 = geo_cn_non443.clone();
+    direct_verified_non443.entry_direct_verified = true;
+    assert!(!is_node_eligible_for_auto_direct_retry(&direct_verified_non443, true));
+
+    let mut domestic_443 = geo_cn_non443.clone();
+    domestic_443.port = 443;
+    domestic_443.is_443_native = true;
+    assert!(!is_node_eligible_for_auto_direct_retry(&domestic_443, true));
 
     // Persistence gates: requires relay confirmed alive + direct L0 ok + latency <= 80ms.
     assert!(should_persist_auto_direct_entry(true, true, Some(18.5)));

@@ -1835,7 +1835,7 @@ pub(super) async fn run_config_reload_inner_with_options(
     } else {
         Arc::new(MihomoAdapter::new(Arc::clone(&job_guard))?)
     };
-    let coordinator = HotReloadCoordinator::new(paths.clone(), adapter);
+    let coordinator = HotReloadCoordinator::new(paths.clone(), Arc::clone(&adapter));
     if let Some(baseline_cfg) = live_baseline_cfg {
         let seeded_ports = AllocatedPorts {
             bind_host: if baseline_cfg.allow_lan {
@@ -1882,6 +1882,35 @@ pub(super) async fn run_config_reload_inner_with_options(
             .await;
     }
 
+    // Snapshot live group selections for `ForceCloseOld` multi-groups BEFORE applying an L2 hot
+    // reload so direct CLI hot-reloads close stale connections pinned to old nodes just like the
+    // desktop hot-reload path.
+    let force_close_groups: Vec<String> = open_storage(paths)
+        .ok()
+        .and_then(|db| db.list_multi_groups().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|g| matches!(g.switch_mode, catcloud_core::models::SwitchMode::ForceCloseOld))
+        .map(|g| {
+            let trimmed = g.name.trim();
+            if trimmed.is_empty() {
+                g.id.trim().to_string()
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .filter(|n| !n.is_empty())
+        .collect();
+    let mut prev_force_close_selections: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if adapter.has_live_controller().await && !force_close_groups.is_empty() {
+        for gname in &force_close_groups {
+            if let Ok(Some(live_now)) = adapter.get_group_selected_proxy(gname).await {
+                prev_force_close_selections.insert(gname.clone(), live_now);
+            }
+        }
+    }
+
     let outcome = coordinator
         .apply_disk_reload(DiskReloadOptions {
             force: true,
@@ -1892,6 +1921,24 @@ pub(super) async fn run_config_reload_inner_with_options(
             ..DiskReloadOptions::default()
         })
         .await;
+    if outcome.applied
+        && outcome.level == ReloadLevel::L2HotReload
+        && !prev_force_close_selections.is_empty()
+        && adapter.has_live_controller().await
+    {
+        for (gname, prev_target) in &prev_force_close_selections {
+            if let Ok(Some(next_name)) = adapter.get_group_selected_proxy(gname).await {
+                if next_name != *prev_target {
+                    let _ = adapter
+                        .close_connections_for_group_or_node(
+                            Some(gname.as_str()),
+                            Some(prev_target.as_str()),
+                        )
+                        .await;
+                }
+            }
+        }
+    }
     let sanitized_outcome = redact_reload_outcome(&outcome);
 
     if sanitized_outcome.rejected || !sanitized_outcome.applied {

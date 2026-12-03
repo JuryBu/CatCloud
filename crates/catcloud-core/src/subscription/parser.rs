@@ -2868,6 +2868,7 @@ pub(crate) fn build_proxy_node(
         multiplier,
         is_443_native,
         entry_is_cn: None,
+        entry_direct_verified: false,
         preaccel_eligible: true,
         preaccel_override: None,
         tags,

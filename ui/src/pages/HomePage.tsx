@@ -93,6 +93,7 @@ import {
   summarizeProbeFailureReason,
 } from "../utils/probeMetricsDisplay";
 import { resolvePlatformOs } from "../utils/platform";
+import { formatCompactNodeName } from "../utils/nodePreAccelDisposition";
 import {
   resolveNodePreAccelDisposition,
   resolvePreAccelSummary,
@@ -2434,8 +2435,11 @@ export function HomePage() {
                         title="点击前往「节点与测速」挑选单个节点"
                       >
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="truncate text-base font-semibold tracking-tight text-[var(--text)]">
-                            {displayNodeName}
+                          <span
+                            className="truncate text-base font-semibold tracking-tight text-[var(--text)]"
+                            title={displayNodeName}
+                          >
+                            {formatCompactNodeName(displayNodeName, 34)}
                           </span>
                           {displayRegionLabel && (
                             <span
@@ -2679,10 +2683,10 @@ export function HomePage() {
                               当前出口：
                             </span>
                             <span
-                              className="min-w-0 max-w-[200px] truncate font-medium text-[var(--text)]"
+                              className="min-w-0 max-w-[230px] truncate font-medium text-[var(--text)]"
                               title={displayNodeName}
                             >
-                              {displayNodeName}
+                              {formatCompactNodeName(displayNodeName, 26)}
                             </span>
                             {displayRegionCode && displayRegionCode !== "UNK" && (
                               <span
@@ -2939,8 +2943,13 @@ export function HomePage() {
                                     </span>
                                   </span>
                                   <span className="flex shrink-0 items-center gap-1.5 text-[10.5px]">
-                                    <span className="max-w-[120px] truncate text-[var(--text-secondary)]">
-                                      {exitNode?.name ?? "待选节点"}
+                                    <span
+                                      className="max-w-[140px] truncate text-[var(--text-secondary)]"
+                                      title={exitNode?.name ?? "待选节点"}
+                                    >
+                                      {exitNode?.name
+                                        ? formatCompactNodeName(exitNode.name, 16)
+                                        : "待选节点"}
                                     </span>
                                     {exitLatMs !== null && (
                                       <span

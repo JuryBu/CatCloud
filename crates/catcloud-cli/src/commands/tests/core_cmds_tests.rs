@@ -1365,6 +1365,7 @@ async fn stage23_cli_sub_remove_syncs_active_single_node_and_signals_live_reload
                 multiplier: 1.0,
                 is_443_native: true,
                 entry_is_cn: None,
+                entry_direct_verified: false,
                 preaccel_eligible: false,
                 preaccel_override: None,
                 tags: Vec::new(),

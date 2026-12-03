@@ -2867,6 +2867,7 @@ mod tests {
             multiplier: 1.0,
             is_443_native: true,
             entry_is_cn: None,
+            entry_direct_verified: false,
             preaccel_eligible: false,
             preaccel_override: None,
             tags: Vec::new(),

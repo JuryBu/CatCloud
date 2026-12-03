@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 // @ts-expect-error Node 24 built-in test runner (no @types/node in frontend tsconfig)
 import test from "node:test";
 import {
+  formatCompactNodeName,
   getNextPreAccelOverrideCycle,
   resolveNodePreAccelDisposition,
 } from "./nodePreAccelDisposition.ts";
@@ -104,34 +105,61 @@ test("force_off override cleanly disables pre-acceleration and toggles back to i
   assert.equal(getNextPreAccelOverrideCycle(forcedOff, true)?.nextMode, "inherit");
 });
 
-test("non-443 domestic/optimized entry node is smartly skipped and can be forced on", () => {
-  const cnNon443 = {
-    protocol: "ss",
-    port: 12022,
+test("non-443 GeoIP domestic entry stays pre-accelerated; only probe-verified direct fallback skips", () => {
+  const geoOnlyCnNon443 = {
+    protocol: "trojan",
+    port: 47203,
     is_443_native: false,
     entry_is_cn: true,
+    entry_direct_verified: false,
     preaccel_eligible: true,
     preaccel_override: null,
   };
-  const disp = resolveNodePreAccelDisposition(cnNon443, true, true, true);
+  const dispGeoOnly = resolveNodePreAccelDisposition(geoOnlyCnNon443, true, true, true);
+  assert.equal(dispGeoOnly.kind, "active_relayed");
+  assert.equal(dispGeoOnly.shortTag, "已提速");
+  assert.equal(getNextPreAccelOverrideCycle(geoOnlyCnNon443, true)?.nextMode, "force_off");
+
+  const directVerifiedNon443 = {
+    ...geoOnlyCnNon443,
+    entry_direct_verified: true,
+  };
+  const disp = resolveNodePreAccelDisposition(directVerifiedNon443, true, true, true);
   assert.equal(disp.kind, "skipped_domestic_entry");
   assert.equal(disp.shortTag, "国内入口直连");
   assert.equal(disp.tone, "accent");
   assert.equal(disp.overrideToggleable, true);
 
-  // Non-443 domestic entry auto-skip still applies even when skip443Native is disabled.
-  const dispSkip443Off = resolveNodePreAccelDisposition(cnNon443, true, false, true);
+  // Probe-verified direct fallback still applies even when skip443Native is disabled.
+  const dispSkip443Off = resolveNodePreAccelDisposition(directVerifiedNon443, true, false, true);
   assert.equal(dispSkip443Off.kind, "skipped_domestic_entry");
 
-  const cycle = getNextPreAccelOverrideCycle(cnNon443, true);
+  const cycle = getNextPreAccelOverrideCycle(directVerifiedNon443, true);
   assert.equal(cycle?.nextMode, "force_on");
 
   const forced = resolveNodePreAccelDisposition(
-    { ...cnNon443, preaccel_override: true },
+    { ...directVerifiedNon443, preaccel_override: true },
     true,
     true,
     true
   );
   assert.equal(forced.kind, "active_relayed");
   assert.equal(forced.shortTag, "强提速");
+});
+
+test("formatCompactNodeName preserves distinguishing tail suffixes via grapheme-safe width-aware middle ellipsis", () => {
+  assert.equal(formatCompactNodeName("🇹🇼台湾03|HiNet家宽", 30), "🇹🇼台湾03|HiNet家宽");
+  const a = formatCompactNodeName("🇨🇳 台湾 04 [Home] | 2x", 19);
+  const b = formatCompactNodeName("🇨🇳 台湾 04 [Home] | 2x [A]", 19);
+  assert.ok(a.includes("…"));
+  assert.ok(b.includes("…"));
+  assert.ok(b.endsWith("| 2x [A]"), `expected tail preserved, got: ${b}`);
+  assert.notEqual(a, b);
+  // Grapheme safety: flag emojis must never be split into half regional indicator code points.
+  assert.ok(a.startsWith("🇨🇳"), `flag emoji split in head: ${a}`);
+  assert.ok(b.startsWith("🇨🇳"), `flag emoji split in head: ${b}`);
+  // Wide CJK names must compact early so CSS right-truncate cannot swallow the suffix.
+  const wide = formatCompactNodeName("🇨🇳 台湾高速直连纯净住宅家庭宽带专线节点 | 2x [A]", 26);
+  assert.ok(wide.includes("…"));
+  assert.ok(wide.endsWith("| 2x [A]"), `wide CJK lost suffix: ${wide}`);
 });

@@ -35,6 +35,9 @@ const ACCOUNT_GUARD_SWITCH_DEBOUNCE_SECS: u64 = 12;
 const ACCOUNT_GUARD_BUSY_RETRY_SECS: u64 = 60;
 const ACCOUNT_GUARD_PER_REQ_TIMEOUT_SECS: u64 = 6;
 const ACCOUNT_GUARD_MAX_FAILOVER_CANDIDATES: usize = 4;
+const ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL: usize = 16;
+const ACCOUNT_GUARD_FAILOVER_TOTAL_BUDGET_SECS: u64 = 35;
+const ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS: i64 = 30 * 60;
 const ACCOUNT_GUARD_MAX_RECENT_EVENTS: usize = 20;
 const ACCOUNT_GUARD_HIGH_THROUGHPUT_THRESHOLD_BPS: u64 = 256 * 1024;
 const ACCOUNT_GUARD_HIGH_THROUGHPUT_WINDOW_MS: i64 = 10_000;
@@ -84,6 +87,95 @@ pub(crate) fn oldest_required_l1_tested_at(
         });
     }
     oldest
+}
+
+/// Compute the newest (`max`) L1 timestamp across all required services AND any recorded L1
+/// unlock/google probes (falling back to top-level `snap.tested_at`), so a node recently flagged
+/// `proxy_risk` by any L1 probe (even outside `required_services`) honors the dirty recheck
+/// cooldown instead of being immediately re-probed.
+pub(crate) fn latest_required_l1_tested_at(
+    snap: Option<&ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+) -> Option<DateTime<Utc>> {
+    let snap = snap?;
+    let mut newest: Option<DateTime<Utc>> = None;
+    let parse_and_merge = |target: &mut Option<DateTime<Utc>>, raw: &str| {
+        if let Ok(parsed) = DateTime::parse_from_rfc3339(raw.trim()) {
+            let utc = parsed.with_timezone(&Utc);
+            *target = Some(match *target {
+                Some(cur) if cur >= utc => cur,
+                _ => utc,
+            });
+        }
+    };
+    for svc in required_services {
+        if let Some(raw) = snap.per_probe_tested_at.get(svc.probe_id()) {
+            parse_and_merge(&mut newest, raw);
+        }
+    }
+    for (pid, raw) in &snap.per_probe_tested_at {
+        if pid == "builtin_google_cn" || pid.starts_with("builtin_unlock_") {
+            parse_and_merge(&mut newest, raw);
+        }
+    }
+    if newest.is_none() && !snap.tested_at.trim().is_empty() {
+        parse_and_merge(&mut newest, &snap.tested_at);
+    }
+    newest
+}
+
+/// Pick up to `limit` enabled group members that are currently flagged dirty/restricted by stale
+/// L1 snapshots (older than `min_age_secs`), honoring `ConditionalPool` dynamic filters and
+/// prioritizing historically fastest upload nodes so temporarily penalized high-speed nodes
+/// recover automatically instead of staying permanently sidelined behind hard gates.
+pub(crate) fn pick_stale_dirty_recheck_candidates(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+    exclude_ids: &HashSet<String>,
+    min_age_secs: i64,
+    now_utc: DateTime<Utc>,
+    limit: usize,
+) -> Vec<ProxyNode> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let min_age = chrono::Duration::seconds(min_age_secs.max(60));
+    let mut eligible: Vec<(f64, i64, String, ProxyNode)> = Vec::new();
+    for node in nodes {
+        if !node.enabled || exclude_ids.contains(&node.id) {
+            continue;
+        }
+        if !commands::is_valid_group_member(group, &node.id, nodes) {
+            continue;
+        }
+        let Some(snap) = snaps.get(&node.id) else {
+            continue;
+        };
+        if evaluate_fresh_snapshot_risk(snap, required_services).is_none() {
+            continue;
+        }
+        // Require a parseable timestamp strictly older than `min_age` so freshly flagged dirty
+        // records lacking per-probe metadata are never immediately re-probed.
+        let Some(ts) = latest_required_l1_tested_at(Some(snap), required_services) else {
+            continue;
+        };
+        if now_utc.signed_duration_since(ts) < min_age {
+            continue;
+        }
+        let up_mbps = snap
+            .up_mbps
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        eligible.push((up_mbps, ts.timestamp(), node.id.clone(), node.clone()));
+    }
+    eligible.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    eligible.into_iter().take(limit).map(|(_, _, _, n)| n).collect()
 }
 
 /// Return `true` when `snap` lacks any required L1 check or its oldest required L1 record is
@@ -494,6 +586,29 @@ fn collect_active_guard_targets(
                 }
             }
         }
+        // Piggyback at most 1 stale dirty high-upload node into the SAME isolated probe core
+        // (even when `prewarm_backup_count == 0`) so temporarily flagged fast nodes recover
+        // automatically once clean again without spawning an extra probe core.
+        let mut dirty_exclude: HashSet<String> = HashSet::new();
+        dirty_exclude.insert(active_node.id.clone());
+        for pre in &prewarm_candidates {
+            dirty_exclude.insert(pre.id.clone());
+        }
+        let min_dirty_age_secs = i64::from(guard_cfg.stale_snapshot_min)
+            .saturating_mul(60)
+            .max(ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS);
+        for recheck_node in pick_stale_dirty_recheck_candidates(
+            g,
+            &nodes,
+            &snaps,
+            &required_services,
+            &dirty_exclude,
+            min_dirty_age_secs,
+            now_utc,
+            1,
+        ) {
+            prewarm_candidates.push(recheck_node);
+        }
         targets.push(GuardTargetSpec {
             target_kind: if is_primary {
                 "primary_group"
@@ -509,6 +624,110 @@ fn collect_active_guard_targets(
     }
 
     (targets, nodes, snaps, probe_defs)
+}
+
+/// Reconcile each multi-group target's active node against the live Mihomo controller's actual
+/// selected outbound (`now`). Prevents blind-checking a stale DB node if the controller was
+/// switched externally or out of band, and gently persists the aligned `active_node_id` to DB.
+async fn reconcile_live_group_active_nodes(
+    app: &AppHandle,
+    st: &AppState,
+    targets: &mut [GuardTargetSpec],
+    all_nodes: &[ProxyNode],
+) -> bool {
+    // Non-blocking lock acquisition: if a user switch or hot-reload currently owns
+    // `config_transition_lock`, skip reconciliation on this tick so we never race an in-flight
+    // DB + Mihomo transition or revert a user's manual selection.
+    let Ok(_cfg_guard) = st.config_transition_lock.try_lock() else {
+        return false;
+    };
+
+    let compiled_name_map: HashMap<String, String> = st
+        .node_proxy_name_map
+        .read()
+        .map(|m| m.clone())
+        .unwrap_or_default();
+    let mut reconciled_any = false;
+
+    for target in targets.iter_mut() {
+        let Some(ref mut group) = target.group else {
+            continue;
+        };
+        let compiled_group_name = {
+            let trimmed = group.name.trim();
+            if trimmed.is_empty() {
+                group.id.trim()
+            } else {
+                trimmed
+            }
+        };
+        if compiled_group_name.is_empty() {
+            continue;
+        }
+        let Ok(Some(live_now)) = st.adapter.get_group_selected_proxy(compiled_group_name).await else {
+            continue;
+        };
+        let live_now_trimmed = live_now.trim();
+        if live_now_trimmed.is_empty() {
+            continue;
+        }
+        let matches_member = |n: &ProxyNode| -> bool {
+            n.enabled && commands::is_valid_group_member(group, &n.id, all_nodes)
+        };
+        let resolved_node = compiled_name_map
+            .iter()
+            .find(|(_, compiled)| compiled.as_str() == live_now_trimmed)
+            .and_then(|(nid, _)| all_nodes.iter().find(|n| n.id == *nid && matches_member(n)))
+            .or_else(|| {
+                all_nodes
+                    .iter()
+                    .find(|n| n.name == live_now_trimmed && matches_member(n))
+            });
+        let Some(live_node) = resolved_node else {
+            continue;
+        };
+        if live_node.id == target.active_node.id {
+            continue;
+        }
+
+        // CAS check against DB before persisting so an earlier manual change before `_cfg_guard`
+        // was acquired can never be overwritten.
+        let expected_db_id = target.active_node_id_in_db.as_deref();
+        let mut db_synced = false;
+        if let Ok(db) = st.storage.lock() {
+            if let Ok(Some(mut stored_group)) = db.get_multi_group(&group.id) {
+                if stored_group.active_node_id.as_deref() == expected_db_id {
+                    stored_group.active_node_id = Some(live_node.id.clone());
+                    if db.upsert_multi_group(&stored_group).is_ok() {
+                        db_synced = true;
+                    }
+                }
+            }
+        }
+        if !db_synced {
+            continue;
+        }
+
+        let old_name = target.active_node.name.clone();
+        target.active_node = live_node.clone();
+        target.active_node_id_in_db = Some(live_node.id.clone());
+        group.active_node_id = Some(live_node.id.clone());
+        target.prewarm_candidates.retain(|p| p.id != live_node.id);
+        reconciled_any = true;
+        st.log_app_event(
+            "info",
+            "保号守卫",
+            &format!(
+                "分组「{}」实时内核出口「{}」与库内记录「{old_name}」不一致，已自动校准并对准真实出口验净",
+                compiled_group_name, live_node.name
+            ),
+        );
+    }
+    if reconciled_any {
+        commands::emit_groups_updated(app);
+        commands::emit_nodes_updated(app);
+    }
+    reconciled_any
 }
 
 fn active_signature_for_targets(targets: &[GuardTargetSpec]) -> Vec<(String, String)> {
@@ -855,10 +1074,12 @@ async fn run_guard_cycle(
 
     let now_utc = Utc::now();
     let now_inst = Instant::now();
-    let (targets, all_nodes, all_snaps, probe_defs) = collect_active_guard_targets(st, &cfg, now_utc);
+    let (mut targets, all_nodes, all_snaps, probe_defs) =
+        collect_active_guard_targets(st, &cfg, now_utc);
     if targets.is_empty() {
         return Err("暂无活跃代理节点可供验净".to_string());
     }
+    reconcile_live_group_active_nodes(app, st, &mut targets, &all_nodes).await;
 
     // Install per-round cancellation channel so batch probes / stop_core / mode=Direct can abort
     // this short-lived probe core within milliseconds.
@@ -1270,10 +1491,11 @@ async fn run_guard_cycle(
                     return Err("验净已中止（代理停止、切直连或批量测速接管）".to_string());
                 }
 
-                // Multi-group failover: pick top 4 unflagged candidates (strictly preferring clean
-                // candidates across ALL tiers so known-dirty high-throughput nodes cannot crowd
-                // out clean backups), reuse freshly prewarmed Clean reports first, else verify
-                // remaining stale backups in ONE isolated core under a short-scoped lock.
+                // Multi-group failover: pull up to `ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL` (16)
+                // unflagged candidates across ALL tiers and scan them in bounded chunks of 4 so
+                // a cluster of 4 newly-dirty top backups never prevents discovering clean backups
+                // ranked #5+. If all unflagged backups fail, also recheck up to 4 stale-dirty
+                // high-upload members (>30 min old) to rescue recovered fast nodes.
                 let latest_snaps = st
                     .storage
                     .lock()
@@ -1287,7 +1509,10 @@ async fn run_guard_cycle(
                 let health_pool = st.snapshot_node_health_pool();
                 let switch_cooldowns =
                     st.active_recently_switched_out_for_group(&group.id, Instant::now());
-                let candidate_ids = commands::pick_strictly_clean_group_candidates_with_runtime(
+                // Request `ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL + 1` to detect whether the
+                // unflagged pool was truncated by the scan cap (never trigger `StrictCircuitBreak`
+                // if untested unflagged backups remain beyond the scan cap or in cooldown).
+                let mut candidate_ids = commands::pick_strictly_clean_group_candidates_with_runtime(
                     group,
                     &all_nodes,
                     &latest_snaps,
@@ -1295,15 +1520,26 @@ async fn run_guard_cycle(
                     &switch_cooldowns,
                     Some(&health_pool),
                     Instant::now(),
-                    ACCOUNT_GUARD_MAX_FAILOVER_CANDIDATES,
+                    ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL.saturating_add(1),
                 );
+                let unflagged_pool_truncated =
+                    candidate_ids.len() > ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL;
+                candidate_ids.truncate(ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL);
 
-                // First see if any top candidate was ALREADY verified Clean in this round's prewarm.
+                // First see if any candidate was ALREADY verified Clean in this round's prewarm
+                // or holds a fresh clean snapshot.
                 let mut verified_clean_candidate: Option<(ProxyNode, Option<AccountGuardVerdict>)> =
                     None;
                 let mut candidates_to_probe: Vec<(ProxyNode, Vec<AccountGuardService>)> = Vec::new();
-                let mut backup_inconclusive_or_aborted = false;
+                let mut probed_or_seen_ids: HashSet<String> = HashSet::new();
+                probed_or_seen_ids.insert(target.active_node.id.clone());
+                for cool_id in &switch_cooldowns {
+                    probed_or_seen_ids.insert(cool_id.clone());
+                }
+                let mut backup_inconclusive_or_aborted =
+                    unflagged_pool_truncated || !switch_cooldowns.is_empty();
                 for cid in &candidate_ids {
+                    probed_or_seen_ids.insert(cid.clone());
                     let Some(cnode) = all_nodes.iter().find(|n| &n.id == cid && n.enabled) else {
                         continue;
                     };
@@ -1339,84 +1575,135 @@ async fn run_guard_cycle(
                     candidates_to_probe.push((cnode.clone(), target.required_services.clone()));
                 }
 
-                // Pack all unverified backup candidates (<= 4) into ONE isolated probe core under
-                // a minimal-scope `isolated_probe_lock` (dropped immediately before switching).
+                // Append up to 4 stale-dirty high-upload members (>30 min old) after all unflagged
+                // backups so temporarily flagged fast nodes can be rescued if unflagged pool fails.
+                if verified_clean_candidate.is_none() {
+                    let min_dirty_age_secs = i64::from(guard_cfg.stale_snapshot_min)
+                        .saturating_mul(60)
+                        .max(ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS);
+                    for rescue_node in pick_stale_dirty_recheck_candidates(
+                        group,
+                        &all_nodes,
+                        &latest_snaps,
+                        &target.required_services,
+                        &probed_or_seen_ids,
+                        min_dirty_age_secs,
+                        Utc::now(),
+                        ACCOUNT_GUARD_MAX_FAILOVER_CANDIDATES,
+                    ) {
+                        if let Some(pre_rep) = reports.get(&rescue_node.id) {
+                            match pre_rep.verdict {
+                                AccountGuardVerdict::Clean { .. } => {
+                                    verified_clean_candidate =
+                                        Some((rescue_node.clone(), Some(pre_rep.verdict.clone())));
+                                    break;
+                                }
+                                AccountGuardVerdict::RiskDetected { .. } => {}
+                                AccountGuardVerdict::Inconclusive { .. } => {
+                                    backup_inconclusive_or_aborted = true;
+                                }
+                            }
+                            continue;
+                        }
+                        candidates_to_probe.push((rescue_node, target.required_services.clone()));
+                    }
+                }
+
+                // Probe remaining backup candidates in bounded chunks of 4 under minimal-scope
+                // `isolated_probe_lock` (dropped immediately before switching), honoring a total
+                // wall-clock budget and stopping as soon as the first verified `Clean` node is found.
                 if verified_clean_candidate.is_none() && !candidates_to_probe.is_empty() {
-                    let backup_probe_res = {
-                        let lock_res = if manual {
-                            tokio::time::timeout(
-                                Duration::from_secs(5),
-                                st.isolated_probe_lock.lock(),
-                            )
-                            .await
-                            .map_err(|_| "busy".to_string())
-                        } else {
-                            st.isolated_probe_lock
-                                .try_lock()
-                                .map_err(|_| "busy".to_string())
-                        };
-                        match lock_res {
-                            Ok(_iso_guard) => {
-                                if *cancel_rx.borrow()
-                                    || st.shutting_down.load(Ordering::SeqCst)
-                                    || st.probe_running.load(Ordering::SeqCst)
-                                {
-                                    Err("cancelled".to_string())
-                                } else {
-                                    probe_nodes_batch_locked(
-                                        st,
-                                        &cfg,
-                                        &candidates_to_probe,
-                                        &probe_defs,
-                                        Duration::from_secs(ACCOUNT_GUARD_PER_REQ_TIMEOUT_SECS),
-                                        &mut cancel_rx,
-                                    )
-                                    .await
-                                }
-                            }
-                            Err(e) => Err(e),
+                    let failover_started = Instant::now();
+                    let failover_budget = Duration::from_secs(ACCOUNT_GUARD_FAILOVER_TOTAL_BUDGET_SECS);
+                    for chunk in candidates_to_probe.chunks(ACCOUNT_GUARD_MAX_FAILOVER_CANDIDATES) {
+                        if verified_clean_candidate.is_some() {
+                            break;
                         }
-                    };
-                    match backup_probe_res {
-                        Ok(backup_reports) => {
-                            persist_confirmed_reports(app, st, &backup_reports);
-                            for (cnode, _) in &candidates_to_probe {
-                                match backup_reports.get(&cnode.id).map(|r| &r.verdict) {
-                                    Some(AccountGuardVerdict::Clean { .. }) => {
-                                        let v = backup_reports
-                                            .get(&cnode.id)
-                                            .map(|r| r.verdict.clone());
-                                        verified_clean_candidate = Some((cnode.clone(), v));
-                                        break;
-                                    }
-                                    Some(AccountGuardVerdict::RiskDetected { .. }) => {}
-                                    _ => {
-                                        backup_inconclusive_or_aborted = true;
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) if err == "cancelled" => {
-                            st.account_guard_running.store(false, Ordering::SeqCst);
-                            let mut restored = st.snapshot_account_guard_status();
-                            restored.running = false;
-                            if restored.state == "checking" {
-                                restored.state = if guard_cfg.enabled {
-                                    "idle".to_string()
-                                } else {
-                                    "disabled".to_string()
-                                };
-                            }
-                            emit_guard_status(app, st, restored);
-                            return Err("验净已中止（代理停止、切直连或批量测速接管）".to_string());
-                        }
-                        Err(err) => {
+                        if failover_started.elapsed() >= failover_budget {
                             backup_inconclusive_or_aborted = true;
                             st.log_app_event(
                                 "warning",
                                 "保号守卫",
-                                &format!("{target_label}备用节点验净未完成（{err}），暂不触发熔断，改为风险提醒"),
+                                &format!("{target_label}跨脏池备用扫描达到时间预算上限，暂保留风险提醒"),
                             );
+                            break;
+                        }
+                        let backup_probe_res = {
+                            let wait_dur = if manual {
+                                Duration::from_secs(5)
+                            } else {
+                                Duration::from_secs(2)
+                            };
+                            let lock_res = tokio::time::timeout(
+                                wait_dur,
+                                st.isolated_probe_lock.lock(),
+                            )
+                            .await
+                            .map_err(|_| "busy".to_string());
+                            match lock_res {
+                                Ok(_iso_guard) => {
+                                    if *cancel_rx.borrow()
+                                        || st.shutting_down.load(Ordering::SeqCst)
+                                        || st.probe_running.load(Ordering::SeqCst)
+                                    {
+                                        Err("cancelled".to_string())
+                                    } else {
+                                        probe_nodes_batch_locked(
+                                            st,
+                                            &cfg,
+                                            chunk,
+                                            &probe_defs,
+                                            Duration::from_secs(ACCOUNT_GUARD_PER_REQ_TIMEOUT_SECS),
+                                            &mut cancel_rx,
+                                        )
+                                        .await
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            }
+                        };
+                        match backup_probe_res {
+                            Ok(backup_reports) => {
+                                persist_confirmed_reports(app, st, &backup_reports);
+                                for (cnode, _) in chunk {
+                                    match backup_reports.get(&cnode.id).map(|r| &r.verdict) {
+                                        Some(AccountGuardVerdict::Clean { .. }) => {
+                                            let v = backup_reports
+                                                .get(&cnode.id)
+                                                .map(|r| r.verdict.clone());
+                                            verified_clean_candidate = Some((cnode.clone(), v));
+                                            break;
+                                        }
+                                        Some(AccountGuardVerdict::RiskDetected { .. }) => {}
+                                        _ => {
+                                            backup_inconclusive_or_aborted = true;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) if err == "cancelled" => {
+                                st.account_guard_running.store(false, Ordering::SeqCst);
+                                let mut restored = st.snapshot_account_guard_status();
+                                restored.running = false;
+                                if restored.state == "checking" {
+                                    restored.state = if guard_cfg.enabled {
+                                        "idle".to_string()
+                                    } else {
+                                        "disabled".to_string()
+                                    };
+                                }
+                                emit_guard_status(app, st, restored);
+                                return Err("验净已中止（代理停止、切直连或批量测速接管）".to_string());
+                            }
+                            Err(err) => {
+                                backup_inconclusive_or_aborted = true;
+                                st.log_app_event(
+                                    "warning",
+                                    "保号守卫",
+                                    &format!("{target_label}备用节点验净未完成（{err}），暂不触发熔断，改为风险提醒"),
+                                );
+                                break;
+                            }
                         }
                     }
                 }
@@ -1824,7 +2111,9 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
 
             let now_utc = Utc::now();
             let now_inst = Instant::now();
-            let (targets, _nodes, snaps, _defs) = collect_active_guard_targets(&st, &cfg, now_utc);
+            let (mut targets, nodes_for_reconcile, snaps, _defs) =
+                collect_active_guard_targets(&st, &cfg, now_utc);
+            let _ = reconcile_live_group_active_nodes(&app_h, &st, &mut targets, &nodes_for_reconcile).await;
             let cur_sig = active_signature_for_targets(&targets);
             let sig_changed = !cur_sig.is_empty() && cur_sig != last_active_sig;
             if sig_changed {
@@ -1843,8 +2132,8 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                         if let Some(old) = old_nid {
                             backoffs.clear_node(old);
                         }
-                        if let Some(gid) = scope.strip_prefix("group:") {
-                            backoffs.clear_group_all_dirty(gid);
+                        if scope != "__single__" {
+                            backoffs.clear_group_all_dirty(scope);
                         }
                     }
                 }
@@ -1969,7 +2258,7 @@ pub async fn run_account_guard_now(
         state.wake_account_guard();
     }
 
-    match tokio::time::timeout(Duration::from_secs(25), rx).await {
+    match tokio::time::timeout(Duration::from_secs(45), rx).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err("后台验净通道已关闭，请稍后重试".to_string()),
         Err(_) => Err("验净等待超时，后台复核仍在收尾，请稍后刷新查看结果".to_string()),
@@ -2111,5 +2400,78 @@ mod tests {
         snap.ip_risk_level = Some("proxy_risk".to_string());
         let risk = evaluate_fresh_snapshot_risk(&snap, &req).expect("proxy_risk must fail");
         assert!(risk.iter().any(|r| r.contains("高危代理")));
+    }
+
+    #[test]
+    fn pick_stale_dirty_recheck_prioritizes_fast_stale_nodes_and_skips_fresh_dirty() {
+        let now = Utc::now();
+        let old_ts = (now - chrono::Duration::minutes(45)).to_rfc3339();
+        let fresh_ts = (now - chrono::Duration::minutes(5)).to_rfc3339();
+
+        let mk_node = |id: &str| ProxyNode {
+            id: id.to_string(),
+            name: id.to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let nodes = vec![mk_node("n-fast-stale"), mk_node("n-slow-stale"), mk_node("n-fast-fresh"), mk_node("n-clean")];
+        let group = MultiGroup {
+            id: "g1".to_string(),
+            name: "TW".to_string(),
+            member_node_ids: nodes.iter().map(|n| n.id.clone()).collect(),
+            ..Default::default()
+        };
+        let req = vec![AccountGuardService::GoogleClean, AccountGuardService::Gemini];
+
+        let mut snaps = HashMap::new();
+        let mut s_fast_stale = ProbeSnapshot {
+            node_id: "n-fast-stale".to_string(),
+            up_mbps: Some(38.5),
+            google_clean: Some(true),
+            ..Default::default()
+        };
+        s_fast_stale.unlocked_sites.insert("gemini".to_string(), false);
+        s_fast_stale.per_probe_tested_at.insert("builtin_unlock_gemini".to_string(), old_ts.clone());
+        snaps.insert("n-fast-stale".to_string(), s_fast_stale);
+
+        let mut s_slow_stale = ProbeSnapshot {
+            node_id: "n-slow-stale".to_string(),
+            up_mbps: Some(3.2),
+            google_clean: Some(false),
+            ..Default::default()
+        };
+        s_slow_stale.per_probe_tested_at.insert("builtin_google_cn".to_string(), old_ts);
+        snaps.insert("n-slow-stale".to_string(), s_slow_stale);
+
+        let mut s_fast_fresh = ProbeSnapshot {
+            node_id: "n-fast-fresh".to_string(),
+            up_mbps: Some(60.0),
+            google_clean: Some(false),
+            ..Default::default()
+        };
+        s_fast_fresh.per_probe_tested_at.insert("builtin_google_cn".to_string(), fresh_ts);
+        snaps.insert("n-fast-fresh".to_string(), s_fast_fresh);
+
+        let mut s_clean = ProbeSnapshot {
+            node_id: "n-clean".to_string(),
+            up_mbps: Some(50.0),
+            google_clean: Some(true),
+            ..Default::default()
+        };
+        s_clean.unlocked_sites.insert("gemini".to_string(), true);
+        snaps.insert("n-clean".to_string(), s_clean);
+
+        let picked = pick_stale_dirty_recheck_candidates(
+            &group,
+            &nodes,
+            &snaps,
+            &req,
+            &HashSet::new(),
+            30 * 60,
+            now,
+            2,
+        );
+        let ids: Vec<&str> = picked.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["n-fast-stale", "n-slow-stale"]);
     }
 }

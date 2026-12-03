@@ -3151,6 +3151,43 @@ impl MihomoAdapter {
         Ok(())
     }
 
+    /// Query the live Mihomo controller for the currently selected outbound (`now`) of a proxy
+    /// group (`GET /proxies/{group}`). Returns `Ok(None)` if the group does not report a `now`
+    /// field or is absent.
+    pub async fn get_group_selected_proxy(&self, group_name: &str) -> CatResult<Option<String>> {
+        let trimmed_group = group_name.trim();
+        if trimmed_group.is_empty() || matches!(trimmed_group, "." | "..") {
+            return Ok(None);
+        }
+        let (base_url, secret) = self.controller_endpoint().await;
+        let encoded_group = percent_encode_path_segment(trimmed_group);
+        let url = format!("{base_url}/proxies/{encoded_group}");
+        let mut req = self.http.get(&url).timeout(Duration::from_secs(3));
+        if !secret.is_empty() {
+            req = req.bearer_auth(&secret);
+        }
+        let resp = req.send().await?;
+        if matches!(
+            resp.status(),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::NO_CONTENT
+        ) {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(CatError::Core(format!(
+                "GET /proxies/{trimmed_group} failed with HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let body: serde_json::Value = resp.json().await?;
+        Ok(body
+            .get("now")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string))
+    }
+
     /// List all currently active connections from `GET /connections`.
     pub async fn list_connections(&self) -> CatResult<ConnectionsSnapshot> {
         let (base_url, secret) = self.controller_endpoint().await;

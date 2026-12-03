@@ -1051,6 +1051,20 @@ pub async fn trigger_reload_if_running_with_options(
     force: bool,
     allow_l3_restart: bool,
 ) -> Option<ReloadOutcome> {
+    trigger_reload_if_running_with_force_close(app, state, force, allow_l3_restart, false).await
+}
+
+/// Internal variant of `trigger_reload_if_running_with_options` that optionally enforces
+/// `ForceCloseOld` connection teardown when an external / cross-process L2 disk reload switches
+/// a multi-group's active outbound (e.g., `cli group switch`), without interfering with in-app
+/// `select_group_node_core` callers that manage `close_old` and `closed_connections` themselves.
+pub(in crate::commands) async fn trigger_reload_if_running_with_force_close(
+    app: &AppHandle,
+    state: &AppState,
+    force: bool,
+    allow_l3_restart: bool,
+    close_switched_force_close_groups: bool,
+) -> Option<ReloadOutcome> {
     let _lifecycle_guard = state.core_lifecycle_lock.lock().await;
     if state.shutting_down.load(Ordering::SeqCst) || !state.adapter.has_live_controller().await {
         return None;
@@ -1073,6 +1087,46 @@ pub async fn trigger_reload_if_running_with_options(
             )
         })
         .unwrap_or_default();
+
+    // Snapshot previous live group selections for `ForceCloseOld` multi-groups BEFORE applying an
+    // external L2 hot reload (e.g., triggered by `cli group switch` or cross-process disk reload)
+    // so that stale long-lived HTTP/2 connections pinned to the old node are cleanly closed.
+    let mut prev_force_close_selections: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if close_switched_force_close_groups {
+        let force_close_groups: Vec<String> = state
+            .storage
+            .lock()
+            .ok()
+            .and_then(|db| db.list_multi_groups().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|g| matches!(g.switch_mode, catcloud_core::models::SwitchMode::ForceCloseOld))
+            .map(|g| {
+                let trimmed = g.name.trim();
+                if trimmed.is_empty() {
+                    g.id.trim().to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            })
+            .filter(|n| !n.is_empty())
+            .collect();
+        if !force_close_groups.is_empty() {
+            let fallback_map = state.adapter.active_selections_snapshot().await;
+            for gname in &force_close_groups {
+                let live_now = state
+                    .adapter
+                    .get_group_selected_proxy(gname)
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(prev_target) = live_now.or_else(|| fallback_map.get(gname).cloned()) {
+                    prev_force_close_selections.insert(gname.clone(), prev_target);
+                }
+            }
+        }
+    }
 
     let outcome = state
         .hot_reload
@@ -1104,6 +1158,40 @@ pub async fn trigger_reload_if_running_with_options(
                 outcome.replayed_groups
             ),
         );
+        if outcome.level == ReloadLevel::L2HotReload
+            && status.running
+            && !prev_force_close_selections.is_empty()
+        {
+            let next_map = state.adapter.active_selections_snapshot().await;
+            for (gname, prev_target) in &prev_force_close_selections {
+                let next_target = state
+                    .adapter
+                    .get_group_selected_proxy(gname)
+                    .await
+                    .ok()
+                    .flatten()
+                    .or_else(|| next_map.get(gname).cloned());
+                if let Some(next_name) = next_target {
+                    if next_name != *prev_target {
+                        let closed = state
+                            .adapter
+                            .close_connections_for_group_or_node(
+                                Some(gname.as_str()),
+                                Some(prev_target.as_str()),
+                            )
+                            .await
+                            .unwrap_or(0);
+                        state.log_app_event(
+                            "info",
+                            "热重载",
+                            &format!(
+                                "分组「{gname}」热重载切换节点「{prev_target}」→「{next_name}」，已按强制断旧连策略清理 {closed} 条旧连接"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
     } else if outcome.rejected {
         let detail = outcome
             .error

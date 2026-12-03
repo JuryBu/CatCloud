@@ -960,12 +960,23 @@ pub(in crate::commands) fn select_comparison_overseas_node(
         .filter(|n| n.enabled && !n.is_udp_only_transport() && !is_ipv6_incompatible(n))
         .collect();
 
+    let is_auto_direct_skipped = |n: &ProxyNode| -> bool {
+        if n.preaccel_override == Some(true) {
+            return false;
+        }
+        if n.is_443_native {
+            n.entry_is_cn == Some(true) || n.entry_direct_verified
+        } else {
+            n.entry_direct_verified
+        }
+    };
+
     let preferred_non443_overseas: Vec<&ProxyNode> = tcp_enabled
         .iter()
         .copied()
         .filter(|n| {
             !n.is_443_native
-                && n.entry_is_cn != Some(true)
+                && !is_auto_direct_skipped(n)
                 && !is_info_placeholder_node(n)
                 && !is_obscure_high_multiplier_node(n)
         })
@@ -983,7 +994,7 @@ pub(in crate::commands) fn select_comparison_overseas_node(
         .iter()
         .copied()
         .filter(|n| {
-            n.entry_is_cn != Some(true)
+            !is_auto_direct_skipped(n)
                 && !is_info_placeholder_node(n)
                 && !is_obscure_high_multiplier_node(n)
         })
@@ -1000,7 +1011,7 @@ pub(in crate::commands) fn select_comparison_overseas_node(
         .or_else(|| pick_smart_from_refs(&preferred_any_tcp))
         .or_else(|| {
             tcp_enabled.iter().copied().find(|n| {
-                !n.is_443_native && n.entry_is_cn != Some(true) && !is_info_placeholder_node(n)
+                !n.is_443_native && !is_auto_direct_skipped(n) && !is_info_placeholder_node(n)
             })
         })
         .or_else(|| {

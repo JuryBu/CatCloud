@@ -28,8 +28,77 @@ export interface NodePreAccelInput {
   port?: number | null;
   is_443_native?: boolean | null;
   entry_is_cn?: boolean | null;
+  entry_direct_verified?: boolean | null;
   preaccel_eligible?: boolean | null;
   preaccel_override?: boolean | null;
+}
+
+function segmentGraphemes(text: string): string[] {
+  const Seg = (Intl as unknown as {
+    Segmenter?: new (
+      locale?: string,
+      opts?: { granularity: "grapheme" }
+    ) => { segment(input: string): Iterable<{ segment: string }> };
+  }).Segmenter;
+  if (typeof Seg === "function") {
+    try {
+      const seg = new Seg(undefined, { granularity: "grapheme" });
+      return Array.from(seg.segment(text), (item) => item.segment);
+    } catch {
+      // Fallback below when runtime lacks Intl.Segmenter support.
+    }
+  }
+  return Array.from(text);
+}
+
+function graphemeDisplayWidth(grapheme: string): number {
+  const cp = grapheme.codePointAt(0) ?? 0;
+  // ASCII printable & narrow Latin count as 1; CJK, fullwidth, emoji/flags count as 2.
+  if (cp >= 0x20 && cp <= 0x7e && grapheme.length === 1) {
+    return 1;
+  }
+  return 2;
+}
+
+/**
+ * Compact a long proxy node name with grapheme-safe, display-width-aware middle ellipsis so
+ * distinguishing suffixes (such as `| 2x [A]`, `家宽₉`, `家宽₁₀`) remain visible without splitting
+ * flag emojis or triggering secondary CSS right-truncation.
+ */
+export function formatCompactNodeName(name: string, maxUnits = 28): string {
+  const trimmed = name.trim();
+  const graphemes = segmentGraphemes(trimmed);
+  const widths = graphemes.map(graphemeDisplayWidth);
+  const totalWidth = widths.reduce((sum, w) => sum + w, 0);
+  if (totalWidth <= maxUnits || maxUnits < 12) {
+    return trimmed;
+  }
+  // Reserve width for the distinguishing tail suffix (~8-10 display units, e.g. "| 2x [A]" or "家宽₁₀")
+  const targetTailUnits = Math.min(11, Math.max(8, Math.floor((maxUnits - 2) * 0.42)));
+  let tailUnits = 0;
+  let tailStart = graphemes.length;
+  while (tailStart > 0 && tailUnits + widths[tailStart - 1] <= targetTailUnits) {
+    tailStart -= 1;
+    tailUnits += widths[tailStart];
+  }
+  // Guarantee at least 1 grapheme in the tail
+  if (tailStart === graphemes.length && graphemes.length > 0) {
+    tailStart = graphemes.length - 1;
+    tailUnits = widths[tailStart];
+  }
+  const targetHeadUnits = Math.max(4, maxUnits - 1 - tailUnits);
+  let headUnits = 0;
+  let headEnd = 0;
+  while (headEnd < tailStart && headUnits + widths[headEnd] <= targetHeadUnits) {
+    headUnits += widths[headEnd];
+    headEnd += 1;
+  }
+  if (headEnd >= tailStart) {
+    return trimmed;
+  }
+  const head = graphemes.slice(0, headEnd).join("").trimEnd();
+  const tail = graphemes.slice(tailStart).join("").trimStart();
+  return `${head}…${tail}`;
 }
 
 const UDP_ONLY_PROTOCOLS = new Set(["hysteria2", "hy2", "hysteria", "tuic", "wireguard"]);
@@ -112,7 +181,7 @@ export function resolveNodePreAccelDisposition(
       overrideToggleable: false,
     };
   }
-  if (skip443Native && node.is_443_native && node.entry_is_cn === true) {
+  if (skip443Native && node.is_443_native && (node.entry_is_cn === true || node.entry_direct_verified === true)) {
     return {
       kind: "skipped_443_native",
       tone: "accent",
@@ -124,14 +193,14 @@ export function resolveNodePreAccelDisposition(
       overrideToggleable: true,
     };
   }
-  if (!node.is_443_native && node.entry_is_cn === true) {
+  if (!node.is_443_native && node.entry_direct_verified === true) {
     return {
       kind: "skipped_domestic_entry",
       tone: "accent",
       badgeText: "国内优化入口直连",
       shortTag: "国内入口直连",
       detailText:
-        "已识别该节点入口为国内中转或低延迟直连优化入口，已自动跳过国内中转避免中转套中转超时；点击可手动强制走国内提速。",
+        "实测该非 443 节点经国内中转失败且直连低延迟畅通，已自动回退直连避免中转套中转超时；点击可手动强制走国内提速。",
       canAccelerate: true,
       overrideToggleable: true,
     };
@@ -164,7 +233,7 @@ export function resolveNodePreAccelDisposition(
  * Compute the next one-click per-node override mode and human-readable feedback toast.
  *
  * - Manual override (`force_on` / `force_off`) -> restore `"inherit"` (smart default).
- * - Smart-skipped domestic entry (`:443` or non-443 `entry_is_cn === true`) -> `"force_on"`.
+ * - Smart-skipped domestic entry (`:443` `entry_is_cn === true` or non-443 `entry_direct_verified === true`) -> `"force_on"`.
  * - Smart-accelerated node -> `"force_off"`.
  */
 export function getNextPreAccelOverrideCycle(
@@ -178,8 +247,8 @@ export function getNextPreAccelOverrideCycle(
     return null;
   }
   if (
-    (skip443Native && node.is_443_native && node.entry_is_cn === true) ||
-    (!node.is_443_native && node.entry_is_cn === true)
+    (skip443Native && node.is_443_native && (node.entry_is_cn === true || node.entry_direct_verified === true)) ||
+    (!node.is_443_native && node.entry_direct_verified === true)
   ) {
     return { nextMode: "force_on", toastLabel: "已设为强制走国内提速" };
   }

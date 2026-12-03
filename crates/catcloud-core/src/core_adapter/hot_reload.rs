@@ -2702,6 +2702,7 @@ mod tests {
             port: 443,
             is_443_native: true,
             entry_is_cn: Some(true),
+            entry_direct_verified: false,
             preaccel_eligible: true,
             preaccel_override: None,
             enabled: true,

@@ -97,12 +97,20 @@ pub struct ProxyNode {
     pub region_code: String,
     pub multiplier: f64,
     pub is_443_native: bool,
-    /// Intelligent entry-IP geolocation for `:443` nodes:
-    /// - `Some(true)`: entry IP resolves to China Mainland (domestic BGP/IEPL entry; skipped under
-    ///   `skip_443_native` to avoid domestic-on-domestic double-hopping).
+    /// Intelligent entry-IP geolocation for proxy nodes:
+    /// - `Some(true)`: entry IP resolves to China Mainland (`entry_is_cn = 1` via GeoIP, or `2`
+    ///   when probe-verified direct fallback is also active).
     /// - `Some(false)`: entry IP resolves overseas (automatically wrapped by domestic relay).
-    /// - `None`: not yet classified (conservative default: do not over-skip overseas `:443`).
+    /// - `None`: not yet classified (conservative default: do not over-skip overseas entries).
     pub entry_is_cn: Option<bool>,
+    /// True ONLY when an auto-wrapped node failed L0 through a confirmed-alive domestic relay AND
+    /// passed direct fallback re-probing (`entry_is_cn = 2` in SQLite).
+    ///
+    /// Non-`:443` nodes must ONLY auto-skip domestic `:443` pre-acceleration when this flag is
+    /// `true` (not merely on GeoIP `entry_is_cn = 1`), because ISPs such as Jiangsu Mobile still
+    /// throttle non-`:443` domestic ports to ~3 Mbps unless wrapped through a `:443` relay.
+    #[serde(default)]
+    pub entry_direct_verified: bool,
     pub preaccel_eligible: bool,
     pub preaccel_override: Option<bool>,
     pub tags: Vec<String>,
@@ -123,6 +131,7 @@ impl Default for ProxyNode {
             multiplier: 1.0,
             is_443_native: false,
             entry_is_cn: None,
+            entry_direct_verified: false,
             preaccel_eligible: true,
             preaccel_override: None,
             tags: Vec::new(),
@@ -149,6 +158,8 @@ pub struct NodeSummary {
     pub multiplier: f64,
     pub is_443_native: bool,
     pub entry_is_cn: Option<bool>,
+    #[serde(default)]
+    pub entry_direct_verified: bool,
     pub preaccel_eligible: bool,
     pub preaccel_override: Option<bool>,
     pub raw_ip_version: Option<String>,
@@ -168,6 +179,7 @@ impl Default for NodeSummary {
             multiplier: 1.0,
             is_443_native: false,
             entry_is_cn: None,
+            entry_direct_verified: false,
             preaccel_eligible: true,
             preaccel_override: None,
             raw_ip_version: None,
@@ -190,6 +202,7 @@ impl NodeSummary {
             &self.protocol,
             self.is_443_native,
             self.entry_is_cn,
+            self.entry_direct_verified,
             global_skip_443_native,
         )
     }
@@ -223,18 +236,19 @@ fn is_udp_only_protocol(protocol: &str) -> bool {
 /// 1. Explicit per-node `preaccel_override` (`Some(true)` / `Some(false)`) always wins.
 /// 2. Ineligible nodes (`!preaccel_eligible`) or UDP/QUIC-only transports (`hysteria2`, `tuic`,
 ///    `wireguard`) are never wrapped by default.
-/// 3. Native `:443` nodes verified as China Mainland domestic entries (`entry_is_cn == Some(true)`)
-///    are skipped when `global_skip_443_native == true` (while overseas direct `:443` nodes stay
-///    accelerated).
-/// 4. Non-`:443` nodes verified as China Mainland / direct-optimized domestic entries
-///    (`entry_is_cn == Some(true)`, via GeoIP or probe-verified direct fallback) are skipped
-///    automatically to avoid relay-over-relay timeouts.
+/// 3. Native `:443` nodes verified as China Mainland domestic entries (`entry_is_cn == Some(true)`
+///    or `entry_direct_verified == true`) are skipped when `global_skip_443_native == true`
+///    (while overseas direct `:443` nodes stay accelerated).
+/// 4. Non-`:443` nodes are ONLY auto-skipped when `entry_direct_verified == true` (probe-verified
+///    relay failure + direct fallback success, SQLite `entry_is_cn = 2`). Pure GeoIP domestic IPs
+///    (`entry_is_cn = 1`) on non-`:443` ports remain pre-accelerated to bypass ISP non-443 throttling.
 pub(crate) fn resolve_should_apply_preaccel(
     preaccel_override: Option<bool>,
     preaccel_eligible: bool,
     protocol: &str,
     is_443_native: bool,
     entry_is_cn: Option<bool>,
+    entry_direct_verified: bool,
     global_skip_443_native: bool,
 ) -> bool {
     if let Some(forced) = preaccel_override {
@@ -244,10 +258,10 @@ pub(crate) fn resolve_should_apply_preaccel(
         return false;
     }
     if is_443_native {
-        if global_skip_443_native && entry_is_cn == Some(true) {
+        if global_skip_443_native && (entry_is_cn == Some(true) || entry_direct_verified) {
             return false;
         }
-    } else if entry_is_cn == Some(true) {
+    } else if entry_direct_verified {
         return false;
     }
     true
@@ -269,6 +283,7 @@ impl ProxyNode {
             &self.protocol,
             self.is_443_native,
             self.entry_is_cn,
+            self.entry_direct_verified,
             global_skip_443_native,
         )
     }
@@ -1868,6 +1883,7 @@ mod tests {
             multiplier: 1.0,
             is_443_native: false,
             entry_is_cn: None,
+            entry_direct_verified: false,
             preaccel_eligible: true,
             preaccel_override: None,
             raw_ip_version: None,
@@ -1891,5 +1907,38 @@ mod tests {
             ..summary_hy2
         };
         assert!(summary_forced.should_apply_preaccel(true));
+
+        // Non-443 GeoIP domestic entry (entry_is_cn = 1, entry_direct_verified = false) MUST
+        // remain pre-accelerated to bypass ISP non-443 throttling; only probe-verified direct
+        // fallback (entry_direct_verified = true, SQLite entry_is_cn = 2) skips pre-acceleration.
+        let geo_only_cn_non443 = NodeSummary {
+            port: 47203,
+            is_443_native: false,
+            entry_is_cn: Some(true),
+            entry_direct_verified: false,
+            preaccel_override: None,
+            ..summary_v6_name.clone()
+        };
+        assert!(geo_only_cn_non443.should_apply_preaccel(true));
+        assert!(geo_only_cn_non443.should_apply_preaccel(false));
+
+        let direct_verified_non443 = NodeSummary {
+            entry_direct_verified: true,
+            ..geo_only_cn_non443.clone()
+        };
+        assert!(!direct_verified_non443.should_apply_preaccel(true));
+        assert!(!direct_verified_non443.should_apply_preaccel(false));
+
+        // Native 443 GeoIP domestic entry still skips under skip_443_native = true.
+        let geo_cn_443 = NodeSummary {
+            port: 443,
+            is_443_native: true,
+            entry_is_cn: Some(true),
+            entry_direct_verified: false,
+            preaccel_override: None,
+            ..summary_v6_name
+        };
+        assert!(!geo_cn_443.should_apply_preaccel(true));
+        assert!(geo_cn_443.should_apply_preaccel(false));
     }
 }

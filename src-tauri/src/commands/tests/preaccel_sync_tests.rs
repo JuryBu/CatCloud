@@ -1047,6 +1047,7 @@ fn r23_p1_3_stopped_core_infer_effective_tun_mtu_matches_should_apply_preaccel_a
         port: 443,
         is_443_native: true,
         entry_is_cn: Some(true),
+        entry_direct_verified: false,
         enabled: true,
         ..ProxyNode::default()
     };

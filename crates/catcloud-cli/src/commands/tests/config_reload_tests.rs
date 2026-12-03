@@ -1173,6 +1173,7 @@ async fn stage23_reload_handoff_uses_desktop_ack_rejects_nonzero_and_falls_back_
             multiplier: 1.0,
             is_443_native: true,
             entry_is_cn: None,
+            entry_direct_verified: false,
             preaccel_eligible: false,
             preaccel_override: None,
             tags: Vec::new(),

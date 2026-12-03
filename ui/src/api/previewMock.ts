@@ -218,6 +218,7 @@ const MOCK_NODES: ProxyNode[] = [
     multiplier: 1.0,
     is_443_native: false,
     entry_is_cn: true,
+    entry_direct_verified: true,
     preaccel_override: null,
     tags: ["clean-google", "iepl"],
     enabled: true,

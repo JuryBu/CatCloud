@@ -1110,6 +1110,7 @@ mod tests {
             multiplier: 0.5,
             is_443_native: true,
             entry_is_cn: None,
+            entry_direct_verified: false,
             preaccel_eligible: true,
             preaccel_override: None,
             tags: vec!["ai".to_string()],

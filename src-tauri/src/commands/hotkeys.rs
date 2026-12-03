@@ -22,7 +22,7 @@ use crate::commands::core_lifecycle::format_third_party_tun_conflict_message;
 use crate::commands::core_lifecycle::set_tun_enabled_internal;
 use crate::commands::core_lifecycle::start_core_internal;
 use crate::commands::core_lifecycle::stop_core_locked;
-use crate::commands::core_lifecycle::trigger_reload_if_running_with_options;
+use crate::commands::core_lifecycle::trigger_reload_if_running_with_force_close;
 use crate::commands::groups_strategy::switch_next_best_internal;
 use crate::commands::state::AppState;
 use crate::commands::state::current_unix_ms;
@@ -365,8 +365,14 @@ pub async fn apply_disk_config_hot_reload_internal(
                 }
             }
 
-            let reload_outcome =
-                trigger_reload_if_running_with_options(app, state, false, allow_l3_restart).await;
+            let reload_outcome = trigger_reload_if_running_with_force_close(
+                app,
+                state,
+                false,
+                allow_l3_restart,
+                true,
+            )
+            .await;
             match reload_outcome {
                 Some(outcome) if outcome.rejected => {
                     if pre_suspended_global_preaccel && !state.shutting_down.load(Ordering::SeqCst)
