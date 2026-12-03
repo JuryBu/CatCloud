@@ -1,4 +1,5 @@
 import type {
+  AccountGuardStatusDto,
   AgentPromptMode,
   AppConfig,
   CampusPortalStatus,
@@ -134,6 +135,8 @@ export interface BgTasksState {
     checkingQuickSites: boolean;
     refreshingExitIp: boolean;
     probingActiveNode: boolean;
+    checkingAccountGuard: boolean;
+    switchingCleanNode: boolean;
     lastActiveNodeProbe: ActiveNodeLatencyProbeOutcome | null;
   };
   groups: {
@@ -234,6 +237,7 @@ export interface AppState {
   wallpaperError: string | null;
   mascotState: MascotState;
   runtime: CoreRuntimeInfo;
+  accountGuard: AccountGuardStatusDto;
   groups: MultiGroup[];
   nodes: ProxyNode[];
   probes: Record<string, ProbeSnapshot>;
@@ -311,6 +315,8 @@ export function createInitialBgTasks(): BgTasksState {
       checkingQuickSites: false,
       refreshingExitIp: false,
       probingActiveNode: false,
+      checkingAccountGuard: false,
+      switchingCleanNode: false,
       lastActiveNodeProbe: null,
     },
     groups: {

@@ -3,7 +3,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Current configuration schema version.
-pub const CONFIG_SCHEMA_VERSION: u32 = 4;
+pub const CONFIG_SCHEMA_VERSION: u32 = 5;
+
+/// Default Fake-IP IPv4 CIDR pool (shifted inside RFC 2544 `198.18.0.0/15` so Mihomo v1.19.34
+/// derives Wintun interface address `198.19.0.1/30` without colliding with third-party `198.18.0.1/30`).
+pub const DEFAULT_FAKE_IP_RANGE: &str = "198.19.0.1/16";
+
+/// Legacy v1-v4 default Fake-IP IPv4 CIDR pool matched exclusively during idempotent v4 -> v5 migration.
+pub const LEGACY_V4_FAKE_IP_RANGE: &str = "198.18.0.1/16";
+
+/// Default AI/Google services guarded continuously by the runtime account protection watchdog.
+pub const DEFAULT_ACCOUNT_GUARD_SERVICES: &[&str] = &[
+    "google_clean",
+    "gemini",
+    "claude",
+    "chatgpt",
+];
 
 /// Legacy v3 pure-IP DoH (TCP 443) domestic resolver defaults, kept for backward compatibility
 /// and idempotent v3 -> v4 schema migration detection.
@@ -454,7 +469,7 @@ impl Default for DnsConfig {
             respect_rules: true,
             prefer_h3: false,
             mode: DnsMode::FakeIp,
-            fake_ip_range: "198.18.0.1/16".to_string(),
+            fake_ip_range: DEFAULT_FAKE_IP_RANGE.to_string(),
             fake_ip_filter: vec![
                 "*.lan".to_string(),
                 "+.lan".to_string(),
@@ -1169,6 +1184,102 @@ pub struct WebDavReserveConfig {
     pub username: Option<String>,
 }
 
+/// Runtime AI/Google account cleanliness & region protection guard configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AccountGuardConfig {
+    /// Master switch for automatic runtime account-cleanliness monitoring (default: enabled).
+    pub enabled: bool,
+    /// Periodic check interval in minutes (`3..=120`, default: `10`).
+    pub interval_min: u32,
+    /// Treat L1 cleanliness snapshots older than this threshold (`5..=1440` min, default: `30`)
+    /// or missing as stale, triggering an automatic verification after startup or node switch.
+    pub stale_snapshot_min: u32,
+    /// Automatically switch multi-groups to a verified clean backup node when risk is confirmed.
+    pub auto_switch_on_risk: bool,
+    /// Force-close lingering connections on the risky node when switching away so reused HTTP/2
+    /// streams (Antigravity / Claude Code / browsers) never leak requests through the bad exit.
+    pub force_close_old_on_risk: bool,
+    /// Verify candidate backup nodes before switching in when their L1 cleanliness snapshot is stale.
+    pub pre_switch_verify: bool,
+    /// Number of top standby candidates (`0..=2`, default: `1`) pre-verified during periodic sweeps.
+    pub prewarm_backup_count: u8,
+    /// Default services guarded when a group has no explicit AI hard gates or in single-node mode.
+    pub protected_services: Vec<String>,
+}
+
+impl Default for AccountGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_min: 10,
+            stale_snapshot_min: 30,
+            auto_switch_on_risk: true,
+            force_close_old_on_risk: true,
+            pre_switch_verify: true,
+            prewarm_backup_count: 1,
+            protected_services: DEFAULT_ACCOUNT_GUARD_SERVICES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl AccountGuardConfig {
+    /// Clamp out-of-range values and deduplicate `protected_services`. Returns `true` if mutated.
+    pub fn normalize(&mut self) -> bool {
+        let mut changed = false;
+        let clamped_interval = self.interval_min.clamp(3, 120);
+        if clamped_interval != self.interval_min {
+            self.interval_min = clamped_interval;
+            changed = true;
+        }
+        let clamped_stale = self.stale_snapshot_min.clamp(5, 1440);
+        if clamped_stale != self.stale_snapshot_min {
+            self.stale_snapshot_min = clamped_stale;
+            changed = true;
+        }
+        let clamped_prewarm = self.prewarm_backup_count.min(2);
+        if clamped_prewarm != self.prewarm_backup_count {
+            self.prewarm_backup_count = clamped_prewarm;
+            changed = true;
+        }
+        let mut cleaned: Vec<String> = Vec::with_capacity(self.protected_services.len());
+        for raw in &self.protected_services {
+            let norm = raw.trim().to_ascii_lowercase();
+            let canonical = match norm.as_str() {
+                "google_clean" | "google" | "builtin_google_cn" => Some("google_clean"),
+                "gemini" | "antigravity" | "google_ai" | "ai_studio" | "builtin_unlock_gemini" => {
+                    Some("gemini")
+                }
+                "claude" | "anthropic" | "claude_code" | "builtin_unlock_claude" => Some("claude"),
+                "chatgpt" | "openai" | "codex" | "builtin_unlock_chatgpt" => Some("chatgpt"),
+                "windsurf" | "devin" | "codeium" | "builtin_unlock_windsurf" => Some("windsurf"),
+                _ => None,
+            };
+            if let Some(tok) = canonical {
+                if !cleaned.iter().any(|x| x == tok) {
+                    cleaned.push(tok.to_string());
+                }
+            }
+        }
+        if cleaned.is_empty() {
+            cleaned = DEFAULT_ACCOUNT_GUARD_SERVICES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+        } else if !cleaned.iter().any(|x| x == "google_clean") {
+            cleaned.insert(0, "google_clean".to_string());
+        }
+        if cleaned != self.protected_services {
+            self.protected_services = cleaned;
+            changed = true;
+        }
+        changed
+    }
+}
+
 /// Complete strongly-typed application configuration persisted atomically to `data/config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -1208,6 +1319,9 @@ pub struct AppConfig {
     pub rules_override: RulesAndOverrideConfig,
     pub geodata: GeoDataConfig,
     pub core_runtime: CoreRuntimeConfig,
+    /// Runtime AI account cleanliness protection guard settings.
+    #[serde(default)]
+    pub account_guard: AccountGuardConfig,
     pub preaccel: PreAccelConfig,
     pub behavior: AppBehaviorConfig,
     pub personalization: PersonalizationConfig,
@@ -1254,6 +1368,7 @@ impl Default for AppConfig {
             rules_override: RulesAndOverrideConfig::default(),
             geodata: GeoDataConfig::default(),
             core_runtime: CoreRuntimeConfig::default(),
+            account_guard: AccountGuardConfig::default(),
             preaccel: PreAccelConfig::default(),
             behavior: AppBehaviorConfig::default(),
             personalization: PersonalizationConfig::default(),
@@ -1480,9 +1595,22 @@ mod tests {
             Some("Alt+Shift+C")
         );
 
-        // Schema v4 default vs legacy missing schema_version field deserializing as v1.
-        assert_eq!(CONFIG_SCHEMA_VERSION, 4);
-        assert_eq!(cfg.schema_version, 4);
+        // Schema v5 default vs legacy missing schema_version field deserializing as v1.
+        assert_eq!(CONFIG_SCHEMA_VERSION, 5);
+        assert_eq!(cfg.schema_version, 5);
+        assert_eq!(cfg.dns.fake_ip_range, "198.19.0.1/16");
+        assert!(cfg.account_guard.enabled);
+        assert_eq!(cfg.account_guard.interval_min, 10);
+        assert_eq!(cfg.account_guard.stale_snapshot_min, 30);
+        assert!(cfg.account_guard.auto_switch_on_risk);
+        assert!(cfg.account_guard.force_close_old_on_risk);
+        assert!(cfg.account_guard.pre_switch_verify);
+        assert_eq!(cfg.account_guard.prewarm_backup_count, 1);
+        assert_eq!(
+            cfg.account_guard.protected_services,
+            vec!["google_clean", "gemini", "claude", "chatgpt"]
+        );
+        assert!(legacy.account_guard.enabled);
         assert_eq!(legacy.schema_version, 1);
     }
 

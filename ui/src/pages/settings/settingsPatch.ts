@@ -61,6 +61,11 @@ export interface ExtendedSettings {
   trayClickAction: string;
   closeToWindowless: boolean;
   hotkeys: Record<string, string>;
+  accountGuardEnabled: boolean;
+  accountGuardIntervalMin: number;
+  accountGuardAutoSwitch: boolean;
+  accountGuardForceCloseOld: boolean;
+  accountGuardPreSwitchVerify: boolean;
 }
 
 export const DEFAULT_WEBUI_ENTRIES: WebUiEntry[] = [
@@ -91,7 +96,7 @@ export const DEFAULT_EXTENDED: ExtendedSettings = {
   respectRules: true,
   preferH3: false,
   enhancedMode: "fake-ip",
-  fakeIpRange: "198.18.0.1/16",
+  fakeIpRange: "198.19.0.1/16",
   fakeIpFilter: "*.lan, *.local, time.*.com, ntp.*.com, +.msftconnecttest.com",
   defaultNameserver:
     "https://223.5.5.5/dns-query, https://1.12.12.12/dns-query, tls://223.6.6.6:853, tls://120.53.53.53:853",
@@ -120,6 +125,11 @@ export const DEFAULT_EXTENDED: ExtendedSettings = {
     toggleCapsule: "Alt+Shift+C",
     toggleTun: "",
   },
+  accountGuardEnabled: true,
+  accountGuardIntervalMin: 10,
+  accountGuardAutoSwitch: true,
+  accountGuardForceCloseOld: true,
+  accountGuardPreSwitchVerify: true,
 };
 
 export function getShellEnvOptionsForOs(
@@ -509,6 +519,18 @@ export function hydrateExtendedFromFullConfig(full: FullAppConfig): ExtendedSett
       toggleCapsule: hk !== undefined ? (hk.toggle_capsule ?? "") : "Alt+Shift+C",
       toggleTun: hk?.toggle_tun ?? "",
     },
+    accountGuardEnabled: full.account_guard?.enabled ?? DEFAULT_EXTENDED.accountGuardEnabled,
+    accountGuardIntervalMin:
+      typeof full.account_guard?.interval_min === "number" &&
+      Number.isFinite(full.account_guard.interval_min)
+        ? Math.max(3, Math.min(120, Math.round(full.account_guard.interval_min)))
+        : DEFAULT_EXTENDED.accountGuardIntervalMin,
+    accountGuardAutoSwitch:
+      full.account_guard?.auto_switch_on_risk ?? DEFAULT_EXTENDED.accountGuardAutoSwitch,
+    accountGuardForceCloseOld:
+      full.account_guard?.force_close_old_on_risk ?? DEFAULT_EXTENDED.accountGuardForceCloseOld,
+    accountGuardPreSwitchVerify:
+      full.account_guard?.pre_switch_verify ?? DEFAULT_EXTENDED.accountGuardPreSwitchVerify,
   };
 }
 
@@ -534,7 +556,7 @@ export function buildExtendedPatch(
       respect_rules: ext.respectRules,
       prefer_h3: ext.preferH3,
       mode: ext.enhancedMode,
-      fake_ip_range: ext.fakeIpRange.trim() || "198.18.0.1/16",
+      fake_ip_range: ext.fakeIpRange.trim() || "198.19.0.1/16",
       fake_ip_filter: splitCsvOrLines(ext.fakeIpFilter),
       default_nameserver: splitCsvOrLines(ext.defaultNameserver),
       nameserver_policy: parseNameserverPolicy(ext.nameserverPolicy),
@@ -569,6 +591,13 @@ export function buildExtendedPatch(
         toggle_capsule: ext.hotkeys.toggleCapsule?.trim() || null,
         toggle_tun: ext.hotkeys.toggleTun?.trim() || null,
       },
+    },
+    account_guard: {
+      enabled: ext.accountGuardEnabled,
+      interval_min: Math.max(3, Math.min(120, Math.round(ext.accountGuardIntervalMin || 10))),
+      auto_switch_on_risk: ext.accountGuardAutoSwitch,
+      force_close_old_on_risk: ext.accountGuardForceCloseOld,
+      pre_switch_verify: ext.accountGuardPreSwitchVerify,
     },
   };
 }

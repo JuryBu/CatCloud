@@ -1272,11 +1272,11 @@ fn reconcile_post_override_tun_inet4_address(final_value: &mut Value) {
         .map(str::trim)
         .unwrap_or("")
         .to_string();
-    let safe_addr = super::proxies_net::pick_safe_tun_inet4_address(&dns_fake_ip_v4);
+    let safe_addr = super::proxies_net::derive_tun_inet4_from_fake_ip_range(&dns_fake_ip_v4);
     if let Some(tun_map) = root_map.get_mut("tun").and_then(Value::as_mapping_mut) {
         tun_map.insert(
             str_val("inet4-address"),
-            string_seq(std::iter::once(safe_addr)),
+            string_seq(std::iter::once(safe_addr.as_str())),
         );
     }
 }

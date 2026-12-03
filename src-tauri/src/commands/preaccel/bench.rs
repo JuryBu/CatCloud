@@ -1372,6 +1372,8 @@ pub async fn benchmark_preaccel_comparison(
         return Err("当前已有测速任务正在进行，请等待完成或先暂停后再开始对比测速".to_string());
     }
     let _running_guard = ProbeRunningGuard::enter(&app, &state);
+    state.cancel_in_flight_account_guard();
+    let _isolated_probe_guard = state.isolated_probe_lock.lock().await;
 
     let cfg = state.snapshot_config();
     let extra_candidates = state.extra_binary_candidates();
@@ -1800,6 +1802,8 @@ pub async fn test_preaccel_relay_speeds(
         return Err("当前已有测速任务正在进行，请等待完成后再测中转上下行".to_string());
     }
     let _running_guard = ProbeRunningGuard::enter(&app, &state);
+    state.cancel_in_flight_account_guard();
+    let _isolated_probe_guard = state.isolated_probe_lock.lock().await;
 
     let cfg = state.snapshot_config();
     let extra_candidates = state.extra_binary_candidates();

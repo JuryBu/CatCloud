@@ -293,6 +293,8 @@ pub fn handoff_cleanup_on_exit(state: &AppState) {
     }
     state.shutting_down.store(true, Ordering::SeqCst);
     state.cancel_in_flight_update_download();
+    state.cancel_in_flight_account_guard();
+    state.wake_account_guard();
     state.stop_streams();
     state.lan_sync.shutdown_all();
 
@@ -345,6 +347,8 @@ pub fn emergency_cleanup_on_exit_bounded(state: &AppState, max_budget: Duration)
     }
     state.shutting_down.store(true, Ordering::SeqCst);
     state.cancel_in_flight_update_download();
+    state.cancel_in_flight_account_guard();
+    state.wake_account_guard();
     state.stop_streams();
     state.lan_sync.shutdown_all();
 
@@ -507,7 +511,7 @@ pub fn emergency_cleanup_on_exit_bounded(state: &AppState, max_budget: Duration)
 
 /// Return `true` when background/automatic lifecycle hooks are allowed to launch the standalone
 /// WinDivert engine without silently spawning an orphan `local_socks5` core on unprivileged Windows.
-pub(in crate::commands) fn can_auto_start_standalone_windivert(cfg: &AppConfig) -> bool {
+pub(crate) fn can_auto_start_standalone_windivert(cfg: &AppConfig) -> bool {
     let windows_elevated_or_non_win =
         !cfg!(target_os = "windows") || default_platform().capabilities().is_elevated;
     cfg.preaccel.wants_standalone_windivert() && windows_elevated_or_non_win

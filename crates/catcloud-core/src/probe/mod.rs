@@ -1,8 +1,13 @@
+pub mod account_guard;
 pub mod builtins;
 pub mod external;
 pub mod isolated_runner;
 pub mod registry;
 
+pub use account_guard::{
+    AccountGuardNodeCheckReport, AccountGuardService, AccountGuardVerdict,
+    classify_account_guard_records, run_account_guard_probe_for_node,
+};
 pub use builtins::{
     DEFAULT_AI_STUDIO_URL, DEFAULT_CF_TRACE_URL, DEFAULT_GOOGLE_204_URL, DEFAULT_GOOGLE_HOME_URL,
     DEFAULT_KEEPALIVE_INTERVALS_MS, DEFAULT_LATENCY_SAMPLES, DEFAULT_YOUTUBE_REGION_URL,
@@ -13,11 +18,11 @@ pub use builtins::{
     evaluate_chatgpt_codex_semantic_unlock, evaluate_claude_code_semantic_unlock,
     evaluate_gemini_antigravity_semantic_unlock, evaluate_google_cleanliness,
     evaluate_windsurf_semantic_unlock, infer_unlock_site_key, is_ai_studio_restricted_location,
-    is_google_cn_location, is_google_sorry_or_cn_location, parse_cloudflare_trace_loc,
-    parse_youtube_gl, probe_live_google_cleanliness, query_ip_purity_signals, run_download_probe,
-    run_download_probe_with_config, run_google_cn_probe, run_keepalive_probe, run_latency_probe,
-    run_unlock_regex_probe, run_unlock_regex_probe_with_context, run_upload_probe,
-    run_upload_probe_with_config,
+    is_google_cn_location, is_google_cn_or_hk_redirect_location, is_google_sorry_or_cn_location,
+    parse_cloudflare_trace_loc, parse_youtube_gl, probe_live_google_cleanliness,
+    query_ip_purity_signals, run_download_probe, run_download_probe_with_config,
+    run_google_cn_probe, run_keepalive_probe, run_latency_probe, run_unlock_regex_probe,
+    run_unlock_regex_probe_with_context, run_upload_probe, run_upload_probe_with_config,
 };
 pub use external::{
     ExternalProbeInput, ExternalProbeOutput, MAX_EXTERNAL_STDERR_BYTES, MAX_EXTERNAL_STDOUT_BYTES,
@@ -161,7 +166,8 @@ async fn run_single_probe_with_client(
             Ok(run_google_cn_probe(&client, node_id, def, options.google_endpoints.as_ref()).await)
         }
         ProbeKind::UnlockRegex => {
-            let client = build_client_for_mode(proxy_port, timeout, options, true, None)?;
+            let follow_redirects = def.id.trim() != "builtin_unlock_gemini";
+            let client = build_client_for_mode(proxy_port, timeout, options, follow_redirects, None)?;
             Ok(run_unlock_regex_probe_with_context(&client, node_id, def, shared_l1).await)
         }
         ProbeKind::Upload => {

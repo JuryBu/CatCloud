@@ -10,6 +10,9 @@ import {
   formatJitterLabel,
   formatProbeFailureCategory,
   formatRelativeTestedAt,
+  isProbeSnapshotStale,
+  resolveDisplayedL1OldestTestedAtMs,
+  resolveL1AccountGuardTestedAtMs,
   resolveLatencyTestedAtMs,
   summarizeProbeFailureReason,
 } from "./probeMetricsDisplay.ts";
@@ -167,4 +170,59 @@ test("summarizeProbeFailureReason prefers specific error categories across candi
     "DNS resolution failed"
   );
   assert.equal(summarizeProbeFailureReason(null, null, null, "zh-CN"), "节点暂不可达");
+});
+
+test("resolveL1AccountGuardTestedAtMs uses min required L1 timestamp and ignores fresher L0 tested_at", () => {
+  const nowMs = Date.parse("2026-12-03T12:30:00.000Z");
+  const staleL1Snap = makeSnap({
+    tested_at: "2026-12-03T12:29:00.000Z",
+    per_probe_tested_at: {
+      builtin_latency: "2026-12-03T12:29:00.000Z",
+      builtin_google_cn: "2026-12-03T12:20:00.000Z",
+      builtin_unlock_gemini: "2026-12-01T12:00:00.000Z",
+      builtin_unlock_claude: "2026-12-03T12:20:00.000Z",
+      builtin_unlock_chatgpt: "2026-12-03T12:20:00.000Z",
+    },
+  });
+  const oldestMs = resolveL1AccountGuardTestedAtMs(staleL1Snap);
+  assert.equal(oldestMs, Date.parse("2026-12-01T12:00:00.000Z"));
+  assert.equal(isProbeSnapshotStale(oldestMs, nowMs, 6), true);
+
+  const missingClaudeSnap = makeSnap({
+    tested_at: "2026-12-03T12:29:00.000Z",
+    per_probe_tested_at: {
+      builtin_google_cn: "2026-12-03T12:25:00.000Z",
+      builtin_unlock_gemini: "2026-12-03T12:25:00.000Z",
+      builtin_unlock_chatgpt: "2026-12-03T12:25:00.000Z",
+    },
+  });
+  assert.equal(resolveL1AccountGuardTestedAtMs(missingClaudeSnap), null);
+
+  const freshAllSnap = makeSnap({
+    tested_at: "2026-12-03T12:29:00.000Z",
+    per_probe_tested_at: {
+      builtin_google_cn: "2026-12-03T12:20:00.000Z",
+      builtin_unlock_gemini: "2026-12-03T12:22:00.000Z",
+      builtin_unlock_claude: "2026-12-03T12:21:00.000Z",
+      builtin_unlock_chatgpt: "2026-12-03T12:23:00.000Z",
+    },
+  });
+  const freshMs = resolveL1AccountGuardTestedAtMs(freshAllSnap);
+  assert.equal(freshMs, Date.parse("2026-12-03T12:20:00.000Z"));
+  assert.equal(isProbeSnapshotStale(freshMs, nowMs, 6), false);
+
+  // Display stale helper must NOT return null and hide stale badge when a legacy snapshot
+  // probed Google + Gemini 2 days ago without probing Claude yet.
+  const legacyPartialStaleSnap = makeSnap({
+    tested_at: "2026-12-03T12:29:00.000Z",
+    per_probe_tested_at: {
+      builtin_latency: "2026-12-03T12:29:00.000Z",
+      builtin_google_cn: "2026-12-01T12:00:00.000Z",
+      builtin_unlock_gemini: "2026-12-01T12:00:00.000Z",
+    },
+  });
+  assert.equal(resolveL1AccountGuardTestedAtMs(legacyPartialStaleSnap), null);
+  const dispMs = resolveDisplayedL1OldestTestedAtMs(legacyPartialStaleSnap);
+  assert.equal(dispMs, Date.parse("2026-12-01T12:00:00.000Z"));
+  assert.equal(isProbeSnapshotStale(dispMs, nowMs, 6), true);
 });

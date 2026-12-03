@@ -149,6 +149,8 @@ pub async fn run_isolated_probes(
         *guard = Some(cancel_tx);
     }
     let _running_guard = ProbeRunningGuard::enter(&app, &state);
+    state.cancel_in_flight_account_guard();
+    let _isolated_probe_guard = state.isolated_probe_lock.lock().await;
 
     let cfg = state.snapshot_config();
     let extra_candidates = state.extra_binary_candidates();
@@ -797,6 +799,10 @@ pub async fn run_isolated_probes(
             break;
         }
     }
+
+    // All ephemeral probe cores have been shut down; release `isolated_probe_lock` early so
+    // background account-guard / watchdog checks are not blocked while post-probe reloads run.
+    drop(_isolated_probe_guard);
 
     if !auto_direct_hosts.is_empty() {
         let host_list: Vec<String> = auto_direct_hosts.into_iter().collect();

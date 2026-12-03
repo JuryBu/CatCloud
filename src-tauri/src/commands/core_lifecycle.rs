@@ -615,6 +615,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
     }
 
     sync_tray_and_window_side_effects(app, state, &cfg);
+    state.wake_account_guard();
     build_runtime_info_dto(state)
 }
 
@@ -774,6 +775,7 @@ pub async fn try_adopt_handoff_core_internal(
 
     crate::commands::emit_runtime_snapshot(app, state);
     sync_tray_and_window_side_effects(app, state, &cfg);
+    state.wake_account_guard();
     Ok(Some(build_runtime_info_dto(state)?))
 }
 
@@ -781,6 +783,8 @@ pub async fn try_adopt_handoff_core_internal(
 /// Stop managed core temporarily for a restart WITHOUT clearing persisted system_proxy/tun toggles.
 /// Caller must hold `state.core_lifecycle_lock`.
 async fn stop_core_for_restart_locked(state: &AppState) -> Result<(), String> {
+    state.cancel_in_flight_account_guard();
+    state.wake_account_guard();
     let cfg = state.snapshot_config();
     let may_have_tun = config_may_have_tun(state, &cfg);
     if may_have_tun && state.adapter.has_live_controller().await {
@@ -868,12 +872,14 @@ pub(in crate::commands) async fn stop_core_locked(
         let _ = state.adapter.disable_tun_gracefully().await;
     }
 
+    state.cancel_in_flight_account_guard();
     state.stop_streams();
     state.adapter.stop().await.map_err(|e| {
         let msg = format!("停止代理核心失败：{e}");
         state.log_app_event("error", "核心", &msg);
         msg
     })?;
+    state.wake_account_guard();
     state.global_preaccel.sync_main_core_pid(None);
     state.clear_node_health_pool();
     state.clear_group_backoffs();
@@ -2110,6 +2116,10 @@ pub async fn set_proxy_mode(
     {
         schedule_global_to_rule_heap_reclaim(&app, next_gen);
     }
+    if mode == ProxyMode::Direct {
+        state.cancel_in_flight_account_guard();
+    }
+    state.wake_account_guard();
     state.log_app_event(
         "info",
         "模式",

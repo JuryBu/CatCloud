@@ -250,6 +250,76 @@ export interface BulkRulesParseResult {
   skipped_lines: string[];
 }
 
+export interface AccountGuardConfig {
+  enabled: boolean;
+  interval_min: number;
+  stale_snapshot_min: number;
+  auto_switch_on_risk: boolean;
+  force_close_old_on_risk: boolean;
+  pre_switch_verify: boolean;
+  prewarm_backup_count: number;
+  protected_services: string[];
+}
+
+export type AccountGuardStateKind =
+  | "idle"
+  | "checking"
+  | "protected"
+  | "switched"
+  | "risk_alert"
+  | "inconclusive"
+  | "disabled";
+
+export interface AccountGuardTargetStatusDto {
+  target_kind: "single" | "primary_group" | "independent_group" | string;
+  group_id: string | null;
+  group_name: string | null;
+  node_id: string | null;
+  node_name: string | null;
+  state: AccountGuardStateKind;
+  exit_country: string | null;
+  ip_risk_level: string | null;
+  checked_services: string[];
+  failed_services: string[];
+  reasons: string[];
+  checked_at: string | null;
+  last_switched_from: string | null;
+  last_switched_to: string | null;
+  closed_connections: number;
+}
+
+export interface AccountGuardEventDto {
+  timestamp: string;
+  kind: "protected" | "switched" | "circuit_break" | "risk_alert" | "inconclusive" | string;
+  target_label: string;
+  from_node_name: string | null;
+  to_node_name: string | null;
+  reasons: string[];
+  closed_connections: number;
+  summary: string;
+}
+
+export interface AccountGuardStatusDto {
+  enabled: boolean;
+  running: boolean;
+  state: AccountGuardStateKind;
+  active_node_id: string | null;
+  active_node_name: string | null;
+  exit_country: string | null;
+  ip_risk_level: string | null;
+  checked_services: string[];
+  failed_services: string[];
+  reasons: string[];
+  last_checked_at: string | null;
+  next_check_at: string | null;
+  last_action_summary: string | null;
+  last_switched_from: string | null;
+  last_switched_to: string | null;
+  closed_connections: number;
+  targets: AccountGuardTargetStatusDto[];
+  recent_events: AccountGuardEventDto[];
+}
+
 export interface FullAppConfig {
   schema_version?: number;
   proxy_mode?: ProxyMode;
@@ -337,6 +407,7 @@ export interface FullAppConfig {
   update?: Partial<UpdateConfig> & {
     last_checked_at?: string | null;
   };
+  account_guard?: Partial<AccountGuardConfig>;
   [key: string]: unknown;
 }
 

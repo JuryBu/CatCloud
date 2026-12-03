@@ -80,7 +80,7 @@ fn compiles_full_dns_tun_and_domestic_preaccel_chain_with_anti_loop() {
     assert_eq!(dns["respect-rules"], Value::Bool(true));
     assert_eq!(dns["prefer-h3"], Value::Bool(true));
     assert_eq!(dns["enhanced-mode"], "fake-ip");
-    assert_eq!(dns["fake-ip-range"], "198.18.0.1/16");
+    assert_eq!(dns["fake-ip-range"], "198.19.0.1/16");
     let fake_filters: Vec<&str> = dns["fake-ip-filter"]
         .as_sequence()
         .unwrap()
@@ -1787,4 +1787,57 @@ fn stage26_domestic_direct_fake_ip_filter_and_wsf_ai_dns_policies_are_complete()
             "missing AI DNS policy domain `{ai_dom}`"
         );
     }
+}
+
+#[test]
+fn v028_tun_inet4_derives_directly_from_fake_ip_range_even_after_override() {
+    use super::super::{derive_tun_inet4_from_fake_ip_range, resolve_effective_tun_device_and_inet4};
+
+    assert_eq!(derive_tun_inet4_from_fake_ip_range("198.19.0.1/16"), "198.19.0.1/30");
+    assert_eq!(derive_tun_inet4_from_fake_ip_range("198.19.0.0/16"), "198.19.0.1/30");
+    assert_eq!(derive_tun_inet4_from_fake_ip_range("10.20.0.1/16"), "10.20.0.1/30");
+    assert_eq!(derive_tun_inet4_from_fake_ip_range(""), "198.19.0.1/30");
+
+    // Inline override without explicit `tun.inet4-address` MUST still reconcile to `198.19.0.1/30`
+    // rather than jumping backward into `198.18.254.1/30`.
+    let ports = sample_ports();
+    let nodes = vec![sample_node("n1", "Node-TW-01", 443, true)];
+    let empty_filtered = HashMap::new();
+    let mut cfg = AppConfig::default();
+    cfg.tun.enabled = true;
+    cfg.rules_override.inline_override_yaml = Some("log-level: debug\n".to_string());
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &[],
+        relays: &[],
+        controller_secret: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty_filtered,
+    })
+    .expect("compile with benign override");
+    assert_eq!(compiled.value["dns"]["fake-ip-range"], "198.19.0.1/16");
+    let inet4_list: Vec<&str> = compiled.value["tun"]["inet4-address"]
+        .as_sequence()
+        .expect("tun.inet4-address sequence")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(inet4_list, vec!["198.19.0.1/30"]);
+
+    // Legacy `runtime.yaml` containing old `198.18.0.1/16` must NOT poison new config's target CIDR.
+    let tmp_dir = std::env::temp_dir().join(format!("catcloud-tun-v028-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let legacy_rt = tmp_dir.join("runtime.yaml");
+    std::fs::write(
+        &legacy_rt,
+        "dns:\n  fake-ip-range: 198.18.0.1/16\ntun:\n  device: CustomOldTun\n",
+    )
+    .unwrap();
+    let (own_names, target_cidr) = resolve_effective_tun_device_and_inet4(&cfg, Some(&legacy_rt));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(own_names.iter().any(|n| n == "CustomOldTun"));
+    assert_eq!(target_cidr, "198.19.0.1/30");
 }

@@ -845,6 +845,111 @@ export function createProxyCoreActions(core: StoreCore) {
       );
     },
 
+    async refreshAccountGuardStatus(): Promise<void> {
+      try {
+        const status = await catcloudApi.getAccountGuardStatus();
+        core.setState((prev) => ({ ...prev, accountGuard: status }));
+      } catch {
+        /* ignore transient account guard fetch errors */
+      }
+    },
+
+    async runAccountGuardNow(): Promise<void> {
+      if (core.getState().bgTasks.home.checkingAccountGuard) return;
+      core.setState((prev) => ({
+        ...prev,
+        bgTasks: {
+          ...prev.bgTasks,
+          home: { ...prev.bgTasks.home, checkingAccountGuard: true },
+        },
+      }));
+      try {
+        const status = await catcloudApi.runAccountGuardNow();
+        core.setState((prev) => ({ ...prev, accountGuard: status }));
+        if (status.state === "switched") {
+          core.pushToast(
+            status.last_action_summary || getDict().home.accountGuardStateSwitched,
+            "warn",
+            5200
+          );
+        } else if (status.state === "risk_alert") {
+          core.pushToast(
+            status.last_action_summary || getDict().home.accountGuardStateRisk,
+            "warn",
+            5600
+          );
+        } else if (status.state === "protected") {
+          core.pushToast(getDict().home.accountGuardVerifiedCleanToast, "ok");
+        } else if (status.state === "inconclusive") {
+          core.pushToast(getDict().home.accountGuardInconclusiveToast, "info");
+        }
+      } catch (err) {
+        core.pushToast(
+          formatI18nTemplate(getDict().home.accountGuardCheckFailedToast, {
+            error: formatErrorMessage(err),
+          }),
+          "warn"
+        );
+      } finally {
+        core.setState((prev) => ({
+          ...prev,
+          bgTasks: {
+            ...prev.bgTasks,
+            home: { ...prev.bgTasks.home, checkingAccountGuard: false },
+          },
+        }));
+      }
+    },
+
+    async switchToCleanNode(): Promise<void> {
+      if (core.getState().bgTasks.home.switchingCleanNode) return;
+      core.setState((prev) => ({
+        ...prev,
+        bgTasks: {
+          ...prev.bgTasks,
+          home: { ...prev.bgTasks.home, switchingCleanNode: true },
+        },
+      }));
+      try {
+        const res = await catcloudApi.switchToCleanNode();
+        const [rt, guardStatus, groups] = await Promise.all([
+          catcloudApi.getRuntimeInfo().catch(() => null),
+          catcloudApi.getAccountGuardStatus().catch(() => null),
+          catcloudApi.listGroups().catch(() => null),
+        ]);
+        core.setState((prev) => ({
+          ...prev,
+          runtime: rt ?? prev.runtime,
+          accountGuard: guardStatus ?? prev.accountGuard,
+          groups: groups ?? prev.groups,
+          exitIp: buildPendingExitIp((rt ?? prev.runtime).running),
+        }));
+        core.pushToast(
+          formatI18nTemplate(getDict().home.accountGuardSwitchedCleanToast, {
+            node: res.active_node_name,
+            closed: res.closed_connections,
+          }),
+          "ok",
+          4800
+        );
+      } catch (err) {
+        core.pushToast(
+          formatI18nTemplate(getDict().home.accountGuardSwitchCleanFailedToast, {
+            error: formatErrorMessage(err),
+          }),
+          "warn"
+        );
+      } finally {
+        core.setState((prev) => ({
+          ...prev,
+          bgTasks: {
+            ...prev.bgTasks,
+            home: { ...prev.bgTasks.home, switchingCleanNode: false },
+          },
+        }));
+      }
+    },
+
     async runBackupOperation(
       op: "export" | "import",
       fn: () => Promise<void>

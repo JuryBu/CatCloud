@@ -110,6 +110,8 @@ import type {
   ImportBackupResult,
   UwpLoopbackResult,
   HotSwapCoreResult,
+  AccountGuardConfig,
+  AccountGuardStatusDto,
 } from "./types";
 
 const MOCK_SYNC_QR_SVG =
@@ -571,6 +573,74 @@ const mockGroupsUpdatedListeners = new Set<() => void>();
 const mockRelaysUpdatedListeners = new Set<() => void>();
 const mockNodesUpdatedListeners = new Set<() => void>();
 const mockNavigateListeners = new Set<(nav: string) => void>();
+const mockAccountGuardListeners = new Set<(status: AccountGuardStatusDto) => void>();
+
+const rawPreviewGuardParam = getPreviewQueryParam("preview_account_guard");
+let mockAccountGuardConfig: AccountGuardConfig = {
+  enabled: rawPreviewGuardParam !== "disabled",
+  interval_min: 10,
+  stale_snapshot_min: 30,
+  auto_switch_on_risk: true,
+  force_close_old_on_risk: true,
+  pre_switch_verify: true,
+  prewarm_backup_count: 1,
+  protected_services: ["google_clean", "gemini", "claude", "chatgpt"],
+};
+let mockAccountGuard: AccountGuardStatusDto =
+  rawPreviewGuardParam === "risk"
+    ? {
+        enabled: true,
+        running: false,
+        state: "risk_alert",
+        active_node_id: MOCK_NODES[0].id,
+        active_node_name: MOCK_NODES[0].name,
+        exit_country: "HK",
+        ip_risk_level: "clean",
+        checked_services: ["google_clean", "gemini", "claude", "chatgpt"],
+        failed_services: ["google_clean", "gemini"],
+        reasons: ["Google 首页重定向至香港/中国区送中页面", "Gemini 返回验证码/风控限制页"],
+        last_checked_at: new Date(Date.now() - 2 * 60_000).toISOString(),
+        next_check_at: new Date(Date.now() + 8 * 60_000).toISOString(),
+        last_action_summary: "当前出口节点检测到 Google 送中与 Gemini 风控跳转，建议立即切离",
+        last_switched_from: null,
+        last_switched_to: null,
+        closed_connections: 0,
+        targets: [],
+        recent_events: [],
+      }
+    : {
+        enabled: mockAccountGuardConfig.enabled,
+        running: false,
+        state: mockAccountGuardConfig.enabled ? "protected" : "disabled",
+        active_node_id: MOCK_NODES[0].id,
+        active_node_name: MOCK_NODES[0].name,
+        exit_country: "JP",
+        ip_risk_level: "clean",
+        checked_services: ["google_clean", "gemini", "claude", "chatgpt"],
+        failed_services: [],
+        reasons: [],
+        last_checked_at: new Date(Date.now() - 4 * 60_000).toISOString(),
+        next_check_at: mockAccountGuardConfig.enabled
+          ? new Date(Date.now() + 6 * 60_000).toISOString()
+          : null,
+        last_action_summary: null,
+        last_switched_from: null,
+        last_switched_to: null,
+        closed_connections: 0,
+        targets: [],
+        recent_events: [],
+      };
+
+function emitMockAccountGuard(): void {
+  const snap = structuredClone(mockAccountGuard);
+  for (const listener of mockAccountGuardListeners) {
+    try {
+      listener(snap);
+    } catch {
+      /* ignore mock listener error */
+    }
+  }
+}
 
 function emitMockGroupsUpdated(): void {
   for (const listener of mockGroupsUpdatedListeners) {
@@ -646,6 +716,9 @@ let mockFullConfig: FullAppConfig = {
   },
   preaccel: {
     ...DEFAULT_APP_CONFIG.preaccel,
+  },
+  account_guard: {
+    ...mockAccountGuardConfig,
   },
   rules_override: {
     global_prepend_rules: [],
@@ -1199,7 +1272,30 @@ export const previewApi = {
                   ...(patch.update as FullAppConfig["update"]),
                 }
               : mockFullConfig.update,
+          account_guard:
+            patch.account_guard && typeof patch.account_guard === "object"
+              ? {
+                  ...mockAccountGuardConfig,
+                  ...(patch.account_guard as Partial<AccountGuardConfig>),
+                }
+              : mockFullConfig.account_guard,
         };
+    if (patch.account_guard && typeof patch.account_guard === "object") {
+          mockAccountGuardConfig = {
+            ...mockAccountGuardConfig,
+            ...(patch.account_guard as Partial<AccountGuardConfig>),
+          };
+          mockAccountGuard = {
+            ...mockAccountGuard,
+            enabled: mockAccountGuardConfig.enabled,
+            state: mockAccountGuardConfig.enabled
+              ? mockAccountGuard.state === "disabled"
+                ? "protected"
+                : mockAccountGuard.state
+              : "disabled",
+          };
+          emitMockAccountGuard();
+        }
     if (patch.preaccel && typeof patch.preaccel === "object") {
           const prePatch = patch.preaccel as Partial<PreAccelConfig>;
           mockConfig = {
@@ -3650,6 +3746,78 @@ export const previewApi = {
     mockNodesUpdatedListeners.add(handler);
     return () => {
       mockNodesUpdatedListeners.delete(handler);
+    };
+  },
+
+  async getAccountGuardStatus(): Promise<AccountGuardStatusDto> {
+    return structuredClone(mockAccountGuard);
+  },
+
+  async runAccountGuardNow(): Promise<AccountGuardStatusDto> {
+    const mode = getPreviewQueryParam("preview_account_guard");
+    const nowIso = new Date().toISOString();
+    const nextIso = new Date(Date.now() + (mockAccountGuardConfig.interval_min || 10) * 60_000).toISOString();
+    if (mode === "risk") {
+      mockAccountGuard = {
+        ...mockAccountGuard,
+        enabled: mockAccountGuardConfig.enabled,
+        running: false,
+        state: "risk_alert",
+        failed_services: ["google_clean", "gemini"],
+        reasons: ["Google 首页重定向至香港/中国区送中页面", "Gemini 返回验证码/风控限制页"],
+        last_checked_at: nowIso,
+        next_check_at: nextIso,
+        last_action_summary: "已复核：当前出口存在 Google 送中与 Gemini 风控跳转，建议立即切离",
+      };
+    } else {
+      mockAccountGuard = {
+        ...mockAccountGuard,
+        enabled: mockAccountGuardConfig.enabled,
+        running: false,
+        state: mockAccountGuardConfig.enabled ? "protected" : "disabled",
+        active_node_id: mockRuntime.active_node_id,
+        active_node_name: mockRuntime.active_node_name,
+        exit_country: mockRuntime.active_node_region || "JP",
+        ip_risk_level: "clean",
+        failed_services: [],
+        reasons: [],
+        last_checked_at: nowIso,
+        next_check_at: mockAccountGuardConfig.enabled ? nextIso : null,
+        last_action_summary: `已验净：当前出口「${mockRuntime.active_node_name}」Google 与 AI 服务均正常`,
+      };
+    }
+    emitMockAccountGuard();
+    return structuredClone(mockAccountGuard);
+  },
+
+  async switchToCleanNode(): Promise<SwitchResult> {
+    const res = await previewApi.switchNextBestNode(mockRuntime.active_group_id || "grp-ai");
+    const nowIso = new Date().toISOString();
+    mockAccountGuard = {
+      ...mockAccountGuard,
+      enabled: mockAccountGuardConfig.enabled,
+      running: false,
+      state: "switched",
+      active_node_id: res.active_node_id,
+      active_node_name: res.active_node_name,
+      exit_country: res.active_node_region || "SG",
+      ip_risk_level: "clean",
+      failed_services: [],
+      reasons: [],
+      last_checked_at: nowIso,
+      last_switched_from: res.previous_node_id,
+      last_switched_to: res.active_node_name,
+      closed_connections: res.closed_connections,
+      last_action_summary: `已一键切至已验净节点「${res.active_node_name}」（断开旧连接 ${res.closed_connections} 条）`,
+    };
+    emitMockAccountGuard();
+    return res;
+  },
+
+  subscribeAccountGuard(handler: (status: AccountGuardStatusDto) => void): () => void {
+    mockAccountGuardListeners.add(handler);
+    return () => {
+      mockAccountGuardListeners.delete(handler);
     };
   },
 

@@ -206,6 +206,20 @@ pub fn migrate_config_in_memory(cfg: &mut AppConfig) -> bool {
             cfg.dns.proxy_server_nameserver = v4_encrypted();
         }
     }
+    if cfg.schema_version < 5 {
+        if cfg
+            .dns
+            .fake_ip_range
+            .trim()
+            .eq_ignore_ascii_case(crate::models::LEGACY_V4_FAKE_IP_RANGE)
+        {
+            cfg.dns.fake_ip_range = crate::models::DEFAULT_FAKE_IP_RANGE.to_string();
+        }
+    }
+
+    if cfg.account_guard.normalize() {
+        migrated = true;
+    }
 
     if !is_valid_domestic_probe_url(&cfg.preaccel.probe_url) {
         cfg.preaccel.probe_url = DEFAULT_PREACCEL_PROBE_URL.to_string();
@@ -538,7 +552,28 @@ pub fn validate_config_detailed(cfg: &AppConfig) -> Vec<ConfigValidationIssue> {
         push_err(
             &mut issues,
             "dns.fake_ip_range",
-            "fake_ip_range must be a valid IPv4 CIDR with prefix /8..=/30 (e.g. 198.18.0.1/16)",
+            "fake_ip_range must be a valid IPv4 CIDR with prefix /8..=/30 (e.g. 198.19.0.1/16)",
+        );
+    }
+    if !(3..=120).contains(&cfg.account_guard.interval_min) {
+        push_err(
+            &mut issues,
+            "account_guard.interval_min",
+            "account_guard.interval_min must be within 3..=120 minutes",
+        );
+    }
+    if !(5..=1440).contains(&cfg.account_guard.stale_snapshot_min) {
+        push_err(
+            &mut issues,
+            "account_guard.stale_snapshot_min",
+            "account_guard.stale_snapshot_min must be within 5..=1440 minutes",
+        );
+    }
+    if cfg.account_guard.prewarm_backup_count > 2 {
+        push_err(
+            &mut issues,
+            "account_guard.prewarm_backup_count",
+            "account_guard.prewarm_backup_count must be within 0..=2",
         );
     }
     if cfg.dns.enable && cfg.dns.override_dns && cfg.dns.nameserver.is_empty() {
@@ -1264,13 +1299,14 @@ mod tests {
         }"#;
         std::fs::write(&paths.config_path, v2_legacy_dns_raw).unwrap();
 
-        let migrated = mgr.load_or_init().expect("migrate v2 legacy dns to v4");
-        assert_eq!(migrated.schema_version, 4);
+        let migrated = mgr.load_or_init().expect("migrate v2 legacy dns to v5");
+        assert_eq!(migrated.schema_version, 5);
         assert_eq!(migrated.core_runtime.gogc, 35);
         assert_eq!(migrated.dns.default_nameserver, expected_v4);
         assert_eq!(migrated.dns.direct_nameserver, expected_v4);
         assert_eq!(migrated.dns.nameserver, expected_v4);
         assert_eq!(migrated.dns.proxy_server_nameserver, expected_v4);
+        assert_eq!(migrated.dns.fake_ip_range, "198.19.0.1/16");
 
         // 2. v3 config carrying the exact v3 dual-DoH default upgrades all 4 DNS lists to v4 4-endpoint pool.
         let v3_default_doh_raw = r#"{
@@ -1284,8 +1320,8 @@ mod tests {
         }"#;
         std::fs::write(&paths.config_path, v3_default_doh_raw).unwrap();
 
-        let migrated_v3 = mgr.load_or_init().expect("migrate v3 default doh to v4");
-        assert_eq!(migrated_v3.schema_version, 4);
+        let migrated_v3 = mgr.load_or_init().expect("migrate v3 default doh to v5");
+        assert_eq!(migrated_v3.schema_version, 5);
         assert_eq!(migrated_v3.dns.default_nameserver, expected_v4);
         assert_eq!(migrated_v3.dns.direct_nameserver, expected_v4);
         assert_eq!(migrated_v3.dns.nameserver, expected_v4);
@@ -1305,8 +1341,8 @@ mod tests {
         }"#;
         std::fs::write(&paths.config_path, v2_custom_dns_raw).unwrap();
 
-        let preserved = mgr.load_or_init().expect("preserve custom dns on v2->v4");
-        assert_eq!(preserved.schema_version, 4);
+        let preserved = mgr.load_or_init().expect("preserve custom dns on v2->v5");
+        assert_eq!(preserved.schema_version, 5);
         assert_eq!(preserved.core_runtime.gogc, 35);
         assert_eq!(
             preserved.dns.default_nameserver,
@@ -1334,19 +1370,22 @@ mod tests {
         }"#;
         std::fs::write(&paths.config_path, v3_manual_raw).unwrap();
         let v3_loaded = mgr.load_or_default().expect("load explicit v3");
-        assert_eq!(v3_loaded.schema_version, 4);
+        assert_eq!(v3_loaded.schema_version, 5);
         assert_eq!(v3_loaded.dns.direct_nameserver, vec!["223.5.5.5".to_string()]);
 
-        // 5. Explicit v4 config manually choosing 2-endpoint DoH is NOT re-migrated.
+        // 5. Explicit v4 config manually choosing 2-endpoint DoH is NOT re-migrated, while legacy
+        //    default `198.18.0.1/16` upgrades smoothly to `198.19.0.1/16` (and custom fake-ip stays).
         let v4_manual_raw = r#"{
             "schema_version": 4,
             "dns": {
+                "fake_ip_range": "198.18.0.1/16",
                 "nameserver": ["https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"]
             }
         }"#;
         std::fs::write(&paths.config_path, v4_manual_raw).unwrap();
         let v4_loaded = mgr.load_or_default().expect("load explicit v4");
-        assert_eq!(v4_loaded.schema_version, 4);
+        assert_eq!(v4_loaded.schema_version, 5);
+        assert_eq!(v4_loaded.dns.fake_ip_range, "198.19.0.1/16");
         assert_eq!(
             v4_loaded.dns.nameserver,
             vec![
@@ -1354,6 +1393,26 @@ mod tests {
                 "https://1.12.12.12/dns-query".to_string(),
             ]
         );
+
+        // 6. Explicit v4 config with custom fake_ip_range is preserved untouched on v4->v5 migration.
+        let v4_custom_fakeip = r#"{
+            "schema_version": 4,
+            "dns": { "fake_ip_range": "10.66.0.1/16" }
+        }"#;
+        std::fs::write(&paths.config_path, v4_custom_fakeip).unwrap();
+        let v4_custom_loaded = mgr.load_or_default().expect("preserve custom fake_ip_range");
+        assert_eq!(v4_custom_loaded.schema_version, 5);
+        assert_eq!(v4_custom_loaded.dns.fake_ip_range, "10.66.0.1/16");
+
+        // 7. Explicit v5 config intentionally reverting to `198.18.0.1/16` is NOT overwritten.
+        let v5_explicit_18 = r#"{
+            "schema_version": 5,
+            "dns": { "fake_ip_range": "198.18.0.1/16" }
+        }"#;
+        std::fs::write(&paths.config_path, v5_explicit_18).unwrap();
+        let v5_loaded = mgr.load_or_default().expect("preserve explicit v5 fake_ip_range");
+        assert_eq!(v5_loaded.schema_version, 5);
+        assert_eq!(v5_loaded.dns.fake_ip_range, "198.18.0.1/16");
 
         cleanup_dir(&paths);
     }

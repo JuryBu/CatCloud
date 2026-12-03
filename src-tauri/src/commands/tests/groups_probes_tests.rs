@@ -1694,3 +1694,118 @@ fn v027_auto_direct_retry_eligibility_and_persistence_gates() {
     assert!(!should_persist_auto_direct_entry(true, false, Some(18.5)));
     assert!(!should_persist_auto_direct_entry(true, true, None));
 }
+
+#[test]
+fn v028_strategy_rank_ai_gates_strict_circuit_break_and_clean_backup_priority() {
+    let make_node = |id: &str| ProxyNode {
+        id: id.to_string(),
+        name: id.to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let nodes = vec![
+        make_node("n-active"),
+        make_node("n-dirty-fast"),
+        make_node("n-windsurf-bad"),
+        make_node("n-clean-slower"),
+    ];
+
+    let mut dirty_snap = ProbeSnapshot {
+        node_id: "n-dirty-fast".to_string(),
+        ok: true,
+        latency_ms: Some(40.0),
+        up_mbps: Some(80.0),
+        google_clean: Some(false),
+        ..Default::default()
+    };
+    dirty_snap.unlocked_sites.insert("gemini".to_string(), false);
+
+    let mut wsf_bad_snap = ProbeSnapshot {
+        node_id: "n-windsurf-bad".to_string(),
+        ok: true,
+        latency_ms: Some(60.0),
+        google_clean: Some(true),
+        ..Default::default()
+    };
+    wsf_bad_snap.unlocked_sites.insert("gemini".to_string(), true);
+    wsf_bad_snap.unlocked_sites.insert("claude".to_string(), true);
+    wsf_bad_snap.unlocked_sites.insert("chatgpt".to_string(), true);
+    wsf_bad_snap.unlocked_sites.insert("windsurf".to_string(), false);
+
+    let mut clean_snap = ProbeSnapshot {
+        node_id: "n-clean-slower".to_string(),
+        ok: true,
+        latency_ms: Some(180.0),
+        google_clean: Some(true),
+        ..Default::default()
+    };
+    clean_snap.unlocked_sites.insert("gemini".to_string(), true);
+    clean_snap.unlocked_sites.insert("claude".to_string(), true);
+    clean_snap.unlocked_sites.insert("chatgpt".to_string(), true);
+
+    let mut snaps = HashMap::new();
+    snaps.insert("n-dirty-fast".to_string(), dirty_snap.clone());
+    snaps.insert("n-windsurf-bad".to_string(), wsf_bad_snap.clone());
+    snaps.insert("n-clean-slower".to_string(), clean_snap.clone());
+
+    // 1. StrictCircuitBreak group that does NOT gate Windsurf must NOT hard-block windsurf=false.
+    let strict_google_group = MultiGroup {
+        id: "g-strict-google".to_string(),
+        name: "StrictGoogle".to_string(),
+        fallback_policy: catcloud_core::models::FallbackPolicy::StrictCircuitBreak,
+        hard_gates: vec!["google_clean == 1".to_string(), "site_unlocked(\"gemini\") == 1".to_string()],
+        member_node_ids: nodes.iter().map(|n| n.id.clone()).collect(),
+        active_node_id: Some("n-active".to_string()),
+        ..Default::default()
+    };
+    assert!(
+        !crate::commands::strategy_rank::is_explicitly_google_or_gemini_restricted(
+            &strict_google_group,
+            Some(&wsf_bad_snap)
+        ),
+        "StrictCircuitBreak without Windsurf hard_gate must NOT block windsurf=false"
+    );
+    assert!(
+        crate::commands::strategy_rank::is_explicitly_google_or_gemini_restricted(
+            &strict_google_group,
+            Some(&dirty_snap)
+        ),
+        "StrictCircuitBreak must hard-block google_clean=false"
+    );
+
+    // 2. Explicit Windsurf gate DOES hard-block windsurf=false.
+    let mut wsf_group = strict_google_group.clone();
+    wsf_group.hard_gates.push("site_unlocked(\"devin\") == 1".to_string());
+    assert!(
+        crate::commands::strategy_rank::is_explicitly_google_or_gemini_restricted(
+            &wsf_group,
+            Some(&wsf_bad_snap)
+        ),
+        "Explicit devin/windsurf hard_gate must hard-block windsurf=false"
+    );
+
+    // 3. `pick_strictly_clean_group_candidates_with_runtime` must exclude known-dirty fast node
+    //    even in a plain no-gate group so one-click clean switch never picks a dirty high-score node.
+    let plain_group = MultiGroup {
+        id: "g-plain".to_string(),
+        name: "Plain".to_string(),
+        member_node_ids: vec![
+            "n-active".to_string(),
+            "n-dirty-fast".to_string(),
+            "n-clean-slower".to_string(),
+        ],
+        active_node_id: Some("n-active".to_string()),
+        ..Default::default()
+    };
+    let clean_cands = crate::commands::strategy_rank::pick_strictly_clean_group_candidates_with_runtime(
+        &plain_group,
+        &nodes,
+        &snaps,
+        Some("n-active"),
+        &HashSet::new(),
+        None,
+        std::time::Instant::now(),
+        4,
+    );
+    assert_eq!(clean_cands, vec!["n-clean-slower".to_string()]);
+}

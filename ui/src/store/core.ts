@@ -1,4 +1,5 @@
 import {
+  type AccountGuardStatusDto,
   type AppConfig,
   type CoreRuntimeInfo,
   DEFAULT_APP_CONFIG,
@@ -299,6 +300,72 @@ const initialExitIp: ExitIpInfo = runningInTauri
  * Store Core Kernel (Zero Reverse Imports from actions/* or appStore.ts)
  * ============================================================================ */
 
+const rawPreviewGuardMode = !runningInTauri
+  ? getPreviewQueryParam("preview_account_guard")
+  : null;
+const initialAccountGuard: AccountGuardStatusDto = runningInTauri
+  ? {
+      enabled: true,
+      running: false,
+      state: "idle",
+      active_node_id: null,
+      active_node_name: null,
+      exit_country: null,
+      ip_risk_level: null,
+      checked_services: ["google_clean", "gemini", "claude", "chatgpt"],
+      failed_services: [],
+      reasons: [],
+      last_checked_at: null,
+      next_check_at: null,
+      last_action_summary: null,
+      last_switched_from: null,
+      last_switched_to: null,
+      closed_connections: 0,
+      targets: [],
+      recent_events: [],
+    }
+  : rawPreviewGuardMode === "risk"
+    ? {
+        enabled: true,
+        running: false,
+        state: "risk_alert",
+        active_node_id: "node-jp-01",
+        active_node_name: "JP-Tokyo-01 · 1x",
+        exit_country: "HK",
+        ip_risk_level: "clean",
+        checked_services: ["google_clean", "gemini", "claude", "chatgpt"],
+        failed_services: ["google_clean", "gemini"],
+        reasons: ["Google 首页重定向至香港/中国区送中页面", "Gemini 返回验证码/风控限制页"],
+        last_checked_at: new Date(Date.now() - 2 * 60 * 1000).toISOString(),
+        next_check_at: new Date(Date.now() + 8 * 60 * 1000).toISOString(),
+        last_action_summary: "当前出口节点检测到 Google 送中与 Gemini 风控跳转，建议立即切离",
+        last_switched_from: null,
+        last_switched_to: null,
+        closed_connections: 0,
+        targets: [],
+        recent_events: [],
+      }
+    : {
+        enabled: rawPreviewGuardMode !== "disabled",
+        running: false,
+        state: rawPreviewGuardMode === "disabled" ? "disabled" : "protected",
+        active_node_id: "node-jp-01",
+        active_node_name: "JP-Tokyo-01 · 1x",
+        exit_country: "JP",
+        ip_risk_level: "clean",
+        checked_services: ["google_clean", "gemini", "claude", "chatgpt"],
+        failed_services: [],
+        reasons: [],
+        last_checked_at: new Date(Date.now() - 4 * 60 * 1000).toISOString(),
+        next_check_at: new Date(Date.now() + 6 * 60 * 1000).toISOString(),
+        last_action_summary: null,
+        last_switched_from: null,
+        last_switched_to: null,
+        closed_connections: 0,
+        targets: [],
+        recent_events: [],
+      };
+
 let state: AppState = {
   initialized: false,
   isTauri: runningInTauri,
@@ -320,6 +387,7 @@ let state: AppState = {
   wallpaperError: null,
   mascotState: "idle",
   runtime: initialRuntime,
+  accountGuard: initialAccountGuard,
   groups: [],
   nodes: [],
   probes: {},

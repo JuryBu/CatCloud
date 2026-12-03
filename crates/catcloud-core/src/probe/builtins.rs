@@ -457,6 +457,9 @@ pub fn evaluate_google_cleanliness(signals: &GoogleCleanSignals) -> GoogleCleanA
         if is_google_cn_location(loc) {
             clean = false;
             reasons.push(format!("google_redirect_to_cn:{loc}"));
+        } else if is_google_cn_or_hk_redirect_location(loc) {
+            clean = false;
+            reasons.push(format!("google_redirect_to_hk_or_cn:{loc}"));
         } else if is_google_sorry_or_cn_location(loc) {
             clean = false;
             reasons.push(format!("google_redirect_to_sorry:{loc}"));
@@ -558,9 +561,49 @@ pub fn is_google_cn_location(raw: &str) -> bool {
         || lower == "google.cn"
 }
 
-/// Check whether a redirect `Location` or URL points to `google.cn` or Google's `/sorry/` captcha gate.
-pub fn is_google_sorry_or_cn_location(raw: &str) -> bool {
+/// Check whether a redirect `Location` or URL points to `google.com.hk` (including Google's
+/// mainland-CN redirect signature `pref=hkredirect`) or `google.cn`, which indicates Google
+/// classifies the exit IP as CN/HK (unsupported for Gemini / Antigravity / Claude / ChatGPT).
+pub fn is_google_cn_or_hk_redirect_location(raw: &str) -> bool {
     if is_google_cn_location(raw) {
+        return true;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let candidate = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else if !trimmed.contains("://") && !trimmed.starts_with('/') && trimmed.contains('.') {
+        format!("https://{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+
+    if let Ok(parsed) = Url::parse(&candidate) {
+        if let Some(host) = parsed.host_str() {
+            let h = host.trim_end_matches('.').to_ascii_lowercase();
+            if h == "google.com.hk" || h.ends_with(".google.com.hk") {
+                return true;
+            }
+        }
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("pref=hkredirect")
+        || lower.contains("pref%3dhkredirect")
+        || lower.contains("://google.com.hk")
+        || lower.contains(".google.com.hk/")
+        || lower.contains(".google.com.hk%2f")
+        || lower.ends_with(".google.com.hk")
+        || lower == "google.com.hk"
+}
+
+/// Check whether a redirect `Location` or URL points to `google.cn`, `google.com.hk`
+/// (`pref=hkredirect`), or Google's `/sorry/` captcha gate.
+pub fn is_google_sorry_or_cn_location(raw: &str) -> bool {
+    if is_google_cn_or_hk_redirect_location(raw) {
         return true;
     }
     let trimmed = raw.trim();
@@ -658,14 +701,20 @@ async fn fetch_youtube_gl(
 ) -> Option<String> {
     let initial_is_loopback = is_loopback_url(initial_url);
     let mut current_url = initial_url.to_string();
+    let started = Instant::now();
 
-    // Initial request + up to 2 manual redirect hops via the SAME proxied client (never leak unproxied).
+    // Initial request + up to 2 manual redirect hops via the SAME proxied client (never leak unproxied),
+    // strictly sharing a single `timeout` budget across all hops.
     for hop in 0..=2 {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining < Duration::from_millis(250) {
+            return None;
+        }
         let Ok(resp) = client
             .get(&current_url)
             .header(COOKIE, "SOCS=CAI")
             .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .timeout(timeout)
+            .timeout(remaining)
             .send()
             .await
         else {
@@ -763,30 +812,78 @@ async fn collect_google_clean_signals(
     };
 
     let google_home_fut = async {
-        let Some(ref url) = endpoints.google_home_url else {
+        let Some(ref initial_url) = endpoints.google_home_url else {
             return (None, None);
         };
-        let Ok(resp) = client.get(url).timeout(timeout).send().await else {
-            return (None, None);
-        };
-        let status = resp.status().as_u16();
-        let loc_header = resp
-            .headers()
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(ToString::to_string);
-        let final_url = resp.url().to_string();
-        let redirect_loc = loc_header
-            .filter(|loc| is_google_sorry_or_cn_location(loc))
-            .or_else(|| {
-                if is_google_sorry_or_cn_location(&final_url) {
-                    Some(final_url)
-                } else {
-                    None
+        let initial_is_loopback = is_loopback_url(initial_url);
+        let started = Instant::now();
+        let mut last_status: Option<u16> = None;
+
+        // Run up to 2 independent passes against `www.google.com/` (1 pass on loopback mock
+        // tests; 2 passes on real production Google endpoints) because shared borderline-dirty
+        // residential exits (e.g. TW HiNet IPs partially flagged by Google GeoIP) intermittently
+        // return 200 on one request and `302 -> google.com.hk?pref=hkredirect` on the next.
+        let passes = if initial_is_loopback { 1 } else { 2 };
+        for pass in 0..passes {
+            if pass > 0 && timeout.saturating_sub(started.elapsed()) < Duration::from_millis(600) {
+                break;
+            }
+            let mut current_url = initial_url.clone();
+            // Walk up to 3 manual hops under the shared timeout budget so intermediate
+            // 302s cannot hide a `google.com.hk` / `pref=hkredirect` / `/sorry/` redirect.
+            for hop in 0..=3 {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining < Duration::from_millis(250) {
+                    return (last_status, None);
                 }
-            });
-        let _ = drain_capped_body(resp, 16 * 1024).await;
-        (Some(status), redirect_loc)
+                let Ok(resp) = client
+                    .get(&current_url)
+                    .header(reqwest::header::USER_AGENT, PROBE_BROWSER_UA)
+                    .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                    .header(COOKIE, "SOCS=CAI")
+                    .timeout(remaining)
+                    .send()
+                    .await
+                else {
+                    break;
+                };
+                let status = resp.status().as_u16();
+                last_status = Some(status);
+                let loc_header = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                let final_url = resp.url().to_string();
+                let _ = drain_capped_body(resp, 16 * 1024).await;
+
+                if let Some(ref loc) = loc_header {
+                    if is_google_sorry_or_cn_location(loc) {
+                        return (Some(status), Some(loc.clone()));
+                    }
+                }
+                if is_google_sorry_or_cn_location(&final_url) {
+                    return (Some(status), Some(final_url));
+                }
+                if matches!(status, 301 | 302 | 303 | 307 | 308) && hop < 3 {
+                    if let Some(ref loc) = loc_header {
+                        let joined = Url::parse(&current_url)
+                            .ok()
+                            .and_then(|base| base.join(loc.trim()).ok())
+                            .map(|u| u.to_string());
+                        let next_url = joined.unwrap_or_else(|| loc.clone());
+                        if (next_url.starts_with("http://") || next_url.starts_with("https://"))
+                            && (!initial_is_loopback || is_loopback_url(&next_url))
+                        {
+                            current_url = next_url;
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        (last_status, None)
     };
 
     let yt_fut = async {
@@ -1018,9 +1115,15 @@ const CLAUDE_GEO_BLOCK_MARKERS: &[&str] = &[
     "not available in your region",
     "country is not supported",
     "region is not supported",
+    "location is not supported",
+    "user location is not supported",
     "unsupported_country",
     "unsupported_region",
     "unavailable in your country",
+    "access denied",
+    "challenge-platform",
+    "enable javascript and cookies",
+    "sorry, you have been blocked",
 ];
 
 #[allow(dead_code)]
@@ -1373,9 +1476,14 @@ pub fn evaluate_gemini_antigravity_semantic_unlock(
             let final_url = gemini_app_final_url.unwrap_or("");
             let body = gemini_app_body.unwrap_or("");
             let body_lower = body.to_ascii_lowercase();
+            let final_lower = final_url.to_ascii_lowercase();
             let url_restricted = is_ai_studio_restricted_location(final_url)
                 || is_google_sorry_or_cn_location(final_url)
-                || final_url.to_ascii_lowercase().contains("/faq");
+                || final_lower.contains("/faq");
+            let is_auth_or_consent_wall = !url_restricted
+                && (final_lower.contains("://accounts.google.com")
+                    || final_lower.contains("://consent.google.com")
+                    || final_lower.contains("/servicelogin"));
             let body_restricted = AI_STUDIO_GEO_BLOCK_MARKERS
                 .iter()
                 .any(|m| body_lower.contains(m));
@@ -1388,6 +1496,8 @@ pub fn evaluate_gemini_antigravity_semantic_unlock(
 
             if matches!(status, 403 | 429 | 451) || url_restricted || body_restricted {
                 (false, format!("blocked(status={status},url={url_restricted},body={body_restricted})"))
+            } else if is_auth_or_consent_wall {
+                (false, format!("auth_or_consent_wall(status={status})"))
             } else if status == 200 && has_eligibility_marker {
                 (true, "ok(status=200,eligible)".to_string())
             } else if status == 200 {
@@ -2213,39 +2323,119 @@ async fn run_builtin_ai_semantic_unlock_probe(
         "builtin_unlock_gemini" => {
             let app_fut = async {
                 let started = Instant::now();
-                match client
-                    .get(GEMINI_APP_URL)
-                    .header(reqwest::header::USER_AGENT, PROBE_BROWSER_UA)
-                    .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-                    .timeout(timeout)
-                    .send()
-                    .await
-                {
-                    Ok(resp) => {
-                        let status = resp.status().as_u16();
-                        let elapsed_ms = round2(started.elapsed().as_secs_f64() * 1000.0);
-                        let final_url = resp.url().to_string();
-                        let bytes = drain_capped_body(resp, 192 * 1024).await.unwrap_or_default();
-                        let body = String::from_utf8_lossy(&bytes).into_owned();
-                        (Some(status), Some(final_url), Some(body), Some(elapsed_ms))
+                let mut current_url = GEMINI_APP_URL.to_string();
+                let mut final_res: (Option<u16>, Option<String>, Option<String>, Option<f64>) =
+                    (None, None, None, None);
+
+                // Explicit up-to-3-hop manual redirect walk under a single shared timeout budget
+                // so both `Policy::none()` and auto-redirecting clients capture `/sorry/`,
+                // `google.com.hk`, `available_regions`, or `/faq` immediately without false-killing
+                // benign 302 locale redirects or exceeding the overall timeout budget.
+                for hop in 0..=3 {
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if remaining < Duration::from_millis(250) {
+                        final_res = (None, None, Some("timeout".to_string()), None);
+                        break;
                     }
-                    Err(err) => {
-                        let tag = if err.is_timeout() {
-                            "timeout"
-                        } else if err.is_connect() {
-                            "connect"
-                        } else if err.is_redirect() {
-                            "redirect"
-                        } else if err.is_decode() {
-                            "decode"
-                        } else if err.is_body() {
-                            "body"
-                        } else {
-                            "http"
-                        };
-                        (None, None, Some(tag.to_string()), None)
+                    match client
+                        .get(&current_url)
+                        .header(reqwest::header::USER_AGENT, PROBE_BROWSER_UA)
+                        .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                        .header(COOKIE, "SOCS=CAI")
+                        .timeout(remaining)
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => {
+                            let status = resp.status().as_u16();
+                            let elapsed_ms = round2(started.elapsed().as_secs_f64() * 1000.0);
+                            let loc_header = resp
+                                .headers()
+                                .get(LOCATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToString::to_string);
+                            let final_url = resp.url().to_string();
+
+                            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                                let _ = drain_capped_body(resp, 4 * 1024).await;
+                                if let Some(ref loc_str) = loc_header {
+                                    let loc_lower = loc_str.to_ascii_lowercase();
+                                    let loc_restricted = is_ai_studio_restricted_location(loc_str)
+                                        || is_google_sorry_or_cn_location(loc_str)
+                                        || loc_lower.contains("/faq");
+                                    let loc_auth_wall = !loc_restricted
+                                        && (loc_lower.contains("://accounts.google.com")
+                                            || loc_lower.contains("://consent.google.com")
+                                            || loc_lower.contains("/servicelogin"));
+                                    if loc_restricted || loc_auth_wall || hop == 3 {
+                                        final_res = (
+                                            Some(status),
+                                            Some(loc_str.clone()),
+                                            None,
+                                            Some(elapsed_ms),
+                                        );
+                                        break;
+                                    }
+                                    let joined = Url::parse(&current_url)
+                                        .ok()
+                                        .and_then(|base| base.join(loc_str.trim()).ok())
+                                        .map(|u| u.to_string());
+                                    let next_url = joined.unwrap_or_else(|| loc_str.clone());
+                                    if next_url.starts_with("http://")
+                                        || next_url.starts_with("https://")
+                                    {
+                                        current_url = next_url;
+                                        continue;
+                                    }
+                                }
+                                final_res = (
+                                    Some(status),
+                                    loc_header.or(Some(final_url)),
+                                    None,
+                                    Some(elapsed_ms),
+                                );
+                                break;
+                            }
+
+                            let effective_url = loc_header
+                                .filter(|loc| {
+                                    is_ai_studio_restricted_location(loc)
+                                        || is_google_sorry_or_cn_location(loc)
+                                        || loc.to_ascii_lowercase().contains("/faq")
+                                })
+                                .unwrap_or(final_url);
+                            let bytes = drain_capped_body(resp, 192 * 1024)
+                                .await
+                                .unwrap_or_default();
+                            let body = String::from_utf8_lossy(&bytes).into_owned();
+                            final_res = (
+                                Some(status),
+                                Some(effective_url),
+                                Some(body),
+                                Some(elapsed_ms),
+                            );
+                            break;
+                        }
+                        Err(err) => {
+                            let tag = if err.is_timeout() {
+                                "timeout"
+                            } else if err.is_connect() {
+                                "connect"
+                            } else if err.is_redirect() {
+                                "redirect"
+                            } else if err.is_decode() {
+                                "decode"
+                            } else if err.is_body() {
+                                "body"
+                            } else {
+                                "http"
+                            };
+                            final_res = (None, None, Some(tag.to_string()), None);
+                            break;
+                        }
                     }
                 }
+                final_res
             };
             let cloudcode_fut = async {
                 match client
@@ -4433,6 +4623,168 @@ mod tests {
             unique.len() >= 240,
             "upload payload should cover nearly all byte values, got {}",
             unique.len()
+        );
+    }
+
+    #[test]
+    fn v028_google_hk_redirect_and_gemini_sorry_are_strictly_caught() {
+        let hk_redirect = "https://www.google.com.hk/url?sa=p&hl=zh-CN&pref=hkredirect&pval=yes&q=https://www.google.com.hk/";
+        assert!(is_google_cn_or_hk_redirect_location(hk_redirect));
+        assert!(is_google_sorry_or_cn_location(hk_redirect));
+        assert!(is_google_cn_or_hk_redirect_location("/url?sa=p&pref=hkredirect"));
+        assert!(!is_google_cn_or_hk_redirect_location("https://www.google.com/"));
+        assert!(!is_google_cn_or_hk_redirect_location("https://www.google.co.jp/"));
+        assert!(!is_google_cn_or_hk_redirect_location("https://www.google.com.tw/"));
+
+        let assessed = evaluate_google_cleanliness(&GoogleCleanSignals {
+            google_status: Some(302),
+            google_redirect_location: Some(hk_redirect.to_string()),
+            yt_gl: Some("TW".to_string()),
+            cf_loc: Some("TW".to_string()),
+            ..Default::default()
+        });
+        assert!(!assessed.google_clean, "hkredirect MUST mark google_clean=false");
+        assert!(
+            assessed
+                .reasons
+                .iter()
+                .any(|r| r.starts_with("google_redirect_to_hk_or_cn:")),
+            "expected google_redirect_to_hk_or_cn reason, got {:?}",
+            assessed.reasons
+        );
+
+        let (gem_ok, gem_detail) = evaluate_gemini_antigravity_semantic_unlock(
+            Some(302),
+            Some("https://www.google.com/sorry/index?continue=https://gemini.google.com/app"),
+            None,
+            Some(401),
+            Some(r#"{"error":{"status":"UNAUTHENTICATED"}}"#),
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &IpPuritySignals {
+                country_code: Some("TW".to_string()),
+                ip_clean: Some(true),
+                ip_risk_level: "clean".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(!gem_ok, "302 -> /sorry/index MUST fail Gemini unlock");
+        assert!(
+            gem_detail.contains("app=blocked(status=302,url=true,body=false)"),
+            "expected explicit blocked reason for /sorry/, got {gem_detail}"
+        );
+
+        // Percent-encoded hkredirect / google.com.hk variant
+        assert!(is_google_cn_or_hk_redirect_location(
+            "https://www.google.com/url?pref%3Dhkredirect&q=https%3A%2F%2Fwww.google.com.hk%2F"
+        ));
+
+        // Claude HTTP 400 with "User location is not supported" MUST fail geo block (never false-green)
+        let (claude_ok, claude_detail) = evaluate_claude_code_semantic_unlock(
+            Some("TW"),
+            Some(400),
+            Some(r#"{"type":"error","error":{"type":"invalid_request_error","message":"User location is not supported"}}"#),
+            Some(401),
+            Some(r#"{"type":"error","error":{"type":"authentication_error"}}"#),
+            &IpPuritySignals::default(),
+        );
+        assert!(!claude_ok, "Claude 400 location-unsupported MUST fail: {claude_detail}");
+        assert!(
+            claude_detail.contains("blocked(status=400,geo=true)"),
+            "expected geo=true block for Claude 400, got {claude_detail}"
+        );
+
+        // Gemini auth/consent redirect produces auth_or_consent_wall (not hard geo block)
+        let (wall_ok, wall_detail) = evaluate_gemini_antigravity_semantic_unlock(
+            Some(302),
+            Some("https://accounts.google.com/ServiceLogin?continue=https://gemini.google.com/app"),
+            None,
+            Some(401),
+            Some(r#"{"error":{"status":"UNAUTHENTICATED"}}"#),
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &IpPuritySignals::default(),
+        );
+        assert!(!wall_ok);
+        assert!(
+            wall_detail.contains("auth_or_consent_wall(status=302)"),
+            "expected auth_or_consent_wall, got {wall_detail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v028_local_mock_http_google_multi_hop_hkredirect_caught() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = match path {
+                    "/generate_204" => {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    "/home" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        addr.port()
+                    ),
+                    "/hop2" => {
+                        "HTTP/1.1 302 Found\r\nLocation: https://www.google.com.hk/url?sa=p&pref=hkredirect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    _ => {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            .to_string()
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .expect("client");
+        let endpoints = GoogleCnEndpoints {
+            google_url: format!("http://127.0.0.1:{}/generate_204", addr.port()),
+            google_home_url: Some(format!("http://127.0.0.1:{}/home", addr.port())),
+            youtube_url: None,
+            ai_studio_url: None,
+            cf_trace_url: None,
+        };
+        let (signals, _) =
+            collect_google_clean_signals(&client, &endpoints, Duration::from_secs(3)).await;
+        let assessed = evaluate_google_cleanliness(&signals);
+        server.abort();
+
+        assert!(
+            !assessed.google_clean,
+            "multi-hop redirect to google.com.hk?pref=hkredirect MUST be caught, signals={signals:?}"
+        );
+        assert!(
+            assessed
+                .reasons
+                .iter()
+                .any(|r| r.starts_with("google_redirect_to_hk_or_cn:")),
+            "expected google_redirect_to_hk_or_cn, got {:?}",
+            assessed.reasons
         );
     }
 }

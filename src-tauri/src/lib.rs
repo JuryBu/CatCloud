@@ -1,3 +1,4 @@
+mod account_guard;
 pub mod app_log;
 pub mod commands;
 pub mod lan_sync;
@@ -607,9 +608,12 @@ pub fn run_with_paths(paths: AppPaths) {
             commands::uninstall_tun_service,
             commands::dismiss_app_error,
             commands::switch_next_best_node,
+            commands::switch_to_clean_node,
             commands::select_group_node,
             commands::set_active_group,
             commands::select_single_node,
+            account_guard::get_account_guard_status,
+            account_guard::run_account_guard_now,
             commands::toggle_capsule_window,
             commands::show_main_window,
             commands::enter_windowless_mode,
@@ -845,6 +849,8 @@ pub fn run_with_paths(paths: AppPaths) {
             telemetry_loop::spawn_proxy_guard(&handle);
             // Spawn background multi-group health watchdog driving automatic failover for StickyBest/ConditionalPool.
             watchdog::spawn_group_strategy_watchdog(&handle);
+            // Spawn background runtime AI account-protection guard (12s cold-start silent window).
+            account_guard::spawn_account_guard(&handle);
             // Spawn background auto-update checker & portable staging loop (45s cold-start silence).
             spawn_auto_update_loop(&handle);
             // Asynchronously classify any unclassified node entry IPs after cold startup
@@ -1212,7 +1218,7 @@ pub fn run_with_paths(paths: AppPaths) {
                                 "auto-start core skipped: system_proxy and effective tun are both disabled"
                             );
                             if !enable_global_preaccel_flag
-                                && cfg.preaccel.wants_standalone_windivert()
+                                && commands::can_auto_start_standalone_windivert(&cfg)
                                 && !st.global_preaccel.status().running
                             {
                                 match commands::toggle_global_preaccel_internal(

@@ -302,6 +302,91 @@ export function formatProbeFailureCategory(
   return FAILURE_LABELS[category][lang] ?? FAILURE_LABELS[category]["zh-CN"];
 }
 
+export const DEFAULT_ACCOUNT_GUARD_SERVICES = [
+  "google_clean",
+  "gemini",
+  "claude",
+  "chatgpt",
+] as const;
+
+const ACCOUNT_GUARD_SERVICE_PROBE_IDS: Record<string, string> = {
+  google_clean: "builtin_google_cn",
+  gemini: "builtin_unlock_gemini",
+  claude: "builtin_unlock_claude",
+  chatgpt: "builtin_unlock_chatgpt",
+  windsurf: "builtin_unlock_windsurf",
+};
+
+/**
+ * Resolve the oldest (`min`) verified L1 timestamp across every required account-protection
+ * service in `snap.per_probe_tested_at`. Returns `null` if any required service has never been
+ * probed, strictly ignoring top-level `snap.tested_at` (which L0 latency checks overwrite).
+ */
+export function resolveL1AccountGuardTestedAtMs(
+  snap?: ProbeSnapshot | null,
+  services: readonly string[] = DEFAULT_ACCOUNT_GUARD_SERVICES
+): number | null {
+  const map = snap?.per_probe_tested_at;
+  if (!map || services.length === 0) return null;
+  let oldest: number | null = null;
+  for (const rawSvc of services) {
+    const key = rawSvc.trim().toLowerCase();
+    const probeId = ACCOUNT_GUARD_SERVICE_PROBE_IDS[key] ?? key;
+    const ts = parseTimestampMs(map[probeId]);
+    if (ts === null) return null;
+    if (oldest === null || ts < oldest) {
+      oldest = ts;
+    }
+  }
+  return oldest;
+}
+
+/**
+ * Resolve the oldest (`min`) timestamp among ALL L1 account-protection probes that actually
+ * exist in `snap.per_probe_tested_at` (ignoring top-level `snap.tested_at` which L0 latency
+ * refreshes overwrite). Unlike `resolveL1AccountGuardTestedAtMs`, a missing sibling service
+ * (e.g. a legacy snapshot that probed Google + Gemini 2 days ago without Claude) will NEVER
+ * return `null` and hide the "stale record" UI badge.
+ */
+export function resolveDisplayedL1OldestTestedAtMs(
+  snap?: ProbeSnapshot | null,
+  services: readonly string[] = DEFAULT_ACCOUNT_GUARD_SERVICES
+): number | null {
+  const map = snap?.per_probe_tested_at;
+  if (!map) return null;
+  const candidateProbeIds = new Set<string>();
+  for (const rawSvc of services) {
+    const key = rawSvc.trim().toLowerCase();
+    candidateProbeIds.add(ACCOUNT_GUARD_SERVICE_PROBE_IDS[key] ?? key);
+  }
+  for (const defaultId of Object.values(ACCOUNT_GUARD_SERVICE_PROBE_IDS)) {
+    candidateProbeIds.add(defaultId);
+  }
+  let oldest: number | null = null;
+  for (const probeId of candidateProbeIds) {
+    const ts = parseTimestampMs(map[probeId]);
+    if (ts !== null && (oldest === null || ts < oldest)) {
+      oldest = ts;
+    }
+  }
+  return oldest;
+}
+
+/**
+ * Return `true` when `tsMs` is present and older than `thresholdHours` hours relative to `nowMs`.
+ */
+export function isProbeSnapshotStale(
+  tsMs: number | null | undefined,
+  nowMs: number = Date.now(),
+  thresholdHours = 6
+): boolean {
+  if (typeof tsMs !== "number" || !Number.isFinite(tsMs) || tsMs <= 0) {
+    return false;
+  }
+  const thresholdMs = Math.max(1, thresholdHours) * 3600 * 1000;
+  return nowMs - tsMs >= thresholdMs;
+}
+
 /**
  * Summarize a sanitized, human-readable failure reason from probe details, error strings, or
  * runtime health hints.

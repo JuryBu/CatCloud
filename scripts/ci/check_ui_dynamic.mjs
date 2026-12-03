@@ -799,6 +799,138 @@ async function main() {
       );
     }
 
+    // 13) v0.2.8 Runtime AI Account Guard: Home shield bar (protected + Verify button),
+    //     risk-alert mode (`?preview_account_guard=risk`) + 1-click switch to clean node,
+    //     jump to Settings -> System Account Guard card toggle roundtrip, and dual-viewport 0-overflow.
+    await navigateAndWait(cdp, `${baseUrl}/`, '[data-testid="home-account-guard-bar"]');
+    const v028GuardProtected = await cdp.evalJson(`(async () => {
+      const bar = document.querySelector('[data-testid="home-account-guard-bar"]');
+      const verifyBtn = document.querySelector('[data-testid="home-account-guard-verify-btn"]');
+      if (verifyBtn) {
+        verifyBtn.click();
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      const afterState = document.querySelector('[data-testid="home-account-guard-bar"]')?.getAttribute("data-guard-state") ?? "";
+      const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return {
+        ok: Boolean(bar && verifyBtn && afterState === "protected" && !overflow),
+        afterState,
+        overflow,
+      };
+    })()`);
+
+    await navigateAndWait(
+      cdp,
+      `${baseUrl}/?preview_account_guard=risk`,
+      '[data-testid="home-account-guard-switch-clean-btn"]'
+    );
+    const v028GuardRisk = await cdp.evalJson(`(async () => {
+      const bar = document.querySelector('[data-testid="home-account-guard-bar"]');
+      const beforeState = bar?.getAttribute("data-guard-state") ?? "";
+      const switchBtn = document.querySelector('[data-testid="home-account-guard-switch-clean-btn"]');
+      let switchedOk = false;
+      if (switchBtn) {
+        switchBtn.click();
+        await new Promise((r) => setTimeout(r, 300));
+        const afterState = document.querySelector('[data-testid="home-account-guard-bar"]')?.getAttribute("data-guard-state") ?? "";
+        switchedOk = afterState === "switched";
+      }
+      const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return {
+        ok: Boolean(bar && beforeState === "risk_alert" && switchBtn && switchedOk && !overflow),
+        beforeState,
+        switchedOk,
+        overflow,
+      };
+    })()`);
+
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 920,
+      height: 620,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    const v028GuardHomeNarrow = await cdp.evalJson(`({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    })`);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200,
+      height: 780,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    // Click the Account Guard title button on Home to jump directly to Settings -> System tab
+    const v028SettingsGuard = await cdp.evalJson(`(async () => {
+      const jumpBtn = document.querySelector('[data-testid="home-account-guard-bar"] button');
+      if (!jumpBtn) return { ok: false, reason: "jumpBtn not found" };
+      jumpBtn.click();
+      let card = null;
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        card = document.querySelector('[data-testid="settings-account-guard-card"]');
+        if (card) break;
+      }
+      const toggle = card?.querySelector('[data-testid="settings-account-guard-enabled"] button[role="switch"]');
+      let toggleRoundtripOk = false;
+      let before = null;
+      let mid = null;
+      let after = null;
+      if (toggle) {
+        before = toggle.getAttribute("aria-checked");
+        toggle.click();
+        await new Promise((r) => setTimeout(r, 350));
+        mid = card?.querySelector('[data-testid="settings-account-guard-enabled"] button[role="switch"]')?.getAttribute("aria-checked") ?? null;
+        card?.querySelector('[data-testid="settings-account-guard-enabled"] button[role="switch"]')?.click();
+        await new Promise((r) => setTimeout(r, 350));
+        after = card?.querySelector('[data-testid="settings-account-guard-enabled"] button[role="switch"]')?.getAttribute("aria-checked") ?? null;
+        toggleRoundtripOk = before === "true" && mid === "false" && after === "true";
+      }
+      const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return {
+        ok: Boolean(card && toggle && toggleRoundtripOk && !overflow),
+        hasCard: Boolean(card),
+        hasToggle: Boolean(toggle),
+        before,
+        mid,
+        after,
+        toggleRoundtripOk,
+        overflow,
+      };
+    })()`);
+
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 920,
+      height: 620,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    const v028SettingsNarrow = await cdp.evalJson(`({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    })`);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200,
+      height: 780,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    if (
+      !v028GuardProtected.ok ||
+      !v028GuardRisk.ok ||
+      !v028SettingsGuard.ok ||
+      v028GuardHomeNarrow.scrollWidth > v028GuardHomeNarrow.innerWidth + 1 ||
+      v028SettingsNarrow.scrollWidth > v028SettingsNarrow.innerWidth + 1
+    ) {
+      failures.push(
+        `v0.2.8 runtime account guard UI check failed: ${JSON.stringify({ v028GuardProtected, v028GuardRisk, v028GuardHomeNarrow, v028SettingsGuard, v028SettingsNarrow })}`
+      );
+    }
+
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
     if (failures.length > 0) {
       console.error(`DYNAMIC UI CHECK FAILED (${failures.length} issue(s)) in ${elapsedSec}s:`);
@@ -806,7 +938,7 @@ async function main() {
       process.exitCode = 1;
     } else {
       console.log(
-        `DYNAMIC UI CHECK PASSED (12/12 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail, smart-443 preaccel badges & override toggle, v0.2.7 sysproxy CN warning + non-443 domestic badge + WinDivert exclusion UI) in ${elapsedSec}s`
+        `DYNAMIC UI CHECK PASSED (13/13 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail, smart-443 preaccel badges & override toggle, v0.2.7 sysproxy CN warning + non-443 domestic badge + WinDivert exclusion UI, v0.2.8 runtime AI account guard shield & risk failover + settings toggle) in ${elapsedSec}s`
       );
     }
   } finally {

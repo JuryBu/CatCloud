@@ -1026,7 +1026,7 @@ pub(in crate::commands) fn resolve_preaccel_effective_carrier(
 }
 
 
-pub(in crate::commands) fn has_existing_enabled_active_relay(
+pub(crate) fn has_existing_enabled_active_relay(
     active_relay_id: Option<&str>,
     enabled_relays: &[PreAccelRelay],
 ) -> bool {
@@ -1040,7 +1040,7 @@ pub(in crate::commands) fn has_existing_enabled_active_relay(
 /// Align multi-cloud load-balance activation with `preaccel::generator::build_preaccel_proxy_groups`:
 /// requires `distinct_host_count >= 2` and either explicit `LoadBalance` or `Auto` with no existing
 /// enabled pinned `active_relay_id` (a dangling/deleted/disabled `active_relay_id` does not block LB).
-pub(in crate::commands) fn is_preaccel_pool_lb_effective(
+pub(crate) fn is_preaccel_pool_lb_effective(
     strategy: PreAccelDispatchStrategy,
     active_relay_id: Option<&str>,
     enabled_relays: &[PreAccelRelay],

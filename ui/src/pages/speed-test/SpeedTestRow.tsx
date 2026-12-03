@@ -32,6 +32,17 @@ export interface ProbeTimestampIdSets {
   speedIds: ReadonlySet<string>;
 }
 
+const NON_LATENCY_BUILTIN_PROBE_IDS = new Set([
+  "builtin_google_cn",
+  "builtin_upload",
+  "builtin_download",
+  "builtin_keepalive_60s",
+]);
+
+function isNonLatencyProbeId(pid: string): boolean {
+  return NON_LATENCY_BUILTIN_PROBE_IDS.has(pid) || pid.startsWith("builtin_unlock_");
+}
+
 function resolveProbeTimestamps(
   snap: ProbeSnapshot | undefined,
   idSets: ProbeTimestampIdSets
@@ -62,7 +73,8 @@ function resolveProbeTimestamps(
       if (!ts) continue;
       const isLat =
         idSets.latencyIds.has(pid) ||
-        Object.prototype.hasOwnProperty.call(snap.per_probe_ping_ms ?? {}, pid);
+        (!isNonLatencyProbeId(pid) &&
+          Object.prototype.hasOwnProperty.call(snap.per_probe_ping_ms ?? {}, pid));
       const isSpeed =
         idSets.speedIds.has(pid) ||
         Object.prototype.hasOwnProperty.call(snap.per_probe_up_mbps ?? {}, pid) ||
@@ -72,10 +84,12 @@ function resolveProbeTimestamps(
     }
     const latencyAt = pickNewestIso(latencyCandidates);
     const speedAt = pickNewestIso(speedCandidates);
+    const hasOnlyNonLatencyProbes = Object.keys(map).every((pid) => isNonLatencyProbeId(pid));
     return {
       latencyAt,
       speedAt,
-      fallbackAt: !latencyAt && !speedAt ? (snap.tested_at ?? null) : null,
+      fallbackAt:
+        !latencyAt && !speedAt && !hasOnlyNonLatencyProbes ? (snap.tested_at ?? null) : null,
     };
   }
   return {

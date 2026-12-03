@@ -102,6 +102,7 @@ import type {
   ImportBackupResult,
   UwpLoopbackResult,
   HotSwapCoreResult,
+  AccountGuardStatusDto,
 } from "./types";
 
 export type * from "./types";
@@ -1430,6 +1431,37 @@ export const catcloudApi = {
       return subscribeTauriEmptyEvent("catcloud://nodes-updated", handler);
     }
     return subscribePreviewMock((mod) => mod.previewApi.subscribeNodesUpdated(handler));
+  },
+
+  async getAccountGuardStatus(): Promise<AccountGuardStatusDto> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<AccountGuardStatusDto>("get_account_guard_status");
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.getAccountGuardStatus();
+  },
+
+  async runAccountGuardNow(): Promise<AccountGuardStatusDto> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<AccountGuardStatusDto>("run_account_guard_now");
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.runAccountGuardNow();
+  },
+
+  async switchToCleanNode(): Promise<SwitchResult> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<SwitchResult>("switch_to_clean_node");
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.switchToCleanNode();
+  },
+
+  subscribeAccountGuard(handler: (status: AccountGuardStatusDto) => void): () => void {
+    if (isTauriEnv()) {
+      return subscribeTauriEvent<AccountGuardStatusDto>("catcloud://account-guard", handler);
+    }
+    return subscribePreviewMock((mod) => mod.previewApi.subscribeAccountGuard(handler));
   },
 
   subscribeNavigate(handler: (nav: string) => void): () => void {

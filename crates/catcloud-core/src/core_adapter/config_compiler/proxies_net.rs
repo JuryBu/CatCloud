@@ -998,6 +998,25 @@ pub fn pick_safe_tun_inet4_address(fake_ip_range: &str) -> &'static str {
     TUN_INET4_ADDRESS_CANDIDATES[0]
 }
 
+/// Derive the physical IPv4 `/30` Wintun/TUN adapter address exactly the way Mihomo v1.19.34 does
+/// (`netip.PrefixFrom(dns.FakeIPRange.Addr(), 30)` — `RawTun.Inet4Address` is commented out upstream):
+/// e.g. `"198.19.0.1/16"` -> `"198.19.0.1/30"`. Falls back to `"198.19.0.1/30"` for blank or non-IPv4 input.
+pub fn derive_tun_inet4_from_fake_ip_range(fake_ip_range: &str) -> String {
+    let trimmed = fake_ip_range.trim();
+    if let Some((IpAddr::V4(v4), _prefix)) = parse_cidr_range(trimmed) {
+        let octets = v4.octets();
+        // When a user enters a network address ending in `.0` (e.g. `198.19.0.0/16`), normalize host
+        // octet to `.1` so the derived `/30` address is a valid host interface address.
+        let host_ip = if octets[3] == 0 {
+            std::net::Ipv4Addr::new(octets[0], octets[1], octets[2], 1)
+        } else {
+            v4
+        };
+        return format!("{host_ip}/30");
+    }
+    "198.19.0.1/30".to_string()
+}
+
 /// Collect deduplicated public literal IP CIDRs (`/32` for IPv4, `/128` for IPv6) from enabled
 /// domestic pre-acceleration relays so host traffic to those relay servers (including co-hosted
 /// services or SSH) bypasses Wintun directly over the physical NIC (MTU 1500, zero TUN copy).
@@ -1146,38 +1165,23 @@ pub fn resolve_effective_tun_device_and_inet4(
     push_name("CatCloud");
 
     let mut effective_fake_ip = cfg.dns.fake_ip_range.clone();
-    let mut explicit_inet4: Option<String> = None;
 
-    let mut inspect_yaml_doc = |doc: &Value, prefer_inet4: bool| {
-        if let Some(dns_map) = doc.get("dns").and_then(Value::as_mapping) {
-            if let Some(v4) = dns_map
-                .get("fake-ip-range")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                effective_fake_ip = v4.to_string();
+    let mut inspect_yaml_doc = |doc: &Value, apply_fake_ip: bool| {
+        if apply_fake_ip {
+            if let Some(dns_map) = doc.get("dns").and_then(Value::as_mapping) {
+                if let Some(v4) = dns_map
+                    .get("fake-ip-range")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    effective_fake_ip = v4.to_string();
+                }
             }
         }
         if let Some(tun_map) = doc.get("tun").and_then(Value::as_mapping) {
             if let Some(dev) = tun_map.get("device").and_then(Value::as_str) {
                 push_name(dev);
-            }
-            if prefer_inet4 {
-                if let Some(val) = tun_map.get("inet4-address") {
-                    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        explicit_inet4 = Some(s.to_string());
-                    } else if let Some(seq) = val.as_sequence() {
-                        if let Some(s) = seq
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::trim)
-                            .find(|s| !s.is_empty())
-                        {
-                            explicit_inet4 = Some(s.to_string());
-                        }
-                    }
-                }
             }
         }
     };
@@ -1188,34 +1192,43 @@ pub fn resolve_effective_tun_device_and_inet4(
             if let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(clean) {
                 let _ = doc.apply_merge();
                 // Inspect live runtime.yaml for custom `tun.device` without letting an old
-                // compiled `inet4-address` override the newly chosen config's target CIDR.
+                // compiled `fake-ip-range` override the newly chosen config's CIDR.
                 inspect_yaml_doc(&doc, false);
             }
         }
     }
 
-    if let Some(inline_yaml) = cfg
-        .rules_override
-        .inline_override_yaml
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let clean = inline_yaml.strip_prefix('\u{feff}').unwrap_or(inline_yaml);
-        if let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(clean) {
-            let _ = doc.apply_merge();
-            inspect_yaml_doc(&doc, true);
+    // Mirror compiler.rs override precedence strictly: only apply merge overrides when
+    // `override_mode` is `MergePatch | Both`, loading `override_merge_path` first and
+    // `inline_override_yaml` second so inline overrides take precedence.
+    let merge_overrides_active = matches!(
+        cfg.rules_override.override_mode,
+        crate::models::OverrideMode::MergePatch | crate::models::OverrideMode::Both
+    );
+    if merge_overrides_active {
+        if let Some(merge_path) = cfg
+            .rules_override
+            .override_merge_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(raw) = std::fs::read_to_string(merge_path) {
+                let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                if let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(clean) {
+                    let _ = doc.apply_merge();
+                    inspect_yaml_doc(&doc, true);
+                }
+            }
         }
-    }
-    if let Some(merge_path) = cfg
-        .rules_override
-        .override_merge_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Ok(raw) = std::fs::read_to_string(merge_path) {
-            let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        if let Some(inline_yaml) = cfg
+            .rules_override
+            .inline_override_yaml
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clean = inline_yaml.strip_prefix('\u{feff}').unwrap_or(inline_yaml);
             if let Ok(mut doc) = serde_yaml_ng::from_str::<Value>(clean) {
                 let _ = doc.apply_merge();
                 inspect_yaml_doc(&doc, true);
@@ -1223,8 +1236,9 @@ pub fn resolve_effective_tun_device_and_inet4(
         }
     }
 
-    let target_cidr = explicit_inet4
-        .unwrap_or_else(|| pick_safe_tun_inet4_address(&effective_fake_ip).to_string());
+    // Mihomo v1.19.34 derives the active IPv4 TUN address strictly from `dns.fake-ip-range`
+    // (`/30` prefix), ignoring top-level `tun.inet4-address`.
+    let target_cidr = derive_tun_inet4_from_fake_ip_range(&effective_fake_ip);
     (own_names, target_cidr)
 }
 
@@ -1245,10 +1259,10 @@ pub(super) fn build_tun_section_with_relays(
     if should_emit_tun_device_name(std::env::consts::OS, &tun.device_name) {
         insert_str(&mut map, "device", tun.device_name.trim());
     }
-    let safe_inet4 = pick_safe_tun_inet4_address(&cfg.dns.fake_ip_range);
+    let safe_inet4 = derive_tun_inet4_from_fake_ip_range(&cfg.dns.fake_ip_range);
     map.insert(
         str_val("inet4-address"),
-        string_seq(std::iter::once(safe_inet4)),
+        string_seq(std::iter::once(safe_inet4.as_str())),
     );
     insert_bool(&mut map, "auto-route", tun.auto_route);
     insert_bool(&mut map, "auto-detect-interface", tun.auto_detect_interface);

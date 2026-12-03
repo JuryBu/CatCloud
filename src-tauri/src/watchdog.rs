@@ -17,8 +17,11 @@ use catcloud_core::models::{
 use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
 use catcloud_core::strategy::health_pool::{
     NodeHealthPool, RuntimeDualHealth, WatchdogCandidateTrace, WatchdogCooldownNodeEntry,
-    WatchdogDecisionEvent, WatchdogGroupBackoffEntry, WatchdogStateSnapshot,
-    read_watchdog_state_snapshot, write_watchdog_state_snapshot,
+    WatchdogDecisionEvent, WatchdogGroupBackoffEntry,
+};
+#[cfg(test)]
+use catcloud_core::strategy::health_pool::{
+    WatchdogStateSnapshot, read_watchdog_state_snapshot, write_watchdog_state_snapshot,
 };
 use tauri::{Emitter, Manager};
 
@@ -616,6 +619,7 @@ fn build_watchdog_candidate_traces(
     active_node_id: &str,
     recently_switched_out: &HashSet<String>,
     probed_results: &[((String, String), DualProbeHealth)],
+    rejected_dirty_ids: Option<&HashSet<String>>,
     selected_node_id: Option<&str>,
 ) -> Vec<WatchdogCandidateTrace> {
     let member_ids = collect_enabled_group_member_ids(group, nodes);
@@ -667,6 +671,18 @@ fn build_watchdog_candidate_traces(
                 score,
                 latency_ms: health_pool.live_latency_ms(active_node_id),
                 reason: "触发切换的原当前节点".to_string(),
+            });
+            continue;
+        }
+
+        if rejected_dirty_ids.is_some_and(|set| set.contains(&mid)) {
+            traces.push(WatchdogCandidateTrace {
+                node_id: mid.clone(),
+                node_name,
+                status: "rejected_account_risk".to_string(),
+                score,
+                latency_ms: health_pool.live_latency_ms(&mid),
+                reason: "切入前 AI 保号验净检出送中/风控风险，已拦截并跳过该候选".to_string(),
             });
             continue;
         }
@@ -896,6 +912,7 @@ fn format_watchdog_decision_log_line(event: &WatchdogDecisionEvent) -> String {
     )
 }
 
+#[cfg(test)]
 fn record_watchdog_decision_event_and_persist(
     data_dir: &std::path::Path,
     state_snapshot: &mut WatchdogStateSnapshot,
@@ -1332,10 +1349,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
         let mut last_auto_switch_at: HashMap<String, Instant> = HashMap::new();
         let mut failed_group_backoff_until: HashMap<String, Instant> = HashMap::new();
         let mut last_checked_node: HashMap<String, String> = HashMap::new();
-        let mut recently_switched_out_until: HashMap<(String, String), Instant> = HashMap::new();
         let mut storm_strikes: HashMap<(String, String), VecDeque<Instant>> = HashMap::new();
         let mut last_ht_recovery_refresh_at: HashMap<String, Instant> = HashMap::new();
-        let mut watchdog_snapshot: Option<WatchdogStateSnapshot> = None;
 
         loop {
             let wake_notify = app_h
@@ -1545,9 +1560,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             });
             last_checked_node.retain(|gid, _| failover_groups.iter().any(|g| &g.id == gid));
             let retain_now = Instant::now();
-            recently_switched_out_until.retain(|(gid, _), until| {
-                retain_now < *until && failover_groups.iter().any(|g| &g.id == gid)
-            });
+            let valid_failover_gids: HashSet<String> =
+                failover_groups.iter().map(|g| g.id.clone()).collect();
+            st.retain_recently_switched_out(retain_now, &valid_failover_gids);
             storm_strikes.retain(|(gid, _), strikes| {
                 while let Some(&front) = strikes.front() {
                     if retain_now.saturating_duration_since(front) > WATCHDOG_STORM_STRIKE_WINDOW {
@@ -1793,14 +1808,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     };
 
                     if let Some(trigger) = failover_trigger {
-                        // Guard #2: combine `NodeHealthPool` exponential backoff with per-group
-                        // recently-switched-out anti-ping-pong cooldowns inside `cooldown_sec`.
+                        // Guard #2: combine `NodeHealthPool` exponential backoff with shared
+                        // per-group recently-switched-out anti-ping-pong cooldowns.
                         let rank_now = Instant::now();
-                        let switch_out_cooldowns: HashSet<String> = recently_switched_out_until
-                            .iter()
-                            .filter(|((gid, _), until)| gid == &group.id && rank_now < **until)
-                            .map(|((_, nid), _)| nid.clone())
-                            .collect();
+                        let switch_out_cooldowns =
+                            st.active_recently_switched_out_for_group(&group.id, rank_now);
                         let health_pool_snap = st.snapshot_node_health_pool();
 
                         // Re-read latest group, nodes, and probe snapshots under a brief sync lock
@@ -1858,12 +1870,6 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             if candidates.is_empty() {
                                 let gid = latest_group.id.clone();
                                 let gname = latest_group.name.clone();
-                                let compiled_group_name = if gname.trim().is_empty() {
-                                    catcloud_core::core_adapter::config_compiler::DEFAULT_FALLBACK_GROUP_NAME
-                                        .to_string()
-                                } else {
-                                    gname.trim().to_string()
-                                };
                                 let any_restricted = latest_nodes.iter().any(|n| {
                                     n.enabled
                                         && n.id != active_node.id
@@ -1887,98 +1893,85 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     {
                                         consecutive_fail_counts.remove(&gid);
                                         consecutive_degraded_counts.remove(&gid);
-                                        if let Ok(db) = st.storage.lock() {
-                                            if let Ok(mut persisted_groups) = db.list_multi_groups() {
-                                                if let Some(g) =
-                                                    persisted_groups.iter_mut().find(|g| g.id == gid)
-                                                {
-                                                    g.state =
-                                                        catcloud_core::models::MultiGroupState::CircuitOpen;
-                                                    g.active_node_id = None;
-                                                    let _ = db.upsert_multi_group(g);
-                                                }
+                                        let expected_active = latest_group.active_node_id.as_deref();
+                                        match commands::circuit_break_group_to_reject_internal(
+                                            &app_h,
+                                            &st,
+                                            &gid,
+                                            Some(expected_active),
+                                        )
+                                        .await
+                                        {
+                                            Ok(_) => {
+                                                let current_probe_summary =
+                                                    format_dual_probe_summary(health);
+                                                let trigger_reason_text =
+                                                    format_trigger_reason(trigger);
+                                                let decision_event = WatchdogDecisionEvent {
+                                                    timestamp: now_utc.to_rfc3339(),
+                                                    group_id: gid.clone(),
+                                                    group_name: gname.clone(),
+                                                    trigger_reason: format!(
+                                                        "{trigger_reason_text}（其余备用节点均未通过 AI/Google 纯净度要求，严格熔断切至 REJECT）"
+                                                    ),
+                                                    action: "circuit_break_reject".to_string(),
+                                                    from_node_id: Some(active_node.id.clone()),
+                                                    from_node_name: Some(active_node.name.clone()),
+                                                    to_node_id: Some("REJECT".to_string()),
+                                                    to_node_name: Some("REJECT".to_string()),
+                                                    current_probe_summary,
+                                                    candidates: Vec::new(),
+                                                    next_recheck_at: None,
+                                                    keep_existing_connections: false,
+                                                };
+                                                let updated_pool = st.snapshot_node_health_pool();
+                                                let active_backoffs =
+                                                    build_watchdog_backoff_entries(
+                                                        &failed_group_backoff_until,
+                                                        &groups,
+                                                        &consecutive_fail_counts,
+                                                        now_inst,
+                                                        now_utc,
+                                                    );
+                                                let cooldown_entries =
+                                                    build_watchdog_cooldown_entries(
+                                                        &updated_pool,
+                                                        &latest_nodes,
+                                                        now_inst,
+                                                    );
+                                                let _ = st.record_watchdog_decision_event(
+                                                    decision_event,
+                                                    Some(active_backoffs),
+                                                    Some(cooldown_entries),
+                                                );
+                                                should_emit_runtime = true;
+                                                st.log_app_event(
+                                                    "warning",
+                                                    "自动切优",
+                                                    &format!(
+                                                        "分组「{gname}」其余备用节点均未通过 AI/Google 纯净度要求，已按严格熔断策略持久化熔断状态并切换为 REJECT 保护账号纯净度（绝不回退直连）"
+                                                    ),
+                                                );
+                                            }
+                                            Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                                                st.log_app_event(
+                                                    "info",
+                                                    "自动切优",
+                                                    &format!(
+                                                        "分组「{gname}」在严格熔断前已被手动切换节点，放弃覆盖"
+                                                    ),
+                                                );
+                                            }
+                                            Err(err) => {
+                                                st.log_app_event("error", "自动切优", &err);
                                             }
                                         }
-                                        if let Err(err) = st
-                                            .adapter
-                                            .select_group_proxy(&compiled_group_name, "REJECT")
-                                            .await
-                                        {
-                                            st.log_app_event(
-                                                "error",
-                                                "自动切优",
-                                                &format!(
-                                                    "分组「{gname}」严格熔断切换为 REJECT 失败：{err}"
-                                                ),
-                                            );
-                                        }
-                                        let _ = st
-                                            .adapter
-                                            .close_connections_for_group_or_node(
-                                                Some(&compiled_group_name),
-                                                None,
-                                            )
-                                            .await;
-                                        let current_probe_summary =
-                                            format_dual_probe_summary(health);
-                                        let trigger_reason_text = format_trigger_reason(trigger);
-                                        let decision_event = WatchdogDecisionEvent {
-                                            timestamp: now_utc.to_rfc3339(),
-                                            group_id: gid.clone(),
-                                            group_name: gname.clone(),
-                                            trigger_reason: format!(
-                                                "{trigger_reason_text}（其余备用节点均已测出 Google/Gemini 受限，严格熔断切至 REJECT）"
-                                            ),
-                                            action: "circuit_break_reject".to_string(),
-                                            from_node_id: Some(active_node.id.clone()),
-                                            from_node_name: Some(active_node.name.clone()),
-                                            to_node_id: Some("REJECT".to_string()),
-                                            to_node_name: Some("REJECT".to_string()),
-                                            current_probe_summary,
-                                            candidates: Vec::new(),
-                                            next_recheck_at: None,
-                                            keep_existing_connections: false,
-                                        };
-                                        let snap_mut = watchdog_snapshot.get_or_insert_with(|| {
-                                            read_watchdog_state_snapshot(&st.paths.root_data_dir)
-                                                .unwrap_or_default()
-                                        });
-                                        let updated_pool = st.snapshot_node_health_pool();
-                                        let active_backoffs = build_watchdog_backoff_entries(
-                                            &failed_group_backoff_until,
-                                            &groups,
-                                            &consecutive_fail_counts,
-                                            now_inst,
-                                            now_utc,
-                                        );
-                                        let cooldown_entries = build_watchdog_cooldown_entries(
-                                            &updated_pool,
-                                            &latest_nodes,
-                                            now_inst,
-                                        );
-                                        let _ = record_watchdog_decision_event_and_persist(
-                                            &st.paths.root_data_dir,
-                                            snap_mut,
-                                            decision_event,
-                                            active_backoffs,
-                                            cooldown_entries,
-                                        );
-                                        commands::emit_groups_updated(&app_h);
-                                        commands::refresh_tray(&app_h, &st);
-                                        should_emit_runtime = true;
-                                        st.log_app_event(
-                                            "warning",
-                                            "自动切优",
-                                            &format!(
-                                                "分组「{gname}」其余备用节点均已测出 Google/Gemini 受限，已按严格熔断策略持久化熔断状态并切换为 REJECT 保护账号纯净度（绝不回退直连）"
-                                            ),
-                                        );
                                     } else {
                                         st.log_app_event(
                                             "warning",
                                             "自动切优",
                                             &format!(
-                                                "分组「{gname}」其余备用节点均已测出 Google/Gemini 受限，拒绝捞回受限节点并保持现网等待恢复"
+                                                "分组「{gname}」其余备用节点均未通过 AI/Google 纯净度要求，拒绝捞回受限节点并保持现网等待恢复"
                                             ),
                                         );
                                     }
@@ -1991,10 +1984,16 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             let trigger_reason_text = format_trigger_reason(trigger);
 
                             // Guard #3: sequentially dual-probe top 4 candidates outside sync locks
-                            // with retry-before-penalize (`timeout=3500ms`).
+                            // with retry-before-penalize (`timeout=3500ms`), and run bounded
+                            // pre-switch cleanliness verification (`<= 6s` total budget, max 2 live
+                            // probes) so dirty/hijacked backups are skipped BEFORE switching.
                             let probed_total = candidates.len();
                             let mut probed_results: Vec<((String, String), DualProbeHealth)> =
                                 Vec::with_capacity(probed_total);
+                            let pre_verify_total_budget = Duration::from_secs(6);
+                            let mut pre_verify_elapsed = Duration::ZERO;
+                            let mut pre_verify_live_probes: usize = 0;
+                            let mut rejected_dirty_backup_ids: HashSet<String> = HashSet::new();
                             for (cand_id, cand_name, cand_compiled) in candidates {
                                 if st.shutting_down.load(Ordering::SeqCst)
                                     || st.probe_running.load(Ordering::SeqCst)
@@ -2022,6 +2021,63 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 let (cand_rt_h, cand_rt_ms) = dual_health_to_runtime(cand_health);
                                 st.record_node_health_probe(&cand_id, cand_rt_h, cand_rt_ms);
                                 should_emit_runtime = true;
+
+                                let passes_trigger_health = match cand_health {
+                                    DualProbeHealth::FullHealthy(_) => true,
+                                    DualProbeHealth::Degraded { .. } => {
+                                        matches!(trigger, WatchdogFailoverTrigger::TotalOutage { .. })
+                                    }
+                                    DualProbeHealth::TotalFailure => false,
+                                };
+
+                                if passes_trigger_health {
+                                    if let Some(cand_node) =
+                                        latest_nodes.iter().find(|n| n.id == cand_id)
+                                    {
+                                        // Beyond the live-probe cap (2 backups), pass Duration::ZERO
+                                        // so the 0 ms fresh-snapshot dirty check still blocks known-dirty
+                                        // backups without spawning another isolated probe core.
+                                        let remaining_budget = if pre_verify_live_probes < 2 {
+                                            pre_verify_total_budget.saturating_sub(pre_verify_elapsed)
+                                        } else {
+                                            Duration::ZERO
+                                        };
+                                        let verify_started = Instant::now();
+                                        let verify_outcome =
+                                            crate::account_guard::verify_candidate_clean_before_switch(
+                                                &app_h,
+                                                &st,
+                                                &latest_group,
+                                                cand_node,
+                                                latest_snaps.get(&cand_id),
+                                                remaining_budget,
+                                            )
+                                            .await;
+                                        let took = verify_started.elapsed();
+                                        if remaining_budget > Duration::ZERO
+                                            && took >= Duration::from_millis(50)
+                                        {
+                                            pre_verify_elapsed =
+                                                pre_verify_elapsed.saturating_add(took);
+                                            pre_verify_live_probes += 1;
+                                        }
+                                        if let crate::account_guard::PreSwitchVerifyOutcome::RiskDetected {
+                                            reasons,
+                                        } = verify_outcome
+                                        {
+                                            rejected_dirty_backup_ids.insert(cand_id.clone());
+                                            st.log_app_event(
+                                                "warning",
+                                                "保号守卫",
+                                                &format!(
+                                                    "自动切优切入前验净拦截脏备用「{cand_name}」（{}），继续检测下一候选",
+                                                    reasons.join("；")
+                                                ),
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
 
                                 let is_full = matches!(cand_health, DualProbeHealth::FullHealthy(_));
                                 probed_results.push(((cand_id, cand_name), cand_health));
@@ -2095,15 +2151,18 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                             close_old_override = Some(false);
                                             keep_existing_connections = true;
                                         }
-                                        let switch_res = commands::select_group_node_in_place_internal(
-                                            &app_h,
-                                            &st,
-                                            gid.clone(),
-                                            next_id.clone(),
-                                            close_old_override,
-                                            Some(active_node.name.clone()),
-                                        )
-                                        .await;
+                                        let expected_active = latest_group.active_node_id.as_deref();
+                                        let switch_res =
+                                            commands::select_group_node_in_place_checked_internal(
+                                                &app_h,
+                                                &st,
+                                                gid.clone(),
+                                                next_id.clone(),
+                                                close_old_override,
+                                                Some(active_node.name.clone()),
+                                                expected_active,
+                                            )
+                                            .await;
 
                                         match switch_res {
                                             Ok(_) => {
@@ -2127,11 +2186,12 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 st.set_group_backoff_until(&gid, None);
                                                 last_auto_switch_at.insert(gid.clone(), now_inst);
                                                 st.record_group_auto_switch(&gid);
-                                                // Anti-ping-pong protection: shield the switched-out
-                                                // old node from immediate re-selection inside cooldown_sec.
-                                                recently_switched_out_until.insert(
-                                                    (gid.clone(), active_node.id.clone()),
-                                                    now_inst + cooldown,
+                                                // Anti-ping-pong protection shared with account_guard:
+                                                // shield the switched-out old node inside cooldown_sec.
+                                                st.record_recently_switched_out(
+                                                    &gid,
+                                                    &active_node.id,
+                                                    cooldown,
                                                 );
                                                 last_checked_node
                                                     .insert(gid.clone(), next_id.clone());
@@ -2173,6 +2233,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                     &active_node.id,
                                                     &switch_out_cooldowns,
                                                     &probed_results,
+                                                    Some(&rejected_dirty_backup_ids),
                                                     Some(&next_id),
                                                 );
                                                 let next_recheck_at = (now_utc
@@ -2206,14 +2267,6 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                     "自动切优",
                                                     &structured_log,
                                                 );
-                                                let snap_mut = watchdog_snapshot.get_or_insert_with(
-                                                    || {
-                                                        read_watchdog_state_snapshot(
-                                                            &st.paths.root_data_dir,
-                                                        )
-                                                        .unwrap_or_default()
-                                                    },
-                                                );
                                                 let active_backoffs = build_watchdog_backoff_entries(
                                                     &failed_group_backoff_until,
                                                     &groups,
@@ -2227,12 +2280,10 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                         &latest_nodes,
                                                         now_inst,
                                                     );
-                                                let _ = record_watchdog_decision_event_and_persist(
-                                                    &st.paths.root_data_dir,
-                                                    snap_mut,
+                                                let _ = st.record_watchdog_decision_event(
                                                     decision_event,
-                                                    active_backoffs,
-                                                    cooldown_entries,
+                                                    Some(active_backoffs),
+                                                    Some(cooldown_entries),
                                                 );
                                                 let _ = app_h.emit(
                                                     commands::EVENT_STRATEGY_SWITCH,
@@ -2242,6 +2293,15 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                         "to_node": next_name,
                                                         "reason": reason,
                                                     }),
+                                                );
+                                            }
+                                            Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                                                st.log_app_event(
+                                                    "info",
+                                                    "自动切优",
+                                                    &format!(
+                                                        "分组「{gname}」在切优提交瞬间已被手动切换，已放弃覆盖"
+                                                    ),
                                                 );
                                             }
                                             Err(err) => {
@@ -2257,7 +2317,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         }
                                     }
                                 }
-                            } else if !probed_results.is_empty() {
+                            } else if !probed_results.is_empty() || !rejected_dirty_backup_ids.is_empty() {
                                 if matches!(
                                     trigger,
                                     WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
@@ -2272,7 +2332,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         "warning",
                                         "自动切优",
                                         &format!(
-                                            "分组「{gname}」节点「{}」已自愈，但顺位前 {probed_total} 个备用均未通过双源全绿复核，暂维持当前节点",
+                                            "分组「{gname}」节点「{}」已自愈，但顺位前 {probed_total} 个备用均未通过双源全绿及纯净度复核，暂维持当前节点",
                                             active_node.name
                                         ),
                                     );
@@ -2290,36 +2350,15 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         == catcloud_core::models::FallbackPolicy::StrictCircuitBreak
                                         && matches!(trigger, WatchdogFailoverTrigger::TotalOutage { .. })
                                     {
-                                        let compiled_group_name = if gname.trim().is_empty() {
-                                            catcloud_core::core_adapter::config_compiler::DEFAULT_FALLBACK_GROUP_NAME
-                                                .to_string()
-                                        } else {
-                                            gname.trim().to_string()
-                                        };
-                                        if let Ok(db) = st.storage.lock() {
-                                            if let Ok(mut persisted_groups) = db.list_multi_groups() {
-                                                if let Some(g) =
-                                                    persisted_groups.iter_mut().find(|g| g.id == gid)
-                                                {
-                                                    g.state =
-                                                        catcloud_core::models::MultiGroupState::CircuitOpen;
-                                                    g.active_node_id = None;
-                                                    let _ = db.upsert_multi_group(g);
-                                                }
-                                            }
-                                        }
-                                        let _ = st
-                                            .adapter
-                                            .select_group_proxy(&compiled_group_name, "REJECT")
-                                            .await;
-                                        let _ = st
-                                            .adapter
-                                            .close_connections_for_group_or_node(
-                                                Some(&compiled_group_name),
-                                                None,
-                                            )
-                                            .await;
-                                        commands::emit_groups_updated(&app_h);
+                                        let expected_active =
+                                            latest_group.active_node_id.as_deref();
+                                        let _ = commands::circuit_break_group_to_reject_internal(
+                                            &app_h,
+                                            &st,
+                                            &gid,
+                                            Some(expected_active),
+                                        )
+                                        .await;
                                     }
                                     should_emit_runtime = true;
                                     commands::refresh_tray(&app_h, &st);
@@ -2334,6 +2373,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         &active_node.id,
                                         &switch_out_cooldowns,
                                         &probed_results,
+                                        Some(&rejected_dirty_backup_ids),
                                         None,
                                     );
                                     let next_recheck_at = (now_utc
@@ -2346,7 +2386,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         group_id: gid.clone(),
                                         group_name: gname.clone(),
                                         trigger_reason: format!(
-                                            "{trigger_reason_text}（顺位前 {probed_total} 个备选均未通过实测，进入 180 秒退避）"
+                                            "{trigger_reason_text}（顺位前 {probed_total} 个备选均未通过实测或纯净度复核，进入 180 秒退避）"
                                         ),
                                         action: "backoff_all_candidates_failed".to_string(),
                                         from_node_id: Some(active_node.id.clone()),
@@ -2361,10 +2401,6 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     let structured_log =
                                         format_watchdog_decision_log_line(&decision_event);
                                     st.log_app_event("warning", "自动切优", &structured_log);
-                                    let snap_mut = watchdog_snapshot.get_or_insert_with(|| {
-                                        read_watchdog_state_snapshot(&st.paths.root_data_dir)
-                                            .unwrap_or_default()
-                                    });
                                     let active_backoffs = build_watchdog_backoff_entries(
                                         &failed_group_backoff_until,
                                         &groups,
@@ -2377,12 +2413,10 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         &latest_nodes,
                                         now,
                                     );
-                                    let _ = record_watchdog_decision_event_and_persist(
-                                        &st.paths.root_data_dir,
-                                        snap_mut,
+                                    let _ = st.record_watchdog_decision_event(
                                         decision_event,
-                                        active_backoffs,
-                                        cooldown_entries,
+                                        Some(active_backoffs),
+                                        Some(cooldown_entries),
                                     );
                                 }
                             }
@@ -2930,6 +2964,7 @@ mod tests {
             "n-active",
             &switch_out_cooldowns,
             &probed_results,
+            None,
             Some(&chosen_id),
         );
         assert_eq!(traces.len(), 4);

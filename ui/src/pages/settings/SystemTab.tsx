@@ -673,6 +673,73 @@ export function SystemTab({
         </Card>
       </div>
 
+      <div data-testid="settings-account-guard-card">
+        <Card
+          title={dict.home.accountGuardSettingsTitle}
+          sub={dict.home.accountGuardSettingsSub}
+        >
+          <div className="grid grid-cols-1 gap-2.5 min-[1160px]:grid-cols-2">
+            <div data-testid="settings-account-guard-enabled">
+              <SwitchRow
+                title={dict.home.accountGuardToggleTitle}
+                desc={dict.home.accountGuardToggleDesc}
+                checked={ext.accountGuardEnabled}
+                onChange={(v) => patchExt("accountGuardEnabled", v)}
+              />
+            </div>
+            <div
+              className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface)]/70 px-3 py-2 text-xs ${
+                ext.accountGuardEnabled ? "" : "pointer-events-none opacity-55"
+              }`}
+            >
+              <span className="font-medium text-[var(--text)]">
+                {dict.home.accountGuardIntervalLabel}
+                {![5, 10, 15, 30].includes(ext.accountGuardIntervalMin) && (
+                  <span className="ml-1.5 text-[11px] font-normal text-[var(--text-secondary)]">
+                    ({ext.accountGuardIntervalMin} {dict.home.accountGuardIntervalUnit})
+                  </span>
+                )}
+              </span>
+              <SegButtons
+                value={String(ext.accountGuardIntervalMin)}
+                onChange={(v) => patchExt("accountGuardIntervalMin", Number(v) || 10)}
+                options={[5, 10, 15, 30].map(
+                  (m) => [String(m), `${m} ${dict.home.accountGuardIntervalUnit}`] as const
+                )}
+              />
+            </div>
+            <div className={ext.accountGuardEnabled ? "" : "pointer-events-none opacity-55"}>
+              <SwitchRow
+                title={dict.home.accountGuardAutoSwitchTitle}
+                desc={dict.home.accountGuardAutoSwitchDesc}
+                checked={ext.accountGuardAutoSwitch}
+                onChange={(v) => patchExt("accountGuardAutoSwitch", v)}
+              />
+            </div>
+            <div className={ext.accountGuardEnabled ? "" : "pointer-events-none opacity-55"}>
+              <SwitchRow
+                title={dict.home.accountGuardForceCloseTitle}
+                desc={dict.home.accountGuardForceCloseDesc}
+                checked={ext.accountGuardForceCloseOld}
+                onChange={(v) => patchExt("accountGuardForceCloseOld", v)}
+              />
+            </div>
+            <div
+              className={`min-[1160px]:col-span-2 ${
+                ext.accountGuardEnabled ? "" : "pointer-events-none opacity-55"
+              }`}
+            >
+              <SwitchRow
+                title={dict.home.accountGuardPreVerifyTitle}
+                desc={dict.home.accountGuardPreVerifyDesc}
+                checked={ext.accountGuardPreSwitchVerify}
+                onChange={(v) => patchExt("accountGuardPreSwitchVerify", v)}
+              />
+            </div>
+          </div>
+        </Card>
+      </div>
+
       {confirmUninstallOpen &&
         typeof document !== "undefined" &&
         createPortal(

@@ -465,7 +465,7 @@ export function buildMockGatewayExportOutput(
     "  enable: true",
     `  listen: 0.0.0.0:${options.dns_listen_port}`,
     "  enhanced-mode: fake-ip",
-    "  fake-ip-range: 198.18.0.1/16",
+    "  fake-ip-range: 198.19.0.1/16",
     "  nameserver:",
     "    - 223.5.5.5",
     "    - 119.29.29.29",

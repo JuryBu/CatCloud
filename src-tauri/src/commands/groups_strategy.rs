@@ -571,6 +571,7 @@ async fn select_single_node_with_closed(
             node.name, node.region_code, closed_connections
         ),
     );
+    state.wake_account_guard();
     sync_tray_and_window_side_effects(app, state, &cfg);
     Ok((build_runtime_info_dto(state)?, closed_connections))
 }
@@ -594,6 +595,7 @@ async fn select_group_node_core(
     close_old: Option<bool>,
     prev_node_name_hint: Option<String>,
     activate_group: Option<bool>,
+    expected_active_node_id: Option<Option<&str>>,
 ) -> Result<SwitchResultDto, String> {
     let _switching_guard = SwitchingActiveGuard::enter(app, state);
     let _cfg_guard = state.config_transition_lock.lock().await;
@@ -604,6 +606,17 @@ async fn select_group_node_core(
             .get_multi_group(&group_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("未找到指定路线分组（{group_id}）"))?;
+        if let Some(expected_active) = expected_active_node_id {
+            let current_active = group
+                .active_node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let expected_trimmed = expected_active.map(str::trim).filter(|s| !s.is_empty());
+            if current_active != expected_trimmed {
+                return Err("ACTIVE_NODE_CHANGED: 分组当前节点已变更，已放弃自动切换".to_string());
+            }
+        }
         let prev_group = group.clone();
         let target_node = db
             .get_node(&node_id)
@@ -631,6 +644,9 @@ async fn select_group_node_core(
         members_changed = true;
     }
     group.active_node_id = Some(target_node.id.clone());
+    if group.state == catcloud_core::models::MultiGroupState::CircuitOpen {
+        group.state = catcloud_core::models::MultiGroupState::Healthy;
+    }
     {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
@@ -691,27 +707,36 @@ async fn select_group_node_core(
         }
         let target_proxy_name =
             state.resolve_compiled_proxy_name(&target_node.id, &target_node.name);
-        state
+        if let Err(e) = state
             .adapter
             .select_group_proxy(&group.name, &target_proxy_name)
             .await
-            .map_err(|e| {
-                format!(
-                    "切换核心节点「{}」失败，请确认该节点已启用且核心运行正常：{e}",
-                    target_node.name
-                )
-            })?;
+        {
+            if let Ok(db) = state.storage.lock() {
+                let _ = db.upsert_multi_group(&prev_group);
+            }
+            if route_cfg_changed {
+                let _ = config::save(&state.paths, &prev_cfg);
+                if let Ok(mut guard) = state.config.write() {
+                    *guard = Arc::clone(&prev_cfg);
+                }
+                sync_tray_and_window_side_effects(app, state, &prev_cfg);
+            }
+            return Err(format!(
+                "切换核心节点「{}」失败，请确认该节点已启用且核心运行正常：{e}",
+                target_node.name
+            ));
+        }
         let should_close =
             close_old.unwrap_or_else(|| matches!(group.switch_mode, SwitchMode::ForceCloseOld));
         if should_close {
-            let prev_compiled_name = prev_id.as_deref().map(|pid| {
-                let fallback = prev_node_name.as_deref().unwrap_or("");
-                state.resolve_compiled_proxy_name(pid, fallback)
-            });
-            let prev_target = prev_compiled_name
+            // Use the exact compiled proxy name when `prev_id` is known and mapped; otherwise
+            // pass `None` to drain the whole group so same-named nodes or implicit `active_node_id == None`
+            // can never leak lingering HTTP/2 connections on the previous exit.
+            let prev_compiled_name = prev_id
                 .as_deref()
-                .filter(|s| !s.is_empty())
-                .or(prev_node_name.as_deref());
+                .and_then(|pid| state.lookup_compiled_proxy_name(pid));
+            let prev_target = prev_compiled_name.as_deref();
             if let Ok(closed) = state
                 .adapter
                 .close_connections_for_group_or_node(Some(&group.name), prev_target)
@@ -769,6 +794,7 @@ async fn select_group_node_core(
             ),
         );
     }
+    state.wake_account_guard();
     sync_tray_and_window_side_effects(app, state, &cfg);
     emit_groups_updated(app);
 
@@ -802,6 +828,7 @@ pub async fn select_group_node_internal(
         close_old,
         prev_node_name_hint,
         Some(true),
+        None,
     )
     .await
 }
@@ -825,8 +852,388 @@ pub async fn select_group_node_in_place_internal(
         close_old,
         prev_node_name_hint,
         Some(false),
+        None,
     )
     .await
+}
+
+
+/// Atomic compare-and-swap variant of `select_group_node_in_place_internal` that verifies
+/// `group.active_node_id == expected_active_node_id` AFTER acquiring `config_transition_lock`,
+/// preventing TOCTOU races against concurrent manual node switches.
+pub async fn select_group_node_in_place_checked_internal(
+    app: &AppHandle,
+    state: &AppState,
+    group_id: String,
+    node_id: String,
+    close_old: Option<bool>,
+    prev_node_name_hint: Option<String>,
+    expected_active_node_id: Option<&str>,
+) -> Result<SwitchResultDto, String> {
+    select_group_node_core(
+        app,
+        state,
+        group_id,
+        node_id,
+        close_old,
+        prev_node_name_hint,
+        Some(false),
+        Some(expected_active_node_id),
+    )
+    .await
+}
+
+
+/// Shared locked `StrictCircuitBreak -> REJECT` helper used by both `watchdog` and `account_guard`:
+/// holds `config_transition_lock`, checks `expected_active_node_id` to avoid racing user switches,
+/// persists `MultiGroupState::CircuitOpen`, switches the Mihomo selector to `REJECT`, and drains
+/// all active connections on the group.
+pub async fn circuit_break_group_to_reject_internal(
+    app: &AppHandle,
+    state: &AppState,
+    group_id: &str,
+    expected_active_node_id: Option<Option<&str>>,
+) -> Result<(String, usize), String> {
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    let (prev_group, compiled_group_name, is_load_balance) = {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        let mut group = db
+            .get_multi_group(group_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到指定路线分组（{group_id}）"))?;
+        let prev_group = group.clone();
+        if let Some(expected_active) = expected_active_node_id {
+            let current_active = group
+                .active_node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let expected_trimmed = expected_active.map(str::trim).filter(|s| !s.is_empty());
+            if current_active != expected_trimmed {
+                return Err("ACTIVE_NODE_CHANGED: 分组当前节点已变更，已放弃熔断切换".to_string());
+            }
+        }
+        let is_lb = matches!(
+            group.mode,
+            catcloud_core::models::MultiGroupMode::LoadBalanceConsistentHash
+                | catcloud_core::models::MultiGroupMode::LoadBalanceRoundRobin
+        );
+        group.state = catcloud_core::models::MultiGroupState::CircuitOpen;
+        group.active_node_id = None;
+        db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
+        let trimmed = group.name.trim();
+        let cname = if trimmed.is_empty() {
+            catcloud_core::core_adapter::config_compiler::DEFAULT_FALLBACK_GROUP_NAME.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        (prev_group, cname, is_lb)
+    };
+
+    let mut closed_connections = 0usize;
+    if state.adapter.has_live_controller().await {
+        if is_load_balance {
+            // Load-balance groups do not accept `PUT /proxies/:group`; trigger reload so the
+            // compiler emits `REJECT` for the `CircuitOpen` group, rolling back DB if rejected.
+            if let Some(outcome) = trigger_reload_if_running(app, state, false).await {
+                if outcome.rejected {
+                    if let Ok(db) = state.storage.lock() {
+                        let _ = db.upsert_multi_group(&prev_group);
+                    }
+                    return Err(format!(
+                        "负载均衡分组「{compiled_group_name}」严格熔断重载失败：{}",
+                        outcome.error.unwrap_or_else(|| "未知原因".to_string())
+                    ));
+                }
+            }
+        } else if let Err(e) = state
+            .adapter
+            .select_group_proxy(&compiled_group_name, "REJECT")
+            .await
+        {
+            if let Ok(db) = state.storage.lock() {
+                let _ = db.upsert_multi_group(&prev_group);
+            }
+            return Err(format!(
+                "分组「{compiled_group_name}」严格熔断切换为 REJECT 失败：{e}"
+            ));
+        }
+        if let Ok(closed) = state
+            .adapter
+            .close_connections_for_group_or_node(Some(&compiled_group_name), None)
+            .await
+        {
+            closed_connections = closed;
+        }
+    }
+
+    emit_groups_updated(app);
+    crate::commands::refresh_tray(app, state);
+    Ok((compiled_group_name, closed_connections))
+}
+
+
+/// Update the in-memory `account_guard_status` immediately after a manual one-click clean-node
+/// failover so the Home shield bar clears `risk_alert` right away instead of staying red until
+/// the next background cycle.
+fn mark_account_guard_status_switched_clean(
+    app: &AppHandle,
+    state: &AppState,
+    switched_group_id: Option<&str>,
+    from_node_name: Option<String>,
+    to_node_id: &str,
+    to_node_name: &str,
+    closed_connections: usize,
+) {
+    let mut guard_status = state.snapshot_account_guard_status();
+    let now_iso = chrono::Utc::now().to_rfc3339();
+    let summary = format!(
+        "已一键切至干净节点「{to_node_name}」（断开旧连接 {closed_connections} 条），后台守卫即将复核"
+    );
+
+    let mut matched = false;
+    for t in &mut guard_status.targets {
+        let is_match = match switched_group_id {
+            Some(gid) => t.group_id.as_deref() == Some(gid),
+            None => t.target_kind == "single_node",
+        };
+        if is_match {
+            matched = true;
+            t.node_id = Some(to_node_id.to_string());
+            t.node_name = Some(to_node_name.to_string());
+            t.state = "switched".to_string();
+            t.failed_services.clear();
+            t.reasons.clear();
+            t.checked_at = Some(now_iso.clone());
+            t.last_switched_from = from_node_name.clone();
+            t.last_switched_to = Some(to_node_name.to_string());
+            t.closed_connections = closed_connections;
+        }
+    }
+
+    let any_still_risk = guard_status
+        .targets
+        .iter()
+        .any(|t| t.state == "risk_alert");
+    if any_still_risk {
+        guard_status.state = "risk_alert".to_string();
+    } else if matched || guard_status.state == "risk_alert" {
+        guard_status.state = "switched".to_string();
+        guard_status.failed_services.clear();
+        guard_status.reasons.clear();
+    }
+    guard_status.active_node_id = Some(to_node_id.to_string());
+    guard_status.active_node_name = Some(to_node_name.to_string());
+    guard_status.last_checked_at = Some(now_iso);
+    guard_status.last_action_summary = Some(summary);
+    guard_status.last_switched_from = from_node_name;
+    guard_status.last_switched_to = Some(to_node_name.to_string());
+    guard_status.closed_connections = closed_connections;
+
+    state.set_account_guard_status(guard_status.clone());
+    let _ = app.emit(crate::commands::EVENT_ACCOUNT_GUARD, &guard_status);
+}
+
+
+/// One-click clean-node failover IPC for single-node mode or any multi-group (including
+/// `independent_routing` groups) currently showing an account-guard `risk_alert`:
+/// strictly excludes all known Google-dirty, AI-restricted, or `proxy_risk` nodes, forces
+/// old connections closed, and immediately clears the Home `risk_alert` banner.
+#[tauri::command]
+pub async fn switch_to_clean_node(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SwitchResultDto, String> {
+    let cfg = state.snapshot_config();
+    if cfg.route_mode == RouteTargetMode::Group {
+        // Prefer the exact group currently flagged `risk_alert` by `account_guard` (supports
+        // independent_routing groups without disturbing a healthy primary fallback group).
+        let guard_snap = state.snapshot_account_guard_status();
+        let risk_group_id = guard_snap
+            .targets
+            .iter()
+            .find(|t| t.state == "risk_alert" && t.group_id.is_some())
+            .and_then(|t| t.group_id.clone());
+        let target_gid = risk_group_id
+            .or_else(|| cfg.active_group_id.clone())
+            .unwrap_or_else(|| "default".to_string());
+        let (group, nodes, snaps) = {
+            let db = state.storage.lock().map_err(|e| e.to_string())?;
+            let nodes = db.list_nodes().map_err(|e| e.to_string())?;
+            let group = db
+                .get_multi_group(&target_gid)
+                .map_err(|e| e.to_string())?
+                .or_else(|| db.list_multi_groups().ok().and_then(|mut v| v.drain(..).next()))
+                .ok_or_else(|| "暂无可切换的路线分组".to_string())?;
+            let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+            let snaps = db
+                .get_probe_snapshots_batch(&ids, group.primary_probe_id.as_deref())
+                .map_err(|e| e.to_string())?;
+            (group, nodes, snaps)
+        };
+        if matches!(
+            group.mode,
+            catcloud_core::models::MultiGroupMode::LoadBalanceConsistentHash
+                | catcloud_core::models::MultiGroupMode::LoadBalanceRoundRobin
+        ) {
+            return Err(format!(
+                "分组「{}」为负载均衡模式，请到「智能多选组」移除异常节点或调整成员",
+                group.name
+            ));
+        }
+        let prev_id = group.active_node_id.clone();
+        let prev_name = prev_id
+            .as_deref()
+            .and_then(|id| nodes.iter().find(|n| n.id == id))
+            .map(|n| n.name.clone());
+        let health_pool = state.snapshot_node_health_pool();
+        let empty_cooldowns = HashSet::new();
+        let next_id = crate::commands::strategy_rank::pick_strictly_clean_group_candidates_with_runtime(
+            &group,
+            &nodes,
+            &snaps,
+            prev_id.as_deref(),
+            &empty_cooldowns,
+            Some(&health_pool),
+            Instant::now(),
+            1,
+        )
+        .into_iter()
+        .next()
+        .ok_or_else(|| "当前分组暂无其他符合纯净度要求的干净备用节点，请先批量测速或切换其他分组".to_string())?;
+        let res = if group.independent_routing && cfg.active_group_id.as_deref() != Some(group.id.as_str()) {
+            select_group_node_in_place_internal(
+                &app,
+                &state,
+                group.id.clone(),
+                next_id,
+                Some(true),
+                prev_name.clone(),
+            )
+            .await?
+        } else {
+            select_group_node_internal(
+                &app,
+                &state,
+                group.id.clone(),
+                next_id,
+                Some(true),
+                prev_name.clone(),
+            )
+            .await?
+        };
+        mark_account_guard_status_switched_clean(
+            &app,
+            &state,
+            Some(&group.id),
+            prev_name,
+            &res.active_node_id,
+            &res.active_node_name,
+            res.closed_connections,
+        );
+        state.wake_account_guard();
+        return Ok(res);
+    }
+
+    let (nodes, snaps) = {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        let nodes = db.list_nodes().map_err(|e| e.to_string())?;
+        if nodes.is_empty() {
+            return Err("暂无可用节点，请先导入订阅".to_string());
+        }
+        let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let snaps = db
+            .get_probe_snapshots_batch(&ids, None)
+            .map_err(|e| e.to_string())?;
+        (nodes, snaps)
+    };
+    let prev_id = cfg.active_single_node_id.clone();
+    let prev_name = prev_id
+        .as_deref()
+        .and_then(|id| nodes.iter().find(|n| n.id == id))
+        .map(|n| n.name.clone());
+    let health_pool = state.snapshot_node_health_pool();
+    let now = Instant::now();
+
+    let mut candidates: Vec<(u8, f64, usize, &ProxyNode)> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.enabled && prev_id.as_deref() != Some(n.id.as_str()))
+        .filter_map(|(idx, n)| {
+            let snap = snaps.get(&n.id);
+            if is_softly_google_or_gemini_restricted(snap)
+                || snap.is_some_and(|s| s.unlocked_sites.get("windsurf") == Some(&false))
+            {
+                return None;
+            }
+            if let Some(rt) = health_pool.get(&n.id) {
+                if rt.is_in_cooldown(now) || rt.last_health == Some(RuntimeDualHealth::Failed) {
+                    return None;
+                }
+            }
+            let verified_clean = snap.is_some_and(|s| {
+                s.google_clean == Some(true)
+                    && s.unlocked_sites.get("gemini") != Some(&false)
+                    && s.unlocked_sites.get("claude") != Some(&false)
+                    && s.unlocked_sites.get("chatgpt") != Some(&false)
+                    && s.unlocked_sites.get("windsurf") != Some(&false)
+                    && s.ip_risk_level.as_deref() != Some("proxy_risk")
+            });
+            let tier = if verified_clean && snap.is_some_and(|s| s.ok) {
+                0u8
+            } else if verified_clean {
+                1u8
+            } else if snap.is_some_and(|s| s.ok) {
+                2u8
+            } else {
+                3u8
+            };
+            let latency = state
+                .resolve_node_latency_ms(&n.id, snap)
+                .filter(|v| v.is_finite())
+                .unwrap_or(f64::INFINITY);
+            Some((tier, latency, idx, n))
+        })
+        .collect();
+
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let Some((_, _, _, next)) = candidates.first() else {
+        return Err("暂无其他已验证干净的备用节点，请先在「节点与测速」刷新节点状态".to_string());
+    };
+    let next_snap = snaps.get(&next.id);
+    let next_id = next.id.clone();
+    let next_name = next.name.clone();
+    let next_region = next.region_code.clone();
+    let latency_ms = state.resolve_node_latency_ms(&next_id, next_snap);
+    let up_mbps = next_snap.and_then(|s| s.up_mbps);
+
+    let (_dto, closed_connections) =
+        select_single_node_with_closed(&app, &state, next_id.clone()).await?;
+    mark_account_guard_status_switched_clean(
+        &app,
+        &state,
+        None,
+        prev_name,
+        &next_id,
+        &next_name,
+        closed_connections,
+    );
+    state.wake_account_guard();
+    Ok(SwitchResultDto {
+        group_id: SINGLE_NODE_GROUP_NAME.to_string(),
+        previous_node_id: prev_id,
+        active_node_id: next_id,
+        active_node_name: next_name,
+        active_node_region: next_region,
+        latency_ms,
+        up_mbps,
+        closed_connections,
+    })
 }
 
 
@@ -1046,6 +1453,7 @@ pub async fn select_group_node(
         close_old,
         None,
         activate_group,
+        None,
     )
     .await
 }
@@ -1161,6 +1569,7 @@ pub async fn set_active_group(
     sync_tray_and_window_side_effects(&app, &state, &cfg);
     if changed || reconciled.is_some() {
         emit_groups_updated(&app);
+        state.wake_account_guard();
     }
     build_runtime_info_dto(&state)
 }
@@ -1350,6 +1759,7 @@ pub async fn upsert_multi_group(
     let cfg = state.snapshot_config();
     sync_tray_and_window_side_effects(&app, &state, &cfg);
     emit_groups_updated(&app);
+    state.wake_account_guard();
     Ok(group)
 }
 
@@ -1524,6 +1934,7 @@ pub async fn update_multi_group_members(
     let cfg = state.snapshot_config();
     sync_tray_and_window_side_effects(&app, &state, &cfg);
     emit_groups_updated(&app);
+    state.wake_account_guard();
     Ok(updated)
 }
 

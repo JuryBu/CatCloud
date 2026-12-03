@@ -305,6 +305,37 @@ where
     if next.preaccel.enabled {
         spawn_refresh_443_entry_geo(app, false);
     }
+    let mut should_wake_guard = started_core_here
+        || old.route_mode != next.route_mode
+        || old.active_single_node_id != next.active_single_node_id
+        || old.active_group_id != next.active_group_id;
+    if old.account_guard != next.account_guard {
+        if !next.account_guard.enabled {
+            state.cancel_in_flight_account_guard();
+            let prev_guard = state.snapshot_account_guard_status();
+            let mut disabled =
+                crate::commands::AccountGuardStatusDto::initial_for_config(&next.account_guard);
+            disabled.recent_events = prev_guard.recent_events;
+            state.set_account_guard_status(disabled.clone());
+            let _ = app.emit(crate::commands::EVENT_ACCOUNT_GUARD, &disabled);
+        } else if !old.account_guard.enabled {
+            let mut next_guard = state.snapshot_account_guard_status();
+            next_guard.enabled = true;
+            if next_guard.state == "disabled" {
+                next_guard.state = "idle".to_string();
+            }
+            state.set_account_guard_status(next_guard.clone());
+            let _ = app.emit(crate::commands::EVENT_ACCOUNT_GUARD, &next_guard);
+        }
+        should_wake_guard = true;
+    }
+    if next.proxy_mode == ProxyMode::Direct && old.proxy_mode != ProxyMode::Direct {
+        state.cancel_in_flight_account_guard();
+        should_wake_guard = true;
+    }
+    if should_wake_guard {
+        state.wake_account_guard();
+    }
     Ok(next)
 }
 
@@ -467,6 +498,7 @@ pub(in crate::commands) fn prepare_full_config_next(
 ) -> Result<AppConfig, String> {
     normalize_inline_override_yaml(&mut next);
     reconcile_saved_preaccel_switch(old, &mut next);
+    next.account_guard.normalize();
     if should_validate_inline_override_yaml(old, &next, false) {
         validate_inline_override_yaml_compile(state, &next)?;
     }
@@ -541,6 +573,7 @@ pub(in crate::commands) fn prepare_extended_settings_next(
         .map_err(|e| format!("配置字段格式无效：{e}"))?;
     normalize_inline_override_yaml(&mut next);
     reconcile_saved_preaccel_switch(old, &mut next);
+    next.account_guard.normalize();
 
     let override_touched = patch.get("rules_override").is_some_and(|ro| {
         ro.get("inline_override_yaml").is_some()

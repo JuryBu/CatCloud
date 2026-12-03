@@ -362,32 +362,49 @@ pub fn read_live_tun_route_exclude_from_path(path: &Path) -> Option<Vec<String>>
     Some(compiled_tun_route_exclude(&doc))
 }
 
-/// Extract normalized `tun.inet4-address` string entries from a compiled YAML document.
+/// Extract the effective IPv4 TUN address entries from a compiled YAML document.
+/// Mihomo v1.19.34 derives the actual TUN IPv4 address from `dns.fake-ip-range` (`/30`), so we
+/// include both the derived CIDR (when `dns.fake-ip-range` is present) and any explicit
+/// `tun.inet4-address` list so changing either reliably triggers L3 core restart.
 pub fn compiled_tun_inet4_address(doc: &serde_yaml_ng::Value) -> Vec<String> {
-    let Some(val) = doc.get("tun").and_then(|t| t.get("inet4-address")) else {
-        return Vec::new();
-    };
-    match val {
-        serde_yaml_ng::Value::Sequence(seq) => seq
-            .iter()
-            .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
-            .map(ToString::to_string)
-            .collect(),
-        serde_yaml_ng::Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                Vec::new()
-            } else {
-                vec![trimmed.to_string()]
-            }
-        }
-        _ => Vec::new(),
+    let mut out: Vec<String> = Vec::new();
+    if let Some(fake_ip) = doc
+        .get("dns")
+        .and_then(|d| d.get("fake-ip-range"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(
+            crate::core_adapter::config_compiler::derive_tun_inet4_from_fake_ip_range(fake_ip),
+        );
     }
+    if let Some(val) = doc.get("tun").and_then(|t| t.get("inet4-address")) {
+        match val {
+            serde_yaml_ng::Value::Sequence(seq) => {
+                for item in seq {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if !out.iter().any(|existing| existing == s) {
+                            out.push(s.to_string());
+                        }
+                    }
+                }
+            }
+            serde_yaml_ng::Value::String(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                    out.push(trimmed.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
-/// Inspect on-disk `runtime.yaml` to recover the active `tun.inet4-address` list when TUN is
-/// enabled and the key is explicitly present (returns `None` when TUN is disabled or the key is
-/// omitted in a legacy/minimal `runtime.yaml`).
+/// Inspect on-disk `runtime.yaml` to recover the active effective TUN IPv4 address list when TUN
+/// is enabled (returns `None` when TUN is disabled or neither `dns.fake-ip-range` nor
+/// `tun.inet4-address` is present).
 pub fn read_live_tun_inet4_address_from_path(path: &Path) -> Option<Vec<String>> {
     let raw = std::fs::read_to_string(path).ok()?;
     let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -396,7 +413,11 @@ pub fn read_live_tun_inet4_address_from_path(path: &Path) -> Option<Vec<String>>
     if !compiled_tun_enabled(&doc) {
         return None;
     }
-    doc.get("tun")?.get("inet4-address")?;
+    let has_tun_inet4 = doc.get("tun").and_then(|t| t.get("inet4-address")).is_some();
+    let has_fake_ip = doc.get("dns").and_then(|d| d.get("fake-ip-range")).is_some();
+    if !has_tun_inet4 && !has_fake_ip {
+        return None;
+    }
     Some(compiled_tun_inet4_address(&doc))
 }
 

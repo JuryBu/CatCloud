@@ -159,8 +159,8 @@ pub fn pick_best_group_candidate(
 }
 
 
-/// Return `true` when `snap` explicitly failed a Google purity or Gemini unlock check that is
-/// required by `group.hard_gates` or protected by `FallbackPolicy::StrictCircuitBreak`.
+/// Return `true` when `snap` explicitly failed an AI/Google/IP-risk check required by
+/// `group.hard_gates` or protected by `FallbackPolicy::StrictCircuitBreak`.
 /// Unprobed (`None`) fields are never blocked so unprobed pools and legacy ranking stay intact.
 pub(crate) fn is_explicitly_google_or_gemini_restricted(
     group: &MultiGroup,
@@ -171,7 +171,12 @@ pub(crate) fn is_explicitly_google_or_gemini_restricted(
     };
     let google_bad = snap.google_clean == Some(false);
     let gemini_bad = snap.unlocked_sites.get("gemini") == Some(&false);
-    if !google_bad && !gemini_bad {
+    let claude_bad = snap.unlocked_sites.get("claude") == Some(&false);
+    let chatgpt_bad = snap.unlocked_sites.get("chatgpt") == Some(&false);
+    let windsurf_bad = snap.unlocked_sites.get("windsurf") == Some(&false);
+    let proxy_risk_bad = snap.ip_risk_level.as_deref() == Some("proxy_risk");
+
+    if !(google_bad || gemini_bad || claude_bad || chatgpt_bad || windsurf_bad || proxy_risk_bad) {
         return false;
     }
     let gates_lower: Vec<String> = group
@@ -180,21 +185,89 @@ pub(crate) fn is_explicitly_google_or_gemini_restricted(
         .map(|g| g.to_ascii_lowercase())
         .collect();
     let requires_google = gates_lower.iter().any(|g| g.contains("google_clean"));
-    let requires_gemini = gates_lower
+    let requires_gemini = gates_lower.iter().any(|g| {
+        g.contains("gemini")
+            || g.contains("ai_studio")
+            || g.contains("google_ai")
+            || g.contains("antigravity")
+    });
+    let requires_claude = gates_lower
         .iter()
-        .any(|g| g.contains("gemini") || g.contains("ai_studio"));
-    if (requires_google && google_bad) || (requires_gemini && gemini_bad) {
+        .any(|g| g.contains("claude") || g.contains("anthropic"));
+    let requires_chatgpt = gates_lower
+        .iter()
+        .any(|g| g.contains("chatgpt") || g.contains("openai") || g.contains("codex"));
+    let requires_windsurf = gates_lower
+        .iter()
+        .any(|g| g.contains("windsurf") || g.contains("codeium") || g.contains("devin"));
+    let requires_ip_clean = gates_lower
+        .iter()
+        .any(|g| g.contains("ip_clean") || g.contains("ip_risk"));
+    let has_ai_or_ip_gate = requires_google
+        || requires_gemini
+        || requires_claude
+        || requires_chatgpt
+        || requires_windsurf
+        || requires_ip_clean;
+
+    if (requires_google && google_bad)
+        || (requires_gemini && gemini_bad)
+        || (requires_claude && claude_bad)
+        || (requires_chatgpt && chatgpt_bad)
+        || (requires_windsurf && windsurf_bad)
+        || (has_ai_or_ip_gate && proxy_risk_bad)
+    {
         return true;
     }
     group.fallback_policy == catcloud_core::models::FallbackPolicy::StrictCircuitBreak
+        && (google_bad || gemini_bad || proxy_risk_bad)
 }
 
-/// Soft preference filter for Tier 4/5 fallback: avoid selecting explicitly Google-dirty or
-/// Gemini-restricted nodes whenever any non-restricted candidate is still available.
+/// Soft preference filter for Tier 1-5 fallback: avoid selecting explicitly Google-dirty,
+/// AI-restricted (Gemini/Claude/ChatGPT), or high-risk proxy IP nodes whenever any clean
+/// candidate is still available.
 pub(in crate::commands) fn is_softly_google_or_gemini_restricted(snap: Option<&ProbeSnapshot>) -> bool {
     snap.is_some_and(|s| {
-        s.google_clean == Some(false) || s.unlocked_sites.get("gemini") == Some(&false)
+        s.google_clean == Some(false)
+            || s.unlocked_sites.get("gemini") == Some(&false)
+            || s.unlocked_sites.get("claude") == Some(&false)
+            || s.unlocked_sites.get("chatgpt") == Some(&false)
+            || s.ip_risk_level.as_deref() == Some("proxy_risk")
     })
+}
+
+/// Strictly pick the highest-ranked group backup that is NOT known to be Google-dirty,
+/// AI-restricted, or `proxy_risk`. Used by one-click "switch to clean node" and account-guard
+/// risk failover so known-dirty high-throughput nodes in Tier 1 can NEVER beat clean nodes in
+/// Tier 2–5 or masquerade as clean fallbacks.
+pub(crate) fn pick_strictly_clean_group_candidates_with_runtime(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    exclude_node_id: Option<&str>,
+    cooldowns: &HashSet<String>,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    max_candidates: usize,
+) -> Vec<String> {
+    if max_candidates == 0 {
+        return Vec::new();
+    }
+    let ranked = pick_group_candidates_with_cooldown_and_runtime(
+        group,
+        nodes,
+        snaps,
+        exclude_node_id,
+        cooldowns,
+        health_pool,
+        now,
+        nodes.len().max(max_candidates),
+    );
+    ranked
+        .into_iter()
+        .filter(|id| !is_softly_google_or_gemini_restricted(snaps.get(id)))
+        .take(max_candidates)
+        .collect()
 }
 
 pub fn pick_best_group_candidate_with_runtime(

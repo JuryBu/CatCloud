@@ -60,6 +60,7 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
   let disposeGroupsUpdated: (() => void) | null = null;
   let disposeRelaysUpdated: (() => void) | null = null;
   let disposeNodesUpdated: (() => void) | null = null;
+  let disposeAccountGuard: (() => void) | null = null;
   let disposeNavigate: (() => void) | null = null;
 
   let groupsRefreshDebounceTimer: number | null = null;
@@ -415,6 +416,7 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
       inDesktop ? Promise.resolve(null) : catcloudApi.getExitIpInfo(),
       inDesktop ? Promise.resolve(null) : catcloudApi.checkQuickSites(),
       isMainWindow ? catcloudApi.getPendingStagedUpdate() : Promise.resolve(null),
+      isMainWindow ? catcloudApi.getAccountGuardStatus() : Promise.resolve(null),
     ]);
 
     const [
@@ -431,6 +433,7 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
       exitIpRes,
       quickSitesRes,
       pendingUpdateRes,
+      accountGuardRes,
     ] = results;
 
     if (probeDefsRes.status === "fulfilled" && Array.isArray(probeDefsRes.value)) {
@@ -649,6 +652,10 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
         onboardingModalOpen: prev.onboardingModalOpen || forcePreviewOnboarding,
         pendingUpdate: resolvedPendingUpdate,
         updateModalVisible: resolvedUpdateModalVisible,
+        accountGuard:
+          accountGuardRes.status === "fulfilled" && accountGuardRes.value
+            ? accountGuardRes.value
+            : prev.accountGuard,
       };
     });
 
@@ -966,6 +973,12 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
     });
 
     if (initState.windowMode === "main") {
+      disposeAccountGuard = catcloudApi.subscribeAccountGuard((status) => {
+        core.setStateDeferredIfHidden((prev) => ({
+          ...prev,
+          accountGuard: status,
+        }));
+      });
       disposeNavigate = catcloudApi.subscribeNavigate((rawNav) => {
         if (core.getState().windowMode !== "main") return;
         const validNav = normalizeAllowedNavRoute(rawNav);
@@ -1081,6 +1094,8 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
     disposeRelaysUpdated = null;
     disposeNodesUpdated?.();
     disposeNodesUpdated = null;
+    disposeAccountGuard?.();
+    disposeAccountGuard = null;
     disposeNavigate?.();
     disposeNavigate = null;
 

@@ -44,9 +44,9 @@ pub use rules::{
 pub use proxies_net::{
     build_node_proxy_mapping, build_tun_route_exclude_addresses,
     build_tun_route_exclude_addresses_for_ranges, collect_public_relay_exclude_cidrs,
-    is_effective_tun_lan_bypass_enabled, pick_safe_tun_inet4_address,
-    resolve_effective_tun_device_and_inet4, sanitize_business_node_transport,
-    should_emit_tun_device_name,
+    derive_tun_inet4_from_fake_ip_range, is_effective_tun_lan_bypass_enabled,
+    pick_safe_tun_inet4_address, resolve_effective_tun_device_and_inet4,
+    sanitize_business_node_transport, should_emit_tun_device_name,
 };
 pub use validation::{
     apply_yaml_merge_patch, format_static_validation_summary_zh, validate_compiled_yaml,

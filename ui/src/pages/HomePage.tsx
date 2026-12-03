@@ -87,6 +87,8 @@ import {
   formatJitterLabel,
   formatProbeFailureCategory,
   formatRelativeTestedAt,
+  isProbeSnapshotStale,
+  resolveDisplayedL1OldestTestedAtMs,
   resolveLatencyTestedAtMs,
   summarizeProbeFailureReason,
 } from "../utils/probeMetricsDisplay";
@@ -613,6 +615,9 @@ export function HomePage() {
   const checkingSites = useAppSelector((s) => s.bgTasks.home.checkingQuickSites);
   const refreshingIp = useAppSelector((s) => s.bgTasks.home.refreshingExitIp);
   const probingActiveNode = useAppSelector((s) => s.bgTasks.home.probingActiveNode);
+  const checkingAccountGuard = useAppSelector((s) => s.bgTasks.home.checkingAccountGuard);
+  const switchingCleanNode = useAppSelector((s) => s.bgTasks.home.switchingCleanNode);
+  const accountGuard = useAppSelector((s) => s.accountGuard);
   const lastActiveNodeProbe = useAppSelector((s) => s.bgTasks.home.lastActiveNodeProbe);
   const isProbeEngineBusy = useAppSelector(selectIsProbeEngineBusy);
   const ipMasked = useAppSelector((s) => s.sessionDrafts.home.ipMasked);
@@ -1059,6 +1064,24 @@ export function HomePage() {
     uiLang,
     relativeNowMs
   );
+  const activeGuardTarget =
+    accountGuard.targets.find((t) =>
+      activeGroup ? t.group_id === activeGroup.id : t.target_kind === "single_node"
+    ) ?? null;
+  const activeL1TestedAtMs = resolveDisplayedL1OldestTestedAtMs(
+    activeNodeProbe,
+    activeGuardTarget && activeGuardTarget.checked_services.length > 0
+      ? activeGuardTarget.checked_services
+      : accountGuard.checked_services.length > 0
+        ? accountGuard.checked_services
+        : undefined
+  );
+  const isActiveL1Stale = isProbeSnapshotStale(activeL1TestedAtMs, relativeNowMs, 6);
+  const guardCheckedRelative = formatRelativeTestedAt(
+    accountGuard.last_checked_at,
+    uiLang,
+    relativeNowMs
+  );
   const activeNodeFailureReason = useMemo(() => {
     if (!currentNodeId || activeResolvedLatency.ok) return null;
     if (
@@ -1342,6 +1365,7 @@ export function HomePage() {
       runtime.status === "error" ||
       runtime.status === "warn" ||
       runtime.active_group_circuit_open ||
+      accountGuard.state === "risk_alert" ||
       globalPreAccel.verify_state === "degraded" ||
       globalPreAccel.verify_state === "failed" ||
       preaccelSummary.verifyState === "degraded" ||
@@ -1350,6 +1374,8 @@ export function HomePage() {
   const isMascotSearching = Boolean(
     checkingSites ||
       refreshingIp ||
+      checkingAccountGuard ||
+      accountGuard.running ||
       probeProgress.running ||
       bgActivity.nodes ||
       bgActivity.preaccel ||
@@ -2460,6 +2486,15 @@ export function HomePage() {
                                 · {activeTestedRelative}
                               </span>
                             )}
+                            {isActiveL1Stale && (
+                              <span
+                                data-testid="home-l1-stale-badge"
+                                title={dict.home.accountGuardStaleRecordTooltip}
+                                className="rounded-full border border-[var(--amber)]/40 bg-[var(--amber-soft)] px-1.5 py-[1px] text-[9.5px] font-medium text-[var(--amber)]"
+                              >
+                                {dict.home.accountGuardStaleRecordBadge}
+                              </span>
+                            )}
                           </span>
                           <span title="单位 Mbps（8 Mbps ≈ 1 MB/s）">
                             ↑{" "}
@@ -2685,6 +2720,15 @@ export function HomePage() {
                                 · {activeTestedRelative}
                               </span>
                             )}
+                            {isActiveL1Stale && (
+                              <span
+                                data-testid="home-l1-stale-badge"
+                                title={dict.home.accountGuardStaleRecordTooltip}
+                                className="shrink-0 whitespace-nowrap rounded-full border border-[var(--amber)]/40 bg-[var(--amber-soft)] px-1.5 py-[1px] text-[9.5px] font-medium text-[var(--amber)]"
+                              >
+                                {dict.home.accountGuardStaleRecordBadge}
+                              </span>
+                            )}
                           </span>
                           <span
                             className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap cc-mono"
@@ -2882,7 +2926,7 @@ export function HomePage() {
                                   title={`点击直达独立分流组「${indepGroup.name}」`}
                                 >
                                   <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                                    <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--amber)]/45 bg-[var(--amber-soft)] px-1.5 py-0.2 text-[9.5px] font-semibold text-[var(--amber)]">
+                                    <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--amber)]/45 bg-[var(--amber-soft)] px-1.5 py-[1px] text-[9.5px] font-semibold text-[var(--amber)]">
                                       {dict.home.indepBadge}
                                     </span>
                                     <span className="truncate font-semibold text-[var(--text)]">
@@ -3207,6 +3251,157 @@ export function HomePage() {
                       )}
                   </div>
                 )}
+
+                {/* Row 2.5: Compact Runtime AI Account Guard Shield Bar (0-overflow in 1200x780 & 920x620) */}
+                {(() => {
+                  const guardState = checkingAccountGuard || accountGuard.running
+                    ? "checking"
+                    : accountGuard.state;
+                  const isRisk = guardState === "risk_alert";
+                  const isSwitched = guardState === "switched";
+                  const isProtected = guardState === "protected";
+                  const isChecking = guardState === "checking";
+                  const isInconclusive = guardState === "inconclusive";
+                  const isDisabled = !accountGuard.enabled || guardState === "disabled";
+                  const stateLabel = isChecking
+                    ? dict.home.accountGuardStateChecking
+                    : isRisk
+                      ? dict.home.accountGuardStateRisk
+                      : isSwitched
+                        ? dict.home.accountGuardStateSwitched
+                        : isProtected
+                          ? dict.home.accountGuardStateProtected
+                          : isInconclusive
+                            ? dict.home.accountGuardStateInconclusive
+                            : isDisabled
+                              ? dict.home.accountGuardStateDisabled
+                              : dict.home.accountGuardStateIdle;
+                  const containerCls = isRisk
+                    ? "border-[var(--red)]/55 bg-[var(--red-soft)]/50"
+                    : isSwitched
+                      ? "border-[var(--amber)]/55 bg-[var(--amber-soft)]/45"
+                      : isProtected
+                        ? "border-[var(--green)]/40 bg-[var(--green-soft)]/35"
+                        : "border-[var(--line)] bg-[var(--bg-elevated)]/75";
+                  const badgeCls = isRisk
+                    ? "bg-[var(--red)] text-[var(--accent-ink)]"
+                    : isSwitched
+                      ? "bg-[var(--amber)] text-[var(--accent-ink)]"
+                      : isProtected
+                        ? "bg-[var(--green-soft)] text-[var(--green)] border border-[var(--green)]/40"
+                        : isChecking
+                          ? "bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent)]/40"
+                          : "bg-[var(--card)] text-[var(--muted)] border border-[var(--line)]";
+                  const subParts: string[] = [];
+                  if (accountGuard.exit_country) subParts.push(accountGuard.exit_country);
+                  if (guardCheckedRelative) subParts.push(guardCheckedRelative);
+                  const subMeta = isSwitched && accountGuard.last_switched_to
+                    ? `${accountGuard.last_switched_from ?? ""} → ${accountGuard.last_switched_to}`
+                    : subParts.join(" · ");
+                  const riskReasonsText =
+                    isRisk && accountGuard.reasons.length > 0
+                      ? accountGuard.reasons.join("；")
+                      : isRisk && accountGuard.last_action_summary
+                        ? accountGuard.last_action_summary
+                        : null;
+                  return (
+                    <div
+                      data-testid="home-account-guard-bar"
+                      data-guard-state={guardState}
+                      className={`rounded-xl border px-3 py-1.5 text-[11px] transition-colors ${containerCls}`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          {isRisk ? (
+                            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-[var(--red)]" />
+                          ) : isChecking ? (
+                            <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
+                          ) : (
+                            <ShieldCheck
+                              className={`h-3.5 w-3.5 shrink-0 ${
+                                isProtected
+                                  ? "text-[var(--green)]"
+                                  : isSwitched
+                                    ? "text-[var(--amber)]"
+                                    : "text-[var(--muted)]"
+                              }`}
+                            />
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => appActions.openSettingsTab("system")}
+                            className="shrink-0 whitespace-nowrap font-semibold text-[var(--text)] hover:text-[var(--accent)]"
+                            title={dict.home.accountGuardSettingsTitle}
+                          >
+                            {dict.home.accountGuardLabel}
+                          </button>
+                          <span
+                            className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-[1px] text-[10px] font-semibold ${badgeCls}`}
+                          >
+                            {stateLabel}
+                          </span>
+                          {subMeta && (
+                            <span
+                              title={subMeta}
+                              className="min-w-0 truncate text-[10.5px] text-[var(--text-secondary)]"
+                            >
+                              {subMeta}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {isRisk && (
+                            <button
+                              type="button"
+                              data-testid="home-account-guard-switch-clean-btn"
+                              disabled={switchingCleanNode || nodes.length === 0}
+                              onClick={() => void appActions.switchToCleanNode()}
+                              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-[var(--red)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-55"
+                            >
+                              <Zap className="h-3 w-3 shrink-0" />
+                              <span>
+                                {switchingCleanNode
+                                  ? dict.home.accountGuardSwitchingCleanBtn
+                                  : dict.home.accountGuardSwitchCleanBtn}
+                              </span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            data-testid="home-account-guard-verify-btn"
+                            disabled={
+                              checkingAccountGuard ||
+                              accountGuard.running ||
+                              isProbeEngineBusy ||
+                              !runtime.running ||
+                              runtime.proxy_mode === "direct"
+                            }
+                            onClick={() => void appActions.runAccountGuardNow()}
+                            title={dict.home.accountGuardVerifyTitle}
+                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--line-strong)] bg-[var(--card)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-55"
+                          >
+                            <RefreshCw
+                              className={`h-3 w-3 shrink-0 ${
+                                isChecking ? "animate-spin text-[var(--accent)]" : ""
+                              }`}
+                            />
+                            <span>
+                              {isChecking
+                                ? dict.home.accountGuardVerifyingBtn
+                                : dict.home.accountGuardVerifyBtn}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                      {riskReasonsText && (
+                        <div className="mt-1 line-clamp-2 break-words text-[10.5px] leading-snug text-[var(--red)]">
+                          {riskReasonsText}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Real-Time Dynamic Mascot Panel (click for 2.5s local pat easter egg) */}

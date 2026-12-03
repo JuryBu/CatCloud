@@ -54,6 +54,12 @@ use catcloud_core::storage::Storage;
 use catcloud_core::strategy::health_pool::NodeHealthHintDto;
 use catcloud_core::strategy::health_pool::NodeHealthPool;
 use catcloud_core::strategy::health_pool::RuntimeDualHealth;
+use catcloud_core::strategy::health_pool::WatchdogCooldownNodeEntry;
+use catcloud_core::strategy::health_pool::WatchdogDecisionEvent;
+use catcloud_core::strategy::health_pool::WatchdogGroupBackoffEntry;
+use catcloud_core::strategy::health_pool::WatchdogStateSnapshot;
+use catcloud_core::strategy::health_pool::read_watchdog_state_snapshot;
+use catcloud_core::strategy::health_pool::write_watchdog_state_snapshot;
 use catcloud_core::subscription::live_capture::LiveCaptureManager;
 use catcloud_core::subscription::AdapterCooldownGuard;
 use catcloud_core::AppPaths;
@@ -89,6 +95,8 @@ pub const EVENT_RELAYS_UPDATED: &str = "catcloud://relays-updated";
 pub const EVENT_NODES_UPDATED: &str = "catcloud://nodes-updated";
 
 pub const EVENT_NAVIGATE: &str = "catcloud://navigate";
+
+pub const EVENT_ACCOUNT_GUARD: &str = "catcloud://account-guard";
 
 
 pub const NO_ENABLED_RELAY_ERROR: &str = "NO_ENABLED_RELAY: 请先添加并启用至少一条国内提速线路";
@@ -188,6 +196,22 @@ pub struct AppState {
     /// Coalesced follow-up flag so concurrent subscription refreshes never drop newly added `:443` nodes.
     pub entry_geo_pending: Arc<AtomicBool>,
     pub entry_geo_pending_force: Arc<AtomicBool>,
+    /// Process-wide mutex ensuring at most one `IsolatedProbeCore` runs at any moment across
+    /// batch speed tests, pre-accel benchmarks, runtime account guard, and pre-switch verification.
+    pub isolated_probe_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Runtime AI account-protection guard coordination primitives and live status snapshot.
+    pub account_guard_running: Arc<AtomicBool>,
+    pub account_guard_manual_pending: Arc<AtomicBool>,
+    pub account_guard_wake_notify: Arc<tokio::sync::Notify>,
+    pub account_guard_cancel_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    pub account_guard_round_tx: tokio::sync::watch::Sender<u64>,
+    pub account_guard_manual_waiters:
+        Mutex<Vec<tokio::sync::oneshot::Sender<Result<AccountGuardStatusDto, String>>>>,
+    pub account_guard_status: RwLock<AccountGuardStatusDto>,
+    /// Shared `watchdog-state.json` snapshot & anti-ping-pong switch-out cooldowns coordinated
+    /// across both `watchdog` and `account_guard` to prevent concurrent file clobbering.
+    pub watchdog_snapshot: Mutex<Option<WatchdogStateSnapshot>>,
+    pub recently_switched_out_until: RwLock<HashMap<(String, String), Instant>>,
 }
 
 
@@ -267,6 +291,104 @@ pub(in crate::commands) fn reconcile_legacy_onboarding_completed(cfg: &mut AppCo
 }
 
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountGuardTargetStatusDto {
+    pub target_kind: String,
+    pub group_id: Option<String>,
+    pub group_name: Option<String>,
+    pub node_id: Option<String>,
+    pub node_name: Option<String>,
+    pub state: String,
+    pub exit_country: Option<String>,
+    pub ip_risk_level: Option<String>,
+    #[serde(default)]
+    pub checked_services: Vec<String>,
+    #[serde(default)]
+    pub failed_services: Vec<String>,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    pub checked_at: Option<String>,
+    pub last_switched_from: Option<String>,
+    pub last_switched_to: Option<String>,
+    #[serde(default)]
+    pub closed_connections: usize,
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountGuardEventDto {
+    pub timestamp: String,
+    pub kind: String,
+    pub target_label: String,
+    pub from_node_name: Option<String>,
+    pub to_node_name: Option<String>,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub closed_connections: usize,
+    pub summary: String,
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountGuardStatusDto {
+    pub enabled: bool,
+    pub running: bool,
+    pub state: String,
+    pub active_node_id: Option<String>,
+    pub active_node_name: Option<String>,
+    pub exit_country: Option<String>,
+    pub ip_risk_level: Option<String>,
+    #[serde(default)]
+    pub checked_services: Vec<String>,
+    #[serde(default)]
+    pub failed_services: Vec<String>,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    pub last_checked_at: Option<String>,
+    pub next_check_at: Option<String>,
+    pub last_action_summary: Option<String>,
+    pub last_switched_from: Option<String>,
+    pub last_switched_to: Option<String>,
+    #[serde(default)]
+    pub closed_connections: usize,
+    #[serde(default)]
+    pub targets: Vec<AccountGuardTargetStatusDto>,
+    #[serde(default)]
+    pub recent_events: Vec<AccountGuardEventDto>,
+}
+
+
+impl AccountGuardStatusDto {
+    pub fn initial_for_config(cfg: &catcloud_core::models::AccountGuardConfig) -> Self {
+        Self {
+            enabled: cfg.enabled,
+            running: false,
+            state: if cfg.enabled {
+                "idle".to_string()
+            } else {
+                "disabled".to_string()
+            },
+            active_node_id: None,
+            active_node_name: None,
+            exit_country: None,
+            ip_risk_level: None,
+            checked_services: cfg.protected_services.clone(),
+            failed_services: Vec::new(),
+            reasons: Vec::new(),
+            last_checked_at: None,
+            next_check_at: None,
+            last_action_summary: None,
+            last_switched_from: None,
+            last_switched_to: None,
+            closed_connections: 0,
+            targets: Vec::new(),
+            recent_events: Vec::new(),
+        }
+    }
+}
+
+
 impl AppState {
     pub fn new(
         paths: AppPaths,
@@ -275,6 +397,7 @@ impl AppState {
         job_guard: Arc<JobGuard>,
     ) -> Self {
         cfg.preaccel.reconcile_unified_enabled();
+        cfg.account_guard.normalize();
         if reconcile_legacy_onboarding_completed(&mut cfg, &storage) {
             let _ = config::save(&paths, &cfg);
         }
@@ -292,6 +415,8 @@ impl AppState {
         let telemetry = Arc::new(CoreTelemetryStore::default());
         let app_logger = Arc::new(RotatingAppLogger::new(paths.logs_dir.clone()));
         let initial_log_level = cfg.log_level.clone();
+        let initial_guard_status = AccountGuardStatusDto::initial_for_config(&cfg.account_guard);
+        let (account_guard_round_tx, _account_guard_round_rx) = tokio::sync::watch::channel(0u64);
         Self {
             paths,
             config: RwLock::new(Arc::new(cfg)),
@@ -353,7 +478,136 @@ impl AppState {
             entry_geo_refreshing: Arc::new(AtomicBool::new(false)),
             entry_geo_pending: Arc::new(AtomicBool::new(false)),
             entry_geo_pending_force: Arc::new(AtomicBool::new(false)),
+            isolated_probe_lock: Arc::new(tokio::sync::Mutex::new(())),
+            account_guard_running: Arc::new(AtomicBool::new(false)),
+            account_guard_manual_pending: Arc::new(AtomicBool::new(false)),
+            account_guard_wake_notify: Arc::new(tokio::sync::Notify::new()),
+            account_guard_cancel_tx: Mutex::new(None),
+            account_guard_round_tx,
+            account_guard_manual_waiters: Mutex::new(Vec::new()),
+            account_guard_status: RwLock::new(initial_guard_status),
+            watchdog_snapshot: Mutex::new(None),
+            recently_switched_out_until: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Abort any in-flight runtime account-guard isolated probe core immediately so manual batch
+    /// probes, core stops, or mode switches never contend for or double-spawn `IsolatedProbeCore`.
+    pub fn cancel_in_flight_account_guard(&self) {
+        if let Ok(guard) = self.account_guard_cancel_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(true);
+            }
+        }
+    }
+
+    pub fn wake_account_guard(&self) {
+        self.account_guard_wake_notify.notify_one();
+    }
+
+    pub fn register_account_guard_manual_waiter(
+        &self,
+    ) -> tokio::sync::oneshot::Receiver<Result<AccountGuardStatusDto, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if let Ok(mut guard) = self.account_guard_manual_waiters.lock() {
+            guard.push(tx);
+        }
+        rx
+    }
+
+    pub fn resolve_account_guard_manual_waiters(
+        &self,
+        result: Result<AccountGuardStatusDto, String>,
+    ) {
+        let waiters: Vec<_> = self
+            .account_guard_manual_waiters
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for tx in waiters {
+            let _ = tx.send(result.clone());
+        }
+    }
+
+    pub fn snapshot_account_guard_status(&self) -> AccountGuardStatusDto {
+        self.account_guard_status
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| {
+                let cfg = self.snapshot_config();
+                AccountGuardStatusDto::initial_for_config(&cfg.account_guard)
+            })
+    }
+
+    pub fn set_account_guard_status(&self, status: AccountGuardStatusDto) {
+        if let Ok(mut guard) = self.account_guard_status.write() {
+            *guard = status;
+        }
+    }
+
+    pub fn record_recently_switched_out(&self, group_id: &str, node_id: &str, ttl: Duration) {
+        let gid = group_id.trim();
+        let nid = node_id.trim();
+        if gid.is_empty() || nid.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.recently_switched_out_until.write() {
+            guard.insert((gid.to_string(), nid.to_string()), Instant::now() + ttl);
+        }
+    }
+
+    pub fn active_recently_switched_out_for_group(
+        &self,
+        group_id: &str,
+        now: Instant,
+    ) -> HashSet<String> {
+        let gid = group_id.trim();
+        self.recently_switched_out_until
+            .read()
+            .ok()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|((g, _), until)| g == gid && now < **until)
+                    .map(|((_, nid), _)| nid.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn retain_recently_switched_out(&self, now: Instant, valid_group_ids: &HashSet<String>) {
+        if let Ok(mut guard) = self.recently_switched_out_until.write() {
+            guard.retain(|(gid, _), until| now < *until && valid_group_ids.contains(gid));
+        }
+    }
+
+    /// Atomically append a decision event to the shared `watchdog-state.json` snapshot under
+    /// `self.watchdog_snapshot` mutex so `watchdog` and `account_guard` never clobber each other.
+    /// Pass `Some(...)` from `watchdog` to replace the current backoff/cooldown tables (including
+    /// clearing expired entries with `Some(Vec::new())`), or `None` from `account_guard` to keep
+    /// existing watchdog tables untouched.
+    pub fn record_watchdog_decision_event(
+        &self,
+        event: WatchdogDecisionEvent,
+        active_backoffs: Option<Vec<WatchdogGroupBackoffEntry>>,
+        cooldown_nodes: Option<Vec<WatchdogCooldownNodeEntry>>,
+    ) -> Result<(), String> {
+        let mut slot = self
+            .watchdog_snapshot
+            .lock()
+            .map_err(|e| format!("lock watchdog_snapshot failed: {e}"))?;
+        let snap = slot.get_or_insert_with(|| {
+            read_watchdog_state_snapshot(&self.paths.root_data_dir).unwrap_or_default()
+        });
+        snap.updated_at = Utc::now().to_rfc3339();
+        if let Some(backoffs) = active_backoffs {
+            snap.active_backoffs = backoffs;
+        }
+        if let Some(cooldowns) = cooldown_nodes {
+            snap.cooldown_nodes = cooldowns;
+        }
+        snap.push_event(event);
+        write_watchdog_state_snapshot(&self.paths.root_data_dir, snap).map_err(|e| e.to_string())
     }
 
     /// Feed a live Mihomo log line into the session-storm tracker and wake the multi-group
