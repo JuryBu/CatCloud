@@ -129,6 +129,25 @@ impl TunServiceSnapshot {
     pub fn is_ready(&self) -> bool {
         self.status.is_ready()
     }
+
+    /// Returns `true` when the helper service can safely operate TUN right now:
+    /// either fully up-to-date (`Running`), or a running service from a prior shell version
+    /// after a zero-downtime hot-swap whose wire `protocol_version` still matches
+    /// `HELPER_PROTOCOL_VERSION` and whose managed `mihomo` binary reported a non-empty verified
+    /// SHA-256 (`ServiceOutdated` with matching protocol version).
+    pub fn can_operate_tun(&self) -> bool {
+        match self.status {
+            TunServiceStatus::Running => true,
+            TunServiceStatus::ServiceOutdated => {
+                self.protocol_version == Some(HELPER_PROTOCOL_VERSION)
+                    && self
+                        .mihomo_sha256
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Source of OS privilege enabling TUN virtual NIC creation.
@@ -1337,7 +1356,12 @@ mod win_impl {
             };
         }
 
-        // 1. Check protocol version & bundled service binary SHA-256 -> ServiceOutdated.
+        // 1. Verify wire protocol compatibility and managed `mihomo.exe` SHA-256 parity BEFORE
+        //    checking whether the bundled `catcloud-service.exe` binary changed across shell versions.
+        //    This ensures `ServiceOutdated` with matching `HELPER_PROTOCOL_VERSION` strictly implies
+        //    both protocol compatibility and `mihomo.exe` SHA-256 parity (so zero-downtime shell
+        //    hot-swaps never silently drop an active TUN NIC while still surfacing optional service
+        //    upgrades in Settings).
         let mut status = TunServiceStatus::Running;
         let mut detail: Option<String> = None;
 
@@ -1347,32 +1371,60 @@ mod win_impl {
                 "protocol version mismatch (service={:?}, expected={HELPER_PROTOCOL_VERSION})",
                 ping.protocol_version
             ));
-        } else if let (Some(bundled), Some(running_svc_sha)) =
-            (bundled_bin.as_deref(), ping.service_sha256.as_deref())
-        {
-            if let Ok(expected_svc_sha) = compute_file_sha256(bundled) {
-                if !expected_svc_sha.eq_ignore_ascii_case(running_svc_sha.trim()) {
-                    status = TunServiceStatus::ServiceOutdated;
-                    detail = Some(
-                        "installed helper service binary differs from bundled version".into(),
-                    );
+        }
+
+        // 2. Check managed mihomo.exe SHA-256 -> CoreMismatch / Error whenever protocol is
+        //    compatible (strictly fail-closed on missing/unreadable local binary or empty service hash).
+        if status == TunServiceStatus::Running {
+            let service_mihomo_sha = ping
+                .mihomo_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if service_mihomo_sha.is_none() {
+                status = TunServiceStatus::CoreMismatch;
+                detail = Some("managed service reported missing mihomo.exe SHA-256".into());
+            } else if let Some(expected_mihomo) = expected_mihomo_path {
+                if !expected_mihomo.is_file() {
+                    let msg = "expected local mihomo.exe binary is missing; refusing TUN verification"
+                        .to_string();
+                    status = TunServiceStatus::Error(msg.clone());
+                    detail = Some(msg);
+                } else {
+                    match compute_file_sha256(expected_mihomo) {
+                        Ok(expected_sha) => {
+                            let matches_core = service_mihomo_sha
+                                .is_some_and(|actual| actual.eq_ignore_ascii_case(&expected_sha));
+                            if !matches_core {
+                                status = TunServiceStatus::CoreMismatch;
+                                detail = Some(
+                                    "managed service mihomo.exe SHA-256 differs from active core binary"
+                                        .into(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "failed to hash expected mihomo.exe binary for service parity check: {err}"
+                            );
+                            status = TunServiceStatus::Error(msg.clone());
+                            detail = Some(msg);
+                        }
+                    }
                 }
             }
         }
 
-        // 2. Check managed mihomo.exe SHA-256 -> CoreMismatch (only when service itself is up to date).
+        // 3. Check bundled service binary SHA-256 -> ServiceOutdated (protocol & mihomo already verified).
         if status == TunServiceStatus::Running {
-            if let Some(expected_mihomo) = expected_mihomo_path.filter(|p| p.is_file()) {
-                if let Ok(expected_sha) = compute_file_sha256(expected_mihomo) {
-                    let matches_core = ping
-                        .mihomo_sha256
-                        .as_deref()
-                        .is_some_and(|actual| actual.trim().eq_ignore_ascii_case(&expected_sha));
-                    if !matches_core {
-                        status = TunServiceStatus::CoreMismatch;
+            if let (Some(bundled), Some(running_svc_sha)) =
+                (bundled_bin.as_deref(), ping.service_sha256.as_deref())
+            {
+                if let Ok(expected_svc_sha) = compute_file_sha256(bundled) {
+                    if !expected_svc_sha.eq_ignore_ascii_case(running_svc_sha.trim()) {
+                        status = TunServiceStatus::ServiceOutdated;
                         detail = Some(
-                            "managed service mihomo.exe SHA-256 differs from active core binary"
-                                .into(),
+                            "installed helper service binary differs from bundled version".into(),
                         );
                     }
                 }
@@ -1420,26 +1472,26 @@ mod win_impl {
             return false;
         }
 
-        if let (Some(bundled), Some(running_svc_sha)) = (
-            resolve_bundled_helper_service_binary(None),
-            ping.service_sha256.as_deref(),
-        ) {
-            if let Ok(expected_svc_sha) = compute_file_sha256(&bundled) {
-                if !expected_svc_sha.eq_ignore_ascii_case(running_svc_sha.trim()) {
-                    return false;
-                }
+        // After a zero-downtime shell hot-swap, the installed helper service may still be running
+        // the prior shell's binary with an identical wire protocol and matching managed `mihomo`
+        // SHA-256. Keep it operational for TUN/L3 restarts while `probe_status_sync` continues to
+        // report `TunServiceStatus::ServiceOutdated` for optional in-app upgrades.
+        let Some(service_mihomo_sha) = ping
+            .mihomo_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if let Some(expected_mihomo) = expected_mihomo_path {
+            if !expected_mihomo.is_file() {
+                return false;
             }
-        }
-
-        if let Some(expected_mihomo) = expected_mihomo_path.filter(|p| p.is_file()) {
             let Ok(expected_sha) = compute_file_sha256(expected_mihomo) else {
                 return false;
             };
-            let matches = ping
-                .mihomo_sha256
-                .as_deref()
-                .is_some_and(|actual| actual.trim().eq_ignore_ascii_case(&expected_sha));
-            if !matches {
+            if !service_mihomo_sha.eq_ignore_ascii_case(&expected_sha) {
                 return false;
             }
         }
@@ -2126,6 +2178,52 @@ mod tests {
             "elevated_process"
         );
         assert_eq!(TunPrivilegeSource::LinuxCap.as_wire_str(), "linux_cap");
+
+        let running_snap = TunServiceSnapshot {
+            status: TunServiceStatus::Running,
+            protocol_version: Some(HELPER_PROTOCOL_VERSION),
+            ..TunServiceSnapshot::unsupported()
+        };
+        assert!(running_snap.can_operate_tun());
+
+        let compat_outdated_snap = TunServiceSnapshot {
+            status: TunServiceStatus::ServiceOutdated,
+            protocol_version: Some(HELPER_PROTOCOL_VERSION),
+            mihomo_sha256: Some("deadbeef".to_string()),
+            ..TunServiceSnapshot::unsupported()
+        };
+        assert!(!compat_outdated_snap.is_ready());
+        assert!(compat_outdated_snap.can_operate_tun());
+
+        let missing_hash_outdated_snap = TunServiceSnapshot {
+            status: TunServiceStatus::ServiceOutdated,
+            protocol_version: Some(HELPER_PROTOCOL_VERSION),
+            mihomo_sha256: None,
+            ..TunServiceSnapshot::unsupported()
+        };
+        assert!(!missing_hash_outdated_snap.can_operate_tun());
+
+        let blank_hash_outdated_snap = TunServiceSnapshot {
+            status: TunServiceStatus::ServiceOutdated,
+            protocol_version: Some(HELPER_PROTOCOL_VERSION),
+            mihomo_sha256: Some("   ".to_string()),
+            ..TunServiceSnapshot::unsupported()
+        };
+        assert!(!blank_hash_outdated_snap.can_operate_tun());
+
+        let incompat_outdated_snap = TunServiceSnapshot {
+            status: TunServiceStatus::ServiceOutdated,
+            protocol_version: Some(HELPER_PROTOCOL_VERSION + 1),
+            ..TunServiceSnapshot::unsupported()
+        };
+        assert!(!incompat_outdated_snap.can_operate_tun());
+
+        let core_mismatch_snap = TunServiceSnapshot {
+            status: TunServiceStatus::CoreMismatch,
+            protocol_version: Some(HELPER_PROTOCOL_VERSION),
+            ..TunServiceSnapshot::unsupported()
+        };
+        assert!(!core_mismatch_snap.can_operate_tun());
     }
 
     #[test]

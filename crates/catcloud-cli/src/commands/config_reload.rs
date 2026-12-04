@@ -2178,8 +2178,11 @@ pub(super) async fn build_diag_payload(paths: &AppPaths, reveal_secrets: bool) -
         .ok()
         .and_then(|r| r.path);
     let service_snap = probe_cli_tun_service_snapshot(paths, mihomo_bin.as_deref());
-    let tun_privilege_source =
-        resolve_cli_tun_privilege_source(&caps, mihomo_bin.as_deref(), service_snap.is_ready());
+    let tun_privilege_source = resolve_cli_tun_privilege_source(
+        &caps,
+        mihomo_bin.as_deref(),
+        service_snap.can_operate_tun(),
+    );
     let tun_configured = cfg.tun.enabled;
     let (tun_enabled, tun_needs_elevation, tun_runtime_source) =
         resolve_cli_effective_tun_state(paths, &cfg, &caps, mihomo_bin.as_deref()).await;

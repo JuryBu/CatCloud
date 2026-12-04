@@ -111,11 +111,11 @@ where
         old_tun_ready = is_tun_privilege_ready_for_config(state, &old);
         next_tun_ready = is_tun_privilege_ready_for_config(state, &next);
     }
-    let old_eff_tun = old.tun.enabled && old_tun_ready;
-    let next_eff_tun = next.tun.enabled && next_tun_ready;
     let old_rt = state.snapshot_runtime();
     let was_core_running = old_rt.running || state.adapter.has_live_controller().await;
     let was_tun_active = is_live_tun_active(state, &old, &old_rt, was_core_running);
+    let old_eff_tun = (old.tun.enabled && old_tun_ready) || was_tun_active;
+    let next_eff_tun = next.tun.enabled && (next_tun_ready || was_tun_active);
 
     if !old.tun.enabled && next.tun.enabled && !next_tun_ready {
         return Err(tun_needs_admin_error_message());
@@ -163,7 +163,8 @@ where
         && !state.adapter.has_live_controller().await;
 
     let latest_before_stop = state.snapshot_config();
-    let latest_eff_tun = effective_tun_enabled(state, &latest_before_stop);
+    let latest_eff_tun = effective_tun_enabled(state, &latest_before_stop)
+        || (latest_before_stop.tun.enabled && was_tun_active);
     if disabling_all_proxy
         && was_core_running
         && !latest_before_stop.system_proxy.enabled

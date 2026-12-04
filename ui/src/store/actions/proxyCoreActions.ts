@@ -17,7 +17,8 @@ function mergeServiceStatusIntoRuntime(
   svc: TunServiceStatusDto,
   serviceModeEnabled: boolean
 ): CoreRuntimeInfo {
-  const serviceActive = svc.status === "running" && serviceModeEnabled;
+  const serviceOperational = svc.can_operate_tun ?? svc.status === "running";
+  const serviceActive = serviceOperational && serviceModeEnabled;
   const nextPrivilegeSource = serviceActive
     ? "service"
     : runtime.tun_privilege_source === "service"
@@ -529,7 +530,8 @@ export function createProxyCoreActions(core: StoreCore) {
           try {
             const svc = await catcloudApi.getTunServiceStatus();
             const serviceModeEnabled = Boolean(core.getState().config.tun_service_mode);
-            if (svc.status === "running" && serviceModeEnabled) {
+            const serviceOperational = svc.can_operate_tun ?? svc.status === "running";
+            if (serviceOperational && serviceModeEnabled) {
               const freshRuntime = await catcloudApi.getRuntimeInfo().catch(() => null);
               core.setState((prev) => {
                 const useSvc = Boolean(prev.config.tun_service_mode);

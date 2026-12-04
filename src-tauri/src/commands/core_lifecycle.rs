@@ -658,15 +658,23 @@ pub async fn try_adopt_handoff_core_internal(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let (status, effective_secret) = state
+    let (mut status, effective_secret) = state
         .adapter
         .adopt_from_handoff(ticket, next_secret_for_service)
         .await
         .map_err(|e| format!("零断流交接认领在跑核心失败：{e}"))?;
 
     // Rebuild in-memory node/group mappings & `hot_reload` baseline without touching the live
-    // core so subsequent node switches, L1/L2 hot reloads, and UI views stay 100% consistent.
-    let eff_cfg = effective_config_for_runtime(state, &cfg);
+    // core's active TUN state. Preserve `eff_cfg.tun.enabled = true` whenever the adopted live
+    // core is genuinely running TUN (even if the installed helper service binary is from the
+    // prior shell version), and avoid false unchanged skips when the upgraded shell's compiler
+    // produces semantically different YAML than the on-disk `runtime.yaml`.
+    let mut eff_cfg = effective_config_for_runtime(state, &cfg);
+    let live_tun_preserved = status.running && status.tun_active_in_core;
+    if cfg.tun.enabled && live_tun_preserved {
+        eff_cfg.tun.enabled = true;
+    }
+    let sync_allow_tun = is_tun_privilege_ready(state) || live_tun_preserved;
     let allocated = catcloud_core::core_adapter::CoreAllocatedPorts {
         bind_host: status.bind_host.clone(),
         mixed_port: status.mixed_port,
@@ -674,7 +682,21 @@ pub async fn try_adopt_handoff_core_internal(
         dns_port: status.dns_listen_port,
         shifted: status.shifted_ports.clone(),
     };
-    let mut seeded_sha = String::new();
+    let runtime_yaml_path = state.paths.runtime_dir.join("runtime.yaml");
+    let disk_runtime_yaml = std::fs::read_to_string(&runtime_yaml_path).ok();
+    let disk_runtime_sha = compute_file_sha256(&runtime_yaml_path).unwrap_or_default();
+    let (extra_rules, extra_filters) = state
+        .campus_tracker
+        .lock()
+        .map(|t| {
+            (
+                t.active_direct_rules().to_vec(),
+                t.active_fake_ip_filters().to_vec(),
+            )
+        })
+        .unwrap_or_default();
+    let mut compiled_yaml_for_diff: Option<String> = None;
+    let mut compiled_sha_for_diff: Option<String> = None;
     if let Ok((nodes, groups, relays)) = (|| -> Result<_, String> {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         Ok((
@@ -683,16 +705,6 @@ pub async fn try_adopt_handoff_core_internal(
             db.list_preaccel_relays(false).map_err(|e| e.to_string())?,
         ))
     })() {
-        let (extra_rules, extra_filters) = state
-            .campus_tracker
-            .lock()
-            .map(|t| {
-                (
-                    t.active_direct_rules().to_vec(),
-                    t.active_fake_ip_filters().to_vec(),
-                )
-            })
-            .unwrap_or_default();
         let empty_filter = HashMap::new();
         let compile_input = CompileInput {
             config: &eff_cfg,
@@ -705,10 +717,16 @@ pub async fn try_adopt_handoff_core_internal(
             extra_fake_ip_filters: &extra_filters,
             group_filtered_members: &empty_filter,
         };
-        if let Ok(compiled) =
+        if let Ok(mut compiled) =
             compile_mihomo_config_with_runtime_dir(&compile_input, Some(&state.paths.runtime_dir))
         {
-            seeded_sha = compiled.sha256;
+            if !sync_allow_tun {
+                let _ = catcloud_core::core_adapter::hot_reload::enforce_tun_disabled_on_compiled(
+                    &mut compiled,
+                );
+            }
+            compiled_sha_for_diff = Some(compiled.sha256.clone());
+            compiled_yaml_for_diff = Some(compiled.yaml);
             state.set_last_effective_tun_mtu(Some(compiled.stats.effective_tun_mtu));
             state.set_node_proxy_name_map(compiled.node_id_to_proxy_name);
             state.set_compiled_group_ids(Some(
@@ -720,6 +738,38 @@ pub async fn try_adopt_handoff_core_internal(
             ));
         }
     }
+
+    // Compare compiled YAML against on-disk `runtime.yaml` ignoring only the ephemeral top-level
+    // `secret:` line (which ClaimHandoff rotates on every service handoff) and any UTF-8 BOM so
+    // identical shells stay 100% zero-reload while compiler/rule upgrades push an immediate safe L2 sync.
+    let strip_top_level_secret = |yaml: &str| -> String {
+        yaml.strip_prefix('\u{feff}')
+            .unwrap_or(yaml)
+            .lines()
+            .filter(|line| !line.starts_with("secret:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let runtime_yaml_semantically_changed = match (
+        compiled_yaml_for_diff.as_deref(),
+        disk_runtime_yaml.as_deref(),
+    ) {
+        (Some(new_yaml), Some(old_yaml)) => {
+            strip_top_level_secret(new_yaml) != strip_top_level_secret(old_yaml)
+        }
+        (Some(_), None) => true,
+        _ => false,
+    };
+
+    // When the upgraded shell's compiled YAML is semantically identical to the on-disk YAML (only
+    // differing in the ephemeral rotated `secret:` line), seed `compiled_sha_for_diff` so the next
+    // unrelated external sync does not trigger a spurious L2 reload; otherwise seed the actual
+    // `disk_runtime_sha` so the immediate L2 sync below (and any retry) never skips as unchanged.
+    let seeded_sha = if !runtime_yaml_semantically_changed {
+        compiled_sha_for_diff.unwrap_or_else(|| disk_runtime_sha.clone())
+    } else {
+        disk_runtime_sha
+    };
 
     state
         .hot_reload
@@ -757,24 +807,82 @@ pub async fn try_adopt_handoff_core_internal(
         ),
     );
 
+    // If the upgraded shell's compiler produces a semantically different `runtime.yaml` than the
+    // on-disk YAML left by the previous shell version (e.g., new pre-acceleration or rule
+    // semantics), push an immediate zero-downtime L2 hot reload (`allow_l3_restart = false`)
+    // while strictly preserving live TUN so upgraded rules take effect right away without breaking
+    // active connections.
+    if runtime_yaml_semantically_changed {
+        let sync_outcome = state
+            .hot_reload
+            .apply_disk_reload(DiskReloadOptions {
+                force: false,
+                verify_with_binary: true,
+                allow_l3_restart: false,
+                allow_tun: sync_allow_tun,
+                extra_prepend_rules: extra_rules,
+                extra_fake_ip_filters: extra_filters,
+                ..DiskReloadOptions::default()
+            })
+            .await;
+        status = state.adapter.status().await;
+        state.update_cached_runtime(status.clone());
+        let latest_after_sync = state.snapshot_config();
+        let new_secret = state.adapter.controller_secret().await;
+        if sync_outcome.applied {
+            if status.running
+                && (new_secret != effective_secret || latest_after_sync.log_level != cfg.log_level)
+            {
+                state.attach_streams(
+                    &status.controller_host,
+                    status.controller_port,
+                    &new_secret,
+                    latest_after_sync.log_level.clone(),
+                );
+            }
+            refresh_node_proxy_name_map(state);
+            state.log_app_event(
+                "info",
+                "热重载",
+                &format!(
+                    "无感热切后检测到新版本运行配置更新，已自动执行零断流热重载（{}，回放分组 {} 个）",
+                    format_reload_level_zh(sync_outcome.level),
+                    sync_outcome.replayed_groups
+                ),
+            );
+        } else if sync_outcome.rejected {
+            let detail = sync_outcome
+                .error
+                .as_deref()
+                .map(format_mihomo_error_for_user)
+                .unwrap_or_else(|| "需要重启核心后生效".to_string());
+            state.log_app_event(
+                "info",
+                "热重载",
+                &format!("无感热切已保留现役连接，新版本配置变更暂缓自动重载（可按需手动重启核心生效）：{detail}"),
+            );
+        }
+    }
+
     // Sync standalone global pre-acceleration coordination cleanly if TUN is off and standalone
-    // WinDivert is enabled.
-    let real_tun_active = is_live_tun_active(state, &cfg, &status, status.running);
+    // WinDivert is enabled (using the latest config snapshot in case concurrent edits occurred).
+    let latest_cfg = state.snapshot_config();
+    let real_tun_active = is_live_tun_active(state, &latest_cfg, &status, status.running);
     if !real_tun_active {
         state
             .global_preaccel
             .sync_main_core_pid(status.pid.filter(|&p| p > 0));
         if !state.shutting_down.load(Ordering::SeqCst)
-            && can_auto_start_standalone_windivert(&cfg)
+            && can_auto_start_standalone_windivert(&latest_cfg)
             && load_enabled_preaccel_relays(state).is_ok_and(|relays| !relays.is_empty())
             && !state.global_preaccel.status().running
         {
-            let _ = start_global_preaccel_engine(state, &cfg).await;
+            let _ = start_global_preaccel_engine(state, &latest_cfg).await;
         }
     }
 
     crate::commands::emit_runtime_snapshot(app, state);
-    sync_tray_and_window_side_effects(app, state, &cfg);
+    sync_tray_and_window_side_effects(app, state, &latest_cfg);
     state.wake_account_guard();
     Ok(Some(build_runtime_info_dto(state)?))
 }
@@ -804,6 +912,7 @@ async fn stop_core_for_restart_locked(state: &AppState) -> Result<(), String> {
     state.set_node_proxy_name_map(HashMap::new());
     state.set_compiled_group_ids(None);
     state.set_last_effective_tun_mtu(None);
+    state.hot_reload.reset_active_state().await;
     let status = state.adapter.status().await;
     state.update_cached_runtime(status);
     if let Ok(mut m) = state.cached_metrics.write() {
@@ -1128,13 +1237,16 @@ pub(in crate::commands) async fn trigger_reload_if_running_with_force_close(
         }
     }
 
+    // Preserve live TUN whenever the running core already has TUN active so an L2 reload
+    // (e.g., node switch after a zero-downtime shell hot-swap) never silently tears down Wintun.
+    let live_tun_preserved = prev_status.running && prev_status.tun_active_in_core;
     let outcome = state
         .hot_reload
         .apply_disk_reload(DiskReloadOptions {
             force,
             verify_with_binary: true,
             allow_l3_restart,
-            allow_tun: is_tun_privilege_ready(state),
+            allow_tun: is_tun_privilege_ready(state) || live_tun_preserved,
             extra_prepend_rules: extra_rules,
             extra_fake_ip_filters: extra_filters,
             ..DiskReloadOptions::default()
@@ -1296,7 +1408,8 @@ pub async fn apply_system_proxy_internal(
         let latest_before_stop = state.snapshot_config();
         let now_rt = state.snapshot_runtime();
         let now_core_running = now_rt.running || state.adapter.has_live_controller().await;
-        let latest_eff_tun = effective_tun_enabled(state, &latest_before_stop);
+        let latest_eff_tun = effective_tun_enabled(state, &latest_before_stop)
+            || is_live_tun_active(state, &latest_before_stop, &now_rt, now_core_running);
         if !latest_before_stop.system_proxy.enabled && !latest_eff_tun && now_core_running {
             stop_core_preserving_tun_intent_internal(app, state).await?;
             state.log_app_event(
@@ -1720,7 +1833,8 @@ pub(in crate::commands) fn schedule_global_to_rule_heap_reclaim(app: &AppHandle,
                 gen_matches: st.config_generation() == expected_gen,
                 is_rule_mode: cfg.proxy_mode == ProxyMode::Rule,
                 core_running,
-                tun_enabled: effective_tun_enabled(&st, &cfg),
+                tun_enabled: effective_tun_enabled(&st, &cfg)
+                    || is_live_tun_active(&st, &cfg, &rt, core_running),
                 proxied_connections: summary.proxied_connections,
                 direct_connections: summary.direct_connections,
                 traffic_telemetry_fresh,

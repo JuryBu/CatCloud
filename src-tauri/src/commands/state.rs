@@ -1713,6 +1713,8 @@ pub struct CoreRuntimeInfoDto {
 pub struct TunServiceStatusDto {
     pub status: String,
     pub service_available: bool,
+    #[serde(default)]
+    pub can_operate_tun: bool,
     pub service_version: Option<String>,
     pub mihomo_version: Option<String>,
     pub running_core_pid: Option<u32>,
@@ -1729,6 +1731,7 @@ impl From<&TunServiceSnapshot> for TunServiceStatusDto {
         Self {
             status: snap.status.as_wire_str().to_string(),
             service_available: snap.service_available,
+            can_operate_tun: snap.can_operate_tun(),
             service_version: snap.service_version.clone(),
             mihomo_version: snap.mihomo_version.clone(),
             running_core_pid: snap.running_core_pid,

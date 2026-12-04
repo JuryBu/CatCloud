@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.2.10] - 2026-12-04
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.2.10-windows-x64-setup.exe`（安装版）或 `CatCloud-0.2.10-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.2.10-windows-arm64-setup.exe` 或 `CatCloud-0.2.10-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.2.10-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.2.10-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 无感热切交接虚拟网卡保护与跨版本规则同步根治
+- **彻底杜绝无感热切升级后热重载意外卸载虚拟网卡（TUN）**：
+  - 精确区分 Windows 后台提权服务的「协议与内核兼容可用（`can_operate_tun`）」与「二进制有新版可可选升级（`service_outdated`）」，在严格保持通信协议版本一致、凭证鉴权通过以及 `mihomo.exe` SHA-256 一致（fail-closed 拒绝缺失或空哈希）的前提下，无感换壳后后台服务无缝保持虚拟网卡控制权限，不再因壳版本号递增而将已开启的虚拟网卡误判为无权限；
+  - 桌面端热切认领、跨进程动态热重载、设置页保存、系统代理切换、内存回收及前端服务状态合并全链路统一尊重活核真实 TUN 状态，同步修复纯 TUN 模式下外部热重载可能误停核心或设置页刷新覆盖 `tun_admin_ready` 的问题；
+  - 在配置热重载核心新增内核级物理护栏：当运行中核心或磁盘配置已启用 `tun.enable: true` 时，严禁任何不带核心重启授权的 L2 热重载静默覆写为 `tun.enable: false`，并支持 UTF-8 BOM 解析与停核基线重置。
+- **修复无感热切升级后新版本规则未即时刷入活核与重载回执空转**：
+  - 无感热切认领原代理核心时改为核对磁盘真实 `runtime.yaml`（忽略 `ClaimHandoff` 轮换的临时 `secret:` 行与 UTF-8 BOM），同语义配置零重载静默接管，存在新版本编译/规则变更时自动发起一次安全的零断流 L2 热重载使新规则即时生效；
+  - 跨进程热重载在内容无变化跳过重载时诚实回报 `unchanged` 级别与日志，不再误报 `l2_hot_reload`；CLI `status` / `diag` / `doctor` / `service status` 同步对齐兼容服务权限口径。
+
 ## [0.2.9] - 2026-12-04
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

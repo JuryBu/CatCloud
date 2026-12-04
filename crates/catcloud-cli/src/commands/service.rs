@@ -36,8 +36,11 @@ pub(super) fn build_service_status_payload(paths: &AppPaths) -> Result<(Value, S
         .ok()
         .and_then(|r| r.path);
     let snapshot = probe_cli_tun_service_snapshot(paths, mihomo_bin.as_deref());
-    let priv_source =
-        resolve_cli_tun_privilege_source(&caps, mihomo_bin.as_deref(), snapshot.is_ready());
+    let priv_source = resolve_cli_tun_privilege_source(
+        &caps,
+        mihomo_bin.as_deref(),
+        snapshot.can_operate_tun(),
+    );
     let status_str = snapshot.status.as_wire_str();
     let detail = snapshot
         .detail

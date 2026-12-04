@@ -281,8 +281,9 @@ pub async fn apply_disk_config_hot_reload_internal(
     }
     let old_rt = state.snapshot_runtime();
     let was_core_running = old_rt.running || state.adapter.has_live_controller().await;
+    let live_tun_preserved = was_core_running && old_rt.tun_active_in_core;
     let was_tun_active = is_live_tun_active(state, &old_cfg, &old_rt, was_core_running);
-    let next_eff_tun = next_cfg.tun.enabled && tun_ready;
+    let next_eff_tun = next_cfg.tun.enabled && (tun_ready || live_tun_preserved);
     let wants_core_running = next_cfg.system_proxy.enabled || next_eff_tun;
     let has_nodes = has_enabled_nodes(state).unwrap_or(false);
 
@@ -491,11 +492,11 @@ pub async fn apply_disk_config_hot_reload_internal(
                     .await;
 
                     ack_applied = true;
-                    ack_level = Some(
-                        other
-                            .map(|o| o.level.as_str().to_string())
-                            .unwrap_or_else(|| "state_synced".to_string()),
-                    );
+                    ack_level = Some(match other {
+                        Some(o) if o.skipped_unchanged => "unchanged".to_string(),
+                        Some(o) => o.level.as_str().to_string(),
+                        None => "state_synced".to_string(),
+                    });
                 }
             }
         }
@@ -572,14 +573,22 @@ pub async fn apply_disk_config_hot_reload_internal(
     emit_groups_updated(app);
     emit_relays_updated(app);
     emit_nodes_updated(app);
-    state.log_app_event(
-        "info",
-        "热重载",
-        &format!(
-            "已接收外部动态配置热切并同步界面（级别：{}）",
-            ack_level.as_deref().unwrap_or("synced")
-        ),
-    );
+    if ack_level.as_deref() == Some("unchanged") {
+        state.log_app_event(
+            "info",
+            "热重载",
+            "已接收外部配置同步通知（运行配置无变化，已跳过核心重载并同步界面）",
+        );
+    } else {
+        state.log_app_event(
+            "info",
+            "热重载",
+            &format!(
+                "已接收外部动态配置热切并同步界面（级别：{}）",
+                ack_level.as_deref().unwrap_or("synced")
+            ),
+        );
+    }
 
     let ack = ConfigReloadAck {
         req_id,

@@ -300,16 +300,31 @@ fn compiled_tun_enabled(doc: &serde_yaml_ng::Value) -> bool {
         == Some(true)
 }
 
-fn read_runtime_yaml_tun_enabled(runtime_yaml_path: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(runtime_yaml_path) else {
-        return false;
-    };
-    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let Ok(mut doc) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) else {
-        return false;
-    };
+fn parse_yaml_tun_enabled_bytes(bytes: &[u8]) -> Option<bool> {
+    let raw = std::str::from_utf8(bytes).ok()?;
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut doc = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).ok()?;
     let _ = doc.apply_merge();
-    compiled_tun_enabled(&doc)
+    Some(compiled_tun_enabled(&doc))
+}
+
+/// Inspect on-disk `runtime.yaml` with tri-state error reporting:
+/// - `Ok(None)`: file does not exist yet
+/// - `Ok(Some(enabled))`: file parsed cleanly and `tun.enable` extracted (UTF-8 BOM & YAML merge safe)
+/// - `Err(())`: file exists but could not be read or parsed (fail-closed for TUN protection)
+fn read_runtime_yaml_tun_enabled_checked(runtime_yaml_path: &Path) -> Result<Option<bool>, ()> {
+    match std::fs::read(runtime_yaml_path) {
+        Ok(bytes) => parse_yaml_tun_enabled_bytes(&bytes).map(Some).ok_or(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn read_runtime_yaml_tun_enabled(runtime_yaml_path: &Path) -> bool {
+    matches!(
+        read_runtime_yaml_tun_enabled_checked(runtime_yaml_path),
+        Ok(Some(true))
+    )
 }
 
 /// Inspect on-disk `runtime.yaml` to recover the active effective `tun.mtu` when TUN is enabled.
@@ -552,6 +567,20 @@ impl HotReloadCoordinator {
         if !active_selections.is_empty() {
             guard.last_active_selections = active_selections;
         }
+    }
+
+    /// Reset cached active reload baseline (called after stopping the managed core so subsequent
+    /// offline pre-flight validations do not misclassify stale on-disk `runtime.yaml` as a live
+    /// TUN transition).
+    pub async fn reset_active_state(&self) {
+        let _op_guard = self.op_lock.lock().await;
+        let mut guard = self.state.lock().await;
+        guard.last_applied_config = None;
+        guard.last_compiled_hash = None;
+        guard.last_snapshot_fingerprint = None;
+        guard.last_effective_tun_mtu = None;
+        guard.last_tun_route_exclude = None;
+        guard.last_tun_inet4_address = None;
     }
 
     /// Canonical path for the active runtime Mihomo YAML under `paths.runtime_dir`.
@@ -807,33 +836,100 @@ impl HotReloadCoordinator {
             );
         }
 
-        // 6b. When compiled TUN is enabled (including via `inline_override_yaml`) and either the
-        //     compiled effective TUN MTU crosses (e.g. 1500 <-> 1400), `tun.route-exclude-address`
-        //     changes, or `tun.inet4-address` changes, escalate to L3CoreRestart so Wintun /
-        //     virtual NIC routes rebuild cleanly under `allow_l3_restart`.
+        // 6a. Fast no-op deduplication before TUN diff escalation: when not forced, not already
+        //     classified as L3, and the compiled YAML SHA-256 matches the last applied digest
+        //     verbatim, skip without disturbing the running core or mis-escalating a pure no-op.
         let mut compiled_tun_is_enabled = compiled_tun_enabled(&compiled.value);
         let mut compiled_route_exclude = compiled_tun_route_exclude(&compiled.value);
         let mut compiled_inet4_address = compiled_tun_inet4_address(&compiled.value);
+        if !options.force
+            && level != ReloadLevel::L3CoreRestart
+            && prev_hash.as_deref() == Some(compiled.sha256.as_str())
+        {
+            let warnings: Vec<String> = compiled
+                .validation
+                .warnings()
+                .iter()
+                .map(|w| format!("[{}] {}", w.code, w.message))
+                .collect();
+            let mut guard = self.state.lock().await;
+            guard.last_effective_tun_mtu =
+                compiled_tun_is_enabled.then_some(compiled.stats.effective_tun_mtu);
+            guard.last_tun_route_exclude = compiled_tun_is_enabled.then_some(compiled_route_exclude);
+            guard.last_tun_inet4_address =
+                compiled_tun_is_enabled.then_some(compiled_inet4_address);
+            guard.last_applied_config = Some(effective_cfg);
+            return ReloadOutcome {
+                applied: false,
+                level,
+                skipped_unchanged: true,
+                rejected: false,
+                config_hash: Some(compiled.sha256),
+                replayed_groups: 0,
+                shifted_ports: Vec::new(),
+                warnings,
+                error: None,
+                applied_at: Utc::now().to_rfc3339(),
+            };
+        }
+
+        // 6b. Protect live TUN virtual NIC integrity across L2 hot reloads:
+        //     - If the effective compiled `tun.enable` flag flips relative to the active core or
+        //       on-disk `runtime.yaml` (e.g., an unprivileged caller accidentally passing
+        //       `allow_tun = false` against a live TUN core), escalate to L3CoreRestart so
+        //       `allow_l3_restart = false` strictly rejects instead of silently tearing down the
+        //       virtual NIC via L2 `PUT /configs`.
+        //     - When compiled TUN is enabled (including via `inline_override_yaml`) and either the
+        //       compiled effective TUN MTU crosses (e.g. 1500 <-> 1400), `tun.route-exclude-address`
+        //       changes, or `tun.inet4-address` changes, escalate to L3CoreRestart so Wintun /
+        //       virtual NIC routes rebuild cleanly under `allow_l3_restart`.
         let live_runtime_yaml_path = self.runtime_yaml_path();
+        let has_live_baseline = current_status.running || prev_cfg.is_some();
+        let disk_tun_checked = if has_live_baseline {
+            read_runtime_yaml_tun_enabled_checked(&live_runtime_yaml_path)
+        } else {
+            Ok(None)
+        };
+        let live_disk_tun_enabled = matches!(disk_tun_checked, Ok(Some(true)));
+        let live_core_managed_tun_off = current_status.running
+            && !current_status.tun_active_in_core
+            && current_status.pid.is_some()
+            && prev_cfg.as_ref().is_none_or(|c| !c.tun.enabled);
+        let live_tun_was_enabled = if live_core_managed_tun_off {
+            false
+        } else if current_status.running && current_status.tun_active_in_core {
+            true
+        } else if prev_cfg.as_ref().is_some_and(|c| c.tun.enabled) {
+            true
+        } else {
+            match disk_tun_checked {
+                Ok(Some(v)) => v,
+                Ok(None) => false,
+                // Fail-closed: if `runtime.yaml` exists on disk but cannot be read/parsed while a
+                // baseline exists, refuse to silently overwrite with `tun.enable: false` over L2.
+                Err(()) => !compiled_tun_is_enabled,
+            }
+        };
+        let effective_tun_enable_changed =
+            has_live_baseline && (live_tun_was_enabled != compiled_tun_is_enabled);
         let live_prev_tun_mtu = prev_effective_tun_mtu.or_else(|| {
-            if current_status.running || prev_cfg.is_some() {
+            if has_live_baseline {
                 read_live_tun_mtu_from_path(&live_runtime_yaml_path).or_else(|| {
-                    read_runtime_yaml_tun_enabled(&live_runtime_yaml_path)
-                        .then_some(DEFAULT_LIVE_TUN_MTU)
+                    live_disk_tun_enabled.then_some(DEFAULT_LIVE_TUN_MTU)
                 })
             } else {
                 None
             }
         });
         let live_prev_tun_route_exclude = prev_tun_route_exclude.or_else(|| {
-            if current_status.running || prev_cfg.is_some() {
+            if has_live_baseline {
                 read_live_tun_route_exclude_from_path(&live_runtime_yaml_path)
             } else {
                 None
             }
         });
         let live_prev_tun_inet4_address = prev_tun_inet4_address.or_else(|| {
-            if current_status.running || prev_cfg.is_some() {
+            if has_live_baseline {
                 read_live_tun_inet4_address_from_path(&live_runtime_yaml_path)
             } else {
                 None
@@ -850,13 +946,19 @@ impl HotReloadCoordinator {
             && live_prev_tun_inet4_address
                 .as_ref()
                 .is_some_and(|prev_addr| prev_addr != &compiled_inet4_address);
-        if (effective_tun_mtu_changed
+        if (effective_tun_enable_changed
+            || effective_tun_mtu_changed
             || effective_tun_route_exclude_changed
             || effective_tun_inet4_address_changed)
             && level != ReloadLevel::L3CoreRestart
         {
             if !options.allow_l3_restart {
-                let detail = if effective_tun_mtu_changed {
+                let detail = if effective_tun_enable_changed {
+                    format!(
+                        "effective TUN enable state changed ({} -> {})",
+                        live_tun_was_enabled, compiled_tun_is_enabled
+                    )
+                } else if effective_tun_mtu_changed {
                     format!(
                         "effective TUN MTU changed ({} -> {})",
                         live_prev_tun_mtu.unwrap_or(DEFAULT_LIVE_TUN_MTU),
@@ -1115,8 +1217,8 @@ impl HotReloadCoordinator {
 
             let prev_yaml_tun_enabled = previous_runtime_yaml
                 .as_deref()
-                .and_then(|bytes| serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(bytes).ok())
-                .is_some_and(|doc| compiled_tun_enabled(&doc));
+                .and_then(parse_yaml_tun_enabled_bytes)
+                .unwrap_or(false);
             let prev_tun_enabled =
                 prev_cfg.as_ref().is_some_and(|c| c.tun.enabled) || prev_yaml_tun_enabled;
 
@@ -3212,5 +3314,112 @@ mod tests {
             classify_config_diff(&base, &main_core_change),
             ReloadLevel::L2HotReload
         );
+    }
+
+    #[tokio::test]
+    async fn l2_hot_reload_refuses_silent_tun_teardown_even_when_seeded_baseline_was_masked() {
+        let paths = temp_paths("l2-no-silent-tun-teardown");
+        let mut cfg = AppConfig::default();
+        cfg.tun.enabled = true;
+        cfg.system_proxy.enabled = true;
+        save(&paths, &cfg).unwrap();
+
+        let adapter = Arc::new(MihomoAdapter::new(Arc::new(JobGuard::new().unwrap())).unwrap());
+        let coordinator = HotReloadCoordinator::new(paths.clone(), adapter);
+
+        // 1. Establish a live runtime.yaml with `tun.enable: true`.
+        let out_init = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                verify_with_binary: false,
+                allow_l3_restart: true,
+                allow_tun: true,
+                snapshot_override: Some(DiskReloadSnapshot::default()),
+                ..Default::default()
+            })
+            .await;
+        assert!(out_init.applied, "initial TUN write failed: {:?}", out_init.error);
+        let original_yaml = std::fs::read_to_string(coordinator.runtime_yaml_path()).unwrap();
+        assert!(read_runtime_yaml_tun_enabled(&coordinator.runtime_yaml_path()));
+
+        // 2. Simulate a buggy/stale handoff seed where `last_applied_config.tun.enabled` was
+        //    clamped to `false` while disk `runtime.yaml` still runs `tun.enable: true`.
+        let mut masked_seed_cfg = cfg.clone();
+        masked_seed_cfg.tun.enabled = false;
+        coordinator
+            .seed_active_state(
+                masked_seed_cfg,
+                "stale-hash".to_string(),
+                AllocatedPorts {
+                    bind_host: "127.0.0.1".to_string(),
+                    mixed_port: cfg.mixed_port,
+                    controller_port: cfg.controller_port,
+                    dns_port: cfg.dns_listen_port,
+                    shifted: Vec::new(),
+                },
+                "test-secret".to_string(),
+            )
+            .await;
+
+        // 3. Trigger an L2-only reload (`allow_l3_restart = false`) with `allow_tun = false`
+        //    after a benign L2 config change. The 6b gate MUST reject instead of silently
+        //    overwriting `runtime.yaml` with `tun.enable: false`.
+        cfg.log_level = crate::models::CoreLogLevel::Warning;
+        save(&paths, &cfg).unwrap();
+        let out_blocked = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                force: false,
+                verify_with_binary: false,
+                allow_l3_restart: false,
+                allow_tun: false,
+                snapshot_override: Some(DiskReloadSnapshot::default()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            out_blocked.rejected,
+            "L2 reload must reject silent TUN teardown; got: {:?}",
+            out_blocked
+        );
+        assert_eq!(out_blocked.level, ReloadLevel::L3CoreRestart);
+        assert!(
+            out_blocked
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("effective TUN enable state changed (true -> false)"),
+            "unexpected error detail: {:?}",
+            out_blocked.error
+        );
+        let after_yaml = std::fs::read_to_string(coordinator.runtime_yaml_path()).unwrap();
+        assert_eq!(
+            after_yaml, original_yaml,
+            "rejected reload must leave on-disk runtime.yaml completely untouched"
+        );
+        assert!(read_runtime_yaml_tun_enabled(&coordinator.runtime_yaml_path()));
+
+        // 4. After stopping core and calling `reset_active_state()`, offline pre-flight validation
+        //    under `allow_tun = false` must NOT be falsely rejected due to the stale on-disk YAML.
+        coordinator.reset_active_state().await;
+        let out_offline = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                force: false,
+                verify_with_binary: false,
+                allow_l3_restart: false,
+                allow_tun: false,
+                snapshot_override: Some(DiskReloadSnapshot::default()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            out_offline.applied && !out_offline.rejected,
+            "offline reload after reset_active_state must succeed; got: {:?}",
+            out_offline
+        );
+
+        // 5. UTF-8 BOM-prefixed runtime.yaml parses `tun.enable: true` reliably.
+        let bom_yaml = "\u{feff}tun:\n  enable: true\n";
+        assert_eq!(parse_yaml_tun_enabled_bytes(bom_yaml.as_bytes()), Some(true));
+
+        let _ = std::fs::remove_dir_all(&paths.root_data_dir);
     }
 }

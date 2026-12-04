@@ -637,7 +637,7 @@ pub(super) async fn build_status_payload(paths: &AppPaths) -> Result<(Value, Str
         .ok()
         .and_then(|r| r.path);
     let service_snap = probe_cli_tun_service_snapshot(paths, mihomo_bin.as_deref());
-    let service_ready = cfg.tun.service_mode && service_snap.is_ready();
+    let service_ready = cfg.tun.service_mode && service_snap.can_operate_tun();
     let tun_privilege_source =
         resolve_cli_tun_privilege_source(&caps, mihomo_bin.as_deref(), service_ready);
     let tun_privilege_ready = tun_privilege_source != TunPrivilegeSource::None;

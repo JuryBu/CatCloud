@@ -646,6 +646,7 @@ export interface CoreRuntimeInfo {
 export interface TunServiceStatusDto {
   status: TunServiceStatusKind;
   service_available: boolean;
+  can_operate_tun?: boolean;
   service_version: string | null;
   mihomo_version: string | null;
   running_core_pid: number | null;

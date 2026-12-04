@@ -333,15 +333,16 @@ pub fn effective_tun_enabled(state: &AppState, cfg: &AppConfig) -> bool {
 
 
 /// Unified runtime check for whether CatCloud's own TUN virtual NIC is genuinely active inside the
-/// live Mihomo core (consistently checking `rt.running`, `effective_tun_enabled`, and
-/// `rt.tun_active_in_core` across all desktop control-plane modules).
+/// live Mihomo core (consistently honoring `rt.tun_active_in_core` so a running core with live
+/// TUN is never falsely reported as off after a zero-downtime shell hot-swap, while a failed TUN
+/// core with `tun_active_in_core == false` is never falsely reported as green).
 pub(crate) fn is_live_tun_active(
-    state: &AppState,
+    _state: &AppState,
     cfg: &AppConfig,
     rt: &catcloud_core::core_adapter::CoreRuntimeStatus,
     core_running: bool,
 ) -> bool {
-    core_running && effective_tun_enabled(state, cfg) && rt.tun_active_in_core
+    core_running && cfg.tun.enabled && rt.tun_active_in_core
 }
 
 
@@ -572,16 +573,18 @@ fn build_tray_menu_state_with_verify_override(
         .map(|(_, ms)| ms)
         .unwrap_or(global_status.verify_latency_ms);
     let tun_priv_source = resolve_tun_privilege_source(state);
-    let tun_ready = tun_priv_source != TunPrivilegeSource::None;
+    let live_tun_on_core = rt.running && cfg.tun.enabled && rt.tun_active_in_core;
+    let tun_ready = tun_priv_source != TunPrivilegeSource::None || live_tun_on_core;
     let eff_tun = if rt.running {
-        cfg.tun.enabled && tun_ready && rt.tun_active_in_core
+        cfg.tun.enabled && rt.tun_active_in_core
     } else {
         cfg.tun.enabled && tun_ready
     };
     let tun_need_elev = cfg.tun.enabled && !tun_ready;
-    let tun_via_service = tun_priv_source == TunPrivilegeSource::Service;
+    let tun_via_service = tun_priv_source == TunPrivilegeSource::Service
+        || (live_tun_on_core && rt.managed_by_service);
     let eff_tun_ready_for_takeover = if rt.running {
-        tun_ready && rt.tun_active_in_core
+        rt.tun_active_in_core
     } else {
         tun_ready
     };
@@ -746,16 +749,18 @@ pub(in crate::commands) fn build_tray_visual_state_with_verify_override(
     };
     let is_direct_mode = effective_proxy_mode == ProxyMode::Direct;
     let tun_priv_source = resolve_tun_privilege_source(state);
-    let tun_ready = tun_priv_source != TunPrivilegeSource::None;
+    let live_tun_on_core = rt.running && cfg.tun.enabled && rt.tun_active_in_core;
+    let tun_ready = tun_priv_source != TunPrivilegeSource::None || live_tun_on_core;
     let eff_tun = if rt.running {
-        cfg.tun.enabled && tun_ready && rt.tun_active_in_core
+        cfg.tun.enabled && rt.tun_active_in_core
     } else {
         cfg.tun.enabled && tun_ready
     };
     let tun_need_elev = cfg.tun.enabled && !tun_ready;
-    let tun_via_service = tun_priv_source == TunPrivilegeSource::Service;
+    let tun_via_service = tun_priv_source == TunPrivilegeSource::Service
+        || (live_tun_on_core && rt.managed_by_service);
     let eff_tun_ready_for_takeover = if rt.running {
-        tun_ready && rt.tun_active_in_core
+        rt.tun_active_in_core
     } else {
         tun_ready
     };
@@ -924,7 +929,7 @@ pub fn resolve_tun_privilege_source_for_config(
     }
     #[cfg(target_os = "windows")]
     {
-        if cfg.tun.service_mode && state.cached_tun_service_snapshot().is_ready() {
+        if cfg.tun.service_mode && state.cached_tun_service_snapshot().can_operate_tun() {
             return TunPrivilegeSource::Service;
         }
     }
@@ -1255,10 +1260,13 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
     let preaccel_verify_degraded = cfg.preaccel.enabled && verify_state_trimmed == "degraded";
     let preaccel_verify_probing = cfg.preaccel.enabled && verify_state_trimmed == "probing";
     let svc_snap = state.cached_tun_service_snapshot();
+    let live_tun_on_core = rt.running && cfg.tun.enabled && rt.tun_active_in_core;
     let tun_priv_source = if caps.is_elevated {
         TunPrivilegeSource::ElevatedProcess
     } else if cfg!(target_os = "windows") {
-        if cfg.tun.service_mode && svc_snap.is_ready() {
+        if (cfg.tun.service_mode && svc_snap.can_operate_tun())
+            || (live_tun_on_core && rt.managed_by_service)
+        {
             TunPrivilegeSource::Service
         } else {
             TunPrivilegeSource::None
@@ -1266,7 +1274,7 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
     } else {
         resolve_tun_privilege_source_for_config(state, &cfg)
     };
-    let tun_admin_ready = tun_priv_source != TunPrivilegeSource::None;
+    let tun_admin_ready = tun_priv_source != TunPrivilegeSource::None || live_tun_on_core;
     let eff_tun_by_priv = cfg.tun.enabled && tun_admin_ready;
     // Prevent false-green TUN reporting across BOTH service-managed and elevated local cores
     // whenever the live core controller confirmed TUN did not activate.

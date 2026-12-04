@@ -1978,9 +1978,10 @@ fn stage29_tun_service_dtos_serialize_expected_contract_and_map_snapshots() {
 
     let status_json = serde_json::to_value(&status_dto).expect("serialize TunServiceStatusDto");
     let status_obj = status_json.as_object().expect("status JSON object");
-    assert_eq!(status_obj.len(), 6);
+    assert_eq!(status_obj.len(), 7);
     assert_eq!(status_obj["status"], "running");
     assert_eq!(status_obj["service_available"], true);
+    assert_eq!(status_obj["can_operate_tun"], true);
     assert_eq!(status_obj["service_version"], "0.1.6");
     assert_eq!(status_obj["mihomo_version"], "v1.19.34");
     assert_eq!(status_obj["running_core_pid"], 4321);
@@ -2381,5 +2382,108 @@ fn v027_tun_fallback_and_conflict_formatting_and_live_tun_check() {
     );
     assert_eq!(dto.tun_fallback_reason.as_deref(), Some(already_exists_msg.as_str()));
     assert_eq!(dto.third_party_tun_conflict.as_deref(), Some(conflict_msg.as_str()));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn hot_swap_compatible_service_outdated_preserves_tun_privilege_and_live_dto() {
+    use catcloud_core::core_adapter::{
+        HELPER_PROTOCOL_VERSION, TunServiceSnapshot, TunServiceStatus,
+    };
+
+    let tmp = std::env::temp_dir().join(format!(
+        "catcloud_v0210_hotswap_svc_outdated_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let paths = AppPaths::from_data_dir(tmp.clone(), true).expect("temp paths");
+    let mut cfg = AppConfig::default();
+    cfg.tun.enabled = true;
+    cfg.tun.service_mode = true;
+    cfg.system_proxy.enabled = true;
+
+    let state = AppState::new(
+        paths,
+        cfg.clone(),
+        Storage::open_in_memory().expect("mem db"),
+        Arc::new(JobGuard::new().expect("job guard")),
+    );
+
+    // 1. After a zero-downtime shell hot-swap, the running helper service still speaks the same
+    //    `HELPER_PROTOCOL_VERSION` (and already passed mihomo SHA-256 parity) while its binary
+    //    hash belongs to the prior shell version (`ServiceOutdated`).
+    let compat_outdated = TunServiceSnapshot {
+        status: TunServiceStatus::ServiceOutdated,
+        service_available: true,
+        service_binary_path: None,
+        service_version: Some("0.2.8".to_string()),
+        protocol_version: Some(HELPER_PROTOCOL_VERSION),
+        mihomo_version: Some("v1.19.34".to_string()),
+        mihomo_sha256: Some("abc".to_string()),
+        running_core_pid: Some(4242),
+        detail: Some("installed helper service binary differs from bundled version".to_string()),
+    };
+    state.store_tun_service_snapshot(compat_outdated);
+
+    let mut rt = catcloud_core::core_adapter::CoreRuntimeStatus::default();
+    rt.running = true;
+    rt.managed_by_service = true;
+    rt.tun_active_in_core = true;
+    state.update_cached_runtime(rt.clone());
+
+    assert!(
+        is_tun_privilege_ready(&state),
+        "protocol-compatible ServiceOutdated after shell hot-swap must keep TUN privilege ready"
+    );
+    assert!(
+        effective_config_for_runtime(&state, &cfg).tun.enabled,
+        "effective_config_for_runtime must NOT strip tun.enabled under protocol-compatible ServiceOutdated"
+    );
+    assert!(is_live_tun_active(&state, &cfg, &rt, true));
+
+    let dto = build_runtime_info_dto(&state).expect("build dto");
+    assert!(dto.tun_enabled, "live TUN must remain reported as enabled");
+    assert!(
+        !dto.tun_needs_elevation,
+        "must not falsely demand elevation while protocol-compatible service runs TUN"
+    );
+    assert_eq!(
+        dto.tun_service_status, "service_outdated",
+        "Settings UI must still observe service_outdated for optional service upgrade"
+    );
+
+    // 2. Incompatible protocol version or CoreMismatch must NOT grant fresh TUN privilege,
+    //    yet an already-running core with `tun_active_in_core == true` must still be truthfully
+    //    observed as live TUN (never silently masked off).
+    let incompat = TunServiceSnapshot {
+        status: TunServiceStatus::ServiceOutdated,
+        service_available: true,
+        service_binary_path: None,
+        service_version: Some("0.1.0".to_string()),
+        protocol_version: Some(HELPER_PROTOCOL_VERSION + 99),
+        mihomo_version: None,
+        mihomo_sha256: None,
+        running_core_pid: Some(4242),
+        detail: Some("protocol version mismatch".to_string()),
+    };
+    state.store_tun_service_snapshot(incompat);
+
+    if !catcloud_core::platform::default_platform()
+        .capabilities()
+        .is_elevated
+    {
+        assert!(
+            !is_tun_privilege_ready(&state),
+            "incompatible protocol version must NOT report TUN privilege ready"
+        );
+    }
+    assert!(
+        is_live_tun_active(&state, &cfg, &rt, true),
+        "live core with active TUN must still be observed as live TUN"
+    );
+    let dto_live = build_runtime_info_dto(&state).expect("build live dto");
+    assert!(dto_live.tun_enabled);
+    assert!(!dto_live.tun_needs_elevation);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

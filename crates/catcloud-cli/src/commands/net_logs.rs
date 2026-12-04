@@ -1494,8 +1494,11 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
             ),
         };
     let service_snap = probe_cli_tun_service_snapshot(paths, bin_res.path.as_deref());
-    let tun_privilege_source =
-        resolve_cli_tun_privilege_source(&caps, bin_res.path.as_deref(), service_snap.is_ready());
+    let tun_privilege_source = resolve_cli_tun_privilege_source(
+        &caps,
+        bin_res.path.as_deref(),
+        service_snap.can_operate_tun(),
+    );
     let tun_privilege_ready = tun_privilege_source != TunPrivilegeSource::None;
     let tun_configured = cfg.tun.enabled;
     let has_live_tun_connections = if core_running {
