@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "catcloud-cli"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "anyhow",
  "catcloud-core",
@@ -406,10 +406,11 @@ dependencies = [
 
 [[package]]
 name = "catcloud-core"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "catcloud-windivert",
  "chrono",
  "hex",
  "image",
@@ -437,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "catcloud-desktop"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -467,8 +468,9 @@ dependencies = [
 
 [[package]]
 name = "catcloud-service"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
+ "catcloud-windivert",
  "chrono",
  "hex",
  "rand 0.9.5",
@@ -477,6 +479,18 @@ dependencies = [
  "serde_yaml_ng",
  "sha2 0.10.9",
  "tokio",
+ "url",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "catcloud-windivert"
+version = "0.2.11"
+dependencies = [
+ "serde",
+ "tokio",
+ "tracing",
+ "url",
  "windows-sys 0.59.0",
 ]
 

@@ -350,9 +350,11 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
           }));
           if (nextGlobal.windivert_available) {
             core.pushToast(
-              nextGlobal.is_elevated
+              nextGlobal.is_elevated || nextGlobal.service_supports_global_preaccel
                 ? "官方提速组件（WinDivert v2.2.2）已校验就绪，可自动加速其它代理软件"
-                : "官方提速组件已校验就绪，以管理员身份重启即可自动加速其它代理软件",
+                : nextGlobal.service_upgrade_required
+                  ? "官方提速组件已校验就绪，升级一次后台服务即可免管理员自动加速其它代理软件"
+                  : "官方提速组件已校验就绪，以管理员身份重启即可自动加速其它代理软件",
               "ok",
               4600
             );

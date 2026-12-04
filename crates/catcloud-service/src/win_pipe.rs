@@ -20,6 +20,11 @@ use crate::protocol::{
     HELPER_PROTOCOL_VERSION, HelperRpcCommand, HelperRpcRequest, HelperRpcResponse,
     MAX_RPC_LINE_BYTES, SERVICE_VERSION, constant_time_token_eq,
 };
+#[cfg(not(target_arch = "aarch64"))]
+use crate::runtime::{
+    ReverifyGlobalPreAccelInput, StartGlobalPreAccelInput, StopGlobalPreAccelInput,
+    SyncGlobalPreAccelRuntimeInput,
+};
 use crate::runtime::{CoreRuntimeManager, ReloadCoreInput, StartCoreInput, StopCoreInput};
 use crate::win_acl::{OwnedSecurityDescriptor, build_pipe_sddl, verify_pipe_client_identity};
 use std::ffi::c_void;
@@ -268,6 +273,8 @@ async fn dispatch_rpc_command(
                 config_path: snap.config_path,
                 controller_port: snap.controller_port,
                 started_at: snap.started_at,
+                supports_global_preaccel: Some(cfg!(all(windows, not(target_arch = "aarch64")))),
+                global_preaccel_running: Some(ctx.runtime.is_global_preaccel_running()),
                 ..HelperRpcResponse::default()
             }
         }
@@ -469,6 +476,8 @@ async fn dispatch_rpc_command(
                 controller_port: snap.controller_port,
                 started_at: snap.started_at,
                 stderr_tail: Some(ctx.runtime.stderr_tail()),
+                supports_global_preaccel: Some(cfg!(all(windows, not(target_arch = "aarch64")))),
+                global_preaccel_running: Some(ctx.runtime.is_global_preaccel_running()),
                 ..HelperRpcResponse::default()
             }
         }
@@ -479,6 +488,184 @@ async fn dispatch_rpc_command(
             stderr_tail: Some(ctx.runtime.stderr_tail()),
             ..HelperRpcResponse::default()
         },
+        HelperRpcCommand::StartGlobalPreAccel {
+            source_windivert_dir,
+            socks_port,
+            tunnel_pid,
+            relay_ipv4s,
+            skip_443_native,
+            scope,
+            target_processes,
+            excluded_processes,
+            excluded_pids,
+            main_core_pid,
+            system_proxy_port,
+            probe_urls,
+        } => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let _ = (
+                    source_windivert_dir,
+                    socks_port,
+                    tunnel_pid,
+                    relay_ipv4s,
+                    skip_443_native,
+                    scope,
+                    target_processes,
+                    excluded_processes,
+                    excluded_pids,
+                    main_core_pid,
+                    system_proxy_port,
+                    probe_urls,
+                );
+                HelperRpcResponse::err(
+                    "ERR:UNSUPPORTED_ARCH",
+                    catcloud_windivert::WINDIVERT_ARM64_UNSUPPORTED_MSG,
+                )
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let input = StartGlobalPreAccelInput {
+                    source_windivert_dir,
+                    socks_port,
+                    tunnel_pid,
+                    relay_ipv4s,
+                    skip_443_native,
+                    scope,
+                    target_processes,
+                    excluded_processes,
+                    excluded_pids,
+                    main_core_pid,
+                    system_proxy_port,
+                    probe_urls,
+                    client_pid,
+                };
+                match ctx.runtime.start_global_preaccel(input).await {
+                    Ok(gp_snap) => HelperRpcResponse {
+                        ok: true,
+                        service_version: Some(SERVICE_VERSION.to_string()),
+                        protocol_version: Some(HELPER_PROTOCOL_VERSION),
+                        supports_global_preaccel: Some(true),
+                        global_preaccel_running: Some(gp_snap.running),
+                        global_preaccel: Some(gp_snap),
+                        ..HelperRpcResponse::default()
+                    },
+                    Err(err) => HelperRpcResponse::err(err.code, err.message),
+                }
+            }
+        }
+        HelperRpcCommand::StopGlobalPreAccel { teardown_service } => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let _ = teardown_service;
+                HelperRpcResponse::err(
+                    "ERR:UNSUPPORTED_ARCH",
+                    catcloud_windivert::WINDIVERT_ARM64_UNSUPPORTED_MSG,
+                )
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let gp_snap = ctx
+                    .runtime
+                    .stop_global_preaccel(StopGlobalPreAccelInput { teardown_service })
+                    .await;
+                HelperRpcResponse {
+                    ok: true,
+                    service_version: Some(SERVICE_VERSION.to_string()),
+                    protocol_version: Some(HELPER_PROTOCOL_VERSION),
+                    supports_global_preaccel: Some(true),
+                    global_preaccel_running: Some(gp_snap.running),
+                    global_preaccel: Some(gp_snap),
+                    ..HelperRpcResponse::default()
+                }
+            }
+        }
+        HelperRpcCommand::StatusGlobalPreAccel => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                HelperRpcResponse::err(
+                    "ERR:UNSUPPORTED_ARCH",
+                    catcloud_windivert::WINDIVERT_ARM64_UNSUPPORTED_MSG,
+                )
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let gp_snap = ctx.runtime.status_global_preaccel();
+                HelperRpcResponse {
+                    ok: true,
+                    service_version: Some(SERVICE_VERSION.to_string()),
+                    protocol_version: Some(HELPER_PROTOCOL_VERSION),
+                    supports_global_preaccel: Some(true),
+                    global_preaccel_running: Some(gp_snap.running),
+                    global_preaccel: Some(gp_snap),
+                    ..HelperRpcResponse::default()
+                }
+            }
+        }
+        HelperRpcCommand::ReverifyGlobalPreAccel { probe_urls } => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let _ = probe_urls;
+                HelperRpcResponse::err(
+                    "ERR:UNSUPPORTED_ARCH",
+                    catcloud_windivert::WINDIVERT_ARM64_UNSUPPORTED_MSG,
+                )
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                match ctx
+                    .runtime
+                    .reverify_global_preaccel(ReverifyGlobalPreAccelInput { probe_urls })
+                    .await
+                {
+                    Ok(gp_snap) => HelperRpcResponse {
+                        ok: true,
+                        service_version: Some(SERVICE_VERSION.to_string()),
+                        protocol_version: Some(HELPER_PROTOCOL_VERSION),
+                        supports_global_preaccel: Some(true),
+                        global_preaccel_running: Some(gp_snap.running),
+                        global_preaccel: Some(gp_snap),
+                        ..HelperRpcResponse::default()
+                    },
+                    Err(err) => HelperRpcResponse::err(err.code, err.message),
+                }
+            }
+        }
+        HelperRpcCommand::SyncGlobalPreAccelRuntime {
+            main_core_pid,
+            system_proxy_port,
+        } => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let _ = (main_core_pid, system_proxy_port);
+                HelperRpcResponse::err(
+                    "ERR:UNSUPPORTED_ARCH",
+                    catcloud_windivert::WINDIVERT_ARM64_UNSUPPORTED_MSG,
+                )
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                match ctx
+                    .runtime
+                    .sync_global_preaccel_runtime(SyncGlobalPreAccelRuntimeInput {
+                        main_core_pid,
+                        system_proxy_port,
+                    })
+                    .await
+                {
+                    Ok(gp_snap) => HelperRpcResponse {
+                        ok: true,
+                        service_version: Some(SERVICE_VERSION.to_string()),
+                        protocol_version: Some(HELPER_PROTOCOL_VERSION),
+                        supports_global_preaccel: Some(true),
+                        global_preaccel_running: Some(gp_snap.running),
+                        global_preaccel: Some(gp_snap),
+                        ..HelperRpcResponse::default()
+                    },
+                    Err(err) => HelperRpcResponse::err(err.code, err.message),
+                }
+            }
+        }
     }
 }
 

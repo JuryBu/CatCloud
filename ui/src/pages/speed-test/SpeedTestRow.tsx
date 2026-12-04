@@ -599,7 +599,14 @@ function SpeedTestRowInner({
         title={formatGoogleRegionTooltip(snap, regionCode)}
       >
         <div className="flex flex-col items-start gap-1">
-          {snap?.google_clean === true ? (
+          {snap?.google_clean === true && (snap.recent_google_dirty_count ?? 0) > 0 ? (
+            <span className="inline-flex items-center gap-0.5 whitespace-nowrap rounded-full bg-[var(--amber-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--amber)]">
+              <AlertTriangle className="h-3 w-3 shrink-0" />
+              {formatI18nTemplate(dict.home.googleFlakyShortBadge, {
+                count: snap.recent_google_dirty_count ?? 0,
+              })}
+            </span>
+          ) : snap?.google_clean === true ? (
             <span className="inline-flex items-center gap-0.5 whitespace-nowrap rounded-full bg-[var(--green-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--green)]">
               <CheckCircle2 className="h-3 w-3 shrink-0" />
               正常

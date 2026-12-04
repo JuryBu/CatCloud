@@ -905,6 +905,17 @@ fn resolve_preaccel_effective_carrier_returns_off_in_direct_mode_including_eff_t
         resolve_preaccel_effective_carrier(true, false, true, false, true, false, &st_off),
         ("off", false)
     );
+
+    // Regression: stale `suspended_for_tun` left on a stopped core (or non-TUN core) MUST NOT
+    // report `main_core_tun_suspended_standalone` or `suspended_for_tun = true`.
+    assert_eq!(
+        resolve_preaccel_effective_carrier(true, true, false, false, false, false, &st_susp),
+        ("off", false)
+    );
+    assert_eq!(
+        resolve_preaccel_effective_carrier(true, true, true, false, true, false, &st_susp),
+        ("main_core_proxy_only", false)
+    );
 }
 
 #[test]

@@ -526,6 +526,25 @@ export function mergeProbeSnapshotSafe(
     }
   }
 
+  const incomingDirtyCount =
+    typeof incoming.recent_google_dirty_count === "number" &&
+    Number.isFinite(incoming.recent_google_dirty_count)
+      ? Math.max(0, Math.floor(incoming.recent_google_dirty_count))
+      : undefined;
+  const prevDirtyCount =
+    typeof prev.recent_google_dirty_count === "number" &&
+    Number.isFinite(prev.recent_google_dirty_count)
+      ? Math.max(0, Math.floor(prev.recent_google_dirty_count))
+      : 0;
+  const nextRecentGoogleDirtyCount =
+    incomingDirtyCount !== undefined ? incomingDirtyCount : prevDirtyCount;
+  const nextLastGoogleDirtyAt =
+    nextRecentGoogleDirtyCount === 0 && incomingDirtyCount === 0
+      ? null
+      : incoming.last_google_dirty_at !== undefined
+        ? (incoming.last_google_dirty_at ?? prev.last_google_dirty_at ?? null)
+        : (prev.last_google_dirty_at ?? null);
+
   return {
     ...prev,
     ...incoming,
@@ -540,6 +559,8 @@ export function mergeProbeSnapshotSafe(
     yt_gl: nextYtGl,
     google_clean: nextGoogleClean,
     google_risk_mismatch: nextGoogleRiskMismatch,
+    recent_google_dirty_count: nextRecentGoogleDirtyCount,
+    last_google_dirty_at: nextLastGoogleDirtyAt,
     keepalive_60s_ok: nextKeepalive60sOk,
     ip_clean: nextIpClean,
     ip_risk_level: nextIpRiskLevel,

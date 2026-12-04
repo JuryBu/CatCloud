@@ -203,7 +203,7 @@ pub fn validate_user_config_paths_syntax(
     Ok(())
 }
 
-fn validate_single_path_syntax(path: &Path, label: &str) -> Result<(), String> {
+pub fn validate_single_path_syntax(path: &Path, label: &str) -> Result<(), String> {
     let raw = path
         .to_str()
         .ok_or_else(|| format!("{label} must be valid UTF-8"))?;

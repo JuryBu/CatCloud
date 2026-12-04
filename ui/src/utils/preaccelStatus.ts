@@ -1,26 +1,38 @@
-import type {
-  CoreRuntimeInfo,
-  GlobalPreAccelStatus,
-  PreAccelVerifyState,
-} from "../api/tauri";
+import type { PreAccelVerifyState } from "../api/tauri";
 import {
   formatI18nTemplate,
   getUiDictSync,
   normalizeUiLanguage,
   type UiLanguage,
 } from "../i18n";
+import {
+  type GlobalPreAccelFields,
+  type PreAccelCoreState,
+  type PreAccelInstallState,
+  type PreAccelSummaryTone,
+  type RuntimePreAccelFields,
+  isRealWinDivertActive,
+  isSuspendedForTunSummaryValid,
+  normalizePreAccelInstallState,
+  normalizePreAccelVerifyState,
+  resolvePreAccelCoreState,
+} from "./preaccelCoreState.ts";
 
-export type { PreAccelVerifyState };
-
-export type PreAccelInstallState =
-  | "idle"
-  | "downloading"
-  | "verifying"
-  | "ready"
-  | "need_elevation"
-  | "failed";
-
-export type PreAccelSummaryTone = "green" | "accent" | "amber" | "red" | "muted";
+export type {
+  GlobalPreAccelFields,
+  PreAccelCoreState,
+  PreAccelInstallState,
+  PreAccelSummaryTone,
+  PreAccelVerifyState,
+  RuntimePreAccelFields,
+};
+export {
+  isRealWinDivertActive,
+  isSuspendedForTunSummaryValid,
+  normalizePreAccelInstallState,
+  normalizePreAccelVerifyState,
+  resolvePreAccelCoreState,
+};
 
 export interface PreAccelSummary {
   enabled: boolean;
@@ -39,75 +51,6 @@ export interface PreAccelSummary {
   tone: PreAccelSummaryTone;
 }
 
-export interface PreAccelCoreState {
-  enabled: boolean;
-  proxyActive: boolean;
-  realWinDivertActive: boolean;
-  localSocksActive: boolean;
-  suspendedForTun: boolean;
-  effectiveCarrier: string;
-  installState: PreAccelInstallState;
-  verifyState: PreAccelVerifyState;
-  verifyLatencyMs: number | null;
-  relayName: string | null;
-  socksPort: number | null;
-  verifyMessage: string | null;
-  lastError: string | null;
-}
-
-export type RuntimePreAccelFields = Pick<
-  CoreRuntimeInfo,
-  | "running"
-  | "system_proxy_enabled"
-  | "tun_enabled"
-  | "preaccel_active"
-  | "preaccel_enabled"
-  | "preaccel_relay_name"
-  | "global_preaccel_active"
-  | "global_preaccel_mode"
-  | "global_preaccel_socks_port"
-> & {
-  preaccel_effective_carrier?: string;
-  standalone_tunnel_suspended_for_tun?: boolean;
-  global_windivert_active?: boolean;
-  preaccel_install_state?: string;
-  global_preaccel_verify_state?: PreAccelVerifyState | string;
-  global_preaccel_verify_ms?: number | null;
-};
-
-export type GlobalPreAccelFields = Pick<
-  GlobalPreAccelStatus,
-  | "running"
-  | "mode"
-  | "socks_port"
-  | "windivert_available"
-  | "is_elevated"
-  | "last_error"
-> & {
-  is_windivert_active?: boolean;
-  install_state?: string;
-  verify_state?: PreAccelVerifyState | string;
-  verify_latency_ms?: number | null;
-  verify_message?: string | null;
-};
-
-const VALID_INSTALL_STATES = new Set<PreAccelInstallState>([
-  "idle",
-  "downloading",
-  "verifying",
-  "ready",
-  "need_elevation",
-  "failed",
-]);
-
-const VALID_VERIFY_STATES = new Set<PreAccelVerifyState>([
-  "idle",
-  "probing",
-  "verified",
-  "degraded",
-  "failed",
-]);
-
 function normalizeCopyLang(raw?: UiLanguage | string): UiLanguage {
   if (!raw) return "zh-CN";
   const lower = raw.trim().toLowerCase();
@@ -115,131 +58,6 @@ function normalizeCopyLang(raw?: UiLanguage | string): UiLanguage {
   if (lower === "ja" || lower.startsWith("ja-")) return "ja";
   if (lower === "ru" || lower.startsWith("ru-")) return "ru";
   return normalizeUiLanguage(raw) === "zh-CN" ? "en" : normalizeUiLanguage(raw);
-}
-
-export function normalizePreAccelInstallState(raw?: string | null): PreAccelInstallState {
-  const normalized = (raw ?? "").trim().toLowerCase() as PreAccelInstallState;
-  return VALID_INSTALL_STATES.has(normalized) ? normalized : "idle";
-}
-
-export function normalizePreAccelVerifyState(raw?: string | null): PreAccelVerifyState {
-  const normalized = (raw ?? "").trim().toLowerCase() as PreAccelVerifyState;
-  return VALID_VERIFY_STATES.has(normalized) ? normalized : "idle";
-}
-
-/**
- * Strictly returns true ONLY when real WinDivert kernel-level interception is running.
- * Local SOCKS5 fallback (`mode === "local_socks5"`) MUST NEVER be reported as real WinDivert active.
- */
-export function isRealWinDivertActive(
-  runtime: Pick<RuntimePreAccelFields, "global_windivert_active"> | null | undefined,
-  globalPreAccel: Pick<GlobalPreAccelFields, "running" | "mode"> | null | undefined
-): boolean {
-  return (
-    Boolean(globalPreAccel && globalPreAccel.running && globalPreAccel.mode === "windivert") ||
-    Boolean(runtime?.global_windivert_active)
-  );
-}
-
-/**
- * Pure language-independent PreAccel state resolver for store/status consumers.
- */
-export function resolvePreAccelCoreState(
-  runtime: RuntimePreAccelFields | null | undefined,
-  globalPreAccel: GlobalPreAccelFields | null | undefined,
-  configPreAccelEnabled?: boolean,
-  hasEnabledRelay?: boolean,
-  standaloneWinDivertEnabled = true
-): PreAccelCoreState {
-  const proxyActive = Boolean(
-    runtime?.running && (runtime.system_proxy_enabled || runtime.tun_enabled)
-  );
-  const rawCarrier = (runtime?.preaccel_effective_carrier ?? "").trim().toLowerCase();
-  const suspendedForTun = Boolean(
-    runtime?.standalone_tunnel_suspended_for_tun ||
-      globalPreAccel?.mode === "suspended_for_tun" ||
-      runtime?.global_preaccel_mode === "suspended_for_tun" ||
-      rawCarrier === "main_core_tun_suspended_standalone" ||
-      (runtime?.running &&
-        runtime.tun_enabled &&
-        (runtime.preaccel_enabled ?? configPreAccelEnabled ?? false))
-  );
-  const realWinDivertActive = suspendedForTun
-    ? false
-    : isRealWinDivertActive(runtime, globalPreAccel);
-  const localSocksActive = Boolean(
-    !suspendedForTun && globalPreAccel?.running && globalPreAccel.mode === "local_socks5"
-  );
-  const enabled = Boolean(
-    (runtime?.preaccel_enabled ?? configPreAccelEnabled ?? false) ||
-      realWinDivertActive ||
-      suspendedForTun
-  );
-  const effectiveCarrier = !enabled
-    ? "off"
-    : rawCarrier && rawCarrier !== "off"
-      ? rawCarrier
-      : suspendedForTun
-        ? "main_core_tun_suspended_standalone"
-        : proxyActive
-          ? "main_core_proxy_only"
-          : realWinDivertActive
-            ? "standalone_windivert"
-            : localSocksActive
-              ? "standalone_socks5"
-              : "off";
-
-  const globalState = normalizePreAccelInstallState(globalPreAccel?.install_state);
-  const runtimeState = normalizePreAccelInstallState(runtime?.preaccel_install_state);
-  let installState: PreAccelInstallState =
-    globalState !== "idle" ? globalState : runtimeState;
-
-  if (!standaloneWinDivertEnabled && installState === "need_elevation") {
-    installState = "ready";
-  }
-
-  if (
-    standaloneWinDivertEnabled &&
-    (installState === "idle" || installState === "ready") &&
-    enabled &&
-    hasEnabledRelay !== false &&
-    !realWinDivertActive &&
-    !suspendedForTun &&
-    globalPreAccel?.windivert_available &&
-    globalPreAccel.is_elevated === false
-  ) {
-    installState = "need_elevation";
-  }
-
-  const globalVerifyState = normalizePreAccelVerifyState(globalPreAccel?.verify_state);
-  const runtimeVerifyState = normalizePreAccelVerifyState(runtime?.global_preaccel_verify_state);
-  const verifyState: PreAccelVerifyState =
-    globalVerifyState !== "idle" ? globalVerifyState : runtimeVerifyState;
-
-  const rawVerifyLatency =
-    globalPreAccel?.verify_latency_ms ?? runtime?.global_preaccel_verify_ms ?? null;
-  const verifyLatencyMs =
-    typeof rawVerifyLatency === "number" &&
-    Number.isFinite(rawVerifyLatency) &&
-    rawVerifyLatency > 0
-      ? Math.round(rawVerifyLatency)
-      : null;
-
-  return {
-    enabled,
-    proxyActive,
-    realWinDivertActive,
-    localSocksActive,
-    suspendedForTun,
-    effectiveCarrier,
-    installState,
-    verifyState,
-    verifyLatencyMs,
-    relayName: runtime?.preaccel_relay_name?.trim() || null,
-    socksPort: globalPreAccel?.socks_port ?? runtime?.global_preaccel_socks_port ?? null,
-    verifyMessage: globalPreAccel?.verify_message?.trim() || null,
-    lastError: globalPreAccel?.last_error?.trim() || null,
-  };
 }
 
 export function resolvePreAccelSummary(
@@ -263,7 +81,6 @@ export function resolvePreAccelSummary(
     proxyActive,
     realWinDivertActive,
     localSocksActive,
-    suspendedForTun,
     effectiveCarrier,
     installState,
     verifyState,
@@ -324,10 +141,10 @@ export function resolvePreAccelSummary(
     };
   }
 
-  if (suspendedForTun && (runtime?.preaccel_active || relayName || proxyActive)) {
+  if (isSuspendedForTunSummaryValid(state, runtime?.preaccel_active)) {
     return {
       enabled: true,
-      proxyActive: true,
+      proxyActive,
       realWinDivertActive: false,
       localSocksActive: false,
       suspendedForTun: true,
@@ -531,6 +348,8 @@ export function resolvePreAccelSummary(
   }
 
   if (installState === "need_elevation") {
+    const upgradeRequired = Boolean(globalPreAccel?.service_upgrade_required);
+    const homeCopy = getUiDictSync(normalizeCopyLang(uiLang)).home;
     return {
       enabled: true,
       proxyActive: false,
@@ -541,10 +360,12 @@ export function resolvePreAccelSummary(
       installState,
       verifyState,
       verifyLatencyMs,
-      badgeText: copy.needAdminBadge,
+      badgeText: upgradeRequired ? homeCopy.preaccelQuickUpgradeServiceBtn : copy.needAdminBadge,
       subBadgeText: null,
-      plainText: copy.needAdminPlain,
-      detailText: fmtPort(copy.needAdminDetailWithPort, copy.needAdminDetailNoPort),
+      plainText: upgradeRequired ? homeCopy.preaccelQuickUpgradeServiceBtn : copy.needAdminPlain,
+      detailText: upgradeRequired
+        ? homeCopy.preaccelQuickUpgradeServiceDesc
+        : fmtPort(copy.needAdminDetailWithPort, copy.needAdminDetailNoPort),
       tone: "amber",
     };
   }

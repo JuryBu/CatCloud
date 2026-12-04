@@ -506,13 +506,15 @@ pub async fn toggle_preaccel_internal(
                 locate_windivert_files(&state.paths, cfg.preaccel.windivert_dir.as_deref())
                     .is_some();
             #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
-            let is_elevated = default_platform().capabilities().is_elevated;
+            let can_host_wd = default_platform().capabilities().is_elevated
+                || state.global_preaccel.helper_service_supports_global_preaccel()
+                || state.cached_tun_service_snapshot().can_host_global_preaccel();
 
             let cur_global = state.snapshot_global_preaccel();
             let engine_res: Result<GlobalPreAccelStatus, String> = if cur_global.running {
                 #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
                 {
-                    if wd_present && is_elevated && !cur_global.is_windivert_active {
+                    if wd_present && can_host_wd && !cur_global.is_windivert_active {
                         let excluded_pids = collect_excluded_pids_for_global_preaccel(state);
                         state
                             .global_preaccel
@@ -520,7 +522,7 @@ pub async fn toggle_preaccel_internal(
                             .await
                             .map_err(|e| e.to_string())
                     } else {
-                        if wd_present && !is_elevated {
+                        if wd_present && !can_host_wd {
                             state.global_preaccel.set_install_state("need_elevation");
                         }
                         Ok(state.snapshot_global_preaccel())
@@ -597,7 +599,7 @@ pub async fn toggle_preaccel_internal(
             {
                 if !wd_present {
                     maybe_spawn_auto_windivert_download(app, state, &cfg);
-                } else if !is_elevated {
+                } else if !can_host_wd {
                     state.global_preaccel.set_install_state("need_elevation");
                 }
             }
@@ -735,6 +737,9 @@ pub async fn update_global_preaccel_settings(
     } else if !tun_active {
         let relays = load_enabled_preaccel_relays(&state)?;
         if relays.is_empty() {
+            if state.global_preaccel.status().mode == "suspended_for_tun" {
+                let _ = state.global_preaccel.clear_suspended_for_tun().await;
+            }
             state.snapshot_global_preaccel()
         } else if was_running {
             let excluded_pids = collect_excluded_pids_for_global_preaccel(&state);
@@ -776,6 +781,9 @@ pub async fn update_global_preaccel_settings(
                 }
             }
         } else {
+            if state.global_preaccel.status().mode == "suspended_for_tun" {
+                let _ = state.global_preaccel.clear_suspended_for_tun().await;
+            }
             state.snapshot_global_preaccel()
         }
     } else {
@@ -879,7 +887,10 @@ pub async fn install_windivert_driver(
             ),
         );
 
-        if default_platform().capabilities().is_elevated {
+        let can_host_wd = default_platform().capabilities().is_elevated
+            || state.global_preaccel.helper_service_supports_global_preaccel()
+            || state.cached_tun_service_snapshot().can_host_global_preaccel();
+        if can_host_wd {
             // Acquire outer `config_transition_lock` before checking latest config/TUN and
             // upgrading/starting WinDivert so TUN and WinDivert can never race open.
             let _cfg_guard = state.config_transition_lock.lock().await;

@@ -413,8 +413,6 @@ pub(in crate::commands) fn format_global_preaccel_brief(
         "本地独立 443 通道（SOCKS5 运行中）"
     } else if tun_active {
         "已开启（由虚拟网卡主核心统一接管）"
-    } else if global_status.mode == "suspended_for_tun" {
-        "已挂起（等待主核心接管）"
     } else {
         "已开启（等待启动独立提速通道）"
     };

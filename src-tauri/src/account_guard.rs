@@ -17,8 +17,8 @@ use catcloud_core::models::{
     ProbeDefinition, ProbeSnapshot, ProxyMode, ProxyNode, RouteTargetMode,
 };
 use catcloud_core::probe::account_guard::{
-    AccountGuardNodeCheckReport, AccountGuardService, AccountGuardVerdict,
-    run_account_guard_probe_for_node,
+    AccountGuardNodeCheckReport, AccountGuardProbeConfig, AccountGuardService, AccountGuardVerdict,
+    run_account_guard_probe_for_node_with_config,
 };
 use catcloud_core::probe::{DEFAULT_READY_TIMEOUT, IsolatedProbeCore};
 use catcloud_core::strategy::health_pool::WatchdogDecisionEvent;
@@ -124,10 +124,44 @@ pub(crate) fn latest_required_l1_tested_at(
     newest
 }
 
+/// Resolve tiered anti-whitewash cooldown duration (in seconds) for background dirty-node
+/// rechecks based on the node's confirmed 24-hour Google dirty incident count:
+/// - `0` incidents: `Some(min_age_secs)` (preserves existing 30m default for non-Google / AI-only dirty nodes);
+/// - `1` incident: `Some(min_age_secs.max(7200))` (2 hours);
+/// - `2` incidents: `Some(min_age_secs.max(21600))` (6 hours);
+/// - `>= 3` incidents: `None` (blocks automatic background whitewash rechecks for 24h).
+pub(crate) fn stale_dirty_recheck_cooldown_secs(
+    recent_google_dirty_count: u32,
+    min_age_secs: i64,
+) -> Option<i64> {
+    let base = min_age_secs.max(60);
+    match recent_google_dirty_count {
+        0 => Some(base),
+        1 => Some(base.max(7_200)),
+        2 => Some(base.max(21_600)),
+        _ => None,
+    }
+}
+
+/// Choose the number of independent HTTP/1.1 `www.google.com/` verification passes for L1
+/// account-guard checks: nodes with any confirmed Google dirty incident in the last 24 hours
+/// are strictly verified with 3 passes (`3`), while clean nodes default to `2`.
+pub(crate) fn google_home_passes_for_snapshot(snap: Option<&ProbeSnapshot>) -> usize {
+    if snap.is_some_and(|s| s.recent_google_dirty_count > 0) {
+        3
+    } else {
+        2
+    }
+}
+
 /// Pick up to `limit` enabled group members that are currently flagged dirty/restricted by stale
-/// L1 snapshots (older than `min_age_secs`), honoring `ConditionalPool` dynamic filters and
-/// prioritizing historically fastest upload nodes so temporarily penalized high-speed nodes
-/// recover automatically instead of staying permanently sidelined behind hard gates.
+/// L1 snapshots, applying tiered anti-whitewash cooldowns based on `recent_google_dirty_count`:
+/// - When `allow_repeat_offender_fallback == false` (normal background cycles), nodes with
+///   `recent_google_dirty_count >= 3` in the past 24 hours are strictly excluded from auto-recheck.
+/// - When `allow_repeat_offender_fallback == true` (all-dirty group failover rescue only),
+///   `>= 3` repeat-offender nodes may be rechecked once older than `min_age_secs`, ranked strictly
+///   behind lower-incident nodes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pick_stale_dirty_recheck_candidates(
     group: &MultiGroup,
     nodes: &[ProxyNode],
@@ -137,12 +171,13 @@ pub(crate) fn pick_stale_dirty_recheck_candidates(
     min_age_secs: i64,
     now_utc: DateTime<Utc>,
     limit: usize,
+    allow_repeat_offender_fallback: bool,
 ) -> Vec<ProxyNode> {
     if limit == 0 {
         return Vec::new();
     }
-    let min_age = chrono::Duration::seconds(min_age_secs.max(60));
-    let mut eligible: Vec<(f64, i64, String, ProxyNode)> = Vec::new();
+    let fallback_min_secs = min_age_secs.max(60);
+    let mut eligible: Vec<(u32, f64, i64, String, ProxyNode)> = Vec::new();
     for node in nodes {
         if !node.enabled || exclude_ids.contains(&node.id) {
             continue;
@@ -156,26 +191,49 @@ pub(crate) fn pick_stale_dirty_recheck_candidates(
         if evaluate_fresh_snapshot_risk(snap, required_services).is_none() {
             continue;
         }
-        // Require a parseable timestamp strictly older than `min_age` so freshly flagged dirty
-        // records lacking per-probe metadata are never immediately re-probed.
-        let Some(ts) = latest_required_l1_tested_at(Some(snap), required_services) else {
+        let Some(cooldown_secs) =
+            stale_dirty_recheck_cooldown_secs(snap.recent_google_dirty_count, min_age_secs)
+                .or_else(|| allow_repeat_offender_fallback.then_some(fallback_min_secs))
+        else {
             continue;
         };
-        if now_utc.signed_duration_since(ts) < min_age {
+        // Require a parseable timestamp strictly older than the tiered cooldown so freshly
+        // flagged dirty records are never immediately whitewashed.
+        let mut latest_ts = latest_required_l1_tested_at(Some(snap), required_services);
+        if let Some(dirty_raw) = snap.last_google_dirty_at.as_deref() {
+            if let Ok(parsed_dirty) = DateTime::parse_from_rfc3339(dirty_raw.trim()) {
+                let dirty_utc = parsed_dirty.with_timezone(&Utc);
+                latest_ts = Some(match latest_ts {
+                    Some(cur) if cur >= dirty_utc => cur,
+                    _ => dirty_utc,
+                });
+            }
+        }
+        let Some(ts) = latest_ts else {
+            continue;
+        };
+        if now_utc.signed_duration_since(ts) < chrono::Duration::seconds(cooldown_secs) {
             continue;
         }
         let up_mbps = snap
             .up_mbps
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(0.0);
-        eligible.push((up_mbps, ts.timestamp(), node.id.clone(), node.clone()));
+        eligible.push((
+            snap.recent_google_dirty_count,
+            up_mbps,
+            ts.timestamp(),
+            node.id.clone(),
+            node.clone(),
+        ));
     }
     eligible.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then_with(|| a.1.cmp(&b.1))
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.total_cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
-    eligible.into_iter().take(limit).map(|(_, _, _, n)| n).collect()
+    eligible.into_iter().take(limit).map(|(_, _, _, _, n)| n).collect()
 }
 
 /// Return `true` when `snap` lacks any required L1 check or its oldest required L1 record is
@@ -338,7 +396,7 @@ fn load_preaccel_probe_plan(
 async fn probe_nodes_batch_locked(
     st: &AppState,
     cfg: &catcloud_core::models::AppConfig,
-    nodes_and_services: &[(ProxyNode, Vec<AccountGuardService>)],
+    nodes_and_services: &[(ProxyNode, Vec<AccountGuardService>, usize)],
     probe_defs: &[ProbeDefinition],
     per_request_timeout: Duration,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
@@ -361,7 +419,7 @@ async fn probe_nodes_batch_locked(
     std::fs::create_dir_all(&temp_root).map_err(|e| format!("创建隔离验净目录失败：{e}"))?;
 
     let (preaccel_relays, dispatch_strategy) = load_preaccel_probe_plan(st, cfg);
-    let nodes_vec: Vec<ProxyNode> = nodes_and_services.iter().map(|(n, _)| n.clone()).collect();
+    let nodes_vec: Vec<ProxyNode> = nodes_and_services.iter().map(|(n, _, _)| n.clone()).collect();
 
     let probe_core = tokio::select! {
         biased;
@@ -385,16 +443,26 @@ async fn probe_nodes_batch_locked(
     };
 
     let mut join_set = tokio::task::JoinSet::new();
-    for (node, services) in nodes_and_services {
+    for (node, services, google_home_passes) in nodes_and_services {
         let Some(port) = probe_core.port_for_node(&node.id) else {
             continue;
         };
         let nid = node.id.clone();
         let defs = probe_defs.to_vec();
         let svcs = services.clone();
+        let probe_cfg = AccountGuardProbeConfig {
+            google_home_passes: (*google_home_passes).max(1),
+        };
         join_set.spawn(async move {
-            let res = run_account_guard_probe_for_node(port, &nid, &defs, &svcs, per_request_timeout)
-                .await;
+            let res = run_account_guard_probe_for_node_with_config(
+                port,
+                &nid,
+                &defs,
+                &svcs,
+                per_request_timeout,
+                probe_cfg,
+            )
+            .await;
             (nid, res)
         });
     }
@@ -606,6 +674,7 @@ fn collect_active_guard_targets(
             min_dirty_age_secs,
             now_utc,
             1,
+            false,
         ) {
             prewarm_candidates.push(recheck_node);
         }
@@ -723,9 +792,12 @@ async fn reconcile_live_group_active_nodes(
             ),
         );
     }
+    drop(_cfg_guard);
     if reconciled_any {
         commands::emit_groups_updated(app);
         commands::emit_nodes_updated(app);
+        commands::emit_runtime_snapshot(app, st);
+        commands::refresh_tray(app, st);
     }
     reconciled_any
 }
@@ -996,8 +1068,13 @@ pub async fn verify_candidate_clean_before_switch(
         let _ = cancel_tx_for_timer.send(true);
     });
 
-    let per_req = remaining.min(Duration::from_secs(4));
-    let batch = vec![(candidate.clone(), required_services)];
+    let home_passes = google_home_passes_for_snapshot(existing_snap);
+    let per_req = if home_passes >= 3 {
+        remaining.min(Duration::from_secs(10))
+    } else {
+        remaining.min(Duration::from_secs(4))
+    };
+    let batch = vec![(candidate.clone(), required_services, home_passes)];
     let probe_res =
         probe_nodes_batch_locked(st, &cfg, &batch, &probe_defs, per_req, &mut cancel_rx).await;
     deadline_task.abort();
@@ -1129,11 +1206,12 @@ async fn run_guard_cycle(
         }
     }
 
-    let batch_items: Vec<(ProxyNode, Vec<AccountGuardService>)> = node_map
+    let batch_items: Vec<(ProxyNode, Vec<AccountGuardService>, usize)> = node_map
         .into_iter()
         .map(|(nid, node)| {
             let svcs = svc_union.remove(&nid).unwrap_or_default();
-            (node, svcs)
+            let home_passes = google_home_passes_for_snapshot(all_snaps.get(&nid));
+            (node, svcs, home_passes)
         })
         .collect();
 
@@ -1530,7 +1608,8 @@ async fn run_guard_cycle(
                 // or holds a fresh clean snapshot.
                 let mut verified_clean_candidate: Option<(ProxyNode, Option<AccountGuardVerdict>)> =
                     None;
-                let mut candidates_to_probe: Vec<(ProxyNode, Vec<AccountGuardService>)> = Vec::new();
+                let mut candidates_to_probe: Vec<(ProxyNode, Vec<AccountGuardService>, usize)> =
+                    Vec::new();
                 let mut probed_or_seen_ids: HashSet<String> = HashSet::new();
                 probed_or_seen_ids.insert(target.active_node.id.clone());
                 for cool_id in &switch_cooldowns {
@@ -1572,7 +1651,11 @@ async fn run_guard_cycle(
                         }
                         continue;
                     }
-                    candidates_to_probe.push((cnode.clone(), target.required_services.clone()));
+                    candidates_to_probe.push((
+                        cnode.clone(),
+                        target.required_services.clone(),
+                        google_home_passes_for_snapshot(csnap),
+                    ));
                 }
 
                 // Append up to 4 stale-dirty high-upload members (>30 min old) after all unflagged
@@ -1590,6 +1673,7 @@ async fn run_guard_cycle(
                         min_dirty_age_secs,
                         Utc::now(),
                         ACCOUNT_GUARD_MAX_FAILOVER_CANDIDATES,
+                        true,
                     ) {
                         if let Some(pre_rep) = reports.get(&rescue_node.id) {
                             match pre_rep.verdict {
@@ -1605,7 +1689,13 @@ async fn run_guard_cycle(
                             }
                             continue;
                         }
-                        candidates_to_probe.push((rescue_node, target.required_services.clone()));
+                        let rescue_passes =
+                            google_home_passes_for_snapshot(latest_snaps.get(&rescue_node.id));
+                        candidates_to_probe.push((
+                            rescue_node,
+                            target.required_services.clone(),
+                            rescue_passes,
+                        ));
                     }
                 }
 
@@ -1665,7 +1755,7 @@ async fn run_guard_cycle(
                         match backup_probe_res {
                             Ok(backup_reports) => {
                                 persist_confirmed_reports(app, st, &backup_reports);
-                                for (cnode, _) in chunk {
+                                for (cnode, _, _) in chunk {
                                     match backup_reports.get(&cnode.id).map(|r| &r.verdict) {
                                         Some(AccountGuardVerdict::Clean { .. }) => {
                                             let v = backup_reports
@@ -2470,8 +2560,117 @@ mod tests {
             30 * 60,
             now,
             2,
+            false,
         );
         let ids: Vec<&str> = picked.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids, vec!["n-fast-stale", "n-slow-stale"]);
+    }
+
+    #[test]
+    fn stale_dirty_recheck_applies_tiered_cooldown_and_repeat_offender_fallback() {
+        // 1. Pure tiered cooldown boundary check
+        assert_eq!(stale_dirty_recheck_cooldown_secs(0, 1800), Some(1800));
+        assert_eq!(stale_dirty_recheck_cooldown_secs(1, 1800), Some(7200));
+        assert_eq!(stale_dirty_recheck_cooldown_secs(2, 1800), Some(21600));
+        assert_eq!(stale_dirty_recheck_cooldown_secs(3, 1800), None);
+        assert_eq!(stale_dirty_recheck_cooldown_secs(5, 1800), None);
+        assert_eq!(stale_dirty_recheck_cooldown_secs(1, 9000), Some(9000));
+
+        // 2. Strict 3-pass selector check
+        let clean_snap = ProbeSnapshot {
+            recent_google_dirty_count: 0,
+            ..Default::default()
+        };
+        let dirty_snap = ProbeSnapshot {
+            recent_google_dirty_count: 1,
+            ..Default::default()
+        };
+        assert_eq!(google_home_passes_for_snapshot(None), 2);
+        assert_eq!(google_home_passes_for_snapshot(Some(&clean_snap)), 2);
+        assert_eq!(google_home_passes_for_snapshot(Some(&dirty_snap)), 3);
+
+        // 3. End-to-end candidate filtering across 0/1/2/3+ dirty counts
+        let now = Utc::now();
+        let mk_node = |id: &str| ProxyNode {
+            id: id.to_string(),
+            name: id.to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let nodes = vec![
+            mk_node("n-d1-too-young"),
+            mk_node("n-d1-ready"),
+            mk_node("n-d2-too-young"),
+            mk_node("n-d2-ready"),
+            mk_node("n-d3-repeat"),
+        ];
+        let group = MultiGroup {
+            id: "g-tier".to_string(),
+            name: "Tiered".to_string(),
+            member_node_ids: nodes.iter().map(|n| n.id.clone()).collect(),
+            ..Default::default()
+        };
+        let req = vec![AccountGuardService::GoogleClean];
+
+        let mut snaps = HashMap::new();
+        let mk_dirty_snap = |id: &str, count: u32, mins_ago: i64, up: f64| {
+            let ts = (now - chrono::Duration::minutes(mins_ago)).to_rfc3339();
+            let mut s = ProbeSnapshot {
+                node_id: id.to_string(),
+                up_mbps: Some(up),
+                google_clean: Some(false),
+                recent_google_dirty_count: count,
+                last_google_dirty_at: Some(ts.clone()),
+                ..Default::default()
+            };
+            s.per_probe_tested_at
+                .insert("builtin_google_cn".to_string(), ts);
+            s
+        };
+
+        // 1 incident: needs >= 120m (90m skipped, 130m eligible)
+        snaps.insert("n-d1-too-young".into(), mk_dirty_snap("n-d1-too-young", 1, 90, 90.0));
+        snaps.insert("n-d1-ready".into(), mk_dirty_snap("n-d1-ready", 1, 130, 30.0));
+        // 2 incidents: needs >= 360m (300m skipped, 370m eligible)
+        snaps.insert("n-d2-too-young".into(), mk_dirty_snap("n-d2-too-young", 2, 300, 95.0));
+        snaps.insert("n-d2-ready".into(), mk_dirty_snap("n-d2-ready", 2, 370, 50.0));
+        // 3 incidents: blocked in normal background cycle even after 12 hours, allowed ONLY in fallback
+        snaps.insert("n-d3-repeat".into(), mk_dirty_snap("n-d3-repeat", 3, 720, 120.0));
+
+        let bg_picked = pick_stale_dirty_recheck_candidates(
+            &group,
+            &nodes,
+            &snaps,
+            &req,
+            &HashSet::new(),
+            30 * 60,
+            now,
+            5,
+            false,
+        );
+        let bg_ids: Vec<&str> = bg_picked.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(
+            bg_ids,
+            vec!["n-d1-ready", "n-d2-ready"],
+            "normal background cycle must respect 2h/6h cooldowns and ban 3+ repeat offenders"
+        );
+
+        let fallback_picked = pick_stale_dirty_recheck_candidates(
+            &group,
+            &nodes,
+            &snaps,
+            &req,
+            &HashSet::new(),
+            30 * 60,
+            now,
+            5,
+            true,
+        );
+        let fb_ids: Vec<&str> = fallback_picked.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(
+            fb_ids,
+            vec!["n-d1-ready", "n-d2-ready", "n-d3-repeat"],
+            "all-dirty fallback may include 3+ repeat offenders strictly behind lower-incident nodes"
+        );
     }
 }

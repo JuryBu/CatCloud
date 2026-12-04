@@ -873,6 +873,9 @@ async function main() {
         card = document.querySelector('[data-testid="settings-account-guard-card"]');
         if (card) break;
       }
+      // Allow SettingsPage initial async extended-config hydration (extLoaded) to settle
+      // before toggling so fast clicks do not race with initial mount on loaded runners.
+      await new Promise((r) => setTimeout(r, 250));
       const toggle = card?.querySelector('[data-testid="settings-account-guard-enabled"] button[role="switch"]');
       let toggleRoundtripOk = false;
       let before = null;

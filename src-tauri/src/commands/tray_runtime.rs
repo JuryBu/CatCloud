@@ -1019,8 +1019,7 @@ pub(in crate::commands) fn resolve_preaccel_effective_carrier(
     if is_direct_mode || !preaccel_enabled || !has_enabled_relays {
         return ("off", false);
     }
-    let suspended_for_tun =
-        global_status.mode == "suspended_for_tun" || (core_running && eff_tun);
+    let suspended_for_tun = core_running && eff_tun;
     if suspended_for_tun {
         return ("main_core_tun_suspended_standalone", true);
     }
@@ -1406,7 +1405,13 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
         preaccel_effective_carrier: preaccel_effective_carrier.to_string(),
         standalone_tunnel_suspended_for_tun,
         global_preaccel_active: global_status.running,
-        global_preaccel_mode: global_status.mode,
+        global_preaccel_mode: if !standalone_tunnel_suspended_for_tun
+            && global_status.mode == "suspended_for_tun"
+        {
+            "off".to_string()
+        } else {
+            global_status.mode
+        },
         global_preaccel_socks_port: global_status.socks_port,
         global_preaccel_connections: global_status.active_connections,
         global_windivert_active: global_status.is_windivert_active,
@@ -1431,6 +1436,7 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
         tun_service_status: svc_snap.status.as_wire_str().to_string(),
         tun_service_available: svc_snap.service_available,
         tun_service_version: svc_snap.service_version.clone(),
+        service_supports_global_preaccel: svc_snap.can_host_global_preaccel(),
         effective_tun_mtu: Some(effective_tun_mtu_val),
         preaccel_transport,
         app_version: env!("CARGO_PKG_VERSION").to_string(),

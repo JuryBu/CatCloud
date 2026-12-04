@@ -288,6 +288,8 @@ where
         && preaccel_changed
     {
         sync_running_global_preaccel_if_active(state, &next).await;
+    } else if !now_tun_active && state.global_preaccel.status().mode == "suspended_for_tun" {
+        let _ = state.global_preaccel.clear_suspended_for_tun().await;
     }
 
     if (old.tun.enabled || explicit_tun_disable) && !next.tun.enabled {

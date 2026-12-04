@@ -12,6 +12,13 @@ use super::{
     GlobalPreAccelRuntimeMeta, remove_global_preaccel_runtime_meta,
     write_global_preaccel_runtime_meta,
 };
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+use crate::core_adapter::{
+    ServiceGlobalPreAccelProcessStat, ServiceGlobalPreAccelSnapshot, StartGlobalPreAccelRpcParams,
+    is_tun_service_global_preaccel_ready_fast, rpc_reverify_global_preaccel,
+    rpc_start_global_preaccel, rpc_status_global_preaccel, rpc_stop_global_preaccel,
+    rpc_sync_global_preaccel_runtime,
+};
 use crate::core_adapter::resolve_mihomo_binary;
 use crate::error::{CatError, CatResult};
 use crate::models::{AppConfig, GlobalPreAccelScope, PreAccelConfig, PreAccelRelay};
@@ -29,7 +36,7 @@ use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener as StdTcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
@@ -669,6 +676,14 @@ pub struct GlobalPreAccelStatus {
     pub windivert_available: bool,
     pub windivert_path: Option<String>,
     pub is_elevated: bool,
+    /// `true` on Windows x64 when `CatCloudHelperService` explicitly advertised
+    /// `supports_global_preaccel == true` (enabling zero-UAC service-hosted standalone WinDivert).
+    #[serde(default)]
+    pub service_supports_global_preaccel: bool,
+    /// `true` on Windows x64 when an older helper service is installed without standalone
+    /// WinDivert hosting and the desktop shell runs unprivileged.
+    #[serde(default)]
+    pub service_upgrade_required: bool,
     pub active_connections: u64,
     pub total_connections: u64,
     pub up_bytes: u64,
@@ -698,6 +713,8 @@ impl Default for GlobalPreAccelStatus {
             windivert_available: false,
             windivert_path: None,
             is_elevated: false,
+            service_supports_global_preaccel: false,
+            service_upgrade_required: false,
             active_connections: 0,
             total_connections: 0,
             up_bytes: 0,
@@ -842,10 +859,270 @@ pub(super) fn enforce_self_test_strict_204(
     }
 }
 
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+fn read_current_user_local_system_proxy_port() -> Option<u16> {
+    let spec = default_platform().read_system_proxy().ok()?;
+    if !spec.enabled {
+        return None;
+    }
+    if spec
+        .pac_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+    let host = spec.host.trim();
+    let is_local_host = host == "127.0.0.1"
+        || host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host == "[::1]"
+        || host == "0.0.0.0";
+    if is_local_host && spec.port >= 1024 {
+        Some(spec.port)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+fn sanitize_rpc_process_list(raw_items: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in raw_items {
+        let base = super::nat_packet::normalize_process_basename(raw);
+        if base.is_empty()
+            || base.len() > 64
+            || base.contains('/')
+            || base.contains('\\')
+            || base.contains(':')
+            || base.contains("..")
+            || base.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            continue;
+        }
+        if seen.insert(base.clone()) {
+            out.push(base);
+            if out.len() >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+fn convert_service_process_stats(
+    src: &[ServiceGlobalPreAccelProcessStat],
+) -> Vec<AcceleratedProcessStat> {
+    src.iter()
+        .map(|item| AcceleratedProcessStat {
+            process_name: item.process_name.clone(),
+            pid: item.pid,
+            detected_by: item.detected_by.clone(),
+            active_connections: item.active_connections as usize,
+            total_connections: item.total_connections,
+            tx_bytes: item.tx_bytes,
+            rx_bytes: item.rx_bytes,
+            last_seen_ms: item.last_seen_ms,
+        })
+        .collect()
+}
+
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+type ServiceSnapshotCache = Arc<Mutex<(u64, Option<ServiceGlobalPreAccelSnapshot>)>>;
+
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+fn spawn_helper_service_poll_task(
+    cache: ServiceSnapshotCache,
+    expected_gen: u64,
+    synced_main_core_pid: Arc<Mutex<Option<u32>>>,
+    initial_main_core_pid: Option<u32>,
+    initial_sys_proxy_port: Option<u16>,
+) -> (tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut last_pid = initial_main_core_pid;
+        let mut last_proxy_port = initial_sys_proxy_port;
+        let mut consecutive_failures: u8 = 0;
+        let mut interval = tokio::time::interval(Duration::from_millis(1200));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick so we wait >= 1.2s after initial Start snapshot.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                changed = cancel_rx.changed() => {
+                    if changed.is_err() || *cancel_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
+                    let cur_pid = *synced_main_core_pid
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let cur_proxy_port = read_current_user_local_system_proxy_port();
+                    if cur_pid != last_pid || cur_proxy_port != last_proxy_port {
+                        if let Ok(resp) =
+                            rpc_sync_global_preaccel_runtime(cur_pid, cur_proxy_port).await
+                        {
+                            if resp.ok {
+                                last_pid = cur_pid;
+                                last_proxy_port = cur_proxy_port;
+                            }
+                        }
+                    }
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
+                    match rpc_status_global_preaccel().await {
+                        Ok(resp) if resp.ok => {
+                            if let Some(snap) = resp.global_preaccel {
+                                consecutive_failures = 0;
+                                if !*cancel_rx.borrow() {
+                                    if let Ok(mut guard) = cache.lock() {
+                                        if guard.0 == expected_gen {
+                                            guard.1 = Some(snap);
+                                        }
+                                    }
+                                }
+                            } else {
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                if consecutive_failures >= 2 && !*cancel_rx.borrow() {
+                                    if let Ok(mut guard) = cache.lock() {
+                                        if guard.0 == expected_gen {
+                                            guard.1 = Some(ServiceGlobalPreAccelSnapshot {
+                                                running: false,
+                                                mode: "off".to_string(),
+                                                is_windivert_active: false,
+                                                verify_state: "degraded".to_string(),
+                                                last_error: Some(
+                                                    "后台提权服务未返回独立提速运行态，已自动降级为非透明态"
+                                                        .to_string(),
+                                                ),
+                                                ..ServiceGlobalPreAccelSnapshot::default()
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(resp) => {
+                            // Explicit non-ok RPC response (e.g. UNAUTHORIZED / NOT_RUNNING):
+                            // immediately reflect degraded non-running state without false green.
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            if !*cancel_rx.borrow() {
+                                let detail = resp.error.unwrap_or_else(|| {
+                                    "后台提权服务独立提速已停止，已自动降级".to_string()
+                                });
+                                if let Ok(mut guard) = cache.lock() {
+                                    if guard.0 == expected_gen {
+                                        guard.1 = Some(ServiceGlobalPreAccelSnapshot {
+                                            running: false,
+                                            mode: "off".to_string(),
+                                            is_windivert_active: false,
+                                            verify_state: "degraded".to_string(),
+                                            verify_message: Some(detail.clone()),
+                                            last_error: Some(detail),
+                                            ..ServiceGlobalPreAccelSnapshot::default()
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            if consecutive_failures >= 2 && !*cancel_rx.borrow() {
+                                let msg = "后台提权服务已停止或不可达，独立底层透明提速已自动降级"
+                                    .to_string();
+                                if let Ok(mut guard) = cache.lock() {
+                                    if guard.0 == expected_gen {
+                                        guard.1 = Some(ServiceGlobalPreAccelSnapshot {
+                                            running: false,
+                                            mode: "off".to_string(),
+                                            is_windivert_active: false,
+                                            verify_state: "degraded".to_string(),
+                                            verify_message: Some(msg.clone()),
+                                            last_error: Some(msg),
+                                            ..ServiceGlobalPreAccelSnapshot::default()
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    (cancel_tx, task)
+}
+
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+struct HelperServicePollGuard {
+    poll_cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
+    poll_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+impl Drop for HelperServicePollGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.poll_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self.poll_task.take() {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+enum WinDivertBackend {
+    InProcess(crate::preaccel::windivert_win::WinDivertEngine),
+    HelperService(HelperServicePollGuard),
+}
+
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+impl std::fmt::Debug for WinDivertBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InProcess(_) => f.write_str("WinDivertBackend::InProcess(..)"),
+            Self::HelperService(_) => f.write_str("WinDivertBackend::HelperService"),
+        }
+    }
+}
+
+#[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+impl WinDivertBackend {
+    async fn stop(self, teardown_service: bool) {
+        match self {
+            Self::InProcess(mut engine) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    engine.stop_sync_with_teardown(teardown_service);
+                })
+                .await;
+            }
+            Self::HelperService(mut poll_guard) => {
+                if let Some(tx) = poll_guard.poll_cancel_tx.take() {
+                    let _ = tx.send(true);
+                }
+                if let Some(task) = poll_guard.poll_task.take() {
+                    task.abort();
+                    let _ = task.await;
+                }
+                let _ = rpc_stop_global_preaccel(teardown_service).await;
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ActiveGlobalRuntime {
-    #[cfg(target_os = "windows")]
-    engine: Option<crate::preaccel::windivert_win::WinDivertEngine>,
+    #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+    engine: Option<WinDivertBackend>,
     #[allow(dead_code)]
     windivert_fp: Option<WinDivertRuntimeFingerprint>,
     tunnel: StandalonePreAccelTunnel,
@@ -859,21 +1136,19 @@ impl ActiveGlobalRuntime {
     async fn stop(mut self, teardown_service: bool) {
         // Stop WinDivert kernel interception BEFORE tearing down the standalone 443 tunnel so
         // native network flow resumes immediately with zero packet drops.
-        #[cfg(target_os = "windows")]
-        if let Some(mut engine) = self.engine.take() {
-            let _ = tokio::task::spawn_blocking(move || {
-                engine.stop_sync_with_teardown(teardown_service);
-            })
-            .await;
+        #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+        if let Some(backend) = self.engine.take() {
+            backend.stop(teardown_service).await;
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "windows", not(target_arch = "aarch64"))))]
         let _ = teardown_service;
         self.tunnel.stop().await;
     }
 }
 
 /// Cross-platform manager orchestrating the standalone lightweight :443 dual-active tunnel
-/// and (on elevated Windows with WinDivert v2.2.2) the native kernel transparent TCP NAT engine.
+/// and (on elevated or helper-service-backed Windows with WinDivert v2.2.2) the native kernel
+/// transparent TCP NAT engine.
 #[derive(Debug)]
 pub struct GlobalPreAccelManager {
     paths: AppPaths,
@@ -886,8 +1161,12 @@ pub struct GlobalPreAccelManager {
     verify_snapshot: Mutex<VerifySnapshot>,
     detected_security_products: Mutex<Vec<String>>,
     custom_windivert_dir: Mutex<Option<String>>,
-    pub(super) synced_main_core_pid: Mutex<Option<u32>>,
+    pub(super) synced_main_core_pid: Arc<Mutex<Option<u32>>>,
     suspended_for_tun_relays: Mutex<Option<Vec<String>>>,
+    service_supports_global_preaccel: AtomicBool,
+    service_upgrade_required: AtomicBool,
+    #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+    service_snapshot_cache: ServiceSnapshotCache,
 }
 
 impl GlobalPreAccelManager {
@@ -903,8 +1182,243 @@ impl GlobalPreAccelManager {
             verify_snapshot: Mutex::new(VerifySnapshot::default()),
             detected_security_products: Mutex::new(Vec::new()),
             custom_windivert_dir: Mutex::new(None),
-            synced_main_core_pid: Mutex::new(None),
+            synced_main_core_pid: Arc::new(Mutex::new(None)),
             suspended_for_tun_relays: Mutex::new(None),
+            service_supports_global_preaccel: AtomicBool::new(false),
+            service_upgrade_required: AtomicBool::new(false),
+            #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+            service_snapshot_cache: Arc::new(Mutex::new((0, None))),
+        }
+    }
+
+    /// Update cached helper-service capability flags from the latest `TunServiceSnapshot`.
+    /// Pure in-memory atomic update so `status()` remains strictly non-blocking and zero-I/O.
+    pub fn set_helper_service_capabilities(
+        &self,
+        supports_global_preaccel: bool,
+        upgrade_required: bool,
+    ) {
+        self.service_supports_global_preaccel
+            .store(supports_global_preaccel, Ordering::Release);
+        self.service_upgrade_required
+            .store(upgrade_required, Ordering::Release);
+    }
+
+    /// Return `true` when the latest probed helper service advertised standalone WinDivert hosting.
+    pub fn helper_service_supports_global_preaccel(&self) -> bool {
+        self.service_supports_global_preaccel
+            .load(Ordering::Acquire)
+    }
+
+    #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+    fn clear_service_snapshot_cache(&self) {
+        if let Ok(mut guard) = self.service_snapshot_cache.lock() {
+            guard.0 = guard.0.wrapping_add(1);
+            guard.1 = None;
+        }
+    }
+
+    #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+    async fn resolve_helper_service_windivert_ready(&self) -> bool {
+        if self.service_supports_global_preaccel.load(Ordering::Acquire) {
+            return true;
+        }
+        let fast = tokio::task::spawn_blocking(is_tun_service_global_preaccel_ready_fast)
+            .await
+            .unwrap_or(false);
+        if fast {
+            self.service_supports_global_preaccel
+                .store(true, Ordering::Release);
+            self.service_upgrade_required
+                .store(false, Ordering::Release);
+        }
+        fast
+    }
+
+    #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+    #[allow(clippy::too_many_arguments)]
+    async fn try_start_helper_service_windivert(
+        &self,
+        dll_path: &Path,
+        socks_port: u16,
+        tunnel_pid: Option<u32>,
+        relay_ipv4s: &[Ipv4Addr],
+        cfg: &AppConfig,
+        static_excluded_pids: &HashSet<u32>,
+        synced_main_pid: Option<u32>,
+        detected_products: &[String],
+    ) -> Result<WinDivertBackend, Option<String>> {
+        let Some(source_dir) = dll_path.parent().map(Path::to_path_buf) else {
+            return Err(Some(
+                "无法确定 WinDivert 驱动所在目录，暂保持本地独立 443 通道".to_string(),
+            ));
+        };
+        let Some(valid_tunnel_pid) = tunnel_pid.filter(|&p| p > 0) else {
+            return Err(Some(
+                "独立 443 隧道进程 PID 尚未就绪，暂保持本地独立 443 通道".to_string(),
+            ));
+        };
+        if relay_ipv4s.is_empty() {
+            return Err(Some(
+                "未解析到可用的国内提速中转公网 IPv4 地址（若使用域名中转请检查 DNS 解析），暂保持本地独立 443 通道"
+                    .to_string(),
+            ));
+        }
+
+        self.set_verify_snapshot(VerifySnapshot {
+            state: "probing".to_string(),
+            latency_ms: None,
+            message: Some("正在通过后台提权服务启动并探测底层透明加速链路…".to_string()),
+            checked_at_ms: None,
+            security_guidance: None,
+        });
+
+        let user_sys_proxy_port = read_current_user_local_system_proxy_port();
+        let probe_urls = build_self_test_probe_urls(&cfg.preaccel.probe_url);
+        let mut excluded_pids: Vec<u32> = static_excluded_pids.iter().copied().collect();
+        excluded_pids.sort_unstable();
+        excluded_pids.dedup();
+        let sanitized_targets = sanitize_rpc_process_list(&cfg.preaccel.global_target_processes);
+        let sanitized_excluded = sanitize_rpc_process_list(&cfg.preaccel.global_excluded_processes);
+
+        let params = StartGlobalPreAccelRpcParams {
+            source_windivert_dir: source_dir.clone(),
+            socks_port,
+            tunnel_pid: valid_tunnel_pid,
+            relay_ipv4s: relay_ipv4s.iter().map(ToString::to_string).collect(),
+            skip_443_native: cfg.preaccel.skip_443_native,
+            scope: cfg.preaccel.global_scope.as_str().to_string(),
+            target_processes: sanitized_targets,
+            excluded_processes: sanitized_excluded,
+            excluded_pids,
+            main_core_pid: synced_main_pid,
+            system_proxy_port: user_sys_proxy_port,
+            probe_urls,
+        };
+
+        match rpc_start_global_preaccel(&params).await {
+            Ok(resp) => {
+                if let Some(snap) = resp.global_preaccel.clone() {
+                    if resp.ok && snap.running && snap.is_windivert_active {
+                        let cache_gen = if let Ok(mut cache) = self.service_snapshot_cache.lock() {
+                            cache.0 = cache.0.wrapping_add(1);
+                            cache.1 = Some(snap.clone());
+                            cache.0
+                        } else {
+                            0
+                        };
+                        self.set_install_state("ready");
+                        self.set_last_error(None);
+                        self.set_verify_snapshot(VerifySnapshot {
+                            state: if snap.verify_state.trim().is_empty() {
+                                "verified".to_string()
+                            } else {
+                                snap.verify_state.clone()
+                            },
+                            latency_ms: snap.verify_latency_ms,
+                            message: snap.verify_message.clone().or_else(|| {
+                                Some("自动探测畅通：后台提权服务已开启底层透明加速".to_string())
+                            }),
+                            checked_at_ms: snap.verify_checked_at_ms.or_else(|| Some(now_epoch_ms())),
+                            security_guidance: None,
+                        });
+                        let (poll_cancel_tx, poll_task) = spawn_helper_service_poll_task(
+                            Arc::clone(&self.service_snapshot_cache),
+                            cache_gen,
+                            Arc::clone(&self.synced_main_core_pid),
+                            synced_main_pid,
+                            user_sys_proxy_port,
+                        );
+                        return Ok(WinDivertBackend::HelperService(HelperServicePollGuard {
+                            poll_cancel_tx: Some(poll_cancel_tx),
+                            poll_task: Some(poll_task),
+                        }));
+                    }
+
+                    // Helper service rejected or auto-degraded after self-test: reflect honestly.
+                    self.clear_service_snapshot_cache();
+                    let msg = snap
+                        .verify_message
+                        .clone()
+                        .or(snap.last_error.clone())
+                        .or(resp.error.clone())
+                        .unwrap_or_else(|| {
+                            "后台提权服务底层透明加速探测未通过，已自动退回本地独立 443 通道"
+                                .to_string()
+                        });
+                    let guidance = snap.security_guidance.clone().or_else(|| {
+                        if snap.verify_state == "degraded" || snap.verify_state == "failed" {
+                            Some(build_security_guidance(
+                                detected_products,
+                                Some(&source_dir),
+                                "self_test_blocked",
+                            ))
+                        } else {
+                            None
+                        }
+                    });
+                    self.set_install_state("ready");
+                    self.set_last_error(Some(msg.clone()));
+                    self.set_verify_snapshot(VerifySnapshot {
+                        state: if snap.verify_state.trim().is_empty() {
+                            "degraded".to_string()
+                        } else {
+                            snap.verify_state
+                        },
+                        latency_ms: None,
+                        message: Some(msg),
+                        checked_at_ms: snap.verify_checked_at_ms.or_else(|| Some(now_epoch_ms())),
+                        security_guidance: guidance,
+                    });
+                    return Err(None);
+                }
+
+                self.clear_service_snapshot_cache();
+                let code = resp.code.as_deref().unwrap_or("");
+                let detail = resp
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "后台提权服务未能启动底层透明加速".to_string());
+                let msg = if code == "ERR:CONFLICT_WITH_TUN" {
+                    format!("主核心虚拟网卡正在运行，已跳过独立底层透明加速（{detail}）")
+                } else {
+                    format!("后台提权服务启动 WinDivert 失败，已降级为本地独立 443 通道（{detail}）")
+                };
+                self.set_install_state("ready");
+                self.set_last_error(Some(msg.clone()));
+                self.set_verify_snapshot(VerifySnapshot {
+                    state: "failed".to_string(),
+                    latency_ms: None,
+                    message: Some(msg),
+                    checked_at_ms: Some(now_epoch_ms()),
+                    security_guidance: Some(build_security_guidance(
+                        detected_products,
+                        Some(&source_dir),
+                        "driver_load",
+                    )),
+                });
+                Err(None)
+            }
+            Err(err) => {
+                self.clear_service_snapshot_cache();
+                let msg = format!(
+                    "调用后台提权服务启动 WinDivert 失败，已降级为本地独立 443 通道（{err}）"
+                );
+                self.set_install_state("ready");
+                self.set_last_error(Some(msg.clone()));
+                self.set_verify_snapshot(VerifySnapshot {
+                    state: "failed".to_string(),
+                    latency_ms: None,
+                    message: Some(msg),
+                    checked_at_ms: Some(now_epoch_ms()),
+                    security_guidance: Some(build_security_guidance(
+                        detected_products,
+                        Some(&source_dir),
+                        "driver_load",
+                    )),
+                });
+                Err(None)
+            }
         }
     }
 
@@ -1014,10 +1528,23 @@ impl GlobalPreAccelManager {
 
         #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
         {
-            let rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rt) = rt_guard.as_ref() {
-                if let Some(engine) = rt.engine.as_ref() {
-                    engine.sync_main_core_pid(normalized);
+            let is_helper = {
+                let rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                match rt_guard.as_ref().and_then(|rt| rt.engine.as_ref()) {
+                    Some(WinDivertBackend::InProcess(engine)) => {
+                        engine.sync_main_core_pid(normalized);
+                        false
+                    }
+                    Some(WinDivertBackend::HelperService(_)) => true,
+                    None => false,
+                }
+            };
+            if is_helper {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let sys_port = read_current_user_local_system_proxy_port();
+                    handle.spawn(async move {
+                        let _ = rpc_sync_global_preaccel_runtime(normalized, sys_port).await;
+                    });
                 }
             }
         }
@@ -1077,6 +1604,8 @@ impl GlobalPreAccelManager {
             prev.stop(false).await;
         }
         remove_global_preaccel_runtime_meta(&self.paths.root_data_dir);
+        #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+        self.clear_service_snapshot_cache();
         self.metrics.reset();
         self.set_last_error(None);
         self.reset_verify_snapshot();
@@ -1107,11 +1636,9 @@ impl GlobalPreAccelManager {
         let mode = "local_socks5".to_string();
 
         #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
-        let mut win_engine: Option<crate::preaccel::windivert_win::WinDivertEngine> = None;
+        let mut win_engine: Option<WinDivertBackend> = None;
         #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
         let mut win_engine_fp: Option<WinDivertRuntimeFingerprint> = None;
-        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-        let win_engine: Option<crate::preaccel::windivert_win::WinDivertEngine> = None;
 
         #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
         {
@@ -1122,10 +1649,15 @@ impl GlobalPreAccelManager {
         #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
         {
             let is_elevated = default_platform().capabilities().is_elevated;
+            let svc_ready = if is_elevated {
+                false
+            } else {
+                self.resolve_helper_service_windivert_ready().await
+            };
             let wd_files =
                 locate_windivert_files(&self.paths, cfg.preaccel.windivert_dir.as_deref());
 
-            if !is_elevated {
+            if !is_elevated && !svc_ready {
                 if wd_files.is_some() {
                     self.set_install_state("need_elevation");
                 } else {
@@ -1134,10 +1666,12 @@ impl GlobalPreAccelManager {
                         self.set_install_state("idle");
                     }
                 }
-                self.set_last_error(Some(
-                    "当前非管理员权限，已自动运行在本地独立 443 SOCKS5 隧道模式；如需透明加速其它软件请以管理员身份运行"
-                        .to_string(),
-                ));
+                let msg = if self.service_upgrade_required.load(Ordering::Acquire) {
+                    "当前已安装的后台提权服务版本较旧，暂不支持免弹窗托管底层透明国内提速；请点击「升级后台服务（授权一次）」完成升级后自动加速其它软件"
+                } else {
+                    "当前非管理员权限且未启用支持底层提速的后台服务，已自动运行在本地独立 443 SOCKS5 隧道模式；如需透明加速其它软件请安装后台提权服务或以管理员身份运行"
+                };
+                self.set_last_error(Some(msg.to_string()));
             } else if let Some((dll_path, sys_path)) = wd_files {
                 let synced_main_pid = *self
                     .synced_main_core_pid
@@ -1162,99 +1696,129 @@ impl GlobalPreAccelManager {
                     &static_excluded_pids,
                 );
                 let bin_dir = dll_path.parent().map(Path::to_path_buf);
-                let engine_cfg = crate::preaccel::windivert_win::WinDivertEngineConfig {
-                    dll_path,
-                    socks_port,
-                    relay_ipv4s,
-                    skip_443_native: cfg.preaccel.skip_443_native,
-                    scope: cfg.preaccel.global_scope,
-                    target_processes: cfg.preaccel.global_target_processes.clone(),
-                    excluded_processes: cfg.preaccel.global_excluded_processes.clone(),
-                    excluded_pids: static_excluded_pids,
-                    tunnel_pid: tunnel.pid(),
-                    main_core_pid: synced_main_pid,
-                    metrics: Arc::clone(&self.metrics),
-                };
 
-                match crate::preaccel::windivert_win::WinDivertEngine::start(engine_cfg).await {
-                    Ok(mut engine) => {
-                        self.set_verify_snapshot(VerifySnapshot {
-                            state: "probing".to_string(),
-                            latency_ms: None,
-                            message: Some("正在自动探测底层透明加速链路…".to_string()),
-                            checked_at_ms: None,
-                            security_guidance: None,
-                        });
-                        let probe_urls = build_self_test_probe_urls(&cfg.preaccel.probe_url);
-                        let probe_refs: Vec<&str> = probe_urls.iter().map(String::as_str).collect();
-                        let outcome = enforce_self_test_strict_204(
-                            engine
-                                .run_self_test(&probe_refs, Duration::from_secs(4))
-                                .await,
-                        );
-                        match outcome {
-                            crate::preaccel::windivert_win::WinDivertSelfTestOutcome::Passed {
-                                latency_ms,
-                                probe_host,
-                                status_code,
-                            } => {
-                                win_engine = Some(engine);
-                                win_engine_fp = Some(wd_fp);
-                                mode = "windivert".to_string();
-                                self.set_install_state("ready");
-                                self.set_last_error(None);
-                                self.set_verify_snapshot(VerifySnapshot {
-                                    state: "verified".to_string(),
-                                    latency_ms: Some(latency_ms),
-                                    message: Some(format!(
-                                        "自动探测畅通：经由底层透明拦截与国内 443 中转连通 {probe_host}（HTTP {status_code}，{latency_ms} ms）"
-                                    )),
-                                    checked_at_ms: Some(now_epoch_ms()),
-                                    security_guidance: None,
-                                });
-                            }
-                            other => {
-                                // Fail-safe circuit breaker: immediately tear down WinDivert
-                                // interception and stop its kernel service so broken packet
-                                // injection never blackholes the host.
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    engine.stop_sync_with_teardown(true);
-                                })
-                                .await;
-                                let (msg, guidance) = classify_self_test_failure(
-                                    &other,
-                                    &detected_products,
-                                    bin_dir.as_deref(),
-                                );
-                                self.set_install_state("ready");
-                                self.set_last_error(Some(msg.clone()));
-                                self.set_verify_snapshot(VerifySnapshot {
-                                    state: "degraded".to_string(),
-                                    latency_ms: None,
-                                    message: Some(msg),
-                                    checked_at_ms: Some(now_epoch_ms()),
-                                    security_guidance: guidance,
-                                });
+                if !is_elevated && svc_ready {
+                    match self
+                        .try_start_helper_service_windivert(
+                            &dll_path,
+                            socks_port,
+                            tunnel.pid(),
+                            &relay_ipv4s,
+                            cfg,
+                            &static_excluded_pids,
+                            synced_main_pid,
+                            &detected_products,
+                        )
+                        .await
+                    {
+                        Ok(backend) => {
+                            win_engine = Some(backend);
+                            win_engine_fp = Some(wd_fp);
+                            mode = "windivert".to_string();
+                        }
+                        Err(Some(err_msg)) => {
+                            self.set_last_error(Some(err_msg));
+                        }
+                        Err(None) => {}
+                    }
+                } else {
+                    let engine_cfg = crate::preaccel::windivert_win::WinDivertEngineConfig {
+                        dll_path,
+                        socks_port,
+                        relay_ipv4s,
+                        skip_443_native: cfg.preaccel.skip_443_native,
+                        scope: cfg.preaccel.global_scope,
+                        target_processes: cfg.preaccel.global_target_processes.clone(),
+                        excluded_processes: cfg.preaccel.global_excluded_processes.clone(),
+                        excluded_pids: static_excluded_pids,
+                        tunnel_pid: tunnel.pid(),
+                        main_core_pid: synced_main_pid,
+                        system_proxy_port_override: None,
+                        strict_protected_dll_load: false,
+                        metrics: Arc::clone(&self.metrics),
+                    };
+
+                    match crate::preaccel::windivert_win::WinDivertEngine::start(engine_cfg).await {
+                        Ok(mut engine) => {
+                            self.set_verify_snapshot(VerifySnapshot {
+                                state: "probing".to_string(),
+                                latency_ms: None,
+                                message: Some("正在自动探测底层透明加速链路…".to_string()),
+                                checked_at_ms: None,
+                                security_guidance: None,
+                            });
+                            let probe_urls = build_self_test_probe_urls(&cfg.preaccel.probe_url);
+                            let probe_refs: Vec<&str> =
+                                probe_urls.iter().map(String::as_str).collect();
+                            let outcome = enforce_self_test_strict_204(
+                                engine
+                                    .run_self_test(&probe_refs, Duration::from_secs(4))
+                                    .await,
+                            );
+                            match outcome {
+                                crate::preaccel::windivert_win::WinDivertSelfTestOutcome::Passed {
+                                    latency_ms,
+                                    probe_host,
+                                    status_code,
+                                } => {
+                                    win_engine = Some(WinDivertBackend::InProcess(engine));
+                                    win_engine_fp = Some(wd_fp);
+                                    mode = "windivert".to_string();
+                                    self.set_install_state("ready");
+                                    self.set_last_error(None);
+                                    self.set_verify_snapshot(VerifySnapshot {
+                                        state: "verified".to_string(),
+                                        latency_ms: Some(latency_ms),
+                                        message: Some(format!(
+                                            "自动探测畅通：经由底层透明拦截与国内 443 中转连通 {probe_host}（HTTP {status_code}，{latency_ms} ms）"
+                                        )),
+                                        checked_at_ms: Some(now_epoch_ms()),
+                                        security_guidance: None,
+                                    });
+                                }
+                                other => {
+                                    // Fail-safe circuit breaker: immediately tear down WinDivert
+                                    // interception and stop its kernel service so broken packet
+                                    // injection never blackholes the host.
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        engine.stop_sync_with_teardown(true);
+                                    })
+                                    .await;
+                                    let (msg, guidance) = classify_self_test_failure(
+                                        &other,
+                                        &detected_products,
+                                        bin_dir.as_deref(),
+                                    );
+                                    self.set_install_state("ready");
+                                    self.set_last_error(Some(msg.clone()));
+                                    self.set_verify_snapshot(VerifySnapshot {
+                                        state: "degraded".to_string(),
+                                        latency_ms: None,
+                                        message: Some(msg),
+                                        checked_at_ms: Some(now_epoch_ms()),
+                                        security_guidance: guidance,
+                                    });
+                                }
                             }
                         }
-                    }
-                    Err(err) => {
-                        let guidance = build_security_guidance(
-                            &detected_products,
-                            bin_dir.as_deref(),
-                            "driver_load",
-                        );
-                        self.set_install_state("failed");
-                        self.set_last_error(Some(format!(
-                            "WinDivert 透明内核引擎启动失败，已降级为本地独立 443 SOCKS5 隧道（{err}）"
-                        )));
-                        self.set_verify_snapshot(VerifySnapshot {
-                            state: "failed".to_string(),
-                            latency_ms: None,
-                            message: Some(err.to_string()),
-                            checked_at_ms: Some(now_epoch_ms()),
-                            security_guidance: Some(guidance),
-                        });
+                        Err(err) => {
+                            let guidance = build_security_guidance(
+                                &detected_products,
+                                bin_dir.as_deref(),
+                                "driver_load",
+                            );
+                            self.set_install_state("failed");
+                            self.set_last_error(Some(format!(
+                                "WinDivert 透明内核引擎启动失败，已降级为本地独立 443 SOCKS5 隧道（{err}）"
+                            )));
+                            self.set_verify_snapshot(VerifySnapshot {
+                                state: "failed".to_string(),
+                                latency_ms: None,
+                                message: Some(err.to_string()),
+                                checked_at_ms: Some(now_epoch_ms()),
+                                security_guidance: Some(guidance),
+                            });
+                        }
                     }
                 }
             } else {
@@ -1280,7 +1844,7 @@ impl GlobalPreAccelManager {
                 .synced_main_core_pid
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref engine) = win_engine {
+            if let Some(WinDivertBackend::InProcess(ref engine)) = win_engine {
                 engine.sync_main_core_pid(*synced_guard);
             }
             let mut rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -1299,8 +1863,6 @@ impl GlobalPreAccelManager {
         {
             let mut rt_guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             *rt_guard = Some(ActiveGlobalRuntime {
-                #[cfg(target_os = "windows")]
-                engine: win_engine,
                 windivert_fp: None,
                 tunnel,
                 mode,
@@ -1367,8 +1929,14 @@ impl GlobalPreAccelManager {
                 let wd_ready =
                     locate_windivert_files(&self.paths, cfg.preaccel.windivert_dir.as_deref())
                         .is_some();
+                let is_elevated = default_platform().capabilities().is_elevated;
+                let svc_ready = if is_elevated {
+                    false
+                } else {
+                    self.resolve_helper_service_windivert_ready().await
+                };
                 if wd_ready {
-                    if default_platform().capabilities().is_elevated {
+                    if is_elevated || svc_ready {
                         self.set_install_state("ready");
                     } else {
                         self.set_install_state("need_elevation");
@@ -1397,12 +1965,19 @@ impl GlobalPreAccelManager {
             };
 
             let is_elevated = default_platform().capabilities().is_elevated;
-            if !is_elevated {
+            let svc_ready = if is_elevated {
+                false
+            } else {
+                self.resolve_helper_service_windivert_ready().await
+            };
+            if !is_elevated && !svc_ready {
                 self.set_install_state("need_elevation");
-                self.set_last_error(Some(
-                    "WinDivert 驱动已就绪，请以管理员身份重启猫猫云梯以启用底层透明提速"
-                        .to_string(),
-                ));
+                let msg = if self.service_upgrade_required.load(Ordering::Acquire) {
+                    "WinDivert 驱动已就绪，请点击「升级后台服务（授权一次）」升级后免弹窗启用底层透明提速"
+                } else {
+                    "WinDivert 驱动已就绪，请安装后台提权服务或以管理员身份重启猫猫云梯以启用底层透明提速"
+                };
+                self.set_last_error(Some(msg.to_string()));
                 return Ok(self.status());
             }
 
@@ -1430,6 +2005,53 @@ impl GlobalPreAccelManager {
             );
             let bin_dir = dll_path.parent().map(Path::to_path_buf);
             let detected_products = self.refresh_detected_security_products();
+
+            if !is_elevated && svc_ready {
+                match self
+                    .try_start_helper_service_windivert(
+                        &dll_path,
+                        socks_port,
+                        tunnel_pid,
+                        &relay_ipv4s,
+                        cfg,
+                        &static_excluded_pids,
+                        synced_main_pid,
+                        &detected_products,
+                    )
+                    .await
+                {
+                    Ok(backend) => {
+                        let (installed, displaced_backend) = {
+                            let mut rt_guard =
+                                self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(rt) = rt_guard.as_mut() {
+                                let old = rt.engine.replace(backend);
+                                rt.windivert_fp = Some(wd_fp);
+                                rt.mode = "windivert".to_string();
+                                (true, old)
+                            } else {
+                                (false, Some(backend))
+                            }
+                        };
+                        if let Some(stale) = displaced_backend {
+                            stale.stop(!installed).await;
+                        }
+                        if installed {
+                            self.persist_current_runtime_meta();
+                        } else {
+                            self.clear_service_snapshot_cache();
+                            self.reset_verify_snapshot();
+                        }
+                        return Ok(self.status());
+                    }
+                    Err(Some(err_msg)) => {
+                        self.set_last_error(Some(err_msg));
+                        return Ok(self.status());
+                    }
+                    Err(None) => return Ok(self.status()),
+                }
+            }
+
             let engine_cfg = crate::preaccel::windivert_win::WinDivertEngineConfig {
                 dll_path,
                 socks_port,
@@ -1441,6 +2063,8 @@ impl GlobalPreAccelManager {
                 excluded_pids: static_excluded_pids,
                 tunnel_pid,
                 main_core_pid: synced_main_pid,
+                system_proxy_port_override: None,
+                strict_protected_dll_load: false,
                 metrics: Arc::clone(&self.metrics),
             };
 
@@ -1475,20 +2099,17 @@ impl GlobalPreAccelManager {
                                 let mut rt_guard =
                                     self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(rt) = rt_guard.as_mut() {
-                                    let old = rt.engine.replace(engine);
+                                    let old =
+                                        rt.engine.replace(WinDivertBackend::InProcess(engine));
                                     rt.windivert_fp = Some(wd_fp);
                                     rt.mode = "windivert".to_string();
                                     (true, old)
                                 } else {
-                                    (false, Some(engine))
+                                    (false, Some(WinDivertBackend::InProcess(engine)))
                                 }
                             };
-                            if let Some(mut stale) = displaced_engine {
-                                let teardown_service = !installed;
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    stale.stop_sync_with_teardown(teardown_service);
-                                })
-                                .await;
+                            if let Some(stale) = displaced_engine {
+                                stale.stop(!installed).await;
                             }
                             if installed {
                                 self.set_install_state("ready");
@@ -1509,7 +2130,7 @@ impl GlobalPreAccelManager {
                                     cfg.preaccel.windivert_dir.as_deref(),
                                 )
                                 .is_some();
-                                if wd_ready && is_elevated {
+                                if wd_ready && (is_elevated || svc_ready) {
                                     self.set_install_state("ready");
                                 } else if wd_ready {
                                     self.set_install_state("need_elevation");
@@ -1560,7 +2181,7 @@ impl GlobalPreAccelManager {
                         checked_at_ms: Some(now_epoch_ms()),
                         security_guidance: Some(guidance),
                     });
-                    Err(err)
+                    Err(CatError::Core(err.to_string()))
                 }
             }
         }
@@ -1620,87 +2241,189 @@ impl GlobalPreAccelManager {
                     security_guidance: None,
                 });
 
-                // Temporarily take the engine handle out of the mutex while running the async probe
+                // Temporarily take the backend handle out of the mutex while running the async probe
                 // so status snapshots never block and `op_lock` guarantees exclusive lifecycle control.
-                let engine_opt = {
+                let backend_opt = {
                     let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     guard.as_mut().and_then(|rt| rt.engine.take())
                 };
-                if let Some(mut engine) = engine_opt {
-                    let probe_urls = build_self_test_probe_urls(&cfg.preaccel.probe_url);
-                    let probe_refs: Vec<&str> = probe_urls.iter().map(String::as_str).collect();
-                    let outcome = enforce_self_test_strict_204(
-                        engine
-                            .run_self_test(&probe_refs, Duration::from_secs(4))
-                            .await,
-                    );
-                    match outcome {
-                        crate::preaccel::windivert_win::WinDivertSelfTestOutcome::Passed {
-                            latency_ms,
-                            probe_host,
-                            status_code,
-                        } => {
-                            let leftover_engine = {
+                match backend_opt {
+                    Some(WinDivertBackend::InProcess(mut engine)) => {
+                        let probe_urls = build_self_test_probe_urls(&cfg.preaccel.probe_url);
+                        let probe_refs: Vec<&str> = probe_urls.iter().map(String::as_str).collect();
+                        let outcome = enforce_self_test_strict_204(
+                            engine
+                                .run_self_test(&probe_refs, Duration::from_secs(4))
+                                .await,
+                        );
+                        match outcome {
+                            crate::preaccel::windivert_win::WinDivertSelfTestOutcome::Passed {
+                                latency_ms,
+                                probe_host,
+                                status_code,
+                            } => {
+                                let leftover_engine = {
+                                    let mut guard =
+                                        self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(rt) = guard.as_mut() {
+                                        rt.engine = Some(WinDivertBackend::InProcess(engine));
+                                        rt.mode = "windivert".to_string();
+                                        None
+                                    } else {
+                                        Some(engine)
+                                    }
+                                };
+                                if let Some(mut orphan) = leftover_engine {
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        orphan.stop_sync_with_teardown(true);
+                                    })
+                                    .await;
+                                    return Ok(self.status());
+                                }
+                                self.set_last_error(None);
+                                self.set_verify_snapshot(VerifySnapshot {
+                                    state: "verified".to_string(),
+                                    latency_ms: Some(latency_ms),
+                                    message: Some(format!(
+                                        "自动探测畅通：经由底层透明拦截与国内 443 中转连通 {probe_host}（HTTP {status_code}，{latency_ms} ms）"
+                                    )),
+                                    checked_at_ms: Some(now_epoch_ms()),
+                                    security_guidance: None,
+                                });
+                                self.persist_current_runtime_meta();
+                                return Ok(self.status());
+                            }
+                            other => {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    engine.stop_sync_with_teardown(true);
+                                })
+                                .await;
+                                {
+                                    let mut guard =
+                                        self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(rt) = guard.as_mut() {
+                                        rt.windivert_fp = None;
+                                        rt.mode = "local_socks5".to_string();
+                                    }
+                                }
+                                self.persist_current_runtime_meta();
+                                let (msg, guidance) = classify_self_test_failure(
+                                    &other,
+                                    &detected_products,
+                                    bin_dir.as_deref(),
+                                );
+                                self.set_last_error(Some(msg.clone()));
+                                self.set_verify_snapshot(VerifySnapshot {
+                                    state: "degraded".to_string(),
+                                    latency_ms: None,
+                                    message: Some(msg),
+                                    checked_at_ms: Some(now_epoch_ms()),
+                                    security_guidance: guidance,
+                                });
+                                return Ok(self.status());
+                            }
+                        }
+                    }
+                    Some(backend @ WinDivertBackend::HelperService(_)) => {
+                        let probe_urls = build_self_test_probe_urls(&cfg.preaccel.probe_url);
+                        let resp_res = rpc_reverify_global_preaccel(probe_urls).await;
+                        let passed_snap = resp_res.as_ref().ok().and_then(|resp| {
+                            resp.global_preaccel
+                                .as_ref()
+                                .filter(|snap| resp.ok && snap.running && snap.is_windivert_active)
+                                .cloned()
+                        });
+                        if let Some(snap) = passed_snap {
+                            let leftover = {
                                 let mut guard =
                                     self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(rt) = guard.as_mut() {
-                                    rt.engine = Some(engine);
+                                    rt.engine = Some(backend);
                                     rt.mode = "windivert".to_string();
                                     None
                                 } else {
-                                    Some(engine)
+                                    Some(backend)
                                 }
                             };
-                            if let Some(mut orphan) = leftover_engine {
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    orphan.stop_sync_with_teardown(true);
-                                })
-                                .await;
+                            if let Some(orphan) = leftover {
+                                orphan.stop(true).await;
+                                self.clear_service_snapshot_cache();
                                 return Ok(self.status());
+                            }
+                            if let Ok(mut cache) = self.service_snapshot_cache.lock() {
+                                cache.1 = Some(snap.clone());
                             }
                             self.set_last_error(None);
                             self.set_verify_snapshot(VerifySnapshot {
-                                state: "verified".to_string(),
-                                latency_ms: Some(latency_ms),
-                                message: Some(format!(
-                                    "自动探测畅通：经由底层透明拦截与国内 443 中转连通 {probe_host}（HTTP {status_code}，{latency_ms} ms）"
-                                )),
-                                checked_at_ms: Some(now_epoch_ms()),
+                                state: if snap.verify_state.trim().is_empty() {
+                                    "verified".to_string()
+                                } else {
+                                    snap.verify_state
+                                },
+                                latency_ms: snap.verify_latency_ms,
+                                message: snap.verify_message.or_else(|| {
+                                    Some("自动探测畅通：后台提权服务底层透明加速运行正常".to_string())
+                                }),
+                                checked_at_ms: snap
+                                    .verify_checked_at_ms
+                                    .or_else(|| Some(now_epoch_ms())),
                                 security_guidance: None,
                             });
                             self.persist_current_runtime_meta();
                             return Ok(self.status());
                         }
-                        other => {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                engine.stop_sync_with_teardown(true);
-                            })
-                            .await;
-                            {
-                                let mut guard =
-                                    self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(rt) = guard.as_mut() {
-                                    rt.windivert_fp = None;
-                                    rt.mode = "local_socks5".to_string();
-                                }
+
+                        // Re-verification failed or degraded: deterministically stop polling & service driver.
+                        backend.stop(true).await;
+                        self.clear_service_snapshot_cache();
+                        {
+                            let mut guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(rt) = guard.as_mut() {
+                                rt.windivert_fp = None;
+                                rt.mode = "local_socks5".to_string();
                             }
-                            self.persist_current_runtime_meta();
-                            let (msg, guidance) = classify_self_test_failure(
-                                &other,
-                                &detected_products,
-                                bin_dir.as_deref(),
-                            );
-                            self.set_last_error(Some(msg.clone()));
-                            self.set_verify_snapshot(VerifySnapshot {
-                                state: "degraded".to_string(),
-                                latency_ms: None,
-                                message: Some(msg),
-                                checked_at_ms: Some(now_epoch_ms()),
-                                security_guidance: guidance,
-                            });
-                            return Ok(self.status());
                         }
+                        self.persist_current_runtime_meta();
+                        let (msg, guidance) = match resp_res {
+                            Ok(resp) => {
+                                let snap = resp.global_preaccel;
+                                let m = snap
+                                    .as_ref()
+                                    .and_then(|s| s.verify_message.clone().or(s.last_error.clone()))
+                                    .or(resp.error)
+                                    .unwrap_or_else(|| {
+                                        "后台提权服务底层透明加速重新探测未通过，已退回本地独立 443 通道"
+                                            .to_string()
+                                    });
+                                let g = snap.and_then(|s| s.security_guidance).or_else(|| {
+                                    Some(build_security_guidance(
+                                        &detected_products,
+                                        bin_dir.as_deref(),
+                                        "self_test_blocked",
+                                    ))
+                                });
+                                (m, g)
+                            }
+                            Err(err) => (
+                                format!("后台提权服务重新探测异常（{err}），已退回本地独立 443 通道"),
+                                Some(build_security_guidance(
+                                    &detected_products,
+                                    bin_dir.as_deref(),
+                                    "self_test_blocked",
+                                )),
+                            ),
+                        };
+                        self.set_last_error(Some(msg.clone()));
+                        self.set_verify_snapshot(VerifySnapshot {
+                            state: "degraded".to_string(),
+                            latency_ms: None,
+                            message: Some(msg),
+                            checked_at_ms: Some(now_epoch_ms()),
+                            security_guidance: guidance,
+                        });
+                        return Ok(self.status());
                     }
+                    None => {}
                 }
             }
 
@@ -1745,11 +2468,9 @@ impl GlobalPreAccelManager {
                     None
                 }
             };
-            if let Some(mut engine) = engine_opt {
-                let _ = tokio::task::spawn_blocking(move || {
-                    engine.stop_sync_with_teardown(false);
-                })
-                .await;
+            if let Some(backend) = engine_opt {
+                backend.stop(false).await;
+                self.clear_service_snapshot_cache();
                 self.metrics.clear_active_connections();
                 self.persist_current_runtime_meta();
             }
@@ -1862,11 +2583,9 @@ impl GlobalPreAccelManager {
                         None
                     }
                 };
-                if let Some(mut engine) = old_engine {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        engine.stop_sync_with_teardown(false);
-                    })
-                    .await;
+                if let Some(backend) = old_engine {
+                    backend.stop(false).await;
+                    self.clear_service_snapshot_cache();
                     self.metrics.clear_active_connections();
                 }
                 return self
@@ -1888,7 +2607,8 @@ impl GlobalPreAccelManager {
         #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
         {
             if !has_windivert_engine
-                && default_platform().capabilities().is_elevated
+                && (default_platform().capabilities().is_elevated
+                    || self.resolve_helper_service_windivert_ready().await)
                 && locate_windivert_paths(&self.paths, cfg.preaccel.windivert_dir.as_deref())
                     .is_some()
             {
@@ -1920,6 +2640,8 @@ impl GlobalPreAccelManager {
         if let Some(rt) = current {
             rt.stop(true).await;
         }
+        #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+        self.clear_service_snapshot_cache();
         self.metrics.reset();
         self.reset_verify_snapshot();
         self.set_last_error(None);
@@ -1932,6 +2654,41 @@ impl GlobalPreAccelManager {
         }
         self.persist_current_runtime_meta();
         Ok(self.status())
+    }
+
+    /// Clear any stale `suspended_for_tun` state and remove its on-disk runtime metadata without
+    /// disrupting an already-running standalone tunnel.
+    pub async fn clear_suspended_for_tun(&self) -> GlobalPreAccelStatus {
+        let _op = self.op_lock.lock().await;
+        let cleared = {
+            let mut susp_guard = self
+                .suspended_for_tun_relays
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            susp_guard.take().is_some()
+        };
+        if cleared {
+            self.persist_current_runtime_meta();
+        }
+        self.status()
+    }
+
+    /// Remove stale on-disk `run/global-preaccel-runtime.json` if this manager is completely idle
+    /// (neither running nor suspended for TUN). Safe to call on cold startup.
+    pub fn clear_stale_runtime_meta_if_idle(&self) {
+        let is_running = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let is_suspended = self
+            .suspended_for_tun_relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !is_running && !is_suspended {
+            remove_global_preaccel_runtime_meta(&self.paths.root_data_dir);
+        }
     }
 
     /// Deterministically stop transparent interception (including stopping the WinDivert kernel
@@ -1953,6 +2710,8 @@ impl GlobalPreAccelManager {
         if let Some(rt) = current {
             rt.stop(true).await;
         }
+        #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+        self.clear_service_snapshot_cache();
         self.metrics.reset();
         self.reset_verify_snapshot();
         self.set_last_error(None);
@@ -1971,22 +2730,46 @@ impl GlobalPreAccelManager {
     }
 
     /// Capture an up-to-date status snapshot evaluating WinDivert presence against `custom_dir`.
+    ///
+    /// Strictly pure in-memory zero-I/O: helper-service telemetry is read from the background
+    /// polling cache rather than issuing blocking Named Pipe RPCs on UI/tray read paths.
     pub fn status_with_custom_dir(&self, custom_dir: Option<&str>) -> GlobalPreAccelStatus {
         let is_elevated = default_platform().capabilities().is_elevated;
+        let svc_supports_gp = self
+            .service_supports_global_preaccel
+            .load(Ordering::Acquire);
+        let svc_upgrade_req = !is_elevated
+            && !svc_supports_gp
+            && self.service_upgrade_required.load(Ordering::Acquire);
         let wd_files = locate_windivert_files(&self.paths, custom_dir);
         let windivert_available = wd_files.is_some();
         let windivert_path = wd_files.map(|(dll, _)| dll.to_string_lossy().to_string());
 
-        let (running, mode, socks_port, active_relays, bound_physical_interface) = {
+        let (
+            running,
+            mut mode,
+            socks_port,
+            active_relays,
+            mut bound_physical_interface,
+            is_helper_service_backend,
+        ) = {
             let guard = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             match guard.as_ref() {
-                Some(rt) => (
-                    true,
-                    rt.mode.clone(),
-                    Some(rt.socks_port),
-                    rt.active_relays.clone(),
-                    rt.bound_physical_interface.clone(),
-                ),
+                Some(rt) => {
+                    #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+                    let helper_backend =
+                        matches!(rt.engine, Some(WinDivertBackend::HelperService(_)));
+                    #[cfg(not(all(target_os = "windows", not(target_arch = "aarch64"))))]
+                    let helper_backend = false;
+                    (
+                        true,
+                        rt.mode.clone(),
+                        Some(rt.socks_port),
+                        rt.active_relays.clone(),
+                        rt.bound_physical_interface.clone(),
+                        helper_backend,
+                    )
+                }
                 None => {
                     let susp = self
                         .suspended_for_tun_relays
@@ -1994,13 +2777,79 @@ impl GlobalPreAccelManager {
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     if let Some(relays) = susp {
-                        (false, "suspended_for_tun".to_string(), None, relays, None)
+                        (
+                            false,
+                            "suspended_for_tun".to_string(),
+                            None,
+                            relays,
+                            None,
+                            false,
+                        )
                     } else {
-                        (false, "off".to_string(), None, Vec::new(), None)
+                        (false, "off".to_string(), None, Vec::new(), None, false)
                     }
                 }
             }
         };
+
+        let mut active_connections = self.metrics.active_connections.load(Ordering::Relaxed);
+        let mut total_connections = self.metrics.total_connections.load(Ordering::Relaxed);
+        let mut up_bytes = self.metrics.up_bytes.load(Ordering::Relaxed);
+        let mut down_bytes = self.metrics.down_bytes.load(Ordering::Relaxed);
+        let mut accelerated_processes = self.metrics.recent_processes_snapshot();
+        let mut process_stats = self.metrics.process_stats_snapshot();
+
+        let mut verify_snap = self
+            .verify_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut last_error = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+        if is_helper_service_backend {
+            let cached_svc = self
+                .service_snapshot_cache
+                .lock()
+                .ok()
+                .and_then(|g| g.1.clone());
+            if let Some(svc_snap) = cached_svc {
+                active_connections = svc_snap.active_connections;
+                total_connections = svc_snap.total_connections;
+                up_bytes = svc_snap.up_bytes;
+                down_bytes = svc_snap.down_bytes;
+                accelerated_processes = svc_snap.accelerated_processes;
+                process_stats = convert_service_process_stats(&svc_snap.process_stats);
+                if bound_physical_interface.is_none() {
+                    bound_physical_interface = svc_snap.bound_physical_interface;
+                }
+                if !svc_snap.running || !svc_snap.is_windivert_active {
+                    // Never report false-green WinDivert if the helper service stopped/degraded.
+                    mode = "local_socks5".to_string();
+                    if !svc_snap.verify_state.trim().is_empty() {
+                        verify_snap.state = normalize_verify_state(&svc_snap.verify_state).to_string();
+                    }
+                    if svc_snap.verify_message.is_some() {
+                        verify_snap.message = svc_snap.verify_message;
+                    }
+                    if svc_snap.security_guidance.is_some() {
+                        verify_snap.security_guidance = svc_snap.security_guidance;
+                    }
+                    if svc_snap.last_error.is_some() {
+                        last_error = svc_snap.last_error;
+                    }
+                }
+            } else {
+                // Without a live confirmed service snapshot, never claim false-green WinDivert.
+                mode = "local_socks5".to_string();
+            }
+        }
+        #[cfg(not(all(target_os = "windows", not(target_arch = "aarch64"))))]
+        let _ = is_helper_service_backend;
 
         let is_windivert_active = running && mode == "windivert";
         let stored_install_state = self
@@ -2015,7 +2864,7 @@ impl GlobalPreAccelManager {
                 {
                     if !windivert_available {
                         "idle".to_string()
-                    } else if is_windivert_active || is_elevated {
+                    } else if is_windivert_active || is_elevated || svc_supports_gp {
                         "ready".to_string()
                     } else {
                         "need_elevation".to_string()
@@ -2028,19 +2877,8 @@ impl GlobalPreAccelManager {
             }
         };
 
-        let verify_snap = self
-            .verify_snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         let detected_security_products = self
             .detected_security_products
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-
-        let last_error = self
-            .last_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -2061,12 +2899,14 @@ impl GlobalPreAccelManager {
             windivert_available,
             windivert_path,
             is_elevated,
-            active_connections: self.metrics.active_connections.load(Ordering::Relaxed),
-            total_connections: self.metrics.total_connections.load(Ordering::Relaxed),
-            up_bytes: self.metrics.up_bytes.load(Ordering::Relaxed),
-            down_bytes: self.metrics.down_bytes.load(Ordering::Relaxed),
-            accelerated_processes: self.metrics.recent_processes_snapshot(),
-            process_stats: self.metrics.process_stats_snapshot(),
+            service_supports_global_preaccel: svc_supports_gp,
+            service_upgrade_required: svc_upgrade_req,
+            active_connections,
+            total_connections,
+            up_bytes,
+            down_bytes,
+            accelerated_processes,
+            process_stats,
             active_relays,
             last_error,
         }

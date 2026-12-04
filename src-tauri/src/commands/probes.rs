@@ -415,6 +415,23 @@ pub async fn run_isolated_probes(
             Result<catcloud_core::probe::FunnelRunReport, String>,
         )>(chunk.len().max(1));
 
+        let chunk_dirty_node_ids: HashSet<String> = {
+            let ids: Vec<String> = chunk.iter().map(|n| n.id.clone()).collect();
+            state
+                .storage
+                .lock()
+                .ok()
+                .and_then(|db| db.get_probe_snapshots_batch(&ids, None).ok())
+                .map(|snaps| {
+                    snaps
+                        .into_iter()
+                        .filter(|(_, s)| s.recent_google_dirty_count > 0)
+                        .map(|(id, _)| id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
         let mut spawned = 0usize;
         let mut join_handles = Vec::with_capacity(chunk.len());
         for node in chunk {
@@ -424,7 +441,10 @@ pub async fn run_isolated_probes(
             spawned += 1;
             let sem_ref = Arc::clone(&sem);
             let reg_ref = Arc::clone(&registry);
-            let opt_ref = Arc::clone(&options);
+            let mut node_opts = (*options).clone();
+            if chunk_dirty_node_ids.contains(&node.id) {
+                node_opts.google_home_passes = 3;
+            }
             let job_ref = Arc::clone(&state.job_guard);
             let mut worker_cancel_rx = cancel_rx.clone();
             let tx_ref = tx.clone();
@@ -450,7 +470,7 @@ pub async fn run_isolated_probes(
                         drop(permit);
                         return;
                     }
-                    r = run_funnel_for_node(&reg_ref, &nid, port, &opt_ref, Some(&job_ref), None) => {
+                    r = run_funnel_for_node(&reg_ref, &nid, port, &node_opts, Some(&job_ref), None) => {
                         r.map_err(|e| e.to_string())
                     }
                 };
@@ -640,7 +660,10 @@ pub async fn run_isolated_probes(
                             d_spawned += 1;
                             let sem_ref = Arc::clone(&d_sem);
                             let reg_ref = Arc::clone(&registry);
-                            let opt_ref = Arc::clone(&options);
+                            let mut node_opts = (*options).clone();
+                            if chunk_dirty_node_ids.contains(&node.id) {
+                                node_opts.google_home_passes = 3;
+                            }
                             let job_ref = Arc::clone(&state.job_guard);
                             let mut worker_cancel_rx = cancel_rx.clone();
                             let tx_ref = d_tx.clone();
@@ -666,7 +689,7 @@ pub async fn run_isolated_probes(
                                         drop(permit);
                                         return;
                                     }
-                                    r = run_funnel_for_node(&reg_ref, &nid, port, &opt_ref, Some(&job_ref), None) => {
+                                    r = run_funnel_for_node(&reg_ref, &nid, port, &node_opts, Some(&job_ref), None) => {
                                         r.map_err(|e| e.to_string())
                                     }
                                 };

@@ -236,10 +236,32 @@ pub(in crate::commands) fn is_softly_google_or_gemini_restricted(snap: Option<&P
     })
 }
 
+/// Classify a node's Google/AI purity tier for outer-layer candidate selection:
+/// - `0` (Tier 0 — Clean): not currently Google-dirty / AI-restricted / `proxy_risk`, and
+///   `recent_google_dirty_count == 0` (unprobed `None` snapshots also stay Tier 0 so unprobed
+///   pools preserve legacy semantics without being misclassified as Tier 2).
+/// - `1` (Tier 1 — Intermittent dirty history): not currently restricted, but has confirmed
+///   Google dirty incidents within the last 24 hours (`recent_google_dirty_count > 0`).
+/// - `2` (Tier 2 — Currently dirty or restricted): `google_clean == Some(false)`, confirmed
+///   Gemini/Claude/ChatGPT denial, or `ip_risk_level == "proxy_risk"`.
+pub(crate) fn google_purity_tier(snap: Option<&ProbeSnapshot>) -> u8 {
+    let Some(s) = snap else {
+        return 0;
+    };
+    if is_softly_google_or_gemini_restricted(Some(s)) {
+        return 2;
+    }
+    if s.recent_google_dirty_count > 0 {
+        return 1;
+    }
+    0
+}
+
 /// Strictly pick the highest-ranked group backup that is NOT known to be Google-dirty,
-/// AI-restricted, or `proxy_risk`. Used by one-click "switch to clean node" and account-guard
-/// risk failover so known-dirty high-throughput nodes in Tier 1 can NEVER beat clean nodes in
-/// Tier 2–5 or masquerade as clean fallbacks.
+/// AI-restricted, or `proxy_risk` (excludes Tier 2, keeping Tier 0 strictly ahead of Tier 1
+/// across reachable candidates). Used by one-click "switch to clean node" and account-guard
+/// risk failover so known-dirty high-throughput nodes can NEVER beat clean nodes or masquerade
+/// as clean fallbacks.
 pub(crate) fn pick_strictly_clean_group_candidates_with_runtime(
     group: &MultiGroup,
     nodes: &[ProxyNode],
@@ -265,7 +287,7 @@ pub(crate) fn pick_strictly_clean_group_candidates_with_runtime(
     );
     ranked
         .into_iter()
-        .filter(|id| !is_softly_google_or_gemini_restricted(snaps.get(id)))
+        .filter(|id| google_purity_tier(snaps.get(id)) < 2)
         .take(max_candidates)
         .collect()
 }
@@ -286,30 +308,28 @@ pub fn pick_best_group_candidate_with_runtime(
 
     if let Ok(report) = evaluate_group_candidates_with_runtime(group, nodes, snaps, health_pool, now)
     {
-        for prefer_clean in [true, false] {
+        // Outer-layer purity stratification for reachable gate-passing candidates (`Tier 0 > Tier 1 > Tier 2`):
+        // as long as ANY reachable gate-passing Tier 0 candidate exists, a whitewashed Tier 1 node
+        // with higher throughput or fresher speedtest can NEVER displace it.
+        for target_tier in [0u8, 1u8, 2u8] {
             if let Some(best) = report.healthy_candidates.iter().find(|c| {
-                fallback_allowed(&c.node_id)
-                    && (!prefer_clean
-                        || !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id)))
+                c.ok && fallback_allowed(&c.node_id)
+                    && google_purity_tier(snaps.get(&c.node_id)) == target_tier
             }) {
                 return Some(best.node_id.clone());
             }
-        }
-        for prefer_clean in [true, false] {
             if let Some(best) = report.gate_passed.iter().find(|c| {
                 c.ok && fallback_allowed(&c.node_id)
-                    && (!prefer_clean
-                        || !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id)))
+                    && google_purity_tier(snaps.get(&c.node_id)) == target_tier
             }) {
                 return Some(best.node_id.clone());
             }
         }
         if !group.hard_gates.is_empty() || health_pool.is_some() {
-            for prefer_clean in [true, false] {
+            for target_tier in [0u8, 1u8, 2u8] {
                 if let Some(best) = report.gate_passed.iter().find(|c| {
                     fallback_allowed(&c.node_id)
-                        && (!prefer_clean
-                            || !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id)))
+                        && google_purity_tier(snaps.get(&c.node_id)) == target_tier
                 }) {
                     return Some(best.node_id.clone());
                 }
@@ -317,49 +337,41 @@ pub fn pick_best_group_candidate_with_runtime(
         }
         // Fallback when all candidates failed hard gates (e.g. unprobed `keepalive_ok == 1`):
         // never re-admit nodes explicitly proven Google-dirty or Gemini-restricted against the
-        // group's gates/circuit-break policy, and prefer non-restricted candidates first.
-        if let Some(best) = report.gate_rejected.iter().find(|c| {
-            c.ok && fallback_allowed(&c.node_id)
-                && !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
-        }) {
-            return Some(best.node_id.clone());
-        }
-        if let Some(best) = report
-            .gate_rejected
-            .iter()
-            .find(|c| c.ok && fallback_allowed(&c.node_id))
-        {
-            return Some(best.node_id.clone());
+        // group's gates/circuit-break policy, and prefer Tier 0 > Tier 1 > Tier 2.
+        for target_tier in [0u8, 1u8, 2u8] {
+            if let Some(best) = report.gate_rejected.iter().find(|c| {
+                c.ok && fallback_allowed(&c.node_id)
+                    && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+            }) {
+                return Some(best.node_id.clone());
+            }
         }
         let allowed_rejected: Vec<_> = report
             .gate_rejected
             .iter()
             .filter(|c| fallback_allowed(&c.node_id))
             .collect();
-        if let Some(best) = allowed_rejected.iter().find(|c| {
-            snaps.contains_key(&c.node_id)
-                && c.score.is_finite()
-                && !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
-        }) {
-            return Some(best.node_id.clone());
-        }
-        if let Some(best) = allowed_rejected
-            .iter()
-            .find(|c| snaps.contains_key(&c.node_id) && c.score.is_finite())
-        {
-            return Some(best.node_id.clone());
+        for target_tier in [0u8, 1u8, 2u8] {
+            if let Some(best) = allowed_rejected.iter().find(|c| {
+                snaps.contains_key(&c.node_id)
+                    && c.score.is_finite()
+                    && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+            }) {
+                return Some(best.node_id.clone());
+            }
         }
         if let (Some(first), Some(last)) = (allowed_rejected.first(), allowed_rejected.last()) {
             if first.score.is_finite()
                 && (!last.score.is_finite() || (first.score - last.score).abs() > 1e-9)
             {
-                if let Some(clean_first) = allowed_rejected.iter().find(|c| {
-                    c.score.is_finite()
-                        && !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
-                }) {
-                    return Some(clean_first.node_id.clone());
+                for target_tier in [0u8, 1u8, 2u8] {
+                    if let Some(best) = allowed_rejected.iter().find(|c| {
+                        c.score.is_finite()
+                            && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                    }) {
+                        return Some(best.node_id.clone());
+                    }
                 }
-                return Some(first.node_id.clone());
             }
         }
     }
@@ -390,13 +402,13 @@ pub fn pick_best_group_candidate_with_runtime(
         .and_then(|ex| enabled_members.iter().position(|&id| id == ex))
         .map(|idx| (idx + 1) % enabled_members.len())
         .unwrap_or(0);
-    for prefer_clean in [true, false] {
+    for target_tier in [0u8, 1u8, 2u8] {
         for offset in 0..enabled_members.len() {
             let id = enabled_members[(start_idx + offset) % enabled_members.len()];
             if !fallback_allowed(id) {
                 continue;
             }
-            if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(id)) {
+            if google_purity_tier(snaps.get(id)) != target_tier {
                 continue;
             }
             return Some(id.to_string());
@@ -485,21 +497,19 @@ fn collect_ranked_group_candidates(
 
     if let Ok(report) = evaluate_group_candidates_with_runtime(group, nodes, snaps, health_pool, now)
     {
-        // Tier 1: highest-scoring healthy candidates (prefer non-Google/Gemini-restricted first).
-        for prefer_clean in [true, false] {
-            for c in &report.healthy_candidates {
-                if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(&c.node_id)) {
+        // Outer-layer purity stratification (`Tier 0 > Tier 1 > Tier 2`) across reachable
+        // gate-passing candidates (`healthy_candidates` -> `gate_passed` with `c.ok`).
+        for target_tier in [0u8, 1u8, 2u8] {
+            for c in report.healthy_candidates.iter().filter(|c| c.ok) {
+                if google_purity_tier(snaps.get(&c.node_id)) != target_tier {
                     continue;
                 }
                 if push_candidate(&c.node_id, true) {
                     return out;
                 }
             }
-        }
-        // Tier 2: highest-scoring ok gate-passing candidates.
-        for prefer_clean in [true, false] {
             for c in report.gate_passed.iter().filter(|c| c.ok) {
-                if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(&c.node_id)) {
+                if google_purity_tier(snaps.get(&c.node_id)) != target_tier {
                     continue;
                 }
                 if push_candidate(&c.node_id, true) {
@@ -507,14 +517,12 @@ fn collect_ranked_group_candidates(
                 }
             }
         }
-        // Tier 3: remaining gate-passing candidates when static hard gates are configured
+        // Remaining gate-passing candidates when static hard gates are configured
         // or a runtime health pool is active (preserving shortest-cooldown fallback order).
         if !group.hard_gates.is_empty() || health_pool.is_some() {
-            for prefer_clean in [true, false] {
+            for target_tier in [0u8, 1u8, 2u8] {
                 for c in &report.gate_passed {
-                    if prefer_clean
-                        && is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
-                    {
+                    if google_purity_tier(snaps.get(&c.node_id)) != target_tier {
                         continue;
                     }
                     if push_candidate(&c.node_id, true) {
@@ -523,12 +531,11 @@ fn collect_ranked_group_candidates(
                 }
             }
         }
-        // Tier 4: gate-rejected candidates preserving ok -> probed finite score -> distinct score
-        // order, while strictly excluding nodes proven Google-dirty / Gemini-restricted against
-        // group gates or circuit-break policy and preferring non-restricted nodes first.
-        for prefer_clean in [true, false] {
+        // Gate-rejected candidates preserving ok -> probed finite score -> distinct score order,
+        // strictly stratified by `Tier 0 > Tier 1 > Tier 2` while excluding explicit gate violations.
+        for target_tier in [0u8, 1u8, 2u8] {
             for c in report.gate_rejected.iter().filter(|c| c.ok) {
-                if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(&c.node_id)) {
+                if google_purity_tier(snaps.get(&c.node_id)) != target_tier {
                     continue;
                 }
                 if push_candidate(&c.node_id, true) {
@@ -541,12 +548,12 @@ fn collect_ranked_group_candidates(
             .iter()
             .filter(|c| fallback_allowed(&c.node_id))
             .collect();
-        for prefer_clean in [true, false] {
+        for target_tier in [0u8, 1u8, 2u8] {
             for c in allowed_rejected
                 .iter()
                 .filter(|c| snaps.contains_key(&c.node_id) && c.score.is_finite())
             {
-                if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(&c.node_id)) {
+                if google_purity_tier(snaps.get(&c.node_id)) != target_tier {
                     continue;
                 }
                 if push_candidate(&c.node_id, true) {
@@ -558,14 +565,12 @@ fn collect_ranked_group_candidates(
             if first.score.is_finite()
                 && (!last.score.is_finite() || (first.score - last.score).abs() > 1e-9)
             {
-                for prefer_clean in [true, false] {
+                for target_tier in [0u8, 1u8, 2u8] {
                     for c in &allowed_rejected {
                         if !c.score.is_finite() {
                             continue;
                         }
-                        if prefer_clean
-                            && is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
-                        {
+                        if google_purity_tier(snaps.get(&c.node_id)) != target_tier {
                             continue;
                         }
                         if push_candidate(&c.node_id, true) {
@@ -577,8 +582,8 @@ fn collect_ranked_group_candidates(
         }
     }
 
-    // Tier 5: fall back to enabled member order starting right after `active_node_id`, still
-    // respecting explicit Google/Gemini gate restrictions and preferring non-restricted members.
+    // Fallback to enabled member order starting right after `active_node_id`, respecting explicit
+    // Google/Gemini gate restrictions and stratifying by `Tier 0 > Tier 1 > Tier 2`.
     let mut enabled_members: Vec<&str> = Vec::new();
     let mut member_seen: HashSet<&str> = HashSet::new();
     if !group.member_node_ids.is_empty() {
@@ -605,10 +610,10 @@ fn collect_ranked_group_candidates(
         .and_then(|aid| enabled_members.iter().position(|&id| id == aid))
         .map(|idx| (idx + 1) % enabled_members.len())
         .unwrap_or(0);
-    for prefer_clean in [true, false] {
+    for target_tier in [0u8, 1u8, 2u8] {
         for offset in 0..enabled_members.len() {
             let id = enabled_members[(start_idx + offset) % enabled_members.len()];
-            if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(id)) {
+            if google_purity_tier(snaps.get(id)) != target_tier {
                 continue;
             }
             if push_candidate(id, true) {
@@ -836,44 +841,35 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
         return None;
     };
 
-    let best = report
-        .healthy_candidates
-        .iter()
-        .find(|c| {
-            is_valid_group_member(group, &c.node_id, nodes)
-                && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
-                && !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
+    let best = [0u8, 1u8, 2u8]
+        .into_iter()
+        .find_map(|target_tier| {
+            report
+                .healthy_candidates
+                .iter()
+                .find(|c| {
+                    c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                        && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
+                        && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                })
+                .or_else(|| {
+                    report.gate_passed.iter().find(|c| {
+                        c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                            && !is_explicitly_google_or_gemini_restricted(
+                                group,
+                                snaps.get(&c.node_id),
+                            )
+                            && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                    })
+                })
         })
         .or_else(|| {
-            report.healthy_candidates.iter().find(|c| {
-                is_valid_group_member(group, &c.node_id, nodes)
-                    && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
-            })
-        })
-        .or_else(|| {
-            report.gate_passed.iter().find(|c| {
-                c.ok && is_valid_group_member(group, &c.node_id, nodes)
-                    && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
-                    && !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
-            })
-        })
-        .or_else(|| {
-            report.gate_passed.iter().find(|c| {
-                c.ok && is_valid_group_member(group, &c.node_id, nodes)
-                    && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
-            })
-        })
-        .or_else(|| {
-            report.gate_rejected.iter().find(|c| {
-                c.ok && is_valid_group_member(group, &c.node_id, nodes)
-                    && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
-                    && !is_softly_google_or_gemini_restricted(snaps.get(&c.node_id))
-            })
-        })
-        .or_else(|| {
-            report.gate_rejected.iter().find(|c| {
-                c.ok && is_valid_group_member(group, &c.node_id, nodes)
-                    && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
+            [0u8, 1u8, 2u8].into_iter().find_map(|target_tier| {
+                report.gate_rejected.iter().find(|c| {
+                    c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                        && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
+                        && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                })
             })
         })?;
 
@@ -888,18 +884,33 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
             h.last_health == Some(RuntimeDualHealth::FullHealthy) && !h.is_in_cooldown(now)
         });
     let assessment = report.active_assessment.as_ref();
+    let cur_tier = google_purity_tier(cur_snap);
+    let best_tier = google_purity_tier(snaps.get(&best.node_id));
+    let cur_is_explicitly_restricted = is_explicitly_google_or_gemini_restricted(group, cur_snap);
+    // Core-start / reconcile protection: when the active node is a valid enabled member that is
+    // not failed and not explicitly Google/AI/proxy-risk restricted at Tier 0, NEVER downgrade
+    // it to a Tier 1 (intermittent dirty history) or Tier 2 node merely due to triggered rules
+    // (such as stale upload throughput) or non-purity hard-gate/score gaps.
+    let block_tier0_downgrade = cur_tier == 0 && !cur_is_explicitly_restricted && best_tier > 0;
 
     let reason = if cur_snap.is_none() && !cur_runtime_healthy {
         "当前节点尚未测速，已自动选用组内最优合格节点"
     } else if assessment.map_or(cur_snap.is_some_and(|s| !s.ok), |a| a.is_disconnected) {
         "当前节点测速未通过，已自动切换至组内最优健康节点"
-    } else if best.passed_hard_gates && assessment.is_some_and(|a| !a.passed_hard_gates) {
+    } else if best.passed_hard_gates
+        && assessment.is_some_and(|a| !a.passed_hard_gates)
+        && !block_tier0_downgrade
+    {
         "当前节点未满足本组硬性门禁条件，已自动切换至达标最优节点"
-    } else if best.meets_thresholds && assessment.is_some_and(|a| a.any_rule_triggered) {
+    } else if best.meets_thresholds
+        && assessment.is_some_and(|a| a.any_rule_triggered)
+        && !block_tier0_downgrade
+    {
         "当前节点已触发本组自动切换条件，已切换至达标最优节点"
     } else {
-        // Current active node is in-group, probed, healthy, passes all hard gates, and triggers no rules:
-        // preserve sticky selection to avoid IP drift.
+        // Current active node is in-group, probed, healthy, passes all hard gates (or is a clean
+        // Tier 0 node protected from downgrading onto Tier 1/2), and triggers no permissible
+        // switch rules: preserve sticky selection to avoid IP drift.
         return None;
     };
 
@@ -928,5 +939,199 @@ pub(in crate::commands) fn validate_group_hard_gates(hard_gates: &[String]) -> R
         })?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catcloud_core::models::TriggerRule;
+
+    fn mk_node(id: &str, name: &str) -> ProxyNode {
+        ProxyNode {
+            id: id.to_string(),
+            sub_id: "sub-1".to_string(),
+            name: name.to_string(),
+            region_code: "TW".to_string(),
+            enabled: true,
+            multiplier: 1.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn google_purity_tier_distinguishes_clean_intermittent_and_currently_dirty() {
+        assert_eq!(google_purity_tier(None), 0);
+
+        let t0 = ProbeSnapshot {
+            node_id: "tw-04".into(),
+            ok: true,
+            google_clean: Some(true),
+            recent_google_dirty_count: 0,
+            ..Default::default()
+        };
+        assert_eq!(google_purity_tier(Some(&t0)), 0);
+
+        let t1 = ProbeSnapshot {
+            node_id: "home-10".into(),
+            ok: true,
+            google_clean: Some(true),
+            recent_google_dirty_count: 3,
+            ..Default::default()
+        };
+        assert_eq!(google_purity_tier(Some(&t1)), 1);
+
+        let t2_google = ProbeSnapshot {
+            node_id: "dirty-now".into(),
+            ok: true,
+            google_clean: Some(false),
+            recent_google_dirty_count: 0,
+            ..Default::default()
+        };
+        assert_eq!(google_purity_tier(Some(&t2_google)), 2);
+
+        let mut t2_gemini = t0.clone();
+        t2_gemini.unlocked_sites.insert("gemini".into(), false);
+        assert_eq!(google_purity_tier(Some(&t2_gemini)), 2);
+
+        let mut t2_proxy_risk = t0;
+        t2_proxy_risk.ip_risk_level = Some("proxy_risk".into());
+        assert_eq!(google_purity_tier(Some(&t2_proxy_risk)), 2);
+    }
+
+    #[test]
+    fn core_start_protection_and_outer_tier_ranking_prevent_whitewashed_node_hijack() {
+        // Reproduces the 20:04 incident:
+        // - Active `台湾 04`: stale upload 1.21 Mbps (< 2.0 trigger rule), 0 Google dirty incidents (Tier 0)
+        // - Whitewashed `家宽10`: high upload 59.5 Mbps, currently google_clean=true, but 3 confirmed
+        //   Google dirty incidents in the last 24 hours (Tier 1).
+        let nodes = vec![mk_node("tw-04", "台湾 04"), mk_node("home-10", "家宽10")];
+
+        let mut snap_tw04 = ProbeSnapshot {
+            node_id: "tw-04".into(),
+            tested_at: "2026-12-04T11:00:00Z".into(),
+            ok: true,
+            latency_ms: Some(58.0),
+            up_mbps: Some(1.21),
+            down_mbps: Some(45.0),
+            google_clean: Some(true),
+            recent_google_dirty_count: 0,
+            ..Default::default()
+        };
+        snap_tw04.unlocked_sites.insert("gemini".into(), true);
+
+        let mut snap_home10_washed = ProbeSnapshot {
+            node_id: "home-10".into(),
+            tested_at: "2026-12-04T12:04:00Z".into(),
+            ok: true,
+            latency_ms: Some(42.0),
+            up_mbps: Some(59.5),
+            down_mbps: Some(210.0),
+            google_clean: Some(true),
+            recent_google_dirty_count: 3,
+            last_google_dirty_at: Some("2026-12-04T10:30:00Z".into()),
+            ..Default::default()
+        };
+        snap_home10_washed
+            .unlocked_sites
+            .insert("gemini".into(), true);
+
+        let mut snaps = HashMap::new();
+        snaps.insert("tw-04".into(), snap_tw04.clone());
+        snaps.insert("home-10".into(), snap_home10_washed.clone());
+
+        let base_group = MultiGroup {
+            id: "g-ai-tw".into(),
+            name: "台湾 AI 组".into(),
+            mode: MultiGroupMode::StickyBest,
+            hard_gates: vec![
+                "google_clean == 1".into(),
+                "site_unlocked(\"gemini\") == 1".into(),
+            ],
+            trigger_rules: vec![TriggerRule {
+                expr: "up_mbps < 2.0".into(),
+                consecutive_failures: 2,
+                bypass_cooldown_on_disconnect: true,
+            }],
+            member_node_ids: vec!["tw-04".into(), "home-10".into()],
+            active_node_id: Some("tw-04".into()),
+            ..Default::default()
+        };
+
+        // 1. Reconcile on core start MUST keep clean Tier-0 `台湾 04` despite `up_mbps = 1.21 < 2.0`.
+        let mut group_trigger = base_group.clone();
+        let dec = reconcile_group_best_node_in_memory(&mut group_trigger, &nodes, &snaps);
+        assert!(
+            dec.is_none(),
+            "reconcile must NOT switch Tier-0 台湾 04 to whitewashed Tier-1 家宽10, got {dec:?}"
+        );
+        assert_eq!(group_trigger.active_node_id.as_deref(), Some("tw-04"));
+
+        // 2. Even when an upload hard gate (`up_mbps >= 2.0`) fails on `台湾 04`, core-start
+        //    protection still refuses to downgrade a clean Tier-0 active node onto a Tier-1 node.
+        let mut group_up_gate = base_group.clone();
+        group_up_gate.hard_gates.push("up_mbps >= 2.0".into());
+        let dec_gate = reconcile_group_best_node_in_memory(&mut group_up_gate, &nodes, &snaps);
+        assert!(
+            dec_gate.is_none(),
+            "reconcile must NOT downgrade clean Tier-0 台湾 04 to Tier-1 家宽10 on non-purity gate, got {dec_gate:?}"
+        );
+        assert_eq!(group_up_gate.active_node_id.as_deref(), Some("tw-04"));
+
+        // 3. Outer-layer ranking in `pick_best_group_candidate`, `collect_ranked_group_candidates`,
+        //    and `pick_strictly_clean_group_candidates_with_runtime` strictly prefers Tier-0 `台湾 04`
+        //    over faster whitewashed Tier-1 `家宽10`.
+        assert_eq!(
+            pick_best_group_candidate(&base_group, &nodes, &snaps, None).as_deref(),
+            Some("tw-04")
+        );
+        let ranked = pick_group_candidates_with_cooldown(
+            &base_group,
+            &nodes,
+            &snaps,
+            None,
+            &HashSet::new(),
+            4,
+        );
+        assert_eq!(ranked, vec!["tw-04".to_string(), "home-10".to_string()]);
+        let strictly_clean = pick_strictly_clean_group_candidates_with_runtime(
+            &base_group,
+            &nodes,
+            &snaps,
+            None,
+            &HashSet::new(),
+            None,
+            Instant::now(),
+            4,
+        );
+        assert_eq!(
+            strictly_clean,
+            vec!["tw-04".to_string(), "home-10".to_string()]
+        );
+
+        // 4. Control proof: if `家宽10` had 0 dirty history (old pre-fix blind behavior / genuinely
+        //    clean Tier-0 node), reconcile DOES switch from slow `台湾 04` to fast `家宽10`.
+        let mut snaps_both_tier0 = snaps.clone();
+        snaps_both_tier0
+            .get_mut("home-10")
+            .unwrap()
+            .recent_google_dirty_count = 0;
+        let mut group_control = base_group.clone();
+        let dec_control =
+            reconcile_group_best_node_in_memory(&mut group_control, &nodes, &snaps_both_tier0)
+                .expect("genuinely clean Tier-0 fast node must still win when trigger rule fires");
+        assert_eq!(dec_control.to_node_id, "home-10");
+        assert_eq!(group_control.active_node_id.as_deref(), Some("home-10"));
+
+        // 5. Safety escape hatch: if active `台湾 04` actually disconnects (`ok = false`),
+        //    reconcile MUST still fail over to reachable `家宽10`.
+        let mut snaps_tw04_down = snaps;
+        snaps_tw04_down.get_mut("tw-04").unwrap().ok = false;
+        let mut group_down = base_group;
+        let dec_down =
+            reconcile_group_best_node_in_memory(&mut group_down, &nodes, &snaps_tw04_down)
+                .expect("disconnected active node must still fail over to reachable backup");
+        assert_eq!(dec_down.to_node_id, "home-10");
+        assert_eq!(group_down.active_node_id.as_deref(), Some("home-10"));
+    }
 }
 

@@ -39,6 +39,9 @@ export interface TopStatusCardProps {
   isVerifiedVerify: boolean;
   isDegradedVerify: boolean;
   needsWindowsElevation: boolean;
+  needsServiceUpgrade?: boolean;
+  upgradeServiceBtnLabel?: string;
+  upgradeServiceDesc?: string;
   elevatingGlobal: boolean;
   installBusy: boolean;
   showReprobeButton: boolean;
@@ -78,6 +81,9 @@ export function TopStatusCard({
   isVerifiedVerify,
   isDegradedVerify,
   needsWindowsElevation,
+  needsServiceUpgrade,
+  upgradeServiceBtnLabel,
+  upgradeServiceDesc,
   elevatingGlobal,
   installBusy,
   showReprobeButton,
@@ -245,6 +251,11 @@ export function TopStatusCard({
                     </span>
                   ) : null}
                 </div>
+                {needsServiceUpgrade && upgradeServiceDesc && (
+                  <div className="mt-1 text-[11px] leading-relaxed text-[var(--amber)]">
+                    {upgradeServiceDesc}
+                  </div>
+                )}
                 {!preaccelSummary.realWinDivertActive &&
                   !preaccelSummary.suspendedForTun &&
                   localSocksAddress && (
@@ -297,7 +308,15 @@ export function TopStatusCard({
                   ) : (
                     <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
                   )}
-                  <span>{elevatingGlobal ? "正在重启…" : "以管理员重启生效"}</span>
+                  <span>
+                    {elevatingGlobal
+                      ? needsServiceUpgrade
+                        ? "正在升级服务…"
+                        : "正在重启…"
+                      : needsServiceUpgrade && upgradeServiceBtnLabel
+                        ? upgradeServiceBtnLabel
+                        : "以管理员重启生效"}
+                  </span>
                 </button>
               )}
 

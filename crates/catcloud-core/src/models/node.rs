@@ -911,6 +911,10 @@ pub struct ProbeSnapshot {
     pub per_probe_detail: HashMap<String, String>,
     #[serde(default)]
     pub per_probe_tested_at: HashMap<String, String>,
+    #[serde(default)]
+    pub recent_google_dirty_count: u32,
+    #[serde(default)]
+    pub last_google_dirty_at: Option<String>,
 }
 
 /// Infer the canonical [`ProbeKind`] for well-known built-in probe IDs.

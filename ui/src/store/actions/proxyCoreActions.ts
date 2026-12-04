@@ -38,6 +38,10 @@ function mergeServiceStatusIntoRuntime(
     tun_service_status: svc.status,
     tun_service_available: svc.service_available,
     tun_service_version: svc.service_version,
+    service_supports_global_preaccel:
+      svc.supports_global_preaccel !== undefined
+        ? Boolean(svc.supports_global_preaccel) && serviceOperational
+        : runtime.service_supports_global_preaccel,
     tun_privilege_source: nextPrivilegeSource,
     tun_admin_ready: nextAdminReady,
     tun_needs_elevation: nextNeedsElevation,
@@ -76,6 +80,21 @@ export function createProxyCoreActions(core: StoreCore) {
           ...prev,
           config: alignConfigWithRuntimeTun(prev.config, nextRuntime),
           runtime: nextRuntime,
+          globalPreAccel: {
+            ...prev.globalPreAccel,
+            running: nextRuntime.global_preaccel_active ?? prev.globalPreAccel.running,
+            mode: nextRuntime.global_preaccel_mode ?? prev.globalPreAccel.mode,
+            is_windivert_active:
+              nextRuntime.global_windivert_active ?? prev.globalPreAccel.is_windivert_active,
+            socks_port:
+              nextRuntime.global_preaccel_socks_port !== undefined
+                ? nextRuntime.global_preaccel_socks_port
+                : prev.globalPreAccel.socks_port,
+            service_supports_global_preaccel:
+              nextRuntime.service_supports_global_preaccel !== undefined
+                ? nextRuntime.service_supports_global_preaccel
+                : prev.globalPreAccel.service_supports_global_preaccel,
+          },
         }));
         return nextRuntime;
       } catch {
@@ -282,6 +301,11 @@ export function createProxyCoreActions(core: StoreCore) {
                 res.runtime.tun_service_version !== undefined
                   ? res.runtime.tun_service_version
                   : res.service_status.service_version,
+              service_supports_global_preaccel:
+                res.runtime.service_supports_global_preaccel !== undefined
+                  ? res.runtime.service_supports_global_preaccel
+                  : Boolean(res.service_status.supports_global_preaccel) &&
+                    (res.service_status.can_operate_tun ?? res.service_status.status === "running"),
             }
           : res.runtime;
 
@@ -297,7 +321,10 @@ export function createProxyCoreActions(core: StoreCore) {
           return false;
         }
 
-        const latestCfg = await catcloudApi.getConfig().catch(() => null);
+        const [latestCfg, latestGlobal] = await Promise.all([
+          catcloudApi.getConfig().catch(() => null),
+          catcloudApi.getGlobalPreAccelStatus().catch(() => null),
+        ]);
 
         if (res.installed && res.tun_enabled) {
           core.setState((prev) => {
@@ -308,6 +335,7 @@ export function createProxyCoreActions(core: StoreCore) {
               ...prev,
               config: alignConfigWithRuntimeTun(nextCfg, mergedRuntime),
               runtime: mergedRuntime,
+              globalPreAccel: latestGlobal ?? prev.globalPreAccel,
               tunAdminPromptOpen: false,
               tunAdminPromptBusy: false,
               tunAdminPromptReason: null,
@@ -326,6 +354,7 @@ export function createProxyCoreActions(core: StoreCore) {
               ...prev,
               config: alignConfigWithRuntimeTun(nextCfg, mergedRuntime),
               runtime: mergedRuntime,
+              globalPreAccel: latestGlobal ?? prev.globalPreAccel,
               tunAdminPromptOpen: false,
               tunAdminPromptBusy: false,
               tunAdminPromptReason: null,
@@ -383,7 +412,10 @@ export function createProxyCoreActions(core: StoreCore) {
       try {
         const res = await catcloudApi.uninstallTunService();
         const dict = getDict();
-        const latestCfg = await catcloudApi.getConfig().catch(() => null);
+        const [latestCfg, latestGlobal] = await Promise.all([
+          catcloudApi.getConfig().catch(() => null),
+          catcloudApi.getGlobalPreAccelStatus().catch(() => null),
+        ]);
         const mergedRuntime = res.service_status
           ? {
               ...res.runtime,
@@ -394,6 +426,11 @@ export function createProxyCoreActions(core: StoreCore) {
                 res.runtime.tun_service_version !== undefined
                   ? res.runtime.tun_service_version
                   : res.service_status.service_version,
+              service_supports_global_preaccel:
+                res.runtime.service_supports_global_preaccel !== undefined
+                  ? res.runtime.service_supports_global_preaccel
+                  : Boolean(res.service_status.supports_global_preaccel) &&
+                    (res.service_status.can_operate_tun ?? res.service_status.status === "running"),
             }
           : res.runtime;
 
@@ -405,6 +442,7 @@ export function createProxyCoreActions(core: StoreCore) {
             ...prev,
             config: alignConfigWithRuntimeTun(nextCfg, mergedRuntime),
             runtime: mergedRuntime,
+            globalPreAccel: latestGlobal ?? prev.globalPreAccel,
             tunAdminPromptBusy: false,
           };
         });

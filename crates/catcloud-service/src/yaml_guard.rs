@@ -104,6 +104,13 @@ pub struct SanitizeYamlOptions<'a> {
     pub internal_controller_secret: &'a str,
 }
 
+/// Sanitized runtime YAML paired with AST-extracted security metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanitizedYamlOutput {
+    pub yaml: String,
+    pub tun_enabled: bool,
+}
+
 /// Validate that the client-requested controller port is within `1024..=65535`.
 pub fn validate_client_controller_port(port: u16) -> Result<u16, YamlGuardError> {
     if port < MIN_CLIENT_CONTROLLER_PORT {
@@ -141,6 +148,15 @@ pub fn sanitize_runtime_yaml(
     raw_bytes: &[u8],
     opts: &SanitizeYamlOptions<'_>,
 ) -> Result<String, YamlGuardError> {
+    sanitize_runtime_yaml_with_meta(raw_bytes, opts).map(|out| out.yaml)
+}
+
+/// Parse, merge-expand, security-validate, and rewrite a Mihomo YAML configuration while also
+/// returning AST-extracted `tun.enable == true` metadata for TUN/WinDivert mutual exclusion.
+pub fn sanitize_runtime_yaml_with_meta(
+    raw_bytes: &[u8],
+    opts: &SanitizeYamlOptions<'_>,
+) -> Result<SanitizedYamlOutput, YamlGuardError> {
     if raw_bytes.is_empty() {
         return Err(YamlGuardError::new(
             "ERR:INVALID_CONFIG",
@@ -232,10 +248,13 @@ pub fn sanitize_runtime_yaml(
         }
     }
 
-    // 2. Validate `tun.device` and `ntp.write-to-system` if present.
+    // 2. Validate `tun.device` and `ntp.write-to-system` if present, and extract `tun.enable`.
+    let mut tun_enabled = false;
     for tk in &tun_keys {
         if let Some(tun_val) = map.get(tk) {
-            validate_tun_section(tun_val)?;
+            if validate_tun_section(tun_val)? {
+                tun_enabled = true;
+            }
         }
     }
     for nk in &ntp_keys {
@@ -311,20 +330,25 @@ pub fn sanitize_runtime_yaml(
         Value::String(opts.internal_controller_secret.to_string()),
     );
 
-    serde_yaml_ng::to_string(&root).map_err(|e| {
+    let yaml = serde_yaml_ng::to_string(&root).map_err(|e| {
         YamlGuardError::new(
             "ERR:INVALID_CONFIG",
             format!("failed to serialize sanitized YAML: {e}"),
         )
-    })
+    })?;
+    Ok(SanitizedYamlOutput { yaml, tun_enabled })
 }
 
-fn validate_tun_section(val: &Value) -> Result<(), YamlGuardError> {
+fn validate_tun_section(val: &Value) -> Result<bool, YamlGuardError> {
     match val {
-        Value::Null => Ok(()),
+        Value::Null => Ok(false),
         Value::Mapping(m) => {
+            let mut enabled = false;
             for (k, v) in m {
                 if let Some(ks) = k.as_str() {
+                    if ks.eq_ignore_ascii_case("enable") && v == &Value::Bool(true) {
+                        enabled = true;
+                    }
                     if ks.eq_ignore_ascii_case("device") && !v.is_null() {
                         let Some(dev) = v.as_str() else {
                             return Err(YamlGuardError::new(
@@ -343,7 +367,7 @@ fn validate_tun_section(val: &Value) -> Result<(), YamlGuardError> {
                     }
                 }
             }
-            Ok(())
+            Ok(enabled)
         }
         _ => Err(YamlGuardError::new(
             "ERR:INVALID_CONFIG",
@@ -1020,5 +1044,33 @@ proxies:
         let err = sanitize_runtime_yaml(bom_only, &default_opts())
             .expect_err("BOM-only whitespace YAML must be rejected");
         assert_eq!(err.code, "ERR:INVALID_CONFIG");
+    }
+
+    #[test]
+    fn sanitize_with_meta_extracts_tun_enabled_across_direct_case_and_merge_anchors() {
+        let tun_on = "mode: rule\ntun:\n  enable: true\n  device: CatCloud\n";
+        let out_on = sanitize_runtime_yaml_with_meta(tun_on.as_bytes(), &default_opts())
+            .expect("tun on");
+        assert!(out_on.tun_enabled);
+
+        let tun_off = "mode: rule\ntun:\n  enable: false\n";
+        let out_off = sanitize_runtime_yaml_with_meta(tun_off.as_bytes(), &default_opts())
+            .expect("tun off");
+        assert!(!out_off.tun_enabled);
+
+        let tun_missing = "mode: rule\nmixed-port: 17890\n";
+        let out_missing = sanitize_runtime_yaml_with_meta(tun_missing.as_bytes(), &default_opts())
+            .expect("tun missing");
+        assert!(!out_missing.tun_enabled);
+
+        let tun_upper = "mode: rule\nTUN:\n  ENABLE: true\n";
+        let out_upper = sanitize_runtime_yaml_with_meta(tun_upper.as_bytes(), &default_opts())
+            .expect("tun upper");
+        assert!(out_upper.tun_enabled);
+
+        let tun_anchor = "x-tun: &t\n  enable: true\nmode: rule\ntun:\n  <<: *t\n";
+        let out_anchor = sanitize_runtime_yaml_with_meta(tun_anchor.as_bytes(), &default_opts())
+            .expect("tun anchor");
+        assert!(out_anchor.tun_enabled);
     }
 }

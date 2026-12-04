@@ -40,6 +40,8 @@ export const DEFAULT_GLOBAL_PREACCEL_STATUS: GlobalPreAccelStatus = {
   detected_security_products: [],
   security_guidance: null,
   bound_physical_interface: null,
+  service_supports_global_preaccel: false,
+  service_upgrade_required: false,
 };
 
 export const DEFAULT_APP_CONFIG: AppConfig = {
@@ -283,6 +285,8 @@ export function normalizeGlobalPreAccelStatus(raw: unknown): GlobalPreAccelStatu
       typeof r.bound_physical_interface === "string" && r.bound_physical_interface.trim()
         ? r.bound_physical_interface.trim()
         : null,
+    service_supports_global_preaccel: Boolean(r.service_supports_global_preaccel),
+    service_upgrade_required: Boolean(r.service_upgrade_required),
   };
 }
 

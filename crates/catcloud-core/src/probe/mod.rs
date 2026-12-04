@@ -5,8 +5,9 @@ pub mod isolated_runner;
 pub mod registry;
 
 pub use account_guard::{
-    AccountGuardNodeCheckReport, AccountGuardService, AccountGuardVerdict,
-    classify_account_guard_records, run_account_guard_probe_for_node,
+    AccountGuardNodeCheckReport, AccountGuardProbeConfig, AccountGuardService,
+    AccountGuardVerdict, classify_account_guard_records, run_account_guard_probe_for_node,
+    run_account_guard_probe_for_node_with_config,
 };
 pub use builtins::{
     DEFAULT_AI_STUDIO_URL, DEFAULT_CF_TRACE_URL, DEFAULT_GOOGLE_204_URL, DEFAULT_GOOGLE_HOME_URL,
@@ -14,15 +15,17 @@ pub use builtins::{
     FAST_FUSE_MIN_MBPS, FAST_FUSE_PROBE_BYTES, GoogleCleanAssessment, GoogleCleanSignals,
     GoogleCnEndpoints, IpPuritySignals, L1SharedProbeContext, LatencyStats, MAX_INSPECT_BODY_BYTES,
     MAX_THROUGHPUT_PAYLOAD_BYTES, ThroughputProbeConfig, WindsurfApiResponseSignals,
-    build_download_stage_url, compute_latency_stats, compute_mbps, default_keepalive_intervals,
-    evaluate_chatgpt_codex_semantic_unlock, evaluate_claude_code_semantic_unlock,
-    evaluate_gemini_antigravity_semantic_unlock, evaluate_google_cleanliness,
-    evaluate_windsurf_semantic_unlock, infer_unlock_site_key, is_ai_studio_restricted_location,
-    is_google_cn_location, is_google_cn_or_hk_redirect_location, is_google_sorry_or_cn_location,
+    build_download_stage_url, build_google_home_http1_short_conn_client, compute_latency_stats,
+    compute_mbps, default_keepalive_intervals, evaluate_chatgpt_codex_semantic_unlock,
+    evaluate_claude_code_semantic_unlock, evaluate_gemini_antigravity_semantic_unlock,
+    evaluate_google_cleanliness, evaluate_windsurf_semantic_unlock, infer_unlock_site_key,
+    is_ai_studio_restricted_location, is_google_cn_location,
+    is_google_cn_or_hk_redirect_location, is_google_sorry_or_cn_location,
     parse_cloudflare_trace_loc, parse_youtube_gl, probe_live_google_cleanliness,
     query_ip_purity_signals, run_download_probe, run_download_probe_with_config,
-    run_google_cn_probe, run_keepalive_probe, run_latency_probe, run_unlock_regex_probe,
-    run_unlock_regex_probe_with_context, run_upload_probe, run_upload_probe_with_config,
+    run_google_cn_probe, run_google_cn_probe_with_home_passes, run_keepalive_probe,
+    run_latency_probe, run_unlock_regex_probe, run_unlock_regex_probe_with_context,
+    run_upload_probe, run_upload_probe_with_config,
 };
 pub use external::{
     ExternalProbeInput, ExternalProbeOutput, MAX_EXTERNAL_STDERR_BYTES, MAX_EXTERNAL_STDOUT_BYTES,
@@ -62,6 +65,9 @@ pub struct FunnelOptions {
     pub latency_samples: usize,
     /// Optional injectable endpoints for L1 Google cleanliness probes.
     pub google_endpoints: Option<GoogleCnEndpoints>,
+    /// Number of independent HTTP/1.1 short-connection `www.google.com/` passes during L1 checks
+    /// (default: `2`; set to `3` for nodes with recent 24h confirmed Google CN redirect history).
+    pub google_home_passes: usize,
     /// Stage-1 fast-fuse and Stage-2 scale-up limits for L2 throughput probes.
     pub throughput: ThroughputProbeConfig,
     /// Silent intervals for L2 Keep-Alive blackhole checks (default: `[20s, 40s, 60s]`).
@@ -83,6 +89,7 @@ impl Default for FunnelOptions {
             max_tier: FunnelTier::L2ThroughputAndKeepalive,
             latency_samples: DEFAULT_LATENCY_SAMPLES,
             google_endpoints: None,
+            google_home_passes: 2,
             throughput: ThroughputProbeConfig::default(),
             keepalive_intervals: default_keepalive_intervals(),
             proxy_scheme: IsolatedProxyScheme::Socks5h,
@@ -161,9 +168,41 @@ async fn run_single_probe_with_client(
             Ok(run_latency_probe(&client, node_id, def, options.latency_samples).await)
         }
         ProbeKind::GoogleCn => {
-            // Disable redirects so 302 to google.cn is captured directly.
-            let client = build_client_for_mode(proxy_port, timeout, options, false, None)?;
-            Ok(run_google_cn_probe(&client, node_id, def, options.google_endpoints.as_ref()).await)
+            let home_passes = if options.bypass_proxy_for_loopback_test {
+                options.google_home_passes.clamp(1, 3)
+            } else {
+                options.google_home_passes.clamp(2, 3)
+            };
+            let effective_timeout = if home_passes >= 3 {
+                timeout.max(Duration::from_secs(10))
+            } else {
+                timeout
+            };
+            let mut effective_def = def.clone();
+            if home_passes >= 3 {
+                effective_def.timeout_ms = effective_def.timeout_ms.max(10_000);
+            }
+            // Disable redirects so 302 to google.cn / google.com.hk is captured directly.
+            let client = build_client_for_mode(proxy_port, effective_timeout, options, false, None)?;
+            let proxy_url_opt = if options.bypass_proxy_for_loopback_test {
+                None
+            } else {
+                Some(isolated_proxy_url(proxy_port, options.proxy_scheme))
+            };
+            let home_http1_client = build_google_home_http1_short_conn_client(
+                proxy_url_opt.as_deref(),
+                effective_timeout,
+            )
+            .ok();
+            Ok(run_google_cn_probe_with_home_passes(
+                &client,
+                home_http1_client.as_ref(),
+                node_id,
+                &effective_def,
+                options.google_endpoints.as_ref(),
+                home_passes,
+            )
+            .await)
         }
         ProbeKind::UnlockRegex => {
             let follow_redirects = def.id.trim() != "builtin_unlock_gemini";
@@ -1356,6 +1395,7 @@ mod tests {
             proxy_scheme: IsolatedProxyScheme::Socks5h,
             short_circuit_on_l0_failure: true,
             short_circuit_on_google_dirty: false,
+            google_home_passes: 2,
             bypass_proxy_for_loopback_test: true,
         };
 

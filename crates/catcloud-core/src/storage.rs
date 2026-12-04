@@ -5,7 +5,7 @@ use crate::models::{
     ProxyNode, SubscriptionKind, SubscriptionRecord, SwitchMode, TriggerRule,
     pick_smart_default_node_id,
 };
-use crate::subscription::parser::node_dedup_fingerprint;
+use crate::subscription::parser::{detect_region_code, node_dedup_fingerprint};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -110,6 +110,7 @@ impl Storage {
         let mut storage = Self { conn };
         storage.configure_pragmas()?;
         storage.migrate()?;
+        let _ = storage.repair_misclassified_cn_region_codes();
         Ok(storage)
     }
 
@@ -119,6 +120,7 @@ impl Storage {
         let mut storage = Self { conn };
         storage.configure_pragmas()?;
         storage.migrate()?;
+        let _ = storage.repair_misclassified_cn_region_codes();
         Ok(storage)
     }
 
@@ -1379,6 +1381,55 @@ impl Storage {
         Ok(changed > 0)
     }
 
+    /// Repair legacy node rows that were previously stored as `CN` solely because their display
+    /// name carried the `🇨🇳` flag emoji ahead of an explicit subregion/country name
+    /// (e.g. `🇨🇳 台湾 01`, `🇨🇳 香港 02`, `🇨🇳 澳门 01`).
+    ///
+    /// Fast no-op (`0` writes) when no rows are stored with `region_code = 'CN'` or all such rows
+    /// legitimately remain `CN`.
+    pub fn repair_misclassified_cn_region_codes(&self) -> CatResult<usize> {
+        let candidates: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, name FROM nodes WHERE UPPER(region_code) = 'CN'",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row?);
+            }
+            list
+        };
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let mut updates: Vec<(String, String)> = Vec::new();
+        for (id, name) in candidates {
+            let inferred = detect_region_code(&name);
+            if inferred != "CN" && inferred != "UNK" {
+                updates.push((id, inferred));
+            }
+        }
+        if updates.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE nodes
+                 SET region_code = ?1,
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE id = ?2",
+            )?;
+            for (id, new_code) in &updates {
+                stmt.execute(params![new_code, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updates.len())
+    }
+
     /// Multi-dimensional node query supporting subscription source, region, multiplier bounds,
     /// protocol, native 443 flag, Google cleanliness, 60s keep-alive, unlocked sites, tags, and keyword.
     pub fn query_nodes(&self, filter: &NodeFilter) -> CatResult<Vec<ProxyNode>> {
@@ -1642,7 +1693,91 @@ impl Storage {
         Ok(map)
     }
 
-    /// Build an aggregated formula-ready `ProbeSnapshot` from the latest per-probe results.
+    /// Load recent 24-hour confirmed Google dirty record counts and latest timestamps for `node_ids`.
+    ///
+    /// Uses a 25-hour RFC3339 SQL lower bound against `idx_probe_results_node_probe_time` to avoid
+    /// SQLite `+00:00` vs `Z` lexicographical boundary drift, then applies exact 24-hour UTC
+    /// cutoff and [`is_confirmed_google_dirty_record`] filtering in Rust.
+    fn load_recent_google_dirty_stats_for_nodes(
+        &self,
+        node_ids: &[String],
+        now_utc: chrono::DateTime<chrono::Utc>,
+    ) -> CatResult<HashMap<String, (u32, Option<String>)>> {
+        let mut stats: HashMap<String, (u32, Option<(chrono::DateTime<chrono::Utc>, String)>)> =
+            HashMap::new();
+        if node_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let cutoff_25h = (now_utc - chrono::Duration::hours(25))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        let cutoff_24h = now_utc - chrono::Duration::hours(24);
+
+        for chunk in node_ids.chunks(500) {
+            let placeholders = make_placeholders(chunk.len());
+            let sql = format!(
+                "
+                SELECT node_id, tested_at, google_clean, yt_gl, detail
+                FROM probe_results
+                WHERE node_id IN ({placeholders})
+                  AND probe_id = 'builtin_google_cn'
+                  AND google_clean = 0
+                  AND tested_at >= ?
+                "
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut query_params: Vec<&str> = Vec::with_capacity(chunk.len() + 1);
+            for nid in chunk {
+                query_params.push(nid.as_str());
+            }
+            query_params.push(cutoff_25h.as_str());
+
+            let rows = stmt.query_map(params_from_iter(query_params), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+
+            for row in rows {
+                let (nid, tested_at, google_clean, yt_gl, detail) = row?;
+                let Ok(parsed_dt) = chrono::DateTime::parse_from_rfc3339(tested_at.trim()) else {
+                    continue;
+                };
+                let dt_utc = parsed_dt.with_timezone(&chrono::Utc);
+                if dt_utc < cutoff_24h {
+                    continue;
+                }
+                if !is_confirmed_google_dirty_record(
+                    google_clean,
+                    yt_gl.as_deref(),
+                    detail.as_deref(),
+                ) {
+                    continue;
+                }
+                let entry = stats.entry(nid).or_insert((0, None));
+                entry.0 = entry.0.saturating_add(1);
+                let replace_latest = match &entry.1 {
+                    None => true,
+                    Some((cur_dt, _)) => dt_utc > *cur_dt,
+                };
+                if replace_latest {
+                    entry.1 = Some((dt_utc, tested_at));
+                }
+            }
+        }
+
+        Ok(stats
+            .into_iter()
+            .map(|(nid, (count, latest))| (nid, (count, latest.map(|(_, raw)| raw))))
+            .collect())
+    }
+
+    /// Build an aggregated formula-ready `ProbeSnapshot` from the latest per-probe results,
+    /// enriched with the exact 24-hour confirmed Google dirty history for `node_id`.
     pub fn get_probe_snapshot(
         &self,
         node_id: &str,
@@ -1653,15 +1788,24 @@ impl Storage {
             return Ok(None);
         }
         let probe_kinds = self.load_probe_kind_map()?;
-        Ok(Some(ProbeSnapshot::from_results_with_kinds(
+        let mut snap = ProbeSnapshot::from_results_with_kinds(
             node_id,
             &latest,
             primary_probe_id,
             &probe_kinds,
-        )))
+        );
+        let ids = [node_id.to_string()];
+        let dirty_stats =
+            self.load_recent_google_dirty_stats_for_nodes(&ids, chrono::Utc::now())?;
+        if let Some((count, last_at)) = dirty_stats.get(node_id) {
+            snap.recent_google_dirty_count = *count;
+            snap.last_google_dirty_at = last_at.clone();
+        }
+        Ok(Some(snap))
     }
 
-    /// Batch-fetch aggregated snapshots for multiple nodes in a single SQL query.
+    /// Batch-fetch aggregated snapshots for multiple nodes in a single SQL query,
+    /// enriched with exact 24-hour confirmed Google dirty counts and latest timestamps.
     pub fn get_probe_snapshots_batch(
         &self,
         node_ids: &[String],
@@ -1706,23 +1850,43 @@ impl Storage {
                 ProbeSnapshot::from_results_with_kinds(&nid, &recs, primary_probe_id, &probe_kinds),
             );
         }
+
+        if !out.is_empty() {
+            let present_ids: Vec<String> = out.keys().cloned().collect();
+            let dirty_stats =
+                self.load_recent_google_dirty_stats_for_nodes(&present_ids, chrono::Utc::now())?;
+            for (nid, (count, last_at)) in dirty_stats {
+                if let Some(snap) = out.get_mut(&nid) {
+                    snap.recent_google_dirty_count = count;
+                    snap.last_google_dirty_at = last_at;
+                }
+            }
+        }
+
         Ok(out)
     }
 
     /// Keep at most `keep_per_node_probe` latest rows for each `(node_id, probe_id)` pair
-    /// to bound database size during continuous probing.
+    /// to bound database size during continuous probing, while exempting recent 25-hour
+    /// `builtin_google_cn` dirty records (`google_clean = 0`) so periodic checks never erase
+    /// 24-hour confirmed Google dirty history.
     pub fn prune_old_probe_results(&self, keep_per_node_probe: usize) -> CatResult<usize> {
         if keep_per_node_probe == 0 {
             return Err(CatError::Validation(
                 "keep_per_node_probe must be >= 1".into(),
             ));
         }
+        let cutoff_25h = (chrono::Utc::now() - chrono::Duration::hours(25))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
         let deleted = self.conn.execute(
             "
             DELETE FROM probe_results
             WHERE id IN (
                 SELECT id FROM (
                     SELECT id,
+                           probe_id,
+                           google_clean,
+                           tested_at,
                            ROW_NUMBER() OVER (
                                PARTITION BY node_id, probe_id
                                ORDER BY tested_at DESC, id DESC
@@ -1730,9 +1894,14 @@ impl Storage {
                     FROM probe_results
                 )
                 WHERE rn > ?1
+                  AND NOT (
+                      probe_id = 'builtin_google_cn'
+                      AND google_clean = 0
+                      AND tested_at >= ?2
+                  )
             )
             ",
-            params![keep_per_node_probe as i64],
+            params![keep_per_node_probe as i64, cutoff_25h],
         )?;
         Ok(deleted)
     }
@@ -2256,6 +2425,80 @@ CREATE INDEX IF NOT EXISTS idx_preaccel_priority ON preaccel_relays(enabled, pri
 // -----------------------------------------------------------------------------
 // Row Mappers & Low-Level Helpers
 // -----------------------------------------------------------------------------
+
+/// Return `true` strictly when a persisted `builtin_google_cn` row represents a confirmed
+/// Google CN/HK redirect, captcha `/sorry/` gate, HTTP 403/429/451 restriction, AI Studio
+/// regional block, or YouTube `CN`/`HK` region denial.
+///
+/// Explicitly excludes transient network timeouts, connection/DNS errors, HTTP 5xx server
+/// glitches, and `no_google_ground_truth` inconclusive records so transient hiccups never
+/// inflate a node's 24-hour confirmed Google dirty history.
+pub fn is_confirmed_google_dirty_record(
+    google_clean: Option<i64>,
+    yt_gl: Option<&str>,
+    detail: Option<&str>,
+) -> bool {
+    if google_clean != Some(0) {
+        return false;
+    }
+
+    if let Some(gl) = yt_gl.map(str::trim) {
+        if gl.eq_ignore_ascii_case("CN") || gl.eq_ignore_ascii_case("HK") {
+            return true;
+        }
+    }
+
+    let Some(raw_detail) = detail.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw_detail.to_ascii_lowercase();
+
+    // Strong canonical confirmation markers emitted by `evaluate_google_cleanliness`
+    // and aligned with `probe::account_guard::detail_has_confirmed_google_denial`.
+    const CONFIRMED_MARKERS: &[&str] = &[
+        "google_redirect_to_cn",
+        "google_redirect_to_hk_or_cn",
+        "google_redirect_to_sorry",
+        "google_sorry",
+        "google_http_restricted",
+        "google_403",
+        "google_country_blocked",
+        "google_region_blocked",
+        "youtube_gl_restricted",
+        "youtube_gl_cn_or_hk",
+        "ai_studio_redirect_restricted",
+        "ai_studio_body_restricted",
+        "ai_studio_http_restricted",
+    ];
+    if CONFIRMED_MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+
+    // Explicitly exclude transient/ambiguous network or upstream 5xx records.
+    const TRANSIENT_EXCLUSIONS: &[&str] = &[
+        "no_google_ground_truth",
+        "google_http_server_error",
+        "timeout",
+        "timed out",
+        "request_failed",
+        "connect",
+        "dns",
+    ];
+    if TRANSIENT_EXCLUSIONS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+
+    // Legacy/fallback confirmation markers when no transient error is present.
+    const FALLBACK_CONFIRMED_MARKERS: &[&str] = &[
+        "hkredirect",
+        "pref%3dhkredirect",
+        "google.com.hk",
+        "google.cn",
+        "/sorry/",
+        "/sorry?",
+    ];
+    FALLBACK_CONFIRMED_MARKERS.iter().any(|m| lower.contains(m))
+}
 
 fn normalize_server_host_key(raw: &str) -> String {
     raw.trim()
@@ -6353,5 +6596,236 @@ mod tests {
             storage.get_node("n-direct-2").unwrap().unwrap().entry_is_cn,
             Some(true)
         );
+    }
+
+    #[test]
+    fn recent_google_dirty_history_counts_confirmed_excludes_transient_survives_prune_and_handles_tz() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        storage.seed_builtin_probes().unwrap();
+        storage
+            .upsert_subscription(&sample_sub("sub-g", "Google Sub"))
+            .unwrap();
+        storage
+            .upsert_node(&sample_node("n-g1", "sub-g", "TW", 1.0, "vless", true, &[]))
+            .unwrap();
+
+        let now = chrono::Utc::now();
+
+        // Unit checks on `is_confirmed_google_dirty_record`
+        assert!(is_confirmed_google_dirty_record(
+            Some(0),
+            Some("TW"),
+            Some("google_clean=false, reasons=[google_redirect_to_hk_or_cn:https://www.google.com.hk/url?pref=hkredirect]")
+        ));
+        assert!(is_confirmed_google_dirty_record(
+            Some(0),
+            Some("HK"),
+            None
+        ));
+        assert!(is_confirmed_google_dirty_record(
+            Some(0),
+            Some("CN"),
+            Some("google_clean=false")
+        ));
+        assert!(is_confirmed_google_dirty_record(
+            Some(0),
+            None,
+            Some("google_clean=false, reasons=[google_redirect_to_sorry:https://www.google.com/sorry/index]")
+        ));
+        assert!(is_confirmed_google_dirty_record(
+            Some(0),
+            None,
+            Some("google_clean=false, reasons=[google_http_restricted:403]")
+        ));
+        assert!(!is_confirmed_google_dirty_record(
+            Some(1),
+            Some("HK"),
+            Some("google_redirect_to_hk_or_cn")
+        ));
+        assert!(!is_confirmed_google_dirty_record(
+            Some(0),
+            Some("TW"),
+            Some("google_clean=false, google_risk_mismatch=false, reasons=[no_google_ground_truth]")
+        ));
+        assert!(!is_confirmed_google_dirty_record(
+            Some(0),
+            Some("TW"),
+            Some("google_clean=false, google_risk_mismatch=false, reasons=[google_http_server_error:503]")
+        ));
+        assert!(!is_confirmed_google_dirty_record(
+            Some(0),
+            None,
+            Some("request_failed: connect timed out (dns)")
+        ));
+
+        // 1. Insert 2 confirmed dirty records within 24h using raw SQL with mixed `+00:00` and `Z`,
+        //    plus 1 confirmed dirty record 24h05m ago (must be excluded by exact 24h cutoff),
+        //    plus 3 transient/5xx `google_clean=0` records within 24h (must NOT be counted).
+        let ts_dirty_older_plus00 = (now - chrono::Duration::hours(23) - chrono::Duration::minutes(30))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, false); // `+00:00`
+        let ts_dirty_newer_z = (now - chrono::Duration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true); // `Z`
+        let ts_dirty_expired_24h05m = (now - chrono::Duration::hours(24) - chrono::Duration::minutes(5))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, false); // outside 24h, inside 25h SQL window
+
+        let raw_insert_sql = "
+            INSERT INTO probe_results (
+                node_id, probe_id, tested_at, ok, google_clean, yt_gl, unlocked_map_json, detail
+            ) VALUES (?1, 'builtin_google_cn', ?2, 0, 0, ?3, '{}', ?4)
+        ";
+        storage
+            .connection()
+            .execute(
+                raw_insert_sql,
+                params![
+                    "n-g1",
+                    ts_dirty_expired_24h05m,
+                    "TW",
+                    "google_clean=false, reasons=[google_redirect_to_hk_or_cn:https://www.google.com.hk/]"
+                ],
+            )
+            .unwrap();
+        storage
+            .connection()
+            .execute(
+                raw_insert_sql,
+                params![
+                    "n-g1",
+                    ts_dirty_older_plus00,
+                    "TW",
+                    "google_clean=false, reasons=[google_redirect_to_hk_or_cn:https://www.google.com.hk/url?pref=hkredirect]"
+                ],
+            )
+            .unwrap();
+        storage
+            .connection()
+            .execute(
+                raw_insert_sql,
+                params![
+                    "n-g1",
+                    ts_dirty_newer_z,
+                    "TW",
+                    "google_clean=false, reasons=[google_redirect_to_sorry:https://www.google.com/sorry/index]"
+                ],
+            )
+            .unwrap();
+
+        // Transient / non-confirmed google_clean=0 rows inside 24h
+        for (mins_ago, detail) in [
+            (90, "google_clean=false, reasons=[no_google_ground_truth]"),
+            (80, "google_clean=false, reasons=[google_http_server_error:502]"),
+            (70, "request_failed: timeout while connecting"),
+        ] {
+            storage
+                .insert_probe_result(&ProbeResultRecord {
+                    node_id: "n-g1".into(),
+                    probe_id: "builtin_google_cn".into(),
+                    tested_at: (now - chrono::Duration::minutes(mins_ago)).to_rfc3339(),
+                    ok: false,
+                    google_clean: Some(false),
+                    detail: Some(detail.into()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        // 2. Insert 25 newer clean `builtin_google_cn` rows (simulating periodic checks washing
+        //    the latest state green) + 1 latest `builtin_latency` row, then run
+        //    `prune_old_probe_results(20)` and verify 24h confirmed dirty history survives intact!
+        for i in 0..25 {
+            storage
+                .insert_probe_result(&ProbeResultRecord {
+                    node_id: "n-g1".into(),
+                    probe_id: "builtin_google_cn".into(),
+                    tested_at: (now - chrono::Duration::minutes(50 - i)).to_rfc3339(),
+                    ok: true,
+                    google_clean: Some(true),
+                    yt_gl: Some("TW".into()),
+                    detail: Some("google_clean=true, cf_loc=TW, yt_gl=TW".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        storage
+            .insert_probe_result(&ProbeResultRecord {
+                node_id: "n-g1".into(),
+                probe_id: "builtin_latency".into(),
+                tested_at: (now - chrono::Duration::seconds(10)).to_rfc3339(),
+                ok: true,
+                latency_ms: Some(32.5),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let _pruned = storage.prune_old_probe_results(20).unwrap();
+
+        let snap = storage
+            .get_probe_snapshot("n-g1", None)
+            .unwrap()
+            .expect("snapshot exists");
+        assert!(snap.ok);
+        assert_eq!(snap.google_clean, Some(true));
+        assert_eq!(
+            snap.recent_google_dirty_count, 2,
+            "24h confirmed dirty count must survive prune(20) and exclude expired/transient rows"
+        );
+        assert_eq!(
+            snap.last_google_dirty_at.as_deref(),
+            Some(ts_dirty_newer_z.as_str()),
+            "last_google_dirty_at must pick newest confirmed dirty timestamp by UTC instant"
+        );
+
+        let batch = storage
+            .get_probe_snapshots_batch(&["n-g1".to_string()], None)
+            .unwrap();
+        assert_eq!(batch.get("n-g1"), Some(&snap));
+    }
+
+    #[test]
+    fn repair_misclassified_cn_region_codes_fixes_tw_hk_mo_and_preserves_mainland() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_subscription(&SubscriptionRecord {
+                id: "sub-cn-fix".into(),
+                name: "CN Flag Fix Test".into(),
+                kind: SubscriptionKind::Url,
+                url_or_cmd: "https://example.invalid/sub".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let make_node = |id: &str, name: &str| ProxyNode {
+            id: id.into(),
+            sub_id: "sub-cn-fix".into(),
+            name: name.into(),
+            protocol: "trojan".into(),
+            server: format!("{id}.example.invalid"),
+            port: 443,
+            raw_config: serde_json::json!({ "type": "trojan" }),
+            region_code: "CN".into(),
+            multiplier: 1.0,
+            enabled: true,
+            ..Default::default()
+        };
+
+        for node in [
+            make_node("n-tw", "🇨🇳 台湾 04 [Home] | 2x [A]"),
+            make_node("n-hk", "🇨🇳 香港 01 [BGP]"),
+            make_node("n-mo", "🇨🇳 澳门 01"),
+            make_node("n-cn", "🇨🇳 上海回国 01"),
+        ] {
+            storage.upsert_node(&node).unwrap();
+        }
+
+        let fixed = storage.repair_misclassified_cn_region_codes().unwrap();
+        assert_eq!(fixed, 3);
+        assert_eq!(storage.get_node("n-tw").unwrap().unwrap().region_code, "TW");
+        assert_eq!(storage.get_node("n-hk").unwrap().unwrap().region_code, "HK");
+        assert_eq!(storage.get_node("n-mo").unwrap().unwrap().region_code, "MO");
+        assert_eq!(storage.get_node("n-cn").unwrap().unwrap().region_code, "CN");
+
+        // Second run must be a 0-write idempotent no-op.
+        assert_eq!(storage.repair_misclassified_cn_region_codes().unwrap(), 0);
     }
 }

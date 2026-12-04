@@ -29,7 +29,7 @@ use crate::commands::state::current_unix_ms;
 use crate::commands::state::prune_node_health_pool_from_db;
 use crate::commands::state::sync_autostart_if_changed;
 use crate::commands::system_proxy::apply_system_proxy_if_still_enabled;
-use crate::commands::system_proxy::can_auto_start_standalone_windivert;
+use crate::commands::system_proxy::can_auto_start_standalone_windivert_for_state;
 use crate::commands::system_proxy::clear_system_proxy_if_owned_with_hint;
 use crate::commands::system_proxy::coordinate_global_preaccel_on_tun_transition;
 use crate::commands::system_proxy::load_enabled_preaccel_relays;
@@ -378,7 +378,7 @@ pub async fn apply_disk_config_hot_reload_internal(
                 Some(outcome) if outcome.rejected => {
                     if pre_suspended_global_preaccel && !state.shutting_down.load(Ordering::SeqCst)
                     {
-                        if can_auto_start_standalone_windivert(&old_cfg)
+                        if can_auto_start_standalone_windivert_for_state(state, &old_cfg)
                             && !enabled_relay_ids.is_empty()
                         {
                             if let Err(err) = start_global_preaccel_engine(state, &old_cfg).await {
@@ -555,7 +555,7 @@ pub async fn apply_disk_config_hot_reload_internal(
     } else if !now_tun_active {
         if state.global_preaccel.status().running {
             sync_running_global_preaccel_if_active(state, &final_cfg).await;
-        } else if can_auto_start_standalone_windivert(&final_cfg) {
+        } else if can_auto_start_standalone_windivert_for_state(state, &final_cfg) {
             if let Err(err) = start_global_preaccel_engine(state, &final_cfg).await {
                 state.log_app_event(
                     "warning",
@@ -563,6 +563,8 @@ pub async fn apply_disk_config_hot_reload_internal(
                     &format!("磁盘热重载后拉起独立底层国内提速失败：{err}"),
                 );
             }
+        } else if state.global_preaccel.status().mode == "suspended_for_tun" {
+            let _ = state.global_preaccel.clear_suspended_for_tun().await;
         }
     }
 

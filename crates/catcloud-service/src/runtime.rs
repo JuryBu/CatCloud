@@ -15,47 +15,74 @@
 
 #![cfg(windows)]
 
+#[cfg_attr(target_arch = "aarch64", allow(unused_imports))]
 use crate::pe_check::{
-    ALLOWED_GEODATA_FILES, MAX_GEODATA_FILE_BYTES, validate_user_config_paths_syntax,
+    ALLOWED_GEODATA_FILES, MAX_GEODATA_FILE_BYTES, validate_single_path_syntax,
+    validate_user_config_paths_syntax,
 };
+#[cfg_attr(target_arch = "aarch64", allow(unused_imports))]
 use crate::protocol::{
-    HANDOFF_TOKEN_HEX_LEN, MAX_HANDOFF_GRACE_SECS, MIN_HANDOFF_GRACE_SECS, compute_sha256_file,
-    constant_time_token_eq, generate_random_hex, is_valid_hex_token, quote_win32_arg,
+    DEFAULT_GLOBAL_PREACCEL_PROBE_URLS, HANDOFF_TOKEN_HEX_LEN, MAX_GLOBAL_PREACCEL_EXCLUDED_PIDS,
+    MAX_GLOBAL_PREACCEL_PROBE_URLS, MAX_GLOBAL_PREACCEL_PROCESS_LIST, MAX_HANDOFF_GRACE_SECS,
+    MIN_HANDOFF_GRACE_SECS, ServiceGlobalPreAccelProcessStat, ServiceGlobalPreAccelSnapshot,
+    compute_sha256_file, constant_time_token_eq, generate_random_hex, is_valid_hex_token,
+    quote_win32_arg, validate_global_preaccel_excluded_pids, validate_global_preaccel_probe_urls,
+    validate_global_preaccel_process_list, validate_global_preaccel_relay_ipv4s,
+    validate_global_preaccel_scope, validate_global_preaccel_socks_port,
 };
 use crate::proxy::{
     FilteredProxyHandle, internal_patch_disable_tun, internal_put_reload_config,
 };
 use crate::win_acl::{
-    OwnedHandle, SendHandle, ensure_dir_no_reparse_unprivileged, ensure_protected_dir_elevated,
+    OwnedHandle, OwnedLocalPtr, SendHandle, ensure_dir_no_reparse_unprivileged,
+    ensure_protected_dir_elevated, get_final_path_by_handle, is_file_owner_ba_or_sy,
     open_path_no_reparse, os_to_wide_null, paths_equal_ci, paths_strictly_contained_ci,
     read_file_no_reparse_bounded, strip_verbatim_prefix, to_wide_null,
     verify_existing_path_no_reparse, write_protected_file_atomic,
 };
 use crate::yaml_guard::{
-    MAX_YAML_BYTES, SanitizeYamlOptions, clamp_gogc, clamp_gomemlimit_mib, sanitize_runtime_yaml,
-    validate_client_controller_port,
+    MAX_YAML_BYTES, SanitizeYamlOptions, clamp_gogc, clamp_gomemlimit_mib,
+    sanitize_runtime_yaml_with_meta, validate_client_controller_port,
+};
+#[cfg(target_arch = "aarch64")]
+use catcloud_windivert::WINDIVERT_ARM64_UNSUPPORTED_MSG;
+#[cfg_attr(target_arch = "aarch64", allow(unused_imports))]
+use catcloud_windivert::{
+    GlobalPreAccelMetrics, WINDIVERT_MAX_BINARY_BYTES, WINDIVERT_V222_DLL_SHA256,
+    WINDIVERT_V222_SYS_SHA256, WinDivertEngine, WinDivertEngineConfig, WinDivertSelfTestOutcome,
+    build_security_guidance, classify_self_test_failure, detect_primary_physical_interface,
+    detect_windows_security_products, enforce_self_test_strict_204, now_epoch_ms,
 };
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(not(target_arch = "aarch64"))]
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::TcpListener as StdTcpListener;
+use std::net::{Ipv4Addr, TcpListener as StdTcpListener};
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, watch};
 use windows_sys::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION,
-    ERROR_USER_MAPPED_FILE, FILETIME, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LUID, STILL_ACTIVE, SetHandleInformation,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, FILETIME, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LUID, NO_ERROR, STILL_ACTIVE,
+    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+    TCP_TABLE_OWNER_PID_LISTENER,
+};
+use windows_sys::Win32::Networking::WinSock::AF_INET;
+use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{
-    AdjustTokenPrivileges, DuplicateTokenEx, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
-    SE_PRIVILEGE_REMOVED, SECURITY_ATTRIBUTES, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenPrimary,
+    AdjustTokenPrivileges, DuplicateTokenEx, EqualSid, GetTokenInformation, LUID_AND_ATTRIBUTES,
+    LookupPrivilegeValueW, PSID, SE_PRIVILEGE_REMOVED, SECURITY_ATTRIBUTES, SecurityImpersonation,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TOKEN_USER, TokenPrimary, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
@@ -218,6 +245,130 @@ pub struct ClaimHandoffInput {
     pub client_pid: u32,
 }
 
+/// Parameters required to start service-hosted standalone WinDivert global pre-acceleration.
+pub struct StartGlobalPreAccelInput {
+    pub source_windivert_dir: String,
+    pub socks_port: u16,
+    pub tunnel_pid: u32,
+    pub relay_ipv4s: Vec<String>,
+    pub skip_443_native: bool,
+    pub scope: String,
+    pub target_processes: Vec<String>,
+    pub excluded_processes: Vec<String>,
+    pub excluded_pids: Vec<u32>,
+    pub main_core_pid: Option<u32>,
+    pub system_proxy_port: Option<u16>,
+    pub probe_urls: Vec<String>,
+    pub client_pid: u32,
+}
+
+/// Parameters required to stop service-hosted standalone WinDivert global pre-acceleration.
+pub struct StopGlobalPreAccelInput {
+    pub teardown_service: bool,
+}
+
+/// Parameters required to re-verify service-hosted standalone WinDivert dataplane health.
+pub struct ReverifyGlobalPreAccelInput {
+    pub probe_urls: Vec<String>,
+}
+
+/// Parameters required to hot-sync dynamic runtime inputs into an active WinDivert engine.
+pub struct SyncGlobalPreAccelRuntimeInput {
+    pub main_core_pid: Option<u32>,
+    pub system_proxy_port: Option<u16>,
+}
+
+/// Hard total budget for service-side WinDivert self-test probes (per-URL <= 2.2s, DNS <= 800ms).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+const GLOBAL_PREACCEL_SELF_TEST_BUDGET: Duration = Duration::from_millis(4500);
+
+#[derive(Debug, Default)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+struct TunMutexState {
+    core_starting_tun: bool,
+    core_tun_active: bool,
+    client_controller_port: Option<u16>,
+    internal_controller_port: Option<u16>,
+}
+
+struct StartingTunGuard {
+    state: Arc<StdMutex<TunMutexState>>,
+    armed: bool,
+}
+
+impl StartingTunGuard {
+    fn arm(state: Arc<StdMutex<TunMutexState>>) -> Self {
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.core_starting_tun = true;
+        }
+        Self { state, armed: true }
+    }
+
+    fn commit(mut self, tun_active: bool, client_port: u16, internal_port: u16) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.core_starting_tun = false;
+        guard.core_tun_active = tun_active;
+        guard.client_controller_port = Some(client_port);
+        guard.internal_controller_port = Some(internal_port);
+        self.armed = false;
+    }
+}
+
+impl Drop for StartingTunGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.core_starting_tun = false;
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+struct GlobalPreAccelServiceState {
+    running: bool,
+    generation: u64,
+    cancel_epoch: u64,
+    socks_port: Option<u16>,
+    verify_state: String,
+    verify_latency_ms: Option<u64>,
+    verify_message: Option<String>,
+    verify_checked_at_ms: Option<u64>,
+    detected_security_products: Vec<String>,
+    security_guidance: Option<String>,
+    bound_physical_interface: Option<String>,
+    last_error: Option<String>,
+    synced_main_core_pid: Option<u32>,
+    synced_system_proxy_port: Option<u16>,
+    gp_cancel_tx: Option<watch::Sender<bool>>,
+    watchdog_cancel: Option<SendHandle>,
+    watchdog_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Default for GlobalPreAccelServiceState {
+    fn default() -> Self {
+        Self {
+            running: false,
+            generation: 0,
+            cancel_epoch: 0,
+            socks_port: None,
+            verify_state: "idle".to_string(),
+            verify_latency_ms: None,
+            verify_message: None,
+            verify_checked_at_ms: None,
+            detected_security_products: Vec::new(),
+            security_guidance: None,
+            bound_physical_interface: None,
+            last_error: None,
+            synced_main_core_pid: None,
+            synced_system_proxy_port: None,
+            gp_cancel_tx: None,
+            watchdog_cancel: None,
+            watchdog_thread: None,
+        }
+    }
+}
+
 struct PendingHandoffState {
     token: String,
     expires_at: std::time::Instant,
@@ -305,15 +456,26 @@ impl RunningCoreInstance {
     }
 }
 
-/// Serialized lifecycle manager for the service-hosted Mihomo core.
+/// Serialized lifecycle manager for the service-hosted Mihomo core and standalone WinDivert engine.
+///
+/// Strict lock ordering (deadlock-free):
+/// `op_lock` -> `global_preaccel_op_lock` -> `active` / `gp_engine` -> `tun_state` / `gp_state`.
+/// Standalone WinDivert operations NEVER acquire `op_lock`.
 pub struct CoreRuntimeManager {
     runtime_root: PathBuf,
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+    windivert_root: PathBuf,
     mihomo_exe: PathBuf,
     test_mode: bool,
     authorized_user_sid: String,
     op_lock: Arc<AsyncMutex<()>>,
     active: Arc<AsyncMutex<Option<RunningCoreInstance>>>,
     stderr_ring: Arc<StdMutex<StderrRingBuffer>>,
+    tun_state: Arc<StdMutex<TunMutexState>>,
+    global_preaccel_op_lock: Arc<AsyncMutex<()>>,
+    gp_engine: Arc<AsyncRwLock<Option<WinDivertEngine>>>,
+    gp_metrics: Arc<GlobalPreAccelMetrics>,
+    gp_state: Arc<StdMutex<GlobalPreAccelServiceState>>,
 }
 
 impl CoreRuntimeManager {
@@ -325,12 +487,41 @@ impl CoreRuntimeManager {
     ) -> Self {
         Self {
             runtime_root: service_root.join("runtime"),
+            windivert_root: service_root.join("windivert"),
             mihomo_exe,
             test_mode,
             authorized_user_sid,
             op_lock: Arc::new(AsyncMutex::new(())),
             active: Arc::new(AsyncMutex::new(None)),
             stderr_ring: Arc::new(StdMutex::new(StderrRingBuffer::new(STDERR_RING_CAPACITY))),
+            tun_state: Arc::new(StdMutex::new(TunMutexState::default())),
+            global_preaccel_op_lock: Arc::new(AsyncMutex::new(())),
+            gp_engine: Arc::new(AsyncRwLock::new(None)),
+            gp_metrics: Arc::new(GlobalPreAccelMetrics::default()),
+            gp_state: Arc::new(StdMutex::new(GlobalPreAccelServiceState::default())),
+        }
+    }
+
+    /// Lock-free / non-blocking check whether service-hosted standalone WinDivert is active.
+    pub fn is_global_preaccel_running(&self) -> bool {
+        self.gp_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .running
+    }
+
+    fn clear_core_tun_state(&self) {
+        let mut guard = self.tun_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.core_tun_active = false;
+        guard.client_controller_port = None;
+        guard.internal_controller_port = None;
+    }
+
+    fn cancel_in_flight_global_preaccel(&self) {
+        let mut guard = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cancel_epoch = guard.cancel_epoch.wrapping_add(1);
+        if let Some(ref tx) = guard.gp_cancel_tx {
+            let _ = tx.send(true);
         }
     }
 
@@ -375,6 +566,7 @@ impl CoreRuntimeManager {
         };
 
         if let Some(dead) = stale {
+            self.clear_core_tun_state();
             teardown_instance(dead, false, false).await;
         }
         snap
@@ -431,7 +623,7 @@ impl CoreRuntimeManager {
             .map_err(|e| RuntimeError::new("ERR:START_FAILED", e))?;
         let internal_secret = generate_random_hex(32)
             .map_err(|e| RuntimeError::new("ERR:START_FAILED", e))?;
-        let sanitized_yaml = sanitize_runtime_yaml(
+        let sanitized = sanitize_runtime_yaml_with_meta(
             &raw_yaml,
             &SanitizeYamlOptions {
                 internal_controller_port: internal_port,
@@ -439,6 +631,20 @@ impl CoreRuntimeManager {
             },
         )
         .map_err(|e| RuntimeError::new(e.code, e.message))?;
+        let sanitized_yaml = sanitized.yaml;
+        let tun_enabled = sanitized.tun_enabled;
+
+        // 5b. Bidirectional TUN/WinDivert mutual exclusion: when starting a TUN-enabled core,
+        //     mark `core_starting_tun = true`, cancel any in-flight WinDivert self-test, and
+        //     deterministically tear down service-hosted WinDivert BEFORE launching Wintun.
+        let tun_guard = if tun_enabled {
+            let g = StartingTunGuard::arm(Arc::clone(&self.tun_state));
+            self.cancel_in_flight_global_preaccel();
+            self.stop_global_preaccel_internal(true).await;
+            Some(g)
+        } else {
+            None
+        };
 
         // 6. Capture owner process SYNCHRONIZE handle BEFORE launching core if watchdog requested.
         let owner_handle_opt = if input.watch_owner_pid {
@@ -471,6 +677,7 @@ impl CoreRuntimeManager {
             guard.take()
         };
         if let Some(old_inst) = prev {
+            self.clear_core_tun_state();
             teardown_instance(old_inst, true, true).await;
         }
 
@@ -595,6 +802,15 @@ impl CoreRuntimeManager {
 
         let mut guard = self.active.lock().await;
         *guard = Some(inst);
+        if let Some(g) = tun_guard {
+            g.commit(true, client_port, internal_port);
+        } else {
+            let mut ts = self.tun_state.lock().unwrap_or_else(|e| e.into_inner());
+            ts.core_starting_tun = false;
+            ts.core_tun_active = false;
+            ts.client_controller_port = Some(client_port);
+            ts.internal_controller_port = Some(internal_port);
+        }
         Ok(snap)
     }
 
@@ -618,6 +834,7 @@ impl CoreRuntimeManager {
                 let dead = guard.take();
                 drop(guard);
                 if let Some(d) = dead {
+                    self.clear_core_tun_state();
                     teardown_instance(d, false, false).await;
                 }
                 return Err(
@@ -647,7 +864,7 @@ impl CoreRuntimeManager {
             validate_and_resolve_user_paths(&input.working_dir, &input.config_path)?;
         let raw_yaml = read_file_no_reparse_bounded(&final_config_path, MAX_YAML_BYTES)
             .map_err(|e| RuntimeError::new("ERR:UNSAFE_CONFIG_PATH", e))?;
-        let sanitized_yaml = sanitize_runtime_yaml(
+        let sanitized = sanitize_runtime_yaml_with_meta(
             &raw_yaml,
             &SanitizeYamlOptions {
                 internal_controller_port: internal_port,
@@ -655,6 +872,17 @@ impl CoreRuntimeManager {
             },
         )
         .map_err(|e| RuntimeError::new(e.code, e.message))?;
+        let sanitized_yaml = sanitized.yaml;
+        let tun_enabled = sanitized.tun_enabled;
+
+        let tun_guard = if tun_enabled {
+            let g = StartingTunGuard::arm(Arc::clone(&self.tun_state));
+            self.cancel_in_flight_global_preaccel();
+            self.stop_global_preaccel_internal(true).await;
+            Some(g)
+        } else {
+            None
+        };
 
         self.prepare_runtime_directories()?;
         sync_whitelisted_geodata(
@@ -718,7 +946,19 @@ impl CoreRuntimeManager {
         }
         inst.working_dir = final_working_dir.to_string_lossy().into_owned();
         inst.config_path = final_config_path.to_string_lossy().into_owned();
-        Ok(inst.snapshot())
+        let client_port = inst.client_controller_port;
+        let snap = inst.snapshot();
+        drop(guard);
+        if let Some(g) = tun_guard {
+            g.commit(true, client_port, internal_port);
+        } else {
+            let mut ts = self.tun_state.lock().unwrap_or_else(|e| e.into_inner());
+            ts.core_starting_tun = false;
+            ts.core_tun_active = false;
+            ts.client_controller_port = Some(client_port);
+            ts.internal_controller_port = Some(internal_port);
+        }
+        Ok(snap)
     }
 
     /// Stop the managed Mihomo core, honoring optional `expected_pid` and `expected_working_dir`
@@ -752,6 +992,7 @@ impl CoreRuntimeManager {
                 drop(guard);
                 if let Some(d) = dead {
                     let old_pid = d.pid;
+                    self.clear_core_tun_state();
                     teardown_instance(d, false, false).await;
                     return (
                         CoreStatusSnapshot {
@@ -801,6 +1042,7 @@ impl CoreRuntimeManager {
 
         if let Some(inst) = to_stop {
             let stopped_pid = inst.pid;
+            self.clear_core_tun_state();
             teardown_instance(inst, input.disable_tun_first, true).await;
             return (
                 CoreStatusSnapshot {
@@ -862,6 +1104,7 @@ impl CoreRuntimeManager {
                 let dead = guard.take();
                 drop(guard);
                 if let Some(d) = dead {
+                    self.clear_core_tun_state();
                     teardown_instance(d, false, false).await;
                 }
                 return Err(
@@ -996,6 +1239,7 @@ impl CoreRuntimeManager {
                 let dead = guard.take();
                 drop(guard);
                 if let Some(d) = dead {
+                    self.clear_core_tun_state();
                     teardown_instance(d, false, false).await;
                 }
                 return Err(
@@ -1106,6 +1350,7 @@ impl CoreRuntimeManager {
             }
         };
         if let Some(inst) = expired_inst {
+            self.clear_core_tun_state();
             teardown_instance(inst, true, true).await;
         }
     }
@@ -1121,8 +1366,11 @@ impl CoreRuntimeManager {
             .await;
     }
 
-    /// Gracefully tear down any active core on SCM STOP / PRESHUTDOWN or test exit.
+    /// Gracefully tear down service-hosted standalone WinDivert and any active core on
+    /// SCM STOP / PRESHUTDOWN or test exit.
     pub async fn shutdown_all(&self) {
+        self.cancel_in_flight_global_preaccel();
+        self.stop_global_preaccel_internal(true).await;
         let _ = self
             .stop_core(StopCoreInput {
                 disable_tun_first: true,
@@ -1130,6 +1378,733 @@ impl CoreRuntimeManager {
                 expected_working_dir: None,
             })
             .await;
+    }
+
+    // ========================================================================
+    // Service-Hosted Standalone WinDivert Global Pre-Acceleration Lifecycle
+    // ========================================================================
+
+    /// Capture a bounded non-blocking snapshot of the service-hosted standalone WinDivert engine.
+    pub fn status_global_preaccel(&self) -> ServiceGlobalPreAccelSnapshot {
+        let st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+        let running = st.running;
+        let mode = if running {
+            "windivert".to_string()
+        } else {
+            "off".to_string()
+        };
+        let process_stats: Vec<ServiceGlobalPreAccelProcessStat> = self
+            .gp_metrics
+            .process_stats_snapshot()
+            .into_iter()
+            .map(|p| ServiceGlobalPreAccelProcessStat {
+                process_name: p.process_name,
+                pid: p.pid,
+                detected_by: p.detected_by,
+                active_connections: p.active_connections,
+                total_connections: p.total_connections,
+                tx_bytes: p.tx_bytes,
+                rx_bytes: p.rx_bytes,
+                last_seen_ms: p.last_seen_ms,
+            })
+            .collect();
+
+        ServiceGlobalPreAccelSnapshot {
+            running,
+            mode,
+            is_windivert_active: running,
+            socks_port: st.socks_port,
+            active_connections: self.gp_metrics.active_connections.load(Ordering::Relaxed),
+            total_connections: self.gp_metrics.total_connections.load(Ordering::Relaxed),
+            up_bytes: self.gp_metrics.up_bytes.load(Ordering::Relaxed),
+            down_bytes: self.gp_metrics.down_bytes.load(Ordering::Relaxed),
+            accelerated_processes: self.gp_metrics.recent_processes_snapshot(),
+            process_stats,
+            verify_state: st.verify_state.clone(),
+            verify_latency_ms: st.verify_latency_ms,
+            verify_message: st.verify_message.clone(),
+            verify_checked_at_ms: st.verify_checked_at_ms,
+            detected_security_products: st.detected_security_products.clone(),
+            security_guidance: st.security_guidance.clone(),
+            bound_physical_interface: st.bound_physical_interface.clone(),
+            last_error: st.last_error.clone(),
+        }
+        .into_bounded()
+    }
+
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+    async fn check_tun_conflict(&self) -> bool {
+        let (starting, active) = {
+            let guard = self.tun_state.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.core_starting_tun, guard.core_tun_active)
+        };
+        if starting {
+            return true;
+        }
+        if !active {
+            return false;
+        }
+        let mut stale: Option<RunningCoreInstance> = None;
+        let still_alive = {
+            let mut guard = self.active.lock().await;
+            match guard.as_ref() {
+                Some(inst) if inst.is_process_alive() => true,
+                Some(_) => {
+                    stale = guard.take();
+                    false
+                }
+                None => false,
+            }
+        };
+        if !still_alive {
+            self.clear_core_tun_state();
+            if let Some(dead) = stale {
+                teardown_instance(dead, false, false).await;
+            }
+        }
+        still_alive
+    }
+
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+    fn is_port_used_by_managed_core(&self, port: u16) -> bool {
+        let guard = self.tun_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.client_controller_port == Some(port) || guard.internal_controller_port == Some(port)
+    }
+
+    /// Start (or hot-restart) the service-hosted standalone WinDivert transparent interceptor.
+    pub async fn start_global_preaccel(
+        self: &Arc<Self>,
+        input: StartGlobalPreAccelInput,
+    ) -> Result<ServiceGlobalPreAccelSnapshot, RuntimeError> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = input;
+            return Err(RuntimeError::new(
+                "ERR:UNSUPPORTED_ARCH",
+                WINDIVERT_ARM64_UNSUPPORTED_MSG,
+            ));
+        }
+
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let socks_port = validate_global_preaccel_socks_port(input.socks_port)
+                .map_err(|e| RuntimeError::new(e.code, e.message))?;
+            if input.tunnel_pid == 0 {
+                return Err(RuntimeError::new(
+                    "ERR:INVALID_PID",
+                    "tunnel_pid must be greater than 0",
+                ));
+            }
+            if let Some(0) = input.main_core_pid {
+                return Err(RuntimeError::new(
+                    "ERR:INVALID_PID",
+                    "main_core_pid must not be 0",
+                ));
+            }
+            if let Some(sys_port) = input.system_proxy_port {
+                validate_global_preaccel_socks_port(sys_port)
+                    .map_err(|e| RuntimeError::new(e.code, e.message))?;
+            }
+            let relay_ipv4s = validate_global_preaccel_relay_ipv4s(&input.relay_ipv4s)
+                .map_err(|e| RuntimeError::new(e.code, e.message))?;
+            let scope = validate_global_preaccel_scope(&input.scope)
+                .map_err(|e| RuntimeError::new(e.code, e.message))?;
+            let target_processes = validate_global_preaccel_process_list(
+                &input.target_processes,
+                MAX_GLOBAL_PREACCEL_PROCESS_LIST,
+            )
+            .map_err(|e| RuntimeError::new(e.code, e.message))?;
+            let excluded_processes = validate_global_preaccel_process_list(
+                &input.excluded_processes,
+                MAX_GLOBAL_PREACCEL_PROCESS_LIST,
+            )
+            .map_err(|e| RuntimeError::new(e.code, e.message))?;
+            let validated_excluded_pids = validate_global_preaccel_excluded_pids(
+                &input.excluded_pids,
+                MAX_GLOBAL_PREACCEL_EXCLUDED_PIDS,
+            )
+            .map_err(|e| RuntimeError::new(e.code, e.message))?;
+            let validated_probe_urls = validate_global_preaccel_probe_urls(
+                &input.probe_urls,
+                MAX_GLOBAL_PREACCEL_PROBE_URLS,
+            )
+            .map_err(|e| RuntimeError::new(e.code, e.message))?;
+
+            if self.is_port_used_by_managed_core(socks_port) {
+                return Err(RuntimeError::new(
+                    "ERR:INVALID_PORT",
+                    format!("socks_port {socks_port} conflicts with managed core controller port"),
+                ));
+            }
+            if self.check_tun_conflict().await {
+                return Err(RuntimeError::new(
+                    "ERR:CONFLICT_WITH_TUN",
+                    "main core TUN is starting or active; standalone WinDivert cannot start",
+                ));
+            }
+
+            let _gp_op = self.global_preaccel_op_lock.lock().await;
+            if self.check_tun_conflict().await {
+                return Err(RuntimeError::new(
+                    "ERR:CONFLICT_WITH_TUN",
+                    "main core TUN is starting or active; standalone WinDivert cannot start",
+                ));
+            }
+            let initial_cancel_epoch = {
+                let st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.cancel_epoch
+            };
+
+            let tunnel_handle = if self.test_mode {
+                open_process_synchronize_handle(input.tunnel_pid)?
+            } else {
+                let auth_sid = self.authorized_user_sid.clone();
+                let pid = input.tunnel_pid;
+                tokio::task::spawn_blocking(move || {
+                    verify_loopback_listener_owner_and_sid(socks_port, pid, &auth_sid)
+                })
+                .await
+                .map_err(|e| {
+                    RuntimeError::new(
+                        "ERR:INVALID_TUNNEL_OWNER",
+                        format!("tunnel owner check task failed: {e}"),
+                    )
+                })??
+            };
+            let client_handle = if input.client_pid > 0 && input.client_pid != input.tunnel_pid {
+                Some(open_process_synchronize_handle(input.client_pid)?)
+            } else {
+                None
+            };
+
+            let src_dir = input.source_windivert_dir.clone();
+            let wd_root = self.windivert_root.clone();
+            let file_sddl = self.runtime_file_sddl();
+            let test_mode = self.test_mode;
+            let (protected_dll, _protected_sys) = tokio::task::spawn_blocking(move || {
+                stage_and_double_verify_windivert(&src_dir, &wd_root, &file_sddl, test_mode)
+            })
+            .await
+            .map_err(|e| {
+                RuntimeError::new(
+                    "ERR:WINDIVERT_START_FAILED",
+                    format!("WinDivert staging task failed: {e}"),
+                )
+            })??;
+
+            self.teardown_global_preaccel_locked(false).await;
+            self.gp_metrics.reset();
+
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let detected_products = tokio::task::spawn_blocking(detect_windows_security_products)
+                .await
+                .unwrap_or_default();
+            let bound_nic = tokio::task::spawn_blocking(|| {
+                detect_primary_physical_interface().map(|i| i.friendly_name)
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let next_generation = {
+                let mut st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.cancel_epoch != initial_cancel_epoch {
+                    None
+                } else {
+                    st.generation = st.generation.wrapping_add(1).max(1);
+                    st.running = false;
+                    st.socks_port = Some(socks_port);
+                    st.verify_state = "probing".to_string();
+                    st.verify_latency_ms = None;
+                    st.verify_message = Some("正在启动底层透明加速并执行自动探测…".to_string());
+                    st.verify_checked_at_ms = None;
+                    st.detected_security_products = detected_products.clone();
+                    st.security_guidance = None;
+                    st.bound_physical_interface = bound_nic.clone();
+                    st.last_error = None;
+                    st.synced_main_core_pid = input.main_core_pid;
+                    st.synced_system_proxy_port = input.system_proxy_port;
+                    st.gp_cancel_tx = Some(cancel_tx);
+                    Some(st.generation)
+                }
+            };
+            let Some(next_generation) = next_generation else {
+                return if self.check_tun_conflict().await {
+                    Err(RuntimeError::new(
+                        "ERR:CONFLICT_WITH_TUN",
+                        "main core TUN started while staging standalone WinDivert",
+                    ))
+                } else {
+                    Ok(self.status_global_preaccel())
+                };
+            };
+
+            if self.check_tun_conflict().await {
+                {
+                    let mut st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.gp_cancel_tx = None;
+                    st.verify_state = "idle".to_string();
+                    st.verify_message = None;
+                }
+                return Err(RuntimeError::new(
+                    "ERR:CONFLICT_WITH_TUN",
+                    "main core TUN is starting or active; standalone WinDivert cancelled before driver start",
+                ));
+            }
+
+            let mut excluded_pids: HashSet<u32> = validated_excluded_pids.into_iter().collect();
+            if input.client_pid > 0 {
+                excluded_pids.insert(input.client_pid);
+            }
+            excluded_pids.insert(input.tunnel_pid);
+            if let Some(managed_pid) = {
+                let guard = self.active.lock().await;
+                guard.as_ref().map(|i| i.pid)
+            } {
+                excluded_pids.insert(managed_pid);
+            }
+
+            let engine_cfg = WinDivertEngineConfig {
+                dll_path: protected_dll.clone(),
+                socks_port,
+                relay_ipv4s,
+                skip_443_native: input.skip_443_native,
+                scope,
+                target_processes,
+                excluded_processes,
+                excluded_pids,
+                tunnel_pid: Some(input.tunnel_pid),
+                main_core_pid: input.main_core_pid,
+                system_proxy_port_override: input.system_proxy_port,
+                strict_protected_dll_load: !self.test_mode,
+                metrics: Arc::clone(&self.gp_metrics),
+            };
+
+            let mut engine = match WinDivertEngine::start(engine_cfg).await {
+                Ok(eng) => eng,
+                Err(err) => {
+                    let guidance = build_security_guidance(
+                        &detected_products,
+                        Some(&self.windivert_root),
+                        "driver_load",
+                    );
+                    let err_msg = err.to_string();
+                    {
+                        let mut st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.running = false;
+                        st.verify_state = "failed".to_string();
+                        st.verify_message = Some(err_msg.clone());
+                        st.verify_checked_at_ms = Some(now_epoch_ms());
+                        st.security_guidance = Some(guidance);
+                        st.last_error = Some(err_msg.clone());
+                        st.gp_cancel_tx = None;
+                    }
+                    return Err(RuntimeError::new("ERR:WINDIVERT_START_FAILED", err_msg));
+                }
+            };
+
+            let effective_probes: Vec<String> = if validated_probe_urls.is_empty() {
+                DEFAULT_GLOBAL_PREACCEL_PROBE_URLS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            } else {
+                validated_probe_urls
+            };
+            let probe_refs: Vec<&str> = effective_probes.iter().map(String::as_str).collect();
+
+            let outcome = enforce_self_test_strict_204(
+                engine
+                    .run_self_test_cancellable(
+                        &probe_refs,
+                        GLOBAL_PREACCEL_SELF_TEST_BUDGET,
+                        Some(cancel_rx.clone()),
+                    )
+                    .await,
+            );
+
+            let cancelled = *cancel_rx.borrow();
+            let tun_conflict_now = self.check_tun_conflict().await;
+            if cancelled || tun_conflict_now {
+                let _ = tokio::task::spawn_blocking(move || {
+                    engine.stop_sync_with_teardown(true);
+                })
+                .await;
+                self.gp_metrics.clear_active_connections();
+                {
+                    let mut st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.running = false;
+                    st.verify_state = "idle".to_string();
+                    st.verify_message = None;
+                    st.gp_cancel_tx = None;
+                }
+                if tun_conflict_now {
+                    return Err(RuntimeError::new(
+                        "ERR:CONFLICT_WITH_TUN",
+                        "main core TUN became active during WinDivert startup",
+                    ));
+                }
+                return Ok(self.status_global_preaccel());
+            }
+
+            match outcome {
+                WinDivertSelfTestOutcome::Passed {
+                    latency_ms,
+                    probe_host,
+                    status_code,
+                } => {
+                    let (wd_cancel, wd_thread) = match spawn_global_preaccel_watchdog(
+                        Arc::clone(self),
+                        next_generation,
+                        client_handle,
+                        tunnel_handle,
+                        tokio::runtime::Handle::current(),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                engine.stop_sync_with_teardown(true);
+                            })
+                            .await;
+                            self.gp_metrics.clear_active_connections();
+                            {
+                                let mut st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.running = false;
+                                st.verify_state = "failed".to_string();
+                                st.verify_latency_ms = None;
+                                st.verify_message = Some(err.clone());
+                                st.last_error = Some(err.clone());
+                                st.gp_cancel_tx = None;
+                            }
+                            return Err(RuntimeError::new("ERR:WINDIVERT_START_FAILED", err));
+                        }
+                    };
+
+                    let (latest_main_pid, latest_sys_port) = {
+                        let st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+                        (st.synced_main_core_pid, st.synced_system_proxy_port)
+                    };
+                    engine.sync_main_core_pid(latest_main_pid);
+                    engine.sync_system_proxy_port(latest_sys_port);
+
+                    {
+                        let mut eng_guard = self.gp_engine.write().await;
+                        *eng_guard = Some(engine);
+                    }
+                    {
+                        let mut st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.running = true;
+                        st.socks_port = Some(socks_port);
+                        st.verify_state = "verified".to_string();
+                        st.verify_latency_ms = Some(latency_ms);
+                        st.verify_message = Some(format!(
+                            "自动探测畅通：经由底层透明拦截与国内 443 中转连通 {probe_host}（HTTP {status_code}，{latency_ms} ms）"
+                        ));
+                        st.verify_checked_at_ms = Some(now_epoch_ms());
+                        st.security_guidance = None;
+                        st.last_error = None;
+                        st.watchdog_cancel = Some(wd_cancel);
+                        st.watchdog_thread = Some(wd_thread);
+                        st.gp_cancel_tx = None;
+                    }
+                    Ok(self.status_global_preaccel())
+                }
+                other => {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        engine.stop_sync_with_teardown(true);
+                    })
+                    .await;
+                    self.gp_metrics.clear_active_connections();
+                    let (msg, guidance) = classify_self_test_failure(
+                        &other,
+                        &detected_products,
+                        Some(&self.windivert_root),
+                    );
+                    {
+                        let mut st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.running = false;
+                        st.verify_state = "degraded".to_string();
+                        st.verify_latency_ms = None;
+                        st.verify_message = Some(msg.clone());
+                        st.verify_checked_at_ms = Some(now_epoch_ms());
+                        st.security_guidance = guidance;
+                        st.last_error = Some(msg);
+                        st.gp_cancel_tx = None;
+                    }
+                    Ok(self.status_global_preaccel())
+                }
+            }
+        }
+    }
+
+    /// Stop service-hosted standalone WinDivert transparently, tearing down the WinDivert
+    /// kernel driver service when `teardown_service == true`.
+    pub async fn stop_global_preaccel(
+        &self,
+        input: StopGlobalPreAccelInput,
+    ) -> ServiceGlobalPreAccelSnapshot {
+        self.cancel_in_flight_global_preaccel();
+        self.stop_global_preaccel_internal(input.teardown_service)
+            .await;
+        self.status_global_preaccel()
+    }
+
+    async fn stop_global_preaccel_internal(&self, teardown_service: bool) {
+        let _gp_op = self.global_preaccel_op_lock.lock().await;
+        self.teardown_global_preaccel_locked(teardown_service).await;
+    }
+
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+    async fn stop_global_preaccel_from_watchdog(&self, expected_generation: u64) {
+        self.cancel_in_flight_global_preaccel();
+        let _gp_op = self.global_preaccel_op_lock.lock().await;
+        let matches = {
+            let st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.generation == expected_generation && st.running
+        };
+        if matches {
+            self.teardown_global_preaccel_locked(true).await;
+        }
+    }
+
+    async fn teardown_global_preaccel_locked(&self, teardown_service: bool) {
+        let (wd_cancel, wd_thread) = {
+            let mut st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = st.gp_cancel_tx.take() {
+                let _ = tx.send(true);
+            }
+            st.running = false;
+            st.socks_port = None;
+            st.verify_state = "idle".to_string();
+            st.verify_latency_ms = None;
+            st.verify_message = None;
+            st.verify_checked_at_ms = None;
+            st.security_guidance = None;
+            st.last_error = None;
+            (st.watchdog_cancel.take(), st.watchdog_thread.take())
+        };
+
+        disarm_watchdog_pair(wd_cancel, wd_thread).await;
+
+        let engine_opt = {
+            let mut eng_guard = self.gp_engine.write().await;
+            eng_guard.take()
+        };
+        if let Some(mut engine) = engine_opt {
+            let _ = tokio::task::spawn_blocking(move || {
+                engine.stop_sync_with_teardown(teardown_service);
+            })
+            .await;
+        }
+        self.gp_metrics.clear_active_connections();
+    }
+
+    /// Re-run the cancellable bounded dataplane self-test (`<= 4.5s`) on the active
+    /// service-hosted WinDivert engine; immediately tears down and returns `degraded` on failure.
+    pub async fn reverify_global_preaccel(
+        &self,
+        input: ReverifyGlobalPreAccelInput,
+    ) -> Result<ServiceGlobalPreAccelSnapshot, RuntimeError> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = input;
+            return Err(RuntimeError::new(
+                "ERR:UNSUPPORTED_ARCH",
+                WINDIVERT_ARM64_UNSUPPORTED_MSG,
+            ));
+        }
+
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let validated_probe_urls = validate_global_preaccel_probe_urls(
+                &input.probe_urls,
+                MAX_GLOBAL_PREACCEL_PROBE_URLS,
+            )
+            .map_err(|e| RuntimeError::new(e.code, e.message))?;
+
+            if self.check_tun_conflict().await {
+                return Err(RuntimeError::new(
+                    "ERR:CONFLICT_WITH_TUN",
+                    "main core TUN is active; cannot reverify standalone WinDivert",
+                ));
+            }
+
+            let _gp_op = self.global_preaccel_op_lock.lock().await;
+            if self.check_tun_conflict().await {
+                return Err(RuntimeError::new(
+                    "ERR:CONFLICT_WITH_TUN",
+                    "main core TUN is active; cannot reverify standalone WinDivert",
+                ));
+            }
+            let initial_cancel_epoch = {
+                let st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.cancel_epoch
+            };
+
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let detected_products = tokio::task::spawn_blocking(detect_windows_security_products)
+                .await
+                .unwrap_or_default();
+
+            let effective_probes: Vec<String> = if validated_probe_urls.is_empty() {
+                DEFAULT_GLOBAL_PREACCEL_PROBE_URLS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            } else {
+                validated_probe_urls
+            };
+            let probe_refs: Vec<&str> = effective_probes.iter().map(String::as_str).collect();
+
+            let outcome = {
+                let eng_guard = self.gp_engine.read().await;
+                let Some(engine) = eng_guard.as_ref() else {
+                    return Err(RuntimeError::new(
+                        "ERR:NOT_RUNNING",
+                        "no service-hosted WinDivert engine is currently running",
+                    ));
+                };
+                let cancelled_before_start = {
+                    let mut st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.cancel_epoch != initial_cancel_epoch {
+                        true
+                    } else {
+                        st.verify_state = "probing".to_string();
+                        st.verify_message = Some("正在重新探测底层透明加速链路…".to_string());
+                        st.detected_security_products = detected_products.clone();
+                        st.gp_cancel_tx = Some(cancel_tx);
+                        false
+                    }
+                };
+                if cancelled_before_start {
+                    drop(eng_guard);
+                    self.teardown_global_preaccel_locked(true).await;
+                    return if self.check_tun_conflict().await {
+                        Err(RuntimeError::new(
+                            "ERR:CONFLICT_WITH_TUN",
+                            "reverify cancelled due to TUN activation",
+                        ))
+                    } else {
+                        Ok(self.status_global_preaccel())
+                    };
+                }
+                if self.check_tun_conflict().await {
+                    drop(eng_guard);
+                    self.teardown_global_preaccel_locked(true).await;
+                    return Err(RuntimeError::new(
+                        "ERR:CONFLICT_WITH_TUN",
+                        "main core TUN activated before reverify started",
+                    ));
+                }
+                enforce_self_test_strict_204(
+                    engine
+                        .run_self_test_cancellable(
+                            &probe_refs,
+                            GLOBAL_PREACCEL_SELF_TEST_BUDGET,
+                            Some(cancel_rx.clone()),
+                        )
+                        .await,
+                )
+            };
+
+            let tun_conflict_now = self.check_tun_conflict().await;
+            if *cancel_rx.borrow() || tun_conflict_now {
+                self.teardown_global_preaccel_locked(true).await;
+                return if tun_conflict_now {
+                    Err(RuntimeError::new(
+                        "ERR:CONFLICT_WITH_TUN",
+                        "reverify cancelled due to TUN activation",
+                    ))
+                } else {
+                    Ok(self.status_global_preaccel())
+                };
+            }
+
+            match outcome {
+                WinDivertSelfTestOutcome::Passed {
+                    latency_ms,
+                    probe_host,
+                    status_code,
+                } => {
+                    let mut st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.verify_state = "verified".to_string();
+                    st.verify_latency_ms = Some(latency_ms);
+                    st.verify_message = Some(format!(
+                        "重新探测畅通：经由底层透明拦截与国内 443 中转连通 {probe_host}（HTTP {status_code}，{latency_ms} ms）"
+                    ));
+                    st.verify_checked_at_ms = Some(now_epoch_ms());
+                    st.security_guidance = None;
+                    st.last_error = None;
+                    st.gp_cancel_tx = None;
+                    drop(st);
+                    Ok(self.status_global_preaccel())
+                }
+                other => {
+                    self.teardown_global_preaccel_locked(true).await;
+                    let (msg, guidance) = classify_self_test_failure(
+                        &other,
+                        &detected_products,
+                        Some(&self.windivert_root),
+                    );
+                    {
+                        let mut st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.running = false;
+                        st.verify_state = "degraded".to_string();
+                        st.verify_latency_ms = None;
+                        st.verify_message = Some(msg.clone());
+                        st.verify_checked_at_ms = Some(now_epoch_ms());
+                        st.security_guidance = guidance;
+                        st.last_error = Some(msg);
+                        st.gp_cancel_tx = None;
+                    }
+                    Ok(self.status_global_preaccel())
+                }
+            }
+        }
+    }
+
+    /// Hot-sync `main_core_pid` and user-session `system_proxy_port` into the active WinDivert
+    /// engine without interrupting existing flows or waiting on `global_preaccel_op_lock`.
+    pub async fn sync_global_preaccel_runtime(
+        &self,
+        input: SyncGlobalPreAccelRuntimeInput,
+    ) -> Result<ServiceGlobalPreAccelSnapshot, RuntimeError> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = input;
+            return Err(RuntimeError::new(
+                "ERR:UNSUPPORTED_ARCH",
+                WINDIVERT_ARM64_UNSUPPORTED_MSG,
+            ));
+        }
+
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            if let Some(0) = input.main_core_pid {
+                return Err(RuntimeError::new(
+                    "ERR:INVALID_PID",
+                    "main_core_pid must not be 0",
+                ));
+            }
+            if let Some(sys_port) = input.system_proxy_port {
+                validate_global_preaccel_socks_port(sys_port)
+                    .map_err(|e| RuntimeError::new(e.code, e.message))?;
+            }
+
+            {
+                let mut st = self.gp_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.synced_main_core_pid = input.main_core_pid;
+                st.synced_system_proxy_port = input.system_proxy_port;
+            }
+            {
+                let eng_guard = self.gp_engine.read().await;
+                if let Some(engine) = eng_guard.as_ref() {
+                    engine.sync_main_core_pid(input.main_core_pid);
+                    engine.sync_system_proxy_port(input.system_proxy_port);
+                }
+            }
+            Ok(self.status_global_preaccel())
+        }
     }
 
     fn prepare_runtime_directories(&self) -> Result<(), RuntimeError> {
@@ -2053,6 +3028,474 @@ fn spawn_handoff_timeout_watchdog(
     Ok((cancel_for_owner, thread))
 }
 
+// ============================================================================
+// Standalone WinDivert Security Helpers: Staging, Double-Hash, Listener Owner & Watchdog
+// ============================================================================
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn open_process_synchronize_handle(pid: u32) -> Result<SendHandle, RuntimeError> {
+    if pid == 0 {
+        return Err(RuntimeError::new(
+            "ERR:INVALID_PID",
+            "process PID must be greater than 0",
+        ));
+    }
+    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(RuntimeError::new(
+            "ERR:INVALID_TUNNEL_OWNER",
+            format!("failed to open process pid={pid} for watchdog (win32_err={err})"),
+        ));
+    }
+    Ok(SendHandle(raw))
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn query_loopback_listener_pids(socks_port: u16) -> Result<Vec<u32>, String> {
+    let mut size: u32 = 16 * 1024;
+    let mut aligned_buf: Vec<u64> = Vec::new();
+    let mut ok = false;
+
+    for _ in 0..4 {
+        let alloc_bytes = (size as usize).max(4096);
+        aligned_buf.resize(alloc_bytes.div_ceil(8), 0u64);
+        let mut buf_size =
+            u32::try_from(aligned_buf.len().saturating_mul(8)).unwrap_or(u32::MAX);
+
+        let status = unsafe {
+            GetExtendedTcpTable(
+                aligned_buf.as_mut_ptr().cast(),
+                &mut buf_size,
+                0,
+                u32::from(AF_INET),
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if status == NO_ERROR {
+            size = buf_size;
+            ok = true;
+            break;
+        }
+        if status == ERROR_INSUFFICIENT_BUFFER {
+            size = buf_size.saturating_add(4096);
+            continue;
+        }
+        return Err(format!("GetExtendedTcpTable failed (win32_err={status})"));
+    }
+
+    if !ok {
+        return Err("GetExtendedTcpTable exhausted retries".to_string());
+    }
+
+    let total_bytes = aligned_buf.len().saturating_mul(8).min(size as usize);
+    let base_ptr = aligned_buf.as_ptr().cast::<u8>();
+    if total_bytes < std::mem::size_of::<u32>() {
+        return Ok(Vec::new());
+    }
+
+    let num_entries =
+        unsafe { (*(base_ptr.cast::<MIB_TCPTABLE_OWNER_PID>())).dwNumEntries } as usize;
+    let table_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+    let row_size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+
+    let mut owners = Vec::new();
+    for idx in 0..num_entries {
+        let Some(end_offset) =
+            table_offset.checked_add(idx.saturating_add(1).saturating_mul(row_size))
+        else {
+            break;
+        };
+        if end_offset > total_bytes {
+            break;
+        }
+        let row = unsafe {
+            std::ptr::read_unaligned(
+                base_ptr
+                    .add(table_offset + idx * row_size)
+                    .cast::<MIB_TCPROW_OWNER_PID>(),
+            )
+        };
+        let local_ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+        let local_port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+        if (local_ip == Ipv4Addr::LOCALHOST || local_ip == Ipv4Addr::UNSPECIFIED)
+            && local_port == socks_port
+            && row.dwOwningPid > 0
+        {
+            owners.push(row.dwOwningPid);
+        }
+    }
+
+    Ok(owners)
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn verify_process_handle_user_sid(
+    proc_handle: HANDLE,
+    authorized_user_sid: &str,
+) -> Result<(), String> {
+    let mut tok_raw: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut tok_raw) } == 0
+        || tok_raw.is_null()
+    {
+        let err = unsafe { GetLastError() };
+        return Err(format!("OpenProcessToken(tunnel) failed (win32_err={err})"));
+    }
+    let token = OwnedHandle(tok_raw);
+
+    let mut needed: u32 = 0;
+    unsafe {
+        let _ = GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    let err = unsafe { GetLastError() };
+    if needed == 0 || (err != ERROR_INSUFFICIENT_BUFFER && err != NO_ERROR) {
+        return Err(format!(
+            "GetTokenInformation(TokenUser) size query failed (win32_err={err})"
+        ));
+    }
+    let word_size = std::mem::size_of::<usize>();
+    let mut buf = vec![0usize; (needed as usize).div_ceil(word_size)];
+    let mut actual: u32 = 0;
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut actual,
+        )
+    } == 0
+    {
+        let e = unsafe { GetLastError() };
+        return Err(format!(
+            "GetTokenInformation(TokenUser) failed (win32_err={e})"
+        ));
+    }
+    if (actual as usize) < std::mem::size_of::<TOKEN_USER>() {
+        return Err("truncated TokenUser buffer for tunnel process".to_string());
+    }
+    let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let proc_sid = token_user.User.Sid;
+    if proc_sid.is_null() {
+        return Err("tunnel process TokenUser SID is null".to_string());
+    }
+
+    let wide_auth_sid = to_wide_null(authorized_user_sid);
+    let mut auth_sid_raw: PSID = std::ptr::null_mut();
+    if unsafe { ConvertStringSidToSidW(wide_auth_sid.as_ptr(), &mut auth_sid_raw) } == 0
+        || auth_sid_raw.is_null()
+    {
+        return Err("failed to parse authorized_user_sid into binary SID".to_string());
+    }
+    let _auth_guard = OwnedLocalPtr(auth_sid_raw);
+
+    let eq = unsafe { EqualSid(proc_sid, auth_sid_raw) != 0 };
+    if !eq {
+        return Err("tunnel process TokenUser SID does not match authorized user".to_string());
+    }
+    Ok(())
+}
+
+/// Strictly verify that `127.0.0.1:<socks_port>` is currently listened on exclusively by
+/// `tunnel_pid` AND that `tunnel_pid`'s `TokenUser` equals `authorized_user_sid`, returning a
+/// held `SendHandle` (`SYNCHRONIZE | QUERY_LIMITED_INFORMATION`) for zero-TOCTOU watchdog use.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+pub(crate) fn verify_loopback_listener_owner_and_sid(
+    socks_port: u16,
+    tunnel_pid: u32,
+    authorized_user_sid: &str,
+) -> Result<SendHandle, RuntimeError> {
+    if tunnel_pid == 0 {
+        return Err(RuntimeError::new(
+            "ERR:INVALID_TUNNEL_OWNER",
+            "tunnel_pid must be greater than 0",
+        ));
+    }
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            tunnel_pid,
+        )
+    };
+    if raw.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(RuntimeError::new(
+            "ERR:INVALID_TUNNEL_OWNER",
+            format!("unable to open tunnel process pid={tunnel_pid} (win32_err={err})"),
+        ));
+    }
+    let proc_handle = SendHandle(raw);
+
+    let alive = unsafe { WaitForSingleObject(proc_handle.0, 0) == WAIT_TIMEOUT };
+    if !alive {
+        return Err(RuntimeError::new(
+            "ERR:INVALID_TUNNEL_OWNER",
+            format!("tunnel process pid={tunnel_pid} has already exited"),
+        ));
+    }
+
+    let owners = query_loopback_listener_pids(socks_port)
+        .map_err(|e| RuntimeError::new("ERR:INVALID_TUNNEL_OWNER", e))?;
+    if owners.is_empty() || !owners.iter().all(|&pid| pid == tunnel_pid) {
+        return Err(RuntimeError::new(
+            "ERR:INVALID_TUNNEL_OWNER",
+            format!(
+                "127.0.0.1:{socks_port} is not exclusively listened on by tunnel_pid={tunnel_pid}"
+            ),
+        ));
+    }
+
+    verify_process_handle_user_sid(proc_handle.0, authorized_user_sid)
+        .map_err(|e| RuntimeError::new("ERR:INVALID_TUNNEL_OWNER", e))?;
+
+    Ok(proc_handle)
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn read_contained_file_no_reparse_bounded(
+    expected_parent: &Path,
+    file_path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, RuntimeError> {
+    let clean = strip_verbatim_prefix(file_path);
+    verify_existing_path_no_reparse(&clean)
+        .map_err(|e| RuntimeError::new("ERR:UNSAFE_WINDIVERT_PATH", e))?;
+
+    let handle = open_path_no_reparse(&clean, GENERIC_READ, FILE_SHARE_READ, false)
+        .map_err(|e| RuntimeError::new("ERR:UNSAFE_WINDIVERT_PATH", e))?;
+    let final_file = get_final_path_by_handle(handle.0)
+        .map_err(|e| RuntimeError::new("ERR:UNSAFE_WINDIVERT_PATH", e))?;
+    if !paths_strictly_contained_ci(&final_file, expected_parent) {
+        return Err(RuntimeError::new(
+            "ERR:UNSAFE_WINDIVERT_PATH",
+            "WinDivert file resolved outside source directory",
+        ));
+    }
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(RuntimeError::new(
+            "ERR:UNSAFE_WINDIVERT_PATH",
+            format!("GetFileInformationByHandle failed (win32_err={err})"),
+        ));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(RuntimeError::new(
+            "ERR:UNSAFE_WINDIVERT_PATH",
+            "WinDivert binary path must be a regular file, not a directory",
+        ));
+    }
+    let file_size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+    if file_size == 0 || file_size > max_bytes as u64 {
+        return Err(RuntimeError::new(
+            "ERR:INVALID_WINDIVERT_HASH",
+            "WinDivert binary size is out of allowed bounds",
+        ));
+    }
+
+    let file = unsafe { std::fs::File::from_raw_handle(handle.into_raw()) };
+    let mut out = Vec::with_capacity((file_size as usize).min(max_bytes));
+    file.take((max_bytes as u64) + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| {
+            RuntimeError::new("ERR:UNSAFE_WINDIVERT_PATH", format!("read failed: {e}"))
+        })?;
+    if out.is_empty() || out.len() > max_bytes {
+        return Err(RuntimeError::new(
+            "ERR:INVALID_WINDIVERT_HASH",
+            "WinDivert binary size exceeded limit during read",
+        ));
+    }
+    Ok(out)
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn verify_bytes_sha256_exact(
+    bytes: &[u8],
+    expected_sha256: &str,
+    label: &str,
+) -> Result<(), RuntimeError> {
+    let actual_hex = hex::encode(Sha256::digest(bytes));
+    if !constant_time_token_eq(&actual_hex, expected_sha256) {
+        return Err(RuntimeError::new(
+            "ERR:INVALID_WINDIVERT_HASH",
+            format!("{label} failed official WinDivert v2.2.2 SHA-256 verification"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn verify_protected_windivert_file(
+    protected_root: &Path,
+    target_file: &Path,
+    expected_sha256: &str,
+    enforce_ba_owner: bool,
+    label: &str,
+) -> Result<(), RuntimeError> {
+    if enforce_ba_owner {
+        let owner_ok = is_file_owner_ba_or_sy(target_file).unwrap_or(false);
+        if !owner_ok {
+            return Err(RuntimeError::new(
+                "ERR:INVALID_WINDIVERT_HASH",
+                format!("protected {label} is not owned by Administrators or LocalSystem"),
+            ));
+        }
+    }
+    let bytes = read_contained_file_no_reparse_bounded(
+        protected_root,
+        target_file,
+        WINDIVERT_MAX_BINARY_BYTES,
+    )?;
+    verify_bytes_sha256_exact(&bytes, expected_sha256, label)
+}
+
+/// Stage official WinDivert v2.2.2 binaries from `source_windivert_dir` into `<service_root>\windivert\`
+/// with full no-reparse + containment + atomic ACL lockdown + double SHA-256 verification.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+pub(crate) fn stage_and_double_verify_windivert(
+    source_windivert_dir: &str,
+    windivert_root: &Path,
+    file_sddl: &str,
+    test_mode: bool,
+) -> Result<(PathBuf, PathBuf), RuntimeError> {
+    let src_path = Path::new(source_windivert_dir);
+    validate_single_path_syntax(src_path, "source_windivert_dir")
+        .map_err(|e| RuntimeError::new("ERR:UNSAFE_WINDIVERT_PATH", e))?;
+    let final_src_dir = verify_existing_path_no_reparse(src_path)
+        .map_err(|e| RuntimeError::new("ERR:UNSAFE_WINDIVERT_PATH", e))?;
+    if !final_src_dir.is_dir() {
+        return Err(RuntimeError::new(
+            "ERR:UNSAFE_WINDIVERT_PATH",
+            "source_windivert_dir must be an existing directory",
+        ));
+    }
+
+    let src_dll_64 = final_src_dir.join("WinDivert64.dll");
+    let src_dll = if src_dll_64.exists() {
+        src_dll_64
+    } else {
+        final_src_dir.join("WinDivert.dll")
+    };
+    let src_sys = final_src_dir.join("WinDivert64.sys");
+
+    let dll_bytes =
+        read_contained_file_no_reparse_bounded(&final_src_dir, &src_dll, WINDIVERT_MAX_BINARY_BYTES)?;
+    verify_bytes_sha256_exact(&dll_bytes, WINDIVERT_V222_DLL_SHA256, "WinDivert64.dll")?;
+
+    let sys_bytes =
+        read_contained_file_no_reparse_bounded(&final_src_dir, &src_sys, WINDIVERT_MAX_BINARY_BYTES)?;
+    verify_bytes_sha256_exact(&sys_bytes, WINDIVERT_V222_SYS_SHA256, "WinDivert64.sys")?;
+
+    if test_mode {
+        ensure_dir_no_reparse_unprivileged(windivert_root)
+            .map_err(|e| RuntimeError::new("ERR:WINDIVERT_START_FAILED", e))?;
+    } else {
+        ensure_protected_dir_elevated(windivert_root, RUNTIME_PROTECTED_DIR_SDDL)
+            .map_err(|e| RuntimeError::new("ERR:WINDIVERT_START_FAILED", e))?;
+        crate::install::sweep_windivert_dir_whitelist(windivert_root)
+            .map_err(|e| RuntimeError::new("ERR:WINDIVERT_START_FAILED", e))?;
+    }
+    let final_wd_root = verify_existing_path_no_reparse(windivert_root)
+        .map_err(|e| RuntimeError::new("ERR:WINDIVERT_START_FAILED", e))?;
+
+    let dst_dll = final_wd_root.join("WinDivert64.dll");
+    let dst_sys = final_wd_root.join("WinDivert64.sys");
+
+    if verify_protected_windivert_file(
+        &final_wd_root,
+        &dst_dll,
+        WINDIVERT_V222_DLL_SHA256,
+        !test_mode,
+        "WinDivert64.dll",
+    )
+    .is_err()
+    {
+        write_protected_file_atomic(&dst_dll, &dll_bytes, file_sddl, !test_mode)
+            .map_err(|e| RuntimeError::new("ERR:WINDIVERT_START_FAILED", e))?;
+    }
+    if verify_protected_windivert_file(
+        &final_wd_root,
+        &dst_sys,
+        WINDIVERT_V222_SYS_SHA256,
+        !test_mode,
+        "WinDivert64.sys",
+    )
+    .is_err()
+    {
+        write_protected_file_atomic(&dst_sys, &sys_bytes, file_sddl, !test_mode)
+            .map_err(|e| RuntimeError::new("ERR:WINDIVERT_START_FAILED", e))?;
+    }
+
+    let verified_root = verify_existing_path_no_reparse(&final_wd_root)
+        .map_err(|e| RuntimeError::new("ERR:UNSAFE_WINDIVERT_PATH", e))?;
+    verify_protected_windivert_file(
+        &verified_root,
+        &dst_dll,
+        WINDIVERT_V222_DLL_SHA256,
+        !test_mode,
+        "WinDivert64.dll",
+    )?;
+    verify_protected_windivert_file(
+        &verified_root,
+        &dst_sys,
+        WINDIVERT_V222_SYS_SHA256,
+        !test_mode,
+        "WinDivert64.sys",
+    )?;
+
+    Ok((dst_dll, dst_sys))
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn spawn_global_preaccel_watchdog(
+    manager: Arc<CoreRuntimeManager>,
+    generation: u64,
+    client_handle: Option<SendHandle>,
+    tunnel_handle: SendHandle,
+    rt_handle: tokio::runtime::Handle,
+) -> Result<(SendHandle, std::thread::JoinHandle<()>), String> {
+    let cancel_raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if cancel_raw.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(format!(
+            "CreateEventW(global preaccel watchdog cancel) failed (win32_err={err})"
+        ));
+    }
+    let cancel_for_owner = SendHandle(cancel_raw);
+    let cancel_addr = cancel_for_owner.0 as usize;
+
+    let thread = std::thread::Builder::new()
+        .name(format!("catcloud-gp-wd-{generation}"))
+        .spawn(move || {
+            let mut handles: Vec<HANDLE> = Vec::with_capacity(3);
+            if let Some(ref ch) = client_handle {
+                handles.push(ch.0);
+            }
+            handles.push(tunnel_handle.0);
+            let cancel_idx = handles.len() as u32;
+            handles.push(cancel_addr as HANDLE);
+
+            let wait_res = unsafe {
+                WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE)
+            };
+            drop(client_handle);
+            drop(tunnel_handle);
+
+            if wait_res >= WAIT_OBJECT_0 && wait_res < WAIT_OBJECT_0 + cancel_idx {
+                rt_handle.spawn(async move {
+                    manager.stop_global_preaccel_from_watchdog(generation).await;
+                });
+            }
+        })
+        .map_err(|e| format!("failed to spawn global preaccel watchdog thread: {e}"))?;
+
+    Ok((cancel_for_owner, thread))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2085,5 +3528,166 @@ mod tests {
             .find(|e| e.starts_with("PATH="))
             .expect("PATH present");
         assert!(path_entry.contains(r"\System32;"));
+    }
+
+    #[test]
+    fn stage_windivert_rejects_bad_hash_without_echoing_actual_digest_and_rejects_unc_or_junction() {
+        let nonce = generate_random_hex(6).unwrap();
+        let base = std::env::temp_dir().join(format!("catcloud-svc-wd-test-{nonce}"));
+        let src_dir = base.join("src");
+        let dst_dir = base.join("windivert");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let fake_dll = b"FAKE_WINDIVERT_DLL_PAYLOAD_FOR_HASH_TEST";
+        let fake_dll_sha = hex::encode(Sha256::digest(fake_dll));
+        std::fs::write(src_dir.join("WinDivert64.dll"), fake_dll).unwrap();
+        std::fs::write(src_dir.join("WinDivert64.sys"), b"FAKE_SYS").unwrap();
+
+        let cur_sid = crate::win_acl::current_process_user_sid_string().unwrap();
+        let test_sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{cur_sid})");
+
+        let err = stage_and_double_verify_windivert(
+            &src_dir.to_string_lossy(),
+            &dst_dir,
+            &test_sddl,
+            true,
+        )
+        .expect_err("forged WinDivert DLL must fail SHA-256 check");
+        assert_eq!(err.code, "ERR:INVALID_WINDIVERT_HASH");
+        assert!(
+            !err.message.contains(&fake_dll_sha),
+            "error response must NEVER echo the computed SHA-256 digest"
+        );
+
+        let unc_err = stage_and_double_verify_windivert(
+            r"\\attacker\share\windivert",
+            &dst_dir,
+            &test_sddl,
+            true,
+        )
+        .expect_err("UNC source_windivert_dir must be rejected");
+        assert_eq!(unc_err.code, "ERR:UNSAFE_WINDIVERT_PATH");
+
+        let junction = base.join("src_link");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &src_dir.to_string_lossy(),
+            ])
+            .output();
+        if let Ok(out) = status {
+            if out.status.success() {
+                let j_err = stage_and_double_verify_windivert(
+                    &junction.to_string_lossy(),
+                    &dst_dir,
+                    &test_sddl,
+                    true,
+                )
+                .expect_err("junction source_windivert_dir must be rejected");
+                assert_eq!(j_err.code, "ERR:UNSAFE_WINDIVERT_PATH");
+                let _ = std::fs::remove_dir(&junction);
+            }
+        }
+
+        let _ = crate::win_acl::remove_dir_tree_no_reparse(&base);
+    }
+
+    #[test]
+    fn verify_loopback_listener_owner_and_sid_accepts_self_listener_and_rejects_spoofed_pid_or_sid()
+    {
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let port = listener.local_addr().unwrap().port();
+        let self_pid = std::process::id();
+        let self_sid = crate::win_acl::current_process_user_sid_string().expect("current SID");
+
+        let handle = verify_loopback_listener_owner_and_sid(port, self_pid, &self_sid)
+            .expect("listener owned by current process & SID must pass");
+        assert!(handle.is_valid());
+        drop(handle);
+
+        let wrong_pid_err = verify_loopback_listener_owner_and_sid(port, 4, &self_sid)
+            .err()
+            .expect("wrong tunnel_pid must fail");
+        assert_eq!(wrong_pid_err.code, "ERR:INVALID_TUNNEL_OWNER");
+
+        let wrong_sid_err =
+            verify_loopback_listener_owner_and_sid(port, self_pid, "S-1-5-21-1-2-3-999999")
+                .err()
+                .expect("mismatched SID must fail");
+        assert_eq!(wrong_sid_err.code, "ERR:INVALID_TUNNEL_OWNER");
+
+        drop(listener);
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn start_global_preaccel_rejects_when_tun_is_starting_and_sync_validates_inputs() {
+        let nonce = generate_random_hex(6).unwrap();
+        let root = std::env::temp_dir().join(format!("catcloud-svc-gp-mutex-{nonce}"));
+        let cur_sid = crate::win_acl::current_process_user_sid_string().unwrap();
+        let mgr = Arc::new(CoreRuntimeManager::new(
+            root.clone(),
+            root.join("mihomo.exe"),
+            cur_sid,
+            true,
+        ));
+
+        let guard = StartingTunGuard::arm(Arc::clone(&mgr.tun_state));
+        let conflict = mgr
+            .start_global_preaccel(StartGlobalPreAccelInput {
+                source_windivert_dir: root.to_string_lossy().into_owned(),
+                socks_port: 17895,
+                tunnel_pid: std::process::id(),
+                relay_ipv4s: vec!["203.0.113.10".to_string()],
+                skip_443_native: true,
+                scope: "proxy_apps_only".to_string(),
+                target_processes: vec![],
+                excluded_processes: vec![],
+                excluded_pids: vec![],
+                main_core_pid: None,
+                system_proxy_port: None,
+                probe_urls: vec![],
+                client_pid: std::process::id(),
+            })
+            .await
+            .expect_err("must reject StartGlobalPreAccel while TUN is starting");
+        assert_eq!(conflict.code, "ERR:CONFLICT_WITH_TUN");
+        drop(guard);
+
+        let bad_sync = mgr
+            .sync_global_preaccel_runtime(SyncGlobalPreAccelRuntimeInput {
+                main_core_pid: Some(0),
+                system_proxy_port: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(bad_sync.code, "ERR:INVALID_PID");
+
+        let bad_port_sync = mgr
+            .sync_global_preaccel_runtime(SyncGlobalPreAccelRuntimeInput {
+                main_core_pid: None,
+                system_proxy_port: Some(80),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(bad_port_sync.code, "ERR:INVALID_PORT");
+
+        let ok_sync = mgr
+            .sync_global_preaccel_runtime(SyncGlobalPreAccelRuntimeInput {
+                main_core_pid: Some(1234),
+                system_proxy_port: Some(7897),
+            })
+            .await
+            .expect("valid sync");
+        assert!(!ok_sync.running);
+
+        let not_running = mgr
+            .reverify_global_preaccel(ReverifyGlobalPreAccelInput { probe_urls: vec![] })
+            .await
+            .unwrap_err();
+        assert_eq!(not_running.code, "ERR:NOT_RUNNING");
     }
 }

@@ -60,8 +60,10 @@ use crate::commands::state::summarize_connections;
 use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime;
 use crate::commands::strategy_rank::sanitize_group_active_node_with_runtime;
 use crate::commands::system_proxy::apply_system_proxy_if_still_enabled;
-use crate::commands::system_proxy::can_auto_start_standalone_windivert;
+use crate::commands::system_proxy::can_auto_start_standalone_windivert_for_state;
 use crate::commands::system_proxy::clear_system_proxy_if_owned_with_hint;
+#[cfg(target_os = "windows")]
+use crate::commands::system_proxy::collect_excluded_pids_for_global_preaccel;
 use crate::commands::system_proxy::coordinate_global_preaccel_on_tun_transition;
 use crate::commands::system_proxy::load_enabled_preaccel_relays;
 use crate::commands::system_proxy::maybe_spawn_auto_windivert_download;
@@ -73,6 +75,7 @@ use crate::commands::tray_runtime::config_may_have_tun;
 use crate::commands::tray_runtime::effective_config_for_runtime;
 use crate::commands::tray_runtime::effective_tun_enabled;
 use crate::commands::tray_runtime::emit_config_updated;
+use crate::commands::tray_runtime::emit_groups_updated;
 use crate::commands::tray_runtime::format_mihomo_error_for_user;
 use crate::commands::tray_runtime::has_enabled_nodes;
 use crate::commands::tray_runtime::is_live_tun_active;
@@ -249,22 +252,26 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
 
             let health_pool = state.snapshot_node_health_pool();
             let now = Instant::now();
+            let mut startup_switches: Vec<(String, String, String, String)> = Vec::new();
             for group in &mut groups {
                 let prev_active = group.active_node_id.clone();
                 let is_target =
                     primary_gid.as_deref() == Some(group.id.as_str()) || group.independent_routing;
+                let mut switch_reason: Option<String> = None;
                 if let Some(ref probe_id) = group.primary_probe_id {
                     let group_snaps = db
                         .get_probe_snapshots_batch(&node_ids, Some(probe_id.as_str()))
                         .unwrap_or_else(|_| default_snaps.clone());
                     if is_target {
-                        let _ = reconcile_group_best_node_in_memory_with_runtime(
+                        if let Some(decision) = reconcile_group_best_node_in_memory_with_runtime(
                             group,
                             &nodes,
                             &group_snaps,
                             Some(&health_pool),
                             now,
-                        );
+                        ) {
+                            switch_reason = Some(decision.reason);
+                        }
                     } else {
                         let _ = sanitize_group_active_node_with_runtime(
                             group,
@@ -275,13 +282,15 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                         );
                     }
                 } else if is_target {
-                    let _ = reconcile_group_best_node_in_memory_with_runtime(
+                    if let Some(decision) = reconcile_group_best_node_in_memory_with_runtime(
                         group,
                         &nodes,
                         &default_snaps,
                         Some(&health_pool),
                         now,
-                    );
+                    ) {
+                        switch_reason = Some(decision.reason);
+                    }
                 } else {
                     let _ = sanitize_group_active_node_with_runtime(
                         group,
@@ -293,7 +302,34 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                 }
                 if group.active_node_id != prev_active {
                     let _ = db.upsert_multi_group(group);
+                    let from_name = prev_active
+                        .as_deref()
+                        .and_then(|pid| nodes.iter().find(|n| n.id == pid))
+                        .map(|n| n.name.clone())
+                        .unwrap_or_else(|| "未选".to_string());
+                    let to_name = group
+                        .active_node_id
+                        .as_deref()
+                        .and_then(|nid| nodes.iter().find(|n| n.id == nid))
+                        .map(|n| n.name.clone())
+                        .unwrap_or_else(|| "未选".to_string());
+                    startup_switches.push((
+                        group.name.clone(),
+                        from_name,
+                        to_name,
+                        switch_reason.unwrap_or_else(|| "启动时按组策略校正最优节点".to_string()),
+                    ));
                 }
+            }
+            for (gname, from_name, to_name, reason) in &startup_switches {
+                state.log_app_event(
+                    "info",
+                    "节点切换",
+                    &format!("启动核心自动校正分组「{gname}」节点：{from_name} -> {to_name}（原因：{reason}）"),
+                );
+            }
+            if !startup_switches.is_empty() {
+                emit_groups_updated(app);
             }
         }
         (nodes, groups, relays)
@@ -482,6 +518,9 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
             let _ = state.adapter.stop().await;
             let stopped_rt = state.adapter.status().await;
             state.update_cached_runtime(stopped_rt);
+            if state.global_preaccel.status().mode == "suspended_for_tun" {
+                let _ = state.global_preaccel.clear_suspended_for_tun().await;
+            }
             state.set_tun_fallback_reason(Some(reason.clone()));
             state.set_app_error(reason.clone());
             crate::commands::emit_runtime_snapshot(app, state);
@@ -594,7 +633,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         };
         state.global_preaccel.sync_main_core_pid(main_pid);
         if !state.shutting_down.load(Ordering::SeqCst)
-            && can_auto_start_standalone_windivert(&cfg)
+            && can_auto_start_standalone_windivert_for_state(state, &cfg)
             && !tun_active
             && load_enabled_preaccel_relays(state).is_ok_and(|relays| !relays.is_empty())
         {
@@ -611,6 +650,8 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                 || state.global_preaccel.status().mode == "suspended_for_tun")
         {
             let _ = state.global_preaccel.stop().await;
+        } else if state.global_preaccel.status().mode == "suspended_for_tun" {
+            let _ = state.global_preaccel.clear_suspended_for_tun().await;
         }
     }
 
@@ -864,20 +905,37 @@ pub async fn try_adopt_handoff_core_internal(
         }
     }
 
-    // Sync standalone global pre-acceleration coordination cleanly if TUN is off and standalone
-    // WinDivert is enabled (using the latest config snapshot in case concurrent edits occurred).
+    // Sync standalone global pre-acceleration coordination cleanly against the adopted live TUN
+    // state so `suspended_for_tun` stays aligned both when TUN is active and when it is off.
     let latest_cfg = state.snapshot_config();
     let real_tun_active = is_live_tun_active(state, &latest_cfg, &status, status.running);
-    if !real_tun_active {
+    if real_tun_active {
+        if latest_cfg.preaccel.enabled {
+            let active_relays: Vec<String> = load_enabled_preaccel_relays(state)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.name)
+                .collect();
+            if !active_relays.is_empty() || state.global_preaccel.status().running {
+                let _ = state.global_preaccel.suspend_for_tun(active_relays).await;
+            }
+        } else if state.global_preaccel.status().running
+            || state.global_preaccel.status().mode == "suspended_for_tun"
+        {
+            let _ = state.global_preaccel.stop().await;
+        }
+    } else {
         state
             .global_preaccel
             .sync_main_core_pid(status.pid.filter(|&p| p > 0));
         if !state.shutting_down.load(Ordering::SeqCst)
-            && can_auto_start_standalone_windivert(&latest_cfg)
+            && can_auto_start_standalone_windivert_for_state(state, &latest_cfg)
             && load_enabled_preaccel_relays(state).is_ok_and(|relays| !relays.is_empty())
             && !state.global_preaccel.status().running
         {
             let _ = start_global_preaccel_engine(state, &latest_cfg).await;
+        } else if state.global_preaccel.status().mode == "suspended_for_tun" {
+            let _ = state.global_preaccel.clear_suspended_for_tun().await;
         }
     }
 
@@ -905,6 +963,9 @@ async fn stop_core_for_restart_locked(state: &AppState) -> Result<(), String> {
         .await
         .map_err(|e| format!("停止旧代理核心失败：{e}"))?;
     state.global_preaccel.sync_main_core_pid(None);
+    if state.global_preaccel.status().mode == "suspended_for_tun" {
+        let _ = state.global_preaccel.clear_suspended_for_tun().await;
+    }
     state.clear_node_health_pool();
     state.clear_group_backoffs();
     state.bump_core_session_generation();
@@ -990,6 +1051,9 @@ pub(in crate::commands) async fn stop_core_locked(
     })?;
     state.wake_account_guard();
     state.global_preaccel.sync_main_core_pid(None);
+    if state.global_preaccel.status().mode == "suspended_for_tun" {
+        let _ = state.global_preaccel.clear_suspended_for_tun().await;
+    }
     state.clear_node_health_pool();
     state.clear_group_backoffs();
     state.bump_core_session_generation();
@@ -1041,7 +1105,7 @@ pub(in crate::commands) async fn stop_core_locked(
             let _ = state.global_preaccel.stop().await;
         }
     } else if !state.shutting_down.load(Ordering::SeqCst)
-        && can_auto_start_standalone_windivert(&cfg)
+        && can_auto_start_standalone_windivert_for_state(state, &cfg)
         && load_enabled_preaccel_relays(state).is_ok_and(|relays| !relays.is_empty())
     {
         if let Some(conflict) = check_third_party_tun_conflict_for_cfg(state, &cfg) {
@@ -1076,6 +1140,11 @@ pub(in crate::commands) async fn stop_core_locked(
             }
         }
         maybe_spawn_auto_windivert_download(app, state, &cfg);
+    } else if state.global_preaccel.status().mode == "suspended_for_tun" {
+        // Core is now stopped and standalone WinDivert did not auto-start (e.g. unprivileged GUI
+        // without upgraded helper service, standalone disabled, or zero relays): clear stale
+        // `suspended_for_tun` so tray/UI never falsely displays an active proxy or stuck stop button.
+        let _ = state.global_preaccel.clear_suspended_for_tun().await;
     }
 
     sync_tray_and_window_side_effects(app, state, &cfg);
@@ -2206,6 +2275,9 @@ async fn restart_core_locked(
                 }
             }
             let _ = clear_system_proxy_if_owned_with_hint(state, was_sys_proxy_enabled);
+            if state.global_preaccel.status().mode == "suspended_for_tun" {
+                let _ = state.global_preaccel.clear_suspended_for_tun().await;
+            }
             if flags_changed {
                 let _ = config::save(&state.paths, &cfg);
             }
@@ -2476,6 +2548,9 @@ pub async fn set_tun_enabled_internal(
             } else if state.adapter.has_live_controller().await {
                 let _ = state.adapter.disable_tun_gracefully().await;
                 let _ = trigger_reload_if_running(app, state, true).await;
+                if state.global_preaccel.status().mode == "suspended_for_tun" {
+                    let _ = state.global_preaccel.clear_suspended_for_tun().await;
+                }
             }
             // Restore fallback reason / app error in case stop_core_locked cleared them, and
             // re-read the committed config snapshot so tray/UI never receive stale state.
@@ -2726,12 +2801,23 @@ pub async fn install_tun_service(
     {
         // Probe current service status off-thread WITHOUT holding `config_transition_lock`
         // or `core_lifecycle_lock` so UI/runtime reads remain responsive while awaiting UAC.
+        let prev_rt = state.snapshot_runtime();
+        let prev_cfg = state.snapshot_config();
+        let prev_core_running = prev_rt.running || state.adapter.has_live_controller().await;
+        let had_service_core_running = prev_core_running && prev_rt.managed_by_service;
+        let had_live_tun = is_live_tun_active(&state, &prev_cfg, &prev_rt, prev_core_running);
+
         let current_snap = state.refresh_tun_service_snapshot_async(true).await;
-        if current_snap.status != TunServiceStatus::Running {
+        let need_install_or_upgrade = current_snap.status != TunServiceStatus::Running
+            || (cfg!(all(target_os = "windows", not(target_arch = "aarch64")))
+                && !current_snap.supports_global_preaccel);
+        if need_install_or_upgrade {
             let exe_dir = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-            let service_exe = if current_snap.status == TunServiceStatus::ServiceOutdated {
+            let service_exe = if current_snap.status == TunServiceStatus::ServiceOutdated
+                || !current_snap.supports_global_preaccel
+            {
                 resolve_bundled_helper_service_binary(exe_dir.as_deref())
             } else {
                 resolve_bundled_helper_service_binary(exe_dir.as_deref())
@@ -2761,7 +2847,8 @@ pub async fn install_tun_service(
                 msg
             })?;
 
-            let is_core_sync = current_snap.status == TunServiceStatus::CoreMismatch;
+            let is_core_sync = current_snap.status == TunServiceStatus::CoreMismatch
+                && current_snap.supports_global_preaccel;
             let svc_exe_for_uac = service_exe.clone();
             let mihomo_for_uac = mihomo_exe.clone();
             let uac_ok = tokio::task::spawn_blocking(move || {
@@ -2842,6 +2929,76 @@ pub async fn install_tun_service(
                     &format!("后台提权服务已就绪，但立即开启虚拟网卡失败：{err}"),
                 );
                 tun_error = Some(err);
+            }
+        } else if had_service_core_running && !state.adapter.has_live_controller().await {
+            // Upgrading an older helper service stops its hosted core; restore it seamlessly
+            // without requiring manual user intervention.
+            let _cfg_guard = state.config_transition_lock.lock().await;
+            if let Err(err) = start_core_internal(&app, &state).await {
+                state.log_app_event(
+                    "warning",
+                    "后台服务",
+                    &format!("后台提权服务升级后自动恢复主代理核心失败：{err}"),
+                );
+            } else {
+                state.log_app_event(
+                    "info",
+                    "后台服务",
+                    "后台提权服务升级完成，已自动无缝恢复主代理核心运行",
+                );
+            }
+        } else if !had_live_tun {
+            // When upgrading while main TUN is inactive and standalone domestic pre-acceleration is
+            // wanted, immediately activate or hot-upgrade WinDivert via the upgraded service.
+            let _cfg_guard = state.config_transition_lock.lock().await;
+            let latest_cfg = state.snapshot_config();
+            let latest_rt = state.snapshot_runtime();
+            let core_running_now = latest_rt.running || state.adapter.has_live_controller().await;
+            let tun_active_now = is_live_tun_active(&state, &latest_cfg, &latest_rt, core_running_now);
+            let upgraded_snap = state.refresh_tun_service_snapshot_async(true).await;
+            if !tun_active_now
+                && upgraded_snap.can_host_global_preaccel()
+                && latest_cfg.preaccel.wants_standalone_windivert()
+            {
+                if let Ok(relays) = load_enabled_preaccel_relays(&state) {
+                    if !relays.is_empty() {
+                        let cur_global = state.snapshot_global_preaccel();
+                        if cur_global.running && !cur_global.is_windivert_active {
+                            let excluded_pids = collect_excluded_pids_for_global_preaccel(&state);
+                            match state
+                                .global_preaccel
+                                .upgrade_to_windivert_in_place(&latest_cfg, &relays, &excluded_pids)
+                                .await
+                            {
+                                Ok(upgraded_gp) => {
+                                    crate::commands::system_proxy::log_global_preaccel_verify_status(
+                                        &state,
+                                        "升级后台服务后原地激活独立底层提速",
+                                        &upgraded_gp,
+                                    );
+                                }
+                                Err(err) => {
+                                    state.log_app_event(
+                                        "warning",
+                                        "国内提速",
+                                        &format!("升级后台服务后原地激活底层提速失败：{err}"),
+                                    );
+                                }
+                            }
+                        } else if !cur_global.running {
+                            if let Err(err) =
+                                start_global_preaccel_engine(&state, &latest_cfg).await
+                            {
+                                state.log_app_event(
+                                    "warning",
+                                    "国内提速",
+                                    &format!("升级后台服务后自动启动底层提速失败：{err}"),
+                                );
+                            }
+                        }
+                        maybe_spawn_auto_windivert_download(&app, &state, &latest_cfg);
+                    }
+                }
             }
         }
 
@@ -3019,8 +3176,19 @@ pub async fn uninstall_tun_service(
             }
         }
 
-        state.clear_app_error();
+            state.clear_app_error();
         let final_snap = state.refresh_tun_service_snapshot_async(true).await;
+        #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+        if !catcloud_core::platform::default_platform()
+            .capabilities()
+            .is_elevated
+            && state.global_preaccel.status().running
+        {
+            // Helper service was uninstalled while unprivileged GUI was hosting standalone
+            // WinDivert through it: immediately stop & clear stale service cache so UI never
+            // displays a false-green WinDivert badge.
+            let _ = state.global_preaccel.stop().await;
+        }
         let live = state.adapter.status().await;
         state.update_cached_runtime(live);
         let latest_cfg = state.snapshot_config();
@@ -3135,6 +3303,9 @@ pub async fn hot_swap_core(
                         let _ =
                             clear_system_proxy_if_owned_with_hint(&state, was_sys_proxy_enabled);
                         let _ = config::save(&state.paths, &fallback_cfg);
+                    }
+                    if state.global_preaccel.status().mode == "suspended_for_tun" {
+                        let _ = state.global_preaccel.clear_suspended_for_tun().await;
                     }
                     sync_tray_and_window_side_effects(&app, &state, &fallback_cfg);
                     let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&fallback_cfg));

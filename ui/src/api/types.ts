@@ -158,6 +158,8 @@ export interface GlobalPreAccelStatus {
   detected_security_products?: string[];
   security_guidance?: string | null;
   bound_physical_interface?: string | null;
+  service_supports_global_preaccel?: boolean;
+  service_upgrade_required?: boolean;
 }
 
 export interface UpdateConfig {
@@ -471,6 +473,8 @@ export interface ProbeSnapshot {
   yt_gl: string | null;
   google_clean: boolean | null;
   google_risk_mismatch: boolean;
+  recent_google_dirty_count?: number;
+  last_google_dirty_at?: string | null;
   keepalive_60s_ok: boolean | null;
   ip_clean?: boolean | null;
   ip_risk_level?: "clean" | "datacenter" | "proxy_risk" | "unknown" | string | null;
@@ -636,6 +640,7 @@ export interface CoreRuntimeInfo {
   tun_service_status?: TunServiceStatusKind;
   tun_service_available?: boolean;
   tun_service_version?: string | null;
+  service_supports_global_preaccel?: boolean;
   app_version: string;
   os_label: string;
   autostart_enabled: boolean;
@@ -647,6 +652,7 @@ export interface TunServiceStatusDto {
   status: TunServiceStatusKind;
   service_available: boolean;
   can_operate_tun?: boolean;
+  supports_global_preaccel?: boolean;
   service_version: string | null;
   mihomo_version: string | null;
   running_core_pid: number | null;

@@ -3215,12 +3215,22 @@ impl MihomoAdapter {
         Ok(raw.into_snapshot())
     }
 
-    /// Close a single active connection by ID via `DELETE /connections/{id}`.
-    pub async fn close_connection(&self, id: &str) -> CatResult<()> {
+    /// Close a single active connection by ID via `DELETE /connections/{id}` with a bounded timeout.
+    pub async fn close_connection_with_timeout(
+        &self,
+        id: &str,
+        timeout: Duration,
+    ) -> CatResult<()> {
         let (base_url, secret) = self.controller_endpoint().await;
         let encoded_id = percent_encode_path_segment(id);
         let url = format!("{base_url}/connections/{encoded_id}");
-        let resp = self.http.delete(&url).bearer_auth(&secret).send().await?;
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(&secret)
+            .timeout(timeout)
+            .send()
+            .await?;
 
         let status = resp.status();
         if status.is_success() {
@@ -3235,6 +3245,12 @@ impl MihomoAdapter {
             status.as_u16(),
             body.trim()
         )))
+    }
+
+    /// Close a single active connection by ID via `DELETE /connections/{id}`.
+    pub async fn close_connection(&self, id: &str) -> CatResult<()> {
+        self.close_connection_with_timeout(id, Duration::from_secs(3))
+            .await
     }
 
     /// Close all active connections via `DELETE /connections`.
@@ -3289,21 +3305,129 @@ impl MihomoAdapter {
 
     /// Close only active connections matching the specified group and/or node chain
     /// without disrupting unrelated groups.
+    ///
+    /// Executes bounded parallel `DELETE /connections/{id}` requests (up to 8 in-flight, 2.5s
+    /// timeout each) and tolerates individual stalled/errored connections so one failing close
+    /// never aborts teardown of the remaining lingering sessions.
     pub async fn close_connections_for_group_or_node(
         &self,
         group_name: Option<&str>,
         node_name: Option<&str>,
     ) -> CatResult<usize> {
         let snapshot = self.list_connections().await?;
+        let target_ids: Vec<String> = snapshot
+            .connections
+            .into_iter()
+            .filter(|conn| conn.matches_group_or_node(group_name, node_name))
+            .map(|conn| conn.id)
+            .collect();
+        if target_ids.is_empty() {
+            return Ok(0);
+        }
+        self.close_connection_ids_best_effort(&target_ids).await
+    }
+
+    /// Close all active connections inside `group_name` whose chain does NOT route through
+    /// `keep_node_name` (excluding internal `Inner` pre-acceleration tunnels).
+    pub async fn close_stale_group_connections_except(
+        &self,
+        group_name: &str,
+        keep_node_name: &str,
+    ) -> CatResult<usize> {
+        let trimmed_group = group_name.trim();
+        let trimmed_keep = keep_node_name.trim();
+        if trimmed_group.is_empty() {
+            return Ok(0);
+        }
+        let snapshot = self.list_connections().await?;
+        let target_ids: Vec<String> = snapshot
+            .connections
+            .into_iter()
+            .filter(|conn| {
+                !conn.conn_type.eq_ignore_ascii_case("Inner")
+                    && conn.chains.iter().any(|c| c == trimmed_group)
+                    && (trimmed_keep.is_empty() || !conn.chains.iter().any(|c| c == trimmed_keep))
+            })
+            .map(|conn| conn.id)
+            .collect();
+        if target_ids.is_empty() {
+            return Ok(0);
+        }
+        self.close_connection_ids_best_effort(&target_ids).await
+    }
+
+    async fn close_connection_ids_best_effort(&self, ids: &[String]) -> CatResult<usize> {
+        let (base_url, secret) = self.controller_endpoint().await;
+        let http = self.http.clone();
         let mut closed = 0usize;
-        for conn in snapshot.connections {
-            if !conn.matches_group_or_node(group_name, node_name) {
-                continue;
+        let mut failed = 0usize;
+        let mut last_err: Option<CatError> = None;
+
+        for chunk in ids.chunks(8) {
+            let mut set = tokio::task::JoinSet::new();
+            for id in chunk {
+                let id_owned = id.clone();
+                let url = format!(
+                    "{base_url}/connections/{}",
+                    percent_encode_path_segment(&id_owned)
+                );
+                let client = http.clone();
+                let auth = secret.clone();
+                set.spawn(async move {
+                    let res = client
+                        .delete(&url)
+                        .bearer_auth(&auth)
+                        .timeout(Duration::from_millis(2500))
+                        .send()
+                        .await;
+                    let outcome = match res {
+                        Ok(resp) => {
+                            let status = resp.status();
+                            if status.is_success() {
+                                Ok(())
+                            } else if status.as_u16() == 404 {
+                                Err(CatError::NotFound(format!(
+                                    "connection `{id_owned}` already closed"
+                                )))
+                            } else {
+                                let body = resp.text().await.unwrap_or_default();
+                                Err(CatError::Core(format!(
+                                    "DELETE /connections/{id_owned} failed with HTTP {}: {}",
+                                    status.as_u16(),
+                                    body.trim()
+                                )))
+                            }
+                        }
+                        Err(err) => Err(CatError::from(err)),
+                    };
+                    (id_owned, outcome)
+                });
             }
-            match self.close_connection(&conn.id).await {
-                Ok(()) => closed += 1,
-                Err(CatError::NotFound(_)) => {}
-                Err(err) => return Err(err),
+
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok((_, Ok(()))) => closed += 1,
+                    Ok((_, Err(CatError::NotFound(_)))) => {}
+                    Ok((id, Err(err))) => {
+                        failed += 1;
+                        tracing::warn!(
+                            "failed to close stale Mihomo connection `{id}` during switch teardown: {err}"
+                        );
+                        last_err = Some(err);
+                    }
+                    Err(join_err) => {
+                        failed += 1;
+                        last_err = Some(CatError::Core(format!(
+                            "connection teardown task join error: {join_err}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        if closed == 0 && failed > 0 {
+            if let Some(err) = last_err {
+                return Err(err);
             }
         }
         Ok(closed)

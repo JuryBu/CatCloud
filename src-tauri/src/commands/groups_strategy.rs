@@ -20,6 +20,7 @@ use crate::commands::state::AppState;
 use crate::commands::state::CoreRuntimeInfoDto;
 use crate::commands::state::EVENT_STRATEGY_SWITCH;
 use crate::commands::state::SwitchResultDto;
+use crate::commands::strategy_rank::google_purity_tier;
 use crate::commands::strategy_rank::is_explicitly_google_or_gemini_restricted;
 use crate::commands::strategy_rank::is_softly_google_or_gemini_restricted;
 use crate::commands::strategy_rank::is_valid_group_member;
@@ -103,36 +104,39 @@ pub async fn switch_next_best_internal(
             let health_pool = state.snapshot_node_health_pool();
             let now = Instant::now();
             enabled_nodes.sort_by(|(idx_a, a), (idx_b, b)| {
-                let rank = |n: &ProxyNode| -> (u8, f64, f64) {
+                let rank = |n: &ProxyNode| -> (u8, u8, f64, f64) {
+                    let snap = snaps.get(&n.id);
+                    let purity_tier = google_purity_tier(snap);
                     if let Some(rt) = health_pool.get(&n.id) {
                         if rt.is_in_cooldown(now) || rt.last_health == Some(RuntimeDualHealth::Failed)
                         {
-                            return (2, f64::INFINITY, 0.0);
+                            return (2, purity_tier, f64::INFINITY, 0.0);
                         }
                         if let Some(live_ms) = health_pool.live_latency_ms(&n.id) {
-                            let up = snaps
-                                .get(&n.id)
+                            let up = snap
                                 .and_then(|s| s.up_mbps)
                                 .filter(|v| v.is_finite())
                                 .unwrap_or(0.0);
-                            return (0, live_ms + rt.penalty_score, -up);
+                            return (0, purity_tier, live_ms + rt.penalty_score, -up);
                         }
                     }
-                    match snaps.get(&n.id) {
+                    match snap {
                         Some(s) if s.ok => (
                             0,
+                            purity_tier,
                             s.latency_ms.filter(|v| v.is_finite()).unwrap_or(f64::INFINITY),
                             -s.up_mbps.filter(|v| v.is_finite()).unwrap_or(0.0),
                         ),
-                        None => (1, f64::INFINITY, 0.0),
-                        Some(_) => (2, f64::INFINITY, 0.0),
+                        None => (1, purity_tier, f64::INFINITY, 0.0),
+                        Some(_) => (2, purity_tier, f64::INFINITY, 0.0),
                     }
                 };
                 let ra = rank(a);
                 let rb = rank(b);
                 ra.0.cmp(&rb.0)
-                    .then_with(|| ra.1.total_cmp(&rb.1))
+                    .then_with(|| ra.1.cmp(&rb.1))
                     .then_with(|| ra.2.total_cmp(&rb.2))
+                    .then_with(|| ra.3.total_cmp(&rb.3))
                     .then_with(|| idx_a.cmp(idx_b))
             });
 
@@ -219,12 +223,16 @@ pub async fn switch_next_best_internal(
         Ok(report) => {
             let pick_ordered = |ids: Vec<String>| -> Vec<String> {
                 let mut out = Vec::new();
-                for prefer_clean in [true, false] {
+                for target_tier in [0u8, 1u8, 2u8] {
                     for id in &ids {
-                        if is_explicitly_google_or_gemini_restricted(&group, snaps.get(id)) {
+                        let snap = snaps.get(id);
+                        if is_explicitly_google_or_gemini_restricted(&group, snap) {
                             continue;
                         }
-                        if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(id)) {
+                        if google_purity_tier(snap) != target_tier {
+                            continue;
+                        }
+                        if target_tier < 2 && is_softly_google_or_gemini_restricted(snap) {
                             continue;
                         }
                         if !out.contains(id) {
@@ -283,12 +291,16 @@ pub async fn switch_next_best_internal(
                 .collect()
         };
         let mut out: Vec<&ProxyNode> = Vec::with_capacity(base_pool.len());
-        for prefer_clean in [true, false] {
+        for target_tier in [0u8, 1u8, 2u8] {
             for n in &base_pool {
-                if is_explicitly_google_or_gemini_restricted(&group, snaps.get(&n.id)) {
+                let snap = snaps.get(&n.id);
+                if is_explicitly_google_or_gemini_restricted(&group, snap) {
                     continue;
                 }
-                if prefer_clean && is_softly_google_or_gemini_restricted(snaps.get(&n.id)) {
+                if google_purity_tier(snap) != target_tier {
+                    continue;
+                }
+                if target_tier < 2 && is_softly_google_or_gemini_restricted(snap) {
                     continue;
                 }
                 if !out.iter().any(|existing| existing.id == n.id) {
@@ -730,19 +742,27 @@ async fn select_group_node_core(
         let should_close =
             close_old.unwrap_or_else(|| matches!(group.switch_mode, SwitchMode::ForceCloseOld));
         if should_close {
-            // Use the exact compiled proxy name when `prev_id` is known and mapped; otherwise
-            // pass `None` to drain the whole group so same-named nodes or implicit `active_node_id == None`
-            // can never leak lingering HTTP/2 connections on the previous exit.
-            let prev_compiled_name = prev_id
-                .as_deref()
-                .and_then(|pid| state.lookup_compiled_proxy_name(pid));
-            let prev_target = prev_compiled_name.as_deref();
-            if let Ok(closed) = state
+            // Drain all lingering connections inside this group whose chain does NOT route
+            // through `target_proxy_name` so stale HTTP/2 pools pinned to ANY prior node are
+            // guaranteed to reconnect promptly, and log errors instead of silently swallowing them.
+            match state
                 .adapter
-                .close_connections_for_group_or_node(Some(&group.name), prev_target)
+                .close_stale_group_connections_except(&group.name, &target_proxy_name)
                 .await
             {
-                closed_connections = closed;
+                Ok(closed) => {
+                    closed_connections = closed;
+                }
+                Err(err) => {
+                    state.log_app_event(
+                        "warning",
+                        "节点切换",
+                        &format!(
+                            "分组「{}」切换至 {} 后清理旧连接未完全成功：{err}",
+                            group.name, target_node.name
+                        ),
+                    );
+                }
             }
             // When switching primary route (e.g. Single -> Group or Group A -> Group B), also close
             // lingering connections on the previous primary route so clients don't stay pinned to it.
@@ -756,7 +776,7 @@ async fn select_group_node_core(
                     )
                 }) {
                     if old_group != &group.name {
-                        if let Ok(extra_closed) = state
+                        match state
                             .adapter
                             .close_connections_for_group_or_node(
                                 Some(old_group.as_str()),
@@ -764,7 +784,16 @@ async fn select_group_node_core(
                             )
                             .await
                         {
-                            closed_connections = closed_connections.saturating_add(extra_closed);
+                            Ok(extra_closed) => {
+                                closed_connections = closed_connections.saturating_add(extra_closed);
+                            }
+                            Err(err) => {
+                                state.log_app_event(
+                                    "warning",
+                                    "节点切换",
+                                    &format!("清理原主路由「{old_group}」旧连接异常：{err}"),
+                                );
+                            }
                         }
                     }
                 }
@@ -968,6 +997,7 @@ pub async fn circuit_break_group_to_reject_internal(
     }
 
     emit_groups_updated(app);
+    crate::commands::emit_runtime_snapshot(app, state);
     crate::commands::refresh_tray(app, state);
     Ok((compiled_group_name, closed_connections))
 }
@@ -1155,7 +1185,7 @@ pub async fn switch_to_clean_node(
     let health_pool = state.snapshot_node_health_pool();
     let now = Instant::now();
 
-    let mut candidates: Vec<(u8, f64, usize, &ProxyNode)> = nodes
+    let mut candidates: Vec<(u8, u8, f64, usize, &ProxyNode)> = nodes
         .iter()
         .enumerate()
         .filter(|(_, n)| n.enabled && prev_id.as_deref() != Some(n.id.as_str()))
@@ -1171,6 +1201,7 @@ pub async fn switch_to_clean_node(
                     return None;
                 }
             }
+            let purity_tier = google_purity_tier(snap);
             let verified_clean = snap.is_some_and(|s| {
                 s.google_clean == Some(true)
                     && s.unlocked_sites.get("gemini") != Some(&false)
@@ -1192,17 +1223,18 @@ pub async fn switch_to_clean_node(
                 .resolve_node_latency_ms(&n.id, snap)
                 .filter(|v| v.is_finite())
                 .unwrap_or(f64::INFINITY);
-            Some((tier, latency, idx, n))
+            Some((purity_tier, tier, latency, idx, n))
         })
         .collect();
 
     candidates.sort_by(|a, b| {
         a.0.cmp(&b.0)
-            .then_with(|| a.1.total_cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.total_cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
 
-    let Some((_, _, _, next)) = candidates.first() else {
+    let Some((_, _, _, _, next)) = candidates.first() else {
         return Err("暂无其他已验证干净的备用节点，请先在「节点与测速」刷新节点状态".to_string());
     };
     let next_snap = snaps.get(&next.id);
@@ -1662,7 +1694,7 @@ pub async fn upsert_multi_group(
             Some(&health_pool),
             now,
         );
-        let _ = reconcile_group_best_node_in_memory_with_runtime(
+        let reconcile_decision = reconcile_group_best_node_in_memory_with_runtime(
             &mut group,
             &nodes,
             &snaps,
@@ -1675,6 +1707,22 @@ pub async fn upsert_multi_group(
             .as_deref()
             .and_then(|id| nodes.iter().find(|n| n.id == id))
             .map(|n| n.name.clone());
+        if group.active_node_id != existing_prev {
+            let from_label = prev_name.as_deref().unwrap_or("未选");
+            let to_label = next_name.as_deref().unwrap_or("未选");
+            let reason = reconcile_decision
+                .as_ref()
+                .map(|d| d.reason.as_str())
+                .unwrap_or("保存分组后按组策略重选");
+            state.log_app_event(
+                "info",
+                "节点切换",
+                &format!(
+                    "分组「{}」更新配置后切换节点：{} -> {}（原因：{}）",
+                    group.name, from_label, to_label, reason
+                ),
+            );
+        }
         db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
         (existing_group, existing_prev, prev_name, next_name)
     };
@@ -1875,7 +1923,7 @@ pub async fn update_multi_group_members(
             Some(&health_pool),
             now,
         );
-        let _ = reconcile_group_best_node_in_memory_with_runtime(
+        let reconcile_decision = reconcile_group_best_node_in_memory_with_runtime(
             &mut group,
             &nodes,
             &snaps,
@@ -1888,6 +1936,22 @@ pub async fn update_multi_group_members(
             .as_deref()
             .and_then(|id| nodes.iter().find(|n| n.id == id))
             .map(|n| n.name.clone());
+        if group.active_node_id != prev_active {
+            let from_label = prev_name.as_deref().unwrap_or("未选");
+            let to_label = next_name.as_deref().unwrap_or("未选");
+            let reason = reconcile_decision
+                .as_ref()
+                .map(|d| d.reason.as_str())
+                .unwrap_or("调整分组成员后按组策略重选");
+            state.log_app_event(
+                "info",
+                "节点切换",
+                &format!(
+                    "分组「{}」更新成员后切换节点：{} -> {}（原因：{}）",
+                    group.name, from_label, to_label, reason
+                ),
+            );
+        }
         db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
         (group, prev_group, prev_active, prev_name, next_name)
     };

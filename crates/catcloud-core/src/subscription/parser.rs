@@ -238,9 +238,15 @@ fn extract_flag_region_code(name: &str) -> Option<String> {
 
 /// Infer a two-letter ISO region code from a node display name (defaults to `"UNK"`).
 pub fn detect_region_code(name: &str) -> String {
-    // 1. Universal Unicode Regional Indicator flag emoji pair decoder (highest priority, covers 240+ flags)
-    if let Some(code) = extract_flag_region_code(name) {
-        return code;
+    let flag_code = extract_flag_region_code(name);
+    // 1. Universal Unicode Regional Indicator flag emoji pair decoder (highest priority for non-CN flags).
+    // When a provider prefixes HK/TW/MO or other specific region nodes with `🇨🇳`
+    // (e.g. `🇨🇳 台湾 01`, `🇨🇳 香港 02`, `🇨🇳 澳门 01`), inspect explicit place names and
+    // HK/TW/MO tokens first before falling back to `"CN"`.
+    if let Some(ref code) = flag_code {
+        if code != "CN" {
+            return code.clone();
+        }
     }
 
     let upper = name.to_ascii_uppercase();
@@ -248,8 +254,14 @@ pub fn detect_region_code(name: &str) -> String {
     // 2. Chinese and full English place names (low false-positive rate; more specific names placed first)
     const PHRASE_RULES: &[(&[&str], &str)] = &[
         // East & Southeast Asia
-        (&["台湾", "台灣", "台北", "臺北", "新北", "彰化", "高雄", "TAIWAN", "TAIPEI"], "TW"),
-        (&["香港", "HONG KONG", "HONGKONG"], "HK"),
+        (
+            &[
+                "台湾", "台灣", "台北", "臺北", "新北", "台中", "臺中", "台南", "臺南", "新竹",
+                "桃园", "桃園", "彰化", "高雄", "TAIWAN", "TAIPEI",
+            ],
+            "TW",
+        ),
+        (&["香港", "九龙", "九龍", "HONG KONG", "HONGKONG"], "HK"),
         (&["澳门", "澳門", "MACAU", "MACAO"], "MO"),
         (&["日本", "东京", "東京", "大阪", "埼玉", "名古屋", "JAPAN", "TOKYO", "OSAKA"], "JP"),
         (&["新加坡", "狮城", "獅城", "SINGAPORE"], "SG"),
@@ -401,6 +413,25 @@ pub fn detect_region_code(name: &str) -> String {
                 return code.to_string();
             }
         }
+    }
+
+    // 2b. When the `🇨🇳` flag emoji is present, check explicit HK/TW/MO standalone tokens
+    // before falling back to `"CN"`, without running generic 2-letter country codes like
+    // `IT`/`IN`/`AT`/`TR` that could appear as protocol/tag suffixes on mainland nodes.
+    if flag_code.as_deref() == Some("CN") {
+        const CN_SUBREGION_TOKENS: &[(&str, &str)] = &[
+            ("TW", "TW"),
+            ("TWN", "TW"),
+            ("HK", "HK"),
+            ("HKG", "HK"),
+            ("MO", "MO"),
+        ];
+        for &(token, code) in CN_SUBREGION_TOKENS {
+            if contains_ascii_token(&upper, token) {
+                return code.to_string();
+            }
+        }
+        return "CN".to_string();
     }
 
     // 3. Standalone ASCII region tokens with non-alphabetic boundaries
@@ -4824,5 +4855,26 @@ mod tests {
             node_dedup_fingerprint(&trojan_implicit_tcp),
             node_dedup_fingerprint(&trojan_diff_pw)
         );
+    }
+
+    #[test]
+    fn detect_region_code_respects_tw_hk_mo_subregions_after_cn_flag() {
+        assert_eq!(detect_region_code("🇨🇳 台湾 [A] | 0.5x"), "TW");
+        assert_eq!(detect_region_code("🇨🇳 台湾 [IEPL] | 5x"), "TW");
+        assert_eq!(detect_region_code("🇨🇳 台湾 04 [Home] | 2x [A]"), "TW");
+        assert_eq!(detect_region_code("🇨🇳 台中 01"), "TW");
+        assert_eq!(detect_region_code("🇨🇳 TW03 | HiNet"), "TW");
+        assert_eq!(detect_region_code("🇨🇳 香港 01 [BGP]"), "HK");
+        assert_eq!(detect_region_code("🇨🇳 HK-02"), "HK");
+        assert_eq!(detect_region_code("🇨🇳 澳门 01"), "MO");
+        assert_eq!(detect_region_code("🇨🇳 MO01"), "MO");
+        // True mainland nodes prefixed with 🇨🇳 must remain CN and not match 2-letter tags like [AT]/[IT]/[TR].
+        assert_eq!(detect_region_code("🇨🇳 上海回国 01"), "CN");
+        assert_eq!(detect_region_code("🇨🇳 广州 BGP [AT]"), "CN");
+        assert_eq!(detect_region_code("🇨🇳 深圳专线 [IT]"), "CN");
+        // Non-CN flags keep immediate priority.
+        assert_eq!(detect_region_code("🇹🇼 台湾 03 | HiNet家宽"), "TW");
+        assert_eq!(detect_region_code("🇯🇵 东京 01"), "JP");
+        assert_eq!(detect_region_code("🇬🇧 伦敦 01"), "UK");
     }
 }

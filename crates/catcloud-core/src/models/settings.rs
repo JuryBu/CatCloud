@@ -780,29 +780,7 @@ impl Default for CoreRuntimeConfig {
     }
 }
 
-/// Scope controlling which outbound non-443 TCP connections are intercepted by the
-/// standalone global domestic :443 pre-acceleration engine.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum GlobalPreAccelScope {
-    /// Intercept only third-party proxy cores and configured transfer tools
-    /// (`global_target_processes`), leaving unrelated applications untouched.
-    #[default]
-    ProxyAppsOnly,
-    /// Intercept all public non-443/non-53 TCP connections on physical interfaces
-    /// (always excluding core OS services, CatCloud itself, and the standalone 443 tunnel).
-    #[serde(rename = "all_non_443_tcp", alias = "all_non443_tcp")]
-    AllNon443Tcp,
-}
-
-impl GlobalPreAccelScope {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ProxyAppsOnly => "proxy_apps_only",
-            Self::AllNon443Tcp => "all_non_443_tcp",
-        }
-    }
-}
+pub use catcloud_windivert::GlobalPreAccelScope;
 
 fn default_global_target_processes() -> Vec<String> {
     DEFAULT_GLOBAL_PREACCEL_PROCESSES

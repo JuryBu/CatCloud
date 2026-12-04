@@ -774,6 +774,7 @@ pub(super) fn probe_cli_tun_service_snapshot(
                 mihomo_version: None,
                 mihomo_sha256: None,
                 running_core_pid: None,
+                supports_global_preaccel: false,
                 detail: None,
             };
         }

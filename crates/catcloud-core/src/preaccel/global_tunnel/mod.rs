@@ -42,11 +42,12 @@ pub use nat_packet::{
 };
 #[cfg(test)]
 use nat_packet::MAX_PROCESS_STATS;
+#[cfg(test)]
 #[cfg_attr(
     any(not(target_os = "windows"), target_arch = "aarch64"),
     allow(unused_imports)
 )]
-pub(super) use nat_packet::{ExcludedPidTracker, forward_redirected_stream_with_fail_cache};
+pub(super) use nat_packet::ExcludedPidTracker;
 #[cfg(test)]
 #[cfg_attr(
     any(not(target_os = "windows"), target_arch = "aarch64"),
@@ -59,6 +60,7 @@ pub use manager::{
     STANDALONE_TUNNEL_GOMEMLIMIT, StandalonePreAccelTunnel, build_self_test_probe_urls,
     compile_standalone_preaccel_yaml, compile_standalone_preaccel_yaml_with_interface,
 };
+#[cfg(test)]
 #[cfg_attr(
     any(not(target_os = "windows"), target_arch = "aarch64"),
     allow(unused_imports)

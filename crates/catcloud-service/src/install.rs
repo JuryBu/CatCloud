@@ -373,6 +373,7 @@ fn run_install_inner(
     let root_sddl = service_root_dir_sddl(user_sid);
     let staging_dir = service_root.join("staging");
     let runtime_dir = service_root.join("runtime");
+    let windivert_dir = service_root.join("windivert");
     let auth_path = service_root.join("auth.json");
 
     // 0. BEFORE modifying any directory ACLs, check whether a pre-existing `auth.json` is
@@ -387,11 +388,12 @@ fn run_install_inner(
         None
     };
 
-    // 1. Harden 4-level directory hierarchy with CreateDirectoryW(&sa) + BA ownership + Protected DACLs.
+    // 1. Harden directory hierarchy with CreateDirectoryW(&sa) + BA ownership + Protected DACLs.
     ensure_protected_dir_elevated(parent_catcloud, &root_sddl)?;
     ensure_protected_dir_elevated(service_root, &root_sddl)?;
     ensure_protected_dir_elevated(&staging_dir, STAGING_DIR_SDDL)?;
     ensure_protected_dir_elevated(&runtime_dir, STAGING_DIR_SDDL)?;
+    ensure_protected_dir_elevated(&windivert_dir, STAGING_DIR_SDDL)?;
 
     // 2. Stop existing service if running and wait on process SYNCHRONIZE handle (<= 6s) so all
     //    previous binary/runtime handles are completely released before sweeping & placing files.
@@ -402,6 +404,7 @@ fn run_install_inner(
     //    pre-squatted malicious DLLs/EXEs or unknown subdirectories.
     clear_dir_contents_no_reparse(&staging_dir)?;
     clear_dir_contents_no_reparse(&runtime_dir)?;
+    sweep_windivert_dir_whitelist(&windivert_dir)?;
     sweep_service_root_whitelist(service_root)?;
     if preserved_auth_token.is_none() && auth_path.exists() {
         let _ = remove_entry_no_reparse(&auth_path);
@@ -492,7 +495,7 @@ fn sweep_service_root_whitelist(service_root: &Path) -> Result<(), String> {
         "state.json",
         "auth.json",
     ];
-    const ALLOWED_DIRS: &[&str] = &["staging", "runtime"];
+    const ALLOWED_DIRS: &[&str] = &["staging", "runtime", "windivert"];
 
     let entries = std::fs::read_dir(service_root)
         .map_err(|e| format!("read_dir({}) failed during whitelist sweep: {e}", service_root.display()))?;
@@ -506,6 +509,32 @@ fn sweep_service_root_whitelist(service_root: &Path) -> Result<(), String> {
         let keep = !is_reparse
             && ((is_dir && ALLOWED_DIRS.contains(&name_lower.as_str()))
                 || (!is_dir && ALLOWED_FILES.contains(&name_lower.as_str())));
+        if !keep {
+            remove_entry_no_reparse(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove any non-whitelisted files, subdirectories, or reparse points inside
+/// `<service_root>\windivert\`, allowing strictly `WinDivert64.dll` and `WinDivert64.sys`.
+pub(crate) fn sweep_windivert_dir_whitelist(windivert_dir: &Path) -> Result<(), String> {
+    const ALLOWED_WINDIVERT_FILES: &[&str] = &["windivert64.dll", "windivert64.sys"];
+
+    let _ = verify_existing_path_no_reparse(windivert_dir)?;
+    let entries = std::fs::read_dir(windivert_dir).map_err(|e| {
+        format!(
+            "read_dir({}) failed during windivert whitelist sweep: {e}",
+            windivert_dir.display()
+        )
+    })?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let Some((is_reparse, is_dir)) = probe_entry_no_reparse(&path)? else {
+            continue;
+        };
+        let keep = !is_reparse && !is_dir && ALLOWED_WINDIVERT_FILES.contains(&name_lower.as_str());
         if !keep {
             remove_entry_no_reparse(&path)?;
         }
@@ -553,8 +582,11 @@ fn run_sync_core_inner(
     state: &mut ServiceStateFile,
 ) -> Result<(String, String), String> {
     let staging_dir = service_root.join("staging");
+    let windivert_dir = service_root.join("windivert");
     ensure_protected_dir_elevated(&staging_dir, STAGING_DIR_SDDL)?;
+    ensure_protected_dir_elevated(&windivert_dir, STAGING_DIR_SDDL)?;
     clear_dir_contents_no_reparse(&staging_dir)?;
+    sweep_windivert_dir_whitelist(&windivert_dir)?;
 
     let stage_nonce = generate_random_hex(8)?;
     let staged_mihomo = staging_dir.join(format!("mihomo.{stage_nonce}.tmp"));
@@ -674,6 +706,9 @@ fn write_uninstall_nonce_result(nonce: &str, result: &HelperActionResult) -> Res
 
 fn run_uninstall_inner() -> Result<(), String> {
     stop_service_and_wait_unlock(Duration::from_secs(6))?;
+    // Best-effort stop of the WinDivert kernel driver service so `<service_root>\windivert\WinDivert64.sys`
+    // is unlocked before directory removal.
+    let _ = catcloud_windivert::stop_windivert_kernel_service();
     delete_scm_service_if_exists()?;
 
     let service_root = production_service_root();

@@ -468,7 +468,7 @@ function nodeBelongsToGroup(
   }
   if (
     compiledFilter.regionUpperSet &&
-    !compiledFilter.regionUpperSet.has(node.region_code.toUpperCase())
+    !compiledFilter.regionUpperSet.has(resolveNodeRegionCode(node))
   ) {
     return false;
   }

@@ -511,10 +511,38 @@ pub fn emergency_cleanup_on_exit_bounded(state: &AppState, max_budget: Duration)
 
 /// Return `true` when background/automatic lifecycle hooks are allowed to launch the standalone
 /// WinDivert engine without silently spawning an orphan `local_socks5` core on unprivileged Windows.
+#[cfg_attr(
+    all(target_os = "windows", not(target_arch = "aarch64")),
+    allow(dead_code)
+)]
 pub(crate) fn can_auto_start_standalone_windivert(cfg: &AppConfig) -> bool {
     let windows_elevated_or_non_win =
         !cfg!(target_os = "windows") || default_platform().capabilities().is_elevated;
     cfg.preaccel.wants_standalone_windivert() && windows_elevated_or_non_win
+}
+
+
+/// State-aware check allowing standalone WinDivert auto-start on non-ARM64 Windows when either
+/// the desktop process is elevated OR `CatCloudHelperService` explicitly supports hosting
+/// standalone WinDivert (`supports_global_preaccel == true`).
+pub(crate) fn can_auto_start_standalone_windivert_for_state(
+    state: &AppState,
+    cfg: &AppConfig,
+) -> bool {
+    if !cfg.preaccel.wants_standalone_windivert() {
+        return false;
+    }
+    #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+    {
+        default_platform().capabilities().is_elevated
+            || state.global_preaccel.helper_service_supports_global_preaccel()
+            || state.cached_tun_service_snapshot().can_host_global_preaccel()
+    }
+    #[cfg(not(all(target_os = "windows", not(target_arch = "aarch64"))))]
+    {
+        let _ = state;
+        can_auto_start_standalone_windivert(cfg)
+    }
 }
 
 
@@ -562,7 +590,7 @@ pub(in crate::commands) async fn coordinate_global_preaccel_on_tun_transition(
         {
             let _ = state.global_preaccel.stop().await;
         }
-    } else if !now_tun_active && can_auto_start_standalone_windivert(cfg) {
+    } else if !now_tun_active && can_auto_start_standalone_windivert_for_state(state, cfg) {
         let has_relays = load_enabled_preaccel_relays(state).is_ok_and(|relays| !relays.is_empty());
         if has_relays && !state.global_preaccel.status().running {
             match start_global_preaccel_engine(state, cfg).await {
@@ -596,6 +624,8 @@ pub(in crate::commands) async fn coordinate_global_preaccel_on_tun_transition(
             || state.global_preaccel.status().mode == "suspended_for_tun")
     {
         let _ = state.global_preaccel.stop().await;
+    } else if !now_tun_active && state.global_preaccel.status().mode == "suspended_for_tun" {
+        let _ = state.global_preaccel.clear_suspended_for_tun().await;
     }
 }
 
@@ -772,6 +802,8 @@ pub(in crate::commands) fn log_global_preaccel_verify_status(
     };
     let perm = if status.is_elevated {
         "管理员"
+    } else if status.service_supports_global_preaccel {
+        "后台提权服务托管"
     } else {
         "普通用户"
     };
@@ -971,7 +1003,10 @@ pub(in crate::commands) fn maybe_spawn_auto_windivert_download(app: &AppHandle, 
                         ),
                     );
 
-                    if default_platform().capabilities().is_elevated {
+                    let can_host_wd = default_platform().capabilities().is_elevated
+                        || st.global_preaccel.helper_service_supports_global_preaccel()
+                        || st.cached_tun_service_snapshot().can_host_global_preaccel();
+                    if can_host_wd {
                         // Acquire outer `config_transition_lock` before checking latest config/TUN
                         // and upgrading/starting WinDivert so TUN and WinDivert can never race open.
                         let _cfg_guard = st.config_transition_lock.lock().await;

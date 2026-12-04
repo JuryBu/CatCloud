@@ -72,6 +72,7 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
   let themeClockTimer: number | null = null;
   let trafficBackfillInFlight = false;
   let lastAutoTrafficBackfillAt = 0;
+  let lastFocusRuntimeRefreshAt = 0;
   let globalPreAccelDirtyWhileHidden = false;
 
   const probeBatcher = createProbeProgressBatcher(core);
@@ -185,7 +186,6 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
   async function backfillTrafficHistory(coreRunning: boolean): Promise<void> {
     if (!isTauriEnv() || !coreRunning || trafficBackfillInFlight) return;
     trafficBackfillInFlight = true;
-    lastAutoTrafficBackfillAt = Date.now();
     const startEpoch = core.getTrafficSessionEpoch();
     try {
       const history = await catcloudApi.getTrafficHistory();
@@ -200,6 +200,7 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
         lastAutoTrafficBackfillAt = 0;
         return;
       }
+      lastAutoTrafficBackfillAt = Date.now();
 
       const trafficBuffer = core.getTrafficBuffer();
       const merged = new Map<number, { up: number; down: number; ts: number }>();
@@ -300,25 +301,33 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
     if (!isTauriEnv()) {
       return;
     }
-    const running = core.getState().runtime.running;
-    if (running) {
-      const buf = core.getTrafficBuffer();
-      const lastTs = buf.length > 0 ? buf.tsAt(buf.length - 1) : 0;
-      if (buf.length === 0 || isTrafficTailStaleOnFocus(lastTs, Date.now())) {
-        triggerThrottledTrafficBackfill();
+    const now = Date.now();
+    if (now - lastFocusRuntimeRefreshAt < 3_000) {
+      if (core.getState().runtime.running) {
+        const buf = core.getTrafficBuffer();
+        const lastTs = buf.length > 0 ? buf.tsAt(buf.length - 1) : 0;
+        if (buf.length === 0 || isTrafficTailStaleOnFocus(lastTs, now)) {
+          triggerThrottledTrafficBackfill();
+        }
       }
       return;
     }
-    const now = Date.now();
-    if (!canTriggerAutoTrafficBackfill(lastAutoTrafficBackfillAt, now)) {
-      return;
-    }
-    lastAutoTrafficBackfillAt = now;
+    lastFocusRuntimeRefreshAt = now;
     void (async () => {
       const latestRuntime = await deps.refreshRuntime();
       if (!core.isBootStarted()) return;
-      if (latestRuntime?.running) {
-        void backfillTrafficHistory(true);
+      if (core.getState().windowMode === "main") {
+        void deps.refreshGlobalPreAccelStatus();
+      }
+      const isRunning = latestRuntime
+        ? latestRuntime.running
+        : core.getState().runtime.running;
+      if (isRunning) {
+        const buf = core.getTrafficBuffer();
+        const lastTs = buf.length > 0 ? buf.tsAt(buf.length - 1) : 0;
+        if (buf.length === 0 || isTrafficTailStaleOnFocus(lastTs, Date.now())) {
+          void backfillTrafficHistory(true);
+        }
       }
     })();
   }
@@ -574,10 +583,6 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
 
     const resolvedRuntime = runtimeRes.status === "fulfilled" ? runtimeRes.value : state.runtime;
 
-    if (inDesktop && resolvedRuntime.running) {
-      await backfillTrafficHistory(true);
-    }
-
     const resolvedGroups = groupsRes.status === "fulfilled" ? groupsRes.value : state.groups;
     const resolvedNodes = nodesRes.status === "fulfilled" ? nodesRes.value : state.nodes;
     const resolvedSubs = subsRes.status === "fulfilled" ? subsRes.value : state.subscriptions;
@@ -658,6 +663,13 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
             : prev.accountGuard,
       };
     });
+
+    // Backfill backend 10-minute traffic ring buffer AFTER writing `resolvedRuntime` into store
+    // state so `backfillTrafficHistory`'s `runtime.running` guard sees the authoritative running
+    // flag immediately when a tray-hidden window is rebuilt from scratch.
+    if (inDesktop && resolvedRuntime.running) {
+      void backfillTrafficHistory(true);
+    }
 
     // Resolve local wallpaper after hydrated config is written to state so the
     // path-consistency check in ensureLocalWallpaperLoaded matches immediately.

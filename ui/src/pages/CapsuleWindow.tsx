@@ -2342,7 +2342,7 @@ export function CapsuleWindow() {
                     ? "px-[3px] py-[1px] text-[8px]"
                     : "px-[3.5px] py-[1.5px] text-[8px]"
                 } ${
-                  runtime.system_proxy_enabled
+                  runtime.running && runtime.system_proxy_enabled
                     ? "border-[var(--green)]/45 bg-[var(--green-soft)] text-[var(--green)]"
                     : "border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--muted)]"
                 }`}
@@ -2361,7 +2361,7 @@ export function CapsuleWindow() {
                     ? "px-[3px] py-[1px] text-[8px]"
                     : "px-[3.5px] py-[1.5px] text-[8px]"
                 } ${
-                  runtime.tun_enabled
+                  runtime.running && runtime.tun_enabled
                     ? "border-[var(--accent)]/45 bg-[var(--accent-soft)] text-[var(--accent)]"
                     : runtime.tun_needs_elevation
                       ? "border-[var(--amber)]/65 bg-[var(--amber-soft)] text-[var(--amber)]"

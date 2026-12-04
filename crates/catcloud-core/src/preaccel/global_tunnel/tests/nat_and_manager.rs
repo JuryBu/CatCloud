@@ -1017,6 +1017,19 @@ async fn global_preaccel_runtime_meta_suspend_for_tun_stop_and_drop_lifecycle() 
         assert!(stopped.active_relays.is_empty());
         assert!(read_global_preaccel_runtime_meta(&data_dir).is_none());
 
+        // 2b. `clear_suspended_for_tun` clears suspended state and deletes on-disk runtime meta.
+        let _ = manager
+            .suspend_for_tun(vec!["Relay-SH-443".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(manager.status().mode, "suspended_for_tun");
+        assert!(read_global_preaccel_runtime_meta(&data_dir).is_some());
+        let cleared = manager.clear_suspended_for_tun().await;
+        assert!(!cleared.running);
+        assert_eq!(cleared.mode, "off");
+        assert!(cleared.active_relays.is_empty());
+        assert!(read_global_preaccel_runtime_meta(&data_dir).is_none());
+
         // 3. Re-suspend and drop manager -> Drop must clean up the runtime meta file.
         let _ = manager
             .suspend_for_tun(vec!["Relay-ALI-443".to_string()])

@@ -457,18 +457,51 @@ export function countVerifiedAiUnlocks(snap: ProbeSnapshot | undefined): number 
   return getNodeAiBadgeDisplays(snap).filter((b) => b.unlocked).length;
 }
 
+export function getGooglePurityState(
+  snap: ProbeSnapshot | undefined
+): { state: "clean" | "flaky" | "cn" | "unknown"; recentDirtyCount: number } {
+  if (!snap) return { state: "unknown", recentDirtyCount: 0 };
+  const recentDirtyCount =
+    typeof snap.recent_google_dirty_count === "number" &&
+    Number.isFinite(snap.recent_google_dirty_count) &&
+    snap.recent_google_dirty_count > 0
+      ? Math.floor(snap.recent_google_dirty_count)
+      : 0;
+  if (snap.google_clean === false) {
+    return { state: "cn", recentDirtyCount };
+  }
+  if (snap.google_clean === true) {
+    return {
+      state: recentDirtyCount > 0 ? "flaky" : "clean",
+      recentDirtyCount,
+    };
+  }
+  return { state: "unknown", recentDirtyCount };
+}
+
 export function formatGoogleRegionTooltip(
   snap: ProbeSnapshot | undefined,
   nodeRegionCode?: string
 ): string {
   if (!snap) return "谷歌地区：尚未测速";
+  const purity = getGooglePurityState(snap);
   const status =
-    snap.google_clean === true
-      ? "谷歌地区正常（未送中）"
-      : snap.google_clean === false
-        ? "谷歌送中 / 地区受限"
-        : "谷歌地区：尚未测速";
+    purity.state === "flaky"
+      ? `谷歌偶发送中（当前暂通，近 24 小时已检出 ${purity.recentDirtyCount} 次送中）`
+      : purity.state === "clean"
+        ? "谷歌地区正常（未送中）"
+        : purity.state === "cn"
+          ? "谷歌送中 / 地区受限"
+          : "谷歌地区：尚未测速";
   const lines = [status];
+  if (purity.recentDirtyCount > 0) {
+    const lastAt = snap.last_google_dirty_at?.trim();
+    lines.push(
+      lastAt
+        ? `近 24 小时送中案底：${purity.recentDirtyCount} 次（最近：${lastAt}），自动选优已将其排在 0 送中节点之后`
+        : `近 24 小时送中案底：${purity.recentDirtyCount} 次，自动选优已将其排在 0 送中节点之后`
+    );
+  }
   if (snap.cf_loc || snap.yt_gl) {
     lines.push(`实测地区：Cloudflare=${snap.cf_loc ?? "--"} · YouTube=${snap.yt_gl ?? "--"}`);
   }

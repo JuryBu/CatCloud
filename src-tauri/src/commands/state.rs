@@ -1102,8 +1102,13 @@ impl AppState {
         self.pending_nav.lock().ok().and_then(|mut guard| guard.take())
     }
 
-    /// Store a freshly probed `TunServiceSnapshot` into the 2s TTL cache.
+    /// Store a freshly probed `TunServiceSnapshot` into the 2s TTL cache and mirror its
+    /// standalone WinDivert hosting capability into `GlobalPreAccelManager` atomics (zero-I/O).
     pub fn store_tun_service_snapshot(&self, snap: TunServiceSnapshot) {
+        let supports_gp = snap.can_host_global_preaccel();
+        let upgrade_req = snap.can_operate_tun() && !snap.supports_global_preaccel;
+        self.global_preaccel
+            .set_helper_service_capabilities(supports_gp, upgrade_req);
         if let Ok(mut guard) = self.tun_service_snapshot_cache.lock() {
             *guard = Some((snap, Instant::now()));
         }
@@ -1184,6 +1189,7 @@ impl AppState {
                 mihomo_version: None,
                 mihomo_sha256: None,
                 running_core_pid: None,
+                supports_global_preaccel: false,
                 detail: Some(format!("probe task join error: {e}")),
             })
         };
@@ -1692,6 +1698,8 @@ pub struct CoreRuntimeInfoDto {
     #[serde(default)]
     pub tun_service_version: Option<String>,
     #[serde(default)]
+    pub service_supports_global_preaccel: bool,
+    #[serde(default)]
     pub effective_tun_mtu: Option<u16>,
     #[serde(default)]
     pub preaccel_transport: Option<PreAccelTransportDiagnostics>,
@@ -1715,6 +1723,8 @@ pub struct TunServiceStatusDto {
     pub service_available: bool,
     #[serde(default)]
     pub can_operate_tun: bool,
+    #[serde(default)]
+    pub supports_global_preaccel: bool,
     pub service_version: Option<String>,
     pub mihomo_version: Option<String>,
     pub running_core_pid: Option<u32>,
@@ -1732,6 +1742,7 @@ impl From<&TunServiceSnapshot> for TunServiceStatusDto {
             status: snap.status.as_wire_str().to_string(),
             service_available: snap.service_available,
             can_operate_tun: snap.can_operate_tun(),
+            supports_global_preaccel: snap.supports_global_preaccel,
             service_version: snap.service_version.clone(),
             mihomo_version: snap.mihomo_version.clone(),
             running_core_pid: snap.running_core_pid,

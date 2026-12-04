@@ -190,10 +190,12 @@ function formatUptime(sec: number): string {
   return `${s} 秒`;
 }
 
-function getProbeGoogleState(snap: ProbeSnapshot | undefined): "clean" | "cn" | "unknown" {
+function getProbeGoogleState(snap: ProbeSnapshot | undefined): "clean" | "flaky" | "cn" | "unknown" {
   if (!snap) return "unknown";
-  if (snap.google_clean === true) return "clean";
   if (snap.google_clean === false) return "cn";
+  if (snap.google_clean === true) {
+    return (snap.recent_google_dirty_count ?? 0) > 0 ? "flaky" : "clean";
+  }
   return "unknown";
 }
 
@@ -1204,20 +1206,40 @@ export function HomePage() {
   const heroPreAccelDetailText = useActiveNodePreAccelPill
     ? activeNodePreAccelDisp.detailText
     : preaccelSummary.detailText;
-  const isProxyEnabled = preaccelSummary.proxyActive;
+  const isProxyEnabled = Boolean(
+    runtime.running && (runtime.system_proxy_enabled || runtime.tun_enabled)
+  );
   const isSysProxyOnlyMode =
     isProxyEnabled &&
     runtime.proxy_mode !== "direct" &&
     runtime.system_proxy_enabled &&
     !runtime.tun_enabled;
   const standaloneWinDivertEnabled = config.preaccel.standalone_windivert_enabled !== false;
+  const windivertPrivilegeReady = Boolean(
+    globalPreAccel.is_elevated ||
+      globalPreAccel.service_supports_global_preaccel ||
+      runtime.service_supports_global_preaccel
+  );
+  const preaccelNeedsServiceUpgrade = Boolean(
+    platformOs === "windows" &&
+      preaccelSummary.enabled &&
+      standaloneWinDivertEnabled &&
+      hasEnabledRelay &&
+      !preaccelSummary.suspendedForTun &&
+      !preaccelSummary.realWinDivertActive &&
+      !windivertPrivilegeReady &&
+      (globalPreAccel.service_upgrade_required ||
+        runtime.tun_service_status === "service_outdated")
+  );
   const preaccelNeedsElevation =
     preaccelSummary.enabled &&
     standaloneWinDivertEnabled &&
     hasEnabledRelay &&
     !preaccelSummary.suspendedForTun &&
     !preaccelSummary.realWinDivertActive &&
-    (preaccelSummary.installState === "need_elevation" ||
+    !windivertPrivilegeReady &&
+    (preaccelNeedsServiceUpgrade ||
+      preaccelSummary.installState === "need_elevation" ||
       (platformOs === "windows" &&
         globalPreAccel.windivert_available &&
         !globalPreAccel.is_elevated));
@@ -1270,7 +1292,9 @@ export function HomePage() {
           return dict.home.trafficOffPreaccelPreparing;
         }
         if (preaccelSummary.installState === "need_elevation") {
-          return dict.home.trafficOffPreaccelNeedAdmin;
+          return preaccelNeedsServiceUpgrade
+            ? `${dict.home.proxyOffPrefix} · ${dict.home.preaccelQuickUpgradeServiceBtn}`
+            : dict.home.trafficOffPreaccelNeedAdmin;
         }
         if (preaccelSummary.verifyState === "probing") {
           return dict.home.trafficOffPreaccelProbing;
@@ -1352,7 +1376,12 @@ export function HomePage() {
     if (elevatingPreAccel) return;
     setElevatingPreAccel(true);
     try {
-      await appActions.relaunchAsAdminForGlobalPreAccel();
+      if (preaccelNeedsServiceUpgrade || (platformOs === "windows" && runtime.tun_service_available)) {
+        await appActions.installTunServiceForTun(false);
+        await appActions.refreshGlobalPreAccelStatus();
+      } else {
+        await appActions.relaunchAsAdminForGlobalPreAccel();
+      }
     } finally {
       setElevatingPreAccel(false);
     }
@@ -2225,7 +2254,11 @@ export function HomePage() {
                       type="button"
                       disabled={elevatingPreAccel}
                       onClick={() => void handleRelaunchAdminPreAccel()}
-                      title={preaccelSummary.detailText}
+                      title={
+                        preaccelNeedsServiceUpgrade
+                          ? dict.home.preaccelQuickUpgradeServiceDesc
+                          : preaccelSummary.detailText
+                      }
                       className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--amber)]/65 bg-[var(--amber-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--amber)] transition-colors hover:border-[var(--amber)] disabled:opacity-65"
                     >
                       {elevatingPreAccel ? (
@@ -2233,7 +2266,11 @@ export function HomePage() {
                       ) : (
                         <ShieldCheck className="h-3 w-3 shrink-0" />
                       )}
-                      <span>{dict.home.preaccelQuickNeedAdminBtn}</span>
+                      <span>
+                        {preaccelNeedsServiceUpgrade
+                          ? dict.home.preaccelQuickUpgradeServiceBtn
+                          : dict.home.preaccelQuickNeedAdminBtn}
+                      </span>
                     </button>
                   )}
 
@@ -2520,6 +2557,16 @@ export function HomePage() {
                               谷歌正常
                             </span>
                           )}
+                          {activeGoogleState === "flaky" && (
+                            <span
+                              title={formatGoogleRegionTooltip(activeNodeProbe, displayRegionCode)}
+                              className="rounded-full bg-[var(--amber-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--amber)]"
+                            >
+                              {formatI18nTemplate(dict.home.googleFlakyBadge, {
+                                count: activeNodeProbe?.recent_google_dirty_count ?? 1,
+                              })}
+                            </span>
+                          )}
                           {activeGoogleState === "cn" && (
                             <span
                               title={formatGoogleRegionTooltip(activeNodeProbe, displayRegionCode)}
@@ -2751,6 +2798,16 @@ export function HomePage() {
                               className="shrink-0 whitespace-nowrap rounded-full bg-[var(--green-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--green)]"
                             >
                               谷歌正常
+                            </span>
+                          )}
+                          {activeGoogleState === "flaky" && (
+                            <span
+                              title={formatGoogleRegionTooltip(activeNodeProbe, displayRegionCode)}
+                              className="shrink-0 whitespace-nowrap rounded-full bg-[var(--amber-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--amber)]"
+                            >
+                              {formatI18nTemplate(dict.home.googleFlakyBadge, {
+                                count: activeNodeProbe?.recent_google_dirty_count ?? 1,
+                              })}
                             </span>
                           )}
                           {activeGoogleState === "cn" && (
@@ -3070,6 +3127,7 @@ export function HomePage() {
                                 hasRegionTag ||
                                 Boolean(nodePreAccelDisp?.shortTag) ||
                                 googleState === "clean" ||
+                                googleState === "flaky" ||
                                 googleState === "cn" ||
                                 Boolean(snap?.google_risk_mismatch) ||
                                 aiInfo.display.length > 0 ||
@@ -3158,6 +3216,16 @@ export function HomePage() {
                                       {googleState === "clean" && (
                                         <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--green-soft)] px-1.5 py-0.5 font-medium text-[var(--green)]">
                                           正常
+                                        </span>
+                                      )}
+                                      {googleState === "flaky" && (
+                                        <span
+                                          title={formatGoogleRegionTooltip(snap, nodeRegionCode)}
+                                          className="shrink-0 whitespace-nowrap rounded-full bg-[var(--amber-soft)] px-1.5 py-0.5 font-medium text-[var(--amber)]"
+                                        >
+                                          {formatI18nTemplate(dict.home.googleFlakyShortBadge, {
+                                            count: snap?.recent_google_dirty_count ?? 1,
+                                          })}
                                         </span>
                                       )}
                                       {googleState === "cn" && (

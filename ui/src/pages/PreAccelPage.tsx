@@ -773,7 +773,12 @@ export function PreAccelPage() {
     if (elevatingGlobal) return;
     setElevatingGlobal(true);
     try {
-      await appActions.relaunchAsAdminForGlobalPreAccel();
+      if (needsServiceUpgrade || (isWindows && runtime.tun_service_available)) {
+        await appActions.installTunServiceForTun(false);
+        await appActions.refreshGlobalPreAccelStatus();
+      } else {
+        await appActions.relaunchAsAdminForGlobalPreAccel();
+      }
     } finally {
       setElevatingGlobal(false);
     }
@@ -1141,6 +1146,22 @@ export function PreAccelPage() {
     () => sortedRelays.filter((r) => r.enabled).map((r) => r.id),
     [sortedRelays]
   );
+  const windivertPrivilegeReady = Boolean(
+    globalPreAccel.is_elevated ||
+      globalPreAccel.service_supports_global_preaccel ||
+      runtime.service_supports_global_preaccel
+  );
+  const needsServiceUpgrade = Boolean(
+    isWindows &&
+      standaloneWinDivertEnabled &&
+      hasEnabledRelay &&
+      preaccelSummary.enabled &&
+      !preaccelSummary.suspendedForTun &&
+      !preaccelSummary.realWinDivertActive &&
+      !windivertPrivilegeReady &&
+      (globalPreAccel.service_upgrade_required ||
+        runtime.tun_service_status === "service_outdated")
+  );
   const needsWindowsElevation =
     isWindows &&
     standaloneWinDivertEnabled &&
@@ -1148,7 +1169,9 @@ export function PreAccelPage() {
     preaccelSummary.enabled &&
     !preaccelSummary.suspendedForTun &&
     !preaccelSummary.realWinDivertActive &&
-    (preaccelSummary.installState === "need_elevation" ||
+    !windivertPrivilegeReady &&
+    (needsServiceUpgrade ||
+      preaccelSummary.installState === "need_elevation" ||
       (globalPreAccel.windivert_available && !globalPreAccel.is_elevated));
   const isPreparingDriver =
     installingDriver ||
@@ -1326,6 +1349,9 @@ export function PreAccelPage() {
             isVerifiedVerify={isVerifiedVerify}
             isDegradedVerify={isDegradedVerify}
             needsWindowsElevation={needsWindowsElevation}
+            needsServiceUpgrade={needsServiceUpgrade}
+            upgradeServiceBtnLabel={dict.home.preaccelQuickUpgradeServiceBtn}
+            upgradeServiceDesc={dict.home.preaccelQuickUpgradeServiceDesc}
             elevatingGlobal={elevatingGlobal}
             installBusy={installBusy}
             showReprobeButton={showReprobeButton}

@@ -259,8 +259,11 @@ export const REGION_META: Record<string, RegionMeta> = {
 };
 
 const CHINESE_NAME_FALLBACKS: ReadonlyArray<readonly [string, string]> = [
-  ["台湾", "TW"], ["台灣", "TW"], ["台北", "TW"],
-  ["香港", "HK"], ["澳门", "MO"], ["澳門", "MO"],
+  ["台湾", "TW"], ["台灣", "TW"], ["台北", "TW"], ["臺北", "TW"], ["新北", "TW"],
+  ["台中", "TW"], ["臺中", "TW"], ["台南", "TW"], ["臺南", "TW"], ["新竹", "TW"],
+  ["桃园", "TW"], ["桃園", "TW"], ["彰化", "TW"], ["高雄", "TW"],
+  ["香港", "HK"], ["九龙", "HK"], ["九龍", "HK"],
+  ["澳门", "MO"], ["澳門", "MO"],
   ["日本", "JP"], ["东京", "JP"], ["大阪", "JP"],
   ["新加坡", "SG"], ["狮城", "SG"], ["韩国", "KR"], ["首尔", "KR"],
   ["美国", "US"], ["洛杉矶", "US"], ["圣何塞", "US"], ["西雅图", "US"], ["硅谷", "US"], ["纽约", "US"],
@@ -317,22 +320,48 @@ export function normalizeRegionCode(code: string | null | undefined): string {
   return clean;
 }
 
+const ENGLISH_SUBREGION_FALLBACKS: ReadonlyArray<readonly [string, string]> = [
+  ["TAIWAN", "TW"],
+  ["TAIPEI", "TW"],
+  ["HONG KONG", "HK"],
+  ["HONGKONG", "HK"],
+  ["MACAU", "MO"],
+  ["MACAO", "MO"],
+];
+
+function inferSpecificRegionFromName(name: string): string | null {
+  for (const [kw, code] of CHINESE_NAME_FALLBACKS) {
+    if (name.includes(kw)) return code;
+  }
+  const upper = name.toUpperCase();
+  for (const [kw, code] of ENGLISH_SUBREGION_FALLBACKS) {
+    if (upper.includes(kw)) return code;
+  }
+  if (/(?:^|[^A-Z])(?:TW|TWN)(?:$|[^A-Z])/.test(upper)) return "TW";
+  if (/(?:^|[^A-Z])(?:HK|HKG)(?:$|[^A-Z])/.test(upper)) return "HK";
+  if (/(?:^|[^A-Z])MO(?:$|[^A-Z])/.test(upper)) return "MO";
+  return null;
+}
+
 /**
- * Resolve a node's accurate 2-letter region code even if legacy SQLite stored "UNK".
+ * Resolve a node's accurate 2-letter region code even if legacy SQLite stored "UNK"
+ * or misclassified `🇨🇳 台湾` / `🇨🇳 香港` / `🇨🇳 澳门` as "CN".
  */
 export function resolveNodeRegionCode(node: {
   region_code?: string | null;
   name: string;
 }): string {
   const stored = normalizeRegionCode(node.region_code);
-  if (stored !== "UNK") return stored;
+  if (stored !== "UNK" && stored !== "CN") return stored;
 
   const flagCode = extractFlagRegionCode(node.name);
-  if (flagCode) return flagCode;
+  if (flagCode && flagCode !== "CN") return flagCode;
 
-  for (const [kw, code] of CHINESE_NAME_FALLBACKS) {
-    if (node.name.includes(kw)) return code;
-  }
+  const inferred = inferSpecificRegionFromName(node.name);
+  if (inferred) return inferred;
+
+  if (stored === "CN") return "CN";
+  if (flagCode) return flagCode;
 
   return "UNK";
 }

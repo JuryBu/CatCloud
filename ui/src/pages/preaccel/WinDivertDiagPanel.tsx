@@ -221,12 +221,18 @@ export function WinDivertDiagPanel({
                 </span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                    globalPreAccel.is_elevated
+                    globalPreAccel.is_elevated || globalPreAccel.service_supports_global_preaccel
                       ? "bg-[var(--green-soft)] text-[var(--green)]"
                       : "bg-[var(--amber-soft)] text-[var(--amber)]"
                   }`}
                 >
-                  {globalPreAccel.is_elevated ? "已获管理员权限" : "普通权限运行"}
+                  {globalPreAccel.is_elevated
+                    ? "已获管理员权限"
+                    : globalPreAccel.service_supports_global_preaccel
+                      ? "后台服务已托管"
+                      : globalPreAccel.service_upgrade_required
+                        ? "需升级后台服务"
+                        : "普通权限运行"}
                 </span>
               </div>
               <p className="mt-1 text-[11px] leading-relaxed text-[var(--muted)]">
@@ -263,7 +269,9 @@ export function WinDivertDiagPanel({
                 </span>
               </button>
 
-              {!globalPreAccel.is_elevated && standaloneWinDivertEnabled && (
+              {!globalPreAccel.is_elevated &&
+                !globalPreAccel.service_supports_global_preaccel &&
+                standaloneWinDivertEnabled && (
                 <button
                   type="button"
                   disabled={elevatingGlobal}
@@ -276,7 +284,15 @@ export function WinDivertDiagPanel({
                   ) : (
                     <ShieldCheck className="h-3.5 w-3.5" />
                   )}
-                  <span>{elevatingGlobal ? "正在重启…" : "以管理员重启生效"}</span>
+                  <span>
+                    {elevatingGlobal
+                      ? globalPreAccel.service_upgrade_required
+                        ? "正在升级…"
+                        : "正在重启…"
+                      : globalPreAccel.service_upgrade_required
+                        ? "升级后台服务（授权一次）"
+                        : "以管理员重启生效"}
+                  </span>
                 </button>
               )}
             </div>

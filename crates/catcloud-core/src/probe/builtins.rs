@@ -6,7 +6,7 @@ use crate::probe::registry::{
 use chrono::Utc;
 use regex::Regex;
 use reqwest::Method;
-use reqwest::header::{ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, LOCATION};
+use reqwest::header::{ACCEPT_LANGUAGE, CONNECTION, CONTENT_TYPE, COOKIE, LOCATION};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -780,11 +780,79 @@ async fn fetch_youtube_gl(
     None
 }
 
+/// Build an isolated HTTP/1.1 zero-pool, no-redirect `reqwest::Client` so each `www.google.com/`
+/// probe pass establishes a fresh TCP+TLS short connection instead of reusing an HTTP/2 multiplexed
+/// stream that can hide intermittent CN/HK redirects on shared exits.
+pub fn build_google_home_http1_short_conn_client(
+    proxy_url: Option<&str>,
+    timeout: Duration,
+) -> CatResult<reqwest::Client> {
+    crate::init_crypto_provider();
+    let effective_timeout = timeout.max(Duration::from_millis(500));
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(effective_timeout)
+        .connect_timeout(effective_timeout.min(Duration::from_secs(10)));
+
+    if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.proxy(reqwest::Proxy::all(raw_proxy)?);
+    }
+
+    Ok(builder.build()?)
+}
+
+enum GoogleHomeProbeOutcome {
+    Skipped,
+    AllPassesClean {
+        last_status: Option<u16>,
+    },
+    ConfirmedRestricted {
+        status: Option<u16>,
+        redirect_location: Option<String>,
+    },
+    ServerError {
+        status: u16,
+    },
+    IncompletePasses,
+}
+
+#[cfg(test)]
 async fn collect_google_clean_signals(
     client: &reqwest::Client,
     endpoints: &GoogleCnEndpoints,
     timeout: Duration,
 ) -> (GoogleCleanSignals, Option<f64>) {
+    let default_passes = if endpoints
+        .google_home_url
+        .as_deref()
+        .is_some_and(is_loopback_url)
+    {
+        1
+    } else {
+        2
+    };
+    let (signals, ms, _incomplete) = collect_google_clean_signals_with_home_passes(
+        client,
+        None,
+        endpoints,
+        timeout,
+        default_passes,
+    )
+    .await;
+    (signals, ms)
+}
+
+async fn collect_google_clean_signals_with_home_passes(
+    client: &reqwest::Client,
+    home_http1_client: Option<&reqwest::Client>,
+    endpoints: &GoogleCnEndpoints,
+    timeout: Duration,
+    home_passes: usize,
+) -> (GoogleCleanSignals, Option<f64>, bool) {
+    let required_passes = home_passes.max(1);
     let google_fut = async {
         let started = Instant::now();
         match client.get(&endpoints.google_url).timeout(timeout).send().await {
@@ -813,58 +881,128 @@ async fn collect_google_clean_signals(
 
     let google_home_fut = async {
         let Some(ref initial_url) = endpoints.google_home_url else {
-            return (None, None);
+            return GoogleHomeProbeOutcome::Skipped;
         };
         let initial_is_loopback = is_loopback_url(initial_url);
+
+        // Strict mode (`required_passes >= 3`) expands total home probe budget to 10s with a 3.5s
+        // per-pass budget. For loopback unit tests with smaller explicit timeout (< 5s), honor the
+        // caller's short timeout so timeout tests complete quickly.
+        let total_budget = if required_passes >= 3 {
+            if initial_is_loopback && timeout < Duration::from_secs(5) {
+                timeout
+            } else {
+                timeout.max(Duration::from_secs(10))
+            }
+        } else {
+            timeout
+        };
+        let per_pass_budget = if required_passes >= 3 {
+            Duration::from_millis(3500).min(total_budget)
+        } else if required_passes == 2 {
+            (total_budget / 2)
+                .max(Duration::from_millis(1500))
+                .min(total_budget)
+        } else {
+            total_budget
+        };
+
+        // For multi-pass checks, prefer a caller-provided proxied HTTP/1.1 zero-pool client; for
+        // local loopback targets without an explicit client, build a no-proxy HTTP/1.1 zero-pool
+        // client directly. Never bypass an external proxy with an unproxied client.
+        let owned_loopback_h1 = if home_http1_client.is_none()
+            && required_passes > 1
+            && initial_is_loopback
+        {
+            build_google_home_http1_short_conn_client(None, per_pass_budget).ok()
+        } else {
+            None
+        };
+        let using_http1_short_conn = home_http1_client.is_some() || owned_loopback_h1.is_some();
+        let active_client = home_http1_client
+            .or(owned_loopback_h1.as_ref())
+            .unwrap_or(client);
+
         let started = Instant::now();
         let mut last_status: Option<u16> = None;
 
-        // Run up to 2 independent passes against `www.google.com/` (1 pass on loopback mock
-        // tests; 2 passes on real production Google endpoints) because shared borderline-dirty
-        // residential exits (e.g. TW HiNet IPs partially flagged by Google GeoIP) intermittently
-        // return 200 on one request and `302 -> google.com.hk?pref=hkredirect` on the next.
-        let passes = if initial_is_loopback { 1 } else { 2 };
-        for pass in 0..passes {
-            if pass > 0 && timeout.saturating_sub(started.elapsed()) < Duration::from_millis(600) {
-                break;
+        for _pass in 0..required_passes {
+            let total_remaining = total_budget.saturating_sub(started.elapsed());
+            if total_remaining < Duration::from_millis(250) {
+                return GoogleHomeProbeOutcome::IncompletePasses;
             }
+            let pass_started = Instant::now();
+            let pass_budget = per_pass_budget.min(total_remaining);
             let mut current_url = initial_url.clone();
-            // Walk up to 3 manual hops under the shared timeout budget so intermediate
-            // 302s cannot hide a `google.com.hk` / `pref=hkredirect` / `/sorry/` redirect.
+            let mut pass_completed = false;
+
+            // Walk up to 3 manual hops under the pass budget so intermediate 302s cannot hide
+            // a `google.com.hk` / `pref=hkredirect` / `/sorry/` redirect.
             for hop in 0..=3 {
-                let remaining = timeout.saturating_sub(started.elapsed());
-                if remaining < Duration::from_millis(250) {
-                    return (last_status, None);
+                let remaining = pass_budget
+                    .saturating_sub(pass_started.elapsed())
+                    .min(total_budget.saturating_sub(started.elapsed()));
+                if remaining < Duration::from_millis(200) {
+                    return GoogleHomeProbeOutcome::IncompletePasses;
                 }
-                let Ok(resp) = client
+                let mut req = active_client
                     .get(&current_url)
                     .header(reqwest::header::USER_AGENT, PROBE_BROWSER_UA)
                     .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
                     .header(COOKIE, "SOCS=CAI")
-                    .timeout(remaining)
-                    .send()
-                    .await
-                else {
-                    break;
+                    .timeout(remaining);
+                if using_http1_short_conn {
+                    req = req.header(CONNECTION, "close");
+                }
+                let Ok(resp) = req.send().await else {
+                    return GoogleHomeProbeOutcome::IncompletePasses;
                 };
+
                 let status = resp.status().as_u16();
-                last_status = Some(status);
                 let loc_header = resp
                     .headers()
                     .get(LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .map(ToString::to_string);
                 let final_url = resp.url().to_string();
-                let _ = drain_capped_body(resp, 16 * 1024).await;
 
                 if let Some(ref loc) = loc_header {
                     if is_google_sorry_or_cn_location(loc) {
-                        return (Some(status), Some(loc.clone()));
+                        return GoogleHomeProbeOutcome::ConfirmedRestricted {
+                            status: Some(status),
+                            redirect_location: Some(loc.clone()),
+                        };
                     }
                 }
                 if is_google_sorry_or_cn_location(&final_url) {
-                    return (Some(status), Some(final_url));
+                    return GoogleHomeProbeOutcome::ConfirmedRestricted {
+                        status: Some(status),
+                        redirect_location: Some(final_url),
+                    };
                 }
+                if matches!(status, 403 | 429 | 451) {
+                    return GoogleHomeProbeOutcome::ConfirmedRestricted {
+                        status: Some(status),
+                        redirect_location: loc_header,
+                    };
+                }
+                if status >= 500 {
+                    return GoogleHomeProbeOutcome::ServerError { status };
+                }
+
+                let drain_remaining = pass_budget
+                    .saturating_sub(pass_started.elapsed())
+                    .min(total_budget.saturating_sub(started.elapsed()));
+                if drain_remaining > Duration::from_millis(50) {
+                    let _ = tokio::time::timeout(
+                        drain_remaining,
+                        drain_capped_body(resp, 16 * 1024),
+                    )
+                    .await;
+                }
+
+                last_status = Some(status);
+
                 if matches!(status, 301 | 302 | 303 | 307 | 308) && hop < 3 {
                     if let Some(ref loc) = loc_header {
                         let joined = Url::parse(&current_url)
@@ -880,10 +1018,16 @@ async fn collect_google_clean_signals(
                         }
                     }
                 }
+                pass_completed = true;
                 break;
             }
+
+            if !pass_completed {
+                return GoogleHomeProbeOutcome::IncompletePasses;
+            }
         }
-        (last_status, None)
+
+        GoogleHomeProbeOutcome::AllPassesClean { last_status }
     };
 
     let yt_fut = async {
@@ -937,11 +1081,22 @@ async fn collect_google_clean_signals(
 
     let (
         (google_204_status, google_204_redirect, google_ms),
-        (google_home_status, google_home_redirect),
+        google_home_outcome,
         yt_gl,
         (ai_status, ai_redirect, ai_body),
         cf_loc,
     ) = tokio::join!(google_fut, google_home_fut, yt_fut, ai_fut, cf_fut);
+
+    let (google_home_status, google_home_redirect, home_incomplete) = match google_home_outcome {
+        GoogleHomeProbeOutcome::Skipped => (None, None, false),
+        GoogleHomeProbeOutcome::AllPassesClean { last_status } => (last_status, None, false),
+        GoogleHomeProbeOutcome::ConfirmedRestricted {
+            status,
+            redirect_location,
+        } => (status, redirect_location, false),
+        GoogleHomeProbeOutcome::ServerError { status } => (Some(status), None, false),
+        GoogleHomeProbeOutcome::IncompletePasses => (None, None, true),
+    };
 
     let google_redirect_location = if google_204_redirect
         .as_deref()
@@ -958,7 +1113,7 @@ async fn collect_google_clean_signals(
     };
 
     let google_status = match (google_204_status, google_home_status) {
-        (_, Some(s)) if matches!(s, 403 | 429 | 451) => Some(s),
+        (_, Some(s)) if matches!(s, 403 | 429 | 451) || s >= 500 => Some(s),
         (Some(s), _) => Some(s),
         (None, home) => home,
     };
@@ -973,7 +1128,7 @@ async fn collect_google_clean_signals(
         cf_loc,
     };
 
-    (signals, google_ms)
+    (signals, google_ms, home_incomplete)
 }
 
 /// Lightweight live Google cleanliness probe for exit-IP diagnostics.
@@ -984,8 +1139,20 @@ pub async fn probe_live_google_cleanliness(
 ) -> GoogleCleanAssessment {
     let effective_timeout = timeout.max(Duration::from_millis(500));
     let endpoints = GoogleCnEndpoints::default();
-    let (signals, _) = collect_google_clean_signals(client, &endpoints, effective_timeout).await;
-    evaluate_google_cleanliness(&signals)
+    let (signals, _, home_incomplete) = collect_google_clean_signals_with_home_passes(
+        client,
+        None,
+        &endpoints,
+        effective_timeout,
+        2,
+    )
+    .await;
+    let mut assessment = evaluate_google_cleanliness(&signals);
+    if home_incomplete && assessment.google_clean {
+        assessment.google_clean = false;
+        assessment.reasons.push("no_google_ground_truth".to_string());
+    }
+    assessment
 }
 
 /// Execute an L1 Google region cleanliness probe across injectable Google, Google Home,
@@ -1002,10 +1169,66 @@ pub async fn run_google_cn_probe(
         Some(ep) => ep.clone(),
         None => GoogleCnEndpoints::from_probe_definition(def),
     };
+    let default_passes = if owned_ep
+        .google_home_url
+        .as_deref()
+        .is_some_and(is_loopback_url)
+    {
+        1
+    } else {
+        2
+    };
+    run_google_cn_probe_with_home_passes(
+        client,
+        None,
+        node_id,
+        def,
+        Some(&owned_ep),
+        default_passes,
+    )
+    .await
+}
+
+/// Execute an L1 Google region cleanliness probe with explicit `home_passes` independent
+/// short-connection passes against `www.google.com/` (and optional dedicated HTTP/1.1 zero-pool
+/// `home_http1_client`).
+///
+/// Strict anti-false-green semantics:
+/// - Any single pass catching a CN/HK redirect, `/sorry/` gate, or 403/429/451 restriction
+///   immediately short-circuits to `google_clean = Some(false)`.
+/// - All `home_passes` passes MUST complete without timeout/disconnect to emit `google_clean = Some(true)`.
+/// - If any pass times out or disconnects before completing all `home_passes` and no other endpoint
+///   confirmed a denial, the probe downgrades to `no_google_ground_truth` (`google_clean = Some(false)`
+///   with `Inconclusive` classification) instead of emitting a false-green pass.
+pub async fn run_google_cn_probe_with_home_passes(
+    client: &reqwest::Client,
+    home_http1_client: Option<&reqwest::Client>,
+    node_id: &str,
+    def: &ProbeDefinition,
+    endpoints: Option<&GoogleCnEndpoints>,
+    home_passes: usize,
+) -> ProbeResultRecord {
+    let owned_ep = match endpoints {
+        Some(ep) => ep.clone(),
+        None => GoogleCnEndpoints::from_probe_definition(def),
+    };
     let timeout = Duration::from_millis(def.timeout_ms.max(500));
 
-    let (signals, google_ms) = collect_google_clean_signals(client, &owned_ep, timeout).await;
-    let assessment = evaluate_google_cleanliness(&signals);
+    let (signals, google_ms, home_incomplete) = collect_google_clean_signals_with_home_passes(
+        client,
+        home_http1_client,
+        &owned_ep,
+        timeout,
+        home_passes,
+    )
+    .await;
+    let mut assessment = evaluate_google_cleanliness(&signals);
+    if home_incomplete && assessment.google_clean {
+        assessment.google_clean = false;
+        assessment
+            .reasons
+            .push("no_google_ground_truth".to_string());
+    }
 
     let mut unlocked_map = HashMap::new();
     unlocked_map.insert("google_clean".to_string(), assessment.google_clean);
@@ -4785,6 +5008,153 @@ mod tests {
                 .any(|r| r.starts_with("google_redirect_to_hk_or_cn:")),
             "expected google_redirect_to_hk_or_cn, got {:?}",
             assessed.reasons
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_three_pass_google_home_probe_catches_third_pass_hkredirect_and_rejects_partial_timeout() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Case 1: 3 independent HTTP/1.1 short-connection passes where pass 1 & 2 return 200 OK
+        // and pass 3 returns `302 -> google.com.hk?pref=hkredirect` MUST catch red!
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.expect("bind mock 1");
+        let addr1 = listener1.local_addr().expect("addr 1");
+        let home_hits = Arc::new(AtomicUsize::new(0));
+        let home_hits_srv = Arc::clone(&home_hits);
+        let srv1 = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener1.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = if path == "/generate_204" {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    let hit = home_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    if hit < 3 {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    } else {
+                        "HTTP/1.1 302 Found\r\nLocation: https://www.google.com.hk/url?sa=p&pref=hkredirect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .expect("client");
+        let def1 = ProbeDefinition {
+            id: "builtin_google_cn".to_string(),
+            name: "Google Cleanliness".to_string(),
+            kind: crate::models::ProbeKind::GoogleCn,
+            target_url: format!("http://127.0.0.1:{}/generate_204", addr1.port()),
+            timeout_ms: 6000,
+            ..Default::default()
+        };
+        let ep1 = GoogleCnEndpoints {
+            google_url: format!("http://127.0.0.1:{}/generate_204", addr1.port()),
+            google_home_url: Some(format!("http://127.0.0.1:{}/home", addr1.port())),
+            youtube_url: None,
+            ai_studio_url: None,
+            cf_trace_url: None,
+        };
+        let rec1 = run_google_cn_probe_with_home_passes(&client, None, "n-3pass-hk", &def1, Some(&ep1), 3).await;
+        srv1.abort();
+
+        assert_eq!(home_hits.load(Ordering::SeqCst), 3, "must execute all 3 independent passes");
+        assert_eq!(rec1.google_clean, Some(false), "3rd-pass hkredirect must be caught as dirty");
+        assert!(!rec1.ok);
+        let detail1 = rec1.detail.as_deref().unwrap_or("");
+        assert!(
+            detail1.contains("google_redirect_to_hk_or_cn"),
+            "expected google_redirect_to_hk_or_cn in detail, got {detail1}"
+        );
+
+        // Case 2: 3-pass probe where pass 1 returns 200 OK (and /generate_204 returns 204),
+        // but pass 2 stalls until timeout -> MUST NOT emit false-green; must downgrade to
+        // `no_google_ground_truth`!
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind mock 2");
+        let addr2 = listener2.local_addr().expect("addr 2");
+        let home_hits2 = Arc::new(AtomicUsize::new(0));
+        let home_hits2_srv = Arc::clone(&home_hits2);
+        let srv2 = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener2.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/generate_204" {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    let hit = home_hits2_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    if hit == 1 {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                        let _ = sock.shutdown().await;
+                    } else {
+                        // Stall pass 2 beyond the short test timeout without responding.
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            drop(sock);
+                        });
+                    }
+                }
+            }
+        });
+
+        let def2 = ProbeDefinition {
+            id: "builtin_google_cn".to_string(),
+            name: "Google Cleanliness".to_string(),
+            kind: crate::models::ProbeKind::GoogleCn,
+            target_url: format!("http://127.0.0.1:{}/generate_204", addr2.port()),
+            timeout_ms: 1200,
+            ..Default::default()
+        };
+        let ep2 = GoogleCnEndpoints {
+            google_url: format!("http://127.0.0.1:{}/generate_204", addr2.port()),
+            google_home_url: Some(format!("http://127.0.0.1:{}/home", addr2.port())),
+            youtube_url: None,
+            ai_studio_url: None,
+            cf_trace_url: None,
+        };
+        let rec2 = run_google_cn_probe_with_home_passes(&client, None, "n-3pass-timeout", &def2, Some(&ep2), 3).await;
+        srv2.abort();
+
+        assert_eq!(rec2.google_clean, Some(false), "incomplete 3-pass probe must NEVER emit false green");
+        assert!(!rec2.ok);
+        let detail2 = rec2.detail.as_deref().unwrap_or("");
+        assert!(
+            detail2.contains("no_google_ground_truth"),
+            "incomplete 3-pass timeout must downgrade to no_google_ground_truth, got {detail2}"
         );
     }
 }

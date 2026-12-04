@@ -52,6 +52,16 @@ pub const HELPER_RPC_STDERR_TIMEOUT: Duration = Duration::from_millis(500);
 /// Default timeout for `PrepareHandoff` / `ClaimHandoff` RPCs.
 pub const HELPER_RPC_HANDOFF_TIMEOUT: Duration = Duration::from_millis(1_500);
 
+/// Timeout for `StartGlobalPreAccel` / `ReverifyGlobalPreAccel` RPCs (covers staged SHA-256 copy,
+/// driver init, and `<= 4.5s` bounded 204 dataplane self-test).
+pub const HELPER_RPC_GLOBAL_PREACCEL_START_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Bounded timeout for `StopGlobalPreAccel` RPC (`<= 900ms`).
+pub const HELPER_RPC_GLOBAL_PREACCEL_STOP_TIMEOUT: Duration = Duration::from_millis(900);
+
+/// Bounded timeout for `StatusGlobalPreAccel` and `SyncGlobalPreAccelRuntime` RPCs.
+pub const HELPER_RPC_GLOBAL_PREACCEL_STATUS_TIMEOUT: Duration = Duration::from_millis(600);
+
 /// Lifecycle and compatibility status of the Windows `CatCloudHelperService`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,6 +116,8 @@ pub struct TunServiceSnapshot {
     pub mihomo_version: Option<String>,
     pub mihomo_sha256: Option<String>,
     pub running_core_pid: Option<u32>,
+    #[serde(default)]
+    pub supports_global_preaccel: bool,
     pub detail: Option<String>,
 }
 
@@ -121,6 +133,7 @@ impl TunServiceSnapshot {
             mihomo_version: None,
             mihomo_sha256: None,
             running_core_pid: None,
+            supports_global_preaccel: false,
             detail: None,
         }
     }
@@ -128,6 +141,13 @@ impl TunServiceSnapshot {
     /// Returns `true` strictly when `status` is `TunServiceStatus::Running`.
     pub fn is_ready(&self) -> bool {
         self.status.is_ready()
+    }
+
+    /// Returns `true` strictly when the installed helper service is operational AND explicitly
+    /// advertised `supports_global_preaccel == true` (never sending new global pre-accel RPCs
+    /// to older helper services).
+    pub fn can_host_global_preaccel(&self) -> bool {
+        self.can_operate_tun() && self.supports_global_preaccel
     }
 
     /// Returns `true` when the helper service can safely operate TUN right now:
@@ -172,6 +192,44 @@ impl TunPrivilegeSource {
     }
 }
 
+/// Bounded per-process traffic stat entry mirrored from `catcloud-service`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceGlobalPreAccelProcessStat {
+    pub process_name: String,
+    pub pid: u32,
+    pub detected_by: String,
+    pub active_connections: u64,
+    pub total_connections: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub last_seen_ms: u64,
+}
+
+/// Bounded runtime snapshot of the helper-service-hosted standalone WinDivert engine.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceGlobalPreAccelSnapshot {
+    pub running: bool,
+    pub mode: String,
+    pub is_windivert_active: bool,
+    pub socks_port: Option<u16>,
+    pub active_connections: u64,
+    pub total_connections: u64,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+    pub accelerated_processes: Vec<String>,
+    pub process_stats: Vec<ServiceGlobalPreAccelProcessStat>,
+    pub verify_state: String,
+    pub verify_latency_ms: Option<u64>,
+    pub verify_message: Option<String>,
+    pub verify_checked_at_ms: Option<u64>,
+    pub detected_security_products: Vec<String>,
+    pub security_guidance: Option<String>,
+    pub bound_physical_interface: Option<String>,
+    pub last_error: Option<String>,
+}
+
 /// Wire JSON response shared verbatim with `crates/catcloud-service`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -213,6 +271,12 @@ pub struct HelperRpcResponse {
     pub handoff_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handoff_expires_in_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_global_preaccel: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_preaccel_running: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_preaccel: Option<ServiceGlobalPreAccelSnapshot>,
 }
 
 impl HelperRpcResponse {
@@ -319,6 +383,23 @@ impl std::fmt::Debug for ClaimHandoffRpcParams {
     }
 }
 
+/// Parameters for the `StartGlobalPreAccel` helper service RPC.
+#[derive(Debug, Clone)]
+pub struct StartGlobalPreAccelRpcParams {
+    pub source_windivert_dir: PathBuf,
+    pub socks_port: u16,
+    pub tunnel_pid: u32,
+    pub relay_ipv4s: Vec<String>,
+    pub skip_443_native: bool,
+    pub scope: String,
+    pub target_processes: Vec<String>,
+    pub excluded_processes: Vec<String>,
+    pub excluded_pids: Vec<u32>,
+    pub main_core_pid: Option<u32>,
+    pub system_proxy_port: Option<u16>,
+    pub probe_urls: Vec<String>,
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct HelperRpcRequest {
@@ -374,6 +455,43 @@ enum HelperRpcCommand {
     },
     Status,
     GetStderrTail,
+    #[serde(rename = "start_global_preaccel", alias = "start_global_pre_accel")]
+    StartGlobalPreAccel {
+        source_windivert_dir: String,
+        socks_port: u16,
+        tunnel_pid: u32,
+        relay_ipv4s: Vec<String>,
+        skip_443_native: bool,
+        scope: String,
+        target_processes: Vec<String>,
+        excluded_processes: Vec<String>,
+        excluded_pids: Vec<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        main_core_pid: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        system_proxy_port: Option<u16>,
+        probe_urls: Vec<String>,
+    },
+    #[serde(rename = "stop_global_preaccel", alias = "stop_global_pre_accel")]
+    StopGlobalPreAccel {
+        teardown_service: bool,
+    },
+    #[serde(rename = "status_global_preaccel", alias = "status_global_pre_accel")]
+    StatusGlobalPreAccel,
+    #[serde(rename = "reverify_global_preaccel", alias = "reverify_global_pre_accel")]
+    ReverifyGlobalPreAccel {
+        probe_urls: Vec<String>,
+    },
+    #[serde(
+        rename = "sync_global_preaccel_runtime",
+        alias = "sync_global_pre_accel_runtime"
+    )]
+    SyncGlobalPreAccelRuntime {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        main_core_pid: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        system_proxy_port: Option<u16>,
+    },
 }
 
 /// Resolved pipe and service root (either production `%ProgramData%\CatCloud\service`
@@ -1261,6 +1379,7 @@ mod win_impl {
             mihomo_version: None,
             mihomo_sha256: None,
             running_core_pid: None,
+            supports_global_preaccel: false,
             detail,
         };
 
@@ -1352,6 +1471,7 @@ mod win_impl {
                 mihomo_version: ping.mihomo_version,
                 mihomo_sha256: ping.mihomo_sha256,
                 running_core_pid,
+                supports_global_preaccel: ping.supports_global_preaccel == Some(true),
                 detail: Some(err_msg),
             };
         }
@@ -1415,7 +1535,10 @@ mod win_impl {
             }
         }
 
-        // 3. Check bundled service binary SHA-256 -> ServiceOutdated (protocol & mihomo already verified).
+        let supports_global_preaccel = ping.supports_global_preaccel == Some(true);
+
+        // 3. Check bundled service binary SHA-256 and global pre-accel capability -> ServiceOutdated
+        //    (protocol & mihomo already verified, so TUN continues operating seamlessly).
         if status == TunServiceStatus::Running {
             if let (Some(bundled), Some(running_svc_sha)) =
                 (bundled_bin.as_deref(), ping.service_sha256.as_deref())
@@ -1429,6 +1552,14 @@ mod win_impl {
                     }
                 }
             }
+            #[cfg(all(windows, not(target_arch = "aarch64")))]
+            if status == TunServiceStatus::Running && !supports_global_preaccel {
+                status = TunServiceStatus::ServiceOutdated;
+                detail = Some(
+                    "installed helper service does not support standalone global pre-acceleration yet"
+                        .into(),
+                );
+            }
         }
 
         let running_core_pid = ping.is_running().then_some(ping.pid).flatten();
@@ -1441,7 +1572,41 @@ mod win_impl {
             mihomo_version: ping.mihomo_version,
             mihomo_sha256: ping.mihomo_sha256,
             running_core_pid,
+            supports_global_preaccel,
             detail,
+        }
+    }
+
+    pub(super) fn supports_global_preaccel_fast() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            false
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let endpoint = resolve_helper_endpoint();
+            if !endpoint.is_test_override {
+                match query_scm_service_process_info(HELPER_SERVICE_NAME) {
+                    ScmQueryResult::Status(ssp) if ssp.dwCurrentState == SERVICE_RUNNING => {}
+                    _ => return false,
+                }
+            } else if !endpoint.service_root.join("test-server.pid").is_file() {
+                return false;
+            }
+            let endpoint_clone = endpoint.clone();
+            let Ok(ping) = run_pipe_future_sync(async move {
+                send_rpc_with_endpoint(
+                    &endpoint_clone,
+                    HelperRpcCommand::Ping,
+                    HELPER_RPC_FAST_PROBE_TIMEOUT,
+                )
+                .await
+            }) else {
+                return false;
+            };
+            ping.ok
+                && ping.protocol_version == Some(HELPER_PROTOCOL_VERSION)
+                && ping.supports_global_preaccel == Some(true)
         }
     }
 
@@ -1944,6 +2109,19 @@ pub fn rpc_status_sync(timeout: Duration) -> CatResult<HelperRpcResponse> {
     }
 }
 
+/// Fast check returning `true` strictly when `CatCloudHelperService` is running, authenticated,
+/// protocol-compatible, AND explicitly advertised `supports_global_preaccel == true`.
+pub fn is_tun_service_global_preaccel_ready_fast() -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::supports_global_preaccel_fast()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Fetch bounded trailing stderr lines captured in-memory by `CatCloudHelperService`.
 pub async fn rpc_get_stderr_tail() -> CatResult<HelperRpcResponse> {
     #[cfg(windows)]
@@ -1952,6 +2130,119 @@ pub async fn rpc_get_stderr_tail() -> CatResult<HelperRpcResponse> {
     }
     #[cfg(not(windows))]
     {
+        Err(CatError::Process(
+            "CatCloudHelperService is only supported on Windows".into(),
+        ))
+    }
+}
+
+/// Start helper-service-hosted standalone WinDivert transparent pre-acceleration.
+pub async fn rpc_start_global_preaccel(
+    params: &StartGlobalPreAccelRpcParams,
+) -> CatResult<HelperRpcResponse> {
+    #[cfg(windows)]
+    {
+        let norm_dir = normalize_os_path(&params.source_windivert_dir);
+        let cmd = HelperRpcCommand::StartGlobalPreAccel {
+            source_windivert_dir: norm_dir.to_string_lossy().into_owned(),
+            socks_port: params.socks_port,
+            tunnel_pid: params.tunnel_pid,
+            relay_ipv4s: params.relay_ipv4s.clone(),
+            skip_443_native: params.skip_443_native,
+            scope: params.scope.clone(),
+            target_processes: params.target_processes.clone(),
+            excluded_processes: params.excluded_processes.clone(),
+            excluded_pids: params.excluded_pids.clone(),
+            main_core_pid: params.main_core_pid,
+            system_proxy_port: params.system_proxy_port,
+            probe_urls: params.probe_urls.clone(),
+        };
+        win_impl::send_rpc(cmd, HELPER_RPC_GLOBAL_PREACCEL_START_TIMEOUT).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = params;
+        Err(CatError::Process(
+            "CatCloudHelperService is only supported on Windows".into(),
+        ))
+    }
+}
+
+/// Stop helper-service-hosted standalone WinDivert transparent pre-acceleration.
+pub async fn rpc_stop_global_preaccel(teardown_service: bool) -> CatResult<HelperRpcResponse> {
+    #[cfg(windows)]
+    {
+        win_impl::send_rpc(
+            HelperRpcCommand::StopGlobalPreAccel { teardown_service },
+            HELPER_RPC_GLOBAL_PREACCEL_STOP_TIMEOUT,
+        )
+        .await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = teardown_service;
+        Err(CatError::Process(
+            "CatCloudHelperService is only supported on Windows".into(),
+        ))
+    }
+}
+
+/// Query live stats and verification status of helper-service-hosted WinDivert.
+pub async fn rpc_status_global_preaccel() -> CatResult<HelperRpcResponse> {
+    #[cfg(windows)]
+    {
+        win_impl::send_rpc(
+            HelperRpcCommand::StatusGlobalPreAccel,
+            HELPER_RPC_GLOBAL_PREACCEL_STATUS_TIMEOUT,
+        )
+        .await
+    }
+    #[cfg(not(windows))]
+    {
+        Err(CatError::Process(
+            "CatCloudHelperService is only supported on Windows".into(),
+        ))
+    }
+}
+
+/// Trigger an on-demand dataplane 204 re-verification inside `CatCloudHelperService`.
+pub async fn rpc_reverify_global_preaccel(probe_urls: Vec<String>) -> CatResult<HelperRpcResponse> {
+    #[cfg(windows)]
+    {
+        win_impl::send_rpc(
+            HelperRpcCommand::ReverifyGlobalPreAccel { probe_urls },
+            HELPER_RPC_GLOBAL_PREACCEL_START_TIMEOUT,
+        )
+        .await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = probe_urls;
+        Err(CatError::Process(
+            "CatCloudHelperService is only supported on Windows".into(),
+        ))
+    }
+}
+
+/// Synchronize dynamic `main_core_pid` and user-session `system_proxy_port` into `CatCloudHelperService`.
+pub async fn rpc_sync_global_preaccel_runtime(
+    main_core_pid: Option<u32>,
+    system_proxy_port: Option<u16>,
+) -> CatResult<HelperRpcResponse> {
+    #[cfg(windows)]
+    {
+        win_impl::send_rpc(
+            HelperRpcCommand::SyncGlobalPreAccelRuntime {
+                main_core_pid,
+                system_proxy_port,
+            },
+            HELPER_RPC_GLOBAL_PREACCEL_STATUS_TIMEOUT,
+        )
+        .await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (main_core_pid, system_proxy_port);
         Err(CatError::Process(
             "CatCloudHelperService is only supported on Windows".into(),
         ))
@@ -2224,6 +2515,29 @@ mod tests {
             ..TunServiceSnapshot::unsupported()
         };
         assert!(!core_mismatch_snap.can_operate_tun());
+        assert!(!core_mismatch_snap.can_host_global_preaccel());
+
+        // Old helper service (v0.2.9) lacks `supports_global_preaccel`: TUN stays operational,
+        // while global pre-accel RPCs remain strictly gated until the user upgrades the service.
+        let legacy_v029_snap = TunServiceSnapshot {
+            status: TunServiceStatus::ServiceOutdated,
+            protocol_version: Some(HELPER_PROTOCOL_VERSION),
+            mihomo_sha256: Some("deadbeef".to_string()),
+            supports_global_preaccel: false,
+            ..TunServiceSnapshot::unsupported()
+        };
+        assert!(legacy_v029_snap.can_operate_tun());
+        assert!(!legacy_v029_snap.can_host_global_preaccel());
+
+        let upgraded_snap = TunServiceSnapshot {
+            status: TunServiceStatus::Running,
+            protocol_version: Some(HELPER_PROTOCOL_VERSION),
+            mihomo_sha256: Some("deadbeef".to_string()),
+            supports_global_preaccel: true,
+            ..TunServiceSnapshot::unsupported()
+        };
+        assert!(upgraded_snap.can_operate_tun());
+        assert!(upgraded_snap.can_host_global_preaccel());
     }
 
     #[test]

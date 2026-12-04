@@ -1966,11 +1966,13 @@ fn stage29_tun_service_dtos_serialize_expected_contract_and_map_snapshots() {
         mihomo_version: Some("v1.19.34".to_string()),
         mihomo_sha256: Some("abc123".to_string()),
         running_core_pid: Some(4321),
+        supports_global_preaccel: true,
         detail: None,
     };
     let status_dto = TunServiceStatusDto::from(&running_snap);
     assert_eq!(status_dto.status, "running");
     assert!(status_dto.service_available);
+    assert!(status_dto.supports_global_preaccel);
     assert_eq!(status_dto.service_version.as_deref(), Some("0.1.6"));
     assert_eq!(status_dto.mihomo_version.as_deref(), Some("v1.19.34"));
     assert_eq!(status_dto.running_core_pid, Some(4321));
@@ -1978,10 +1980,11 @@ fn stage29_tun_service_dtos_serialize_expected_contract_and_map_snapshots() {
 
     let status_json = serde_json::to_value(&status_dto).expect("serialize TunServiceStatusDto");
     let status_obj = status_json.as_object().expect("status JSON object");
-    assert_eq!(status_obj.len(), 7);
+    assert_eq!(status_obj.len(), 8);
     assert_eq!(status_obj["status"], "running");
     assert_eq!(status_obj["service_available"], true);
     assert_eq!(status_obj["can_operate_tun"], true);
+    assert_eq!(status_obj["supports_global_preaccel"], true);
     assert_eq!(status_obj["service_version"], "0.1.6");
     assert_eq!(status_obj["mihomo_version"], "v1.19.34");
     assert_eq!(status_obj["running_core_pid"], 4321);
@@ -1997,6 +2000,7 @@ fn stage29_tun_service_dtos_serialize_expected_contract_and_map_snapshots() {
         mihomo_version: None,
         mihomo_sha256: None,
         running_core_pid: None,
+        supports_global_preaccel: false,
         detail: None,
     };
     let err_dto = TunServiceStatusDto::from(&err_snap);
@@ -2138,6 +2142,7 @@ fn stage29_service_snapshot_ttl_cache_and_anti_false_green_runtime_projection() 
         mihomo_version: Some("v1.19.34".to_string()),
         mihomo_sha256: Some("deadbeef".to_string()),
         running_core_pid: Some(9988),
+        supports_global_preaccel: true,
         detail: None,
     };
     state.store_tun_service_snapshot(running_snap.clone());
@@ -2230,6 +2235,7 @@ fn tun_service_mode_toggle_controls_service_privilege_and_dto_roundtrip() {
         mihomo_version: Some("v1.19.34".to_string()),
         mihomo_sha256: Some("deadbeef".to_string()),
         running_core_pid: None,
+        supports_global_preaccel: true,
         detail: None,
     });
 
@@ -2421,6 +2427,7 @@ fn hot_swap_compatible_service_outdated_preserves_tun_privilege_and_live_dto() {
         mihomo_version: Some("v1.19.34".to_string()),
         mihomo_sha256: Some("abc".to_string()),
         running_core_pid: Some(4242),
+        supports_global_preaccel: false,
         detail: Some("installed helper service binary differs from bundled version".to_string()),
     };
     state.store_tun_service_snapshot(compat_outdated);
@@ -2464,6 +2471,7 @@ fn hot_swap_compatible_service_outdated_preserves_tun_privilege_and_live_dto() {
         mihomo_version: None,
         mihomo_sha256: None,
         running_core_pid: Some(4242),
+        supports_global_preaccel: false,
         detail: Some("protocol version mismatch".to_string()),
     };
     state.store_tun_service_snapshot(incompat);

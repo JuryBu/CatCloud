@@ -294,12 +294,22 @@ export const GroupNodeCard = memo(function GroupNodeCard({
           <span className="cc-mono text-[10px] text-[var(--muted)]/80">1x</span>
         )}
 
-        {snap?.google_clean === true && (
+        {snap?.google_clean === true && (snap.recent_google_dirty_count ?? 0) === 0 && (
           <span
             title={formatGoogleRegionTooltip(snap, regionCode)}
             className="rounded-full bg-[var(--green-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--green)]"
           >
             谷歌正常
+          </span>
+        )}
+        {snap?.google_clean === true && (snap.recent_google_dirty_count ?? 0) > 0 && (
+          <span
+            title={formatGoogleRegionTooltip(snap, regionCode)}
+            className="rounded-full bg-[var(--amber-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--amber)]"
+          >
+            {formatI18nTemplate(dict.home.googleFlakyBadge, {
+              count: snap.recent_google_dirty_count ?? 0,
+            })}
           </span>
         )}
         {snap?.google_clean === false && (

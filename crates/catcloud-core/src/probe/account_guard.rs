@@ -17,11 +17,11 @@
 use crate::error::CatResult;
 use crate::models::{ProbeDefinition, ProbeKind, ProbeResultRecord};
 use crate::probe::builtins::{
-    L1SharedProbeContext, query_ip_purity_signals, run_google_cn_probe,
-    run_unlock_regex_probe_with_context,
+    L1SharedProbeContext, build_google_home_http1_short_conn_client, query_ip_purity_signals,
+    run_google_cn_probe_with_home_passes, run_unlock_regex_probe_with_context,
 };
 use crate::probe::isolated_runner::{
-    IsolatedProxyScheme, build_isolated_http_client_with_options,
+    IsolatedProxyScheme, build_isolated_http_client_with_options, isolated_proxy_url,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -528,6 +528,22 @@ fn default_def_for_service(svc: AccountGuardService, timeout_ms: u64) -> ProbeDe
     }
 }
 
+/// Configuration for a single-node two-stage L1 runtime account guard probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountGuardProbeConfig {
+    /// Number of independent HTTP/1.1 short-connection passes against `www.google.com/`.
+    /// Defaults to `2`; set to `3` for nodes with recent 24h confirmed Google dirty history.
+    pub google_home_passes: usize,
+}
+
+impl Default for AccountGuardProbeConfig {
+    fn default() -> Self {
+        Self {
+            google_home_passes: 2,
+        }
+    }
+}
+
 /// Complete output of a single-node two-stage L1 runtime account guard probe.
 #[derive(Debug, Clone)]
 pub struct AccountGuardNodeCheckReport {
@@ -537,10 +553,8 @@ pub struct AccountGuardNodeCheckReport {
 }
 
 /// Execute a lightweight two-stage L1-only runtime account protection check for a single node
-/// bound on an isolated `127.0.0.1:<proxy_port>` listener:
-/// - Stage 1 (concurrent): `builtin_google_cn` (no-redirect client) + `query_ip_purity_signals`
-/// - Stage 2 (concurrent): requested AI semantic unlock probes sharing the complete
-///   `L1SharedProbeContext` so Google-dirty nodes can NEVER emit false-green Gemini results.
+/// bound on an isolated `127.0.0.1:<proxy_port>` listener with default `AccountGuardProbeConfig`
+/// (`google_home_passes = 2`).
 pub async fn run_account_guard_probe_for_node(
     proxy_port: u16,
     node_id: &str,
@@ -548,8 +562,34 @@ pub async fn run_account_guard_probe_for_node(
     services: &[AccountGuardService],
     per_request_timeout: Duration,
 ) -> CatResult<AccountGuardNodeCheckReport> {
+    run_account_guard_probe_for_node_with_config(
+        proxy_port,
+        node_id,
+        existing_defs,
+        services,
+        per_request_timeout,
+        AccountGuardProbeConfig::default(),
+    )
+    .await
+}
+
+/// Execute a lightweight two-stage L1-only runtime account protection check for a single node
+/// bound on an isolated `127.0.0.1:<proxy_port>` listener:
+/// - Stage 1 (concurrent): `builtin_google_cn` (no-redirect client + dedicated HTTP/1.1 zero-pool
+///   short-connection client for multi-pass `www.google.com/` verification) + `query_ip_purity_signals`
+/// - Stage 2 (concurrent): requested AI semantic unlock probes sharing the complete
+///   `L1SharedProbeContext` so Google-dirty nodes can NEVER emit false-green Gemini results.
+pub async fn run_account_guard_probe_for_node_with_config(
+    proxy_port: u16,
+    node_id: &str,
+    existing_defs: &[ProbeDefinition],
+    services: &[AccountGuardService],
+    per_request_timeout: Duration,
+    config: AccountGuardProbeConfig,
+) -> CatResult<AccountGuardNodeCheckReport> {
     let effective_timeout = per_request_timeout.clamp(Duration::from_secs(2), Duration::from_secs(10));
     let timeout_ms = effective_timeout.as_millis().min(u64::MAX as u128) as u64;
+    let google_home_passes = config.google_home_passes.max(1);
 
     let mut effective_services: Vec<AccountGuardService> = if services.is_empty() {
         vec![
@@ -581,6 +621,14 @@ pub async fn run_account_guard_probe_for_node(
         true,
         None,
     )?;
+    let google_home_timeout = if google_home_passes >= 3 {
+        effective_timeout.max(Duration::from_secs(10))
+    } else {
+        effective_timeout
+    };
+    let google_proxy_url = isolated_proxy_url(proxy_port, IsolatedProxyScheme::Socks5h);
+    let google_home_http1_client =
+        build_google_home_http1_short_conn_client(Some(&google_proxy_url), google_home_timeout)?;
 
     let resolve_def = |svc: AccountGuardService| -> ProbeDefinition {
         if let Some(found) = existing_defs.iter().find(|d| d.id == svc.probe_id()) {
@@ -593,11 +641,21 @@ pub async fn run_account_guard_probe_for_node(
     };
 
     // Stage 1: Google cleanliness + multi-source IP purity concurrently (bounded by hard budget).
-    let google_def = resolve_def(AccountGuardService::GoogleClean);
-    let stage1_budget = effective_timeout + Duration::from_secs(2);
+    let mut google_def = resolve_def(AccountGuardService::GoogleClean);
+    if google_home_passes >= 3 {
+        google_def.timeout_ms = google_def.timeout_ms.max(10_000);
+    }
+    let stage1_budget = google_home_timeout + Duration::from_secs(2);
     let (google_rec, ip_purity) = match tokio::time::timeout(stage1_budget, async {
         tokio::join!(
-            run_google_cn_probe(&no_redirect_client, node_id, &google_def, None),
+            run_google_cn_probe_with_home_passes(
+                &no_redirect_client,
+                Some(&google_home_http1_client),
+                node_id,
+                &google_def,
+                None,
+                google_home_passes,
+            ),
             query_ip_purity_signals(&std_client),
         )
     })

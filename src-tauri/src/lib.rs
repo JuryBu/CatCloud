@@ -522,6 +522,7 @@ pub fn run_with_paths(paths: AppPaths) {
     let tray_click = commands::map_tray_click(&cfg.behavior.tray_click_action);
 
     let app_state = AppState::new(paths.clone(), cfg, storage, Arc::clone(&job_guard));
+    app_state.global_preaccel.clear_stale_runtime_meta_if_idle();
     app_state.log_app_event(
         "info",
         "应用",
@@ -1218,7 +1219,7 @@ pub fn run_with_paths(paths: AppPaths) {
                                 "auto-start core skipped: system_proxy and effective tun are both disabled"
                             );
                             if !enable_global_preaccel_flag
-                                && commands::can_auto_start_standalone_windivert(&cfg)
+                                && commands::can_auto_start_standalone_windivert_for_state(&st, &cfg)
                                 && !st.global_preaccel.status().running
                             {
                                 match commands::toggle_global_preaccel_internal(
