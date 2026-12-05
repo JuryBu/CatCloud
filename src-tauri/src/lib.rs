@@ -639,6 +639,7 @@ pub fn run_with_paths(paths: AppPaths) {
             commands::upsert_subscription,
             commands::delete_subscription,
             commands::rename_subscription,
+            commands::update_subscription_settings,
             commands::apply_nodes_to_existing_subscription,
             commands::merge_subscriptions,
             commands::export_share_bundle_dialog,
@@ -653,6 +654,8 @@ pub fn run_with_paths(paths: AppPaths) {
             commands::apply_sync_import,
             commands::refresh_subscription,
             commands::refresh_all_subscriptions,
+            commands::refresh_subscription_traffic,
+            commands::refresh_all_subscription_traffic,
             commands::list_preaccel_relays,
             commands::refresh_443_entry_geo,
             commands::upsert_preaccel_relay,
@@ -800,6 +803,7 @@ pub fn run_with_paths(paths: AppPaths) {
                             );
                             if let Some(st) = exit_handle.try_state::<AppState>() {
                                 st.shutting_down.store(true, Ordering::SeqCst);
+                                st.wake_sub_traffic_refresh();
                             }
                             exit_reload_notify.notify_one();
                             lifecycle::request_graceful_exit(&exit_handle);
@@ -854,6 +858,8 @@ pub fn run_with_paths(paths: AppPaths) {
             account_guard::spawn_account_guard(&handle);
             // Spawn background auto-update checker & portable staging loop (45s cold-start silence).
             spawn_auto_update_loop(&handle);
+            // Spawn background subscription traffic-only auto-refresh loop (30s cold-start silence).
+            spawn_subscription_traffic_refresh_loop(&handle);
             // Asynchronously classify any unclassified node entry IPs after cold startup
             // ONLY when domestic pre-acceleration is actively enabled,
             // preserving strict 0 outbound traffic on idle startup.
@@ -1007,6 +1013,33 @@ pub fn run_with_paths(paths: AppPaths) {
                                     relay_id,
                                 )
                                 .await;
+                            }
+                        });
+                    }
+                    TrayAction::RefreshSubscriptionTraffic => {
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(st) = app_async.try_state::<AppState>() {
+                                st.log_app_event(
+                                    "info",
+                                    "订阅",
+                                    "托盘触发订阅流量刷新（仅同步流量与到期信息，不断流）",
+                                );
+                                if let Err(err) = commands::refresh_all_subscription_traffic_internal(
+                                    &app_async,
+                                    &st,
+                                    false,
+                                    true,
+                                    None,
+                                    true,
+                                )
+                                .await
+                                {
+                                    st.log_app_event(
+                                        "warning",
+                                        "订阅",
+                                        &format!("托盘触发订阅流量刷新失败：{err}"),
+                                    );
+                                }
                             }
                         });
                     }
@@ -1276,6 +1309,7 @@ pub fn run_with_paths(paths: AppPaths) {
         if let Some(st) = exit_app_handle.try_state::<AppState>() {
             is_handoff = st.handoff_exit_active.load(std::sync::atomic::Ordering::Acquire);
             commands::emergency_cleanup_on_exit(&st);
+            st.wake_sub_traffic_refresh();
             if !is_handoff {
                 let _ = st.adapter.terminate_core_job_if_armed();
             }
@@ -1517,6 +1551,111 @@ fn spawn_auto_update_loop(app: &tauri::AppHandle) {
             }
 
             tokio::time::sleep(WAKE_INTERVAL).await;
+        }
+    });
+}
+
+fn spawn_subscription_traffic_refresh_loop(app: &tauri::AppHandle) {
+    let app_h = app.clone();
+    tauri::async_runtime::spawn(async move {
+        const COLD_START_SILENCE: Duration = Duration::from_secs(30);
+        const DISABLED_SLEEP: Duration = Duration::from_secs(600);
+        const MAX_TICK_SLEEP: Duration = Duration::from_secs(300);
+
+        let Some(wake_notify) = app_h
+            .try_state::<AppState>()
+            .map(|st| Arc::clone(&st.sub_traffic_wake_notify))
+        else {
+            return;
+        };
+
+        // Honor the 30-second cold-start silence window while still reacting immediately to
+        // application shutdown signals.
+        loop {
+            let remaining = {
+                let Some(st) = app_h.try_state::<AppState>() else {
+                    return;
+                };
+                if st.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
+                let elapsed = st.app_started_at.elapsed();
+                if elapsed >= COLD_START_SILENCE {
+                    break;
+                }
+                COLD_START_SILENCE.saturating_sub(elapsed)
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(remaining) => {}
+                _ = wake_notify.notified() => {}
+            }
+        }
+
+        loop {
+            let (auto_enabled, interval_secs) = {
+                let Some(st) = app_h.try_state::<AppState>() else {
+                    break;
+                };
+                if st.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut sub_cfg = st.snapshot_config().subscription.clone();
+                sub_cfg.normalize();
+                (
+                    sub_cfg.auto_refresh_traffic,
+                    u64::from(sub_cfg.traffic_refresh_interval_min).saturating_mul(60),
+                )
+            };
+
+            if !auto_enabled {
+                tokio::select! {
+                    _ = tokio::time::sleep(DISABLED_SLEEP) => {}
+                    _ = wake_notify.notified() => {}
+                }
+                continue;
+            }
+
+            if let Some(st) = app_h.try_state::<AppState>() {
+                if st.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                match commands::refresh_all_subscription_traffic_internal(
+                    &app_h,
+                    &st,
+                    true,
+                    false,
+                    Some(interval_secs),
+                    false,
+                )
+                .await
+                {
+                    Ok(res) => {
+                        if res.succeeded > 0 || res.failed > 0 {
+                            tracing::debug!(
+                                total = res.total,
+                                succeeded = res.succeeded,
+                                skipped = res.skipped,
+                                failed = res.failed,
+                                "background subscription traffic refresh pass completed"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %app_log::sanitize_log_line(&err),
+                            "background subscription traffic refresh pass failed"
+                        );
+                    }
+                }
+            } else {
+                break;
+            }
+
+            let sleep_dur = Duration::from_secs(interval_secs).min(MAX_TICK_SLEEP);
+            tokio::select! {
+                _ = tokio::time::sleep(sleep_dur) => {}
+                _ = wake_notify.notified() => {}
+            }
         }
     });
 }

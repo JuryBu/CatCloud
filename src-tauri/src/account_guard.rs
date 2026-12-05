@@ -909,6 +909,18 @@ fn emit_guard_status(app: &AppHandle, st: &AppState, status: AccountGuardStatusD
     let _ = app.emit(EVENT_ACCOUNT_GUARD, &status);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardCycleMode {
+    Manual,
+    FullPeriodic,
+    TargetedRetryOrStale,
+}
+
+struct GuardCycleOutcome {
+    status: AccountGuardStatusDto,
+    covered_all_targets: bool,
+}
+
 #[derive(Default)]
 struct GuardBackoffTracker {
     inconclusive_counts: HashMap<String, usize>,
@@ -928,6 +940,13 @@ impl GuardBackoffTracker {
         self.inconclusive_until.remove(node_id);
     }
 
+    fn prune_inactive(&mut self, active_node_ids: &HashSet<&str>) {
+        self.inconclusive_counts
+            .retain(|nid, _| active_node_ids.contains(nid.as_str()));
+        self.inconclusive_until
+            .retain(|nid, _| active_node_ids.contains(nid.as_str()));
+    }
+
     fn record_inconclusive(&mut self, node_id: &str, now: Instant) -> Duration {
         let count = self.inconclusive_counts.entry(node_id.to_string()).or_insert(0);
         let idx = (*count).min(ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS.len() - 1);
@@ -941,6 +960,41 @@ impl GuardBackoffTracker {
         self.inconclusive_until
             .get(node_id)
             .is_some_and(|until| now < *until)
+    }
+
+    fn is_node_inconclusive_retry_due(&self, node_id: &str, now: Instant) -> bool {
+        self.inconclusive_until
+            .get(node_id)
+            .is_some_and(|until| *until <= now)
+    }
+
+    fn has_due_inconclusive_retry(&self, active_node_ids: &HashSet<&str>, now: Instant) -> bool {
+        self.inconclusive_until
+            .iter()
+            .any(|(nid, until)| active_node_ids.contains(nid.as_str()) && *until <= now)
+    }
+
+    fn next_inconclusive_retry_at(
+        &self,
+        active_node_ids: &HashSet<&str>,
+        now: Instant,
+    ) -> Option<Instant> {
+        self.inconclusive_until
+            .iter()
+            .filter(|(nid, until)| active_node_ids.contains(nid.as_str()) && **until > now)
+            .map(|(_, until)| *until)
+            .min()
+    }
+
+    fn earliest_active_inconclusive_until(
+        &self,
+        active_node_ids: &HashSet<&str>,
+    ) -> Option<Instant> {
+        self.inconclusive_until
+            .iter()
+            .filter(|(nid, _)| active_node_ids.contains(nid.as_str()))
+            .map(|(_, until)| *until)
+            .min()
     }
 
     fn record_group_all_dirty(&mut self, group_id: &str, now: Instant) {
@@ -961,6 +1015,116 @@ impl GuardBackoffTracker {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn should_probe_guard_target(
+    mode: GuardCycleMode,
+    node_id: &str,
+    snap: Option<&ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    backoffs: &GuardBackoffTracker,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    match mode {
+        GuardCycleMode::Manual => true,
+        GuardCycleMode::FullPeriodic => !backoffs.is_node_in_inconclusive_backoff(node_id, now_inst),
+        GuardCycleMode::TargetedRetryOrStale => {
+            if backoffs.is_node_in_inconclusive_backoff(node_id, now_inst) {
+                return false;
+            }
+            backoffs.is_node_inconclusive_retry_due(node_id, now_inst)
+                || is_l1_snapshot_stale(snap, required_services, stale_snapshot_min, now_utc)
+        }
+    }
+}
+
+fn select_target_indices_for_guard_cycle(
+    mode: GuardCycleMode,
+    targets: &[GuardTargetSpec],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    stale_snapshot_min: u32,
+    backoffs: &GuardBackoffTracker,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+) -> Vec<usize> {
+    targets
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            should_probe_guard_target(
+                mode,
+                &t.active_node.id,
+                snaps.get(&t.active_node.id),
+                &t.required_services,
+                stale_snapshot_min,
+                backoffs,
+                now_inst,
+                now_utc,
+            )
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+fn compute_next_check_remaining(
+    mode: GuardCycleMode,
+    covered_all_targets: bool,
+    interval: Duration,
+    last_periodic_run_at: Option<Instant>,
+    earliest_active_retry: Option<Instant>,
+    now: Instant,
+) -> Duration {
+    let periodic_remaining =
+        if matches!(mode, GuardCycleMode::Manual | GuardCycleMode::FullPeriodic)
+            || (last_periodic_run_at.is_none() && covered_all_targets)
+        {
+            interval
+        } else if let Some(last) = last_periodic_run_at {
+            (last + interval).saturating_duration_since(now)
+        } else {
+            interval
+        };
+    match earliest_active_retry {
+        Some(until) => periodic_remaining.min(until.saturating_duration_since(now)),
+        None => periodic_remaining,
+    }
+}
+
+fn compute_guard_loop_next_sleep(
+    now_inst: Instant,
+    interval: Duration,
+    last_periodic_run_at: Option<Instant>,
+    pending_switch_debounce_until: Option<Instant>,
+    next_inconclusive_retry_at: Option<Instant>,
+    inconclusive_retry_due: bool,
+    debounce_waiting: bool,
+) -> Duration {
+    let mut next_sleep = Duration::from_secs(30);
+    if let Some(deadline) = pending_switch_debounce_until {
+        if deadline > now_inst {
+            next_sleep = next_sleep.min(deadline.saturating_duration_since(now_inst));
+        }
+    }
+    if let Some(last) = last_periodic_run_at {
+        let due_at = last + interval;
+        if due_at > now_inst {
+            next_sleep = next_sleep.min(due_at.saturating_duration_since(now_inst));
+        } else {
+            next_sleep = next_sleep.min(Duration::from_secs(5));
+        }
+    }
+    if let Some(retry_at) = next_inconclusive_retry_at {
+        if retry_at > now_inst {
+            next_sleep = next_sleep.min(retry_at.saturating_duration_since(now_inst));
+        }
+    }
+    if inconclusive_retry_due && debounce_waiting {
+        next_sleep = next_sleep.max(Duration::from_secs(1));
+    }
+    next_sleep.max(Duration::from_millis(100))
+}
+
 /// RAII guard that clears `st.account_guard_cancel_tx` when an isolated probe scope exits
 /// (including early return, timeout, or cancellation).
 struct CancelSlotGuard<'a> {
@@ -978,7 +1142,82 @@ impl Drop for CancelSlotGuard<'_> {
 /// Bounded pre-switch cleanliness verification gate invoked from `watchdog.rs` inside the
 /// failover candidate loop before committing a backup node switch.
 /// When `budget == Duration::ZERO`, executes ONLY the 0 ms fresh-snapshot risk check without
-/// spawning an isolated probe core.
+/// Helper: when a live pre-switch verification cannot complete (lock busy, budget exhausted,
+/// timeout, or inconclusive probe), fail-CLOSED (`RiskDetected`) whenever the candidate already
+/// carries a confirmed risk verdict in its latest DB snapshot OR any confirmed Google dirty hit
+/// within the last 24 hours. Only candidates with a clean/unknown history may fail-open during
+/// emergency failover.
+fn resolve_pre_switch_fallback_outcome(
+    effective_snap: Option<&ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+    fallback_reason: String,
+) -> PreSwitchVerifyOutcome {
+    if let Some(snap) = effective_snap {
+        let mut block_reasons: Vec<String> = Vec::new();
+        if let Some(reasons) = evaluate_fresh_snapshot_risk(snap, required_services) {
+            block_reasons.extend(reasons);
+        }
+        if snap.recent_google_dirty_count > 0 {
+            let dirty_note = format!(
+                "近 24h 已确认送中 {} 次且未能实时验净，禁止盲切放行",
+                snap.recent_google_dirty_count
+            );
+            if !block_reasons.iter().any(|r| r.contains("24h")) {
+                block_reasons.push(dirty_note);
+            }
+        }
+        if !block_reasons.is_empty() {
+            return PreSwitchVerifyOutcome::RiskDetected {
+                reasons: block_reasons,
+            };
+        }
+    }
+    PreSwitchVerifyOutcome::Inconclusive {
+        reason: fallback_reason,
+    }
+}
+
+/// Evaluate a fresh L1 snapshot on the 0 ms pre-switch fast path.
+/// - Confirmed risks -> immediately return `Some(RiskDetected)`.
+/// - When Google protection is required and the candidate has >= 3 confirmed dirty hits in the
+///   last 24 hours, reject immediately (aligning with the 24h ban against auto-rehabilitating
+///   chronic hijacked nodes).
+/// - When the candidate has 1–2 confirmed dirty hits in the last 24 hours, refuse the 0 ms fast
+///   path (`None`) so the caller must perform live 3-pass verification (or fail closed if busy).
+/// - Only fresh snapshots with zero risk and zero 24h dirty hits return `Some(Clean)`.
+fn evaluate_pre_switch_fresh_snapshot(
+    effective_snap: Option<&ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    now_utc: DateTime<Utc>,
+) -> Option<PreSwitchVerifyOutcome> {
+    if is_l1_snapshot_stale(effective_snap, required_services, stale_snapshot_min, now_utc) {
+        return None;
+    }
+    if let Some(snap) = effective_snap {
+        if let Some(reasons) = evaluate_fresh_snapshot_risk(snap, required_services) {
+            return Some(PreSwitchVerifyOutcome::RiskDetected { reasons });
+        }
+        if required_services.contains(&AccountGuardService::GoogleClean) {
+            if snap.recent_google_dirty_count >= 3 {
+                return Some(PreSwitchVerifyOutcome::RiskDetected {
+                    reasons: vec![format!(
+                        "近 24h 已确认送中 {} 次（高频送中节点禁止切入）",
+                        snap.recent_google_dirty_count
+                    )],
+                });
+            }
+            if snap.recent_google_dirty_count > 0 {
+                return None;
+            }
+        }
+    }
+    Some(PreSwitchVerifyOutcome::Clean)
+}
+
+/// Bounded pre-switch cleanliness check invoked by `watchdog` BEFORE switching failover traffic
+/// onto a candidate backup node. Uses the 0 ms fast path when a fresh L1 snapshot already exists
+/// (e.g. pre-warmed by the background guard) without spawning an isolated probe core.
 pub async fn verify_candidate_clean_before_switch(
     app: &AppHandle,
     st: &AppState,
@@ -997,19 +1236,26 @@ pub async fn verify_candidate_clean_before_switch(
     );
     let now_utc = Utc::now();
 
-    // Fast path (0 ms): reuse fresh L1 snapshot (typically pre-warmed by background account guard).
-    if !is_l1_snapshot_stale(
-        existing_snap,
+    // Always re-read the freshest snapshot from SQLite so a concurrent background guard write
+    // (e.g., marking `google_clean = false` 1–2s earlier) is NEVER shadowed by a stale in-memory
+    // snapshot held by `watchdog`.
+    let db_snap = match st.storage.lock() {
+        Ok(db) => db.get_probe_snapshot(&candidate.id, None).ok().flatten(),
+        Err(err) => {
+            tracing::warn!("pre-switch verify failed to lock storage for fresh snapshot: {err}");
+            None
+        }
+    };
+    let effective_snap = db_snap.as_ref().or(existing_snap);
+
+    // Fast path (0 ms): reuse fresh L1 snapshot (enforcing 24h chronic-dirty guard).
+    if let Some(outcome) = evaluate_pre_switch_fresh_snapshot(
+        effective_snap,
         &required_services,
         cfg.account_guard.stale_snapshot_min,
         now_utc,
     ) {
-        if let Some(snap) = existing_snap {
-            if let Some(reasons) = evaluate_fresh_snapshot_risk(snap, &required_services) {
-                return PreSwitchVerifyOutcome::RiskDetected { reasons };
-            }
-        }
-        return PreSwitchVerifyOutcome::Clean;
+        return outcome;
     }
 
     if st.shutting_down.load(Ordering::SeqCst)
@@ -1017,9 +1263,11 @@ pub async fn verify_candidate_clean_before_switch(
         || budget < Duration::from_secs(2)
     {
         st.wake_account_guard();
-        return PreSwitchVerifyOutcome::Inconclusive {
-            reason: "隔离测速通道忙碌或预算不足，放行应急切优并在切入后立即补验".to_string(),
-        };
+        return resolve_pre_switch_fallback_outcome(
+            effective_snap,
+            &required_services,
+            "隔离测速通道忙碌或预算不足，放行应急切优并在切入后立即补验".to_string(),
+        );
     }
 
     let started = Instant::now();
@@ -1027,23 +1275,49 @@ pub async fn verify_candidate_clean_before_switch(
     let Ok(_iso_guard) = tokio::time::timeout(lock_wait, st.isolated_probe_lock.lock()).await
     else {
         st.wake_account_guard();
-        return PreSwitchVerifyOutcome::Inconclusive {
-            reason: "隔离探针锁忙碌，放行应急切优并在切入后立即补验".to_string(),
-        };
+        return resolve_pre_switch_fallback_outcome(
+            effective_snap,
+            &required_services,
+            "隔离探针锁忙碌，放行应急切优并在切入后立即补验".to_string(),
+        );
     };
 
     if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
-        return PreSwitchVerifyOutcome::Inconclusive {
-            reason: "隔离测速已切换至其他任务，放行应急切优并在切入后立即补验".to_string(),
-        };
+        return resolve_pre_switch_fallback_outcome(
+            effective_snap,
+            &required_services,
+            "隔离测速已切换至其他任务，放行应急切优并在切入后立即补验".to_string(),
+        );
+    }
+
+    // Re-check SQLite once more after acquiring `isolated_probe_lock`: if the background guard
+    // just finished probing this candidate while we waited on the lock, honor its fresh verdict
+    // immediately at 0 ms without spawning another isolated core.
+    let post_lock_db_snap = match st.storage.lock() {
+        Ok(db) => db.get_probe_snapshot(&candidate.id, None).ok().flatten(),
+        Err(err) => {
+            tracing::warn!("pre-switch verify post-lock storage read failed: {err}");
+            None
+        }
+    };
+    let effective_snap = post_lock_db_snap.as_ref().or(effective_snap);
+    if let Some(outcome) = evaluate_pre_switch_fresh_snapshot(
+        effective_snap,
+        &required_services,
+        cfg.account_guard.stale_snapshot_min,
+        Utc::now(),
+    ) {
+        return outcome;
     }
 
     let remaining = budget.saturating_sub(started.elapsed());
     if remaining < Duration::from_millis(1500) {
         st.wake_account_guard();
-        return PreSwitchVerifyOutcome::Inconclusive {
-            reason: "切前验净剩余时间不足，放行应急切优并在切入后立即补验".to_string(),
-        };
+        return resolve_pre_switch_fallback_outcome(
+            effective_snap,
+            &required_services,
+            "切前验净剩余时间不足，放行应急切优并在切入后立即补验".to_string(),
+        );
     }
 
     let probe_defs = st
@@ -1068,13 +1342,13 @@ pub async fn verify_candidate_clean_before_switch(
         let _ = cancel_tx_for_timer.send(true);
     });
 
-    let home_passes = google_home_passes_for_snapshot(existing_snap);
+    let home_passes = google_home_passes_for_snapshot(effective_snap);
     let per_req = if home_passes >= 3 {
         remaining.min(Duration::from_secs(10))
     } else {
         remaining.min(Duration::from_secs(4))
     };
-    let batch = vec![(candidate.clone(), required_services, home_passes)];
+    let batch = vec![(candidate.clone(), required_services.clone(), home_passes)];
     let probe_res =
         probe_nodes_batch_locked(st, &cfg, &batch, &probe_defs, per_req, &mut cancel_rx).await;
     deadline_task.abort();
@@ -1091,31 +1365,37 @@ pub async fn verify_candidate_clean_before_switch(
                 }
                 _ => {
                     st.wake_account_guard();
-                    PreSwitchVerifyOutcome::Inconclusive {
-                        reason: "切前验净结果未明，放行应急切优并在切入后立即补验".to_string(),
-                    }
+                    resolve_pre_switch_fallback_outcome(
+                        effective_snap,
+                        &required_services,
+                        "切前验净结果未明，放行应急切优并在切入后立即补验".to_string(),
+                    )
                 }
             }
         }
         Err(_) => {
             st.wake_account_guard();
-            PreSwitchVerifyOutcome::Inconclusive {
-                reason: "切前验净超时或被取消，放行应急切优并在切入后立即补验".to_string(),
-            }
+            resolve_pre_switch_fallback_outcome(
+                effective_snap,
+                &required_services,
+                "切前验净超时或被取消，放行应急切优并在切入后立即补验".to_string(),
+            )
         }
     }
 }
 
 /// Execute one complete runtime account-guard inspection cycle (shared by periodic rounds,
-/// stale-snapshot startup/switch rounds, and manual `run_account_guard_now` calls).
-/// Returns `Ok(final_status)` on completion or `Err(reason)` when skipped/cancelled/failed so
-/// manual callers never mistake an aborted/busy round for a clean pass.
+/// targeted retry / stale-snapshot rounds, and manual `run_account_guard_now` calls).
+/// Returns `Ok(GuardCycleOutcome)` on completion or `Err(reason)` when skipped/cancelled/failed so
+/// callers never mistake an aborted/busy round for a clean pass.
 async fn run_guard_cycle(
     app: &AppHandle,
     st: &AppState,
-    manual: bool,
+    mode: GuardCycleMode,
+    last_periodic_run_at: Option<Instant>,
     backoffs: &mut GuardBackoffTracker,
-) -> Result<AccountGuardStatusDto, String> {
+) -> Result<GuardCycleOutcome, String> {
+    let manual = matches!(mode, GuardCycleMode::Manual);
     let cfg = st.snapshot_config();
     let guard_cfg: AccountGuardConfig = cfg.account_guard.clone();
     if !manual && !guard_cfg.enabled {
@@ -1123,7 +1403,10 @@ async fn run_guard_cycle(
         let mut next = AccountGuardStatusDto::initial_for_config(&guard_cfg);
         next.recent_events = prev.recent_events;
         emit_guard_status(app, st, next.clone());
-        return Ok(next);
+        return Ok(GuardCycleOutcome {
+            status: next,
+            covered_all_targets: false,
+        });
     }
 
     if st.shutting_down.load(Ordering::SeqCst) {
@@ -1150,7 +1433,6 @@ async fn run_guard_cycle(
     }
 
     let now_utc = Utc::now();
-    let now_inst = Instant::now();
     let (mut targets, all_nodes, all_snaps, probe_defs) =
         collect_active_guard_targets(st, &cfg, now_utc);
     if targets.is_empty() {
@@ -1158,13 +1440,26 @@ async fn run_guard_cycle(
     }
     reconcile_live_group_active_nodes(app, st, &mut targets, &all_nodes).await;
 
-    // Install per-round cancellation channel so batch probes / stop_core / mode=Direct can abort
-    // this short-lived probe core within milliseconds.
-    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-    if let Ok(mut slot) = st.account_guard_cancel_tx.lock() {
-        *slot = Some(cancel_tx);
-    }
-    let _cancel_slot_guard = CancelSlotGuard { st };
+    let active_node_ids_initial: HashSet<&str> = targets
+        .iter()
+        .map(|t| t.active_node.id.as_str())
+        .collect();
+    backoffs.prune_inactive(&active_node_ids_initial);
+
+    let select_now_inst = Instant::now();
+    let select_now_utc = Utc::now();
+    let selected_indices = select_target_indices_for_guard_cycle(
+        mode,
+        &targets,
+        &all_snaps,
+        guard_cfg.stale_snapshot_min,
+        backoffs,
+        select_now_inst,
+        select_now_utc,
+    );
+    let selected_target_set: HashSet<usize> = selected_indices.iter().copied().collect();
+    let covered_all_targets = !targets.is_empty() && selected_target_set.len() == targets.len();
+
     st.account_guard_running.store(true, Ordering::SeqCst);
 
     // Emit `checking` status immediately so the home pill provides instant feedback.
@@ -1180,13 +1475,14 @@ async fn run_guard_cycle(
         emit_guard_status(app, st, checking_status);
     }
 
-    // Deduplicate nodes across active targets + prewarm backups, unioning required services.
+    // Deduplicate nodes across selected targets + prewarm backups, unioning required services.
+    // In `TargetedRetryOrStale` mode, healthy fresh sibling targets are skipped completely.
     let mut node_map: HashMap<String, ProxyNode> = HashMap::new();
     let mut svc_union: HashMap<String, Vec<AccountGuardService>> = HashMap::new();
-    for target in &targets {
-        if !manual && backoffs.is_node_in_inconclusive_backoff(&target.active_node.id, now_inst) {
-            continue;
-        }
+    let mut probed_active_node_ids: HashSet<String> = HashSet::new();
+    for &idx in &selected_indices {
+        let target = &targets[idx];
+        probed_active_node_ids.insert(target.active_node.id.clone());
         node_map
             .entry(target.active_node.id.clone())
             .or_insert_with(|| target.active_node.clone());
@@ -1195,7 +1491,7 @@ async fn run_guard_cycle(
             push_unique_service(entry, s);
         }
         for pre in &target.prewarm_candidates {
-            if !manual && backoffs.is_node_in_inconclusive_backoff(&pre.id, now_inst) {
+            if !manual && backoffs.is_node_in_inconclusive_backoff(&pre.id, select_now_inst) {
                 continue;
             }
             node_map.entry(pre.id.clone()).or_insert_with(|| pre.clone());
@@ -1231,6 +1527,14 @@ async fn run_guard_cycle(
         };
         match iso_guard_res {
             Ok(_iso_guard) => {
+                // Install cancellation slot strictly WHILE holding `isolated_probe_lock` so a
+                // failed `try_lock` can never overwrite or clear another holder's (e.g. watchdog's)
+                // active cancel channel.
+                let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+                if let Ok(mut slot) = st.account_guard_cancel_tx.lock() {
+                    *slot = Some(cancel_tx);
+                }
+                let _cancel_slot_guard = CancelSlotGuard { st };
                 if st.probe_running.load(Ordering::SeqCst)
                     || st.shutting_down.load(Ordering::SeqCst)
                     || *cancel_rx.borrow()
@@ -1284,22 +1588,82 @@ async fn run_guard_cycle(
 
     persist_confirmed_reports(app, st, &reports);
 
+    // Advance tiered backoff (120s -> 300s -> 600s) once per actually probed active target node
+    // whose verdict is neither `Clean` nor `RiskDetected` (including `Inconclusive` or missing
+    // report due to isolated probe error), and clear on `Clean` / `RiskDetected`.
+    let post_probe_now = Instant::now();
+    let mut recorded_inconclusive_durs: HashMap<String, Duration> = HashMap::new();
+    for nid in &probed_active_node_ids {
+        match reports.get(nid).map(|r| &r.verdict) {
+            Some(AccountGuardVerdict::Clean { .. })
+            | Some(AccountGuardVerdict::RiskDetected { .. }) => {
+                backoffs.clear_node(nid);
+            }
+            Some(AccountGuardVerdict::Inconclusive { .. }) | None => {
+                let dur = backoffs.record_inconclusive(nid, post_probe_now);
+                recorded_inconclusive_durs.insert(nid.clone(), dur);
+            }
+        }
+    }
+
     let mut prev_status = st.snapshot_account_guard_status();
     let mut target_statuses: Vec<AccountGuardTargetStatusDto> = Vec::with_capacity(targets.len());
+    let mut final_active_node_ids: Vec<String> = Vec::with_capacity(targets.len());
     let mut last_action_summary: Option<String> = prev_status.last_action_summary.clone();
     let mut last_switched_from: Option<String> = prev_status.last_switched_from.clone();
     let mut last_switched_to: Option<String> = prev_status.last_switched_to.clone();
     let mut total_closed_connections: usize = 0;
 
-    for target in &targets {
+    for (idx, target) in targets.iter().enumerate() {
+        let was_selected = selected_target_set.contains(&idx);
         let Some(report) = reports.get(&target.active_node.id) else {
-            // Skipped due to inconclusive backoff: preserve prior target status if present.
-            if let Some(prev_t) = prev_status.targets.iter().find(|t| {
-                t.target_kind == target.target_kind
-                    && t.group_id == target.group.as_ref().map(|g| g.id.clone())
-            }) {
-                target_statuses.push(prev_t.clone());
+            final_active_node_ids.push(target.active_node.id.clone());
+            if !was_selected {
+                // Skipped in `TargetedRetryOrStale` or still inside inconclusive backoff:
+                // preserve prior target status without disturbing healthy sibling targets.
+                if let Some(prev_t) = prev_status.targets.iter().find(|t| {
+                    t.target_kind == target.target_kind
+                        && t.group_id == target.group.as_ref().map(|g| g.id.clone())
+                }) {
+                    target_statuses.push(prev_t.clone());
+                }
+                continue;
             }
+            // Selected & probed in `batch_items` but produced no report (e.g. per-node probe error):
+            // backoff was already advanced above so the loop will not hot-spin.
+            let dur = recorded_inconclusive_durs
+                .get(&target.active_node.id)
+                .copied()
+                .unwrap_or_else(|| Duration::from_secs(ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS[0]));
+            let target_label = target
+                .group
+                .as_ref()
+                .map(|g| format!("分组「{}」", g.name))
+                .unwrap_or_else(|| "单节点模式".to_string());
+            let summary = format!(
+                "{target_label}节点「{}」本次复核未返回检测结果，暂保留原状态（{} 秒后再试）",
+                target.active_node.name,
+                dur.as_secs()
+            );
+            last_action_summary = Some(summary.clone());
+            st.log_app_event("info", "保号守卫", &summary);
+            target_statuses.push(AccountGuardTargetStatusDto {
+                target_kind: target.target_kind.to_string(),
+                group_id: target.group.as_ref().map(|g| g.id.clone()),
+                group_name: target.group.as_ref().map(|g| g.name.clone()),
+                node_id: Some(target.active_node.id.clone()),
+                node_name: Some(target.active_node.name.clone()),
+                state: "inconclusive".to_string(),
+                exit_country: None,
+                ip_risk_level: None,
+                checked_services: Vec::new(),
+                failed_services: Vec::new(),
+                reasons: vec!["隔离探针未返回检测结果，已进入退避重试".to_string()],
+                checked_at: Some(Utc::now().to_rfc3339()),
+                last_switched_from: None,
+                last_switched_to: None,
+                closed_connections: 0,
+            });
             continue;
         };
 
@@ -1315,7 +1679,7 @@ async fn run_guard_cycle(
                 ip_risk_level,
                 ..
             } => {
-                backoffs.clear_node(&target.active_node.id);
+                final_active_node_ids.push(target.active_node.id.clone());
                 if let Some(ref g) = target.group {
                     backoffs.clear_group_all_dirty(&g.id);
                 }
@@ -1352,7 +1716,13 @@ async fn run_guard_cycle(
                 }
             }
             AccountGuardVerdict::Inconclusive { reasons, .. } => {
-                let dur = backoffs.record_inconclusive(&target.active_node.id, Instant::now());
+                final_active_node_ids.push(target.active_node.id.clone());
+                let dur = recorded_inconclusive_durs
+                    .get(&target.active_node.id)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        Duration::from_secs(ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS[0])
+                    });
                 let t_dto = build_target_status_from_verdict(
                     target,
                     &report.verdict,
@@ -1388,7 +1758,6 @@ async fn run_guard_cycle(
                 failed_services,
                 ..
             } => {
-                backoffs.clear_node(&target.active_node.id);
                 let reasons_joined = reasons.join("；");
                 st.log_app_event(
                     "warning",
@@ -1406,6 +1775,7 @@ async fn run_guard_cycle(
 
                 // Single-node mode OR auto_switch disabled -> surface clear risk alert without switching.
                 let Some(ref group) = target.group else {
+                    final_active_node_ids.push(target.active_node.id.clone());
                     let summary = format!(
                         "当前单节点「{}」已变脏（{reasons_joined}），请立即切至干净节点保护账号",
                         target.active_node.name
@@ -1436,6 +1806,7 @@ async fn run_guard_cycle(
                 };
 
                 if !guard_cfg.auto_switch_on_risk {
+                    final_active_node_ids.push(target.active_node.id.clone());
                     let summary = format!(
                         "{target_label}节点「{}」已检出异常（{reasons_joined}），当前已关闭自动切离",
                         target.active_node.name
@@ -1466,6 +1837,7 @@ async fn run_guard_cycle(
                 }
 
                 if !manual && backoffs.is_group_all_dirty_backoff(&group.id, Instant::now()) {
+                    final_active_node_ids.push(target.active_node.id.clone());
                     target_statuses.push(build_target_status_from_verdict(
                         target,
                         &report.verdict,
@@ -1485,6 +1857,7 @@ async fn run_guard_cycle(
                     catcloud_core::models::MultiGroupMode::LoadBalanceConsistentHash
                         | catcloud_core::models::MultiGroupMode::LoadBalanceRoundRobin
                 ) {
+                    final_active_node_ids.push(target.active_node.id.clone());
                     if group.fallback_policy == FallbackPolicy::StrictCircuitBreak {
                         match commands::circuit_break_group_to_reject_internal(
                             app,
@@ -1551,7 +1924,8 @@ async fn run_guard_cycle(
                     continue;
                 }
 
-                if *cancel_rx.borrow()
+                if !st.snapshot_runtime().running
+                    || st.snapshot_config().proxy_mode == ProxyMode::Direct
                     || st.shutting_down.load(Ordering::SeqCst)
                     || st.probe_running.load(Ordering::SeqCst)
                 {
@@ -1732,7 +2106,13 @@ async fn run_guard_cycle(
                             .map_err(|_| "busy".to_string());
                             match lock_res {
                                 Ok(_iso_guard) => {
-                                    if *cancel_rx.borrow()
+                                    let (b_cancel_tx, mut b_cancel_rx) =
+                                        tokio::sync::watch::channel(false);
+                                    if let Ok(mut slot) = st.account_guard_cancel_tx.lock() {
+                                        *slot = Some(b_cancel_tx);
+                                    }
+                                    let _b_cancel_slot_guard = CancelSlotGuard { st };
+                                    if *b_cancel_rx.borrow()
                                         || st.shutting_down.load(Ordering::SeqCst)
                                         || st.probe_running.load(Ordering::SeqCst)
                                     {
@@ -1744,7 +2124,7 @@ async fn run_guard_cycle(
                                             chunk,
                                             &probe_defs,
                                             Duration::from_secs(ACCOUNT_GUARD_PER_REQ_TIMEOUT_SECS),
-                                            &mut cancel_rx,
+                                            &mut b_cancel_rx,
                                         )
                                         .await
                                     }
@@ -1824,7 +2204,9 @@ async fn run_guard_cycle(
                                 &target.active_node.id,
                                 anti_pp,
                             );
+                            backoffs.clear_node(&clean_node.id);
                             backoffs.clear_group_all_dirty(&group.id);
+                            final_active_node_ids.push(clean_node.id.clone());
                             total_closed_connections =
                                 total_closed_connections.saturating_add(sw.closed_connections);
 
@@ -1906,6 +2288,7 @@ async fn run_guard_cycle(
                             );
                         }
                         Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                            final_active_node_ids.push(target.active_node.id.clone());
                             st.log_app_event(
                                 "info",
                                 "保号守卫",
@@ -1915,6 +2298,7 @@ async fn run_guard_cycle(
                             );
                         }
                         Err(err) => {
+                            final_active_node_ids.push(target.active_node.id.clone());
                             let summary = format!(
                                 "{target_label}检出风险但自动切离至「{}」失败：{err}",
                                 clean_node.name
@@ -1934,6 +2318,7 @@ async fn run_guard_cycle(
                 } else if !backup_inconclusive_or_aborted
                     && group.fallback_policy == FallbackPolicy::StrictCircuitBreak
                 {
+                    final_active_node_ids.push(target.active_node.id.clone());
                     backoffs.record_group_all_dirty(&group.id, Instant::now());
                     match commands::circuit_break_group_to_reject_internal(
                         app,
@@ -2017,6 +2402,7 @@ async fn run_guard_cycle(
                         }
                     }
                 } else {
+                    final_active_node_ids.push(target.active_node.id.clone());
                     if !backup_inconclusive_or_aborted {
                         backoffs.record_group_all_dirty(&group.id, Instant::now());
                     }
@@ -2067,11 +2453,26 @@ async fn run_guard_cycle(
         .iter()
         .max_by_key(|t| state_severity(&t.state))
         .or_else(|| target_statuses.first());
+    let interval = Duration::from_secs((guard_cfg.interval_min.clamp(3, 120) as u64) * 60);
+    let now_after = Instant::now();
+    let final_active_set: HashSet<&str> = final_active_node_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    backoffs.prune_inactive(&final_active_set);
+    let earliest_active_retry = backoffs.earliest_active_inconclusive_until(&final_active_set);
     let next_check_at = if guard_cfg.enabled {
-        Some(
-            (Utc::now() + chrono::Duration::minutes(guard_cfg.interval_min.clamp(3, 120) as i64))
-                .to_rfc3339(),
-        )
+        let remaining = compute_next_check_remaining(
+            mode,
+            covered_all_targets,
+            interval,
+            last_periodic_run_at,
+            earliest_active_retry,
+            now_after,
+        );
+        let delta = chrono::Duration::from_std(remaining)
+            .unwrap_or_else(|_| chrono::Duration::seconds(remaining.as_secs() as i64));
+        Some((Utc::now() + delta).to_rfc3339())
     } else {
         None
     };
@@ -2104,7 +2505,10 @@ async fn run_guard_cycle(
     };
 
     emit_guard_status(app, st, final_status.clone());
-    Ok(final_status)
+    Ok(GuardCycleOutcome {
+        status: final_status,
+        covered_all_targets,
+    })
 }
 
 /// Spawn the background runtime AI account-protection guard loop.
@@ -2156,12 +2560,26 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
             if manual_requested {
                 backoffs.clear_all();
                 pending_switch_debounce_until = None;
-                let res = run_guard_cycle(&app_h, &st, true, &mut backoffs).await;
-                last_periodic_run_at = Some(Instant::now());
+                let res = run_guard_cycle(
+                    &app_h,
+                    &st,
+                    GuardCycleMode::Manual,
+                    last_periodic_run_at,
+                    &mut backoffs,
+                )
+                .await;
+                if res.is_ok() {
+                    last_periodic_run_at = Some(Instant::now());
+                }
                 let (post_targets, _, _, _) =
                     collect_active_guard_targets(&st, &st.snapshot_config(), Utc::now());
                 last_active_sig = active_signature_for_targets(&post_targets);
-                st.resolve_account_guard_manual_waiters(res);
+                let post_active_ids: HashSet<&str> = post_targets
+                    .iter()
+                    .map(|t| t.active_node.id.as_str())
+                    .collect();
+                backoffs.prune_inactive(&post_active_ids);
+                st.resolve_account_guard_manual_waiters(res.map(|o| o.status));
                 let cur_seq = *st.account_guard_round_tx.borrow();
                 let _ = st.account_guard_round_tx.send(cur_seq.wrapping_add(1));
                 continue;
@@ -2209,9 +2627,13 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
             if sig_changed {
                 let had_prev = !last_active_sig.is_empty();
                 // Fine-grained backoff clearing: only reset backoffs for targets whose active
-                // node actually changed so switching one group never wipes another independent
-                // group's backoff state.
+                // node actually changed or whose scope disappeared, so switching one group never
+                // wipes another independent group's backoff state.
                 let prev_map: HashMap<&str, &str> = last_active_sig
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let cur_map: HashMap<&str, &str> = cur_sig
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
@@ -2220,19 +2642,47 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                     if old_nid != Some(new_nid.as_str()) {
                         backoffs.clear_node(new_nid);
                         if let Some(old) = old_nid {
-                            backoffs.clear_node(old);
+                            if !cur_map.values().any(|&nid| nid == old) {
+                                backoffs.clear_node(old);
+                            }
                         }
                         if scope != "__single__" {
                             backoffs.clear_group_all_dirty(scope);
                         }
                     }
                 }
+                for (old_scope, old_nid) in &prev_map {
+                    if !cur_map.contains_key(*old_scope) {
+                        if !cur_map.values().any(|&nid| nid == *old_nid) {
+                            backoffs.clear_node(*old_nid);
+                        }
+                        if *old_scope != "__single__" {
+                            backoffs.clear_group_all_dirty(*old_scope);
+                        }
+                    }
+                }
+                drop(prev_map);
+                drop(cur_map);
                 last_active_sig = cur_sig;
                 if had_prev {
                     pending_switch_debounce_until =
                         Some(now_inst + Duration::from_secs(ACCOUNT_GUARD_SWITCH_DEBOUNCE_SECS));
                 }
+            } else if cur_sig.is_empty() && !last_active_sig.is_empty() {
+                for (old_scope, old_nid) in &last_active_sig {
+                    backoffs.clear_node(old_nid);
+                    if old_scope != "__single__" {
+                        backoffs.clear_group_all_dirty(old_scope);
+                    }
+                }
+                last_active_sig.clear();
             }
+
+            let active_node_ids: HashSet<&str> = targets
+                .iter()
+                .map(|t| t.active_node.id.as_str())
+                .collect();
+            backoffs.prune_inactive(&active_node_ids);
 
             let any_target_stale = targets.iter().any(|t| {
                 is_l1_snapshot_stale(
@@ -2242,11 +2692,17 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                     now_utc,
                 ) && !backoffs.is_node_in_inconclusive_backoff(&t.active_node.id, now_inst)
             });
+            let inconclusive_retry_due =
+                backoffs.has_due_inconclusive_retry(&active_node_ids, now_inst);
 
             // Cold-start steady-state fix (A-P0-2): when every active target already has a fresh
             // L1 snapshot on startup, anchor `last_periodic_run_at = Some(now_inst)` instead of
             // firing an unconditional startup probe core immediately after the 12s window.
-            if last_periodic_run_at.is_none() && !targets.is_empty() && !any_target_stale {
+            if last_periodic_run_at.is_none()
+                && !targets.is_empty()
+                && !any_target_stale
+                && !inconclusive_retry_due
+            {
                 last_periodic_run_at = Some(now_inst);
             }
 
@@ -2260,7 +2716,7 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
 
             // If a user switched to a node already prewarmed/fresh, expire the debounce cleanly
             // without spawning a redundant probe core.
-            if debounce_ready && !any_target_stale && !periodic_due {
+            if debounce_ready && !any_target_stale && !periodic_due && !inconclusive_retry_due {
                 pending_switch_debounce_until = None;
             }
 
@@ -2268,6 +2724,7 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                 && !targets.is_empty()
                 && ((debounce_ready && any_target_stale)
                     || periodic_due
+                    || inconclusive_retry_due
                     || (last_periodic_run_at.is_none() && any_target_stale));
 
             if should_run_now {
@@ -2281,35 +2738,63 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                     continue;
                 }
                 pending_switch_debounce_until = None;
-                let res = run_guard_cycle(&app_h, &st, false, &mut backoffs).await;
-                last_periodic_run_at = Some(Instant::now());
+                let cycle_mode = if periodic_due {
+                    GuardCycleMode::FullPeriodic
+                } else {
+                    GuardCycleMode::TargetedRetryOrStale
+                };
+                let res = run_guard_cycle(
+                    &app_h,
+                    &st,
+                    cycle_mode,
+                    last_periodic_run_at,
+                    &mut backoffs,
+                )
+                .await;
+                let is_err = res.is_err();
+                if let Ok(ref outcome) = res {
+                    if cycle_mode == GuardCycleMode::FullPeriodic
+                        || (last_periodic_run_at.is_none() && outcome.covered_all_targets)
+                    {
+                        last_periodic_run_at = Some(Instant::now());
+                    }
+                }
                 // Sync `last_active_sig` to the post-cycle active nodes so an automatic
                 // risk-failover switch (A -> B) NEVER re-triggers a 12s switch debounce that
                 // would re-probe B and overwrite the `"switched"` banner on Home.
                 let (post_targets, _, _, _) =
                     collect_active_guard_targets(&st, &st.snapshot_config(), Utc::now());
                 last_active_sig = active_signature_for_targets(&post_targets);
-                st.resolve_account_guard_manual_waiters(res);
+                let post_active_ids: HashSet<&str> = post_targets
+                    .iter()
+                    .map(|t| t.active_node.id.as_str())
+                    .collect();
+                backoffs.prune_inactive(&post_active_ids);
+                st.resolve_account_guard_manual_waiters(res.map(|o| o.status));
                 let cur_seq = *st.account_guard_round_tx.borrow();
                 let _ = st.account_guard_round_tx.send(cur_seq.wrapping_add(1));
+                if is_err {
+                    // Explicit retry sleep when cycle aborted (e.g. busy/cancelled) so a still-due
+                    // periodic/backoff condition can never hot-spin the loop.
+                    let retry_wait = Duration::from_secs(ACCOUNT_GUARD_BUSY_RETRY_SECS.min(15));
+                    let notify = std::sync::Arc::clone(&st.account_guard_wake_notify);
+                    let _ = tokio::time::timeout(retry_wait, notify.notified()).await;
+                }
                 continue;
             }
 
-            // Compute exact sleep until the next interesting event (debounce deadline or periodic interval).
-            let mut next_sleep = Duration::from_secs(30);
-            if let Some(deadline) = pending_switch_debounce_until {
-                if deadline > now_inst {
-                    next_sleep = next_sleep.min(deadline.saturating_duration_since(now_inst));
-                }
-            }
-            if let Some(last) = last_periodic_run_at {
-                let due_at = last + interval;
-                if due_at > now_inst {
-                    next_sleep = next_sleep.min(due_at.saturating_duration_since(now_inst));
-                } else {
-                    next_sleep = Duration::from_secs(5);
-                }
-            }
+            // Compute exact sleep until the next interesting event (debounce deadline,
+            // next active inconclusive retry, or periodic interval), guarding against zero-spin.
+            let next_retry_at = backoffs.next_inconclusive_retry_at(&active_node_ids, now_inst);
+            let next_sleep = compute_guard_loop_next_sleep(
+                now_inst,
+                interval,
+                last_periodic_run_at,
+                pending_switch_debounce_until,
+                next_retry_at,
+                inconclusive_retry_due,
+                debounce_waiting,
+            );
 
             let notify = std::sync::Arc::clone(&st.account_guard_wake_notify);
             let _ = tokio::time::timeout(next_sleep, notify.notified()).await;
@@ -2672,5 +3157,328 @@ mod tests {
             vec!["n-d1-ready", "n-d2-ready", "n-d3-repeat"],
             "all-dirty fallback may include 3+ repeat offenders strictly behind lower-incident nodes"
         );
+    }
+
+    #[test]
+    fn orphan_backoff_node_is_ignored_and_pruned_by_active_set() {
+        let mut tracker = GuardBackoffTracker::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            tracker.record_inconclusive("n-orphan", t0),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            tracker.record_inconclusive("n-active", t0 + Duration::from_secs(100)),
+            Duration::from_secs(120)
+        );
+
+        let active: HashSet<&str> = ["n-active"].into_iter().collect();
+
+        // At t0 + 125s, `n-orphan` is past its 120s deadline, but it is NOT in `active_node_ids`.
+        let t_check = t0 + Duration::from_secs(125);
+        assert!(
+            !tracker.has_due_inconclusive_retry(&active, t_check),
+            "expired orphan backoff node must never wake the guard loop"
+        );
+        assert_eq!(
+            tracker.next_inconclusive_retry_at(&active, t_check),
+            Some(t0 + Duration::from_secs(220))
+        );
+
+        // Pruning removes only inactive entries while keeping active backoff intact.
+        tracker.prune_inactive(&active);
+        assert!(!tracker.inconclusive_counts.contains_key("n-orphan"));
+        assert!(!tracker.inconclusive_until.contains_key("n-orphan"));
+        assert!(tracker.inconclusive_counts.contains_key("n-active"));
+        assert!(tracker.inconclusive_until.contains_key("n-active"));
+    }
+
+    #[test]
+    fn inconclusive_backoff_wakes_on_120_300_600_schedule_and_clears_on_clean() {
+        let mut tracker = GuardBackoffTracker::default();
+        let active: HashSet<&str> = ["n1"].into_iter().collect();
+        let t0 = Instant::now();
+
+        // Tier 1: 120s
+        assert_eq!(tracker.record_inconclusive("n1", t0), Duration::from_secs(120));
+        assert!(!tracker.has_due_inconclusive_retry(&active, t0 + Duration::from_secs(119)));
+        assert_eq!(
+            tracker.next_inconclusive_retry_at(&active, t0 + Duration::from_secs(119)),
+            Some(t0 + Duration::from_secs(120))
+        );
+        assert!(tracker.has_due_inconclusive_retry(&active, t0 + Duration::from_secs(120)));
+        assert_eq!(
+            tracker.next_inconclusive_retry_at(&active, t0 + Duration::from_secs(120)),
+            None
+        );
+
+        // Tier 2: 300s
+        let t1 = t0 + Duration::from_secs(120);
+        assert_eq!(tracker.record_inconclusive("n1", t1), Duration::from_secs(300));
+        assert!(!tracker.has_due_inconclusive_retry(&active, t1 + Duration::from_secs(299)));
+        assert_eq!(
+            tracker.next_inconclusive_retry_at(&active, t1 + Duration::from_secs(299)),
+            Some(t1 + Duration::from_secs(300))
+        );
+        assert!(tracker.has_due_inconclusive_retry(&active, t1 + Duration::from_secs(300)));
+
+        // Tier 3: 600s
+        let t2 = t1 + Duration::from_secs(300);
+        assert_eq!(tracker.record_inconclusive("n1", t2), Duration::from_secs(600));
+        assert!(!tracker.has_due_inconclusive_retry(&active, t2 + Duration::from_secs(599)));
+        assert_eq!(
+            tracker.next_inconclusive_retry_at(&active, t2 + Duration::from_secs(599)),
+            Some(t2 + Duration::from_secs(600))
+        );
+        assert!(tracker.has_due_inconclusive_retry(&active, t2 + Duration::from_secs(600)));
+
+        // Clean recovery clears both deadline and escalation counter back to 120s.
+        let t3 = t2 + Duration::from_secs(600);
+        tracker.clear_node("n1");
+        assert!(!tracker.has_due_inconclusive_retry(&active, t3));
+        assert_eq!(tracker.next_inconclusive_retry_at(&active, t3), None);
+        assert_eq!(tracker.record_inconclusive("n1", t3), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn guard_loop_next_sleep_never_zero_spins_when_debounce_delays_due_retry() {
+        let t0 = Instant::now();
+        let interval = Duration::from_secs(600);
+
+        // Debounce almost expiring (50ms left) while an inconclusive retry is already due ->
+        // must enforce >= 1s floor and NEVER return Duration::ZERO.
+        let sleep_short_debounce = compute_guard_loop_next_sleep(
+            t0,
+            interval,
+            Some(t0),
+            Some(t0 + Duration::from_millis(50)),
+            None,
+            true,
+            true,
+        );
+        assert!(
+            sleep_short_debounce >= Duration::from_secs(1),
+            "expected >= 1s floor when debounce delays a due retry, got {sleep_short_debounce:?}"
+        );
+
+        // Longer debounce (8s left) with due retry preserves exact 8s sleep.
+        let sleep_long_debounce = compute_guard_loop_next_sleep(
+            t0,
+            interval,
+            Some(t0),
+            Some(t0 + Duration::from_secs(8)),
+            None,
+            true,
+            true,
+        );
+        assert_eq!(sleep_long_debounce, Duration::from_secs(8));
+
+        // No debounce, upcoming retry in 12s while periodic interval has 500s left -> wakes at 12s.
+        let sleep_retry_aligned = compute_guard_loop_next_sleep(
+            t0,
+            interval,
+            Some(t0),
+            None,
+            Some(t0 + Duration::from_secs(12)),
+            false,
+            false,
+        );
+        assert_eq!(sleep_retry_aligned, Duration::from_secs(12));
+    }
+
+    #[test]
+    fn targeted_retry_mode_probes_only_due_independent_group_without_probing_healthy_primary() {
+        let now_utc = DateTime::parse_from_rfc3339("2026-12-05T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t0 = Instant::now();
+        let required = vec![AccountGuardService::GoogleClean, AccountGuardService::Gemini];
+
+        let mk_node = |id: &str, name: &str| ProxyNode {
+            id: id.to_string(),
+            name: name.to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+
+        let targets = vec![
+            GuardTargetSpec {
+                target_kind: "primary_group",
+                group: Some(MultiGroup {
+                    id: "g-primary".to_string(),
+                    name: "主力组".to_string(),
+                    ..Default::default()
+                }),
+                active_node: mk_node("n-primary", "TW-Primary"),
+                active_node_id_in_db: Some("n-primary".to_string()),
+                required_services: required.clone(),
+                prewarm_candidates: Vec::new(),
+            },
+            GuardTargetSpec {
+                target_kind: "independent_group",
+                group: Some(MultiGroup {
+                    id: "g-indep-due".to_string(),
+                    name: "独立组A".to_string(),
+                    independent_routing: true,
+                    ..Default::default()
+                }),
+                active_node: mk_node("n-indep-due", "JP-Due"),
+                active_node_id_in_db: Some("n-indep-due".to_string()),
+                required_services: required.clone(),
+                prewarm_candidates: Vec::new(),
+            },
+            GuardTargetSpec {
+                target_kind: "independent_group",
+                group: Some(MultiGroup {
+                    id: "g-indep-cooling".to_string(),
+                    name: "独立组B".to_string(),
+                    independent_routing: true,
+                    ..Default::default()
+                }),
+                active_node: mk_node("n-indep-cooling", "SG-Cooling"),
+                active_node_id_in_db: Some("n-indep-cooling".to_string()),
+                required_services: required.clone(),
+                prewarm_candidates: Vec::new(),
+            },
+        ];
+
+        // All three have fresh L1 snapshots (< 30m old).
+        let mut snaps = HashMap::new();
+        for nid in ["n-primary", "n-indep-due", "n-indep-cooling"] {
+            let mut s = snap_with_l1_times(
+                &[
+                    ("builtin_google_cn", "2026-12-05T02:55:00Z"),
+                    ("builtin_unlock_gemini", "2026-12-05T02:55:00Z"),
+                ],
+                "2026-12-05T02:55:00Z",
+            );
+            s.node_id = nid.to_string();
+            snaps.insert(nid.to_string(), s);
+        }
+
+        let mut backoffs = GuardBackoffTracker::default();
+        // `n-indep-due` entered 120s backoff at t0; `n-indep-cooling` entered 120s backoff at t0 + 60s.
+        backoffs.record_inconclusive("n-indep-due", t0);
+        backoffs.record_inconclusive("n-indep-cooling", t0 + Duration::from_secs(60));
+
+        let t_due = t0 + Duration::from_secs(120);
+
+        // Targeted retry at t0 + 120s selects ONLY `n-indep-due` (index 1);
+        // healthy fresh primary (index 0) and still-cooling sibling (index 2) are NOT probed.
+        assert_eq!(
+            select_target_indices_for_guard_cycle(
+                GuardCycleMode::TargetedRetryOrStale,
+                &targets,
+                &snaps,
+                30,
+                &backoffs,
+                t_due,
+                now_utc,
+            ),
+            vec![1]
+        );
+
+        // FullPeriodic probes primary + due sibling while respecting still-cooling index 2.
+        assert_eq!(
+            select_target_indices_for_guard_cycle(
+                GuardCycleMode::FullPeriodic,
+                &targets,
+                &snaps,
+                30,
+                &backoffs,
+                t_due,
+                now_utc,
+            ),
+            vec![0, 1]
+        );
+
+        // Manual mode probes every active target unconditionally.
+        assert_eq!(
+            select_target_indices_for_guard_cycle(
+                GuardCycleMode::Manual,
+                &targets,
+                &snaps,
+                30,
+                &backoffs,
+                t_due,
+                now_utc,
+            ),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn pre_switch_fallback_fails_closed_for_dirty_or_24h_flagged_candidates() {
+        let services = vec![AccountGuardService::GoogleClean, AccountGuardService::Gemini];
+
+        // 1. Stale snapshot carrying explicit google_clean=false MUST fail closed on lock busy/timeout.
+        let mut dirty_snap = ProbeSnapshot::default();
+        dirty_snap.google_clean = Some(false);
+        let outcome = resolve_pre_switch_fallback_outcome(
+            Some(&dirty_snap),
+            &services,
+            "隔离探针锁忙碌".to_string(),
+        );
+        assert!(
+            matches!(outcome, PreSwitchVerifyOutcome::RiskDetected { .. }),
+            "confirmed dirty candidate must never fail-open when live verify cannot run"
+        );
+
+        // 2. Stale snapshot whose latest pass looked clean/unknown BUT carries a 24h Google dirty record
+        //    MUST also fail closed when live verify cannot confirm cleanliness.
+        let mut recent_dirty_snap = ProbeSnapshot::default();
+        recent_dirty_snap.google_clean = Some(true);
+        recent_dirty_snap.recent_google_dirty_count = 2;
+        let outcome_24h = resolve_pre_switch_fallback_outcome(
+            Some(&recent_dirty_snap),
+            &services,
+            "切前验净超时".to_string(),
+        );
+        assert!(
+            matches!(outcome_24h, PreSwitchVerifyOutcome::RiskDetected { ref reasons } if reasons.iter().any(|r| r.contains("24h"))),
+            "candidate with 24h confirmed dirty hits must never fail-open without live verification"
+        );
+
+        // 3. Truly clean/unknown candidate with zero 24h dirty hits keeps fail-open emergency behavior.
+        let mut clean_snap = ProbeSnapshot::default();
+        clean_snap.google_clean = Some(true);
+        clean_snap.recent_google_dirty_count = 0;
+        let outcome_clean = resolve_pre_switch_fallback_outcome(
+            Some(&clean_snap),
+            &services,
+            "预算不足放行".to_string(),
+        );
+        assert!(matches!(outcome_clean, PreSwitchVerifyOutcome::Inconclusive { .. }));
+
+        // 4. Fresh-snapshot 0ms fast path MUST reject chronic 24h dirty repeaters (>=3 hits),
+        //    force live re-verify (None) on 1-2 hits, and only 0ms-allow 0-hit clean nodes.
+        let now_utc = DateTime::parse_from_rfc3339("2026-12-05T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut fresh_chronic = snap_with_l1_times(
+            &[
+                ("builtin_google_cn", "2026-12-05T02:55:00Z"),
+                ("builtin_unlock_gemini", "2026-12-05T02:55:00Z"),
+            ],
+            "2026-12-05T02:55:00Z",
+        );
+        fresh_chronic.recent_google_dirty_count = 3;
+        assert!(matches!(
+            evaluate_pre_switch_fresh_snapshot(Some(&fresh_chronic), &services, 30, now_utc),
+            Some(PreSwitchVerifyOutcome::RiskDetected { .. })
+        ));
+
+        fresh_chronic.recent_google_dirty_count = 1;
+        assert!(
+            evaluate_pre_switch_fresh_snapshot(Some(&fresh_chronic), &services, 30, now_utc)
+                .is_none(),
+            "candidate with 1-2 24h dirty hits must bypass 0ms fast path and require live 3-pass check"
+        );
+
+        fresh_chronic.recent_google_dirty_count = 0;
+        assert!(matches!(
+            evaluate_pre_switch_fresh_snapshot(Some(&fresh_chronic), &services, 30, now_utc),
+            Some(PreSwitchVerifyOutcome::Clean)
+        ));
     }
 }

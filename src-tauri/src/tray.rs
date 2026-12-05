@@ -24,6 +24,7 @@ pub mod menu_id {
     pub const PREACCEL_TOGGLE: &str = "tray:preaccel:toggle";
     pub const PREACCEL_FAILOVER_NEXT: &str = "tray:preaccel:failover";
     pub const PREACCEL_RELAY_PREFIX: &str = "tray:preaccel:relay:";
+    pub const SUBS_REFRESH_TRAFFIC: &str = "sub_refresh_traffic";
     pub const SUBS_REFRESH_ALL: &str = "tray:subs:refresh_all";
     pub const TOGGLE_SYSTEM_PROXY: &str = "tray:toggle_system_proxy";
     pub const TOGGLE_TUN: &str = "tray:toggle_tun";
@@ -426,6 +427,7 @@ pub enum TrayAction {
     ToggleGlobalPreAccel,
     FailoverPreAccel,
     SelectPreAccelRelay { relay_id: String },
+    RefreshSubscriptionTraffic,
     RefreshSubscriptions,
     ToggleSystemProxy,
     ToggleTun,
@@ -450,6 +452,9 @@ pub fn parse_menu_action(id: &str) -> Option<TrayAction> {
             Some(TrayAction::TogglePreAccel)
         }
         menu_id::PREACCEL_FAILOVER_NEXT => Some(TrayAction::FailoverPreAccel),
+        menu_id::SUBS_REFRESH_TRAFFIC | "tray:subs:refresh_traffic" => {
+            Some(TrayAction::RefreshSubscriptionTraffic)
+        }
         menu_id::SUBS_REFRESH_ALL => Some(TrayAction::RefreshSubscriptions),
         menu_id::TOGGLE_SYSTEM_PROXY => Some(TrayAction::ToggleSystemProxy),
         menu_id::TOGGLE_TUN => Some(TrayAction::ToggleTun),
@@ -923,13 +928,36 @@ pub fn build_tray_menu<R: Runtime>(
         _ => "节点订阅".to_string(),
     };
     let subs_submenu = Submenu::new(app, subs_title, true)?;
+    let has_enabled_url_sub = app
+        .try_state::<crate::commands::AppState>()
+        .and_then(|app_state| {
+            app_state.storage.try_lock().ok().map(|db| {
+                db.list_subscriptions()
+                    .map(|subs| {
+                        subs.iter().any(|s| {
+                            s.enabled
+                                && s.kind == catcloud_core::models::SubscriptionKind::Url
+                        })
+                    })
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or_else(|| !state.subscriptions.items.is_empty());
+    let subs_refresh_traffic = MenuItem::with_id(
+        app,
+        menu_id::SUBS_REFRESH_TRAFFIC,
+        "刷新订阅流量（不断流）",
+        has_enabled_url_sub,
+        None::<&str>,
+    )?;
     let subs_refresh = MenuItem::with_id(
         app,
         menu_id::SUBS_REFRESH_ALL,
-        "立即刷新全部订阅",
+        "更新全部节点",
         true,
         None::<&str>,
     )?;
+    subs_submenu.append(&subs_refresh_traffic)?;
     subs_submenu.append(&subs_refresh)?;
     subs_submenu.append(&PredefinedMenuItem::separator(app)?)?;
     if state.subscriptions.items.is_empty() {
@@ -1395,6 +1423,18 @@ mod tests {
             Some(TrayAction::SelectPreAccelRelay {
                 relay_id: "relay_main".into()
             })
+        );
+        assert_eq!(
+            parse_menu_action(menu_id::SUBS_REFRESH_TRAFFIC),
+            Some(TrayAction::RefreshSubscriptionTraffic)
+        );
+        assert_eq!(
+            parse_menu_action("sub_refresh_traffic"),
+            Some(TrayAction::RefreshSubscriptionTraffic)
+        );
+        assert_eq!(
+            parse_menu_action(menu_id::SUBS_REFRESH_ALL),
+            Some(TrayAction::RefreshSubscriptions)
         );
         assert_eq!(
             parse_menu_action(menu_id::OPEN_DIR_LOGS),

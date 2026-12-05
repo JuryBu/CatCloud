@@ -94,6 +94,8 @@ pub const EVENT_RELAYS_UPDATED: &str = "catcloud://relays-updated";
 
 pub const EVENT_NODES_UPDATED: &str = "catcloud://nodes-updated";
 
+pub const EVENT_SUBSCRIPTIONS_UPDATED: &str = "catcloud://subscriptions-updated";
+
 pub const EVENT_NAVIGATE: &str = "catcloud://navigate";
 
 pub const EVENT_ACCOUNT_GUARD: &str = "catcloud://account-guard";
@@ -118,6 +120,14 @@ pub struct CapsuleDragAnchor {
 }
 
 
+/// Per-subscription traffic-sync backoff window tracked in memory by `(sub_id, url)`.
+#[derive(Debug, Clone, Copy)]
+pub struct SubTrafficBackoffEntry {
+    pub until: Instant,
+    pub direct_only_transient: bool,
+}
+
+
 /// Shared backend state managed by Tauri across commands, tray callbacks, streams, and shortcuts.
 pub struct AppState {
     pub paths: AppPaths,
@@ -128,6 +138,13 @@ pub struct AppState {
     pub live_capture: Arc<LiveCaptureManager>,
     pub lan_sync: Arc<LanSyncManager>,
     pub refreshing_sub_ids: Mutex<HashSet<String>>,
+    pub refreshing_traffic_sub_ids: Mutex<HashSet<String>>,
+    pub sub_traffic_wake_notify: Arc<tokio::sync::Notify>,
+    pub sub_traffic_backoff: Mutex<HashMap<(String, String), SubTrafficBackoffEntry>>,
+    /// URLs replaced on unlocked subscriptions while awaiting an explicit user action
+    /// ("Update Nodes" or manual "Refresh Traffic"), preventing background/on-page-visit
+    /// traffic probes from burning single-use / burn-after-reading URLs ahead of time.
+    pub pending_manual_node_refresh_urls: Mutex<HashMap<String, String>>,
     pub capsule_drag: Mutex<Option<CapsuleDragAnchor>>,
     pub node_health_pool: Arc<RwLock<NodeHealthPool>>,
     pub windivert_installing: Arc<AtomicBool>,
@@ -176,6 +193,7 @@ pub struct AppState {
     /// Shared per-group automatic switch cooldown timestamps across watchdog & storm-guard paths.
     pub group_last_auto_switch_at: RwLock<HashMap<String, Instant>>,
     pub started_at: Instant,
+    pub app_started_at: Instant,
     /// In-memory `(was_sys_proxy, was_eff_tun)` takeover combination captured before power-off
     /// (never persisted to disk; cold startup always begins with `None`).
     pub power_off_takeover_memory: Mutex<Option<(bool, bool)>>,
@@ -398,6 +416,8 @@ impl AppState {
     ) -> Self {
         cfg.preaccel.reconcile_unified_enabled();
         cfg.account_guard.normalize();
+        cfg.subscription.normalize();
+        config::normalize_tun_route_exclude_addresses_in_place(&mut cfg.tun.route_exclude_addresses);
         if reconcile_legacy_onboarding_completed(&mut cfg, &storage) {
             let _ = config::save(&paths, &cfg);
         }
@@ -417,6 +437,7 @@ impl AppState {
         let initial_log_level = cfg.log_level.clone();
         let initial_guard_status = AccountGuardStatusDto::initial_for_config(&cfg.account_guard);
         let (account_guard_round_tx, _account_guard_round_rx) = tokio::sync::watch::channel(0u64);
+        let started_now = Instant::now();
         Self {
             paths,
             config: RwLock::new(Arc::new(cfg)),
@@ -426,6 +447,10 @@ impl AppState {
             live_capture,
             lan_sync,
             refreshing_sub_ids: Mutex::new(HashSet::new()),
+            refreshing_traffic_sub_ids: Mutex::new(HashSet::new()),
+            sub_traffic_wake_notify: Arc::new(tokio::sync::Notify::new()),
+            sub_traffic_backoff: Mutex::new(HashMap::new()),
+            pending_manual_node_refresh_urls: Mutex::new(HashMap::new()),
             capsule_drag: Mutex::new(None),
             node_health_pool: Arc::new(RwLock::new(NodeHealthPool::new())),
             windivert_installing: Arc::new(AtomicBool::new(false)),
@@ -467,7 +492,8 @@ impl AppState {
             tun_fallback_reason: RwLock::new(None),
             third_party_tun_conflict: RwLock::new(None),
             group_last_auto_switch_at: RwLock::new(HashMap::new()),
-            started_at: Instant::now(),
+            started_at: started_now,
+            app_started_at: started_now,
             power_off_takeover_memory: Mutex::new(None),
             pending_nav: Mutex::new(None),
             dns_tls_log_cache: Mutex::new(None),
@@ -503,6 +529,122 @@ impl AppState {
 
     pub fn wake_account_guard(&self) {
         self.account_guard_wake_notify.notify_one();
+    }
+
+    pub fn wake_sub_traffic_refresh(&self) {
+        self.sub_traffic_wake_notify.notify_one();
+    }
+
+    pub fn is_sub_traffic_backed_off(&self, sub_id: &str, url: &str) -> bool {
+        let sid = sub_id.trim();
+        let trimmed_url = url.trim();
+        if sid.is_empty() || trimmed_url.is_empty() {
+            return false;
+        }
+        let key = (sid.to_string(), trimmed_url.to_string());
+        let now = Instant::now();
+        let mut guard = self
+            .sub_traffic_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.get(&key).copied() {
+            Some(entry) if now < entry.until => true,
+            Some(_) => {
+                guard.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn record_sub_traffic_backoff(
+        &self,
+        sub_id: &str,
+        url: &str,
+        duration: Duration,
+        direct_only_transient: bool,
+    ) {
+        let sid = sub_id.trim();
+        let trimmed_url = url.trim();
+        if sid.is_empty() || trimmed_url.is_empty() || duration.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .sub_traffic_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| now < entry.until);
+        guard.insert(
+            (sid.to_string(), trimmed_url.to_string()),
+            SubTrafficBackoffEntry {
+                until: now + duration,
+                direct_only_transient,
+            },
+        );
+    }
+
+    pub fn clear_sub_traffic_backoff_for_sub(&self, sub_id: &str) {
+        let sid = sub_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .sub_traffic_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(id, _), _| id != sid);
+    }
+
+    /// Clear all direct-only transient traffic-sync backoffs after the proxy core becomes active
+    /// and wake the background sync loop so proxy-required feeds can retry promptly.
+    pub fn clear_direct_only_sub_traffic_backoffs(&self) {
+        {
+            let mut guard = self
+                .sub_traffic_backoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, entry| !entry.direct_only_transient);
+        }
+        self.wake_sub_traffic_refresh();
+    }
+
+    pub fn mark_pending_manual_node_refresh(&self, sub_id: &str, url: &str) {
+        let sid = sub_id.trim();
+        let norm_url = url.trim();
+        if sid.is_empty() || norm_url.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .pending_manual_node_refresh_urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(sid.to_string(), norm_url.to_string());
+    }
+
+    pub fn clear_pending_manual_node_refresh(&self, sub_id: &str) {
+        let sid = sub_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .pending_manual_node_refresh_urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(sid);
+    }
+
+    pub fn is_pending_manual_node_refresh(&self, sub_id: &str, url: &str) -> bool {
+        let sid = sub_id.trim();
+        let norm_url = url.trim();
+        if sid.is_empty() || norm_url.is_empty() {
+            return false;
+        }
+        let guard = self
+            .pending_manual_node_refresh_urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(sid).is_some_and(|pending| pending == norm_url)
     }
 
     pub fn register_account_guard_manual_waiter(

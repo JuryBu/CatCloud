@@ -361,17 +361,101 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
         });
     }
 
-    // 2. Core log forwarder -> persists Mihomo warn/error and throttled info lines to rotating
-    // `catcloud.log`, and emits `catcloud://core-log` only while the main window is visible.
+    // 2. Core log forwarder -> persists Mihomo warn/error (with bounded repetitive-error folding
+    //    so a dead upstream node spamming identical EOF/connect errors never wipes 6 MiB rotating
+    //    logs) and throttled info lines to `catcloud.log`, and emits `catcloud://core-log` only
+    //    while the main window is visible.
     {
         let app_h = app.clone();
         let mut rx_logs = state.telemetry.subscribe_logs();
         tauri::async_runtime::spawn(async move {
             let mut last_info_persisted: Option<Instant> = None;
+            let mut warn_fold_key: Option<String> = None;
+            let mut warn_fold_window_start = Instant::now();
+            let mut warn_fold_in_window: usize = 0;
+            let mut warn_fold_suppressed: usize = 0;
+            let mut warn_fold_sample = String::new();
+            let mut warn_fold_last_ts = String::new();
+            const WARN_FOLD_WINDOW: Duration = Duration::from_secs(10);
+            const WARN_FOLD_BURST_ALLOW: usize = 5;
+
+            let normalize_warn_signature = |payload: &str| -> Option<String> {
+                let lower = payload.to_ascii_lowercase();
+                if lower.contains("failed to create session")
+                    || lower.contains("connect error:")
+                    || lower.contains("dial ")
+                    || lower.contains("eof")
+                {
+                    let tail = payload
+                        .rsplit("-->")
+                        .next()
+                        .unwrap_or(payload)
+                        .trim();
+                    let sig: String = tail.chars().take(96).collect();
+                    Some(sig)
+                } else {
+                    None
+                }
+            };
+
+            let flush_folded_warn = |app_h: &tauri::AppHandle,
+                                     warn_fold_key: &mut Option<String>,
+                                     warn_fold_in_window: &mut usize,
+                                     warn_fold_suppressed: &mut usize,
+                                     warn_fold_sample: &str,
+                                     warn_fold_last_ts: &str| {
+                if *warn_fold_suppressed > 0 {
+                    if let Some(st) = app_h.try_state::<AppState>() {
+                        let ts = if warn_fold_last_ts.is_empty() {
+                            chrono::Utc::now().to_rfc3339()
+                        } else {
+                            warn_fold_last_ts.to_string()
+                        };
+                        st.app_logger.append_formatted(
+                            &ts,
+                            "warning",
+                            "mihomo",
+                            &format!(
+                                "[同类连接告警已折叠 {} 条，样本：{}]",
+                                *warn_fold_suppressed, warn_fold_sample
+                            ),
+                        );
+                    }
+                }
+                *warn_fold_key = None;
+                *warn_fold_in_window = 0;
+                *warn_fold_suppressed = 0;
+            };
+
             loop {
-                match rx_logs.recv().await {
+                let recv_res = if warn_fold_suppressed > 0 {
+                    let deadline = tokio::time::Instant::from_std(
+                        warn_fold_window_start + WARN_FOLD_WINDOW,
+                    );
+                    tokio::select! {
+                        r = rx_logs.recv() => Some(r),
+                        _ = tokio::time::sleep_until(deadline) => None,
+                    }
+                } else {
+                    Some(rx_logs.recv().await)
+                };
+
+                let Some(recv_outcome) = recv_res else {
+                    flush_folded_warn(
+                        &app_h,
+                        &mut warn_fold_key,
+                        &mut warn_fold_in_window,
+                        &mut warn_fold_suppressed,
+                        &warn_fold_sample,
+                        &warn_fold_last_ts,
+                    );
+                    continue;
+                };
+
+                match recv_outcome {
                     Ok(line) => {
                         if let Some(st) = app_h.try_state::<AppState>() {
+                            // Storm detection ALWAYS sees 100% raw Mihomo logs before any folding.
                             st.observe_mihomo_log_for_storm(&line.level, &line.payload);
                             let now = Instant::now();
                             if app_log::should_persist_mihomo_log(
@@ -380,15 +464,80 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                                 last_info_persisted,
                                 now,
                             ) {
-                                if app_log::normalize_log_level(&line.level) == "info" {
+                                let norm_level = app_log::normalize_log_level(&line.level);
+                                if norm_level == "info" {
+                                    if warn_fold_suppressed > 0
+                                        && now.saturating_duration_since(warn_fold_window_start)
+                                            >= WARN_FOLD_WINDOW
+                                    {
+                                        flush_folded_warn(
+                                            &app_h,
+                                            &mut warn_fold_key,
+                                            &mut warn_fold_in_window,
+                                            &mut warn_fold_suppressed,
+                                            &warn_fold_sample,
+                                            &warn_fold_last_ts,
+                                        );
+                                    }
                                     last_info_persisted = Some(now);
+                                    st.app_logger.append_formatted(
+                                        &line.timestamp,
+                                        &line.level,
+                                        "mihomo",
+                                        &line.payload,
+                                    );
+                                } else {
+                                    let sig = normalize_warn_signature(&line.payload);
+                                    let mut should_write_line = true;
+                                    match sig {
+                                        Some(key) => {
+                                            let same_key = warn_fold_key.as_deref() == Some(key.as_str());
+                                            let in_window = now.saturating_duration_since(warn_fold_window_start)
+                                                < WARN_FOLD_WINDOW;
+                                            if same_key && in_window {
+                                                warn_fold_in_window += 1;
+                                                if warn_fold_in_window > WARN_FOLD_BURST_ALLOW {
+                                                    warn_fold_suppressed += 1;
+                                                    warn_fold_last_ts = line.timestamp.clone();
+                                                    should_write_line = false;
+                                                }
+                                            } else {
+                                                flush_folded_warn(
+                                                    &app_h,
+                                                    &mut warn_fold_key,
+                                                    &mut warn_fold_in_window,
+                                                    &mut warn_fold_suppressed,
+                                                    &warn_fold_sample,
+                                                    &warn_fold_last_ts,
+                                                );
+                                                warn_fold_key = Some(key);
+                                                warn_fold_window_start = now;
+                                                warn_fold_in_window = 1;
+                                                warn_fold_suppressed = 0;
+                                                warn_fold_sample = line.payload.chars().take(120).collect();
+                                                warn_fold_last_ts = line.timestamp.clone();
+                                            }
+                                        }
+                                        None => {
+                                            flush_folded_warn(
+                                                &app_h,
+                                                &mut warn_fold_key,
+                                                &mut warn_fold_in_window,
+                                                &mut warn_fold_suppressed,
+                                                &warn_fold_sample,
+                                                &warn_fold_last_ts,
+                                            );
+                                        }
+                                    }
+                                    if should_write_line {
+                                        st.app_logger.append_formatted(
+                                            &line.timestamp,
+                                            &line.level,
+                                            "mihomo",
+                                            &line.payload,
+                                        );
+                                    }
                                 }
-                                st.app_logger.append_formatted(
-                                    &line.timestamp,
-                                    &line.level,
-                                    "mihomo",
-                                    &line.payload,
-                                );
                             }
                         }
                         if lifecycle::is_main_window_visible(&app_h) {
@@ -397,7 +546,17 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        flush_folded_warn(
+                            &app_h,
+                            &mut warn_fold_key,
+                            &mut warn_fold_in_window,
+                            &mut warn_fold_suppressed,
+                            &warn_fold_sample,
+                            &warn_fold_last_ts,
+                        );
+                        break;
+                    }
                 }
             }
         });

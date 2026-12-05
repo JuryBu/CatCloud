@@ -1067,4 +1067,164 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn cli_parses_sub_refresh_traffic_update_and_force_flags() {
+        let rt_all = Cli::try_parse_from(["catcloud", "sub", "refresh-traffic", "--all"])
+            .expect("sub refresh-traffic --all");
+        let Commands::Sub {
+            action: commands::SubCommand::RefreshTraffic { id, all },
+        } = rt_all.command
+        else {
+            panic!("expected Sub::RefreshTraffic");
+        };
+        assert!(id.is_none());
+        assert!(all);
+
+        let rt_id = Cli::try_parse_from(["catcloud", "sub", "refresh-traffic", "--id", "sub-1"])
+            .expect("sub refresh-traffic --id sub-1");
+        let Commands::Sub {
+            action: commands::SubCommand::RefreshTraffic { id, all },
+        } = rt_id.command
+        else {
+            panic!("expected Sub::RefreshTraffic");
+        };
+        assert_eq!(id.as_deref(), Some("sub-1"));
+        assert!(!all);
+
+        let rt_default =
+            Cli::try_parse_from(["catcloud", "sub", "refresh-traffic"]).expect("default");
+        let Commands::Sub {
+            action: commands::SubCommand::RefreshTraffic { id, all },
+        } = rt_default.command
+        else {
+            panic!("expected Sub::RefreshTraffic");
+        };
+        assert!(id.is_none());
+        assert!(!all);
+
+        assert!(
+            Cli::try_parse_from([
+                "catcloud",
+                "sub",
+                "refresh-traffic",
+                "--id",
+                "sub-1",
+                "--all",
+            ])
+            .is_err(),
+            "--id and --all must conflict on sub refresh-traffic"
+        );
+
+        let upd = Cli::try_parse_from([
+            "catcloud",
+            "sub",
+            "update",
+            "sub-1",
+            "--name",
+            "新名",
+            "--url",
+            "https://example.invalid/new",
+            "--lock-nodes",
+            "true",
+        ])
+        .expect("sub update");
+        let Commands::Sub {
+            action:
+                commands::SubCommand::Update {
+                    sub_id,
+                    name,
+                    url,
+                    lock_nodes,
+                },
+        } = upd.command
+        else {
+            panic!("expected Sub::Update");
+        };
+        assert_eq!(sub_id, "sub-1");
+        assert_eq!(name.as_deref(), Some("新名"));
+        assert_eq!(url.as_deref(), Some("https://example.invalid/new"));
+        assert_eq!(lock_nodes, Some(true));
+
+        let upd_unlock = Cli::try_parse_from([
+            "catcloud",
+            "sub",
+            "update",
+            "sub-1",
+            "--lock-nodes",
+            "false",
+            "--json",
+        ])
+        .expect("sub update unlock");
+        assert!(upd_unlock.json);
+        let Commands::Sub {
+            action:
+                commands::SubCommand::Update {
+                    sub_id,
+                    name,
+                    url,
+                    lock_nodes,
+                },
+        } = upd_unlock.command
+        else {
+            panic!("expected Sub::Update");
+        };
+        assert_eq!(sub_id, "sub-1");
+        assert!(name.is_none());
+        assert!(url.is_none());
+        assert_eq!(lock_nodes, Some(false));
+
+        let rf_force = Cli::try_parse_from(["catcloud", "sub", "refresh", "--id", "sub-1", "--force"])
+            .expect("sub refresh --id sub-1 --force");
+        let Commands::Sub {
+            action:
+                commands::SubCommand::Refresh {
+                    sub_id,
+                    id,
+                    all,
+                    force,
+                },
+        } = rf_force.command
+        else {
+            panic!("expected Sub::Refresh");
+        };
+        assert!(sub_id.is_none());
+        assert_eq!(id.as_deref(), Some("sub-1"));
+        assert!(!all);
+        assert!(force);
+
+        let rf_default = Cli::try_parse_from(["catcloud", "sub", "refresh", "--id", "sub-1"])
+            .expect("sub refresh --id sub-1");
+        let Commands::Sub {
+            action: commands::SubCommand::Refresh { force, .. },
+        } = rf_default.command
+        else {
+            panic!("expected Sub::Refresh");
+        };
+        assert!(!force, "--force must default to false");
+
+        let rf_all = Cli::try_parse_from(["catcloud", "sub", "refresh", "--all"])
+            .expect("sub refresh --all");
+        let Commands::Sub {
+            action:
+                commands::SubCommand::Refresh {
+                    sub_id,
+                    id,
+                    all,
+                    force,
+                },
+        } = rf_all.command
+        else {
+            panic!("expected Sub::Refresh");
+        };
+        assert!(sub_id.is_none());
+        assert!(id.is_none());
+        assert!(all);
+        assert!(!force);
+
+        assert!(
+            Cli::try_parse_from(["catcloud", "sub", "refresh", "--id", "sub-1", "--all"]).is_err(),
+            "--id and --all must conflict on sub refresh"
+        );
+    }
 }

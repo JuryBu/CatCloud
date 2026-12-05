@@ -42,6 +42,10 @@ pub struct SubscriptionUserInfo {
     pub total_bytes: u64,
     pub expire_timestamp: Option<i64>,
     pub expires_at: Option<String>,
+    /// True when the `expire=` field was explicitly present in the header (even when `expire=0`),
+    /// distinguishing an explicit "unlimited / cleared expiry" from an omitted field.
+    #[serde(default)]
+    pub has_expire_field: bool,
 }
 
 impl SubscriptionUserInfo {
@@ -50,6 +54,67 @@ impl SubscriptionUserInfo {
         self.upload_bytes.saturating_add(self.download_bytes)
     }
 }
+
+/// Lightweight traffic-only probe result obtained via `HEAD` (or header-only `GET` fallback)
+/// without reading or parsing proxy nodes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FetchedSubscriptionTraffic {
+    pub userinfo: Option<SubscriptionUserInfo>,
+    pub userinfo_header: Option<String>,
+    pub used_proxy: Option<String>,
+    pub used_get_fallback: bool,
+}
+
+/// Structured failure taxonomy for lightweight traffic-only subscription probes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TrafficFetchError {
+    /// Invalid URL or missing parameters (non-network).
+    InvalidInput { message: String },
+    /// Confirmed permanent auth/gone status (e.g., 401/410, or proxy-confirmed 404).
+    /// Callers may place `(sub_id, url)` into long backoff (e.g., 12h) until URL changes or manual refresh.
+    PermanentAuthOrGone { status: u16, message: String },
+    /// Reached a valid 2xx response on the final candidate route, but no parseable `Subscription-Userinfo`
+    /// header was provided by the upstream server.
+    NoUserInfo {
+        message: String,
+        used_proxy: Option<String>,
+    },
+    /// Transient network, timeout, 5xx, rate-limit, or direct-only 403/404 failure.
+    Transient {
+        message: String,
+        /// True when only direct route(s) were tried (no proxy candidate available);
+        /// callers should clear short backoff once the proxy core becomes active.
+        direct_only: bool,
+    },
+}
+
+impl TrafficFetchError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::InvalidInput { message }
+            | Self::PermanentAuthOrGone { message, .. }
+            | Self::NoUserInfo { message, .. }
+            | Self::Transient { message, .. } => message.as_str(),
+        }
+    }
+
+    pub fn should_long_backoff(&self) -> bool {
+        matches!(self, Self::PermanentAuthOrGone { .. } | Self::NoUserInfo { .. })
+    }
+
+    pub fn is_direct_only_transient(&self) -> bool {
+        matches!(self, Self::Transient { direct_only: true, .. })
+    }
+}
+
+impl std::fmt::Display for TrafficFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for TrafficFetchError {}
 
 /// Detected wire format of a subscription payload.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -158,6 +223,7 @@ pub fn parse_userinfo_header(header: &str) -> Option<SubscriptionUserInfo> {
             "expire" => {
                 if let Some(ts) = parse_i64_flexible(val) {
                     matched_any = true;
+                    info.has_expire_field = true;
                     if ts > 0 {
                         info.expire_timestamp = Some(ts);
                         info.expires_at = DateTime::<Utc>::from_timestamp(ts, 0)
@@ -519,12 +585,66 @@ pub fn detect_region_code(name: &str) -> String {
         ("AQ", "AQ"),
     ];
     for &(token, code) in TOKEN_RULES {
-        if contains_ascii_token(&upper, token) {
+        if token == "GB" {
+            if contains_gb_region_token(name, &upper) {
+                return code.to_string();
+            }
+        } else if contains_ascii_token(&upper, token) {
             return code.to_string();
         }
     }
 
     "UNK".to_string()
+}
+
+/// Match standalone `GB` as United Kingdom (`UK`) only when it is NOT a traffic capacity unit
+/// (such as `100GB`, `12.5 GB`, `GB/月`) or a traffic-notice pseudo-node name (`剩余流量：xxx GB`).
+/// Real UK indicators (`🇬🇧`, `英国`, `伦敦`, `UK`, `GBR`) are already matched before reaching here.
+fn contains_gb_region_token(original_name: &str, haystack_upper: &str) -> bool {
+    const TRAFFIC_NOTICE_KEYWORDS: &[&str] = &[
+        "剩余流量",
+        "剩餘流量",
+        "已用流量",
+        "到期",
+        "套餐",
+        "重置",
+        "官网",
+        "官網",
+        "流量",
+    ];
+    if TRAFFIC_NOTICE_KEYWORDS
+        .iter()
+        .any(|kw| original_name.contains(kw))
+    {
+        return false;
+    }
+
+    let bytes = haystack_upper.as_bytes();
+    for (start, _) in haystack_upper.match_indices("GB") {
+        let end = start + 2;
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphabetic();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphabetic();
+        if !left_ok || !right_ok {
+            continue;
+        }
+
+        // Skip capacity units preceded by digits (with optional whitespace), e.g. `100GB`, `12.5 GB`.
+        let mut prev = start;
+        while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+            prev -= 1;
+        }
+        if prev > 0 && bytes[prev - 1].is_ascii_digit() {
+            continue;
+        }
+
+        // Skip unit suffixes like `GB/月`, `GB/S`.
+        if end < bytes.len() && bytes[end] == b'/' {
+            continue;
+        }
+
+        return true;
+    }
+    false
 }
 
 /// Detect whether a node uses a native TLS/REALITY/443 transport profile
@@ -1736,6 +1856,277 @@ pub async fn fetch_subscription_url_with_fallback_timeout(
     )))
 }
 
+enum TrafficAttemptOutcome {
+    Found(FetchedSubscriptionTraffic),
+    NoUserInfo(Option<String>),
+    Permanent { status: u16, message: String },
+    Retryable(String),
+}
+
+async fn fetch_traffic_single_route(
+    parsed_url: &Url,
+    timeout: Duration,
+    opts: &FetchOptions,
+    has_more: bool,
+) -> TrafficAttemptOutcome {
+    let connect_timeout = effective_connect_timeout(timeout, has_more);
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(connect_timeout)
+        .user_agent(opts.user_agent.as_str());
+
+    let mut used_proxy: Option<String> = None;
+    if opts.no_proxy {
+        builder = builder.no_proxy();
+    } else if let Some(ref proxy_url) = opts.proxy_url {
+        let trimmed_proxy = proxy_url.trim();
+        if !trimmed_proxy.is_empty() {
+            let proxy = match reqwest::Proxy::all(trimmed_proxy) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::debug!(
+                        proxy = %sanitize_proxy_label(trimmed_proxy),
+                        error = %e,
+                        "invalid subscription traffic proxy configuration"
+                    );
+                    return TrafficAttemptOutcome::Retryable(format!(
+                        "代理地址「{}」配置无效，请检查协议与端口格式",
+                        sanitize_proxy_label(trimmed_proxy),
+                    ));
+                }
+            };
+            builder = builder.proxy(proxy);
+            used_proxy = Some(trimmed_proxy.to_string());
+        }
+    }
+
+    let client = match builder.build() {
+        Ok(c) => c,
+        Err(e) => {
+            return TrafficAttemptOutcome::Retryable(format!(
+                "初始化网络客户端失败：{}",
+                format_reqwest_error_zh(&e)
+            ));
+        }
+    };
+
+    // Phase 1: Lightweight HEAD (0-byte body)
+    match client.head(parsed_url.clone()).send().await {
+        Ok(response) => {
+            let status = response.status();
+            let header_val = response
+                .headers()
+                .get("subscription-userinfo")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            drop(response);
+
+            if status.is_success() {
+                if let Some(ref raw) = header_val {
+                    if let Some(userinfo) = parse_userinfo_header(raw) {
+                        return TrafficAttemptOutcome::Found(FetchedSubscriptionTraffic {
+                            userinfo: Some(userinfo),
+                            userinfo_header: header_val,
+                            used_proxy,
+                            used_get_fallback: false,
+                        });
+                    }
+                }
+            } else {
+                let code = status.as_u16();
+                if !matches!(code, 400 | 401 | 403 | 404 | 405 | 410 | 501) {
+                    return TrafficAttemptOutcome::Retryable(format_http_status_zh(status));
+                }
+            }
+        }
+        Err(e) => {
+            return TrafficAttemptOutcome::Retryable(format_reqwest_error_zh(&e));
+        }
+    }
+
+    // Phase 2: Header-only GET fallback on the SAME route — read headers and immediately drop
+    // response without reading or parsing any response body.
+    let response = match client.get(parsed_url.clone()).send().await {
+        Ok(r) => r,
+        Err(e) => return TrafficAttemptOutcome::Retryable(format_reqwest_error_zh(&e)),
+    };
+    let status = response.status();
+    let header_val = response
+        .headers()
+        .get("subscription-userinfo")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let content_type_is_html = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().contains("text/html"))
+        .unwrap_or(false);
+    // Explicitly drop response immediately so zero body bytes are buffered or parsed.
+    drop(response);
+
+    if status.is_success() {
+        if let Some(ref raw) = header_val {
+            if let Some(userinfo) = parse_userinfo_header(raw) {
+                return TrafficAttemptOutcome::Found(FetchedSubscriptionTraffic {
+                    userinfo: Some(userinfo),
+                    userinfo_header: header_val,
+                    used_proxy,
+                    used_get_fallback: true,
+                });
+            }
+        }
+        // An HTML page (captive portal, regional block page, CF challenge) without a valid
+        // Subscription-Userinfo header is NEVER a valid headerless subscription; treat it as
+        // retryable/transient so direct-only attempts never lock out auto-refresh for 12h.
+        if content_type_is_html {
+            return TrafficAttemptOutcome::Retryable(
+                "订阅链接返回了网页响应且缺少流量头（可能被拦截或需经代理拉取）".to_string(),
+            );
+        }
+        if has_more {
+            return TrafficAttemptOutcome::Retryable(
+                "当前路径响应缺少 Subscription-Userinfo 流量头（将尝试下一条路径）".to_string(),
+            );
+        }
+        return TrafficAttemptOutcome::NoUserInfo(used_proxy);
+    }
+
+    let code = status.as_u16();
+    let msg = format_http_status_zh(status);
+    match code {
+        401 | 404 | 410 => {
+            // Confirm 401/404/410 as permanent only when verified via proxy; a direct-only
+            // failure without proxy may be regional interception / captive portal and stays
+            // transient so starting the proxy core clears backoff and re-verifies automatically.
+            if !opts.no_proxy {
+                TrafficAttemptOutcome::Permanent {
+                    status: code,
+                    message: msg,
+                }
+            } else {
+                TrafficAttemptOutcome::Retryable(msg)
+            }
+        }
+        _ => TrafficAttemptOutcome::Retryable(msg),
+    }
+}
+
+/// Lightweight traffic-only subscription probe that strictly NEVER reads or parses proxy nodes:
+/// - Tries each candidate route in order (direct / local proxy).
+/// - Sends `HEAD` first (0-byte body). If `HEAD` returns `400/401/403/404/405/410/501` or `2xx`
+///   without a valid `Subscription-Userinfo` header, falls back to a header-only `GET` on the same
+///   route and drops the response immediately without reading the body.
+/// - Distinguishes permanent auth/gone errors (`401/410`, proxy-confirmed `404`), valid `NoUserInfo`,
+///   and transient / direct-only failures so callers can apply safe backoff without locking direct 403s.
+pub async fn fetch_subscription_traffic_only_with_fallback(
+    url: &str,
+    timeout: Duration,
+    proxy_candidates: &[Option<String>],
+    base_opts: &FetchOptions,
+) -> Result<FetchedSubscriptionTraffic, TrafficFetchError> {
+    let normalized_url = normalize_subscription_input_url(url);
+    let parsed_url = validate_subscription_http_url(&normalized_url)
+        .map_err(|e| TrafficFetchError::InvalidInput {
+            message: e.to_string(),
+        })?;
+
+    let mut normalized: Vec<Option<String>> = Vec::with_capacity(proxy_candidates.len().max(1));
+    let mut seen_direct = false;
+    let mut seen_proxies: HashSet<String> = HashSet::new();
+    for candidate in proxy_candidates {
+        match candidate {
+            None => {
+                if !seen_direct {
+                    seen_direct = true;
+                    normalized.push(None);
+                }
+            }
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let key = trimmed.to_ascii_lowercase();
+                if seen_proxies.insert(key) {
+                    normalized.push(Some(trimmed.to_string()));
+                }
+            }
+        }
+    }
+    if normalized.is_empty() {
+        normalized.push(None);
+    }
+
+    let has_any_proxy = normalized.iter().any(Option::is_some);
+    let total = normalized.len();
+    let mut attempts: Vec<(String, String)> = Vec::with_capacity(total);
+    let mut saw_no_userinfo: Option<Option<String>> = None;
+    let mut saw_permanent: Option<(u16, String)> = None;
+
+    for (idx, candidate) in normalized.into_iter().enumerate() {
+        let has_more = idx + 1 < total;
+        let (label, attempt_opts) = match candidate {
+            None => (
+                "直连".to_string(),
+                FetchOptions {
+                    no_proxy: true,
+                    proxy_url: None,
+                    user_agent: base_opts.user_agent.clone(),
+                },
+            ),
+            Some(proxy) => (
+                format!("经代理 {}", sanitize_proxy_label(&proxy)),
+                FetchOptions {
+                    no_proxy: false,
+                    proxy_url: Some(proxy),
+                    user_agent: base_opts.user_agent.clone(),
+                },
+            ),
+        };
+
+        match fetch_traffic_single_route(&parsed_url, timeout, &attempt_opts, has_more).await {
+            TrafficAttemptOutcome::Found(fetched) => return Ok(fetched),
+            TrafficAttemptOutcome::Permanent { status, message } => {
+                saw_permanent = Some((status, message));
+                break;
+            }
+            TrafficAttemptOutcome::NoUserInfo(used_proxy) => {
+                saw_no_userinfo = Some(used_proxy);
+            }
+            TrafficAttemptOutcome::Retryable(reason) => {
+                attempts.push((label, reason));
+            }
+        }
+    }
+
+    if let Some((status, message)) = saw_permanent {
+        return Err(TrafficFetchError::PermanentAuthOrGone { status, message });
+    }
+    if let Some(used_proxy) = saw_no_userinfo {
+        return Err(TrafficFetchError::NoUserInfo {
+            message: "该订阅未返回流量统计头（无 Subscription-Userinfo）".to_string(),
+            used_proxy,
+        });
+    }
+
+    let message = if attempts.len() == 1 {
+        let (label, reason) = &attempts[0];
+        format!("同步流量失败（{label}）：{reason}")
+    } else {
+        let summary = attempts
+            .iter()
+            .map(|(label, reason)| format!("{label}：{reason}"))
+            .collect::<Vec<_>>()
+            .join("；");
+        format!("同步流量失败，已尝试多条路径仍未成功（{summary}）")
+    };
+    Err(TrafficFetchError::Transient {
+        message,
+        direct_only: !has_any_proxy,
+    })
+}
+
 /// Fetch and parse a subscription using default options (`no_proxy = true`).
 pub async fn fetch_and_parse_subscription(
     sub: &SubscriptionRecord,
@@ -1921,6 +2312,7 @@ pub fn apply_parsed_subscription(
 
     let count = storage.replace_subscription_nodes(&sub.id, &parsed.nodes)?;
     let now = Utc::now().to_rfc3339();
+    let has_userinfo = parsed.userinfo.is_some();
     let used = parsed.userinfo.as_ref().map(SubscriptionUserInfo::used_bytes);
     let total = parsed
         .userinfo
@@ -1929,9 +2321,9 @@ pub fn apply_parsed_subscription(
     let expires_at = parsed
         .userinfo
         .as_ref()
-        .and_then(|u| u.expires_at.as_deref());
+        .and_then(|u| u.has_expire_field.then_some(u.expires_at.as_deref()));
 
-    storage.update_subscription_refresh_status(
+    storage.update_subscription_refresh_status_with_traffic(
         &sub.id,
         Some(&now),
         parsed.etag.as_deref(),
@@ -1939,6 +2331,8 @@ pub fn apply_parsed_subscription(
         used,
         total,
         expires_at,
+        has_userinfo.then_some(now.as_str()),
+        has_userinfo,
     )?;
 
     Ok(count)
@@ -3869,7 +4263,7 @@ pub(crate) fn decode_base64_flexible(input: &str) -> Option<Vec<u8>> {
     None
 }
 
-fn contains_ascii_token(haystack_upper: &str, token: &str) -> bool {
+pub(crate) fn contains_ascii_token(haystack_upper: &str, token: &str) -> bool {
     let bytes = haystack_upper.as_bytes();
     for (start, _) in haystack_upper.match_indices(token) {
         let end = start + token.len();
@@ -4876,5 +5270,44 @@ mod tests {
         assert_eq!(detect_region_code("🇹🇼 台湾 03 | HiNet家宽"), "TW");
         assert_eq!(detect_region_code("🇯🇵 东京 01"), "JP");
         assert_eq!(detect_region_code("🇬🇧 伦敦 01"), "UK");
+    }
+
+    #[test]
+    fn detect_region_code_excludes_capacity_gb_and_preserves_true_uk() {
+        // Capacity units and traffic-notice pseudo-nodes must NEVER be misclassified as UK.
+        assert_eq!(detect_region_code("剩余流量：120 GB"), "UNK");
+        assert_eq!(detect_region_code("剩餘流量：45.5GB"), "UNK");
+        assert_eq!(detect_region_code("套餐：100GB/月"), "UNK");
+        assert_eq!(detect_region_code("已用流量 23.2 GB / 288 GB"), "UNK");
+        assert_eq!(detect_region_code("到期重置 500 GB/月"), "UNK");
+        assert_eq!(detect_region_code("官网：example.com 100GB"), "UNK");
+        assert_eq!(detect_region_code("10 GBPS 专线"), "UNK");
+
+        // Genuine UK / GB nodes must continue resolving to UK.
+        assert_eq!(detect_region_code("🇬🇧 伦敦 01"), "UK");
+        assert_eq!(detect_region_code("英国 住宅 02"), "UK");
+        assert_eq!(detect_region_code("London BGP 01"), "UK");
+        assert_eq!(detect_region_code("UK-01 | IEPL"), "UK");
+        assert_eq!(detect_region_code("GB-01 专线"), "UK");
+        assert_eq!(detect_region_code("[GB] 原生节点"), "UK");
+        assert_eq!(detect_region_code("GB 02 住宅"), "UK");
+        assert_eq!(detect_region_code("GBR-03"), "UK");
+    }
+
+    #[test]
+    fn parse_userinfo_header_tracks_explicit_zero_expire_vs_omitted() {
+        let with_zero = parse_userinfo_header("upload=0; download=0; total=1000; expire=0").unwrap();
+        assert!(with_zero.has_expire_field);
+        assert_eq!(with_zero.expires_at, None);
+        assert_eq!(with_zero.used_bytes(), 0);
+
+        let omitted = parse_userinfo_header("upload=10; download=20; total=1000").unwrap();
+        assert!(!omitted.has_expire_field);
+        assert_eq!(omitted.expires_at, None);
+        assert_eq!(omitted.used_bytes(), 30);
+
+        let with_ts = parse_userinfo_header("upload=10; download=20; total=1000; expire=1798761600").unwrap();
+        assert!(with_ts.has_expire_field);
+        assert!(with_ts.expires_at.is_some());
     }
 }

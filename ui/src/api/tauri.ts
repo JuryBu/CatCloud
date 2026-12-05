@@ -56,6 +56,8 @@ import type {
   PickWallpaperResult,
   RefreshSubscriptionResult,
   RefreshAllSubscriptionsResult,
+  RefreshSubTrafficResult,
+  RefreshAllSubTrafficResult,
   PreAccelTestResult,
   PreAccelSpeedTestResult,
   PreAccelComparisonResult,
@@ -680,6 +682,45 @@ export const catcloudApi = {
     if (isTauriEnv()) return tauriInvokeOrThrow<RefreshAllSubscriptionsResult>("refresh_all_subscriptions");
     const { previewApi } = await loadPreviewMock();
     return previewApi.refreshAllSubscriptions();
+  },
+
+  async refreshSubscriptionTraffic(subId: string): Promise<RefreshSubTrafficResult> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<RefreshSubTrafficResult>("refresh_subscription_traffic", { subId });
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.refreshSubscriptionTraffic(subId);
+  },
+
+  async refreshAllSubscriptionTraffic(opts?: {
+    onlyWithQuota?: boolean;
+    force?: boolean;
+    minAgeSec?: number;
+  }): Promise<RefreshAllSubTrafficResult> {
+    if (isTauriEnv()) {
+      const args: Record<string, unknown> = {};
+      if (opts?.onlyWithQuota !== undefined) args.onlyWithQuota = opts.onlyWithQuota;
+      if (opts?.force !== undefined) args.force = opts.force;
+      if (opts?.minAgeSec !== undefined) args.minAgeSec = opts.minAgeSec;
+      return tauriInvokeOrThrow<RefreshAllSubTrafficResult>("refresh_all_subscription_traffic", args);
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.refreshAllSubscriptionTraffic(opts);
+  },
+
+  async updateSubscriptionSettings(
+    subId: string,
+    patch: { name?: string; url_or_cmd?: string; nodes_locked?: boolean }
+  ): Promise<SubscriptionRecord> {
+    if (isTauriEnv()) {
+      const args: Record<string, unknown> = { subId };
+      if (patch.name !== undefined) args.name = patch.name;
+      if (patch.url_or_cmd !== undefined) args.urlOrCmd = patch.url_or_cmd;
+      if (patch.nodes_locked !== undefined) args.nodesLocked = patch.nodes_locked;
+      return tauriInvokeOrThrow<SubscriptionRecord>("update_subscription_settings", args);
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.updateSubscriptionSettings(subId, patch);
   },
 
   async listPreAccelRelays(): Promise<PreAccelRelay[]> {
@@ -1431,6 +1472,13 @@ export const catcloudApi = {
       return subscribeTauriEmptyEvent("catcloud://nodes-updated", handler);
     }
     return subscribePreviewMock((mod) => mod.previewApi.subscribeNodesUpdated(handler));
+  },
+
+  subscribeSubscriptionsUpdated(handler: () => void): () => void {
+    if (isTauriEnv()) {
+      return subscribeTauriEmptyEvent("catcloud://subscriptions-updated", handler);
+    }
+    return subscribePreviewMock((mod) => mod.previewApi.subscribeSubscriptionsUpdated(handler));
   },
 
   async getAccountGuardStatus(): Promise<AccountGuardStatusDto> {

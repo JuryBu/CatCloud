@@ -657,6 +657,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
 
     sync_tray_and_window_side_effects(app, state, &cfg);
     state.wake_account_guard();
+    state.clear_direct_only_sub_traffic_backoffs();
     build_runtime_info_dto(state)
 }
 
@@ -942,6 +943,7 @@ pub async fn try_adopt_handoff_core_internal(
     crate::commands::emit_runtime_snapshot(app, state);
     sync_tray_and_window_side_effects(app, state, &latest_cfg);
     state.wake_account_guard();
+    state.clear_direct_only_sub_traffic_backoffs();
     Ok(Some(build_runtime_info_dto(state)?))
 }
 

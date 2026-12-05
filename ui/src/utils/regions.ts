@@ -343,15 +343,92 @@ function inferSpecificRegionFromName(name: string): string | null {
   return null;
 }
 
+const EXPLICIT_UK_ZH_KEYWORDS: readonly string[] = [
+  "🇬🇧",
+  "英国",
+  "英國",
+  "伦敦",
+  "倫敦",
+];
+
+const EXPLICIT_UK_EN_KEYWORDS: readonly string[] = [
+  "UNITED KINGDOM",
+  "BRITAIN",
+  "LONDON",
+];
+
+const TRAFFIC_NOTICE_KEYWORDS: readonly string[] = [
+  "剩余流量",
+  "剩餘流量",
+  "已用流量",
+  "到期",
+  "套餐",
+  "重置",
+  "官网",
+  "官網",
+  "流量",
+];
+
+const EXPLICIT_UK_WORD_RE = /(?:^|[^A-Z])(?:UK|GBR)(?:$|[^A-Z])/;
+const CAPACITY_GB_RE = /(?:\d+(?:\.\d+)?\s*GB(?:\b|\/|PS|[^\w]))/;
+const GB_TOKEN_RE = /(?:^|[^A-Z])GB(?:$|[^A-Z])/;
+
+function hasNonCapacityGbRegionToken(upper: string): boolean {
+  const re = /GB/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(upper)) !== null) {
+    const start = match.index;
+    const end = start + 2;
+    const leftOk = start === 0 || !/[A-Z]/.test(upper[start - 1]);
+    const rightOk = end === upper.length || !/[A-Z]/.test(upper[end]);
+    if (!leftOk || !rightOk) continue;
+    let prev = start;
+    while (prev > 0 && /\s/.test(upper[prev - 1])) prev -= 1;
+    if (prev > 0 && /[0-9]/.test(upper[prev - 1])) continue;
+    if (end < upper.length && upper[end] === "/") continue;
+    return true;
+  }
+  return false;
+}
+
 /**
- * Resolve a node's accurate 2-letter region code even if legacy SQLite stored "UNK"
- * or misclassified `🇨🇳 台湾` / `🇨🇳 香港` / `🇨🇳 澳门` as "CN".
+ * Detect subscription traffic/quota notice names whose "GB" capacity unit
+ * (e.g. "剩余流量：120.5 GB", "100GB/月") could have been misclassified as UK.
+ */
+export function isCapacityGbTrafficNoticeName(name: string): boolean {
+  if (!name) return false;
+  if (EXPLICIT_UK_ZH_KEYWORDS.some((kw) => name.includes(kw))) {
+    return false;
+  }
+  const upper = name.toUpperCase();
+  if (
+    EXPLICIT_UK_EN_KEYWORDS.some((kw) => upper.includes(kw)) ||
+    EXPLICIT_UK_WORD_RE.test(upper)
+  ) {
+    return false;
+  }
+  if (TRAFFIC_NOTICE_KEYWORDS.some((kw) => name.includes(kw)) && GB_TOKEN_RE.test(upper)) {
+    return true;
+  }
+  if (CAPACITY_GB_RE.test(upper) && !hasNonCapacityGbRegionToken(upper)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolve a node's accurate 2-letter region code even if legacy SQLite stored "UNK",
+ * misclassified `🇨🇳 台湾` / `🇨🇳 香港` / `🇨🇳 澳门` as "CN",
+ * or misclassified traffic-notice "GB" entries as "UK".
  */
 export function resolveNodeRegionCode(node: {
   region_code?: string | null;
   name: string;
 }): string {
   const stored = normalizeRegionCode(node.region_code);
+  if (stored === "UK" && isCapacityGbTrafficNoticeName(node.name)) {
+    return "UNK";
+  }
   if (stored !== "UNK" && stored !== "CN") return stored;
 
   const flagCode = extractFlagRegionCode(node.name);

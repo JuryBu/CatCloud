@@ -179,6 +179,64 @@ pub(super) fn parse_group_match_rules_arg(raw: &str) -> Vec<String> {
     out
 }
 
+fn is_url_terminating_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\''
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | ','
+                | ';'
+                | '，'
+                | '。'
+                | '；'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '「'
+                | '」'
+        )
+}
+
+fn redact_embedded_urls_in_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let pos = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .char_indices()
+            .find(|&(_, ch)| is_url_terminating_char(ch))
+            .map(|(idx, _)| idx)
+            .unwrap_or(after.len());
+        let url_slice = &after[..end];
+        out.push_str(&redact_subscription_url(url_slice));
+        rest = &after[end..];
+    }
+    out
+}
+
+pub(super) fn sanitize_subscription_error(raw: &str) -> String {
+    sanitize_multiline_text(&redact_embedded_urls_in_text(raw))
+}
+
 pub(crate) fn redact_subscription_for_readonly(sub: &SubscriptionRecord) -> SubscriptionRecord {
     let mut out = sub.clone();
     out.url_or_cmd = match sub.kind {
@@ -187,8 +245,14 @@ pub(crate) fn redact_subscription_for_readonly(sub: &SubscriptionRecord) -> Subs
             sanitize_log_line(&redact_path_for_display(&sub.url_or_cmd))
         }
     };
-    out.last_error = sub.last_error.as_deref().map(sanitize_log_line);
+    out.last_error = sub.last_error.as_deref().map(sanitize_subscription_error);
     out.etag = sub.etag.as_deref().map(sanitize_log_line);
+    out.traffic_updated_at = sub.traffic_updated_at.clone();
+    out.traffic_error = sub
+        .traffic_error
+        .as_deref()
+        .map(sanitize_subscription_error);
+    out.nodes_locked = sub.nodes_locked;
     out
 }
 

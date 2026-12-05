@@ -220,6 +220,12 @@ pub fn migrate_config_in_memory(cfg: &mut AppConfig) -> bool {
     if cfg.account_guard.normalize() {
         migrated = true;
     }
+    if cfg.subscription.normalize() {
+        migrated = true;
+    }
+    if normalize_tun_route_exclude_addresses_in_place(&mut cfg.tun.route_exclude_addresses) {
+        migrated = true;
+    }
 
     if !is_valid_domestic_probe_url(&cfg.preaccel.probe_url) {
         cfg.preaccel.probe_url = DEFAULT_PREACCEL_PROBE_URL.to_string();
@@ -546,6 +552,28 @@ pub fn validate_config_detailed(cfg: &AppConfig) -> Vec<ConfigValidationIssue> {
     if cfg.tun.device_name.trim().is_empty() {
         push_err(&mut issues, "tun.device_name", "TUN device name cannot be empty");
     }
+    for (idx, raw_entry) in cfg.tun.route_exclude_addresses.iter().enumerate() {
+        let trimmed = raw_entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Err(reason) = normalize_tun_route_exclude_entry(trimmed) {
+            push_err(
+                &mut issues,
+                &format!("tun.route_exclude_addresses[{idx}]"),
+                &reason,
+            );
+        }
+    }
+
+    // 3b. Subscription traffic auto-refresh
+    if !(5..=1440).contains(&cfg.subscription.traffic_refresh_interval_min) {
+        push_err(
+            &mut issues,
+            "subscription.traffic_refresh_interval_min",
+            "订阅流量自动刷新间隔必须在 5..=1440 分钟之间",
+        );
+    }
 
     // 4. Advanced DNS
     if !is_valid_ipv4_cidr(&cfg.dns.fake_ip_range, 8, 30) {
@@ -802,6 +830,81 @@ fn is_valid_ipv4_cidr(cidr: &str, min_prefix: u8, max_prefix: u8) -> bool {
         return false;
     };
     (min_prefix..=max_prefix).contains(&prefix)
+}
+
+/// Validate and normalize a single user-supplied TUN `route-exclude-address` entry.
+///
+/// Accepts IPv4/IPv6 CIDR notations (aligned to their canonical network address) or bare
+/// IPv4/IPv6 literals (normalized to `/32` or `/128`). Rejects domains, out-of-range prefixes,
+/// and catch-all `/0` subnets (`0.0.0.0/0`, `::/0`) that would silently disable TUN routing.
+pub fn normalize_tun_route_exclude_entry(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("虚拟网卡绕过网段条目不能为空".to_string());
+    }
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip_clean = ip_part.trim().trim_start_matches('[').trim_end_matches(']');
+        let ip = ip_clean.parse::<std::net::IpAddr>().map_err(|_| {
+            format!("虚拟网卡绕过网段「{trimmed}」格式无效：仅支持 IPv4/IPv6 地址或 CIDR（如 203.0.113.0/24）")
+        })?;
+        let prefix: u8 = prefix_part.trim().parse().map_err(|_| {
+            format!("虚拟网卡绕过网段「{trimmed}」前缀长度无效")
+        })?;
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                if prefix == 0 || prefix > 32 {
+                    return Err(format!(
+                        "虚拟网卡绕过 IPv4 网段「{trimmed}」前缀必须在 /1..=/32 之间（禁止 0.0.0.0/0）"
+                    ));
+                }
+                let mask = u32::MAX << (32 - prefix);
+                let net = std::net::Ipv4Addr::from(u32::from(v4) & mask);
+                Ok(format!("{net}/{prefix}"))
+            }
+            std::net::IpAddr::V6(v6) => {
+                if prefix == 0 || prefix > 128 {
+                    return Err(format!(
+                        "虚拟网卡绕过 IPv6 网段「{trimmed}」前缀必须在 /1..=/128 之间（禁止 ::/0）"
+                    ));
+                }
+                let mask = u128::MAX << (128 - prefix);
+                let net = std::net::Ipv6Addr::from(u128::from(v6) & mask);
+                Ok(format!("{net}/{prefix}"))
+            }
+        }
+    } else {
+        let ip_clean = trimmed.trim_start_matches('[').trim_end_matches(']');
+        let ip = ip_clean.parse::<std::net::IpAddr>().map_err(|_| {
+            format!("虚拟网卡绕过网段「{trimmed}」格式无效：仅支持 IPv4/IPv6 地址或 CIDR（不支持域名）")
+        })?;
+        match ip {
+            std::net::IpAddr::V4(v4) => Ok(format!("{v4}/32")),
+            std::net::IpAddr::V6(v6) => Ok(format!("{v6}/128")),
+        }
+    }
+}
+
+/// Normalize, deduplicate, and prune blank entries in `tun.route_exclude_addresses` in place,
+/// preserving invalid entries verbatim so `validate_config_detailed` can report them explicitly.
+pub fn normalize_tun_route_exclude_addresses_in_place(entries: &mut Vec<String>) -> bool {
+    let mut normalized: Vec<String> = Vec::with_capacity(entries.len());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in entries.iter() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let item = normalize_tun_route_exclude_entry(trimmed).unwrap_or_else(|_| trimmed.to_string());
+        if seen.insert(item.clone()) {
+            normalized.push(item);
+        }
+    }
+    if *entries != normalized {
+        *entries = normalized;
+        true
+    } else {
+        false
+    }
 }
 
 fn parse_hhmm(value: &str) -> Option<u16> {
@@ -1601,5 +1704,66 @@ mod tests {
         assert!(!reconcile_dangling_active_relay(&mut stable, &enabled_ids));
 
         cleanup_dir(&paths);
+    }
+
+    #[test]
+    fn tun_route_exclude_and_subscription_config_validation_and_normalization() {
+        // Pure IP auto-suffixed, host bits masked to network address, deduplicated.
+        assert_eq!(
+            normalize_tun_route_exclude_entry("203.0.113.25").unwrap(),
+            "203.0.113.25/32"
+        );
+        assert_eq!(
+            normalize_tun_route_exclude_entry("203.0.113.25/24").unwrap(),
+            "203.0.113.0/24"
+        );
+        assert_eq!(
+            normalize_tun_route_exclude_entry("2001:db8::1").unwrap(),
+            "2001:db8::1/128"
+        );
+        assert_eq!(
+            normalize_tun_route_exclude_entry("2001:db8::1234/64").unwrap(),
+            "2001:db8::/64"
+        );
+
+        // Dangerous or invalid entries MUST be rejected before persisting.
+        for bad in ["0.0.0.0/0", "::/0", "qq.com", "203.0.113.25/33", "not-an-ip/24"] {
+            assert!(
+                normalize_tun_route_exclude_entry(bad).is_err(),
+                "entry `{bad}` must be rejected"
+            );
+        }
+
+        let mut cfg = AppConfig::default();
+        cfg.tun.route_exclude_addresses = vec![
+            "203.0.113.25".into(),
+            "203.0.113.25/32".into(),
+            "198.51.100.99/24".into(),
+        ];
+        assert!(normalize_tun_route_exclude_addresses_in_place(
+            &mut cfg.tun.route_exclude_addresses
+        ));
+        assert_eq!(
+            cfg.tun.route_exclude_addresses,
+            vec![
+                "203.0.113.25/32".to_string(),
+                "198.51.100.0/24".to_string(),
+            ]
+        );
+        assert!(validate_config(&cfg).is_ok());
+
+        // Invalid entry fails validate_config.
+        let mut bad_cfg = AppConfig::default();
+        bad_cfg.tun.route_exclude_addresses = vec!["0.0.0.0/0".into()];
+        let err = validate_config(&bad_cfg).expect_err("0.0.0.0/0 must fail validation");
+        assert!(err.to_string().contains("tun.route_exclude_addresses"));
+
+        // Subscription traffic interval bounds [5, 1440].
+        let mut sub_cfg = AppConfig::default();
+        sub_cfg.subscription.traffic_refresh_interval_min = 2;
+        assert!(validate_config(&sub_cfg).is_err());
+        sub_cfg.subscription.normalize();
+        assert_eq!(sub_cfg.subscription.traffic_refresh_interval_min, 5);
+        assert!(validate_config(&sub_cfg).is_ok());
     }
 }

@@ -21,14 +21,14 @@ pub use migrator::{
 };
 pub use parser::{
     COMPAT_FALLBACK_USER_AGENTS, DEFAULT_SUBSCRIPTION_TIMEOUT, DEFAULT_SUBSCRIPTION_USER_AGENT,
-    FetchOptions, FetchedSubscription, MAX_SUBSCRIPTION_BYTES, ParsedSubscription,
-    SubscriptionPayloadFormat, SubscriptionUserInfo, apply_parsed_subscription,
-    detect_is_443_native, detect_region_code, extract_auto_tags, extract_multiplier,
-    fetch_and_parse_subscription, fetch_and_parse_subscription_with_fallback,
+    FetchOptions, FetchedSubscription, FetchedSubscriptionTraffic, MAX_SUBSCRIPTION_BYTES,
+    ParsedSubscription, SubscriptionPayloadFormat, SubscriptionUserInfo, TrafficFetchError,
+    apply_parsed_subscription, detect_is_443_native, detect_region_code, extract_auto_tags,
+    extract_multiplier, fetch_and_parse_subscription, fetch_and_parse_subscription_with_fallback,
     fetch_and_parse_subscription_with_fallback_meta, fetch_and_parse_subscription_with_options,
-    fetch_subscription_url, fetch_subscription_url_with_fallback,
-    fetch_subscription_url_with_fallback_timeout, normalize_protocol, parse_subscription_payload,
-    parse_userinfo_header,
+    fetch_subscription_traffic_only_with_fallback, fetch_subscription_url,
+    fetch_subscription_url_with_fallback, fetch_subscription_url_with_fallback_timeout,
+    normalize_protocol, parse_subscription_payload, parse_userinfo_header,
 };
 pub use process_attach::{
     AttachRecommendation, DEFAULT_CONTROLLER_PROBE_TIMEOUT, ProcessCandidate,
@@ -940,5 +940,226 @@ rules:
         assert_eq!(parsed.nodes.len(), 1);
         assert_eq!(parsed.nodes[0].protocol, "anytls");
         assert_eq!(fallback_ua.as_deref(), Some("FlClash/v0.8.80"));
+    }
+
+    #[tokio::test]
+    async fn traffic_only_probe_prefers_head_with_zero_body_and_falls_back_to_header_only_get() {
+        // Case 1: HEAD 200 with Subscription-Userinfo succeeds in 1 request without GET.
+        let head_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let head_port = head_listener.local_addr().unwrap().port();
+        let head_methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let head_methods_srv = head_methods.clone();
+        let head_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = head_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                head_methods_srv.lock().unwrap().push(first_line);
+                let resp = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Subscription-Userinfo: upload=1024; download=2048; total=1048576; expire=1798761600\r\n",
+                    "Content-Length: 0\r\n",
+                    "Connection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let ok_head = fetch_subscription_traffic_only_with_fallback(
+            &format!("http://127.0.0.1:{head_port}/sub"),
+            Duration::from_secs(3),
+            &[None],
+            &FetchOptions::default(),
+        )
+        .await
+        .expect("HEAD 200 with userinfo must succeed");
+        head_task.abort();
+        assert!(!ok_head.used_get_fallback);
+        let ui = ok_head.userinfo.unwrap();
+        assert_eq!(ui.used_bytes(), 3072);
+        assert_eq!(ui.total_bytes, 1_048_576);
+        assert!(ui.has_expire_field);
+        assert!(ui.expires_at.is_some());
+        assert_eq!(head_methods.lock().unwrap().len(), 1);
+        assert!(head_methods.lock().unwrap()[0].starts_with("HEAD "));
+
+        // Case 2: HEAD returns 403 -> same route falls back to header-only GET -> returns 200 + userinfo
+        // (body is large garbage HTML/YAML that is never read or parsed).
+        let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fb_port = fb_listener.local_addr().unwrap().port();
+        let fb_methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let fb_methods_srv = fb_methods.clone();
+        let fb_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = fb_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let is_head = first_line.starts_with("HEAD ");
+                fb_methods_srv.lock().unwrap().push(first_line);
+                if is_head {
+                    let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Subscription-Userinfo: upload=0; download=0; total=2097152; expire=0\r\n",
+                        "Content-Length: 100000\r\n",
+                        "Connection: close\r\n\r\n",
+                        "NOT_PARSED_BODY"
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let ok_get = fetch_subscription_traffic_only_with_fallback(
+            &format!("http://127.0.0.1:{fb_port}/sub"),
+            Duration::from_secs(3),
+            &[None],
+            &FetchOptions::default(),
+        )
+        .await
+        .expect("HEAD 403 -> GET 200 header-only fallback must succeed");
+        fb_task.abort();
+        assert!(ok_get.used_get_fallback);
+        let ui2 = ok_get.userinfo.unwrap();
+        assert_eq!(ui2.used_bytes(), 0);
+        assert_eq!(ui2.total_bytes, 2_097_152);
+        assert!(ui2.has_expire_field);
+        assert_eq!(ui2.expires_at, None);
+        assert_eq!(fb_methods.lock().unwrap().len(), 2);
+        assert!(fb_methods.lock().unwrap()[0].starts_with("HEAD "));
+        assert!(fb_methods.lock().unwrap()[1].starts_with("GET "));
+    }
+
+    #[tokio::test]
+    async fn traffic_only_probe_classifies_401_permanent_direct_403_transient_and_no_userinfo() {
+        // 1. 401 on HEAD + GET -> PermanentAuthOrGone(401)
+        let l401 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p401 = l401.local_addr().unwrap().port();
+        let t401 = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = l401.accept().await else {
+                    break;
+                };
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = s.shutdown().await;
+            }
+        });
+        let err401 = fetch_subscription_traffic_only_with_fallback(
+            &format!("http://127.0.0.1:{p401}/expired"),
+            Duration::from_secs(3),
+            &[None],
+            &FetchOptions::default(),
+        )
+        .await
+        .expect_err("direct-only 401 must fail");
+        t401.abort();
+        // Direct-only 401 without proxy stays Transient { direct_only: true } so starting core can re-verify.
+        assert!(matches!(err401, TrafficFetchError::Transient { direct_only: true, .. }));
+        assert!(err401.message().contains("401"));
+        assert!(!err401.should_long_backoff());
+
+        // 1b. Direct-only 200 text/html captive-portal/block page without userinfo must NEVER lock as NoUserInfo.
+        let lhtml = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let phtml = lhtml.local_addr().unwrap().port();
+        let thtml = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = lhtml.accept().await else {
+                    break;
+                };
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 19\r\nConnection: close\r\n\r\n<html>portal</html>")
+                    .await;
+                let _ = s.shutdown().await;
+            }
+        });
+        let err_html = fetch_subscription_traffic_only_with_fallback(
+            &format!("http://127.0.0.1:{phtml}/portal"),
+            Duration::from_secs(3),
+            &[None],
+            &FetchOptions::default(),
+        )
+        .await
+        .expect_err("direct 200 text/html must fail as transient");
+        thtml.abort();
+        assert!(matches!(err_html, TrafficFetchError::Transient { direct_only: true, .. }));
+        assert!(!err_html.should_long_backoff());
+
+        // 2. Direct-only 403 -> Transient { direct_only: true } (NEVER locked for 12h!)
+        let l403 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p403 = l403.local_addr().unwrap().port();
+        let t403 = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = l403.accept().await else {
+                    break;
+                };
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = s.shutdown().await;
+            }
+        });
+        let err403 = fetch_subscription_traffic_only_with_fallback(
+            &format!("http://127.0.0.1:{p403}/cf-direct-block"),
+            Duration::from_secs(3),
+            &[None],
+            &FetchOptions::default(),
+        )
+        .await
+        .expect_err("direct 403 must fail as transient");
+        t403.abort();
+        assert!(matches!(err403, TrafficFetchError::Transient { direct_only: true, .. }));
+        assert!(!err403.should_long_backoff());
+        assert!(err403.is_direct_only_transient());
+
+        // 3. 200 OK without Subscription-Userinfo header -> NoUserInfo (eligible for 12h backoff)
+        let l200 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p200 = l200.local_addr().unwrap().port();
+        let t200 = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = l200.accept().await else {
+                    break;
+                };
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+                let _ = s.shutdown().await;
+            }
+        });
+        let err_no_hdr = fetch_subscription_traffic_only_with_fallback(
+            &format!("http://127.0.0.1:{p200}/no-quota"),
+            Duration::from_secs(3),
+            &[None],
+            &FetchOptions::default(),
+        )
+        .await
+        .expect_err("200 without userinfo must return NoUserInfo");
+        t200.abort();
+        assert!(matches!(err_no_hdr, TrafficFetchError::NoUserInfo { .. }));
+        assert!(err_no_hdr.should_long_backoff());
     }
 }

@@ -1,17 +1,17 @@
 import {
+  Activity,
   AlertTriangle,
-  Check,
   ChevronRight,
   GitMerge,
+  Link2,
+  Lock,
   Package,
   Pencil,
   QrCode,
   RefreshCw,
-  ShieldAlert,
   ShieldCheck,
   Trash2,
   Upload,
-  X,
 } from "lucide-react";
 import {
   type ProxyNode,
@@ -30,6 +30,27 @@ import {
   maskSubscriptionSource,
 } from "./utils";
 
+function normalizeSubErrorForDedup(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:刷新失败|流量同步失败|订阅拉取失败|error|failed)[:：\s]+/i, "")
+    .replace(/\s+/g, " ");
+}
+
+function areSubErrorsSimilar(a: string, b: string): boolean {
+  const na = normalizeSubErrorForDedup(a);
+  const nb = normalizeSubErrorForDedup(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const codeA = na.match(/http\s*(\d{3})/)?.[1];
+  const codeB = nb.match(/http\s*(\d{3})/)?.[1];
+  if (codeA && codeB && codeA === codeB) return true;
+  const shorter = na.length <= nb.length ? na : nb;
+  const longer = na.length <= nb.length ? nb : na;
+  return shorter.length >= 8 && longer.includes(shorter);
+}
+
 export interface SubscriptionCardsSectionProps {
   subscriptions: SubscriptionRecord[];
   nodes: ProxyNode[];
@@ -37,9 +58,8 @@ export interface SubscriptionCardsSectionProps {
   inTauri: boolean;
   refreshingAll: boolean;
   refreshingIdSet: Set<string>;
-  renamingSubId: string | null;
-  renamingSubName: string;
-  renamingBusy: boolean;
+  trafficRefreshingAll: boolean;
+  trafficRefreshingSubIds: Record<string, boolean>;
   dict: ReturnType<typeof useUiDict>;
   onOpenShareImport: () => void;
   onOpenShareExport: (
@@ -48,12 +68,11 @@ export interface SubscriptionCardsSectionProps {
     initialTransport?: ShareBundleTransport
   ) => void;
   onOpenMergeModal: () => void;
-  onRefreshAll: () => void;
-  onRefreshSingle: (sub: SubscriptionRecord, simulateFault: boolean) => void;
-  onStartRename: (sub: SubscriptionRecord) => void;
-  onChangeRenamingName: (name: string) => void;
-  onSubmitRename: (sub: SubscriptionRecord) => void;
-  onCancelRename: () => void;
+  onRefreshAllTraffic: () => void;
+  onRefreshAllNodes: () => void;
+  onRefreshSingleTraffic: (sub: SubscriptionRecord) => void;
+  onRefreshSingleNodes: (sub: SubscriptionRecord, simulateFault: boolean) => void;
+  onEditSub: (sub: SubscriptionRecord) => void;
   onRequestDelete: (sub: SubscriptionRecord) => void;
   onViewSubNodes?: (subId: string | null) => void;
 }
@@ -65,22 +84,22 @@ export function SubscriptionCardsSection({
   inTauri,
   refreshingAll,
   refreshingIdSet,
-  renamingSubId,
-  renamingSubName,
-  renamingBusy,
+  trafficRefreshingAll,
+  trafficRefreshingSubIds,
   dict,
   onOpenShareImport,
   onOpenShareExport,
   onOpenMergeModal,
-  onRefreshAll,
-  onRefreshSingle,
-  onStartRename,
-  onChangeRenamingName,
-  onSubmitRename,
-  onCancelRename,
+  onRefreshAllTraffic,
+  onRefreshAllNodes,
+  onRefreshSingleTraffic,
+  onRefreshSingleNodes,
+  onEditSub,
   onRequestDelete,
   onViewSubNodes,
 }: SubscriptionCardsSectionProps) {
+  const hasUrlSub = subscriptions.some((s) => s.kind === "url");
+
   return (
     <section aria-label="已导入订阅卡片" className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
@@ -98,7 +117,7 @@ export function SubscriptionCardsSection({
           <button
             type="button"
             onClick={onOpenShareImport}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)]"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)]"
             title={dict.share.importZipTooltip}
           >
             <Package className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -108,7 +127,7 @@ export function SubscriptionCardsSection({
           <button
             type="button"
             onClick={() => onOpenShareExport(undefined, dict.share.defaultPackName)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)]"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)]"
             title={dict.share.exportZipTooltip}
           >
             <Upload className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -118,7 +137,7 @@ export function SubscriptionCardsSection({
           <button
             type="button"
             onClick={() => onOpenShareExport(undefined, undefined, "lan_send")}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/45 bg-[var(--accent-soft)]/50 px-2.5 py-1.5 text-xs font-medium text-[var(--accent)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--accent)]/45 bg-[var(--accent-soft)]/50 px-2.5 py-1.5 text-xs font-medium text-[var(--accent)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-soft)]"
             title={dict.sync.entryBtn}
           >
             <QrCode className="h-3.5 w-3.5" />
@@ -134,7 +153,7 @@ export function SubscriptionCardsSection({
                 ? dict.nodes.mergeSubsNeedTwoTip
                 : dict.nodes.mergeSubsTooltip
             }
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-45"
           >
             <GitMerge className="h-3.5 w-3.5 text-[var(--accent)]" />
             <span>{dict.nodes.mergeSubsBtn}</span>
@@ -142,15 +161,32 @@ export function SubscriptionCardsSection({
 
           <button
             type="button"
+            data-testid="subs-refresh-all-traffic-btn"
+            disabled={trafficRefreshingAll || !hasUrlSub}
+            onClick={onRefreshAllTraffic}
+            title={dict.nodes.refreshAllTrafficBtn}
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--accent-ink)] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {trafficRefreshingAll ? (
+              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Activity className="h-3.5 w-3.5" />
+            )}
+            <span>{dict.nodes.refreshAllTrafficBtn}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="subs-refresh-all-nodes-btn"
             disabled={refreshingAll || subscriptions.length === 0}
-            onClick={onRefreshAll}
-            title={dict.nodes.refreshAllBtn}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)] disabled:opacity-50"
+            onClick={onRefreshAllNodes}
+            title={dict.nodes.refreshAllNodesBtn}
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 text-[var(--accent)] ${refreshingAll ? "animate-spin" : ""}`}
             />
-            {dict.nodes.refreshAllBtn}
+            <span>{dict.nodes.refreshAllNodesBtn}</span>
           </button>
         </div>
       </div>
@@ -184,106 +220,77 @@ export function SubscriptionCardsSection({
                   : "var(--accent)";
             const expire = formatExpireInfo(sub.expires_at);
             const nodeCount = subNodeCountMap.get(sub.id) ?? 0;
-            const isRefreshing = refreshingIdSet.has(sub.id) || refreshingAll;
+            const isUrlSub = sub.kind === "url";
+            const isLocked = Boolean(sub.nodes_locked);
+            const isRefreshingNodes = refreshingIdSet.has(sub.id) || refreshingAll;
+            const isRefreshingTraffic =
+              Boolean(trafficRefreshingSubIds[sub.id]) || trafficRefreshingAll;
             const maskedSource = maskSubscriptionSource(getSubSource(sub));
-            const isRenamingThis = renamingSubId === sub.id;
+
+            const rawTrafficErr = sub.traffic_error?.trim() || null;
+            const rawNodeErr = sub.last_error?.trim() || null;
+            const trafficErrText = rawTrafficErr ? formatErrorMessage(rawTrafficErr) : null;
+            const nodeErrText = rawNodeErr ? formatErrorMessage(rawNodeErr) : null;
+            const errorsMerged = Boolean(
+              trafficErrText &&
+                nodeErrText &&
+                (areSubErrorsSimilar(trafficErrText, nodeErrText) ||
+                  areSubErrorsSimilar(rawTrafficErr ?? "", rawNodeErr ?? ""))
+            );
 
             return (
               <article
                 key={sub.id}
+                data-testid="subscription-card"
+                data-sub-id={sub.id}
                 className="cc-card cc-glass flex min-w-0 flex-col justify-between rounded-2xl p-3.5"
               >
                 <div>
-                  {/* Card Top Header */}
+                  {/* Card Top Header: title/badges left + max 3 compact 28x28 icon buttons right */}
                   <div className="flex items-start justify-between gap-2">
-                    {isRenamingThis ? (
-                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                        <input
-                          type="text"
-                          autoFocus
-                          disabled={renamingBusy}
-                          value={renamingSubName}
-                          onChange={(e) => onChangeRenamingName(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              onSubmitRename(sub);
-                            } else if (e.key === "Escape") {
-                              e.preventDefault();
-                              onCancelRename();
-                            }
-                          }}
-                          aria-label={dict.nodes.renameSubTitle}
-                          className="min-w-0 flex-1 rounded-lg border border-[var(--accent)] bg-[var(--card)] px-2 py-1 text-xs font-semibold text-[var(--text)] outline-none"
-                        />
-                        <button
-                          type="button"
-                          disabled={renamingBusy}
-                          onClick={() => onSubmitRename(sub)}
-                          title={dict.common.confirm}
-                          aria-label="确认修改分组名"
-                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] hover:opacity-90 disabled:opacity-50"
-                        >
-                          <Check className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={renamingBusy}
-                          onClick={onCancelRename}
-                          title={dict.common.cancel}
-                          aria-label="取消修改分组名"
-                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--muted)] hover:text-[var(--text)] disabled:opacity-50"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onViewSubNodes) {
+                          onViewSubNodes(sub.id);
+                        } else {
+                          appActions.openNodesWorkspace("nodes", sub.id);
+                        }
+                      }}
+                      className="min-w-0 flex-1 text-left"
+                      title="查看这个订阅下的节点"
+                    >
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <span className="min-w-0 truncate text-sm font-semibold text-[var(--text)]">
+                          {sub.name}
+                        </span>
+                        <span className="shrink-0 rounded-full bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+                          {SUB_KIND_LABELS[sub.kind]}
+                        </span>
+                        {isLocked && (
+                          <span
+                            data-testid="sub-nodes-locked-badge"
+                            title={dict.nodes.nodesLockedHint}
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-[var(--amber)]/45 bg-[var(--amber-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--amber)]"
+                          >
+                            <Lock className="h-2.5 w-2.5 shrink-0" />
+                            <span>{dict.nodes.nodesLockedBadge}</span>
+                          </span>
+                        )}
                       </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (onViewSubNodes) {
-                            onViewSubNodes(sub.id);
-                          } else {
-                            appActions.openNodesWorkspace("nodes", sub.id);
-                          }
-                        }}
-                        className="min-w-0 text-left"
-                        title="查看这个订阅下的节点"
-                      >
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate text-sm font-semibold text-[var(--text)]">
-                            {sub.name}
-                          </span>
-                          <span className="shrink-0 rounded-full bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
-                            {SUB_KIND_LABELS[sub.kind]}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 truncate cc-mono text-[11px] text-[var(--muted)]">
-                          {maskedSource}
-                        </div>
-                      </button>
-                    )}
+                      <div className="mt-0.5 truncate cc-mono text-[11px] text-[var(--muted)]">
+                        {maskedSource}
+                      </div>
+                    </button>
 
                     <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
-                        disabled={isRefreshing}
-                        onClick={() => onRefreshSingle(sub, false)}
-                        className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-2 text-[11px] text-[var(--text)] hover:border-[var(--accent)] disabled:opacity-50"
-                        title="刷新节点列表（失败自动保留原有节点）"
-                      >
-                        <RefreshCw
-                          className={`h-3 w-3 ${isRefreshing ? "animate-spin" : ""}`}
-                        />
-                        刷新
-                      </button>
-                      <button
-                        type="button"
-                        disabled={renamingBusy}
-                        onClick={() => onStartRename(sub)}
-                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
-                        title={dict.nodes.renameSubTitle}
-                        aria-label={`改名：${sub.name}`}
+                        data-testid="sub-edit-btn"
+                        onClick={() => onEditSub(sub)}
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                        title={dict.nodes.editSubTitle}
+                        aria-label={`${dict.nodes.editSubTitle}：${sub.name}`}
                       >
                         <Pencil className="h-3.5 w-3.5" />
                       </button>
@@ -295,29 +302,19 @@ export function SubscriptionCardsSection({
                             `${sub.name} 分享包`
                           )
                         }
-                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
                         title="导出该组节点为 .zip 分享包"
                         aria-label={`导出分组：${sub.name}`}
                       >
                         <Upload className="h-3.5 w-3.5" />
                       </button>
-                      {!inTauri && (
-                        <button
-                          type="button"
-                          disabled={isRefreshing}
-                          onClick={() => onRefreshSingle(sub, true)}
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--muted)] hover:border-[var(--amber)] hover:text-[var(--amber)] disabled:opacity-50"
-                          title="演示刷新失败保护效果"
-                        >
-                          <ShieldAlert className="h-3.5 w-3.5" />
-                        </button>
-                      )}
                       {(inTauri || subscriptions.length > 1) && (
                         <button
                           type="button"
                           onClick={() => onRequestDelete(sub)}
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--muted)] hover:border-[var(--red)] hover:text-[var(--red)]"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--muted)] transition-colors hover:border-[var(--red)] hover:text-[var(--red)]"
                           title="删除此订阅"
+                          aria-label={`删除订阅：${sub.name}`}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -329,15 +326,15 @@ export function SubscriptionCardsSection({
                   <div className="mt-3">
                     {hasQuota ? (
                       <>
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="text-[var(--muted)]">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="min-w-0 truncate text-[var(--muted)]">
                             已用{" "}
                             <span className="cc-mono text-[var(--text)]">
                               {formatQuotaBytes(usedBytes)}
                             </span>{" "}
                             / {formatQuotaBytes(sub.traffic_total_bytes)}
                           </span>
-                          <span className="cc-mono font-medium text-[var(--text-secondary)]">
+                          <span className="shrink-0 cc-mono font-medium text-[var(--text-secondary)]">
                             余 {formatQuotaBytes(remainingBytes)} ({100 - usagePct}%)
                           </span>
                         </div>
@@ -361,7 +358,7 @@ export function SubscriptionCardsSection({
                   </div>
                 </div>
 
-                {/* Card Bottom Meta & Error Protection Status */}
+                {/* Card Bottom Meta, Deduplicated Error Notice & Action Row */}
                 <div className="mt-3 space-y-1.5 border-t border-[var(--line)] pt-2.5 text-[11px]">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[var(--muted)]">到期时间</span>
@@ -380,33 +377,104 @@ export function SubscriptionCardsSection({
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[var(--muted)]">
-                      最近刷新 · {nodeCount} 节点
+                    <span className="truncate text-[var(--muted)]">
+                      {dict.nodes.trafficSyncedLabel}
                     </span>
-                    <span className="cc-mono text-[var(--text-secondary)]">
+                    <span className="shrink-0 cc-mono text-[var(--text-secondary)]">
+                      {sub.traffic_updated_at ? formatTimeShort(sub.traffic_updated_at) : "—"}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-[var(--muted)]">
+                      {dict.nodes.nodesUpdatedLabel} · {nodeCount} 节点
+                    </span>
+                    <span className="shrink-0 cc-mono text-[var(--text-secondary)]">
                       {formatTimeShort(sub.last_ok_at)}
                     </span>
                   </div>
 
-                  {sub.last_error && (
-                    <div className="flex items-start gap-1.5 rounded-lg bg-[var(--amber-soft)] px-2 py-1.5 text-[10px] leading-snug text-[var(--amber)]">
-                      <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
-                      <span>{formatErrorMessage(sub.last_error)}</span>
+                  {trafficErrText && (
+                    <div
+                      data-testid="sub-traffic-error-bar"
+                      className="flex items-start justify-between gap-2 rounded-lg border border-[var(--amber)]/35 bg-[var(--amber-soft)] px-2 py-1.5 text-[10px] leading-snug text-[var(--amber)]"
+                    >
+                      <div className="flex min-w-0 flex-1 items-start gap-1.5">
+                        <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                        <span className="min-w-0 break-words">{trafficErrText}</span>
+                      </div>
+                      {isUrlSub && (
+                        <button
+                          type="button"
+                          data-testid="sub-change-url-btn"
+                          onClick={() => onEditSub(sub)}
+                          className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md border border-[var(--amber)]/45 bg-[var(--card)]/85 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--amber)] transition-colors hover:bg-[var(--amber)] hover:text-[var(--accent-ink)]"
+                        >
+                          <Link2 className="h-2.5 w-2.5 shrink-0" />
+                          <span>{dict.nodes.changeUrlBtn}</span>
+                        </button>
+                      )}
                     </div>
                   )}
 
-                  {onViewSubNodes && (
-                    <div className="flex items-center justify-end pt-1">
+                  {nodeErrText && !errorsMerged && (
+                    <div className="flex items-start gap-1.5 rounded-lg bg-[var(--amber-soft)] px-2 py-1.5 text-[10px] leading-snug text-[var(--amber)]">
+                      <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                      <span className="min-w-0 break-words">{nodeErrText}</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {isUrlSub && (
+                      <button
+                        type="button"
+                        data-testid="sub-refresh-traffic-btn"
+                        disabled={isRefreshingTraffic}
+                        onClick={() => onRefreshSingleTraffic(sub)}
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
+                        title={dict.nodes.refreshTrafficBtn}
+                      >
+                        {isRefreshingTraffic ? (
+                          <RefreshCw className="h-3 w-3 shrink-0 animate-spin text-[var(--accent)]" />
+                        ) : (
+                          <Activity className="h-3 w-3 shrink-0 text-[var(--accent)]" />
+                        )}
+                        <span>{dict.nodes.refreshTrafficBtn}</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      data-testid="sub-update-nodes-btn"
+                      disabled={isRefreshingNodes || isLocked}
+                      onClick={() => onRefreshSingleNodes(sub, false)}
+                      title={
+                        isLocked
+                          ? dict.nodes.nodesLockedHint
+                          : "刷新节点列表（失败自动保留原有节点）"
+                      }
+                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {isLocked ? (
+                        <Lock className="h-3 w-3 shrink-0 text-[var(--amber)]" />
+                      ) : (
+                        <RefreshCw
+                          className={`h-3 w-3 shrink-0 ${isRefreshingNodes ? "animate-spin" : ""}`}
+                        />
+                      )}
+                      <span>{dict.nodes.updateNodesBtn}</span>
+                    </button>
+
+                    {onViewSubNodes && (
                       <button
                         type="button"
                         onClick={() => onViewSubNodes(sub.id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--accent-ink)]"
+                        className="ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--accent-ink)]"
                       >
                         <span>查看节点（{nodeCount}）</span>
-                        <ChevronRight className="h-3 w-3" />
+                        <ChevronRight className="h-3 w-3 shrink-0" />
                       </button>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
               </article>
             );

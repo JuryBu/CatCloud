@@ -131,6 +131,7 @@ export function NumericDraftInput({
   max,
   fallback,
   onCommit,
+  disabled,
   className,
 }: {
   value: number;
@@ -138,6 +139,7 @@ export function NumericDraftInput({
   max?: number;
   fallback: number;
   onCommit: (next: number) => void;
+  disabled?: boolean;
   className?: string;
 }) {
   const [text, setText] = useState<string>(() => String(value));
@@ -161,6 +163,7 @@ export function NumericDraftInput({
       type="number"
       min={min}
       max={max}
+      disabled={disabled}
       value={text}
       onFocus={() => {
         focusedRef.current = true;

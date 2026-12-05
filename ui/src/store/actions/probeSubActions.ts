@@ -2,6 +2,9 @@ import {
   type ProbeKind,
   type ProbeRunSummary,
   type ProbeSnapshot,
+  type RefreshAllSubTrafficResult,
+  type RefreshSubTrafficResult,
+  type SubscriptionRecord,
   catcloudApi,
   formatErrorMessage,
   isTauriEnv,
@@ -33,6 +36,86 @@ export function createProbeSubActions(core: StoreCore) {
       window.clearTimeout(previewProbeTimer);
       previewProbeTimer = null;
     }
+  }
+
+  async function refreshSingleSubscriptionTraffic(
+    subId: string,
+    opts?: { silent?: boolean }
+  ): Promise<RefreshSubTrafficResult | null> {
+    const silent = Boolean(opts?.silent);
+    return core.runInFlight(`subs:traffic:${subId}`, async () => {
+      core.setState((prev) => ({
+        ...prev,
+        trafficRefreshingSubIds: { ...prev.trafficRefreshingSubIds, [subId]: true },
+      }));
+
+      const resolveSubName = () =>
+        core.getState().subscriptions.find((item) => item.id === subId)?.name ?? "当前订阅";
+
+      try {
+        const res = await catcloudApi.refreshSubscriptionTraffic(subId);
+        try {
+          const latestSubs = await catcloudApi.listSubscriptions();
+          core.setState((prev) => ({ ...prev, subscriptions: latestSubs }));
+        } catch {
+          core.setState((prev) => ({
+            ...prev,
+            subscriptions: prev.subscriptions.map((item) =>
+              item.id === subId
+                ? {
+                    ...item,
+                    traffic_used_bytes: res.traffic_used_bytes,
+                    traffic_total_bytes: res.traffic_total_bytes,
+                    expires_at: res.expires_at ?? item.expires_at,
+                    traffic_updated_at: res.traffic_updated_at ?? item.traffic_updated_at,
+                    traffic_error: res.traffic_error ?? null,
+                  }
+                : item
+            ),
+          }));
+        }
+
+        if (!silent) {
+          if (res.traffic_error) {
+            core.pushToast(
+              `${resolveSubName()} 流量同步失败：${formatErrorMessage(res.traffic_error)}`,
+              "warn"
+            );
+          } else if (res.skipped_reason) {
+            core.pushToast(`${resolveSubName()} 暂不支持单独同步流量`, "info");
+          } else if (res.updated) {
+            core.pushToast(`${resolveSubName()} 流量已同步（未改动节点）`, "ok");
+          } else {
+            core.pushToast(`${resolveSubName()} 订阅服务器未返回流量统计信息`, "info");
+          }
+        }
+        return res;
+      } catch (err) {
+        const errMsg = formatErrorMessage(err);
+        try {
+          const latestSubs = await catcloudApi.listSubscriptions();
+          core.setState((prev) => ({ ...prev, subscriptions: latestSubs }));
+        } catch {
+          core.setState((prev) => ({
+            ...prev,
+            subscriptions: prev.subscriptions.map((item) =>
+              item.id === subId ? { ...item, traffic_error: errMsg } : item
+            ),
+          }));
+        }
+        if (!silent) {
+          core.pushToast(`${resolveSubName()} 流量同步失败：${errMsg}`, "warn");
+        }
+        return null;
+      } finally {
+        core.setState((prev) => {
+          if (!(subId in prev.trafficRefreshingSubIds)) return prev;
+          const nextMap = { ...prev.trafficRefreshingSubIds };
+          delete nextMap[subId];
+          return { ...prev, trafficRefreshingSubIds: nextMap };
+        });
+      }
+    });
   }
 
   const actions = {
@@ -609,30 +692,37 @@ export function createProbeSubActions(core: StoreCore) {
                     ? mergeIncomingAppConfig(cfgRes.value, prev.config)
                     : prev.config,
               }));
+              const lockedCount = res.traffic_only_locked ?? 0;
+              const lockedNote =
+                lockedCount > 0 ? `，${lockedCount} 个已锁节点订阅仅同步流量` : "";
               if (res.errors.length > 0) {
                 core.pushToast(
-                  `已刷新 ${res.refreshed} 个订阅（共 ${res.total_nodes} 节点），${res.errors.length} 个失败：${formatErrorMessage(res.errors[0])}`,
+                  res.refreshed === 0 && lockedCount > 0
+                    ? `已为 ${lockedCount} 个已锁节点订阅同步流量，${res.errors.length} 个失败：${formatErrorMessage(res.errors[0])}`
+                    : `已更新 ${res.refreshed} 个订阅（共 ${res.total_nodes} 节点${lockedNote}），${res.errors.length} 个失败：${formatErrorMessage(res.errors[0])}`,
                   "warn"
+                );
+              } else if (res.refreshed === 0 && lockedCount > 0) {
+                core.pushToast(
+                  `已为 ${lockedCount} 个已锁节点订阅同步流量（原有节点保持锁定不变）`,
+                  "ok"
                 );
               } else {
                 core.pushToast(
-                  `已刷新 ${res.refreshed} 个启用订阅，共 ${res.total_nodes} 个节点`,
+                  `已更新 ${res.refreshed} 个启用订阅，共 ${res.total_nodes} 个节点${lockedNote}`,
                   "ok"
                 );
               }
             } else {
               await new Promise<void>((r) => window.setTimeout(r, 260));
-              const nowIso = new Date().toISOString();
-              let refreshedCount = 0;
-              core.setState((prev) => {
-                const nextSubs = prev.subscriptions.map((item) => {
-                  if (!item.enabled) return item;
-                  refreshedCount += 1;
-                  return { ...item, last_ok_at: nowIso, last_error: null };
-                });
-                return { ...prev, subscriptions: nextSubs };
-              });
-              core.pushToast(`已刷新 ${refreshedCount} 个已启用的订阅`, "ok");
+              const res = await catcloudApi.refreshAllSubscriptions();
+              const latestSubs = await catcloudApi.listSubscriptions();
+              core.setState((prev) => ({ ...prev, subscriptions: latestSubs }));
+              const lockedNote =
+                res.traffic_only_locked && res.traffic_only_locked > 0
+                  ? `（${res.traffic_only_locked} 个已锁节点订阅仅同步流量）`
+                  : "";
+              core.pushToast(`已更新 ${res.refreshed} 个已启用的订阅${lockedNote}`, "ok");
             }
           } catch (err) {
             core.pushToast(`批量刷新订阅失败：${formatErrorMessage(err)}`, "warn");
@@ -753,6 +843,92 @@ export function createProbeSubActions(core: StoreCore) {
         },
         { mascot: "typing", celebrate: true }
       );
+    },
+
+    runRefreshSingleSubscriptionTraffic: refreshSingleSubscriptionTraffic,
+
+    async runRefreshAllSubscriptionTraffic(opts?: {
+      onlyWithQuota?: boolean;
+      force?: boolean;
+      minAgeSec?: number;
+      silent?: boolean;
+    }): Promise<RefreshAllSubTrafficResult | null> {
+      if (core.getState().subscriptions.length === 0) return null;
+      const silent = Boolean(opts?.silent);
+      return core.runInFlight("subs:traffic:all", async () => {
+        core.setState((prev) => ({ ...prev, trafficRefreshingAll: true }));
+        try {
+          const res = await catcloudApi.refreshAllSubscriptionTraffic({
+            onlyWithQuota: opts?.onlyWithQuota,
+            force: opts?.force,
+            minAgeSec: opts?.minAgeSec,
+          });
+          if (!res.skipped_cooldown || res.succeeded > 0 || res.failed > 0) {
+            try {
+              const latestSubs = await catcloudApi.listSubscriptions();
+              core.setState((prev) => ({ ...prev, subscriptions: latestSubs }));
+            } catch {
+              /* ignore transient list refresh failure; event listener will reconcile */
+            }
+          }
+          if (!silent) {
+            if (res.skipped_cooldown) {
+              core.pushToast("刚刚已同步过订阅流量", "info");
+            } else if (res.total === 0 && res.succeeded === 0 && res.failed === 0) {
+              core.pushToast("当前没有可同步流量的 URL 订阅", "info");
+            } else if (res.failed > 0) {
+              core.pushToast(
+                `已同步 ${res.succeeded} 个订阅流量，${res.failed} 个失败`,
+                "warn"
+              );
+            } else {
+              core.pushToast(`已同步 ${res.succeeded} 个订阅的流量信息（未改动节点）`, "ok");
+            }
+          }
+          return res;
+        } catch (err) {
+          if (!silent) {
+            core.pushToast(`刷新订阅流量失败：${formatErrorMessage(err)}`, "warn");
+          }
+          return null;
+        } finally {
+          core.setState((prev) => ({ ...prev, trafficRefreshingAll: false }));
+        }
+      });
+    },
+
+    async runUpdateSubscriptionSettings(
+      subId: string,
+      patch: { name?: string; url_or_cmd?: string; nodes_locked?: boolean }
+    ): Promise<SubscriptionRecord> {
+      const prevSub = core.getState().subscriptions.find((item) => item.id === subId);
+      const prevUrl = (prevSub?.url_or_cmd ?? "").trim();
+      const updated = await catcloudApi.updateSubscriptionSettings(subId, patch);
+
+      core.setState((prev) => ({
+        ...prev,
+        subscriptions: prev.subscriptions.map((item) =>
+          item.id === subId ? updated : item
+        ),
+      }));
+
+      const nextUrl = (patch.url_or_cmd ?? "").trim();
+      const urlChanged =
+        patch.url_or_cmd !== undefined && nextUrl.length > 0 && nextUrl !== prevUrl;
+      if (urlChanged && updated.kind === "url") {
+        if (updated.nodes_locked) {
+          core.pushToast(`已保存「${updated.name}」，正在自动校验新链接流量…`, "ok");
+          void refreshSingleSubscriptionTraffic(subId, { silent: true });
+        } else {
+          core.pushToast(
+            `已保存「${updated.name}」新链接（未提前消耗链接，请按需点「更新节点」或「刷流量」）`,
+            "ok"
+          );
+        }
+      } else {
+        core.pushToast(`已保存订阅「${updated.name}」设置`, "ok");
+      }
+      return updated;
     },
 
     async runMultiGroupNodeProbe(nodeId: string): Promise<void> {

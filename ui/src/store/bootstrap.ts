@@ -60,15 +60,18 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
   let disposeGroupsUpdated: (() => void) | null = null;
   let disposeRelaysUpdated: (() => void) | null = null;
   let disposeNodesUpdated: (() => void) | null = null;
+  let disposeSubscriptionsUpdated: (() => void) | null = null;
   let disposeAccountGuard: (() => void) | null = null;
   let disposeNavigate: (() => void) | null = null;
 
   let groupsRefreshDebounceTimer: number | null = null;
   let relaysRefreshDebounceTimer: number | null = null;
   let nodesRefreshDebounceTimer: number | null = null;
+  let subscriptionsRefreshDebounceTimer: number | null = null;
   let groupsRefreshSeq = 0;
   let relaysRefreshSeq = 0;
   let nodesRefreshSeq = 0;
+  let subscriptionsRefreshSeq = 0;
   let themeClockTimer: number | null = null;
   let trafficBackfillInFlight = false;
   let lastAutoTrafficBackfillAt = 0;
@@ -171,6 +174,32 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
       nodesRefreshDebounceTimer = null;
       runNodesRefreshNow();
     }, 200);
+  }
+
+  function scheduleSubscriptionsRefresh(): void {
+    const runNow = () => {
+      const mySeq = ++subscriptionsRefreshSeq;
+      void catcloudApi
+        .listSubscriptions()
+        .then((latestSubs) => {
+          if (!core.isBootStarted() || mySeq !== subscriptionsRefreshSeq) return;
+          core.setState((prev) => ({ ...prev, subscriptions: latestSubs }));
+        })
+        .catch(() => {
+          /* ignore transient lightweight subscription refresh error */
+        });
+    };
+    if (typeof window === "undefined") {
+      runNow();
+      return;
+    }
+    if (subscriptionsRefreshDebounceTimer !== null) {
+      window.clearTimeout(subscriptionsRefreshDebounceTimer);
+    }
+    subscriptionsRefreshDebounceTimer = window.setTimeout(() => {
+      subscriptionsRefreshDebounceTimer = null;
+      runNow();
+    }, 100);
   }
 
   function syncResolvedThemeFromClock(): void {
@@ -984,6 +1013,10 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
       scheduleNodesRefresh();
     });
 
+    disposeSubscriptionsUpdated = catcloudApi.subscribeSubscriptionsUpdated(() => {
+      scheduleSubscriptionsRefresh();
+    });
+
     if (initState.windowMode === "main") {
       disposeAccountGuard = catcloudApi.subscribeAccountGuard((status) => {
         core.setStateDeferredIfHidden((prev) => ({
@@ -1106,6 +1139,8 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
     disposeRelaysUpdated = null;
     disposeNodesUpdated?.();
     disposeNodesUpdated = null;
+    disposeSubscriptionsUpdated?.();
+    disposeSubscriptionsUpdated = null;
     disposeAccountGuard?.();
     disposeAccountGuard = null;
     disposeNavigate?.();
@@ -1123,6 +1158,10 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
       if (nodesRefreshDebounceTimer !== null) {
         window.clearTimeout(nodesRefreshDebounceTimer);
         nodesRefreshDebounceTimer = null;
+      }
+      if (subscriptionsRefreshDebounceTimer !== null) {
+        window.clearTimeout(subscriptionsRefreshDebounceTimer);
+        subscriptionsRefreshDebounceTimer = null;
       }
       if (themeClockTimer !== null) {
         window.clearInterval(themeClockTimer);
@@ -1142,6 +1181,7 @@ export function createStoreBootstrap(core: StoreCore, deps: BootstrapDeps) {
     groupsRefreshSeq += 1;
     relaysRefreshSeq += 1;
     nodesRefreshSeq += 1;
+    subscriptionsRefreshSeq += 1;
 
     deps.disposeProbeRuntime();
     deps.disposeCaptureRuntime();

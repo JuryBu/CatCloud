@@ -1841,3 +1841,187 @@ fn v028_tun_inet4_derives_directly_from_fake_ip_range_even_after_override() {
     assert!(own_names.iter().any(|n| n == "CustomOldTun"));
     assert_eq!(target_cidr, "198.19.0.1/30");
 }
+
+#[test]
+fn v0212_tun_route_exclude_sniffer_http_override_and_im_process_direct_rules() {
+    use crate::models::FindProcessMode;
+
+    let ports = sample_ports();
+    let nodes = vec![sample_node("n1", "Node-TW-01", 443, true)];
+    let empty_filtered = HashMap::new();
+
+    // 1. Custom `tun.route_exclude_addresses` survives compilation AND post-override reconciliation,
+    //    while overlapping Fake-IP entries are dropped safely.
+    let mut cfg = AppConfig::default();
+    cfg.tun.enabled = true;
+    cfg.tun.route_exclude_addresses = vec![
+        "203.0.113.25".to_string(),
+        "198.51.100.230/24".to_string(),
+        "198.19.0.0/16".to_string(), // overlaps default fake-ip-range 198.19.0.1/16 -> must be excluded
+    ];
+    cfg.rules_override.inline_override_yaml = Some("log-level: warning\n".to_string());
+
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &[],
+        relays: &[],
+        controller_secret: "abcdef0123456789abcdef0123456789",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty_filtered,
+    })
+    .expect("compile with custom tun route excludes");
+    assert!(compiled.validation.ok, "issues: {:?}", compiled.validation.issues);
+
+    let excludes: Vec<&str> = compiled.value["tun"]["route-exclude-address"]
+        .as_sequence()
+        .expect("tun.route-exclude-address sequence")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(excludes.contains(&"203.0.113.25/32"));
+    assert!(excludes.contains(&"198.51.100.0/24"));
+    assert!(!excludes.contains(&"198.19.0.0/16"));
+
+    // 2. Sniffer sets HTTP.override-destination = false so QQ :80 private protocol is never rewritten,
+    //    and when GeoIP is absent with QUIC block enabled, skip-domain stays empty to keep QUIC SNI intact.
+    assert_eq!(
+        compiled.value["sniffer"]["sniff"]["HTTP"]["override-destination"],
+        Value::Bool(false)
+    );
+    let skip_no_geoip: Vec<&str> = compiled.value["sniffer"]["skip-domain"]
+        .as_sequence()
+        .map(|s| s.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    assert!(
+        !skip_no_geoip.contains(&"+.qq.com") && !skip_no_geoip.contains(&"+.wechat.com"),
+        "without GeoIP + with block_quic_udp_443, skip-domain must not append IM domains so QUIC SNI pass-through stays intact"
+    );
+
+    // When block_quic_udp_443 is false, domestic IM domains are added to skip-domain.
+    let mut cfg_no_quic_block = cfg.clone();
+    cfg_no_quic_block.rules_override.block_quic_udp_443 = false;
+    let compiled_skip = compile_mihomo_config(&CompileInput {
+        config: &cfg_no_quic_block,
+        nodes: &nodes,
+        groups: &[],
+        relays: &[],
+        controller_secret: "abcdef0123456789abcdef0123456789",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty_filtered,
+    })
+    .expect("compile with block_quic=false");
+    let skip_domains: Vec<&str> = compiled_skip.value["sniffer"]["skip-domain"]
+        .as_sequence()
+        .expect("skip-domain populated")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(skip_domains.contains(&"+.qq.com"));
+    assert!(skip_domains.contains(&"+.nt.qq.com.cn"));
+    assert!(skip_domains.contains(&"+.wechat.com"));
+
+    // 3. Windows domestic IM process direct rules: present when enabled & find_process != Off,
+    //    absent when FindProcessMode::Off or custom_rules_only = true.
+    let rules_default: Vec<&str> = compiled.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if cfg!(target_os = "windows") {
+        assert!(rules_default.contains(&"PROCESS-NAME,QQ.exe,DIRECT"));
+        assert!(rules_default.contains(&"PROCESS-NAME,WeChat.exe,DIRECT"));
+        assert!(rules_default.contains(&"PROCESS-NAME,Weixin.exe,DIRECT"));
+    } else {
+        assert!(!rules_default.contains(&"PROCESS-NAME,QQ.exe,DIRECT"));
+    }
+
+    let mut cfg_proc_off = cfg.clone();
+    cfg_proc_off.find_process_mode = FindProcessMode::Off;
+    let compiled_proc_off = compile_mihomo_config(&CompileInput {
+        config: &cfg_proc_off,
+        nodes: &nodes,
+        groups: &[],
+        relays: &[],
+        controller_secret: "abcdef0123456789abcdef0123456789",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty_filtered,
+    })
+    .expect("compile with find_process_mode=Off");
+    let rules_off: Vec<&str> = compiled_proc_off.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!rules_off.contains(&"PROCESS-NAME,QQ.exe,DIRECT"));
+
+    let mut cfg_custom_only = cfg.clone();
+    cfg_custom_only.rules_override.custom_rules_only = true;
+    let compiled_custom_only = compile_mihomo_config(&CompileInput {
+        config: &cfg_custom_only,
+        nodes: &nodes,
+        groups: &[],
+        relays: &[],
+        controller_secret: "abcdef0123456789abcdef0123456789",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty_filtered,
+    })
+    .expect("compile with custom_rules_only=true");
+    let rules_custom: Vec<&str> = compiled_custom_only.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!rules_custom.contains(&"PROCESS-NAME,QQ.exe,DIRECT"));
+
+    // 4. B1 consistency: StickyBest group with empty member_node_ids + dynamic_filter=Some(...)
+    //    must populate enabled nodes instead of collapsing to DIRECT/REJECT.
+    let dyn_group = MultiGroup {
+        id: "g-dyn-sticky".to_string(),
+        name: "DynamicSticky".to_string(),
+        mode: crate::models::MultiGroupMode::StickyBest,
+        member_node_ids: Vec::new(),
+        dynamic_filter: Some(crate::models::DynamicFilterSpec::default()),
+        fallback_policy: crate::models::FallbackPolicy::StrictCircuitBreak,
+        ..Default::default()
+    };
+    let compiled_dyn = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &[dyn_group],
+        relays: &[],
+        controller_secret: "abcdef0123456789abcdef0123456789",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty_filtered,
+    })
+    .expect("compile sticky dynamic_filter empty member_node_ids");
+    let dyn_yaml_group = compiled_dyn.value["proxy-groups"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "DynamicSticky")
+        .expect("DynamicSticky group present");
+    let dyn_members: Vec<&str> = dyn_yaml_group["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        dyn_members.contains(&"Node-TW-01"),
+        "dynamic_filter StickyBest group must include enabled node, got: {dyn_members:?}"
+    );
+}

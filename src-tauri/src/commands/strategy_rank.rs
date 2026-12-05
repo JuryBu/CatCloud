@@ -13,16 +13,28 @@ use catcloud_core::strategy::health_pool::RuntimeDualHealth;
 
 use crate::commands::state::CachedRealtimeMetrics;
 
+/// Return whether `group` intentionally selects from all enabled nodes when
+/// `group.member_node_ids` is empty (`ConditionalPool` or explicit `dynamic_filter`).
+/// Static / independent-routing groups with empty `member_node_ids` must never silently
+/// fall back to the full node pool.
+pub(crate) fn group_uses_all_enabled_nodes_when_members_empty(group: &MultiGroup) -> bool {
+    matches!(group.mode, MultiGroupMode::ConditionalPool) || group.dynamic_filter.is_some()
+}
+
 /// Return whether `node_id` is an enabled, valid member of `group`.
 /// When `group.member_node_ids` is non-empty, the node MUST appear in `member_node_ids`.
+/// When `group.member_node_ids` is empty, only dynamic/conditional pools match all enabled nodes;
+/// empty static or independent-routing groups strictly return `false`.
 pub(crate) fn is_valid_group_member(group: &MultiGroup, node_id: &str, nodes: &[ProxyNode]) -> bool {
     let trimmed = node_id.trim();
     if trimmed.is_empty() {
         return false;
     }
-    if !group.member_node_ids.is_empty()
-        && !group.member_node_ids.iter().any(|id| id == trimmed)
-    {
+    if group.member_node_ids.is_empty() {
+        if !group_uses_all_enabled_nodes_when_members_empty(group) {
+            return false;
+        }
+    } else if !group.member_node_ids.iter().any(|id| id == trimmed) {
         return false;
     }
     nodes.iter().any(|n| n.id == trimmed && n.enabled)
@@ -38,8 +50,7 @@ pub fn count_enabled_group_members(group: &MultiGroup, nodes: &[ProxyNode]) -> u
                 seen.insert(n.id.as_str());
             }
         }
-    } else if matches!(group.mode, MultiGroupMode::ConditionalPool) || group.dynamic_filter.is_some()
-    {
+    } else if group_uses_all_enabled_nodes_when_members_empty(group) {
         for n in nodes.iter().filter(|n| n.enabled) {
             seen.insert(n.id.as_str());
         }
@@ -61,8 +72,7 @@ pub fn count_enabled_group_members_from_summaries(
                 seen.insert(n.id.as_str());
             }
         }
-    } else if matches!(group.mode, MultiGroupMode::ConditionalPool) || group.dynamic_filter.is_some()
-    {
+    } else if group_uses_all_enabled_nodes_when_members_empty(group) {
         for n in nodes.iter().filter(|n| n.enabled) {
             seen.insert(n.id.as_str());
         }
@@ -114,6 +124,10 @@ pub fn resolve_valid_group_active_node<'a>(
                     .filter_map(|id| nodes.iter().find(|n| &n.id == id))
                     .next()
             });
+    }
+
+    if !group_uses_all_enabled_nodes_when_members_empty(group) {
+        return None;
     }
 
     if let Some(active_id) = group
@@ -386,7 +400,7 @@ pub fn pick_best_group_candidate_with_runtime(
                 }
             }
         }
-    } else {
+    } else if group_uses_all_enabled_nodes_when_members_empty(group) {
         for n in nodes.iter().filter(|n| n.enabled) {
             if seen.insert(n.id.as_str()) {
                 enabled_members.push(n.id.as_str());
@@ -594,7 +608,7 @@ fn collect_ranked_group_candidates(
                 }
             }
         }
-    } else {
+    } else if group_uses_all_enabled_nodes_when_members_empty(group) {
         for n in nodes.iter().filter(|n| n.enabled) {
             if member_seen.insert(n.id.as_str()) {
                 enabled_members.push(n.id.as_str());
@@ -1132,6 +1146,114 @@ mod tests {
                 .expect("disconnected active node must still fail over to reachable backup");
         assert_eq!(dec_down.to_node_id, "home-10");
         assert_eq!(group_down.active_node_id.as_deref(), Some("home-10"));
+    }
+
+    #[test]
+    fn empty_static_group_never_falls_back_to_all_nodes_while_dynamic_pool_still_works() {
+        let nodes = vec![mk_node("n1", "阿根廷 01"), mk_node("n2", "台湾 02")];
+        let summaries: Vec<NodeSummary> = nodes
+            .iter()
+            .map(|n| NodeSummary {
+                id: n.id.clone(),
+                sub_id: n.sub_id.clone(),
+                name: n.name.clone(),
+                region_code: n.region_code.clone(),
+                enabled: n.enabled,
+                multiplier: n.multiplier,
+                ..Default::default()
+            })
+            .collect();
+        let snaps = HashMap::new();
+
+        // 1. Empty static / independent-routing groups (StickyBest & LoadBalance, no dynamic_filter)
+        //    must NEVER treat global nodes as members or fall back to the first node in DB.
+        for (mode, active_id) in [
+            (MultiGroupMode::StickyBest, None),
+            (MultiGroupMode::StickyBest, Some("n1".to_string())),
+            (MultiGroupMode::LoadBalanceConsistentHash, None),
+            (MultiGroupMode::LoadBalanceRoundRobin, Some("n1".to_string())),
+        ] {
+            let mut empty_static = MultiGroup {
+                id: "g-empty-static".into(),
+                name: "空独立分流组".into(),
+                mode,
+                member_node_ids: Vec::new(),
+                dynamic_filter: None,
+                active_node_id: active_id.clone(),
+                independent_routing: true,
+                ..Default::default()
+            };
+            assert!(!group_uses_all_enabled_nodes_when_members_empty(&empty_static));
+            assert!(!is_valid_group_member(&empty_static, "n1", &nodes));
+            assert!(!is_valid_group_member(&empty_static, "n2", &nodes));
+            assert!(resolve_valid_group_active_node(&empty_static, &nodes).is_none());
+            assert_eq!(count_enabled_group_members(&empty_static, &nodes), 0);
+            assert_eq!(
+                count_enabled_group_members_from_summaries(&empty_static, &summaries),
+                0
+            );
+            assert!(pick_best_group_candidate(&empty_static, &nodes, &snaps, None).is_none());
+            assert!(
+                pick_group_candidates_with_cooldown(
+                    &empty_static,
+                    &nodes,
+                    &snaps,
+                    None,
+                    &HashSet::new(),
+                    4,
+                )
+                .is_empty()
+            );
+
+            let sanitized = sanitize_group_active_node(&mut empty_static, &nodes, &snaps);
+            assert_eq!(sanitized, active_id.is_some());
+            assert_eq!(empty_static.active_node_id, None);
+        }
+
+        // 2. ConditionalPool with empty member_node_ids still operates on all enabled nodes.
+        let cond_pool = MultiGroup {
+            id: "g-cond".into(),
+            name: "条件池".into(),
+            mode: MultiGroupMode::ConditionalPool,
+            member_node_ids: Vec::new(),
+            dynamic_filter: None,
+            active_node_id: Some("n2".into()),
+            ..Default::default()
+        };
+        assert!(group_uses_all_enabled_nodes_when_members_empty(&cond_pool));
+        assert!(is_valid_group_member(&cond_pool, "n1", &nodes));
+        assert!(is_valid_group_member(&cond_pool, "n2", &nodes));
+        assert_eq!(
+            resolve_valid_group_active_node(&cond_pool, &nodes).map(|n| n.id.as_str()),
+            Some("n2")
+        );
+        assert_eq!(count_enabled_group_members(&cond_pool, &nodes), 2);
+        assert_eq!(
+            count_enabled_group_members_from_summaries(&cond_pool, &summaries),
+            2
+        );
+        assert!(pick_best_group_candidate(&cond_pool, &nodes, &snaps, None).is_some());
+
+        // 3. StickyBest with explicit dynamic_filter and empty member_node_ids still works.
+        let dynamic_filtered = MultiGroup {
+            id: "g-dyn".into(),
+            name: "动态筛选组".into(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: Vec::new(),
+            dynamic_filter: Some(catcloud_core::models::DynamicFilterSpec::default()),
+            active_node_id: None,
+            ..Default::default()
+        };
+        assert!(group_uses_all_enabled_nodes_when_members_empty(
+            &dynamic_filtered
+        ));
+        assert!(is_valid_group_member(&dynamic_filtered, "n1", &nodes));
+        assert_eq!(
+            resolve_valid_group_active_node(&dynamic_filtered, &nodes).map(|n| n.id.as_str()),
+            Some("n1")
+        );
+        assert_eq!(count_enabled_group_members(&dynamic_filtered, &nodes), 2);
+        assert!(pick_best_group_candidate(&dynamic_filtered, &nodes, &snaps, None).is_some());
     }
 }
 

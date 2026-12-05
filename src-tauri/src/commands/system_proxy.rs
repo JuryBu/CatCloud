@@ -295,6 +295,7 @@ pub fn handoff_cleanup_on_exit(state: &AppState) {
     state.cancel_in_flight_update_download();
     state.cancel_in_flight_account_guard();
     state.wake_account_guard();
+    state.wake_sub_traffic_refresh();
     state.stop_streams();
     state.lan_sync.shutdown_all();
 
@@ -349,6 +350,7 @@ pub fn emergency_cleanup_on_exit_bounded(state: &AppState, max_budget: Duration)
     state.cancel_in_flight_update_download();
     state.cancel_in_flight_account_guard();
     state.wake_account_guard();
+    state.wake_sub_traffic_refresh();
     state.stop_streams();
     state.lan_sync.shutdown_all();
 
@@ -738,6 +740,7 @@ pub(in crate::commands) async fn relaunch_self_with_elevation_flags(
     tauri::async_runtime::spawn(async move {
         if let Some(st) = app_exit.try_state::<AppState>() {
             st.shutting_down.store(true, Ordering::SeqCst);
+            st.wake_sub_traffic_refresh();
             st.stop_streams();
             if st.global_preaccel.status().running {
                 let _ = tokio::time::timeout(

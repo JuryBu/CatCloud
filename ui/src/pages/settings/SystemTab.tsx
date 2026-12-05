@@ -477,6 +477,23 @@ export function SystemTab({
               ]}
             />
           </div>
+          <label className="block text-[11px] text-[var(--muted)]">
+            <span className="font-medium text-[var(--text-secondary)]">
+              {dict.settings.tunRouteExcludeTitle}
+            </span>
+            <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--muted)]">
+              {dict.settings.tunRouteExcludeDesc}
+            </p>
+            <textarea
+              rows={2}
+              spellCheck={false}
+              data-testid="settings-tun-route-exclude-input"
+              value={ext.tunRouteExcludeAddresses}
+              onChange={(e) => patchExt("tunRouteExcludeAddresses", e.target.value)}
+              placeholder={dict.settings.tunRouteExcludePlaceholder}
+              className={`${INPUT_CLS} mt-1.5 cc-mono`}
+            />
+          </label>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
             <label className="min-w-0 text-[11px] text-[var(--muted)]">
               混合端口
@@ -672,6 +689,39 @@ export function SystemTab({
           </div>
         </Card>
       </div>
+
+      <section
+        data-testid="settings-sub-traffic-card"
+        className="cc-card cc-glass min-w-0 rounded-2xl p-4"
+      >
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_160px]">
+          <div data-testid="settings-sub-traffic-enabled">
+            <SwitchRow
+              title={dict.settings.subTrafficAutoTitle}
+              desc={dict.settings.subTrafficAutoDesc}
+              checked={ext.subTrafficAutoRefresh}
+              onChange={(v) => patchExt("subTrafficAutoRefresh", v)}
+            />
+          </div>
+          <label
+            className={`rounded-xl border border-[var(--line)] bg-[var(--surface)]/70 px-3 py-2 text-[11px] text-[var(--muted)] transition-opacity ${
+              ext.subTrafficAutoRefresh ? "" : "pointer-events-none opacity-55"
+            }`}
+            aria-disabled={!ext.subTrafficAutoRefresh}
+          >
+            <span className="block truncate">{dict.settings.subTrafficIntervalLabel}</span>
+            <NumericDraftInput
+              min={5}
+              max={1440}
+              fallback={30}
+              disabled={!ext.subTrafficAutoRefresh}
+              value={ext.subTrafficRefreshIntervalMin}
+              onCommit={(nextVal) => patchExt("subTrafficRefreshIntervalMin", nextVal)}
+              className={`${INPUT_CLS} mt-1 cc-mono`}
+            />
+          </label>
+        </div>
+      </section>
 
       <div data-testid="settings-account-guard-card">
         <Card

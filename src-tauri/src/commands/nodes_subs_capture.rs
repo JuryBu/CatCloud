@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use catcloud_core::config;
@@ -23,18 +24,23 @@ use catcloud_core::subscription::ADAPTER_REASON_MANUAL;
 use catcloud_core::subscription::AdapterConfig;
 use catcloud_core::subscription::AdapterRequest;
 use catcloud_core::subscription::FetchOptions;
+use catcloud_core::subscription::FetchedSubscriptionTraffic;
 use catcloud_core::subscription::ParsedSubscription;
 use catcloud_core::subscription::SubscriptionPayloadFormat;
+use catcloud_core::subscription::TrafficFetchError;
 use catcloud_core::subscription::apply_parsed_subscription;
+use catcloud_core::subscription::fetch_subscription_traffic_only_with_fallback;
 use catcloud_core::subscription::inspect_process_source as core_inspect_process_source;
 use catcloud_core::subscription::invoke_external_adapter;
 use catcloud_core::subscription::parse_controller_proxies_json;
 use catcloud_core::subscription::parse_subscription_payload;
+use catcloud_core::subscription::parser::normalize_subscription_input_url;
 use catcloud_core::subscription::preview_from_text as core_preview_from_text;
 use chrono::Utc;
 use serde::Deserialize;
 use serde::Serialize;
 use tauri::AppHandle;
+use tauri::Emitter;
 use tauri::State;
 use crate::app_log;
 
@@ -43,6 +49,7 @@ use crate::commands::core_lifecycle::trigger_reload_if_running;
 use crate::commands::groups_strategy::ensure_default_group_if_empty;
 use crate::commands::preaccel::spawn_refresh_443_entry_geo;
 use crate::commands::state::AppState;
+use crate::commands::state::EVENT_SUBSCRIPTIONS_UPDATED;
 use crate::commands::state::SubRefreshGuard;
 use crate::commands::state::prune_node_health_pool_from_db;
 use crate::commands::system_proxy::clear_system_proxy_if_owned_with_hint;
@@ -51,7 +58,28 @@ use crate::commands::tray_runtime::emit_groups_updated;
 use crate::commands::tray_runtime::emit_nodes_updated;
 use crate::commands::tray_runtime::format_mihomo_error_for_user;
 use crate::commands::tray_runtime::has_enabled_nodes;
+use crate::commands::tray_runtime::refresh_tray;
 use crate::commands::tray_runtime::sync_tray_and_window_side_effects;
+
+pub(in crate::commands) const LOCKED_SUBSCRIPTION_NODES_UPDATE_ERROR: &str =
+    "该订阅已锁定节点，已阻止覆盖原有节点。如需同步流量请点「刷流量」，或在「编辑订阅」中取消锁定后再更新节点";
+
+const SUB_TRAFFIC_REFRESH_TIMEOUT: Duration = Duration::from_secs(12);
+const SUB_TRAFFIC_COLD_START_SILENCE: Duration = Duration::from_secs(30);
+const SUB_TRAFFIC_LONG_BACKOFF: Duration = Duration::from_secs(12 * 3600);
+const SUB_TRAFFIC_SHORT_BACKOFF: Duration = Duration::from_secs(5 * 60);
+const SUB_TRAFFIC_MAX_CONCURRENCY: usize = 4;
+
+pub(in crate::commands) fn emit_subscriptions_updated(app: &AppHandle) {
+    let _ = app.emit(EVENT_SUBSCRIPTIONS_UPDATED, ());
+}
+
+fn ensure_subscription_nodes_unlocked(sub: &SubscriptionRecord) -> Result<(), String> {
+    if sub.nodes_locked {
+        return Err(LOCKED_SUBSCRIPTION_NODES_UPDATE_ERROR.to_string());
+    }
+    Ok(())
+}
 
 #[tauri::command]
 pub fn list_nodes(state: State<'_, AppState>) -> Result<Vec<ProxyNode>, String> {
@@ -190,9 +218,17 @@ pub(in crate::commands) fn upsert_subscription_in_storage(
             .map_err(|e| e.to_string())?
     };
 
-    if existing_by_id.is_some() {
-        // Explicit update of an existing subscription ID: update in place without cross-ID merging.
+    if let Some(existing) = existing_by_id {
+        // Explicit update of an existing subscription ID: update in place without cross-ID merging,
+        // defensively preserving lock protection and traffic metadata when omitted by callers.
         record.id = requested_id;
+        record.nodes_locked = existing.nodes_locked || record.nodes_locked;
+        if record.traffic_updated_at.is_none() {
+            record.traffic_updated_at = existing.traffic_updated_at;
+        }
+        if record.traffic_error.is_none() {
+            record.traffic_error = existing.traffic_error;
+        }
         db.upsert_subscription(&record).map_err(|e| e.to_string())?;
         return Ok(record);
     }
@@ -227,6 +263,15 @@ pub(in crate::commands) fn upsert_subscription_in_storage(
                 if record.last_error.is_none() {
                     record.last_error = matched.last_error;
                 }
+                // Force-inherit locked state and traffic metadata so URL deduplication never
+                // clears node lock protection or traffic sync timestamps.
+                record.nodes_locked = matched.nodes_locked || record.nodes_locked;
+                if record.traffic_updated_at.is_none() {
+                    record.traffic_updated_at = matched.traffic_updated_at;
+                }
+                if record.traffic_error.is_none() {
+                    record.traffic_error = matched.traffic_error;
+                }
                 db.upsert_subscription(&record).map_err(|e| e.to_string())?;
                 return Ok(record);
             }
@@ -258,6 +303,7 @@ pub fn upsert_subscription(
     if created_default_group {
         emit_config_updated(&app, &cfg);
     }
+    emit_subscriptions_updated(&app);
     sync_tray_and_window_side_effects(&app, &state, &cfg);
     Ok(saved)
 }
@@ -275,6 +321,7 @@ pub async fn delete_subscription(
         db.delete_subscription(&sub_id).map_err(|e| e.to_string())?
     };
     if deleted {
+        state.clear_sub_traffic_backoff_for_sub(&sub_id);
         let removed_migrated_rules = {
             let mut cfg = state.clone_config();
             let removed = catcloud_core::subscription::remove_subscription_migrated_rules(
@@ -342,6 +389,7 @@ pub async fn delete_subscription(
         let cfg = state.snapshot_config();
         emit_groups_updated(&app);
         emit_nodes_updated(&app);
+        emit_subscriptions_updated(&app);
         emit_config_updated(&app, &cfg);
         sync_tray_and_window_side_effects(&app, &state, &cfg);
     }
@@ -442,9 +490,133 @@ pub async fn rename_subscription(
         &format!("已将订阅组重命名为「{}」", updated.name),
     );
     let cfg = state.snapshot_config();
+    emit_subscriptions_updated(&app);
     sync_tray_and_window_side_effects(&app, &state, &cfg);
     emit_config_updated(&app, &cfg);
     Ok(updated)
+}
+
+
+#[tauri::command]
+pub async fn update_subscription_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    sub_id: String,
+    name: Option<String>,
+    url_or_cmd: Option<String>,
+    nodes_locked: Option<bool>,
+) -> Result<SubscriptionRecord, String> {
+    let trimmed_id = sub_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("订阅 ID 不能为空".to_string());
+    }
+    let existing = {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        db.get_subscription(trimmed_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到指定订阅（{trimmed_id}）"))?
+    };
+
+    let normalized_url: Option<String> = match url_or_cmd {
+        Some(raw) => {
+            if existing.kind == SubscriptionKind::Url {
+                let unwrapped = normalize_subscription_input_url(&raw);
+                let trimmed = unwrapped.trim();
+                if trimmed.is_empty() {
+                    return Err(
+                        "订阅链接不能为空，请填写有效的 http:// 或 https:// 订阅地址".to_string(),
+                    );
+                }
+                let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+                    "订阅链接格式不正确，请确认完整复制了 http:// 或 https:// 订阅地址"
+                        .to_string()
+                })?;
+                if !matches!(parsed.scheme(), "http" | "https") {
+                    return Err(format!(
+                        "不支持的订阅链接协议「{}」，请使用 http:// 或 https:// 开头的订阅地址",
+                        parsed.scheme()
+                    ));
+                }
+                if parsed
+                    .host_str()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    return Err("订阅链接缺少有效域名或服务器地址，请检查后重试".to_string());
+                }
+                Some(trimmed.to_string())
+            } else {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("订阅来源路径或命令不能为空".to_string());
+                }
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+
+    let (updated, url_changed) = {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        db.update_subscription_settings(
+            &existing.id,
+            name.as_deref(),
+            normalized_url.as_deref(),
+            nodes_locked,
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    if url_changed {
+        state.clear_sub_traffic_backoff_for_sub(&updated.id);
+        // When nodes are unlocked, suppress background/on-page-visit auto traffic probes for the
+        // new URL until the user explicitly triggers "Update Nodes" or manual "Refresh Traffic",
+        // protecting single-use / burn-after-reading URLs. When locked, clear suppression and let
+        // the caller's single explicit traffic check run cleanly without double-probe contention.
+        if updated.nodes_locked {
+            state.clear_pending_manual_node_refresh(&updated.id);
+        } else {
+            state.mark_pending_manual_node_refresh(&updated.id, &updated.url_or_cmd);
+        }
+    } else if updated.nodes_locked {
+        state.clear_pending_manual_node_refresh(&updated.id);
+    }
+
+    state.log_app_event(
+        "info",
+        "订阅",
+        &format!(
+            "已更新订阅「{}」设置（链接变更：{}，节点锁定：{}）",
+            updated.name,
+            if url_changed { "是" } else { "否" },
+            if updated.nodes_locked { "已锁定" } else { "未锁定" }
+        ),
+    );
+    emit_subscriptions_updated(&app);
+    refresh_tray(&app, &state);
+    Ok(updated)
+}
+
+
+pub(in crate::commands) fn apply_nodes_to_existing_subscription_in_storage(
+    db: &Storage,
+    target_sub_id: &str,
+    nodes: &[ProxyNode],
+    mode: &str,
+) -> Result<SubscriptionNodesUpdateResult, String> {
+    let update_mode = parse_subscription_update_mode(mode)?;
+    let trimmed_id = target_sub_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("目标订阅 ID 不能为空".to_string());
+    }
+    let existing = db
+        .get_subscription(trimmed_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("未找到目标订阅：{trimmed_id}"))?;
+    ensure_subscription_nodes_unlocked(&existing)?;
+    db.update_subscription_nodes_with_mode(&existing.id, nodes, update_mode)
+        .map_err(|e| e.to_string())
 }
 
 
@@ -456,11 +628,9 @@ pub async fn apply_nodes_to_existing_subscription(
     nodes: Vec<ProxyNode>,
     mode: String,
 ) -> Result<SubscriptionNodesUpdateResult, String> {
-    let update_mode = parse_subscription_update_mode(&mode)?;
     let outcome = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
-        db.update_subscription_nodes_with_mode(&target_sub_id, &nodes, update_mode)
-            .map_err(|e| e.to_string())?
+        apply_nodes_to_existing_subscription_in_storage(&db, &target_sub_id, &nodes, &mode)?
     };
     let _ = remap_active_single_node_id_if_needed(&state, &outcome.id_remap)?;
     prune_node_health_pool_from_db(&state);
@@ -481,6 +651,7 @@ pub async fn apply_nodes_to_existing_subscription(
     let cfg = state.snapshot_config();
     emit_groups_updated(&app);
     emit_nodes_updated(&app);
+    emit_subscriptions_updated(&app);
     emit_config_updated(&app, &cfg);
     sync_tray_and_window_side_effects(&app, &state, &cfg);
     spawn_refresh_443_entry_geo(&app, false);
@@ -546,6 +717,7 @@ pub async fn merge_subscriptions(
     let cfg = state.snapshot_config();
     emit_groups_updated(&app);
     emit_nodes_updated(&app);
+    emit_subscriptions_updated(&app);
     emit_config_updated(&app, &cfg);
     sync_tray_and_window_side_effects(&app, &state, &cfg);
     spawn_refresh_443_entry_geo(&app, false);
@@ -1066,28 +1238,808 @@ pub(in crate::commands) fn format_subscription_error_zh(raw: &str) -> String {
 }
 
 
+async fn build_live_subscription_proxy_candidates(state: &AppState) -> Vec<Option<String>> {
+    let live_rt = state.adapter.status().await;
+    let catcloud_mixed_port = if live_rt.running && live_rt.mixed_port > 0 {
+        Some(live_rt.mixed_port)
+    } else {
+        None
+    };
+    let sys_proxy = tokio::task::spawn_blocking(|| {
+        default_platform().read_system_proxy().ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    build_subscription_proxy_candidates_from(catcloud_mixed_port, sys_proxy.as_ref())
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefreshAllResult {
+    pub refreshed: usize,
+    pub total_nodes: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub traffic_only_locked: usize,
+    pub errors: Vec<String>,
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefreshSubTrafficResult {
+    pub sub_id: String,
+    pub updated: bool,
+    pub traffic_used_bytes: u64,
+    pub traffic_total_bytes: u64,
+    pub expires_at: Option<String>,
+    pub traffic_updated_at: Option<String>,
+    pub traffic_error: Option<String>,
+    pub used_proxy: Option<String>,
+    pub used_get_fallback: bool,
+    pub skipped_reason: Option<String>,
+}
+
+
+impl RefreshSubTrafficResult {
+    fn skipped_from_sub(sub: &SubscriptionRecord, reason: &str) -> Self {
+        Self {
+            sub_id: sub.id.clone(),
+            updated: false,
+            traffic_used_bytes: sub.traffic_used_bytes,
+            traffic_total_bytes: sub.traffic_total_bytes,
+            expires_at: sub.expires_at.clone(),
+            traffic_updated_at: sub.traffic_updated_at.clone(),
+            traffic_error: sub.traffic_error.clone(),
+            used_proxy: None,
+            used_get_fallback: false,
+            skipped_reason: Some(reason.to_string()),
+        }
+    }
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefreshAllSubTrafficResult {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub skipped_cooldown: bool,
+    pub results: Vec<RefreshSubTrafficResult>,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrafficApplyKind {
+    Updated,
+    Skipped,
+    Failed,
+}
+
+
+fn strip_local_proxy_urls_for_traffic_msg(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    const PREFIX: &str = "经代理 ";
+    while let Some(pos) = rest.find(PREFIX) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + PREFIX.len()..];
+        let lower_after = after.to_ascii_lowercase();
+        if lower_after.starts_with("http://")
+            || lower_after.starts_with("https://")
+            || lower_after.starts_with("socks5://")
+            || lower_after.starts_with("socks5h://")
+        {
+            out.push_str("经本地代理");
+            let end = after
+                .find(['：', '；', '）', ')', ' ', '\t', '\r', '\n'])
+                .unwrap_or(after.len());
+            rest = &after[end..];
+        } else {
+            out.push_str(PREFIX);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+
+pub(in crate::commands) fn format_traffic_fetch_error_zh(err: &TrafficFetchError) -> String {
+    match err {
+        TrafficFetchError::NoUserInfo { .. } => {
+            "该订阅未提供流量与到期信息（无流量统计响应头）".to_string()
+        }
+        TrafficFetchError::InvalidInput { message } => format_subscription_error_zh(message),
+        TrafficFetchError::PermanentAuthOrGone { status, message } => {
+            let cleaned = message.replace(['\r', '\n'], " ").trim().to_string();
+            if contains_cjk_char(&cleaned) && !contains_english_error_residue(&cleaned) {
+                return cleaned;
+            }
+            match *status {
+                401 => "订阅认证失败（HTTP 401），链接里的访问令牌可能已失效或被重置".to_string(),
+                404 => "订阅链接不存在或已失效（HTTP 404），请重新获取最新订阅地址".to_string(),
+                410 => "该订阅链接已被服务商下线（HTTP 410），请重新获取最新订阅地址".to_string(),
+                _ => format_subscription_error_zh(message),
+            }
+        }
+        TrafficFetchError::Transient { message, .. } => {
+            let cleaned = strip_local_proxy_urls_for_traffic_msg(
+                &message.replace(['\r', '\n'], " "),
+            )
+            .trim()
+            .to_string();
+            if !cleaned.is_empty()
+                && contains_cjk_char(&cleaned)
+                && !contains_english_error_residue(&cleaned)
+            {
+                return cleaned;
+            }
+            format_subscription_error_zh(&cleaned)
+        }
+    }
+}
+
+
+fn is_subscription_traffic_fresh(
+    sub: &SubscriptionRecord,
+    min_age_sec: u64,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    if min_age_sec == 0 {
+        return false;
+    }
+    let Some(raw_ts) = sub
+        .traffic_updated_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw_ts) else {
+        return false;
+    };
+    let elapsed = now.signed_duration_since(parsed.with_timezone(&Utc));
+    let min_age_i64 = min_age_sec.min(i64::MAX as u64) as i64;
+    elapsed < chrono::Duration::seconds(min_age_i64)
+}
+
+
+fn apply_subscription_traffic_fetch_outcome(
+    state: &AppState,
+    sub: &SubscriptionRecord,
+    outcome: Result<FetchedSubscriptionTraffic, TrafficFetchError>,
+    manual: bool,
+) -> (RefreshSubTrafficResult, TrafficApplyKind, bool) {
+    let normalized_outcome = match outcome {
+        Ok(fetched) if fetched.userinfo.is_some() => Ok(fetched),
+        Ok(fetched) => Err(TrafficFetchError::NoUserInfo {
+            message: "该订阅未提供流量与到期信息".to_string(),
+            used_proxy: fetched.used_proxy,
+        }),
+        Err(err) => Err(err),
+    };
+
+    match normalized_outcome {
+        Ok(fetched) => {
+            let userinfo = fetched
+                .userinfo
+                .expect("checked Some(userinfo) immediately above");
+            let now = Utc::now().to_rfc3339();
+            let used = userinfo.used_bytes();
+            let total_opt = (userinfo.total_bytes > 0).then_some(userinfo.total_bytes);
+            let expires_opt = userinfo
+                .has_expire_field
+                .then_some(userinfo.expires_at.as_deref());
+
+            let db_res: Result<(bool, Option<SubscriptionRecord>), String> = match state.storage.lock() {
+                Ok(db) => match db.update_subscription_traffic_only(
+                    &sub.id,
+                    Some(&sub.url_or_cmd),
+                    Some(used),
+                    total_opt,
+                    expires_opt,
+                    Some(now.as_str()),
+                    None,
+                ) {
+                    Ok(true) => {
+                        let persisted = db.get_subscription(&sub.id).ok().flatten();
+                        Ok((true, persisted))
+                    }
+                    Ok(false) => Ok((false, None)),
+                    Err(e) => Err(e.to_string()),
+                },
+                Err(e) => Err(e.to_string()),
+            };
+
+            match db_res {
+                Ok((true, persisted)) => {
+                    state.clear_sub_traffic_backoff_for_sub(&sub.id);
+                    let res = RefreshSubTrafficResult {
+                        sub_id: sub.id.clone(),
+                        updated: true,
+                        traffic_used_bytes: persisted
+                            .as_ref()
+                            .map(|s| s.traffic_used_bytes)
+                            .unwrap_or(used),
+                        traffic_total_bytes: persisted
+                            .as_ref()
+                            .map(|s| s.traffic_total_bytes)
+                            .unwrap_or_else(|| total_opt.unwrap_or(sub.traffic_total_bytes)),
+                        expires_at: persisted
+                            .as_ref()
+                            .map(|s| s.expires_at.clone())
+                            .unwrap_or_else(|| {
+                                if userinfo.has_expire_field {
+                                    userinfo.expires_at.clone()
+                                } else {
+                                    sub.expires_at.clone()
+                                }
+                            }),
+                        traffic_updated_at: persisted
+                            .as_ref()
+                            .and_then(|s| s.traffic_updated_at.clone())
+                            .or(Some(now)),
+                        traffic_error: None,
+                        used_proxy: fetched.used_proxy,
+                        used_get_fallback: fetched.used_get_fallback,
+                        skipped_reason: None,
+                    };
+                    (res, TrafficApplyKind::Updated, true)
+                }
+                Ok((false, _)) => (
+                    RefreshSubTrafficResult::skipped_from_sub(sub, "url_changed_or_deleted"),
+                    TrafficApplyKind::Skipped,
+                    false,
+                ),
+                Err(err) => {
+                    tracing::warn!(
+                        sub_id = %sub.id,
+                        error = %app_log::sanitize_log_line(&err),
+                        "保存订阅流量同步结果失败"
+                    );
+                    let res = RefreshSubTrafficResult {
+                        sub_id: sub.id.clone(),
+                        updated: false,
+                        traffic_used_bytes: sub.traffic_used_bytes,
+                        traffic_total_bytes: sub.traffic_total_bytes,
+                        expires_at: sub.expires_at.clone(),
+                        traffic_updated_at: sub.traffic_updated_at.clone(),
+                        traffic_error: Some("保存流量统计失败，请稍后重试".to_string()),
+                        used_proxy: fetched.used_proxy,
+                        used_get_fallback: fetched.used_get_fallback,
+                        skipped_reason: None,
+                    };
+                    (res, TrafficApplyKind::Failed, false)
+                }
+            }
+        }
+        Err(err) => {
+            if err.should_long_backoff() {
+                let direct_only_no_userinfo = matches!(
+                    &err,
+                    TrafficFetchError::NoUserInfo {
+                        used_proxy: None,
+                        ..
+                    }
+                ) && !state.snapshot_runtime().running;
+                state.record_sub_traffic_backoff(
+                    &sub.id,
+                    &sub.url_or_cmd,
+                    if direct_only_no_userinfo {
+                        SUB_TRAFFIC_SHORT_BACKOFF
+                    } else {
+                        SUB_TRAFFIC_LONG_BACKOFF
+                    },
+                    direct_only_no_userinfo,
+                );
+            } else if err.is_direct_only_transient() {
+                state.record_sub_traffic_backoff(
+                    &sub.id,
+                    &sub.url_or_cmd,
+                    SUB_TRAFFIC_SHORT_BACKOFF,
+                    true,
+                );
+            } else {
+                state.record_sub_traffic_backoff(
+                    &sub.id,
+                    &sub.url_or_cmd,
+                    SUB_TRAFFIC_SHORT_BACKOFF,
+                    false,
+                );
+            }
+
+            let err_zh = app_log::sanitize_log_line(&format_traffic_fetch_error_zh(&err));
+            match &err {
+                TrafficFetchError::NoUserInfo { used_proxy, .. } => {
+                    // Do not overwrite existing traffic data or paint normal headerless feeds with
+                    // persistent error banners; return `traffic_error: None` + `skipped_reason`
+                    // so desktop UI shows a gentle info notice instead of a failure warning.
+                    let res = RefreshSubTrafficResult {
+                        sub_id: sub.id.clone(),
+                        updated: false,
+                        traffic_used_bytes: sub.traffic_used_bytes,
+                        traffic_total_bytes: sub.traffic_total_bytes,
+                        expires_at: sub.expires_at.clone(),
+                        traffic_updated_at: sub.traffic_updated_at.clone(),
+                        traffic_error: None,
+                        used_proxy: used_proxy.clone(),
+                        used_get_fallback: false,
+                        skipped_reason: Some("no_userinfo".to_string()),
+                    };
+                    (res, TrafficApplyKind::Skipped, false)
+                }
+                TrafficFetchError::PermanentAuthOrGone { .. } => {
+                    let changed = state
+                        .storage
+                        .lock()
+                        .ok()
+                        .and_then(|db| {
+                            db.update_subscription_traffic_only(
+                                &sub.id,
+                                Some(&sub.url_or_cmd),
+                                None,
+                                None,
+                                None,
+                                None,
+                                Some(err_zh.as_str()),
+                            )
+                            .ok()
+                        })
+                        .unwrap_or(false);
+                    if !changed {
+                        return (
+                            RefreshSubTrafficResult::skipped_from_sub(
+                                sub,
+                                "url_changed_or_deleted",
+                            ),
+                            TrafficApplyKind::Skipped,
+                            false,
+                        );
+                    }
+                    let res = RefreshSubTrafficResult {
+                        sub_id: sub.id.clone(),
+                        updated: false,
+                        traffic_used_bytes: sub.traffic_used_bytes,
+                        traffic_total_bytes: sub.traffic_total_bytes,
+                        expires_at: sub.expires_at.clone(),
+                        traffic_updated_at: sub.traffic_updated_at.clone(),
+                        traffic_error: Some(err_zh),
+                        used_proxy: None,
+                        used_get_fallback: false,
+                        skipped_reason: None,
+                    };
+                    (res, TrafficApplyKind::Failed, true)
+                }
+                TrafficFetchError::Transient { .. } | TrafficFetchError::InvalidInput { .. } => {
+                    let mut db_mutated = false;
+                    if manual {
+                        let changed = state
+                            .storage
+                            .lock()
+                            .ok()
+                            .and_then(|db| {
+                                db.update_subscription_traffic_only(
+                                    &sub.id,
+                                    Some(&sub.url_or_cmd),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(err_zh.as_str()),
+                                )
+                                .ok()
+                            })
+                            .unwrap_or(false);
+                        if !changed {
+                            return (
+                                RefreshSubTrafficResult::skipped_from_sub(
+                                    sub,
+                                    "url_changed_or_deleted",
+                                ),
+                                TrafficApplyKind::Skipped,
+                                false,
+                            );
+                        }
+                        db_mutated = true;
+                    }
+                    let res = RefreshSubTrafficResult {
+                        sub_id: sub.id.clone(),
+                        updated: false,
+                        traffic_used_bytes: sub.traffic_used_bytes,
+                        traffic_total_bytes: sub.traffic_total_bytes,
+                        expires_at: sub.expires_at.clone(),
+                        traffic_updated_at: sub.traffic_updated_at.clone(),
+                        traffic_error: Some(err_zh),
+                        used_proxy: None,
+                        used_get_fallback: false,
+                        skipped_reason: None,
+                    };
+                    (res, TrafficApplyKind::Failed, db_mutated)
+                }
+            }
+        }
+    }
+}
+
+
+/// Probe traffic/expiry headers for a single URL subscription while the caller already holds both
+/// `refreshing_sub_ids` and `refreshing_traffic_sub_ids` guards for `sub.id`.
+async fn refresh_single_subscription_traffic_locked(
+    state: &AppState,
+    sub: &SubscriptionRecord,
+    shared_proxy_candidates: Option<&[Option<String>]>,
+    manual: bool,
+) -> (RefreshSubTrafficResult, TrafficApplyKind, bool) {
+    if manual {
+        state.clear_sub_traffic_backoff_for_sub(&sub.id);
+        state.clear_pending_manual_node_refresh(&sub.id);
+    }
+    let owned_candidates = match shared_proxy_candidates {
+        Some(_) => None,
+        None => Some(build_live_subscription_proxy_candidates(state).await),
+    };
+    let proxy_candidates: &[Option<String>] = match shared_proxy_candidates {
+        Some(candidates) => candidates,
+        None => owned_candidates.as_deref().unwrap_or(&[]),
+    };
+    let outcome = fetch_subscription_traffic_only_with_fallback(
+        &sub.url_or_cmd,
+        SUB_TRAFFIC_REFRESH_TIMEOUT,
+        proxy_candidates,
+        &FetchOptions::default(),
+    )
+    .await;
+    apply_subscription_traffic_fetch_outcome(state, sub, outcome, manual)
+}
+
+
+#[tauri::command]
+pub async fn refresh_subscription_traffic(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    sub_id: String,
+) -> Result<RefreshSubTrafficResult, String> {
+    let trimmed_id = sub_id.trim().to_string();
+    if trimmed_id.is_empty() {
+        return Err("订阅 ID 不能为空".to_string());
+    }
+    let Some(_refresh_guard) =
+        SubRefreshGuard::try_acquire(&state.refreshing_sub_ids, trimmed_id.clone())
+    else {
+        return Err("该订阅正在刷新节点中，请稍候完成后再同步流量".to_string());
+    };
+    let Some(_traffic_guard) =
+        SubRefreshGuard::try_acquire(&state.refreshing_traffic_sub_ids, trimmed_id.clone())
+    else {
+        return Err("该订阅正在同步流量中，请稍候完成后再试".to_string());
+    };
+
+    let sub = {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        db.get_subscription(&trimmed_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到指定订阅（{trimmed_id}）"))?
+    };
+    if sub.kind != SubscriptionKind::Url {
+        return Err("仅支持对网络链接订阅同步流量与到期信息".to_string());
+    }
+
+    let (result, kind, db_mutated) =
+        refresh_single_subscription_traffic_locked(&state, &sub, None, true).await;
+
+    match kind {
+        TrafficApplyKind::Updated => {
+            state.log_app_event(
+                "info",
+                "订阅",
+                &format!("已同步订阅「{}」的流量与到期信息（不断流）", sub.name),
+            );
+        }
+        TrafficApplyKind::Skipped => {
+            if let Some(ref msg) = result.traffic_error {
+                state.log_app_event(
+                    "info",
+                    "订阅",
+                    &format!("订阅「{}」流量同步已跳过：{msg}", sub.name),
+                );
+            }
+        }
+        TrafficApplyKind::Failed => {
+            let detail = result
+                .traffic_error
+                .as_deref()
+                .unwrap_or("网络异常，请稍后重试");
+            state.log_app_event(
+                "warning",
+                "订阅",
+                &format!("同步订阅「{}」流量失败：{detail}", sub.name),
+            );
+        }
+    }
+
+    if db_mutated {
+        emit_subscriptions_updated(&app);
+        refresh_tray(&app, &state);
+    }
+
+    Ok(result)
+}
+
+
+/// Unified batch traffic-only sync entry point shared by IPC (`refresh_all_subscription_traffic`),
+/// the background auto-refresh loop, and the system tray action.
+///
+/// Strictly NEVER touches proxy nodes, NEVER broadcasts `EVENT_NODES_UPDATED`, and NEVER reloads
+/// the Mihomo core.
+pub async fn refresh_all_subscription_traffic_internal(
+    app: &AppHandle,
+    state: &AppState,
+    only_with_quota: bool,
+    force: bool,
+    min_age_sec: Option<u64>,
+    log_summary: bool,
+) -> Result<RefreshAllSubTrafficResult, String> {
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return Ok(RefreshAllSubTrafficResult {
+            total: 0,
+            succeeded: 0,
+            failed: 0,
+            skipped: 0,
+            skipped_cooldown: true,
+            results: Vec::new(),
+        });
+    }
+
+    if !force {
+        if state.app_started_at.elapsed() < SUB_TRAFFIC_COLD_START_SILENCE {
+            return Ok(RefreshAllSubTrafficResult {
+                total: 0,
+                succeeded: 0,
+                failed: 0,
+                skipped: 0,
+                skipped_cooldown: true,
+                results: Vec::new(),
+            });
+        }
+        let cfg = state.snapshot_config();
+        if !cfg.subscription.auto_refresh_traffic {
+            return Ok(RefreshAllSubTrafficResult {
+                total: 0,
+                succeeded: 0,
+                failed: 0,
+                skipped: 0,
+                skipped_cooldown: true,
+                results: Vec::new(),
+            });
+        }
+    }
+
+    let subs = {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        db.list_subscriptions().map_err(|e| e.to_string())?
+    };
+    let candidates: Vec<SubscriptionRecord> = subs
+        .into_iter()
+        .filter(|s| s.enabled && s.kind == SubscriptionKind::Url)
+        .filter(|s| {
+            if only_with_quota && !force {
+                s.has_traffic_quota_or_expiry() || s.traffic_updated_at.is_none()
+            } else {
+                true
+            }
+        })
+        .collect();
+
+    let total = candidates.len();
+    if total == 0 {
+        if log_summary {
+            state.log_app_event(
+                "info",
+                "订阅",
+                "暂无可同步流量的启用网络订阅（不断流）",
+            );
+        }
+        return Ok(RefreshAllSubTrafficResult {
+            total: 0,
+            succeeded: 0,
+            failed: 0,
+            skipped: 0,
+            skipped_cooldown: false,
+            results: Vec::new(),
+        });
+    }
+
+    let now_utc = Utc::now();
+    let effective_min_age = min_age_sec.filter(|&v| v > 0);
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut results = Vec::with_capacity(total);
+    let mut active_jobs: HashMap<
+        String,
+        (SubscriptionRecord, SubRefreshGuard<'_>, SubRefreshGuard<'_>),
+    > = HashMap::new();
+    let mut queued_subs: Vec<(String, String)> = Vec::new();
+
+    for sub in candidates {
+        if !force {
+            if state.is_pending_manual_node_refresh(&sub.id, &sub.url_or_cmd) {
+                skipped += 1;
+                results.push(RefreshSubTrafficResult::skipped_from_sub(
+                    &sub,
+                    "awaiting_manual_refresh",
+                ));
+                continue;
+            }
+            if let Some(min_age) = effective_min_age {
+                if is_subscription_traffic_fresh(&sub, min_age, now_utc) {
+                    skipped += 1;
+                    results.push(RefreshSubTrafficResult::skipped_from_sub(&sub, "fresh"));
+                    continue;
+                }
+            }
+            if state.is_sub_traffic_backed_off(&sub.id, &sub.url_or_cmd) {
+                skipped += 1;
+                results.push(RefreshSubTrafficResult::skipped_from_sub(
+                    &sub,
+                    "backed_off",
+                ));
+                continue;
+            }
+        }
+
+        let Some(refresh_guard) =
+            SubRefreshGuard::try_acquire(&state.refreshing_sub_ids, sub.id.clone())
+        else {
+            skipped += 1;
+            results.push(RefreshSubTrafficResult::skipped_from_sub(
+                &sub,
+                "in_progress",
+            ));
+            continue;
+        };
+        let Some(traffic_guard) =
+            SubRefreshGuard::try_acquire(&state.refreshing_traffic_sub_ids, sub.id.clone())
+        else {
+            drop(refresh_guard);
+            skipped += 1;
+            results.push(RefreshSubTrafficResult::skipped_from_sub(
+                &sub,
+                "in_progress",
+            ));
+            continue;
+        };
+
+        if force {
+            state.clear_sub_traffic_backoff_for_sub(&sub.id);
+            state.clear_pending_manual_node_refresh(&sub.id);
+        }
+        queued_subs.push((sub.id.clone(), sub.url_or_cmd.clone()));
+        active_jobs.insert(sub.id.clone(), (sub, refresh_guard, traffic_guard));
+    }
+
+    let mut any_db_mutated = false;
+
+    if !queued_subs.is_empty() {
+        let proxy_candidates = Arc::new(build_live_subscription_proxy_candidates(state).await);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(SUB_TRAFFIC_MAX_CONCURRENCY));
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for (sub_id, url) in queued_subs {
+            let sem = Arc::clone(&semaphore);
+            let candidates_ref = Arc::clone(&proxy_candidates);
+            join_set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return (
+                        sub_id,
+                        Err(TrafficFetchError::Transient {
+                            message: "订阅流量同步任务已中止".to_string(),
+                            direct_only: false,
+                        }),
+                    );
+                };
+                let outcome = fetch_subscription_traffic_only_with_fallback(
+                    &url,
+                    SUB_TRAFFIC_REFRESH_TIMEOUT,
+                    candidates_ref.as_ref(),
+                    &FetchOptions::default(),
+                )
+                .await;
+                (sub_id, outcome)
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            if state.shutting_down.load(Ordering::SeqCst) {
+                join_set.abort_all();
+                break;
+            }
+            match joined {
+                Ok((sub_id, outcome)) => {
+                    if let Some((sub, _refresh_guard, _traffic_guard)) =
+                        active_jobs.remove(&sub_id)
+                    {
+                        let (res, kind, db_mutated) =
+                            apply_subscription_traffic_fetch_outcome(state, &sub, outcome, force);
+                        if db_mutated {
+                            any_db_mutated = true;
+                        }
+                        match kind {
+                            TrafficApplyKind::Updated => succeeded += 1,
+                            TrafficApplyKind::Skipped => skipped += 1,
+                            TrafficApplyKind::Failed => failed += 1,
+                        }
+                        results.push(res);
+                    }
+                }
+                Err(join_err) => {
+                    tracing::warn!(error = %join_err, "订阅流量并发同步子任务异常退出");
+                    failed += 1;
+                }
+            }
+        }
+    }
+
+    // Explicitly drop any remaining guards before emitting UI/tray updates.
+    drop(active_jobs);
+
+    if any_db_mutated && !state.shutting_down.load(Ordering::SeqCst) {
+        emit_subscriptions_updated(app);
+        refresh_tray(app, state);
+    }
+
+    if log_summary && !state.shutting_down.load(Ordering::SeqCst) {
+        state.log_app_event(
+            "info",
+            "订阅",
+            &format!(
+                "订阅流量同步完成：共 {total} 个，更新 {succeeded} 个，跳过 {skipped} 个，失败 {failed} 个（不断流）"
+            ),
+        );
+    }
+
+    Ok(RefreshAllSubTrafficResult {
+        total,
+        succeeded,
+        failed,
+        skipped,
+        skipped_cooldown: false,
+        results,
+    })
+}
+
+
+#[tauri::command]
+pub async fn refresh_all_subscription_traffic(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    only_with_quota: Option<bool>,
+    force: Option<bool>,
+    min_age_sec: Option<u64>,
+) -> Result<RefreshAllSubTrafficResult, String> {
+    refresh_all_subscription_traffic_internal(
+        &app,
+        &state,
+        only_with_quota.unwrap_or(false),
+        force.unwrap_or(false),
+        min_age_sec,
+        false,
+    )
+    .await
+}
+
+
 async fn refresh_single_subscription_inner(
     state: &AppState,
     sub: &SubscriptionRecord,
 ) -> Result<serde_json::Value, String> {
+    ensure_subscription_nodes_unlocked(sub)?;
     let parsed = match sub.kind {
         SubscriptionKind::Url => {
-            let live_rt = state.adapter.status().await;
-            let catcloud_mixed_port = if live_rt.running && live_rt.mixed_port > 0 {
-                Some(live_rt.mixed_port)
-            } else {
-                None
-            };
-            let sys_proxy = tokio::task::spawn_blocking(|| {
-                default_platform().read_system_proxy().ok()
-            })
-            .await
-            .ok()
-            .flatten();
-            let proxy_candidates = build_subscription_proxy_candidates_from(
-                catcloud_mixed_port,
-                sys_proxy.as_ref(),
-            );
+            let proxy_candidates = build_live_subscription_proxy_candidates(state).await;
             let (parsed, used_proxy, fallback_ua) =
                 catcloud_core::subscription::parser::fetch_and_parse_subscription_with_fallback_meta(
                     sub,
@@ -1146,6 +2098,7 @@ async fn refresh_single_subscription_inner(
         }
     };
 
+    let has_userinfo = parsed.userinfo.is_some();
     let node_count = {
         let mut db = state.storage.lock().map_err(|e| {
             tracing::warn!(error = %app_log::sanitize_log_line(&e.to_string()), "锁定订阅数据库失败");
@@ -1154,6 +2107,9 @@ async fn refresh_single_subscription_inner(
         apply_parsed_subscription(&mut db, sub, &parsed)
             .map_err(|e| format_subscription_error_zh(&e.to_string()))?
     };
+    if has_userinfo {
+        state.clear_sub_traffic_backoff_for_sub(&sub.id);
+    }
     let _ = ensure_default_group_if_empty(state);
     Ok(serde_json::json!({
         "sub_id": sub.id,
@@ -1174,12 +2130,25 @@ pub async fn refresh_subscription(
     else {
         return Err("该订阅正在刷新中，请稍候完成后再试".to_string());
     };
-    let sub = {
-        let db = state.storage.lock().map_err(|e| e.to_string())?;
-        db.get_subscription(&sub_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("未找到指定订阅（{sub_id}）"))?
+    let Some(_traffic_guard) =
+        SubRefreshGuard::try_acquire(&state.refreshing_traffic_sub_ids, sub_id.clone())
+    else {
+        return Err("该订阅正在同步流量中，请稍候完成后再试".to_string());
     };
+    let (sub, prev_node_count) = {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        let found = db
+            .get_subscription(&sub_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到指定订阅（{sub_id}）"))?;
+        let prev_cnt = db
+            .list_nodes()
+            .map(|list| list.iter().filter(|n| n.sub_id == found.id).count())
+            .unwrap_or(0);
+        (found, prev_cnt)
+    };
+    ensure_subscription_nodes_unlocked(&sub)?;
+    state.clear_pending_manual_node_refresh(&sub.id);
     let result = refresh_single_subscription_inner(&state, &sub).await;
     match result {
         Err(err) => {
@@ -1200,15 +2169,35 @@ pub async fn refresh_subscription(
                 "订阅",
                 &format!("刷新订阅「{}」失败：{sanitized_err}", sub.name),
             );
+            emit_subscriptions_updated(&app);
             Err(sanitized_err)
         }
         Ok(val) => {
+            let new_count = val
+                .get("node_count")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(0);
+            let change_desc = if prev_node_count == new_count {
+                "节点数无变动".to_string()
+            } else {
+                format!("原 {prev_node_count} → 现 {new_count}")
+            };
+            state.log_app_event(
+                "info",
+                "订阅",
+                &format!(
+                    "刷新订阅「{}」成功：当前共 {} 个节点（{}）",
+                    sub.name, new_count, change_desc
+                ),
+            );
             let _ = remap_active_single_node_id_if_needed(&state, &HashMap::new());
             prune_node_health_pool_from_db(&state);
             let _ = trigger_reload_if_running(&app, &state, false).await;
             let cfg = state.snapshot_config();
             emit_groups_updated(&app);
             emit_nodes_updated(&app);
+            emit_subscriptions_updated(&app);
             emit_config_updated(&app, &cfg);
             sync_tray_and_window_side_effects(&app, &state, &cfg);
             spawn_refresh_443_entry_geo(&app, false);
@@ -1222,12 +2211,17 @@ pub async fn refresh_subscription(
 pub async fn refresh_all_subscriptions(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<serde_json::Value, String> {
+) -> Result<RefreshAllResult, String> {
     let subs = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         db.list_subscriptions().map_err(|e| e.to_string())?
     };
     let mut refreshed = 0usize;
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut traffic_only_locked = 0usize;
+    let mut nodes_updated_subs = 0usize;
+    let mut any_sub_meta_mutated = false;
     let mut total_nodes = 0usize;
     let mut errors = Vec::new();
     for sub in subs.into_iter().filter(|s| s.enabled) {
@@ -1236,12 +2230,58 @@ pub async fn refresh_all_subscriptions(
         else {
             continue;
         };
+        let Some(_traffic_guard) =
+            SubRefreshGuard::try_acquire(&state.refreshing_traffic_sub_ids, sub.id.clone())
+        else {
+            continue;
+        };
+
+        if sub.nodes_locked {
+            if sub.kind == SubscriptionKind::Url {
+                let (traffic_res, kind, db_mutated) =
+                    refresh_single_subscription_traffic_locked(&state, &sub, None, true).await;
+                if db_mutated {
+                    any_sub_meta_mutated = true;
+                }
+                match kind {
+                    TrafficApplyKind::Updated => {
+                        succeeded += 1;
+                        traffic_only_locked += 1;
+                    }
+                    TrafficApplyKind::Skipped => {
+                        traffic_only_locked += 1;
+                    }
+                    TrafficApplyKind::Failed => {
+                        failed += 1;
+                        let err_msg = traffic_res
+                            .traffic_error
+                            .unwrap_or_else(|| "同步流量失败".to_string());
+                        state.log_app_event(
+                            "warning",
+                            "订阅",
+                            &format!("批量刷新时锁定订阅「{}」同步流量失败：{err_msg}", sub.name),
+                        );
+                        errors.push(format!("{}: {err_msg}", sub.name));
+                    }
+                }
+            } else {
+                // Non-URL locked subscriptions are skipped without overwriting nodes.
+                traffic_only_locked += 1;
+            }
+            continue;
+        }
+
         match refresh_single_subscription_inner(&state, &sub).await {
             Ok(v) => {
                 refreshed += 1;
+                succeeded += 1;
+                nodes_updated_subs += 1;
+                any_sub_meta_mutated = true;
                 total_nodes += v.get("node_count").and_then(|c| c.as_u64()).unwrap_or(0) as usize;
             }
             Err(err) => {
+                failed += 1;
+                any_sub_meta_mutated = true;
                 let sanitized_err = app_log::sanitize_log_line(&format_subscription_error_zh(&err));
                 if let Ok(db) = state.storage.lock() {
                     let _ = db.update_subscription_refresh_status(
@@ -1263,20 +2303,31 @@ pub async fn refresh_all_subscriptions(
             }
         }
     }
-    if refreshed > 0 {
+    if nodes_updated_subs > 0 {
+        let _ = remap_active_single_node_id_if_needed(&state, &HashMap::new());
         prune_node_health_pool_from_db(&state);
         let _ = trigger_reload_if_running(&app, &state, false).await;
         let cfg = state.snapshot_config();
+        emit_groups_updated(&app);
         emit_nodes_updated(&app);
+        emit_subscriptions_updated(&app);
         emit_config_updated(&app, &cfg);
         sync_tray_and_window_side_effects(&app, &state, &cfg);
         spawn_refresh_443_entry_geo(&app, false);
+    } else if any_sub_meta_mutated {
+        // Locked subscriptions only updated traffic metadata or error status:
+        // do NOT reload the core and do NOT emit node-list change events.
+        emit_subscriptions_updated(&app);
+        refresh_tray(&app, &state);
     }
-    Ok(serde_json::json!({
-        "refreshed": refreshed,
-        "total_nodes": total_nodes,
-        "errors": errors
-    }))
+    Ok(RefreshAllResult {
+        refreshed,
+        total_nodes,
+        succeeded,
+        failed,
+        traffic_only_locked,
+        errors,
+    })
 }
 
 
@@ -1609,5 +2660,259 @@ pub async fn cancel_live_capture_session(
     tauri::async_runtime::spawn_blocking(move || mgr.cancel_session(&session_id))
         .await
         .map_err(|e| format!("取消实时捕捉失败: {e}"))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catcloud_core::models::AppConfig;
+    use catcloud_core::process_guard::JobGuard;
+    use catcloud_core::AppPaths;
+
+    fn make_test_state() -> (AppState, std::path::PathBuf) {
+        let tmp = std::env::temp_dir().join(format!(
+            "catcloud_sub_traffic_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = AppPaths::from_data_dir(tmp.clone(), true).expect("create temp AppPaths");
+        let storage = Storage::open(&paths.db_path).expect("open temp sqlite storage");
+        let job_guard = Arc::new(JobGuard::new().expect("create JobGuard"));
+        let state = AppState::new(paths, AppConfig::default(), storage, job_guard);
+        (state, tmp)
+    }
+
+    fn make_test_node(id: &str, sub_id: &str, name: &str, server: &str) -> ProxyNode {
+        ProxyNode {
+            id: id.to_string(),
+            sub_id: sub_id.to_string(),
+            name: name.to_string(),
+            protocol: "ss".to_string(),
+            server: server.to_string(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn locked_subscription_blocks_node_overwrite_and_preserves_existing_nodes() {
+        let (state, tmp) = make_test_state();
+        let locked_sub = SubscriptionRecord {
+            id: "sub-locked-1".to_string(),
+            name: "锁定测试订阅".to_string(),
+            kind: SubscriptionKind::Url,
+            url_or_cmd: "https://sub.example.invalid/feed?token=demo".to_string(),
+            enabled: true,
+            nodes_locked: true,
+            ..Default::default()
+        };
+        let original_node = make_test_node("node-orig-1", &locked_sub.id, "原始节点 A", "203.0.113.10");
+        let incoming_nodes = vec![make_test_node(
+            "node-new-1",
+            &locked_sub.id,
+            "新节点 B",
+            "198.51.100.20",
+        )];
+
+        {
+            let db = state.storage.lock().unwrap();
+            db.upsert_subscription(&locked_sub).unwrap();
+            db.upsert_node(&original_node).unwrap();
+
+            // Both `replace_latest` and `merge_dedup` must be rejected while `nodes_locked == true`.
+            let err_replace = apply_nodes_to_existing_subscription_in_storage(
+                &db,
+                &locked_sub.id,
+                &incoming_nodes,
+                "replace_latest",
+            )
+            .expect_err("locked subscription must reject replace_latest");
+            assert!(err_replace.contains("已锁定节点"));
+
+            let err_merge = apply_nodes_to_existing_subscription_in_storage(
+                &db,
+                &locked_sub.id,
+                &incoming_nodes,
+                "merge_dedup",
+            )
+            .expect_err("locked subscription must reject merge_dedup");
+            assert!(err_merge.contains("已锁定节点"));
+
+            // Existing node must remain completely untouched.
+            let stored_nodes = db.list_nodes().unwrap();
+            assert_eq!(stored_nodes.len(), 1);
+            assert_eq!(stored_nodes[0].id, "node-orig-1");
+            assert_eq!(stored_nodes[0].name, "原始节点 A");
+        }
+
+        // Single-subscription full refresh must also fail immediately without touching nodes.
+        let refresh_err = refresh_single_subscription_inner(&state, &locked_sub)
+            .await
+            .expect_err("locked subscription must reject single node refresh");
+        assert!(refresh_err.contains("已锁定节点"));
+        {
+            let db = state.storage.lock().unwrap();
+            let stored_nodes = db.list_nodes().unwrap();
+            assert_eq!(stored_nodes.len(), 1);
+            assert_eq!(stored_nodes[0].id, "node-orig-1");
+
+            // Once unlocked via settings, applying new nodes succeeds normally.
+            let (unlocked, url_changed) = db
+                .update_subscription_settings(&locked_sub.id, None, None, Some(false))
+                .unwrap();
+            assert!(!unlocked.nodes_locked);
+            assert!(!url_changed);
+
+            let res = apply_nodes_to_existing_subscription_in_storage(
+                &db,
+                &locked_sub.id,
+                &incoming_nodes,
+                "replace_latest",
+            )
+            .expect("unlocked subscription should allow node update");
+            assert_eq!(res.total_count, 1);
+            let stored_after = db.list_nodes().unwrap();
+            assert_eq!(stored_after.len(), 1);
+            assert_eq!(stored_after[0].name, "新节点 B");
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn upsert_subscription_dedup_preserves_nodes_locked_and_traffic_metadata() {
+        let db = Storage::open_in_memory().expect("open in-memory storage");
+
+        let first = upsert_subscription_in_storage(
+            &db,
+            SubscriptionRecord {
+                id: String::new(),
+                name: "主力订阅".to_string(),
+                kind: SubscriptionKind::Url,
+                url_or_cmd: "https://Sub.Example.COM/api/v1/feed?token=abc".to_string(),
+                traffic_used_bytes: 12 * 1024 * 1024,
+                traffic_total_bytes: 100 * 1024 * 1024,
+                expires_at: Some("2027-01-01T00:00:00Z".to_string()),
+                traffic_updated_at: Some("2026-12-05T03:00:00Z".to_string()),
+                traffic_error: Some("上次同步提示".to_string()),
+                nodes_locked: true,
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .expect("insert initial locked sub");
+        assert!(first.nodes_locked);
+        assert_eq!(
+            first.traffic_updated_at.as_deref(),
+            Some("2026-12-05T03:00:00Z")
+        );
+
+        // Re-importing the same normalized URL with default `nodes_locked=false` and empty traffic
+        // fields must reuse the existing ID AND keep `nodes_locked`, `traffic_updated_at`, and
+        // `traffic_error` intact.
+        let reused = upsert_subscription_in_storage(
+            &db,
+            SubscriptionRecord {
+                id: String::new(),
+                name: String::new(),
+                kind: SubscriptionKind::Url,
+                url_or_cmd: "https://sub.example.com/api/v1/feed?token=abc#fragment".to_string(),
+                nodes_locked: false,
+                traffic_updated_at: None,
+                traffic_error: None,
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .expect("reuse existing sub by normalized URL");
+
+        assert_eq!(reused.id, first.id);
+        assert!(reused.nodes_locked, "dedup reuse must never clear nodes_locked");
+        assert_eq!(
+            reused.traffic_updated_at.as_deref(),
+            Some("2026-12-05T03:00:00Z"),
+            "dedup reuse must preserve traffic_updated_at"
+        );
+        assert_eq!(
+            reused.traffic_error.as_deref(),
+            Some("上次同步提示"),
+            "dedup reuse must preserve traffic_error when incoming is None"
+        );
+        assert_eq!(db.list_subscriptions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sub_traffic_backoff_handles_permanent_url_change_and_direct_only_clear() {
+        let (state, tmp) = make_test_state();
+
+        let sub_a = "sub-perm-401";
+        let url_a_old = "https://panel-a.example.invalid/sub?token=expired";
+        let url_a_new = "https://panel-a.example.invalid/sub?token=renewed";
+        let sub_b = "sub-direct-blocked";
+        let url_b = "https://panel-b.example.invalid/sub?token=ok";
+
+        // 1. Record 12h permanent backoff for 401 and 5m direct-only transient backoff.
+        state.record_sub_traffic_backoff(sub_a, url_a_old, SUB_TRAFFIC_LONG_BACKOFF, false);
+        state.record_sub_traffic_backoff(sub_b, url_b, SUB_TRAFFIC_SHORT_BACKOFF, true);
+
+        assert!(state.is_sub_traffic_backed_off(sub_a, url_a_old));
+        assert!(!state.is_sub_traffic_backed_off(sub_a, url_a_new));
+        assert!(state.is_sub_traffic_backed_off(sub_b, url_b));
+
+        // 2. Starting the proxy core clears ONLY direct-only transient backoffs,
+        //    preserving the 12h permanent 401 entry.
+        state.clear_direct_only_sub_traffic_backoffs();
+        assert!(
+            !state.is_sub_traffic_backed_off(sub_b, url_b),
+            "direct-only transient backoff must be cleared once core starts"
+        );
+        assert!(
+            state.is_sub_traffic_backed_off(sub_a, url_a_old),
+            "permanent 401 backoff must NOT be cleared by direct-only reset"
+        );
+
+        // 3. Replacing the URL or manual refresh clears all entries for that sub_id.
+        state.clear_sub_traffic_backoff_for_sub(sub_a);
+        assert!(
+            !state.is_sub_traffic_backed_off(sub_a, url_a_old),
+            "clear_sub_traffic_backoff_for_sub must clear old URL backoff immediately"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn traffic_error_formatting_and_freshness_helpers_work() {
+        let no_info = TrafficFetchError::NoUserInfo {
+            message: "该订阅未返回流量统计头（无 Subscription-Userinfo）".to_string(),
+            used_proxy: None,
+        };
+        let formatted_no_info = format_traffic_fetch_error_zh(&no_info);
+        assert!(formatted_no_info.contains("未提供流量与到期信息"));
+
+        let transient = TrafficFetchError::Transient {
+            message: "同步流量失败，已尝试多条路径仍未成功（直连：连接超时；经代理 http://127.0.0.1:7890：目标地址拒绝连接）".to_string(),
+            direct_only: false,
+        };
+        let formatted_transient = format_traffic_fetch_error_zh(&transient);
+        assert!(formatted_transient.contains("经本地代理"));
+        assert!(!formatted_transient.contains("127.0.0.1:7890"));
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-05T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut sub = SubscriptionRecord {
+            id: "sub-fresh".to_string(),
+            traffic_updated_at: Some("2026-12-05T11:45:00Z".to_string()),
+            ..Default::default()
+        };
+        assert!(is_subscription_traffic_fresh(&sub, 1800, now));
+        assert!(!is_subscription_traffic_fresh(&sub, 600, now));
+        sub.traffic_updated_at = None;
+        assert!(!is_subscription_traffic_fresh(&sub, 1800, now));
+    }
 }
 

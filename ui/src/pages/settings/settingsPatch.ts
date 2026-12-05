@@ -7,18 +7,27 @@ import type {
   ResolvedTheme,
   ThemeMode,
   WebUiEntry,
-} from "../../api/tauri";
-import {
-  type UiLanguage,
-  formatI18nTemplate,
-  getUiDictSync,
-  normalizeUiLanguage,
-} from "../../i18n";
-import { appActions, appStore } from "../../store/appStore";
-import { copyText as copyTextRaw } from "../../utils/clipboard";
-import type { PlatformOs, ShellEnvKind } from "../../utils/platform";
-import { buildReleasesFallbackUrl, normalizeUpdateRepo } from "../../utils/releaseUrl";
-import { oneOfPref } from "../../utils/uiPrefs";
+} from "../../api/types.ts";
+import type { UiLanguage } from "../../i18n/types.ts";
+import type { PlatformOs, ShellEnvKind } from "../../utils/platform.ts";
+import { buildReleasesFallbackUrl, normalizeUpdateRepo } from "../../utils/releaseUrl.ts";
+
+function oneOfValidator<const T extends readonly (string | number)[]>(
+  allowed: T
+): (raw: unknown) => T[number] | undefined {
+  return (raw: unknown) => {
+    for (const item of allowed) {
+      if (raw === item) {
+        return item;
+      }
+    }
+    return undefined;
+  };
+}
+
+export const SUB_TRAFFIC_INTERVAL_MIN = 5;
+export const SUB_TRAFFIC_INTERVAL_MAX = 1440;
+export const SUB_TRAFFIC_INTERVAL_DEFAULT = 30;
 
 export { buildReleasesFallbackUrl, normalizeUpdateRepo };
 
@@ -66,6 +75,9 @@ export interface ExtendedSettings {
   accountGuardAutoSwitch: boolean;
   accountGuardForceCloseOld: boolean;
   accountGuardPreSwitchVerify: boolean;
+  subTrafficAutoRefresh: boolean;
+  subTrafficRefreshIntervalMin: number;
+  tunRouteExcludeAddresses: string;
 }
 
 export const DEFAULT_WEBUI_ENTRIES: WebUiEntry[] = [
@@ -130,6 +142,9 @@ export const DEFAULT_EXTENDED: ExtendedSettings = {
   accountGuardAutoSwitch: true,
   accountGuardForceCloseOld: true,
   accountGuardPreSwitchVerify: true,
+  subTrafficAutoRefresh: true,
+  subTrafficRefreshIntervalMin: SUB_TRAFFIC_INTERVAL_DEFAULT,
+  tunRouteExcludeAddresses: "",
 };
 
 export function getShellEnvOptionsForOs(
@@ -283,7 +298,7 @@ export const TAB_LABELS_BY_LANG: Record<UiLanguage, Record<SettingsTabId, string
   },
 };
 
-export const SHELL_ENV_VALIDATOR = oneOfPref(["powershell", "cmd", "bash", "zsh", "fish"] as const);
+export const SHELL_ENV_VALIDATOR = oneOfValidator(["powershell", "cmd", "bash", "zsh", "fish"] as const);
 export const WEB_UI_IDX_VALIDATOR = (raw: unknown): number | undefined =>
   typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : undefined;
 
@@ -295,7 +310,7 @@ export const VALID_SETTINGS_TABS: readonly SettingsTabId[] = [
   "updates",
 ];
 
-export const SETTINGS_TAB_VALIDATOR = oneOfPref(VALID_SETTINGS_TABS);
+export const SETTINGS_TAB_VALIDATOR = oneOfValidator(VALID_SETTINGS_TABS);
 
 export function isValidSettingsTab(value: string): value is SettingsTabId {
   return (VALID_SETTINGS_TABS as readonly string[]).includes(value);
@@ -345,6 +360,31 @@ export function splitLines(raw: string): string[] {
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+export function clampSubTrafficRefreshIntervalMin(
+  raw: unknown,
+  fallback = SUB_TRAFFIC_INTERVAL_DEFAULT
+): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return fallback;
+  }
+  return Math.max(
+    SUB_TRAFFIC_INTERVAL_MIN,
+    Math.min(SUB_TRAFFIC_INTERVAL_MAX, Math.round(raw))
+  );
+}
+
+export function parseTunRouteExcludeAddresses(raw: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(/[,;，；\r\n]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
 }
 
 export function extractWallpaperLabel(rawPath: string): string {
@@ -531,8 +571,19 @@ export function hydrateExtendedFromFullConfig(full: FullAppConfig): ExtendedSett
       full.account_guard?.force_close_old_on_risk ?? DEFAULT_EXTENDED.accountGuardForceCloseOld,
     accountGuardPreSwitchVerify:
       full.account_guard?.pre_switch_verify ?? DEFAULT_EXTENDED.accountGuardPreSwitchVerify,
+    subTrafficAutoRefresh:
+      full.subscription?.auto_refresh_traffic ?? DEFAULT_EXTENDED.subTrafficAutoRefresh,
+    subTrafficRefreshIntervalMin: clampSubTrafficRefreshIntervalMin(
+      full.subscription?.traffic_refresh_interval_min,
+      DEFAULT_EXTENDED.subTrafficRefreshIntervalMin
+    ),
+    tunRouteExcludeAddresses: Array.isArray(full.tun?.route_exclude_addresses)
+      ? parseTunRouteExcludeAddresses(full.tun.route_exclude_addresses.join("\n")).join("\n")
+      : DEFAULT_EXTENDED.tunRouteExcludeAddresses,
   };
 }
+
+export const parseExtendedSettings = hydrateExtendedFromFullConfig;
 
 export function buildExtendedPatch(
   ext: ExtendedSettings,
@@ -548,6 +599,16 @@ export function buildExtendedPatch(
     ...(listenPort !== null ? { dns_listen_port: listenPort } : {}),
     system_proxy: {
       bypass: splitCsvOrLines(ext.bypassDomains),
+    },
+    tun: {
+      route_exclude_addresses: parseTunRouteExcludeAddresses(ext.tunRouteExcludeAddresses),
+    },
+    subscription: {
+      auto_refresh_traffic: ext.subTrafficAutoRefresh,
+      traffic_refresh_interval_min: clampSubTrafficRefreshIntervalMin(
+        ext.subTrafficRefreshIntervalMin,
+        DEFAULT_EXTENDED.subTrafficRefreshIntervalMin
+      ),
     },
     dns: {
       override_dns: ext.overrideDns,
@@ -616,6 +677,19 @@ export function fullMemoryTierFromMb(mb: 0 | 48 | 64 | 96): string {
   return "auto";
 }
 
+export function mergeTunPatch(
+  extTun: Record<string, unknown>,
+  draft: Pick<AppConfig, "tun_stack_mode" | "tun_service_mode">
+): Record<string, unknown> {
+  return {
+    ...extTun,
+    stack_mode: draft.tun_stack_mode,
+    ...(typeof draft.tun_service_mode === "boolean"
+      ? { service_mode: draft.tun_service_mode }
+      : {}),
+  };
+}
+
 export function buildMergedSettingsPatch(
   draft: AppConfig,
   ext: ExtendedSettings,
@@ -623,6 +697,7 @@ export function buildMergedSettingsPatch(
 ): Record<string, unknown> {
   const baseExt = buildExtendedPatch(ext, includeAppendRules);
   const extSystemProxy = (baseExt.system_proxy as Record<string, unknown>) ?? {};
+  const extTun = (baseExt.tun as Record<string, unknown>) ?? {};
   const extDns = (baseExt.dns as Record<string, unknown>) ?? {};
   const extCoreRuntime = (baseExt.core_runtime as Record<string, unknown>) ?? {};
   const extBehavior = (baseExt.behavior as Record<string, unknown>) ?? {};
@@ -644,12 +719,7 @@ export function buildMergedSettingsPatch(
         interval_sec: draft.proxy_guard_interval_sec,
       },
     },
-    tun: {
-      stack_mode: draft.tun_stack_mode,
-      ...(typeof draft.tun_service_mode === "boolean"
-        ? { service_mode: draft.tun_service_mode }
-        : {}),
-    },
+    tun: mergeTunPatch(extTun, draft),
     dns: {
       ...extDns,
       ipv6: draft.ipv6_dns_enabled,
@@ -674,13 +744,18 @@ export function buildMergedSettingsPatch(
 }
 
 export async function copySettingText(text: string, label: string): Promise<void> {
-  const dict = getUiDictSync(
-    normalizeUiLanguage(appStore.getState().config.personalization.ui_language)
+  const [i18nMod, storeMod, clipboardMod] = await Promise.all([
+    import("../../i18n"),
+    import("../../store/appStore"),
+    import("../../utils/clipboard"),
+  ]);
+  const dict = i18nMod.getUiDictSync(
+    i18nMod.normalizeUiLanguage(storeMod.appStore.getState().config.personalization.ui_language)
   );
-  const copiedMsg = formatI18nTemplate(dict.settings.copiedItemToast, { label });
-  const copyFailedMsg = formatI18nTemplate(dict.settings.copyFailedToast, { label });
-  const ok = await copyTextRaw(text);
-  appActions.showToast(ok ? copiedMsg : copyFailedMsg, ok ? "ok" : "warn");
+  const copiedMsg = i18nMod.formatI18nTemplate(dict.settings.copiedItemToast, { label });
+  const copyFailedMsg = i18nMod.formatI18nTemplate(dict.settings.copyFailedToast, { label });
+  const ok = await clipboardMod.copyText(text);
+  storeMod.appActions.showToast(ok ? copiedMsg : copyFailedMsg, ok ? "ok" : "warn");
 }
 
 export function buildFallbackYaml(cfg: AppConfig, ext: ExtendedSettings): string {
@@ -691,6 +766,11 @@ export function buildFallbackYaml(cfg: AppConfig, ext: ExtendedSettings): string
       .filter(Boolean)
       .map((s) => `${pad}- "${s}"`)
       .join("\n");
+  const excludeList = parseTunRouteExcludeAddresses(ext.tunRouteExcludeAddresses);
+  const tunExcludeBlock =
+    excludeList.length > 0
+      ? `\n  route-exclude-address:\n${excludeList.map((cidr) => `    - "${cidr}"`).join("\n")}`
+      : "";
   return `# CatCloud Compiled Mihomo Preview (Sanitized)
 mixed-port: ${cfg.mixed_port}
 allow-lan: ${ext.allowLan}
@@ -701,7 +781,7 @@ unified-delay: ${cfg.unified_delay}
 external-controller: 127.0.0.1:${cfg.controller_port}
 tun:
   enable: ${cfg.tun_enabled}
-  stack: ${cfg.tun_stack_mode}
+  stack: ${cfg.tun_stack_mode}${tunExcludeBlock}
 dns:
   enable: ${ext.overrideDns}
   listen: ${ext.dnsListen}

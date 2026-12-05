@@ -445,7 +445,7 @@ pub fn compile_mihomo_config_with_runtime_dir(
                     push_unique(&mut members, nid.clone());
                 }
             }
-        } else if group.mode == MultiGroupMode::ConditionalPool {
+        } else if group.mode == MultiGroupMode::ConditionalPool || group.dynamic_filter.is_some() {
             for name in &all_enabled_node_names {
                 push_unique(&mut members, name.clone());
             }
@@ -740,6 +740,15 @@ pub fn compile_mihomo_config_with_runtime_dir(
         let trimmed = r.trim();
         if is_plausible_global_rule(trimmed) {
             push_unique(&mut rules, normalize_global_rule_for_emit(trimmed));
+        }
+    }
+
+    if !custom_rules_only
+        && cfg.rules_override.domestic_direct_enabled
+        && cfg.find_process_mode != crate::models::FindProcessMode::Off
+    {
+        for rule in domestic_im_direct_process_rules_for_os(std::env::consts::OS) {
+            push_unique(&mut rules, (*rule).to_string());
         }
     }
 
@@ -1091,6 +1100,7 @@ pub fn compile_mihomo_config_with_runtime_dir(
             reconcile_post_override_tun_route_exclude(
                 &mut final_value,
                 &enabled_relay_exclude_cidrs,
+                &cfg.tun.route_exclude_addresses,
             );
         }
         if !override_explicit_tun_inet4 {
@@ -1281,7 +1291,31 @@ fn reconcile_post_override_tun_inet4_address(final_value: &mut Value) {
     }
 }
 
-fn reconcile_post_override_tun_route_exclude(final_value: &mut Value, relay_cidrs: &[String]) {
+/// Return built-in domestic IM `PROCESS-NAME` DIRECT rules for `target_os`.
+///
+/// Only emitted on Windows (where desktop QQ/WeChat binaries carry `.exe` suffixes) when
+/// `domestic_direct_enabled == true`, `custom_rules_only == false`, and `find_process_mode != Off`.
+/// Deliberately placed outside `mandatory_safety_rules` so users retain full override control.
+pub fn domestic_im_direct_process_rules_for_os(target_os: &str) -> &'static [&'static str] {
+    if target_os.eq_ignore_ascii_case("windows") {
+        &[
+            "PROCESS-NAME,QQ.exe,DIRECT",
+            "PROCESS-NAME,QQProtect.exe,DIRECT",
+            "PROCESS-NAME,TIM.exe,DIRECT",
+            "PROCESS-NAME,WeChat.exe,DIRECT",
+            "PROCESS-NAME,Weixin.exe,DIRECT",
+            "PROCESS-NAME,WeChatAppEx.exe,DIRECT",
+        ]
+    } else {
+        &[]
+    }
+}
+
+fn reconcile_post_override_tun_route_exclude(
+    final_value: &mut Value,
+    relay_cidrs: &[String],
+    user_cidrs: &[String],
+) {
     let Some(root_map) = final_value.as_mapping_mut() else {
         return;
     };
@@ -1310,8 +1344,11 @@ fn reconcile_post_override_tun_route_exclude(final_value: &mut Value, relay_cidr
         ranges.push(v6.as_str());
     }
 
-    let excludes =
-        super::proxies_net::build_tun_route_exclude_addresses_with_relays(&ranges, relay_cidrs);
+    let excludes = super::proxies_net::build_tun_route_exclude_addresses_with_extras(
+        &ranges,
+        relay_cidrs,
+        user_cidrs,
+    );
     if let Some(tun_map) = root_map.get_mut("tun").and_then(Value::as_mapping_mut) {
         if excludes.is_empty() {
             tun_map.shift_remove("route-exclude-address");

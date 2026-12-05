@@ -58,6 +58,7 @@ use crate::commands::state::EVENT_TUN_NEEDS_ADMIN;
 use crate::commands::state::UiAppConfigDto;
 use crate::commands::state::format_bytes_human;
 use crate::commands::state::format_speed_compact;
+use crate::commands::strategy_rank::group_uses_all_enabled_nodes_when_members_empty;
 
 /// Nesting-safe RAII guard tracking active node/group switching and broadcasting
 /// `catcloud://runtime` + tray visual updates on transitions so the floating capsule
@@ -107,8 +108,13 @@ pub(in crate::commands) fn select_tray_group_candidates<'a>(
     node_by_id: &HashMap<&str, &'a ProxyNode>,
     limit: usize,
 ) -> Vec<&'a ProxyNode> {
+    let allow_all_when_empty = group_uses_all_enabled_nodes_when_members_empty(group);
     let raw_members: Vec<&'a ProxyNode> = if group.member_node_ids.is_empty() {
-        nodes.iter().filter(|n| n.enabled).collect()
+        if allow_all_when_empty {
+            nodes.iter().filter(|n| n.enabled).collect()
+        } else {
+            Vec::new()
+        }
     } else {
         group
             .member_node_ids
@@ -119,8 +125,11 @@ pub(in crate::commands) fn select_tray_group_candidates<'a>(
     };
     let mut ordered = Vec::with_capacity(limit.min(raw_members.len().saturating_add(1)));
     if let Some(active_id) = group.active_node_id.as_deref() {
-        let in_group = group.member_node_ids.is_empty()
-            || group.member_node_ids.iter().any(|m| m == active_id);
+        let in_group = if group.member_node_ids.is_empty() {
+            allow_all_when_empty
+        } else {
+            group.member_node_ids.iter().any(|m| m == active_id)
+        };
         if in_group {
             if let Some(active_node) = node_by_id.get(active_id).copied().filter(|n| n.enabled) {
                 ordered.push(active_node);
@@ -145,8 +154,13 @@ fn select_tray_group_candidates_from_summaries<'a>(
     node_by_id: &HashMap<&str, &'a NodeSummary>,
     limit: usize,
 ) -> Vec<&'a NodeSummary> {
+    let allow_all_when_empty = group_uses_all_enabled_nodes_when_members_empty(group);
     let raw_members: Vec<&'a NodeSummary> = if group.member_node_ids.is_empty() {
-        nodes.iter().filter(|n| n.enabled).collect()
+        if allow_all_when_empty {
+            nodes.iter().filter(|n| n.enabled).collect()
+        } else {
+            Vec::new()
+        }
     } else {
         group
             .member_node_ids
@@ -157,8 +171,11 @@ fn select_tray_group_candidates_from_summaries<'a>(
     };
     let mut ordered = Vec::with_capacity(limit.min(raw_members.len().saturating_add(1)));
     if let Some(active_id) = group.active_node_id.as_deref() {
-        let in_group = group.member_node_ids.is_empty()
-            || group.member_node_ids.iter().any(|m| m == active_id);
+        let in_group = if group.member_node_ids.is_empty() {
+            allow_all_when_empty
+        } else {
+            group.member_node_ids.iter().any(|m| m == active_id)
+        };
         if in_group {
             if let Some(active_node) = node_by_id.get(active_id).copied().filter(|n| n.enabled) {
                 ordered.push(active_node);
@@ -210,6 +227,10 @@ pub fn resolve_valid_group_active_node_summary<'a>(
             });
     }
 
+    if !group_uses_all_enabled_nodes_when_members_empty(group) {
+        return None;
+    }
+
     if let Some(active_id) = group
         .active_node_id
         .as_deref()
@@ -224,6 +245,37 @@ pub fn resolve_valid_group_active_node_summary<'a>(
         .iter()
         .find(|n| n.enabled)
         .or_else(|| nodes.first())
+}
+
+fn resolve_tray_group_menu_active_label(
+    group: &MultiGroup,
+    valid_active: Option<&NodeSummary>,
+    first_member: Option<&NodeSummary>,
+) -> String {
+    valid_active
+        .or(first_member)
+        .map(|n| n.name.clone())
+        .unwrap_or_else(|| {
+            if !group_uses_all_enabled_nodes_when_members_empty(group) {
+                "暂无成员节点".to_string()
+            } else {
+                "自动择优".to_string()
+            }
+        })
+}
+
+fn resolve_tray_group_tooltip_node_name(group: &MultiGroup, nodes: &[NodeSummary]) -> String {
+    resolve_valid_group_active_node_summary(group, nodes)
+        .map(|n| n.name.clone())
+        .unwrap_or_else(|| {
+            if group.member_node_ids.is_empty()
+                && !group_uses_all_enabled_nodes_when_members_empty(group)
+            {
+                "未选节点".to_string()
+            } else {
+                "自动择优".to_string()
+            }
+        })
 }
 
 /// Lightweight equivalent of `pick_smart_default_node_id(&nodes, None)` operating on `NodeSummary`
@@ -480,16 +532,22 @@ fn build_tray_menu_state_with_verify_override(
 
     let mut group_summaries: Vec<TrayGroupSummary> = Vec::new();
     for g in ordered_groups {
+        let allow_all_when_empty = group_uses_all_enabled_nodes_when_members_empty(g);
         let member_nodes = select_tray_group_candidates_from_summaries(g, &nodes, &node_by_id, 8);
         let valid_active_id = g.active_node_id.as_deref().filter(|id| {
-            (g.member_node_ids.is_empty() || g.member_node_ids.iter().any(|m| m == id))
-                && node_by_id.get(id).is_some_and(|n| n.enabled)
+            let in_group = if g.member_node_ids.is_empty() {
+                allow_all_when_empty
+            } else {
+                g.member_node_ids.iter().any(|m| m == id)
+            };
+            in_group && node_by_id.get(id).is_some_and(|n| n.enabled)
         });
-        let active_label = valid_active_id
-            .and_then(|id| node_by_id.get(id))
-            .map(|n| n.name.clone())
-            .or_else(|| member_nodes.first().map(|n| n.name.clone()))
-            .unwrap_or_else(|| "自动择优".to_string());
+        let valid_active_node = valid_active_id.and_then(|id| node_by_id.get(id).copied());
+        let active_label = resolve_tray_group_menu_active_label(
+            g,
+            valid_active_node,
+            member_nodes.first().copied(),
+        );
         let effective_selected_id =
             valid_active_id.or_else(|| member_nodes.first().map(|n| n.id.as_str()));
         let candidates = member_nodes
@@ -718,9 +776,7 @@ pub(in crate::commands) fn build_tray_visual_state_with_verify_override(
                 else {
                     return (None, false, false, false);
                 };
-                let node_name = resolve_valid_group_active_node_summary(g, &nodes)
-                    .map(|n| n.name.clone())
-                    .unwrap_or_else(|| "自动择优".to_string());
+                let node_name = resolve_tray_group_tooltip_node_name(g, &nodes);
                 let is_circuit_open = matches!(g.state, MultiGroupState::CircuitOpen);
                 let is_degraded = matches!(g.state, MultiGroupState::DegradedWarn);
                 let is_backoff = state.is_group_in_backoff(&g.id);
@@ -1801,4 +1857,113 @@ pub(in crate::commands) fn sync_tray_and_window_side_effects(
     let _ = tray::sync_tray_menu(app, &build_tray_menu_state(app, state));
     let _ = tray::sync_tray_visual(app, &build_tray_visual_state(state));
     emit_runtime_snapshot(app, state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catcloud_core::models::{DynamicFilterSpec, MultiGroupMode};
+
+    fn mk_summary(id: &str, name: &str) -> NodeSummary {
+        NodeSummary {
+            id: id.to_string(),
+            sub_id: "sub-1".to_string(),
+            name: name.to_string(),
+            region_code: "TW".to_string(),
+            enabled: true,
+            multiplier: 1.0,
+            ..Default::default()
+        }
+    }
+
+    fn mk_node(id: &str, name: &str) -> ProxyNode {
+        ProxyNode {
+            id: id.to_string(),
+            sub_id: "sub-1".to_string(),
+            name: name.to_string(),
+            region_code: "TW".to_string(),
+            enabled: true,
+            multiplier: 1.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tray_helpers_never_expose_global_nodes_for_empty_static_group() {
+        let nodes = vec![mk_node("n1", "阿根廷 01"), mk_node("n2", "台湾 02")];
+        let node_by_id: HashMap<&str, &ProxyNode> =
+            nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let summaries = vec![mk_summary("n1", "阿根廷 01"), mk_summary("n2", "台湾 02")];
+        let summary_by_id: HashMap<&str, &NodeSummary> =
+            summaries.iter().map(|n| (n.id.as_str(), n)).collect();
+
+        let empty_static = MultiGroup {
+            id: "g-wsf".into(),
+            name: "WSF专用".into(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: Vec::new(),
+            dynamic_filter: None,
+            active_node_id: Some("n1".into()),
+            independent_routing: true,
+            ..Default::default()
+        };
+
+        assert!(resolve_valid_group_active_node_summary(&empty_static, &summaries).is_none());
+        assert!(select_tray_group_candidates(&empty_static, &nodes, &node_by_id, 8).is_empty());
+        assert!(
+            select_tray_group_candidates_from_summaries(&empty_static, &summaries, &summary_by_id, 8)
+                .is_empty()
+        );
+        assert_eq!(
+            resolve_tray_group_menu_active_label(&empty_static, None, None),
+            "暂无成员节点"
+        );
+        assert_eq!(
+            resolve_tray_group_tooltip_node_name(&empty_static, &summaries),
+            "未选节点"
+        );
+
+        // ConditionalPool and dynamic_filter groups still resolve candidates & tooltip cleanly.
+        let cond_pool = MultiGroup {
+            id: "g-cond".into(),
+            name: "条件池".into(),
+            mode: MultiGroupMode::ConditionalPool,
+            member_node_ids: Vec::new(),
+            dynamic_filter: None,
+            active_node_id: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_valid_group_active_node_summary(&cond_pool, &summaries).map(|n| n.id.as_str()),
+            Some("n1")
+        );
+        assert_eq!(
+            select_tray_group_candidates_from_summaries(&cond_pool, &summaries, &summary_by_id, 8)
+                .len(),
+            2
+        );
+        assert_eq!(
+            resolve_tray_group_tooltip_node_name(&cond_pool, &summaries),
+            "阿根廷 01"
+        );
+
+        let filtered_group = MultiGroup {
+            id: "g-dyn".into(),
+            name: "动态筛选".into(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: Vec::new(),
+            dynamic_filter: Some(DynamicFilterSpec::default()),
+            active_node_id: Some("n2".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_valid_group_active_node_summary(&filtered_group, &summaries)
+                .map(|n| n.id.as_str()),
+            Some("n2")
+        );
+        assert_eq!(
+            select_tray_group_candidates(&filtered_group, &nodes, &node_by_id, 8)[0].id,
+            "n2"
+        );
+    }
 }

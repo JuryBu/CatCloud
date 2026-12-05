@@ -195,6 +195,9 @@ where
         }
         state.bump_config_generation();
         sync_autostart_if_changed(&old, &next);
+        if old.subscription != next.subscription {
+            state.wake_sub_traffic_refresh();
+        }
         let latest = state.snapshot_config();
         sync_app_side_effects(app, state, &latest);
         let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&latest));
@@ -338,6 +341,9 @@ where
     }
     if should_wake_guard {
         state.wake_account_guard();
+    }
+    if old.subscription != next.subscription {
+        state.wake_sub_traffic_refresh();
     }
     Ok(next)
 }
@@ -502,6 +508,8 @@ pub(in crate::commands) fn prepare_full_config_next(
     normalize_inline_override_yaml(&mut next);
     reconcile_saved_preaccel_switch(old, &mut next);
     next.account_guard.normalize();
+    next.subscription.normalize();
+    config::normalize_tun_route_exclude_addresses_in_place(&mut next.tun.route_exclude_addresses);
     if should_validate_inline_override_yaml(old, &next, false) {
         validate_inline_override_yaml_compile(state, &next)?;
     }
@@ -577,6 +585,8 @@ pub(in crate::commands) fn prepare_extended_settings_next(
     normalize_inline_override_yaml(&mut next);
     reconcile_saved_preaccel_switch(old, &mut next);
     next.account_guard.normalize();
+    next.subscription.normalize();
+    config::normalize_tun_route_exclude_addresses_in_place(&mut next.tun.route_exclude_addresses);
 
     let override_touched = patch.get("rules_override").is_some_and(|ro| {
         ro.get("inline_override_yaml").is_some()

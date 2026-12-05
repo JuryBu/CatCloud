@@ -348,6 +348,11 @@ export interface FullAppConfig {
     enabled?: boolean;
     stack_mode?: TunStackMode;
     service_mode?: boolean;
+    route_exclude_addresses?: string[];
+  };
+  subscription?: {
+    auto_refresh_traffic: boolean;
+    traffic_refresh_interval_min: number;
   };
   dns?: {
     enable?: boolean;
@@ -422,6 +427,9 @@ export interface SubscriptionRecord {
   traffic_used_bytes: number;
   traffic_total_bytes: number;
   expires_at: string | null;
+  traffic_updated_at?: string | null;
+  traffic_error?: string | null;
+  nodes_locked?: boolean;
   etag?: string | null;
   last_ok_at: string | null;
   last_error: string | null;
@@ -789,7 +797,32 @@ export interface RefreshSubscriptionResult {
 export interface RefreshAllSubscriptionsResult {
   refreshed: number;
   total_nodes: number;
+  traffic_only_locked?: number;
   errors: string[];
+}
+
+export type RefreshAllResult = RefreshAllSubscriptionsResult;
+
+export interface RefreshSubTrafficResult {
+  sub_id: string;
+  updated: boolean;
+  traffic_used_bytes: number;
+  traffic_total_bytes: number;
+  expires_at?: string | null;
+  traffic_updated_at?: string | null;
+  traffic_error?: string | null;
+  used_proxy?: string | null;
+  used_get_fallback: boolean;
+  skipped_reason?: string | null;
+}
+
+export interface RefreshAllSubTrafficResult {
+  total: number;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  skipped_cooldown: boolean;
+  results: RefreshSubTrafficResult[];
 }
 
 export interface PreAccelTestResult {

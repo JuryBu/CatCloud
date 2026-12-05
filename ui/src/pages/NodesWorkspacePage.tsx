@@ -26,6 +26,7 @@ function WorkspaceTabFallback() {
 }
 
 export function NodesWorkspacePage() {
+  const activeNav = useAppSelector((s) => s.activeNav);
   const nodes = useAppSelector((s) => s.nodes);
   const subscriptions = useAppSelector((s) => s.subscriptions);
   const initialized = useAppSelector((s) => s.initialized);
@@ -35,6 +36,8 @@ export function NodesWorkspacePage() {
     (s) => s.probeProgress.running || s.bgTasks.probeLocalStarting
   );
   const subsBg = useAppSelector((s) => s.bgTasks.subs);
+  const trafficRefreshingAll = useAppSelector((s) => s.trafficRefreshingAll);
+  const trafficRefreshingSubIds = useAppSelector((s) => s.trafficRefreshingSubIds);
   const captureActive = useAppSelector(
     (s) => s.bgTasks.capture.active || s.bgTasks.capture.finishing
   );
@@ -55,10 +58,14 @@ export function NodesWorkspacePage() {
   // Immediately honor pending nodesTabHint.tab on first render so lazy chunks load the target tab without flashing or dropping actions
   const tab: WorkspaceTab = nodesTabHint ? nodesTabHint.tab : persistedTab;
   const activeSubFilter: string | null = workspaceDraft.filterSubId || null;
+  const isSubsTabVisible =
+    (activeNav === "nodes" || activeNav === "speedtest") && tab === "subs";
   const isSubsBusy =
     subsBg.refreshingAll ||
     subsBg.refreshingIds.length > 0 ||
     subsBg.importing ||
+    trafficRefreshingAll ||
+    Object.keys(trafficRefreshingSubIds).length > 0 ||
     captureActive;
 
   // Lazy-mount each tab only on first activation, then keep it alive via CSS `hidden` so selections & drafts survive switches
@@ -274,6 +281,7 @@ export function NodesWorkspacePage() {
           <Suspense fallback={<WorkspaceTabFallback />}>
             <NodesSubsPage
               embeddedSubsOnly
+              isVisible={isSubsTabVisible}
               onViewSubNodes={handleViewSubNodes}
             />
           </Suspense>

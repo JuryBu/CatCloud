@@ -1143,6 +1143,24 @@ pub async fn apply_sync_import(
         if !has_selected_node && !has_selected_relay {
             return Err("请至少勾选 1 个节点或 1 条国内中转线路后再导入".to_string());
         }
+        // Pre-validate locked target subscription BEFORE consuming the one-time pending sync token.
+        if has_selected_node {
+            if let Some(ref tid) = existing_target_id {
+                let is_locked = state
+                    .storage
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .get_subscription(tid)
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|s| s.nodes_locked);
+                if is_locked {
+                    return Err(
+                        "目标订阅已锁定节点，无法覆盖或合并写入节点，请先在编辑订阅中取消锁定后再导入"
+                            .to_string(),
+                    );
+                }
+            }
+        }
     }
 
     let bundle = state

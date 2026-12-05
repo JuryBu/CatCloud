@@ -406,13 +406,33 @@ pub async fn run_isolated_probes(
             (ProbeSnapshot, Vec<catcloud_core::models::ProbeResultRecord>),
         > = HashMap::with_capacity(chunk.len());
         let mut failed_wrapped_auto_ids: HashSet<String> = HashSet::new();
+        let mut deferred_wrapped_failures: HashMap<
+            String,
+            (String, catcloud_core::probe::FunnelRunReport),
+        > = HashMap::new();
+        let mut fast_skipped_to_direct_names: HashMap<String, String> = HashMap::new();
         let mut chunk_wrapped_l0_ok = false;
+
+        // Per-chunk same-host wrapped-timeout breaker: once 2 auto-wrapped nodes on the same
+        // server host fail L0 without any wrapped success on that host (e.g., TAG SS+obfs
+        // overseas broadcast entries rejecting domestic relay-on-relay), skip waiting 20s x N
+        // for remaining nodes on that host and send them straight to direct contrast re-probe.
+        let host_wrapped_fail_counts: Arc<std::sync::Mutex<HashMap<String, usize>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let host_wrapped_ok_hosts: Arc<std::sync::Mutex<HashSet<String>>> =
+            Arc::new(std::sync::Mutex::new(HashSet::new()));
+
+        enum ChunkProbeWorkerMsg {
+            Measured(Result<catcloud_core::probe::FunnelRunReport, String>),
+            FastSkippedToDirect,
+        }
 
         let sem = Arc::new(tokio::sync::Semaphore::new(effective_concurrency));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(
             String,
             String,
-            Result<catcloud_core::probe::FunnelRunReport, String>,
+            String,
+            ChunkProbeWorkerMsg,
         )>(chunk.len().max(1));
 
         let chunk_dirty_node_ids: HashSet<String> = {
@@ -450,6 +470,10 @@ pub async fn run_isolated_probes(
             let tx_ref = tx.clone();
             let nid = node.id.clone();
             let nname = node.name.clone();
+            let norm_host = normalize_probe_server_host(&node.server);
+            let auto_retry_eligible = auto_retry_eligible_ids.contains(&node.id);
+            let fail_counts_ref = Arc::clone(&host_wrapped_fail_counts);
+            let ok_hosts_ref = Arc::clone(&host_wrapped_ok_hosts);
 
             join_handles.push(tokio::spawn(async move {
                 let permit = tokio::select! {
@@ -464,6 +488,23 @@ pub async fn run_isolated_probes(
                     drop(permit);
                     return;
                 }
+                if auto_retry_eligible && !norm_host.is_empty() {
+                    let host_ok = ok_hosts_ref
+                        .lock()
+                        .map(|s| s.contains(&norm_host))
+                        .unwrap_or(false);
+                    let host_fails = fail_counts_ref
+                        .lock()
+                        .map(|m| *m.get(&norm_host).unwrap_or(&0))
+                        .unwrap_or(0);
+                    if !host_ok && host_fails >= 2 {
+                        drop(permit);
+                        let _ = tx_ref
+                            .send((nid, nname, norm_host, ChunkProbeWorkerMsg::FastSkippedToDirect))
+                            .await;
+                        return;
+                    }
+                }
                 let res = tokio::select! {
                     biased;
                     _ = worker_cancel_rx.wait_for(|&c| c) => {
@@ -475,7 +516,9 @@ pub async fn run_isolated_probes(
                     }
                 };
                 drop(permit);
-                let _ = tx_ref.send((nid, nname, res)).await;
+                let _ = tx_ref
+                    .send((nid, nname, norm_host, ChunkProbeWorkerMsg::Measured(res)))
+                    .await;
             }));
         }
         drop(tx);
@@ -490,12 +533,33 @@ pub async fn run_isolated_probes(
                 }
                 item = rx.recv() => item,
             };
-            let Some((nid, nname, outcome)) = recv_item else {
+            let Some((nid, nname, norm_host, worker_msg)) = recv_item else {
                 cancelled |= *cancel_rx.borrow();
                 break;
             };
             batch_received += 1;
-            completed_count += 1;
+
+            let outcome = match worker_msg {
+                ChunkProbeWorkerMsg::FastSkippedToDirect => {
+                    failed_wrapped_auto_ids.insert(nid.clone());
+                    fast_skipped_to_direct_names.insert(nid.clone(), nname.clone());
+                    let _ = app.emit(
+                        EVENT_PROBE_PROGRESS,
+                        serde_json::json!({
+                            "node_id": nid,
+                            "node_name": nname,
+                            "completed": completed_count,
+                            "total": total_count,
+                            "cancelled": false,
+                            "done": false,
+                            "snapshot": null,
+                            "error": "同入口经提速超时，转直连对照复测中…"
+                        }),
+                    );
+                    continue;
+                }
+                ChunkProbeWorkerMsg::Measured(res) => res,
+            };
 
             match outcome {
                 Ok(report) => {
@@ -514,10 +578,39 @@ pub async fn run_isolated_probes(
                     if wrapped_node_ids.contains(&nid) {
                         if l0_ok {
                             chunk_wrapped_l0_ok = true;
+                            if !norm_host.is_empty() {
+                                if let Ok(mut ok_set) = host_wrapped_ok_hosts.lock() {
+                                    ok_set.insert(norm_host.clone());
+                                }
+                            }
                         } else if auto_retry_eligible_ids.contains(&nid) {
+                            if !norm_host.is_empty() {
+                                if let Ok(mut counts) = host_wrapped_fail_counts.lock() {
+                                    *counts.entry(norm_host.clone()).or_insert(0) += 1;
+                                }
+                            }
                             failed_wrapped_auto_ids.insert(nid.clone());
+                            // Defer persisting the transient wrapped-timeout failure until direct
+                            // contrast re-probe finishes so users do not see false full-red timeouts
+                            // for direct-optimized entries.
+                            deferred_wrapped_failures.insert(nid.clone(), (nname.clone(), report));
+                            let _ = app.emit(
+                                EVENT_PROBE_PROGRESS,
+                                serde_json::json!({
+                                    "node_id": nid,
+                                    "node_name": nname,
+                                    "completed": completed_count,
+                                    "total": total_count,
+                                    "cancelled": false,
+                                    "done": false,
+                                    "snapshot": null,
+                                    "error": "经提速超时，即将自动直连复测…"
+                                }),
+                            );
+                            continue;
                         }
                     }
+                    completed_count += 1;
                     chunk_final_results
                         .insert(nid.clone(), (report.snapshot.clone(), report.records.clone()));
                     // Persist new probe records then read back the merged full snapshot from SQLite
@@ -556,6 +649,7 @@ pub async fn run_isolated_probes(
                     );
                 }
                 Err(err) => {
+                    completed_count += 1;
                     errors.push(format!("{nname}: {err}"));
                     let _ = app.emit(
                         EVENT_PROBE_PROGRESS,
@@ -715,58 +809,90 @@ pub async fn run_isolated_probes(
                                 break;
                             };
                             d_received += 1;
-                            if let Ok(report) = outcome {
-                                let direct_l0_ok = if !latency_probe_ids.is_empty() {
-                                    report
-                                        .records
-                                        .iter()
-                                        .any(|r| latency_probe_ids.contains(&r.probe_id) && r.ok)
-                                } else {
-                                    report.snapshot.ok
-                                        && report
-                                            .snapshot
-                                            .latency_ms
-                                            .is_some_and(|v| v.is_finite() && v > 0.0)
-                                };
-                                if direct_l0_ok {
-                                    let direct_latency_ms = report.snapshot.latency_ms;
-                                    chunk_final_results.insert(
-                                        nid.clone(),
-                                        (report.snapshot.clone(), report.records.clone()),
-                                    );
-                                    let snap = if let Ok(mut db) = state.storage.lock() {
-                                        if !report.records.is_empty() {
-                                            let _ = db.insert_probe_results_batch(&report.records);
-                                        }
-                                        db.get_probe_snapshot(&nid, None)
-                                            .ok()
-                                            .flatten()
-                                            .unwrap_or(report.snapshot)
+                            match outcome {
+                                Ok(report) => {
+                                    let direct_l0_ok = if !latency_probe_ids.is_empty() {
+                                        report
+                                            .records
+                                            .iter()
+                                            .any(|r| latency_probe_ids.contains(&r.probe_id) && r.ok)
                                     } else {
-                                        report.snapshot
+                                        report.snapshot.ok
+                                            && report
+                                                .snapshot
+                                                .latency_ms
+                                                .is_some_and(|v| v.is_finite() && v > 0.0)
                                     };
-                                    update_node_health_pool_after_isolated_probe(
-                                        &state,
-                                        &nid,
-                                        &report.records,
-                                        &latency_probe_ids,
-                                        &snap,
-                                    );
-                                    snapshots.insert(nid.clone(), snap.clone());
-                                    let _ = app.emit(
-                                        EVENT_PROBE_PROGRESS,
-                                        serde_json::json!({
-                                            "node_id": nid,
-                                            "node_name": nname,
-                                            "completed": completed_count,
-                                            "total": total_count,
-                                            "cancelled": false,
-                                            "done": false,
-                                            "snapshot": snap,
-                                            "error": null
-                                        }),
-                                    );
-                                    candidate_direct_persist.push((nserver, direct_latency_ms));
+                                    let was_fast_skipped =
+                                        fast_skipped_to_direct_names.remove(&nid).is_some();
+                                    if direct_l0_ok || was_fast_skipped {
+                                        let was_deferred =
+                                            deferred_wrapped_failures.remove(&nid).is_some();
+                                        if was_deferred || was_fast_skipped {
+                                            completed_count += 1;
+                                        }
+                                        let direct_latency_ms = report.snapshot.latency_ms;
+                                        chunk_final_results.insert(
+                                            nid.clone(),
+                                            (report.snapshot.clone(), report.records.clone()),
+                                        );
+                                        let snap = if let Ok(mut db) = state.storage.lock() {
+                                            if !report.records.is_empty() {
+                                                let _ =
+                                                    db.insert_probe_results_batch(&report.records);
+                                            }
+                                            db.get_probe_snapshot(&nid, None)
+                                                .ok()
+                                                .flatten()
+                                                .unwrap_or(report.snapshot)
+                                        } else {
+                                            report.snapshot
+                                        };
+                                        update_node_health_pool_after_isolated_probe(
+                                            &state,
+                                            &nid,
+                                            &report.records,
+                                            &latency_probe_ids,
+                                            &snap,
+                                        );
+                                        snapshots.insert(nid.clone(), snap.clone());
+                                        let _ = app.emit(
+                                            EVENT_PROBE_PROGRESS,
+                                            serde_json::json!({
+                                                "node_id": nid,
+                                                "node_name": nname,
+                                                "completed": completed_count,
+                                                "total": total_count,
+                                                "cancelled": false,
+                                                "done": false,
+                                                "snapshot": snap,
+                                                "error": null
+                                            }),
+                                        );
+                                        if direct_l0_ok {
+                                            candidate_direct_persist
+                                                .push((nserver, direct_latency_ms));
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    if fast_skipped_to_direct_names.remove(&nid).is_some() {
+                                        completed_count += 1;
+                                        errors.push(format!("{nname}: {err}"));
+                                        let _ = app.emit(
+                                            EVENT_PROBE_PROGRESS,
+                                            serde_json::json!({
+                                                "node_id": nid,
+                                                "node_name": nname,
+                                                "completed": completed_count,
+                                                "total": total_count,
+                                                "cancelled": false,
+                                                "done": false,
+                                                "snapshot": null,
+                                                "error": err
+                                            }),
+                                        );
+                                    }
                                 }
                             }
                             if *cancel_rx.borrow() {
@@ -811,6 +937,67 @@ pub async fn run_isolated_probes(
                         tracing::debug!("direct fallback contrast probe skipped: {err}");
                     }
                 }
+            }
+        }
+
+        // Flush any deferred wrapped-timeout failures or unresolved fast-skipped nodes ONLY when
+        // the batch was NOT cancelled, so cancellation never poisons SQLite with premature wrapped
+        // timeouts and every non-cancelled node is counted and reported to the UI exactly once.
+        if !cancelled {
+            for (nid, (nname, report)) in deferred_wrapped_failures.drain() {
+                completed_count += 1;
+                chunk_final_results
+                    .insert(nid.clone(), (report.snapshot.clone(), report.records.clone()));
+                let snap = if let Ok(mut db) = state.storage.lock() {
+                    if !report.records.is_empty() {
+                        let _ = db.insert_probe_results_batch(&report.records);
+                    }
+                    db.get_probe_snapshot(&nid, None)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(report.snapshot)
+                } else {
+                    report.snapshot
+                };
+                update_node_health_pool_after_isolated_probe(
+                    &state,
+                    &nid,
+                    &report.records,
+                    &latency_probe_ids,
+                    &snap,
+                );
+                snapshots.insert(nid.clone(), snap.clone());
+                let _ = app.emit(
+                    EVENT_PROBE_PROGRESS,
+                    serde_json::json!({
+                        "node_id": nid,
+                        "node_name": nname,
+                        "completed": completed_count,
+                        "total": total_count,
+                        "cancelled": false,
+                        "done": false,
+                        "snapshot": snap,
+                        "error": null
+                    }),
+                );
+            }
+            for (nid, nname) in fast_skipped_to_direct_names.drain() {
+                completed_count += 1;
+                let msg = "同入口挂中转已超时且直连复测未能启动".to_string();
+                errors.push(format!("{nname}: {msg}"));
+                let _ = app.emit(
+                    EVENT_PROBE_PROGRESS,
+                    serde_json::json!({
+                        "node_id": nid,
+                        "node_name": nname,
+                        "completed": completed_count,
+                        "total": total_count,
+                        "cancelled": false,
+                        "done": false,
+                        "snapshot": null,
+                        "error": msg
+                    }),
+                );
             }
         }
 

@@ -934,6 +934,94 @@ async function main() {
       );
     }
 
+    // Check 14: v0.2.12 decoupled subscription traffic refresh, edit/lock modal, narrow 920px zero-overflow & settings controls
+    const v0212SubsAndSettings = await cdp.evalJson(`(async () => {
+      // 1) Verify Settings -> System tab renders subscription auto-refresh & TUN route exclude controls
+      const settingsText = document.body.innerText || "";
+      const hasSubAutoSetting = settingsText.includes("自动刷新订阅流量");
+      const hasTunExcludeSetting = settingsText.includes("虚拟网卡绕过网段");
+
+      // 2) Navigate to Nodes & SpeedTest -> Subscriptions tab
+      const nodesBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("节点与测速")
+      );
+      if (!nodesBtn) return { ok: false, reason: "nodes nav button not found" };
+      nodesBtn.click();
+      await new Promise((r) => setTimeout(r, 350));
+
+      const subsTabBtn = Array.from(document.querySelectorAll("button")).find((b) => {
+        const txt = (b.textContent || "").trim();
+        return txt.includes("订阅") && txt.includes("导入");
+      });
+      if (subsTabBtn) {
+        subsTabBtn.click();
+        await new Promise((r) => setTimeout(r, 350));
+      }
+
+      const subsText = document.body.innerText || "";
+      const hasSplitTopBtns =
+        subsText.includes("刷新全部流量") && subsText.includes("更新全部节点");
+      const hasCardSplitBtns =
+        subsText.includes("刷流量") && subsText.includes("更新节点");
+
+      // 3) Click edit button on first subscription card to verify EditSubscriptionModal opens & closes cleanly
+      const editBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.getAttribute("title") || b.getAttribute("aria-label") || "").includes("编辑")
+      );
+      let modalOk = false;
+      if (editBtn) {
+        editBtn.click();
+        await new Promise((r) => setTimeout(r, 250));
+        const dlg = document.querySelector('[role="dialog"]');
+        const dlgText = dlg?.innerText || "";
+        modalOk = Boolean(
+          dlg &&
+          dlgText.includes("编辑订阅") &&
+          dlgText.includes("锁定节点")
+        );
+        const cancelBtn = dlg
+          ? Array.from(dlg.querySelectorAll("button")).find((b) =>
+              (b.textContent || "").trim() === "取消"
+            )
+          : null;
+        if (cancelBtn) cancelBtn.click();
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      const overflow1200 = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return {
+        ok: hasSubAutoSetting && hasTunExcludeSetting && hasSplitTopBtns && hasCardSplitBtns && modalOk && !overflow1200,
+        hasSubAutoSetting,
+        hasTunExcludeSetting,
+        hasSplitTopBtns,
+        hasCardSplitBtns,
+        modalOk,
+        overflow1200,
+      };
+    })()`);
+
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 920,
+      height: 620,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    const v0212SubsNarrow = await cdp.evalJson(`({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    })`);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200,
+      height: 780,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    if (!v0212SubsAndSettings.ok || v0212SubsNarrow.scrollWidth > v0212SubsNarrow.innerWidth + 1) {
+      failures.push(
+        `v0.2.12 subscription traffic & settings UI check failed: ${JSON.stringify({ v0212SubsAndSettings, v0212SubsNarrow })}`
+      );
+    }
+
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
     if (failures.length > 0) {
       console.error(`DYNAMIC UI CHECK FAILED (${failures.length} issue(s)) in ${elapsedSec}s:`);
@@ -941,7 +1029,7 @@ async function main() {
       process.exitCode = 1;
     } else {
       console.log(
-        `DYNAMIC UI CHECK PASSED (13/13 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail, smart-443 preaccel badges & override toggle, v0.2.7 sysproxy CN warning + non-443 domestic badge + WinDivert exclusion UI, v0.2.8 runtime AI account guard shield & risk failover + settings toggle) in ${elapsedSec}s`
+        `DYNAMIC UI CHECK PASSED (14/14 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail, smart-443 preaccel badges & override toggle, v0.2.7 sysproxy CN warning + non-443 domestic badge + WinDivert exclusion UI, v0.2.8 runtime AI account guard shield & risk failover + settings toggle, v0.2.12 decoupled subscription traffic refresh + edit/lock modal + 920px zero-overflow + settings controls) in ${elapsedSec}s`
       );
     }
   } finally {

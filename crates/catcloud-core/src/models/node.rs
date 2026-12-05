@@ -53,6 +53,15 @@ pub struct SubscriptionRecord {
     pub last_ok_at: Option<String>,
     pub last_error: Option<String>,
     pub enabled: bool,
+    /// Independent timestamp of the last successful traffic/expiry header sync (`Subscription-Userinfo`).
+    #[serde(default)]
+    pub traffic_updated_at: Option<String>,
+    /// Independent non-fatal error notice from the last traffic-only sync (does not overwrite `last_error`).
+    #[serde(default)]
+    pub traffic_error: Option<String>,
+    /// When `true`, protects existing nodes from being overwritten by node refreshes (traffic-only sync still allowed).
+    #[serde(default)]
+    pub nodes_locked: bool,
 }
 
 impl Default for SubscriptionRecord {
@@ -70,6 +79,9 @@ impl Default for SubscriptionRecord {
             last_ok_at: None,
             last_error: None,
             enabled: true,
+            traffic_updated_at: None,
+            traffic_error: None,
+            nodes_locked: false,
         }
     }
 }
@@ -79,6 +91,17 @@ impl SubscriptionRecord {
     pub fn remaining_bytes(&self) -> u64 {
         self.traffic_total_bytes
             .saturating_sub(self.traffic_used_bytes)
+    }
+
+    /// Return `true` when this subscription currently tracks traffic quota or expiry metadata.
+    pub fn has_traffic_quota_or_expiry(&self) -> bool {
+        self.traffic_total_bytes > 0
+            || self.traffic_used_bytes > 0
+            || self
+                .expires_at
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
     }
 }
 

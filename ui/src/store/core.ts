@@ -400,6 +400,8 @@ let state: AppState = {
   },
   lastProbeSummary: null,
   subscriptions: [],
+  trafficRefreshingSubIds: {},
+  trafficRefreshingAll: false,
   preAccelRelays: [],
   relayChainLatencies: {},
   globalPreAccel: { ...DEFAULT_GLOBAL_PREACCEL_STATUS },

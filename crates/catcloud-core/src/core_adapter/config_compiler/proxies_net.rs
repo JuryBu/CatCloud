@@ -325,7 +325,7 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
                     active_node_ids.insert(id_ref);
                 }
             }
-        } else if group.mode == MultiGroupMode::ConditionalPool {
+        } else if group.mode == MultiGroupMode::ConditionalPool || group.dynamic_filter.is_some() {
             need_all_enabled = true;
             break;
         }
@@ -409,7 +409,10 @@ pub(super) fn build_sniffer_section(
             str_val("8080-8880"),
         ]),
     );
-    insert_bool(&mut http, "override-destination", true);
+    // Keep `override-destination: false` on HTTP:80/8080-8880 (aligned with top-level sniffer
+    // setting) so HTTP Host-based rules still work without rewriting raw target IPs of domestic
+    // IM proprietary `:80` tunnel connections (e.g. QQ) or breaking QUIC SNI extraction.
+    insert_bool(&mut http, "override-destination", false);
     sniff.insert(str_val("HTTP"), Value::Mapping(http));
 
     let mut tls = Mapping::new();
@@ -439,9 +442,25 @@ pub(super) fn build_sniffer_section(
     }
 
     map.insert(str_val("sniff"), Value::Mapping(sniff));
+    let mut skip_domains: Vec<&str> = vec!["Mijia Cloud", "+.push.apple.com"];
+    // Only add domestic IM domains to `skip-domain` when GeoIP is present or UDP/443 QUIC blocking
+    // is disabled, preserving pure-IP QUIC SNI extraction in no-GeoIP environments.
+    if domestic_direct_enabled && (has_geoip || !block_quic_udp_443) {
+        skip_domains.extend_from_slice(&[
+            "+.qq.com",
+            "+.nt.qq.com.cn",
+            "+.tencent.com",
+            "+.gtimg.com",
+            "+.gtimg.cn",
+            "+.qpic.cn",
+            "+.qlogo.cn",
+            "+.weixin.qq.com",
+            "+.wechat.com",
+        ]);
+    }
     map.insert(
         str_val("skip-domain"),
-        string_seq(["Mijia Cloud", "+.push.apple.com"]),
+        string_seq(skip_domains.into_iter()),
     );
     map
 }
@@ -1071,6 +1090,17 @@ pub fn build_tun_route_exclude_addresses_with_relays(
     fake_ip_ranges: &[&str],
     relay_cidrs: &[String],
 ) -> Vec<String> {
+    build_tun_route_exclude_addresses_with_extras(fake_ip_ranges, relay_cidrs, &[])
+}
+
+/// Build `tun.route-exclude-address` combining standard private/LAN CIDRs, public literal domestic
+/// relay CIDRs (`/32` / `/128`), and validated user-configured bypass CIDRs, deduplicated and
+/// strictly filtered against all active Fake-IP ranges.
+pub fn build_tun_route_exclude_addresses_with_extras(
+    fake_ip_ranges: &[&str],
+    relay_cidrs: &[String],
+    user_cidrs: &[String],
+) -> Vec<String> {
     let active_ranges: Vec<&str> = fake_ip_ranges
         .iter()
         .map(|s| s.trim())
@@ -1088,6 +1118,20 @@ pub fn build_tun_route_exclude_addresses_with_relays(
         }
         if seen.insert(trimmed.to_string()) {
             out.push(trimmed.to_string());
+        }
+    }
+    for raw_user in user_cidrs {
+        let Ok(canonical) = crate::config::normalize_tun_route_exclude_entry(raw_user) else {
+            continue;
+        };
+        if active_ranges
+            .iter()
+            .any(|range| cidrs_overlap(&canonical, range))
+        {
+            continue;
+        }
+        if seen.insert(canonical.clone()) {
+            out.push(canonical);
         }
     }
     out
@@ -1269,8 +1313,11 @@ pub(super) fn build_tun_section_with_relays(
     insert_bool(&mut map, "strict-route", tun.strict_route);
     insert_bool(&mut map, "endpoint-independent-nat", false);
     insert_u64(&mut map, "mtu", u64::from(effective_mtu));
-    let route_exclude =
-        build_tun_route_exclude_addresses_with_relays(&[&cfg.dns.fake_ip_range], relay_exclude_cidrs);
+    let route_exclude = build_tun_route_exclude_addresses_with_extras(
+        &[&cfg.dns.fake_ip_range],
+        relay_exclude_cidrs,
+        &cfg.tun.route_exclude_addresses,
+    );
     if !route_exclude.is_empty() {
         map.insert(
             str_val("route-exclude-address"),

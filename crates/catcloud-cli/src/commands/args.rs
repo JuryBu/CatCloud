@@ -27,7 +27,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: NodeCommand,
     },
-    /// Manage subscription groups (list, refresh, remove, rename, merge)
+    /// Manage subscription groups (list, refresh, refresh-traffic, update, remove, rename, merge)
     Sub {
         #[command(subcommand)]
         action: SubCommand,
@@ -117,6 +117,34 @@ pub enum SubCommand {
         /// Optional --id flag (equivalent to positional sub_id)
         #[arg(long = "id", conflicts_with = "sub_id")]
         id: Option<String>,
+        /// Refresh all enabled subscriptions (default when neither sub_id nor --id is specified)
+        #[arg(long, conflicts_with_all = ["sub_id", "id"])]
+        all: bool,
+        /// Force overwriting nodes even when the target subscription is node-locked (single subscription only)
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Sync subscription traffic quota and expiry headers only without modifying nodes or reloading the core
+    RefreshTraffic {
+        /// Optional subscription ID to sync traffic for
+        #[arg(long, conflicts_with = "all")]
+        id: Option<String>,
+        /// Sync traffic for all enabled URL subscriptions (default when --id is omitted)
+        #[arg(long)]
+        all: bool,
+    },
+    /// Update subscription settings (name, URL/source, or node-lock flag) in place without modifying nodes
+    Update {
+        sub_id: String,
+        /// New subscription display name
+        #[arg(long)]
+        name: Option<String>,
+        /// New subscription URL or source path/command
+        #[arg(long)]
+        url: Option<String>,
+        /// Lock or unlock subscription nodes (`true` prevents refresh overwrites)
+        #[arg(long)]
+        lock_nodes: Option<bool>,
     },
     /// Remove a subscription group and all its nodes
     Remove { sub_id: String },

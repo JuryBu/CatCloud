@@ -547,6 +547,9 @@ pub fn import_migration_preview(
         last_ok_at: Some(Utc::now().to_rfc3339()),
         last_error: None,
         enabled: true,
+        traffic_updated_at: None,
+        traffic_error: None,
+        nodes_locked: false,
     };
 
     let mut rebound_nodes = preview.nodes.clone();

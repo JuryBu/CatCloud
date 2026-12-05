@@ -40,7 +40,7 @@ const WATCHDOG_RECOVERY_LIMIT: usize = 2;
 
 const WATCHDOG_STORM_BURST_WINDOW: Duration = Duration::from_secs(10);
 const WATCHDOG_STORM_BURST_THRESHOLD: usize = 6;
-const WATCHDOG_STORM_WAKE_COOLDOWN: Duration = Duration::from_secs(20);
+const WATCHDOG_STORM_WAKE_COOLDOWN: Duration = Duration::from_secs(12);
 const WATCHDOG_STORM_ALERT_TTL: Duration = Duration::from_secs(45);
 const WATCHDOG_STORM_DIRECT_OUTAGE_WINDOW: Duration = Duration::from_secs(15);
 const WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD: usize = 3;
@@ -212,6 +212,18 @@ impl SessionStormTracker {
                 if self.direct_errors.len() >= WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD {
                     return None;
                 }
+                // Drop residual tail errors during the 12-second post-trigger cooldown before
+                // pushing them into the sliding window, so trailing logs from an already-handled
+                // burst cannot accumulate and false-trigger on a single log once cooldown ends.
+                if self
+                    .last_triggered_at
+                    .get(&group_name)
+                    .is_some_and(|last| {
+                        now.saturating_duration_since(*last) < WATCHDOG_STORM_WAKE_COOLDOWN
+                    })
+                {
+                    return None;
+                }
 
                 if !self.group_errors.contains_key(&group_name)
                     && self.group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
@@ -241,13 +253,6 @@ impl SessionStormTracker {
                 let burst_count = deque.len();
 
                 if burst_count < WATCHDOG_STORM_BURST_THRESHOLD {
-                    return None;
-                }
-                if self
-                    .last_triggered_at
-                    .get(&group_name)
-                    .is_some_and(|last| now.saturating_duration_since(*last) < WATCHDOG_STORM_WAKE_COOLDOWN)
-                {
                     return None;
                 }
 
@@ -2061,20 +2066,31 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 pre_verify_elapsed.saturating_add(took);
                                             pre_verify_live_probes += 1;
                                         }
-                                        if let crate::account_guard::PreSwitchVerifyOutcome::RiskDetected {
-                                            reasons,
-                                        } = verify_outcome
-                                        {
-                                            rejected_dirty_backup_ids.insert(cand_id.clone());
-                                            st.log_app_event(
-                                                "warning",
-                                                "保号守卫",
-                                                &format!(
-                                                    "自动切优切入前验净拦截脏备用「{cand_name}」（{}），继续检测下一候选",
-                                                    reasons.join("；")
-                                                ),
-                                            );
-                                            continue;
+                                        match verify_outcome {
+                                            crate::account_guard::PreSwitchVerifyOutcome::RiskDetected {
+                                                reasons,
+                                            } => {
+                                                rejected_dirty_backup_ids.insert(cand_id.clone());
+                                                st.log_app_event(
+                                                    "warning",
+                                                    "保号守卫",
+                                                    &format!(
+                                                        "自动切优切入前验净拦截脏备用「{cand_name}」（{}），继续检测下一候选",
+                                                        reasons.join("；")
+                                                    ),
+                                                );
+                                                continue;
+                                            }
+                                            crate::account_guard::PreSwitchVerifyOutcome::Inconclusive {
+                                                reason,
+                                            } => {
+                                                tracing::info!(
+                                                    "pre-switch verify inconclusive for clean-history backup '{}': {}",
+                                                    cand_name,
+                                                    reason
+                                                );
+                                            }
+                                            crate::account_guard::PreSwitchVerifyOutcome::Clean => {}
                                         }
                                     }
                                 }
@@ -3142,7 +3158,7 @@ mod tests {
             DialLogClassification::Ignore
         );
 
-        // 2. Six burst errors within 10s trigger exactly once, then throttle for 20s.
+        // 2. Six burst errors within 10s trigger exactly once, then throttle for 12s.
         let mut tracker = SessionStormTracker::new();
         let t0 = Instant::now();
         let line = "[TCP] dial 测试多选组 (match Match/) 198.18.0.1:50123 --> api.github.com:443 error: failed to create session: io: read/write on closed pipe";
@@ -3160,7 +3176,7 @@ mod tests {
         assert_eq!(alert.group_name, "测试多选组");
         assert_eq!(alert.burst_count, 6);
 
-        // Immediate follow-up burst within 20s wake cooldown is throttled.
+        // Immediate follow-up burst within 12s wake cooldown is throttled.
         for i in 0..8 {
             assert!(
                 tracker
@@ -3375,5 +3391,97 @@ mod tests {
             !node_entry_needs_high_throughput_recovery(e3),
             "fully recovered healthy node must stop high-throughput recovery probes"
         );
+    }
+
+    #[test]
+    fn session_storm_cooldown_drops_tail_packets_preventing_single_log_false_retrigger() {
+        let mut tracker = SessionStormTracker::new();
+        let t0 = Instant::now();
+        let line = "[TCP] dial 测试多选组 (match Match/) 198.18.0.1:50123 --> api.github.com:443 error: failed to create session: use of closed network connection";
+
+        // 1. Trigger first storm within t=0..2s (6 errors, alert emitted at t=2s; 12s cooldown runs until t=14s).
+        for i in 0..5 {
+            assert!(
+                tracker
+                    .observe_log("warning", line, t0 + Duration::from_millis(i * 400))
+                    .is_none()
+            );
+        }
+        let first = tracker
+            .observe_log("warning", line, t0 + Duration::from_secs(2))
+            .expect("6th log at t=2s must trigger 1st storm");
+        assert_eq!(first.burst_count, 6);
+
+        // 2. Residual tail logs arrive during t=5..8s (still inside the 12s cooldown, yet <= 10s
+        //    before t=15s). They MUST be dropped before entering the sliding window.
+        for sec in 5..=8 {
+            for sub in 0..2 {
+                assert!(
+                    tracker
+                        .observe_log(
+                            "warning",
+                            line,
+                            t0 + Duration::from_secs(sec) + Duration::from_millis(sub * 200),
+                        )
+                        .is_none(),
+                    "tail logs inside 12s cooldown must be dropped"
+                );
+            }
+        }
+
+        // 3. At t=15s (just past the 12s cooldown), a single isolated error MUST NOT re-trigger
+        //    using leftover tail packets from t=5..8s.
+        assert!(
+            tracker
+                .observe_log("warning", line, t0 + Duration::from_secs(15))
+                .is_none(),
+            "isolated single log at t=15s must NOT trigger 2nd storm via stale cooldown tail packets"
+        );
+    }
+
+    #[test]
+    fn session_storm_12s_cooldown_retriggers_promptly_on_sustained_burst() {
+        let mut tracker = SessionStormTracker::new();
+        let t0 = Instant::now();
+        let line = "[TCP] dial 测试多选组 (match Match/) 198.18.0.1:50123 --> api.github.com:443 error: failed to create session: io: read/write on closed pipe";
+
+        // 1. Trigger 1st storm at t=0.5s (12s cooldown expires at t=12.5s).
+        for i in 0..5 {
+            assert!(
+                tracker
+                    .observe_log("warning", line, t0 + Duration::from_millis(i * 100))
+                    .is_none()
+            );
+        }
+        let first = tracker
+            .observe_log("warning", line, t0 + Duration::from_millis(500))
+            .expect("initial burst must trigger 1st storm");
+        assert_eq!(first.burst_count, 6);
+
+        // 2. Errors continue through cooldown (t=2..11s) -> throttled & dropped.
+        for sec in 2..=11 {
+            assert!(
+                tracker
+                    .observe_log("warning", line, t0 + Duration::from_secs(sec))
+                    .is_none()
+            );
+        }
+
+        // 3. Sustained burst continues after cooldown (t=13..22s): first 5 fresh errors accumulate
+        //    at t=13..17s, and the 6th fresh error at t=18s (earlier than legacy 20s cooldown)
+        //    promptly triggers the 2nd storm alert.
+        for sec in 13..=17 {
+            assert!(
+                tracker
+                    .observe_log("warning", line, t0 + Duration::from_secs(sec))
+                    .is_none(),
+                "fresh errors 1..5 after cooldown must not fire prematurely"
+            );
+        }
+        let second = tracker
+            .observe_log("warning", line, t0 + Duration::from_secs(18))
+            .expect("6th fresh error after 12s cooldown must promptly trigger 2nd storm alert");
+        assert_eq!(second.group_name, "测试多选组");
+        assert_eq!(second.burst_count, 6);
     }
 }

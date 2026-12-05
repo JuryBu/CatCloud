@@ -24,6 +24,7 @@ import {
 import type { ShareBundleTransport } from "../components/ShareBundleModal";
 import { normalizeUiLanguage, useUiDict } from "../i18n";
 import { appActions, appStore, useAppSelector } from "../store/appStore";
+import { EditSubscriptionModal } from "./nodes-subs/EditSubscriptionModal";
 import {
   DeleteSubscriptionModal,
   MergeSubscriptionsModal,
@@ -62,15 +63,18 @@ const LazyShareBundleModal = lazy(() =>
 
 export interface NodesSubsPageProps {
   embeddedSubsOnly?: boolean;
+  isVisible?: boolean;
   onViewSubNodes?: (subId: string | null) => void;
 }
 
-export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
+export function NodesSubsPage({ isVisible = true, onViewSubNodes }: NodesSubsPageProps = {}) {
   const subscriptions = useAppSelector((s) => s.subscriptions);
   const nodes = useAppSelector((s) => s.nodes);
   const uiLang = useAppSelector((s) => s.config.personalization.ui_language);
   const dict = useUiDict(normalizeUiLanguage(uiLang));
   const subsBg = useAppSelector((s) => s.bgTasks.subs);
+  const trafficRefreshingAll = useAppSelector((s) => s.trafficRefreshingAll);
+  const trafficRefreshingSubIds = useAppSelector((s) => s.trafficRefreshingSubIds);
   const bgCapture = useAppSelector((s) => s.bgTasks.capture);
   const nodesTabHint = useAppSelector((s) => s.nodesTabHint);
 
@@ -94,6 +98,8 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
     count: number;
     sourceName: string;
     subId: string | null;
+    reusedExisting?: boolean;
+    prevCount?: number;
   } | null>(null);
   const [copyingAiOnboarding, setCopyingAiOnboarding] = useState(false);
   const [copiedAiOnboarding, setCopiedAiOnboarding] = useState(false);
@@ -120,9 +126,9 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
     defaultTab: "nodes",
   });
 
-  const [renamingSubId, setRenamingSubId] = useState<string | null>(null);
-  const [renamingSubName, setRenamingSubName] = useState<string>("");
-  const [renamingBusy, setRenamingBusy] = useState<boolean>(false);
+  const [editingSub, setEditingSub] = useState<SubscriptionRecord | null>(null);
+  const [editingBusy, setEditingBusy] = useState<boolean>(false);
+  const [editingError, setEditingError] = useState<string | null>(null);
 
   const [mergeModalOpen, setMergeModalOpen] = useState<boolean>(false);
   const [mergeSourceSubId, setMergeSourceSubId] = useState<string>("");
@@ -218,6 +224,21 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
 
   const closeProcessAttach = useCallback(() => setProcessAttachOpen(false), []);
 
+  // Trigger silent traffic-only refresh when Subscriptions tab becomes visible (including keep-alive CSS hidden -> visible)
+  const prevVisibleRef = useRef<boolean>(false);
+  useEffect(() => {
+    const wasVisible = prevVisibleRef.current;
+    prevVisibleRef.current = isVisible;
+    if (isVisible && !wasVisible) {
+      void appActions.runRefreshAllSubscriptionTraffic({
+        onlyWithQuota: true,
+        force: false,
+        minAgeSec: 300,
+        silent: true,
+      });
+    }
+  }, [isVisible]);
+
   useEffect(() => {
     return () => {
       if (aiGuideTimerRef.current !== null) {
@@ -296,6 +317,10 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
     sub: SubscriptionRecord,
     simulateFault = false
   ) => {
+    if (sub.nodes_locked) {
+      appActions.showToast(dict.nodes.nodesLockedHint, "info");
+      return;
+    }
     if (refreshingIdSet.has(sub.id) || refreshingAll) return;
     await appActions.runRefreshSingleSubscription(sub.id, { simulateFault });
   };
@@ -303,6 +328,19 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
   const refreshAllSubscriptions = async () => {
     if (subscriptions.length === 0 || refreshingAll) return;
     await appActions.runRefreshAllSubscriptions();
+  };
+
+  const refreshAllSubscriptionTraffic = async () => {
+    if (subscriptions.length === 0 || trafficRefreshingAll) return;
+    await appActions.runRefreshAllSubscriptionTraffic({
+      onlyWithQuota: false,
+      force: true,
+    });
+  };
+
+  const refreshSingleSubscriptionTraffic = async (sub: SubscriptionRecord) => {
+    if (trafficRefreshingAll || trafficRefreshingSubIds[sub.id]) return;
+    await appActions.runRefreshSingleSubscriptionTraffic(sub.id);
   };
 
   const submitSubscriptionSource = async (
@@ -361,6 +399,15 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
           s.kind === kind &&
           normalizeSubSourceForCompare(kind, getSubSource(s)) === normalizedTargetSource
       ) ?? null;
+
+    if (existingSub && existingSub.nodes_locked) {
+      appActions.showToast(
+        `订阅「${existingSub.name}」已锁定节点，已阻止重复导入覆盖；如需同步流量请点击卡片「${dict.nodes.refreshTrafficBtn}」，或点编辑解锁后再更新节点`,
+        "warn",
+        5500
+      );
+      return;
+    }
 
     const name =
       effectiveNameInput ||
@@ -450,10 +497,15 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
               setShowLocalFileForm(false);
             }
             if (importedNodeCount > 0) {
+              const prevCount = existingSub
+                ? nodes.filter((n) => n.sub_id === existingSub.id).length
+                : undefined;
               setImportSuccessBanner({
                 count: importedNodeCount,
                 sourceName: name,
                 subId: saved.id,
+                reusedExisting: Boolean(existingSub),
+                prevCount,
               });
             }
           }
@@ -547,9 +599,9 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
     const removedCount = nodes.filter((n) => n.sub_id === sub.id).length;
     try {
       await appActions.deleteSubscription(sub.id);
-      if (renamingSubId === sub.id) {
-        setRenamingSubId(null);
-        setRenamingSubName("");
+      if (editingSub?.id === sub.id) {
+        setEditingSub(null);
+        setEditingError(null);
       }
       if (importSuccessBanner?.subId === sub.id) {
         setImportSuccessBanner(null);
@@ -649,40 +701,34 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
     return true;
   };
 
-  const handleStartRenameSub = (sub: SubscriptionRecord) => {
-    setRenamingSubId(sub.id);
-    setRenamingSubName(sub.name);
-  };
+  const handleOpenEditSub = useCallback((sub: SubscriptionRecord) => {
+    setEditingSub(sub);
+    setEditingError(null);
+  }, []);
 
-  const handleCancelRenameSub = () => {
-    if (renamingBusy) return;
-    setRenamingSubId(null);
-    setRenamingSubName("");
-  };
+  const handleCloseEditSub = useCallback(() => {
+    if (editingBusy) return;
+    setEditingSub(null);
+    setEditingError(null);
+  }, [editingBusy]);
 
-  const handleSubmitRenameSub = async (sub: SubscriptionRecord) => {
-    if (renamingBusy) return;
-    const trimmed = renamingSubName.trim();
-    if (!trimmed) {
-      appActions.showToast("分组名称不能为空", "warn");
-      return;
-    }
-    if (trimmed === sub.name) {
-      setRenamingSubId(null);
-      setRenamingSubName("");
-      return;
-    }
-    setRenamingBusy(true);
+  const handleSaveEditSub = async (patch: {
+    name: string;
+    url_or_cmd?: string;
+    nodes_locked: boolean;
+  }) => {
+    if (!editingSub || editingBusy) return;
+    setEditingBusy(true);
+    setEditingError(null);
     try {
-      await catcloudApi.renameSubscription(sub.id, trimmed);
-      await appActions.refreshAllData();
-      setRenamingSubId(null);
-      setRenamingSubName("");
-      appActions.showToast(`分组已改名为「${trimmed}」`, "ok");
+      await appActions.runUpdateSubscriptionSettings(editingSub.id, patch);
+      setEditingSub(null);
+      setEditingError(null);
     } catch (err) {
-      appActions.showToast(`修改分组名称失败：${formatErrorMessage(err)}`, "warn");
+      const msg = formatErrorMessage(err);
+      setEditingError(msg);
     } finally {
-      setRenamingBusy(false);
+      setEditingBusy(false);
     }
   };
 
@@ -977,11 +1023,30 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
           <div className="flex min-w-0 flex-1 items-center gap-2.5 text-xs">
             <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--green)]" />
             <div className="min-w-0 leading-relaxed text-[var(--text)]">
-              已成功导入{" "}
-              <strong className="cc-mono font-semibold text-[var(--green)]">
-                {importSuccessBanner.count}
-              </strong>{" "}
-              个节点（{importSuccessBanner.sourceName}）并自动归入路线组！接下来建议：
+              {importSuccessBanner.reusedExisting ? (
+                <>
+                  已刷新已有订阅（{importSuccessBanner.sourceName}），当前共{" "}
+                  <strong className="cc-mono font-semibold text-[var(--green)]">
+                    {importSuccessBanner.count}
+                  </strong>{" "}
+                  个节点
+                  {typeof importSuccessBanner.prevCount === "number" &&
+                  importSuccessBanner.prevCount === importSuccessBanner.count
+                    ? "（节点数无变动，已同步最新流量与配置）"
+                    : typeof importSuccessBanner.prevCount === "number"
+                      ? `（原 ${importSuccessBanner.prevCount} → 现 ${importSuccessBanner.count} 个）`
+                      : ""}
+                  ！接下来建议：
+                </>
+              ) : (
+                <>
+                  已成功导入{" "}
+                  <strong className="cc-mono font-semibold text-[var(--green)]">
+                    {importSuccessBanner.count}
+                  </strong>{" "}
+                  个节点（{importSuccessBanner.sourceName}）并自动归入路线组！接下来建议：
+                </>
+              )}
             </div>
           </div>
 
@@ -1453,21 +1518,19 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
         inTauri={inTauri}
         refreshingAll={refreshingAll}
         refreshingIdSet={refreshingIdSet}
-        renamingSubId={renamingSubId}
-        renamingSubName={renamingSubName}
-        renamingBusy={renamingBusy}
+        trafficRefreshingAll={trafficRefreshingAll}
+        trafficRefreshingSubIds={trafficRefreshingSubIds}
         dict={dict}
         onOpenShareImport={openShareImport}
         onOpenShareExport={openShareExport}
         onOpenMergeModal={openMergeModal}
-        onRefreshAll={() => void refreshAllSubscriptions()}
-        onRefreshSingle={(sub, simulateFault) =>
+        onRefreshAllTraffic={() => void refreshAllSubscriptionTraffic()}
+        onRefreshAllNodes={() => void refreshAllSubscriptions()}
+        onRefreshSingleTraffic={(sub) => void refreshSingleSubscriptionTraffic(sub)}
+        onRefreshSingleNodes={(sub, simulateFault) =>
           void refreshSingleSubscription(sub, simulateFault)
         }
-        onStartRename={handleStartRenameSub}
-        onChangeRenamingName={setRenamingSubName}
-        onSubmitRename={(sub) => void handleSubmitRenameSub(sub)}
-        onCancelRename={handleCancelRenameSub}
+        onEditSub={handleOpenEditSub}
         onRequestDelete={setPendingDeleteSub}
         onViewSubNodes={onViewSubNodes}
       />
@@ -1537,6 +1600,15 @@ export function NodesSubsPage({ onViewSubNodes }: NodesSubsPageProps = {}) {
         onChangeTrafficPolicy={setMergeTrafficPolicy}
         onClose={closeMergeModal}
         onConfirm={handleConfirmMergeSubs}
+      />
+
+      <EditSubscriptionModal
+        open={editingSub !== null}
+        subscription={editingSub}
+        busy={editingBusy}
+        error={editingError}
+        onClose={handleCloseEditSub}
+        onSave={handleSaveEditSub}
       />
 
       <DeleteSubscriptionModal

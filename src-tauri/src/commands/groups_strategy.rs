@@ -21,6 +21,7 @@ use crate::commands::state::CoreRuntimeInfoDto;
 use crate::commands::state::EVENT_STRATEGY_SWITCH;
 use crate::commands::state::SwitchResultDto;
 use crate::commands::strategy_rank::google_purity_tier;
+use crate::commands::strategy_rank::group_uses_all_enabled_nodes_when_members_empty;
 use crate::commands::strategy_rank::is_explicitly_google_or_gemini_restricted;
 use crate::commands::strategy_rank::is_softly_google_or_gemini_restricted;
 use crate::commands::strategy_rank::is_valid_group_member;
@@ -203,6 +204,15 @@ pub async fn switch_next_best_internal(
         (group, nodes, snaps)
     };
 
+    if group.member_node_ids.is_empty()
+        && !group_uses_all_enabled_nodes_when_members_empty(&group)
+    {
+        return Err(format!(
+            "分组「{}」暂无成员节点，请先在「智能多选组」中添加节点后再切换",
+            group.name
+        ));
+    }
+
     let prev_id = group.active_node_id.clone();
     let prev_node_name = prev_id
         .as_deref()
@@ -283,7 +293,11 @@ pub async fn switch_next_best_internal(
             .collect()
     } else {
         let base_pool: Vec<&ProxyNode> = if group.member_node_ids.is_empty() {
-            nodes.iter().filter(|n| n.enabled).collect()
+            if group_uses_all_enabled_nodes_when_members_empty(&group) {
+                nodes.iter().filter(|n| n.enabled).collect()
+            } else {
+                Vec::new()
+            }
         } else {
             nodes
                 .iter()
@@ -650,7 +664,7 @@ async fn select_group_node_core(
 
     let mut members_changed = false;
     let is_dynamic_unpinned_pool = group.member_node_ids.is_empty()
-        && (group.mode == MultiGroupMode::ConditionalPool || group.dynamic_filter.is_some());
+        && group_uses_all_enabled_nodes_when_members_empty(&group);
     if !is_dynamic_unpinned_pool && !group.member_node_ids.iter().any(|id| id == &target_node.id) {
         group.member_node_ids.push(target_node.id.clone());
         members_changed = true;
@@ -1025,7 +1039,7 @@ fn mark_account_guard_status_switched_clean(
     for t in &mut guard_status.targets {
         let is_match = match switched_group_id {
             Some(gid) => t.group_id.as_deref() == Some(gid),
-            None => t.target_kind == "single_node",
+            None => t.target_kind == "single" || t.target_kind == "single_node",
         };
         if is_match {
             matched = true;

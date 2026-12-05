@@ -5,7 +5,9 @@ use crate::models::{
     ProxyNode, SubscriptionKind, SubscriptionRecord, SwitchMode, TriggerRule,
     pick_smart_default_node_id,
 };
-use crate::subscription::parser::{detect_region_code, node_dedup_fingerprint};
+use crate::subscription::parser::{
+    contains_ascii_token, detect_region_code, node_dedup_fingerprint,
+};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Current SQLite schema version tracked via `PRAGMA user_version`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 /// Strategy used by `Storage::update_subscription_nodes_with_mode` when updating an existing
 /// subscription group with newly fetched, captured, or imported nodes.
@@ -353,6 +355,39 @@ impl Storage {
                 )?;
                 ensure_column_exists(tx, "nodes", "entry_is_cn", "INTEGER")?;
             }
+            if current < 9 {
+                tx.execute_batch(
+                    "
+                    CREATE TABLE IF NOT EXISTS subscriptions (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        name TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        url_or_cmd TEXT NOT NULL,
+                        refresh_interval_sec INTEGER NOT NULL DEFAULT 3600,
+                        traffic_used INTEGER NOT NULL DEFAULT 0,
+                        traffic_total INTEGER NOT NULL DEFAULT 0,
+                        expires_at TEXT,
+                        etag TEXT,
+                        last_ok_at TEXT,
+                        last_error TEXT,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        traffic_updated_at TEXT,
+                        traffic_error TEXT,
+                        nodes_locked INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                    );
+                    ",
+                )?;
+                ensure_column_exists(tx, "subscriptions", "traffic_updated_at", "TEXT")?;
+                ensure_column_exists(tx, "subscriptions", "traffic_error", "TEXT")?;
+                ensure_column_exists(
+                    tx,
+                    "subscriptions",
+                    "nodes_locked",
+                    "INTEGER NOT NULL DEFAULT 0",
+                )?;
+            }
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION as i64)?;
             Ok(())
         })
@@ -371,8 +406,9 @@ impl Storage {
             INSERT INTO subscriptions (
                 id, name, kind, url_or_cmd, refresh_interval_sec,
                 traffic_used, traffic_total, expires_at, etag,
-                last_ok_at, last_error, enabled, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                last_ok_at, last_error, enabled,
+                traffic_updated_at, traffic_error, nodes_locked, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 kind = excluded.kind,
@@ -385,6 +421,9 @@ impl Storage {
                 last_ok_at = excluded.last_ok_at,
                 last_error = excluded.last_error,
                 enabled = excluded.enabled,
+                traffic_updated_at = excluded.traffic_updated_at,
+                traffic_error = excluded.traffic_error,
+                nodes_locked = excluded.nodes_locked,
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
             ",
             params![
@@ -400,6 +439,9 @@ impl Storage {
                 sub.last_ok_at,
                 sub.last_error,
                 bool_to_int(sub.enabled),
+                sub.traffic_updated_at,
+                sub.traffic_error,
+                bool_to_int(sub.nodes_locked),
             ],
         )?;
         Ok(())
@@ -410,7 +452,8 @@ impl Storage {
             "
             SELECT id, name, kind, url_or_cmd, refresh_interval_sec,
                    traffic_used, traffic_total, expires_at, etag,
-                   last_ok_at, last_error, enabled
+                   last_ok_at, last_error, enabled,
+                   traffic_updated_at, traffic_error, nodes_locked
             FROM subscriptions
             WHERE id = ?1
             ",
@@ -425,7 +468,8 @@ impl Storage {
             "
             SELECT id, name, kind, url_or_cmd, refresh_interval_sec,
                    traffic_used, traffic_total, expires_at, etag,
-                   last_ok_at, last_error, enabled
+                   last_ok_at, last_error, enabled,
+                   traffic_updated_at, traffic_error, nodes_locked
             FROM subscriptions
             ORDER BY name ASC, id ASC
             ",
@@ -516,8 +560,22 @@ impl Storage {
 
         let tx = self.conn.unchecked_transaction()?;
 
-        if !subscription_exists_in_tx(&tx, sub_id)? {
-            return Err(CatError::NotFound(format!("未找到目标订阅：{sub_id}")));
+        let locked: Option<i64> = tx
+            .query_row(
+                "SELECT nodes_locked FROM subscriptions WHERE id = ?1",
+                params![sub_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match locked {
+            None => return Err(CatError::NotFound(format!("未找到目标订阅：{sub_id}"))),
+            Some(v) if v != 0 => {
+                return Err(CatError::Validation(
+                    "目标订阅已锁定节点，已阻止覆盖或合并写入节点，请先在编辑订阅中取消锁定后再操作"
+                        .into(),
+                ));
+            }
+            Some(_) => {}
         }
 
         let existing_nodes = load_nodes_for_subscription_in_tx(&tx, sub_id)?;
@@ -880,26 +938,52 @@ impl Storage {
 
         let tx = self.conn.unchecked_transaction()?;
 
-        // Step 1: Verify both subscriptions exist and snapshot their traffic/expiry metadata
+        // Step 1: Verify both subscriptions exist and snapshot their traffic/expiry/lock metadata
         // before deleting the source subscription.
-        let load_meta = |id: &str| -> CatResult<Option<(u64, u64, Option<String>)>> {
+        #[allow(clippy::type_complexity)]
+        let load_meta = |id: &str| -> CatResult<
+            Option<(u64, u64, Option<String>, Option<String>, Option<String>, bool)>,
+        > {
             tx.query_row(
-                "SELECT traffic_used, traffic_total, expires_at FROM subscriptions WHERE id = ?1",
+                "SELECT traffic_used, traffic_total, expires_at, traffic_updated_at, traffic_error, nodes_locked
+                 FROM subscriptions WHERE id = ?1",
                 params![id],
                 |r| {
                     let used: i64 = r.get(0)?;
                     let total: i64 = r.get(1)?;
                     let exp: Option<String> = r.get(2)?;
-                    Ok((used.max(0) as u64, total.max(0) as u64, exp))
+                    let updated_at: Option<String> = r.get(3)?;
+                    let err: Option<String> = r.get(4)?;
+                    let locked: i64 = r.get(5)?;
+                    Ok((
+                        used.max(0) as u64,
+                        total.max(0) as u64,
+                        exp,
+                        updated_at,
+                        err,
+                        locked != 0,
+                    ))
                 },
             )
             .optional()
             .map_err(Into::into)
         };
-        let (src_used, src_total, src_expires) = load_meta(src_id)?
-            .ok_or_else(|| CatError::NotFound(format!("未找到源订阅：{src_id}")))?;
-        let (tgt_used, tgt_total, tgt_expires) = load_meta(tgt_id)?
-            .ok_or_else(|| CatError::NotFound(format!("未找到目标订阅：{tgt_id}")))?;
+        let (src_used, src_total, src_expires, src_traffic_updated_at, src_traffic_error, src_locked) =
+            load_meta(src_id)?
+                .ok_or_else(|| CatError::NotFound(format!("未找到源订阅：{src_id}")))?;
+        let (tgt_used, tgt_total, tgt_expires, tgt_traffic_updated_at, _tgt_traffic_error, tgt_locked) =
+            load_meta(tgt_id)?
+                .ok_or_else(|| CatError::NotFound(format!("未找到目标订阅：{tgt_id}")))?;
+        if src_locked {
+            return Err(CatError::Validation(
+                "源订阅已锁定节点，无法合并或移除，请先在编辑订阅中取消锁定后再合并".into(),
+            ));
+        }
+        if tgt_locked {
+            return Err(CatError::Validation(
+                "目标订阅已锁定节点，无法合并写入节点，请先在编辑订阅中取消锁定后再合并".into(),
+            ));
+        }
 
         // Step 2: Load nodes and compute physical fingerprints for deduplication.
         let target_nodes = load_nodes_for_subscription_in_tx(&tx, tgt_id)?;
@@ -994,26 +1078,49 @@ impl Storage {
                     SET traffic_used = ?2,
                         traffic_total = ?3,
                         expires_at = ?4,
+                        traffic_updated_at = ?5,
+                        traffic_error = ?6,
                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
                     WHERE id = ?1
                     ",
-                    params![tgt_id, src_used as i64, src_total as i64, src_expires],
+                    params![
+                        tgt_id,
+                        src_used as i64,
+                        src_total as i64,
+                        src_expires,
+                        src_traffic_updated_at,
+                        src_traffic_error,
+                    ],
                 )?;
             }
             MergeTrafficPolicy::SumTraffic => {
                 let merged_used = tgt_used.saturating_add(src_used);
                 let merged_total = tgt_total.saturating_add(src_total);
                 let merged_expires = pick_earlier_expiry(tgt_expires.as_deref(), src_expires.as_deref());
+                let merged_updated_at = match (tgt_traffic_updated_at.as_deref(), src_traffic_updated_at.as_deref()) {
+                    (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
                 tx.execute(
                     "
                     UPDATE subscriptions
                     SET traffic_used = ?2,
                         traffic_total = ?3,
                         expires_at = ?4,
+                        traffic_updated_at = ?5,
+                        traffic_error = NULL,
                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
                     WHERE id = ?1
                     ",
-                    params![tgt_id, merged_used as i64, merged_total as i64, merged_expires],
+                    params![
+                        tgt_id,
+                        merged_used as i64,
+                        merged_total as i64,
+                        merged_expires,
+                        merged_updated_at,
+                    ],
                 )?;
             }
             MergeTrafficPolicy::Clear => {
@@ -1023,6 +1130,8 @@ impl Storage {
                     SET traffic_used = 0,
                         traffic_total = 0,
                         expires_at = NULL,
+                        traffic_updated_at = NULL,
+                        traffic_error = NULL,
                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
                     WHERE id = ?1
                     ",
@@ -1086,6 +1195,206 @@ impl Storage {
             ],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Extended refresh-status update supporting explicit `expires_at` clearing (`Some(None)`),
+    /// conditional `traffic_updated_at` recording, and clearing `traffic_error` when fresh
+    /// `Subscription-Userinfo` headers were obtained during a full node refresh.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_subscription_refresh_status_with_traffic(
+        &self,
+        id: &str,
+        last_ok_at: Option<&str>,
+        etag: Option<&str>,
+        last_error: Option<&str>,
+        traffic_used_bytes: Option<u64>,
+        traffic_total_bytes: Option<u64>,
+        expires_at: Option<Option<&str>>,
+        traffic_updated_at: Option<&str>,
+        clear_traffic_error: bool,
+    ) -> CatResult<bool> {
+        let (update_expires, expires_val) = match expires_at {
+            Some(v) => (1i64, v),
+            None => (0i64, None),
+        };
+        let changed = self.conn.execute(
+            "
+            UPDATE subscriptions
+            SET last_ok_at = COALESCE(?2, last_ok_at),
+                etag = COALESCE(?3, etag),
+                last_error = ?4,
+                traffic_used = COALESCE(?5, traffic_used),
+                traffic_total = COALESCE(?6, traffic_total),
+                expires_at = CASE WHEN ?7 = 1 THEN ?8 ELSE expires_at END,
+                traffic_updated_at = COALESCE(?9, traffic_updated_at),
+                traffic_error = CASE WHEN ?10 = 1 THEN NULL ELSE traffic_error END,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE id = ?1
+            ",
+            params![
+                id,
+                last_ok_at,
+                etag,
+                last_error,
+                traffic_used_bytes.map(|v| v as i64),
+                traffic_total_bytes.map(|v| v as i64),
+                update_expires,
+                expires_val,
+                traffic_updated_at,
+                bool_to_int(clear_traffic_error),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Update ONLY traffic statistics and traffic sync status for a subscription without touching
+    /// any proxy nodes, `last_ok_at`, `last_error`, or `etag`.
+    ///
+    /// When `expected_url` is `Some(url)`, guards the update with `AND url_or_cmd = ?` so an
+    /// in-flight probe from an old URL cannot overwrite metadata after the user replaced the URL.
+    /// `expires_at = None` preserves the current expiry, `Some(None)` clears it to `NULL`, and
+    /// `Some(Some(val))` replaces it with `val`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_subscription_traffic_only(
+        &self,
+        id: &str,
+        expected_url: Option<&str>,
+        traffic_used_bytes: Option<u64>,
+        traffic_total_bytes: Option<u64>,
+        expires_at: Option<Option<&str>>,
+        traffic_updated_at: Option<&str>,
+        traffic_error: Option<&str>,
+    ) -> CatResult<bool> {
+        let (update_expires, expires_val) = match expires_at {
+            Some(v) => (1i64, v),
+            None => (0i64, None),
+        };
+        let changed = match expected_url {
+            Some(url) => self.conn.execute(
+                "
+                UPDATE subscriptions
+                SET traffic_used = COALESCE(?3, traffic_used),
+                    traffic_total = COALESCE(?4, traffic_total),
+                    expires_at = CASE WHEN ?5 = 1 THEN ?6 ELSE expires_at END,
+                    traffic_updated_at = COALESCE(?7, traffic_updated_at),
+                    traffic_error = ?8,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE id = ?1 AND url_or_cmd = ?2
+                ",
+                params![
+                    id,
+                    url,
+                    traffic_used_bytes.map(|v| v as i64),
+                    traffic_total_bytes.map(|v| v as i64),
+                    update_expires,
+                    expires_val,
+                    traffic_updated_at,
+                    traffic_error,
+                ],
+            )?,
+            None => self.conn.execute(
+                "
+                UPDATE subscriptions
+                SET traffic_used = COALESCE(?2, traffic_used),
+                    traffic_total = COALESCE(?3, traffic_total),
+                    expires_at = CASE WHEN ?4 = 1 THEN ?5 ELSE expires_at END,
+                    traffic_updated_at = COALESCE(?6, traffic_updated_at),
+                    traffic_error = ?7,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE id = ?1
+                ",
+                params![
+                    id,
+                    traffic_used_bytes.map(|v| v as i64),
+                    traffic_total_bytes.map(|v| v as i64),
+                    update_expires,
+                    expires_val,
+                    traffic_updated_at,
+                    traffic_error,
+                ],
+            )?,
+        };
+        Ok(changed > 0)
+    }
+
+    /// Update editable settings of an existing subscription (`name`, `url_or_cmd`, `nodes_locked`)
+    /// in place without touching its nodes, probe results, or multi-group memberships.
+    ///
+    /// When `url_or_cmd` changes, automatically clears stale `etag`, `last_error`, and
+    /// `traffic_error`, returning `(updated_record, url_changed)`.
+    pub fn update_subscription_settings(
+        &self,
+        sub_id: &str,
+        name: Option<&str>,
+        url_or_cmd: Option<&str>,
+        nodes_locked: Option<bool>,
+    ) -> CatResult<(SubscriptionRecord, bool)> {
+        let id = sub_id.trim();
+        if id.is_empty() {
+            return Err(CatError::Validation("订阅 ID 不能为空".into()));
+        }
+        let existing = self
+            .get_subscription(id)?
+            .ok_or_else(|| CatError::NotFound(format!("未找到订阅：{id}")))?;
+
+        let next_name = match name {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(CatError::Validation("订阅名称不能为空".into()));
+                }
+                trimmed.to_string()
+            }
+            None => existing.name.clone(),
+        };
+
+        let next_url = match url_or_cmd {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(CatError::Validation("订阅链接或来源路径不能为空".into()));
+                }
+                trimmed.to_string()
+            }
+            None => existing.url_or_cmd.clone(),
+        };
+
+        let url_changed = next_url != existing.url_or_cmd;
+        let next_locked = nodes_locked.unwrap_or(existing.nodes_locked);
+
+        if url_changed {
+            self.conn.execute(
+                "
+                UPDATE subscriptions
+                SET name = ?2,
+                    url_or_cmd = ?3,
+                    nodes_locked = ?4,
+                    etag = NULL,
+                    last_error = NULL,
+                    traffic_updated_at = NULL,
+                    traffic_error = NULL,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE id = ?1
+                ",
+                params![id, next_name, next_url, bool_to_int(next_locked)],
+            )?;
+        } else {
+            self.conn.execute(
+                "
+                UPDATE subscriptions
+                SET name = ?2,
+                    nodes_locked = ?3,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE id = ?1
+                ",
+                params![id, next_name, bool_to_int(next_locked)],
+            )?;
+        }
+
+        let updated = self
+            .get_subscription(id)?
+            .ok_or_else(|| CatError::NotFound(format!("未找到订阅：{id}")))?;
+        Ok((updated, url_changed))
     }
 
     // -------------------------------------------------------------------------
@@ -1382,13 +1691,16 @@ impl Storage {
     }
 
     /// Repair legacy node rows that were previously stored as `CN` solely because their display
-    /// name carried the `🇨🇳` flag emoji ahead of an explicit subregion/country name
-    /// (e.g. `🇨🇳 台湾 01`, `🇨🇳 香港 02`, `🇨🇳 澳门 01`).
+    /// Repair legacy misclassified region codes in place on startup:
+    /// 1. `region_code = 'CN'` nodes whose name carried `🇨🇳` ahead of an explicit subregion/country
+    ///    (e.g. `🇨🇳 台湾 01`, `🇨🇳 香港 02`, `🇨🇳 澳门 01`).
+    /// 2. `region_code IN ('UK', 'GB')` traffic-notice nodes whose name only carried a capacity unit
+    ///    `GB` token (e.g. `剩余流量：120 GB`, `套餐：100GB/月`), while strictly preserving manually
+    ///    tagged `UK` nodes without a `GB` token and true UK nodes (`🇬🇧`, `GB-01`, `[GB]`, `UK`).
     ///
-    /// Fast no-op (`0` writes) when no rows are stored with `region_code = 'CN'` or all such rows
-    /// legitimately remain `CN`.
+    /// Fast no-op (`0` writes) when no rows need correction.
     pub fn repair_misclassified_cn_region_codes(&self) -> CatResult<usize> {
-        let candidates: Vec<(String, String)> = {
+        let cn_candidates: Vec<(String, String)> = {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT id, name FROM nodes WHERE UPPER(region_code) = 'CN'",
             )?;
@@ -1399,14 +1711,29 @@ impl Storage {
             }
             list
         };
-        if candidates.is_empty() {
-            return Ok(0);
-        }
+        let uk_candidates: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, name FROM nodes WHERE UPPER(region_code) IN ('UK', 'GB')",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row?);
+            }
+            list
+        };
 
         let mut updates: Vec<(String, String)> = Vec::new();
-        for (id, name) in candidates {
+        for (id, name) in cn_candidates {
             let inferred = detect_region_code(&name);
             if inferred != "CN" && inferred != "UNK" {
+                updates.push((id, inferred));
+            }
+        }
+        for (id, name) in uk_candidates {
+            let upper = name.to_ascii_uppercase();
+            let inferred = detect_region_code(&name);
+            if contains_ascii_token(&upper, "GB") && inferred != "UK" && inferred != "GB" {
                 updates.push((id, inferred));
             }
         }
@@ -2015,7 +2342,10 @@ impl Storage {
             .or_else(|| member_node_ids.first().cloned());
 
         if !groups.is_empty() {
-            if groups.iter().any(|g| g.dynamic_filter.is_some()) {
+            if groups
+                .iter()
+                .any(|g| g.mode == MultiGroupMode::ConditionalPool || g.dynamic_filter.is_some())
+            {
                 return Ok(None);
             }
             let has_usable_static_member = groups.iter().any(|g| {
@@ -2028,7 +2358,8 @@ impl Storage {
             }
 
             let is_clean_static_empty = |g: &MultiGroup| {
-                g.dynamic_filter.is_none()
+                g.mode != MultiGroupMode::ConditionalPool
+                    && g.dynamic_filter.is_none()
                     && !g.independent_routing
                     && g.match_rules.iter().all(|r| r.trim().is_empty())
             };
@@ -2304,6 +2635,9 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     last_ok_at TEXT,
     last_error TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
+    traffic_updated_at TEXT,
+    traffic_error TEXT,
+    nodes_locked INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
@@ -3040,6 +3374,9 @@ fn row_to_subscription(row: &Row<'_>) -> rusqlite::Result<SubscriptionRecord> {
     let used: i64 = row.get(5)?;
     let total: i64 = row.get(6)?;
     let enabled: i64 = row.get(11)?;
+    let traffic_updated_at: Option<String> = row.get(12)?;
+    let traffic_error: Option<String> = row.get(13)?;
+    let nodes_locked: i64 = row.get(14)?;
     Ok(SubscriptionRecord {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -3053,6 +3390,9 @@ fn row_to_subscription(row: &Row<'_>) -> rusqlite::Result<SubscriptionRecord> {
         last_ok_at: row.get(9)?,
         last_error: row.get(10)?,
         enabled: enabled != 0,
+        traffic_updated_at,
+        traffic_error,
+        nodes_locked: nodes_locked != 0,
     })
 }
 
@@ -3271,17 +3611,6 @@ fn row_to_preaccel_relay(row: &Row<'_>) -> rusqlite::Result<PreAccelRelay> {
 
 fn bool_to_int(v: bool) -> i64 {
     if v { 1 } else { 0 }
-}
-
-fn subscription_exists_in_tx(tx: &Transaction<'_>, sub_id: &str) -> CatResult<bool> {
-    let exists: Option<i64> = tx
-        .query_row(
-            "SELECT 1 FROM subscriptions WHERE id = ?1",
-            params![sub_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(exists.is_some())
 }
 
 fn load_nodes_for_subscription_in_tx(
@@ -3582,6 +3911,7 @@ mod tests {
             last_ok_at: Some("2026-11-22T00:00:00Z".to_string()),
             last_error: None,
             enabled: true,
+            ..Default::default()
         }
     }
 
@@ -6353,6 +6683,7 @@ mod tests {
                 last_ok_at: None,
                 last_error: None,
                 enabled: true,
+                ..Default::default()
             }
         };
 
@@ -6827,5 +7158,222 @@ mod tests {
 
         // Second run must be a 0-write idempotent no-op.
         assert_eq!(storage.repair_misclassified_cn_region_codes().unwrap(), 0);
+    }
+
+    #[test]
+    fn repair_misclassified_uk_gb_capacity_nodes_preserves_true_uk_and_manual_tags() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_subscription(&SubscriptionRecord {
+                id: "sub-gb-fix".into(),
+                name: "GB Fix Test".into(),
+                kind: SubscriptionKind::Url,
+                url_or_cmd: "https://example.invalid/gb".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let make_node = |id: &str, name: &str, region: &str| ProxyNode {
+            id: id.into(),
+            sub_id: "sub-gb-fix".into(),
+            name: name.into(),
+            protocol: "trojan".into(),
+            server: format!("{id}.example.invalid"),
+            port: 443,
+            raw_config: serde_json::json!({ "type": "trojan" }),
+            region_code: region.into(),
+            multiplier: 1.0,
+            enabled: true,
+            ..Default::default()
+        };
+
+        for node in [
+            make_node("n-cap-1", "剩余流量：120 GB", "UK"),
+            make_node("n-cap-2", "套餐：100GB/月", "UK"),
+            make_node("n-cap-3", "官网剩余 45.2 GB", "GB"),
+            make_node("n-manual", "Custom-VIP-01", "UK"),
+            make_node("n-gb-real", "GB-01 专线", "UK"),
+            make_node("n-gb-flag", "🇬🇧 伦敦 01", "UK"),
+            make_node("n-gb-bracket", "[GB] 住宅 02", "UK"),
+        ] {
+            storage.upsert_node(&node).unwrap();
+        }
+
+        let fixed = storage.repair_misclassified_cn_region_codes().unwrap();
+        assert_eq!(fixed, 3);
+        assert_eq!(storage.get_node("n-cap-1").unwrap().unwrap().region_code, "UNK");
+        assert_eq!(storage.get_node("n-cap-2").unwrap().unwrap().region_code, "UNK");
+        assert_eq!(storage.get_node("n-cap-3").unwrap().unwrap().region_code, "UNK");
+        assert_eq!(storage.get_node("n-manual").unwrap().unwrap().region_code, "UK");
+        assert_eq!(storage.get_node("n-gb-real").unwrap().unwrap().region_code, "UK");
+        assert_eq!(storage.get_node("n-gb-flag").unwrap().unwrap().region_code, "UK");
+        assert_eq!(storage.get_node("n-gb-bracket").unwrap().unwrap().region_code, "UK");
+        assert_eq!(storage.repair_misclassified_cn_region_codes().unwrap(), 0);
+    }
+
+    #[test]
+    fn subscription_v9_traffic_only_expected_url_guard_and_settings_lock() {
+        let storage = Storage::open_in_memory().unwrap();
+        assert_eq!(storage.schema_version().unwrap(), 9);
+
+        let sub = SubscriptionRecord {
+            id: "sub-t1".into(),
+            name: "Alpha".into(),
+            kind: SubscriptionKind::Url,
+            url_or_cmd: "https://old.example.invalid/sub".into(),
+            traffic_used_bytes: 500,
+            traffic_total_bytes: 1000,
+            expires_at: Some("2027-01-01T00:00:00Z".into()),
+            etag: Some("etag-old".into()),
+            last_ok_at: Some("2026-12-03T00:00:00Z".into()),
+            last_error: Some("old node error".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        storage.upsert_subscription(&sub).unwrap();
+
+        // Traffic-only update supports zero reset (`used=0`) and explicit expire clear (`Some(None)`)
+        // without touching `last_ok_at`, `last_error`, or `etag`.
+        let updated = storage
+            .update_subscription_traffic_only(
+                "sub-t1",
+                Some("https://old.example.invalid/sub"),
+                Some(0),
+                Some(2000),
+                Some(None),
+                Some("2026-12-05T03:00:00Z"),
+                None,
+            )
+            .unwrap();
+        assert!(updated);
+        let cur = storage.get_subscription("sub-t1").unwrap().unwrap();
+        assert_eq!(cur.traffic_used_bytes, 0);
+        assert_eq!(cur.traffic_total_bytes, 2000);
+        assert_eq!(cur.expires_at, None);
+        assert_eq!(cur.traffic_updated_at.as_deref(), Some("2026-12-05T03:00:00Z"));
+        assert_eq!(cur.traffic_error, None);
+        assert_eq!(cur.last_ok_at.as_deref(), Some("2026-12-03T00:00:00Z"));
+        assert_eq!(cur.last_error.as_deref(), Some("old node error"));
+        assert_eq!(cur.etag.as_deref(), Some("etag-old"));
+
+        // Replacing URL clears etag / last_error / traffic_error and locks nodes in place.
+        let (edited, url_changed) = storage
+            .update_subscription_settings(
+                "sub-t1",
+                Some("Alpha Renamed"),
+                Some("https://new.example.invalid/sub"),
+                Some(true),
+            )
+            .unwrap();
+        assert!(url_changed);
+        assert_eq!(edited.name, "Alpha Renamed");
+        assert_eq!(edited.url_or_cmd, "https://new.example.invalid/sub");
+        assert!(edited.nodes_locked);
+        assert_eq!(edited.etag, None);
+        assert_eq!(edited.last_error, None);
+        assert_eq!(edited.traffic_error, None);
+
+        // Stale in-flight probe carrying the OLD URL must be rejected by expected_url guard.
+        let stale_write = storage
+            .update_subscription_traffic_only(
+                "sub-t1",
+                Some("https://old.example.invalid/sub"),
+                None,
+                None,
+                None,
+                None,
+                Some("HTTP 401"),
+            )
+            .unwrap();
+        assert!(!stale_write);
+        assert_eq!(
+            storage.get_subscription("sub-t1").unwrap().unwrap().traffic_error,
+            None
+        );
+
+        // Merging into a locked target subscription must be rejected.
+        storage
+            .upsert_subscription(&SubscriptionRecord {
+                id: "sub-src".into(),
+                name: "Src".into(),
+                kind: SubscriptionKind::Url,
+                url_or_cmd: "https://src.example.invalid/sub".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let merge_err = storage
+            .merge_subscriptions_with_policy(
+                "sub-src",
+                "sub-t1",
+                None,
+                true,
+                false,
+                MergeTrafficPolicy::KeepTarget,
+            )
+            .unwrap_err();
+        assert!(merge_err.to_string().contains("已锁定节点"));
+
+        // Merging FROM a locked source into an unlocked target must ALSO be rejected.
+        let src_merge_err = storage
+            .merge_subscriptions_with_policy(
+                "sub-t1",
+                "sub-src",
+                None,
+                true,
+                false,
+                MergeTrafficPolicy::KeepTarget,
+            )
+            .unwrap_err();
+        assert!(src_merge_err.to_string().contains("已锁定节点"));
+
+        // Direct node overwrite via update_subscription_nodes_with_mode must reject locked targets.
+        let dummy_node = ProxyNode {
+            id: "n-dummy".into(),
+            sub_id: "sub-t1".into(),
+            name: "Dummy".into(),
+            protocol: "trojan".into(),
+            server: "198.51.100.1".into(),
+            port: 443,
+            raw_config: serde_json::json!({ "type": "trojan" }),
+            enabled: true,
+            ..Default::default()
+        };
+        let lock_write_err = storage
+            .update_subscription_nodes_with_mode(
+                "sub-t1",
+                &[dummy_node.clone()],
+                SubscriptionUpdateMode::MergeDedup,
+            )
+            .unwrap_err();
+        assert!(lock_write_err.to_string().contains("已锁定节点"));
+
+        // ConditionalPool with dynamic_filter=None and empty member_node_ids must NOT be
+        // overwritten into a static node list by ensure_default_group_if_empty.
+        storage
+            .upsert_node(&ProxyNode {
+                sub_id: "sub-src".into(),
+                ..dummy_node
+            })
+            .unwrap();
+        let cond_pool = MultiGroup {
+            id: "g-cond-pool".into(),
+            name: "AutoPool".into(),
+            mode: MultiGroupMode::ConditionalPool,
+            member_node_ids: Vec::new(),
+            dynamic_filter: None,
+            ..Default::default()
+        };
+        storage.upsert_multi_group(&cond_pool).unwrap();
+        assert_eq!(storage.ensure_default_group_if_empty().unwrap(), None);
+        assert!(
+            storage
+                .get_multi_group("g-cond-pool")
+                .unwrap()
+                .unwrap()
+                .member_node_ids
+                .is_empty()
+        );
     }
 }

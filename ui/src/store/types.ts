@@ -244,6 +244,8 @@ export interface AppState {
   probeProgress: ProbeRunProgressState;
   lastProbeSummary: ProbeRunSummary | null;
   subscriptions: SubscriptionRecord[];
+  trafficRefreshingSubIds: Record<string, boolean>;
+  trafficRefreshingAll: boolean;
   preAccelRelays: PreAccelRelay[];
   relayChainLatencies: Record<string, number | null>;
   globalPreAccel: GlobalPreAccelStatus;

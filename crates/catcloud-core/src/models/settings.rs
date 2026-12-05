@@ -345,6 +345,10 @@ pub struct TunConfig {
     pub dns_hijack: Vec<String>,
     pub mtu: u16,
     pub device_name: String,
+    /// Optional user-configured IP/CIDR subnets merged into `tun.route-exclude-address`
+    /// so matching traffic bypasses the virtual NIC directly over the physical interface.
+    #[serde(default)]
+    pub route_exclude_addresses: Vec<String>,
 }
 
 impl Default for TunConfig {
@@ -359,6 +363,7 @@ impl Default for TunConfig {
             dns_hijack: vec!["any:53".to_string(), "tcp://any:53".to_string()],
             mtu: 1500,
             device_name: "CatCloud".to_string(),
+            route_exclude_addresses: Vec::new(),
         }
     }
 }
@@ -1258,6 +1263,38 @@ impl AccountGuardConfig {
     }
 }
 
+/// Automatic subscription traffic-quota sync settings (strictly metadata-only; never overwrites nodes).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SubscriptionConfig {
+    /// Periodically refresh `Subscription-Userinfo` traffic & expiry headers for eligible URL subscriptions.
+    pub auto_refresh_traffic: bool,
+    /// Background traffic sync interval in minutes (`5..=1440`, default `30`).
+    pub traffic_refresh_interval_min: u32,
+}
+
+impl Default for SubscriptionConfig {
+    fn default() -> Self {
+        Self {
+            auto_refresh_traffic: true,
+            traffic_refresh_interval_min: 30,
+        }
+    }
+}
+
+impl SubscriptionConfig {
+    /// Clamp out-of-range interval values (`5..=1440` minutes). Returns `true` if mutated.
+    pub fn normalize(&mut self) -> bool {
+        let clamped = self.traffic_refresh_interval_min.clamp(5, 1440);
+        if clamped != self.traffic_refresh_interval_min {
+            self.traffic_refresh_interval_min = clamped;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Complete strongly-typed application configuration persisted atomically to `data/config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -1300,6 +1337,9 @@ pub struct AppConfig {
     /// Runtime AI account cleanliness protection guard settings.
     #[serde(default)]
     pub account_guard: AccountGuardConfig,
+    /// Automatic subscription traffic-only sync settings.
+    #[serde(default)]
+    pub subscription: SubscriptionConfig,
     pub preaccel: PreAccelConfig,
     pub behavior: AppBehaviorConfig,
     pub personalization: PersonalizationConfig,
@@ -1347,6 +1387,7 @@ impl Default for AppConfig {
             geodata: GeoDataConfig::default(),
             core_runtime: CoreRuntimeConfig::default(),
             account_guard: AccountGuardConfig::default(),
+            subscription: SubscriptionConfig::default(),
             preaccel: PreAccelConfig::default(),
             behavior: AppBehaviorConfig::default(),
             personalization: PersonalizationConfig::default(),

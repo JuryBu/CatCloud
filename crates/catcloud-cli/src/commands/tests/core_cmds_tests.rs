@@ -27,6 +27,10 @@ use crate::commands::config_reload::{
     MAX_DIAG_LOG_LINES, build_diag_payload, inspect_active_core_ports,
 };
 use crate::commands::net_logs::build_net_doctor_payload;
+use crate::commands::node_sub::{
+    execute_sub_refresh_traffic_with_candidates, execute_sub_refresh_with_candidates,
+    execute_sub_update, validate_http_subscription_url,
+};
 use crate::commands::preaccel::{
     build_global_preaccel_status_payload, resolve_effective_preaccel_carrier,
     select_preaccel_speed_reference_node,
@@ -38,7 +42,8 @@ use crate::commands::probe_group::{
 };
 use crate::commands::redact_helpers::{
     finalize_output_value, open_storage, read_file_with_limit, redact_preaccel_config_for_output,
-    redact_reload_outcome, sync_active_single_node_after_mutation,
+    redact_reload_outcome, redact_subscription_for_readonly,
+    sync_active_single_node_after_mutation,
 };
 use crate::commands::status_docs_update::{
     find_manifest_asset_for_stage, is_cli_tun_privilege_ready, resolve_cli_effective_tun_state,
@@ -1707,5 +1712,530 @@ fn probe_run_group_and_untested_only_resolve_static_dynamic_and_conflicts() {
     let sticky_ids: Vec<&str> = sticky_res.nodes.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(sticky_ids, vec!["n-us-3"]);
 
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn stage34_redact_subscription_includes_traffic_fields_and_redacts_traffic_error() {
+    let sub = SubscriptionRecord {
+        id: "sub-s34-redact".to_string(),
+        name: "Locked Feed".to_string(),
+        kind: SubscriptionKind::Url,
+        url_or_cmd: "https://acct:pw123@sub.vendor.example/api/v1/abc123def4567890?token=tok_url_99"
+            .to_string(),
+        traffic_updated_at: Some("2026-12-05T03:00:00Z".to_string()),
+        traffic_error: Some(
+            "同步失败：https://u:secpw@panel.vendor.example/sub/tok99887766554433?token=tok_err_88&key=k_secret Bearer jwt_demo_val 203.0.113.42"
+                .to_string(),
+        ),
+        nodes_locked: true,
+        ..SubscriptionRecord::default()
+    };
+
+    let masked = redact_subscription_for_readonly(&sub);
+    assert_eq!(
+        masked.traffic_updated_at.as_deref(),
+        Some("2026-12-05T03:00:00Z")
+    );
+    assert!(masked.nodes_locked);
+
+    let err_text = masked
+        .traffic_error
+        .as_deref()
+        .expect("traffic_error preserved");
+    for leaked in [
+        "secpw",
+        "tok_err_88",
+        "k_secret",
+        "tok99887766554433",
+        "jwt_demo_val",
+        "vendor",
+        "203.0.113.42",
+    ] {
+        assert!(
+            !err_text.contains(leaked),
+            "traffic_error leaked `{leaked}`: {err_text}"
+        );
+    }
+    assert!(err_text.contains("<REDACTED>"));
+    assert!(err_text.contains("203.0.113.*"));
+
+    let serialized = serde_json::to_value(&masked).expect("serialize redacted subscription");
+    assert_eq!(
+        serialized["traffic_updated_at"],
+        json!("2026-12-05T03:00:00Z")
+    );
+    assert_eq!(serialized["nodes_locked"], json!(true));
+    assert!(serialized["traffic_error"].is_string());
+}
+
+#[tokio::test]
+async fn stage34_sub_update_preserves_nodes_and_locked_sub_refresh_requires_force() {
+    let temp_root = std::env::temp_dir().join(format!(
+        "catcloud_cli_s34_sub_update_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let paths = AppPaths::from_data_dir(temp_root.clone(), true).unwrap();
+
+    let yaml_path = temp_root.join("locked_feed.yaml");
+    std::fs::write(
+        &yaml_path,
+        concat!(
+            "proxies:\n",
+            "  - name: \"SG Updated 1x\"\n",
+            "    type: trojan\n",
+            "    server: 198.51.100.77\n",
+            "    port: 443\n",
+            "    password: \"demo-updated-pw\"\n"
+        ),
+    )
+    .unwrap();
+
+    {
+        let db = open_storage(&paths).unwrap();
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-url-upd".to_string(),
+            name: "Original URL".to_string(),
+            kind: SubscriptionKind::Url,
+            url_or_cmd: "https://old.example.invalid/sub?token=old_tok_1".to_string(),
+            etag: Some("\"old-etag\"".to_string()),
+            last_error: Some("old err".to_string()),
+            traffic_error: Some("old traffic err".to_string()),
+            nodes_locked: false,
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_node(&ProxyNode {
+            id: "node-keep-url".to_string(),
+            sub_id: "sub-url-upd".to_string(),
+            name: "JP Keep 1x".to_string(),
+            protocol: "trojan".to_string(),
+            server: "203.0.113.10".to_string(),
+            port: 443,
+            raw_config: json!({
+                "name": "JP Keep 1x",
+                "type": "trojan",
+                "server": "203.0.113.10",
+                "port": 443,
+                "password": "keep-demo-password"
+            }),
+            region_code: "JP".to_string(),
+            ..ProxyNode::default()
+        })
+        .unwrap();
+
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-file-lock".to_string(),
+            name: "Locked File Sub".to_string(),
+            kind: SubscriptionKind::File,
+            url_or_cmd: yaml_path.to_string_lossy().to_string(),
+            nodes_locked: true,
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_node(&ProxyNode {
+            id: "node-keep-file".to_string(),
+            sub_id: "sub-file-lock".to_string(),
+            name: "TW Original 1x".to_string(),
+            protocol: "trojan".to_string(),
+            server: "203.0.113.20".to_string(),
+            port: 443,
+            raw_config: json!({
+                "name": "TW Original 1x",
+                "type": "trojan",
+                "server": "203.0.113.20",
+                "port": 443,
+                "password": "orig-file-password"
+            }),
+            region_code: "TW".to_string(),
+            ..ProxyNode::default()
+        })
+        .unwrap();
+    }
+
+    // 1. Validation: missing all flags or invalid URL scheme must fail.
+    assert!(execute_sub_update(&paths, "sub-url-upd".to_string(), None, None, None).is_err());
+    assert!(
+        execute_sub_update(
+            &paths,
+            "sub-url-upd".to_string(),
+            None,
+            Some("ftp://example.invalid/feed".to_string()),
+            None,
+        )
+        .is_err()
+    );
+    assert!(validate_http_subscription_url("not-a-url").is_err());
+    assert_eq!(
+        validate_http_subscription_url(
+            "clash://install-config?url=https%3A%2F%2Fnew.example.invalid%2Fsub%3Ftoken%3Dnew_tok&name=Demo"
+        )
+        .unwrap(),
+        "https://new.example.invalid/sub?token=new_tok"
+    );
+
+    // 2. `sub update` renames, unwraps/updates URL, locks nodes, clears stale errors, and keeps original nodes intact.
+    let (upd_out, upd_human) = execute_sub_update(
+        &paths,
+        "sub-url-upd".to_string(),
+        Some("新名".to_string()),
+        Some(
+            "clash://install-config?url=https%3A%2F%2Fnew.example.invalid%2Fsub%3Ftoken%3Dnew_tok_99&name=Demo"
+                .to_string(),
+        ),
+        Some(true),
+    )
+    .expect("sub update must succeed");
+    assert_eq!(upd_out["ok"], json!(true));
+    assert_eq!(upd_out["url_changed"], json!(true));
+    assert_eq!(upd_out["nodes_locked"], json!(true));
+    assert_eq!(upd_out["live_reload_signaled"], json!(false));
+    assert_eq!(upd_out["subscription"]["name"], json!("新名"));
+    assert_eq!(upd_out["subscription"]["nodes_locked"], json!(true));
+    assert!(
+        !upd_out["subscription"]["url_or_cmd"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("new_tok_99")
+    );
+    assert!(upd_human.contains("订阅链接已变更"));
+
+    {
+        let db = open_storage(&paths).unwrap();
+        let saved = db.get_subscription("sub-url-upd").unwrap().unwrap();
+        assert_eq!(saved.name, "新名");
+        assert_eq!(
+            saved.url_or_cmd,
+            "https://new.example.invalid/sub?token=new_tok_99"
+        );
+        assert!(saved.nodes_locked);
+        assert!(saved.etag.is_none());
+        assert!(saved.last_error.is_none());
+        assert!(saved.traffic_error.is_none());
+
+        let nodes = db
+            .query_nodes(&catcloud_core::models::NodeFilter {
+                sub_ids: Some(vec!["sub-url-upd".to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].id, "node-keep-url");
+        assert_eq!(nodes[0].name, "JP Keep 1x");
+    }
+
+    // 3. Locked subscription rejects single `sub refresh --id` without `--force` and preserves nodes.
+    let err = execute_sub_refresh_with_candidates(
+        &paths,
+        None,
+        Some("sub-file-lock".to_string()),
+        false,
+        false,
+        &[None],
+    )
+    .await
+    .expect_err("locked subscription refresh without --force must be rejected");
+    let err_msg = err.to_string();
+    assert!(err_msg.contains("已锁定节点"), "unexpected error: {err_msg}");
+    assert!(err_msg.contains("refresh-traffic"), "unexpected error: {err_msg}");
+    assert!(err_msg.contains("--force"), "unexpected error: {err_msg}");
+    assert!(
+        err_msg.contains("--lock-nodes false"),
+        "unexpected error: {err_msg}"
+    );
+    {
+        let db = open_storage(&paths).unwrap();
+        let nodes = db
+            .query_nodes(&catcloud_core::models::NodeFilter {
+                sub_ids: Some(vec!["sub-file-lock".to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].id, "node-keep-file");
+    }
+
+    // 4. Single `sub refresh --id --force` explicitly overwrites nodes even while locked.
+    let (forced_ok, forced_out, _) = execute_sub_refresh_with_candidates(
+        &paths,
+        None,
+        Some("sub-file-lock".to_string()),
+        false,
+        true,
+        &[None],
+    )
+    .await
+    .expect("forced refresh must succeed");
+    assert!(forced_ok);
+    assert_eq!(forced_out["forced"], json!(true));
+    assert_eq!(forced_out["imported_nodes"], json!(1));
+    {
+        let db = open_storage(&paths).unwrap();
+        let nodes = db
+            .query_nodes(&catcloud_core::models::NodeFilter {
+                sub_ids: Some(vec!["sub-file-lock".to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "SG Updated 1x");
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[tokio::test]
+async fn stage34_refresh_traffic_and_batch_locked_refresh_never_touch_nodes_or_reload() {
+    use catcloud_core::process_guard::{AcquireOutcome, SingleInstanceGuard};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    catcloud_core::init_crypto_provider();
+
+    async fn spawn_fixed_http_server(
+        response: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock traffic server");
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://127.0.0.1:{port}/sub?token=mock_tok_1"), handle)
+    }
+
+    let (ok_url, ok_srv) = spawn_fixed_http_server(
+        "HTTP/1.1 200 OK\r\nSubscription-Userinfo: upload=0; download=0; total=21474836480; expire=0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let (err_url, err_srv) = spawn_fixed_http_server(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "catcloud_cli_s34_traffic_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let paths = AppPaths::from_data_dir(temp_root.clone(), true).unwrap();
+
+    let mut guard =
+        match SingleInstanceGuard::acquire(&paths.root_data_dir, Duration::ZERO).unwrap() {
+            AcquireOutcome::Primary(g) => g,
+            AcquireOutcome::SecondaryWokePrimary => panic!("expected primary instance"),
+        };
+    let reload_hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&reload_hits);
+    guard
+        .start_instance_listeners_with_reload(
+            || {},
+            || {},
+            move || {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+
+    {
+        let db = open_storage(&paths).unwrap();
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-url-ok".to_string(),
+            name: "Traffic OK Locked".to_string(),
+            kind: SubscriptionKind::Url,
+            url_or_cmd: ok_url.clone(),
+            traffic_used_bytes: 5_000_000,
+            traffic_total_bytes: 10_000_000,
+            expires_at: Some("2026-12-31T00:00:00Z".to_string()),
+            traffic_error: Some("stale traffic error".to_string()),
+            nodes_locked: true,
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_node(&ProxyNode {
+            id: "node-ok-locked".to_string(),
+            sub_id: "sub-url-ok".to_string(),
+            name: "JP Locked Node".to_string(),
+            protocol: "trojan".to_string(),
+            server: "203.0.113.31".to_string(),
+            port: 443,
+            raw_config: json!({
+                "name": "JP Locked Node",
+                "type": "trojan",
+                "server": "203.0.113.31",
+                "port": 443,
+                "password": "demo-locked-password"
+            }),
+            region_code: "JP".to_string(),
+            ..ProxyNode::default()
+        })
+        .unwrap();
+
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-url-err".to_string(),
+            name: "Traffic Fail Feed".to_string(),
+            kind: SubscriptionKind::Url,
+            url_or_cmd: err_url.clone(),
+            traffic_used_bytes: 1_234_567,
+            traffic_total_bytes: 9_999_999,
+            expires_at: Some("2027-06-01T00:00:00Z".to_string()),
+            traffic_updated_at: Some("2026-12-01T00:00:00Z".to_string()),
+            nodes_locked: false,
+            enabled: false,
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_node(&ProxyNode {
+            id: "node-err-keep".to_string(),
+            sub_id: "sub-url-err".to_string(),
+            name: "SG Keep Node".to_string(),
+            protocol: "trojan".to_string(),
+            server: "203.0.113.32".to_string(),
+            port: 443,
+            raw_config: json!({
+                "name": "SG Keep Node",
+                "type": "trojan",
+                "server": "203.0.113.32",
+                "port": 443,
+                "password": "demo-err-password"
+            }),
+            region_code: "SG".to_string(),
+            ..ProxyNode::default()
+        })
+        .unwrap();
+
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-file-locked".to_string(),
+            name: "Locked Local File".to_string(),
+            kind: SubscriptionKind::File,
+            url_or_cmd: "nonexistent-locked.yaml".to_string(),
+            nodes_locked: true,
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_node(&ProxyNode {
+            id: "node-file-locked".to_string(),
+            sub_id: "sub-file-locked".to_string(),
+            name: "HK File Locked".to_string(),
+            protocol: "trojan".to_string(),
+            server: "203.0.113.33".to_string(),
+            port: 443,
+            raw_config: json!({
+                "name": "HK File Locked",
+                "type": "trojan",
+                "server": "203.0.113.33",
+                "port": 443,
+                "password": "demo-file-locked-password"
+            }),
+            region_code: "HK".to_string(),
+            ..ProxyNode::default()
+        })
+        .unwrap();
+    }
+
+    // 1. Single `sub refresh-traffic --id sub-url-ok`: updates used=0, total=20GiB, clears old expiry via expire=0, clears traffic_error, keeps nodes.
+    let (ok_single, out_single, human_single) = execute_sub_refresh_traffic_with_candidates(
+        &paths,
+        Some("sub-url-ok".to_string()),
+        false,
+        &[None],
+    )
+    .await
+    .expect("single refresh-traffic succeeds");
+    assert!(ok_single);
+    assert_eq!(out_single["updated"], json!(true));
+    assert_eq!(out_single["live_reload_signaled"], json!(false));
+    assert_eq!(out_single["subscription"]["traffic_used_bytes"], json!(0));
+    assert_eq!(
+        out_single["subscription"]["traffic_total_bytes"],
+        json!(21_474_836_480u64)
+    );
+    assert!(out_single["subscription"]["expires_at"].is_null());
+    assert!(out_single["subscription"]["traffic_updated_at"].is_string());
+    assert!(out_single["subscription"]["traffic_error"].is_null());
+    assert!(human_single.contains("未改动节点"));
+
+    // 2. Single `sub refresh-traffic --id sub-url-err`: records traffic_error while preserving old traffic, expiry, and nodes.
+    let err_single = execute_sub_refresh_traffic_with_candidates(
+        &paths,
+        Some("sub-url-err".to_string()),
+        false,
+        &[None],
+    )
+    .await
+    .expect_err("401 refresh-traffic must fail");
+    assert!(err_single.to_string().contains("401"));
+    {
+        let db = open_storage(&paths).unwrap();
+        let after_err = db.get_subscription("sub-url-err").unwrap().unwrap();
+        assert_eq!(after_err.traffic_used_bytes, 1_234_567);
+        assert_eq!(after_err.traffic_total_bytes, 9_999_999);
+        assert_eq!(
+            after_err.expires_at.as_deref(),
+            Some("2027-06-01T00:00:00Z")
+        );
+        assert_eq!(
+            after_err.traffic_updated_at.as_deref(),
+            Some("2026-12-01T00:00:00Z")
+        );
+        assert!(after_err.traffic_error.as_deref().is_some_and(|e| e.contains("401")));
+    }
+
+    // 3. Batch `sub refresh-traffic --all`: syncs enabled URL subscriptions, skips non-URL, never touches nodes or reloads.
+    let (rt_all_ok, rt_all_out, rt_all_human) =
+        execute_sub_refresh_traffic_with_candidates(&paths, None, true, &[None])
+            .await
+            .expect("batch refresh-traffic --all succeeds");
+    assert!(rt_all_ok);
+    assert_eq!(rt_all_out["synced"], json!(1));
+    assert_eq!(rt_all_out["failed"], json!(0));
+    assert_eq!(rt_all_out["skipped"], json!(1));
+    assert_eq!(rt_all_out["live_reload_signaled"], json!(false));
+    assert!(rt_all_human.contains("成功 1 个"));
+
+    // 4. Batch `sub refresh --all`: locked URL converts to traffic-only, locked non-URL skips, zero node writes, zero reload signals.
+    let (batch_ok, batch_out, batch_human) =
+        execute_sub_refresh_with_candidates(&paths, None, None, true, false, &[None])
+            .await
+            .expect("batch refresh with locked subscriptions succeeds");
+    assert!(batch_ok);
+    assert_eq!(batch_out["refreshed"], json!(0));
+    assert_eq!(batch_out["traffic_only_locked"], json!(2));
+    assert_eq!(batch_out["failed"], json!(0));
+    assert_eq!(batch_out["live_reload_signaled"], json!(false));
+    assert!(batch_human.contains("traffic_only_locked=2"));
+
+    // Verify all original nodes remained completely untouched and zero reload signals were fired.
+    {
+        let db = open_storage(&paths).unwrap();
+        let all_nodes = db.list_nodes().unwrap();
+        assert_eq!(all_nodes.len(), 3);
+        let ids: Vec<&str> = all_nodes.iter().map(|n| n.id.as_str()).collect();
+        assert!(ids.contains(&"node-ok-locked"));
+        assert!(ids.contains(&"node-err-keep"));
+        assert!(ids.contains(&"node-file-locked"));
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        reload_hits.load(Ordering::SeqCst),
+        0,
+        "traffic-only and locked batch refreshes must never trigger live core reload"
+    );
+
+    ok_srv.abort();
+    err_srv.abort();
+    guard.release();
     let _ = std::fs::remove_dir_all(&temp_root);
 }

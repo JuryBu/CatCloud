@@ -62,6 +62,8 @@ import type {
   PickWallpaperResult,
   RefreshSubscriptionResult,
   RefreshAllSubscriptionsResult,
+  RefreshSubTrafficResult,
+  RefreshAllSubTrafficResult,
   PreAccelTestResult,
   PreAccelSpeedTestResult,
   PreAccelComparisonResult,
@@ -127,6 +129,9 @@ const MOCK_SUBSCRIPTIONS: SubscriptionRecord[] = [
     traffic_used_bytes: 128 * 1024 * 1024 * 1024,
     traffic_total_bytes: 512 * 1024 * 1024 * 1024,
     expires_at: "2027-06-01",
+    traffic_updated_at: "2026-11-23T04:45:00+08:00",
+    traffic_error: null,
+    nodes_locked: false,
     last_ok_at: "2026-11-23T04:40:00+08:00",
     last_error: null,
     enabled: true,
@@ -140,6 +145,9 @@ const MOCK_SUBSCRIPTIONS: SubscriptionRecord[] = [
     traffic_used_bytes: 24 * 1024 * 1024 * 1024,
     traffic_total_bytes: 200 * 1024 * 1024 * 1024,
     expires_at: "2027-09-15",
+    traffic_updated_at: null,
+    traffic_error: null,
+    nodes_locked: false,
     last_ok_at: "2026-11-23T04:30:00+08:00",
     last_error: null,
     enabled: true,
@@ -573,7 +581,9 @@ const mockUpdateReadyListeners = new Set<(payload: PendingUpdatePromptDto) => vo
 const mockGroupsUpdatedListeners = new Set<() => void>();
 const mockRelaysUpdatedListeners = new Set<() => void>();
 const mockNodesUpdatedListeners = new Set<() => void>();
+const mockSubscriptionsUpdatedListeners = new Set<() => void>();
 const mockNavigateListeners = new Set<(nav: string) => void>();
+let mockLastTrafficRefreshAtMs = 0;
 const mockAccountGuardListeners = new Set<(status: AccountGuardStatusDto) => void>();
 
 const rawPreviewGuardParam = getPreviewQueryParam("preview_account_guard");
@@ -673,6 +683,16 @@ function emitMockNodesUpdated(): void {
   }
 }
 
+function emitMockSubscriptionsUpdated(): void {
+  for (const listener of mockSubscriptionsUpdatedListeners) {
+    try {
+      listener();
+    } catch {
+      /* ignore mock listener error */
+    }
+  }
+}
+
 let mockConfig: AppConfig = {
   ...structuredClone(DEFAULT_APP_CONFIG),
   system_proxy_enabled: previewTunNeedsAdmin ? true : DEFAULT_APP_CONFIG.system_proxy_enabled,
@@ -685,6 +705,11 @@ let mockFullConfig: FullAppConfig = {
     enabled: mockConfig.tun_enabled,
     stack_mode: mockConfig.tun_stack_mode,
     service_mode: initialPreviewTunServiceRunning,
+    route_exclude_addresses: [],
+  },
+  subscription: {
+    auto_refresh_traffic: true,
+    traffic_refresh_interval_min: 30,
   },
   controller_host: "127.0.0.1",
   controller_port: DEFAULT_APP_CONFIG.controller_port,
@@ -1244,6 +1269,20 @@ export const previewApi = {
     mockFullConfig = {
           ...mockFullConfig,
           ...patch,
+          tun:
+            patch.tun && typeof patch.tun === "object"
+              ? { ...mockFullConfig.tun, ...(patch.tun as FullAppConfig["tun"]) }
+              : mockFullConfig.tun,
+          subscription:
+            patch.subscription && typeof patch.subscription === "object"
+              ? {
+                  auto_refresh_traffic:
+                    mockFullConfig.subscription?.auto_refresh_traffic ?? true,
+                  traffic_refresh_interval_min:
+                    mockFullConfig.subscription?.traffic_refresh_interval_min ?? 30,
+                  ...(patch.subscription as Partial<NonNullable<FullAppConfig["subscription"]>>),
+                }
+              : mockFullConfig.subscription,
           behavior:
             patch.behavior && typeof patch.behavior === "object"
               ? { ...mockFullConfig.behavior, ...(patch.behavior as FullAppConfig["behavior"]) }
@@ -2218,12 +2257,179 @@ export const previewApi = {
   async refreshAllSubscriptions(): Promise<RefreshAllSubscriptionsResult> {
     const nowIso = new Date().toISOString();
     let refreshed = 0;
+    let trafficOnlyLocked = 0;
     mockSubscriptions = mockSubscriptions.map((s) => {
           if (!s.enabled) return s;
+          if (s.nodes_locked) {
+            trafficOnlyLocked += 1;
+            return s.kind === "url"
+              ? { ...s, traffic_updated_at: nowIso, traffic_error: null }
+              : s;
+          }
           refreshed += 1;
-          return { ...s, last_ok_at: nowIso, last_error: null };
+          return {
+            ...s,
+            last_ok_at: nowIso,
+            last_error: null,
+            ...(s.kind === "url" ? { traffic_updated_at: nowIso, traffic_error: null } : {}),
+          };
         });
-    return { refreshed, total_nodes: mockNodes.length, errors: [] };
+    emitMockSubscriptionsUpdated();
+    return {
+      refreshed,
+      total_nodes: mockNodes.length,
+      traffic_only_locked: trafficOnlyLocked,
+      errors: [],
+    };
+  },
+
+  async refreshSubscriptionTraffic(subId: string): Promise<RefreshSubTrafficResult> {
+    const target = mockSubscriptions.find((s) => s.id === subId);
+    if (!target) {
+      throw new Error(`未找到订阅：${subId}`);
+    }
+    if (target.kind !== "url") {
+      return {
+        sub_id: subId,
+        updated: false,
+        traffic_used_bytes: target.traffic_used_bytes,
+        traffic_total_bytes: target.traffic_total_bytes,
+        expires_at: target.expires_at,
+        traffic_updated_at: target.traffic_updated_at ?? null,
+        traffic_error: null,
+        used_proxy: null,
+        used_get_fallback: false,
+        skipped_reason: "non_url_subscription",
+      };
+    }
+    const nowIso = new Date().toISOString();
+    target.traffic_updated_at = nowIso;
+    target.traffic_error = null;
+    mockLastTrafficRefreshAtMs = Date.now();
+    emitMockSubscriptionsUpdated();
+    return {
+      sub_id: subId,
+      updated: true,
+      traffic_used_bytes: target.traffic_used_bytes,
+      traffic_total_bytes: target.traffic_total_bytes,
+      expires_at: target.expires_at,
+      traffic_updated_at: nowIso,
+      traffic_error: null,
+      used_proxy: null,
+      used_get_fallback: false,
+      skipped_reason: null,
+    };
+  },
+
+  async refreshAllSubscriptionTraffic(opts?: {
+    onlyWithQuota?: boolean;
+    force?: boolean;
+    minAgeSec?: number;
+  }): Promise<RefreshAllSubTrafficResult> {
+    const force = Boolean(opts?.force);
+    const onlyWithQuota = Boolean(opts?.onlyWithQuota);
+    const minAgeSec = opts?.minAgeSec ?? 0;
+
+    if (!force && mockFullConfig.subscription?.auto_refresh_traffic === false) {
+      return {
+        total: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: mockSubscriptions.length,
+        skipped_cooldown: true,
+        results: [],
+      };
+    }
+
+    const nowMs = Date.now();
+    if (!force && minAgeSec > 0 && mockLastTrafficRefreshAtMs > 0) {
+      if (nowMs - mockLastTrafficRefreshAtMs < minAgeSec * 1000) {
+        return {
+          total: 0,
+          succeeded: 0,
+          failed: 0,
+          skipped: mockSubscriptions.length,
+          skipped_cooldown: true,
+          results: [],
+        };
+      }
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    const results: RefreshSubTrafficResult[] = [];
+    let succeeded = 0;
+    let skipped = 0;
+
+    for (const sub of mockSubscriptions) {
+      if (!sub.enabled || sub.kind !== "url") {
+        skipped += 1;
+        continue;
+      }
+      const hasQuota = sub.traffic_total_bytes > 0 || sub.traffic_used_bytes > 0 || Boolean(sub.expires_at);
+      if (onlyWithQuota && !hasQuota) {
+        skipped += 1;
+        continue;
+      }
+      sub.traffic_updated_at = nowIso;
+      sub.traffic_error = null;
+      succeeded += 1;
+      results.push({
+        sub_id: sub.id,
+        updated: true,
+        traffic_used_bytes: sub.traffic_used_bytes,
+        traffic_total_bytes: sub.traffic_total_bytes,
+        expires_at: sub.expires_at,
+        traffic_updated_at: nowIso,
+        traffic_error: null,
+        used_proxy: null,
+        used_get_fallback: false,
+        skipped_reason: null,
+      });
+    }
+
+    if (succeeded > 0) {
+      mockLastTrafficRefreshAtMs = nowMs;
+      emitMockSubscriptionsUpdated();
+    }
+
+    return {
+      total: results.length,
+      succeeded,
+      failed: 0,
+      skipped,
+      skipped_cooldown: false,
+      results,
+    };
+  },
+
+  async updateSubscriptionSettings(
+    subId: string,
+    patch: { name?: string; url_or_cmd?: string; nodes_locked?: boolean }
+  ): Promise<SubscriptionRecord> {
+    const target = mockSubscriptions.find((s) => s.id === subId);
+    if (!target) {
+      throw new Error(`未找到订阅：${subId}`);
+    }
+    if (patch.name !== undefined) {
+      const trimmed = patch.name.trim();
+      if (!trimmed) {
+        throw new Error("订阅名称不能为空");
+      }
+      target.name = trimmed;
+    }
+    if (patch.url_or_cmd !== undefined) {
+      const trimmedUrl = patch.url_or_cmd.trim();
+      if (!trimmedUrl) {
+        throw new Error("订阅链接不能为空");
+      }
+      target.url_or_cmd = trimmedUrl;
+      target.traffic_error = null;
+    }
+    if (patch.nodes_locked !== undefined) {
+      target.nodes_locked = Boolean(patch.nodes_locked);
+    }
+    emitMockSubscriptionsUpdated();
+    return structuredClone(target);
   },
 
   async listPreAccelRelays(): Promise<PreAccelRelay[]> {
@@ -3747,6 +3953,13 @@ export const previewApi = {
     mockNodesUpdatedListeners.add(handler);
     return () => {
       mockNodesUpdatedListeners.delete(handler);
+    };
+  },
+
+  subscribeSubscriptionsUpdated(handler: () => void): () => void {
+    mockSubscriptionsUpdatedListeners.add(handler);
+    return () => {
+      mockSubscriptionsUpdatedListeners.delete(handler);
     };
   },
 
