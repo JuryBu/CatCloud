@@ -98,6 +98,7 @@ describe("settingsPatch: TUN route_exclude_addresses & subscription traffic auto
         stack_mode: "system",
         service_mode: true,
         route_exclude_addresses: ["203.0.113.0/24", " 10.10.0.0/16 ", "203.0.113.0/24"],
+        bypass_domestic_im_tun: false,
       },
       subscription: {
         auto_refresh_traffic: false,
@@ -109,6 +110,7 @@ describe("settingsPatch: TUN route_exclude_addresses & subscription traffic auto
     assert.equal(parsed.subTrafficAutoRefresh, false);
     assert.equal(parsed.subTrafficRefreshIntervalMin, 180);
     assert.equal(parsed.tunRouteExcludeAddresses, "203.0.113.0/24\n10.10.0.0/16");
+    assert.equal(parsed.bypassDomesticImTun, false);
 
     const draft = makeDraftConfig({ tun_stack_mode: "gvisor", tun_service_mode: false });
     const merged = buildMergedSettingsPatch(draft, {
@@ -119,6 +121,7 @@ describe("settingsPatch: TUN route_exclude_addresses & subscription traffic auto
     const tunPatch = merged.tun as Record<string, unknown>;
     assert.equal(tunPatch.stack_mode, "gvisor");
     assert.equal(tunPatch.service_mode, false);
+    assert.equal(tunPatch.bypass_domestic_im_tun, false);
     assert.deepEqual(tunPatch.route_exclude_addresses, [
       "203.0.113.0/24",
       "10.10.0.0/16",
@@ -133,6 +136,7 @@ describe("settingsPatch: TUN route_exclude_addresses & subscription traffic auto
     const rehydrated = hydrateExtendedFromFullConfig(merged as FullAppConfig);
     assert.equal(rehydrated.subTrafficAutoRefresh, false);
     assert.equal(rehydrated.subTrafficRefreshIntervalMin, 180);
+    assert.equal(rehydrated.bypassDomesticImTun, false);
     assert.equal(
       rehydrated.tunRouteExcludeAddresses,
       "203.0.113.0/24\n10.10.0.0/16\n172.20.0.0/16"
@@ -158,11 +162,12 @@ describe("settingsPatch: TUN route_exclude_addresses & subscription traffic auto
     assert.equal(subPatch.traffic_refresh_interval_min, 1440);
   });
 
-  it("defaults subscription auto-refresh to enabled (30 min) and empty TUN exclude list when omitted", () => {
+  it("defaults subscription auto-refresh to enabled (30 min), IM TUN bypass enabled, and empty TUN exclude list when omitted", () => {
     const hydrated = hydrateExtendedFromFullConfig({});
     assert.equal(hydrated.subTrafficAutoRefresh, true);
     assert.equal(hydrated.subTrafficRefreshIntervalMin, 30);
     assert.equal(hydrated.tunRouteExcludeAddresses, "");
+    assert.equal(hydrated.bypassDomesticImTun, true);
   });
 
   it("mergeTunPatch spreads extTun to preserve route_exclude_addresses and unknown future tun fields", () => {

@@ -2951,8 +2951,8 @@ pub fn build_self_test_probe_urls(configured_probe_url: &str) -> Vec<String> {
     };
 
     push_unique_http_204(configured_probe_url);
-    push_unique_http_204(crate::preaccel::generator::DEFAULT_DOMESTIC_204_PRIMARY);
-    push_unique_http_204(crate::preaccel::generator::DEFAULT_DOMESTIC_204_FALLBACK);
+    push_unique_http_204(crate::preaccel::generator::DEFAULT_DOMESTIC_HTTP_204_PRIMARY);
+    push_unique_http_204(crate::preaccel::generator::DEFAULT_DOMESTIC_HTTP_204_FALLBACK);
     urls
 }
 

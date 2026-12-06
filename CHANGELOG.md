@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.2.13] - 2026-12-06
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.2.13-windows-x64-setup.exe`（安装版）或 `CatCloud-0.2.13-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.2.13-windows-arm64-setup.exe` 或 `CatCloud-0.2.13-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.2.13-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.2.13-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### QQ / 微信虚拟网卡 L3 自动物理绕过、GitHub 与开发下载独立高速分流、日志多键折叠与预加速 HTTPS 测活升级
+- **QQ / 微信虚拟网卡（TUN）L3 自动物理绕过护栏与 `QQEX.exe` 全链路补齐**：
+  - 新增「虚拟网卡自动绕开 QQ / 微信长连」能力（默认开启，仅在开启国内直连且非纯自写规则下生效）：启核开启虚拟网卡或手动点击刷新时，通过直连阿里双冗余 HTTPS DoH（`223.5.5.5` / `223.6.6.6`）动态解析 QQ 与微信国内入口域名，经 `Country.mmdb` 严格核验中国大陆归属并避让私网、保留段与 Fake-IP 后聚合为紧凑 `/24` 网段并持久化至本地 7 天滚动缓存（上限 48 条，冷启动与纯系统代理模式 0 外发请求，热重载严格锁定会话快照避免后台刷新误触发重启断流）；
+  - 设置页「常规与代理」新增该项独立开关、只读缓存状态显示及「刷新绕过网段」一键操作，并支持四语完整适配；
+  - Windows 进程直连规则、规则页一键 IM 直连与独立 WinDivert 底层拦截排除清单同步补齐 QQ 伴生进程 `QQEX.exe`。
+- **GitHub / 开发下载高速独立分流优化**：
+  - 智能多选组新增一键场景模板 **「GitHub / 开发下载加速」**（自动启用独立分流、`sticky_best` 与性能优先公式，涵盖 `github.com`、`githubusercontent.com`、`githubassets.com`、`github.io`、`github-cloud.s3.amazonaws.com`、`ghcr.io`、`npmjs.org`、`pypi.org`、`files.pythonhosted.org`、`crates.io`、`static.crates.io`、`static.rust-lang.org` 共 12 个开发与发行包下载源，可绑定新加坡 / 日本 / 香港高速节点，让家宽专线专注 AI 服务）；
+  - 规则页新增独立第 5 项快速预设 **「GitHub / 开发下载」**（完整兼容既有 4 项 AI 预设零变动），同步将全部开发下载域名纳入 `nameserver-policy` 与 `fallback-filter.domain` 防止 DNS 污染。
+- **Mihomo 告警 10 秒有界多键折叠器升级**：
+  - 抽离 16 桶有界多键折叠器，支持 `[TUN]` 网卡异常、`[DNS]` 上游失败（剥离随机查询域名防炸桶）及多目标连接/拨号风暴（剥离动态源端口与目标域名）并发交错折叠互不打断，自动回收冷桶并保留最高 `error` 级别，同时 100% 原始日志仍优先输入断流风暴检测；DNS TLS 诊断同步忽略折叠汇总行避免重复计数。
+- **国内预加速默认测活升级为国内直连 HTTPS 204**：
+  - Mihomo 预加速自动双活组默认测活源升级为 `https://connectivitycheck.platform.hicloud.com/generate_204` 与 `https://connect.rom.miui.com/generate_204`，老配置打开时仅对旧版默认明文地址执行幂等静默升级，完整保护用户自定义测活 URL；
+  - 独立拆分保留明文 HTTP 204 专用常量供 WinDivert 非 443 自检与校园网 Captive Portal 认证门户拦截探测使用（校园网探测自动忽略同主机纯 HTTP→HTTPS 跳转，避免误报认证门户）。
+- **核心架构模块化整理**：
+  - 无损重构 4 个核心大文件（SQLite 存储、订阅解析、策略守护、运行时保号守卫）为高内聚子模块，保持全部接口、数据结构与历史行为零回归。
+
 ## [0.2.12] - 2026-12-05
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

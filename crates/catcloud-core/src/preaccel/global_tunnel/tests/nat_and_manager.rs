@@ -1422,8 +1422,8 @@ fn build_self_test_probe_urls_prioritizes_custom_204_and_skips_non_204_with_204_
         custom_204,
         vec![
             "http://custom-check.cn/generate_204".to_string(),
-            crate::preaccel::generator::DEFAULT_DOMESTIC_204_PRIMARY.to_string(),
-            crate::preaccel::generator::DEFAULT_DOMESTIC_204_FALLBACK.to_string(),
+            crate::preaccel::generator::DEFAULT_DOMESTIC_HTTP_204_PRIMARY.to_string(),
+            crate::preaccel::generator::DEFAULT_DOMESTIC_HTTP_204_FALLBACK.to_string(),
         ]
     );
 
@@ -1431,13 +1431,26 @@ fn build_self_test_probe_urls_prioritizes_custom_204_and_skips_non_204_with_204_
     assert_eq!(
         non_204,
         vec![
-            crate::preaccel::generator::DEFAULT_DOMESTIC_204_PRIMARY.to_string(),
-            crate::preaccel::generator::DEFAULT_DOMESTIC_204_FALLBACK.to_string(),
+            crate::preaccel::generator::DEFAULT_DOMESTIC_HTTP_204_PRIMARY.to_string(),
+            crate::preaccel::generator::DEFAULT_DOMESTIC_HTTP_204_FALLBACK.to_string(),
+        ]
+    );
+
+    // Default Mihomo HTTPS 204 URL must be skipped by WinDivert's non-443 self-test while still
+    // yielding the two plaintext HTTP 204 fallback endpoints (never an empty Vec).
+    let https_default = build_self_test_probe_urls(
+        crate::preaccel::generator::DEFAULT_DOMESTIC_204_PRIMARY,
+    );
+    assert_eq!(
+        https_default,
+        vec![
+            crate::preaccel::generator::DEFAULT_DOMESTIC_HTTP_204_PRIMARY.to_string(),
+            crate::preaccel::generator::DEFAULT_DOMESTIC_HTTP_204_FALLBACK.to_string(),
         ]
     );
 
     let dedup = build_self_test_probe_urls(
-        crate::preaccel::generator::DEFAULT_DOMESTIC_204_PRIMARY,
+        crate::preaccel::generator::DEFAULT_DOMESTIC_HTTP_204_PRIMARY,
     );
     assert_eq!(dedup.len(), 2);
 }

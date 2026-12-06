@@ -6,7 +6,8 @@ use std::time::Duration;
 use catcloud_core::config;
 use catcloud_core::core_adapter::binary_resolver::compute_file_sha256;
 use catcloud_core::core_adapter::config_compiler::CompileInput;
-use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_runtime_dir;
+use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_tun_excludes;
+use catcloud_core::core_adapter::domestic_im_bypass::load_effective_domestic_im_bypass_cidrs_for_config;
 use catcloud_core::core_adapter::port_guard::AllocatedPorts;
 use catcloud_core::core_adapter::CoreAdapter;
 use catcloud_core::core_adapter::ReloadOutcome;
@@ -761,9 +762,16 @@ pub(in crate::commands) fn prepare_and_apply_backup_bundle_core(
         extra_fake_ip_filters: &[],
         group_filtered_members: &empty_filter,
     };
-    let mut compiled =
-        compile_mihomo_config_with_runtime_dir(&compile_input, Some(&state.paths.runtime_dir))
-            .map_err(|e| {
+    let im_bypass_cidrs = load_effective_domestic_im_bypass_cidrs_for_config(
+        &state.paths.root_data_dir,
+        &eff_candidate,
+    );
+    let mut compiled = compile_mihomo_config_with_tun_excludes(
+        &compile_input,
+        Some(&state.paths.runtime_dir),
+        &im_bypass_cidrs,
+    )
+    .map_err(|e| {
                 format!(
                     "备份配置编译预检失败，已拒绝恢复：{}",
                     format_mihomo_error_for_user(&e.to_string())

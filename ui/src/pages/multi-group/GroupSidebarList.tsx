@@ -20,7 +20,7 @@ import { handleCardKeyDown } from "./GroupNodeCard";
 
 type UiDict = ReturnType<typeof useUiDict>;
 
-export type CreateTemplateId = "manual" | "wsf" | "ai" | "download";
+export type CreateTemplateId = "manual" | "wsf" | "ai" | "github_download" | "download";
 
 interface CreateTemplateMeta {
   id: CreateTemplateId;
@@ -41,6 +41,21 @@ export const WSF_AUTHORITATIVE_MATCH_RULES: readonly string[] = [
   "DOMAIN-SUFFIX,devin.ai",
   "DOMAIN-SUFFIX,cognition.ai",
   "DOMAIN-SUFFIX,exafunction.com",
+];
+
+export const GITHUB_DOWNLOAD_MATCH_RULES: readonly string[] = [
+  "DOMAIN-SUFFIX,github.com",
+  "DOMAIN-SUFFIX,githubusercontent.com",
+  "DOMAIN-SUFFIX,githubassets.com",
+  "DOMAIN-SUFFIX,github.io",
+  "DOMAIN-SUFFIX,ghcr.io",
+  "DOMAIN-SUFFIX,github-cloud.s3.amazonaws.com",
+  "DOMAIN-SUFFIX,npmjs.org",
+  "DOMAIN-SUFFIX,pypi.org",
+  "DOMAIN-SUFFIX,files.pythonhosted.org",
+  "DOMAIN-SUFFIX,crates.io",
+  "DOMAIN-SUFFIX,static.crates.io",
+  "DOMAIN-SUFFIX,static.rust-lang.org",
 ];
 
 export const CREATE_TEMPLATES: readonly CreateTemplateMeta[] = [
@@ -82,6 +97,16 @@ export const CREATE_TEMPLATES: readonly CreateTemplateMeta[] = [
     ],
   },
   {
+    id: "github_download",
+    title: "GitHub / 开发下载加速",
+    desc: "独立分流大包与软件更新，优先高速节点不挤占家宽",
+    mode: "sticky_best",
+    switchMode: "graceful_new_only",
+    independentRouting: true,
+    formula: FORMULA_MAX_PERF,
+    matchRules: [...GITHUB_DOWNLOAD_MATCH_RULES],
+  },
+  {
     id: "download",
     title: "均衡高速",
     desc: "多条线路并发轮询分摊，下载传文件更快",
@@ -120,6 +145,15 @@ export function GroupSidebarList({
   onGroupDeleted,
 }: GroupSidebarListProps) {
   const multiGroupCreateHint = useAppSelector((s) => s.multiGroupCreateHint);
+  const groupDict = dict.groups as Record<string, string | undefined>;
+  const githubDownloadTitle =
+    groupDict.githubDownloadTemplateTitle || "GitHub / 开发下载加速";
+  const githubDownloadDesc =
+    groupDict.githubDownloadTemplateDesc ||
+    "独立分流大包与软件更新，优先高速节点不挤占家宽";
+  const githubDownloadHint =
+    groupDict.githubDownloadTemplateHint ||
+    "将自动开启独立分流（含 GitHub / Release / npm / PyPI / Crates 等 12 条下载源域名并优先高速节点，不挤占纯净家宽），去中间点选高速节点加入即可。";
 
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [newGroupName, setNewGroupName] = useState("");
@@ -135,9 +169,11 @@ export function GroupSidebarList({
     setShowCreateForm(true);
     if (multiGroupCreateHint === "wsf") {
       setNewGroupName((prev) => prev.trim() || "WSF / Devin 纯净专用");
+    } else if (multiGroupCreateHint === "github_download") {
+      setNewGroupName((prev) => prev.trim() || githubDownloadTitle);
     }
     appActions.consumeMultiGroupCreateHint();
-  }, [multiGroupCreateHint]);
+  }, [githubDownloadTitle, multiGroupCreateHint]);
 
   useEffect(() => {
     return () => {
@@ -240,7 +276,7 @@ export function GroupSidebarList({
         {showCreateForm && (
           <form
             onSubmit={(ev) => void handleCreateGroup(ev)}
-            className="mt-3 space-y-2.5 rounded-xl border border-[var(--line-strong)] bg-[var(--bg-elevated)] p-2.5"
+            className="mt-3 min-w-0 space-y-2.5 rounded-xl border border-[var(--line-strong)] bg-[var(--bg-elevated)] p-2.5"
           >
             <div>
               <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
@@ -260,25 +296,37 @@ export function GroupSidebarList({
               <div className="mb-1 text-[11px] font-medium text-[var(--text-secondary)]">
                 快捷场景（可选）
               </div>
-              <div className="space-y-1.5">
+              <div className="max-h-[240px] space-y-1.5 overflow-y-auto pr-0.5">
                 {CREATE_TEMPLATES.map((tpl) => {
                   const picked = newGroupTemplate === tpl.id;
+                  const tplTitle =
+                    tpl.id === "wsf"
+                      ? dict.groups.wsfTemplateTitle
+                      : tpl.id === "github_download"
+                        ? githubDownloadTitle
+                        : tpl.title;
+                  const tplDesc =
+                    tpl.id === "wsf"
+                      ? dict.groups.wsfTemplateDesc
+                      : tpl.id === "github_download"
+                        ? githubDownloadDesc
+                        : tpl.desc;
                   return (
                     <button
                       key={tpl.id}
                       type="button"
                       onClick={() => setNewGroupTemplate(tpl.id)}
-                      className={`w-full rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                      className={`w-full min-w-0 rounded-lg border px-2 py-1.5 text-left transition-colors ${
                         picked
                           ? "border-[var(--accent)] bg-[var(--accent-soft)]"
                           : "border-[var(--line)] bg-[var(--card)] hover:border-[var(--line-strong)]"
                       }`}
                     >
-                      <div className="text-[11px] font-semibold text-[var(--text)]">
-                        {tpl.id === "wsf" ? dict.groups.wsfTemplateTitle : tpl.title}
+                      <div className="break-words text-[11px] font-semibold leading-snug text-[var(--text)]">
+                        {tplTitle}
                       </div>
-                      <div className="mt-0.5 text-[10px] text-[var(--muted)]">
-                        {tpl.id === "wsf" ? dict.groups.wsfTemplateDesc : tpl.desc}
+                      <div className="mt-0.5 break-words text-[10px] leading-snug text-[var(--muted)]">
+                        {tplDesc}
                       </div>
                     </button>
                   );
@@ -286,10 +334,12 @@ export function GroupSidebarList({
               </div>
             </div>
 
-            <div className="text-[10px] leading-relaxed text-[var(--muted)]">
+            <div className="break-words text-[10px] leading-relaxed text-[var(--muted)]">
               {newGroupTemplate === "wsf"
                 ? "将自动开启独立分流与 Windsurf 防风控门禁（含 6 条官方域名并优先纯净家宽），去中间点选节点加入即可。"
-                : "新建后直接去中间点选节点加入即可，随时可在右侧抽屉调整门槛与分流规则。"}
+                : newGroupTemplate === "github_download"
+                  ? githubDownloadHint
+                  : "新建后直接去中间点选节点加入即可，随时可在右侧抽屉调整门槛与分流规则。"}
             </div>
 
             <button

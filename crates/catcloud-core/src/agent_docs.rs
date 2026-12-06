@@ -326,7 +326,7 @@ const ZH_DOC_02_PREACCEL: &str = r###"> 【语言锁定】请全程使用简体�
 
 ### 3. 三条硬红线（绝不能违背）
 1. **SNI 必须严格留空（`sni: ""` / VLESS `servername: ""`）**：国内云机房网关会直接阻断 TCP 443 上未备案的第三方域名 SNI！必须使用**纯 IP 自签 ECDSA 证书 + 空 SNI + `skip_cert_verify: true`**（只跳过到自己中转机的证书校验，不影响访问海外 HTTPS 网站的端到端加密）。
-2. **健康探针必须用国内 204**：保持默认 `http://connectivitycheck.platform.hicloud.com/generate_204` 或 `http://connect.rom.miui.com/generate_204`，严禁改为海外 `gstatic.com`。
+2. **健康探针必须用国内 204**：保持默认 `https://connectivitycheck.platform.hicloud.com/generate_204` 或 `https://connect.rom.miui.com/generate_204`，严禁改为海外 `gstatic.com`。
 3. **严禁把真实中转 IP 与密码发到公开仓库或公开论坛**。
 
 ### 4. 服务器一键部署脚本模板（Ubuntu / Debian，支持 `anytls` / `trojan`，跑完直接输出 `mmrelay://v1/...`）
@@ -878,7 +878,7 @@ const EN_DOC_02_PREACCEL: &str = r###"> [LANGUAGE LOCK] Reply strictly in Englis
 2. **Open TCP `443` inbound** in the cloud provider's Firewall / Security Group; to co-host **AnyTLS (TCP 443) + Hysteria2 (UDP 443)** on the same relay (sharing the same pure-IP self-signed cert with zero port conflict), also allow **UDP `443`** inbound. `mmrelay/v1` `protocol` supports `anytls`, `hysteria2` (alias `hy2`), `trojan`, and `vless` (pure-IP `:443`, empty `sni`, `skip_cert_verify: true`; CatCloud compiles `hysteria2` with conservative `up: "100 Mbps"` / `down: "200 Mbps"` limits to prevent campus Brutal congestion jitter).
 3. **Hard Compliance & Stability Rules**:
    - Keep `sni` (and VLESS `servername`) **strictly empty (`""`)** with a self-signed IP-SAN ECDSA certificate and `skip_cert_verify: true`; unfiled third-party SNIs on domestic `:443` are blocked by cloud gateways.
-   - Keep health probes domestic (`http://connectivitycheck.platform.hicloud.com/generate_204` or `http://connect.rom.miui.com/generate_204`); overseas `gstatic` URLs are rejected.
+   - Keep health probes domestic (`https://connectivitycheck.platform.hicloud.com/generate_204` or `https://connect.rom.miui.com/generate_204`); overseas `gstatic` URLs are rejected.
 4. **One-Shot Ubuntu/Debian Deployment Script (`anytls` default or `PROTO=trojan`, outputs `mmrelay://v1/...`)**:
 
 ```bash

@@ -2025,3 +2025,181 @@ fn v0212_tun_route_exclude_sniffer_http_override_and_im_process_direct_rules() {
         "dynamic_filter StickyBest group must include enabled node, got: {dyn_members:?}"
     );
 }
+
+#[test]
+fn v0213_qqex_github_dns_and_dynamic_im_tun_bypass_reconciliation_guards() {
+    let ports = sample_ports();
+    let nodes = vec![sample_node("n1", "Node-SG-01", 443, true)];
+    let empty_filtered = HashMap::new();
+
+    // 1. Windows IM process rules include QQEX.exe (7 entries total).
+    let win_im_rules = super::super::compiler::domestic_im_direct_process_rules_for_os("windows");
+    assert_eq!(win_im_rules.len(), 7);
+    assert!(win_im_rules.contains(&"PROCESS-NAME,QQEX.exe,DIRECT"));
+
+    // 2. AI DNS policy & fallback-filter include GitHub release/asset & dev download domains.
+    let mut cfg = AppConfig::default();
+    cfg.tun.enabled = true;
+    cfg.tun.bypass_domestic_im_tun = true;
+    cfg.rules_override.domestic_direct_enabled = true;
+    cfg.rules_override.custom_rules_only = false;
+    let extra_im = vec!["203.0.113.0/24".to_string(), "198.51.100.0/24".to_string()];
+
+    let compiled = super::super::compile_mihomo_config_with_tun_excludes(
+        &CompileInput {
+            config: &cfg,
+            nodes: &nodes,
+            groups: &[],
+            relays: &[],
+            controller_secret: "abcdef0123456789abcdef0123456789",
+            allocated_ports: &ports,
+            extra_prepend_rules: &[],
+            extra_fake_ip_filters: &[],
+            group_filtered_members: &empty_filtered,
+        },
+        None,
+        &extra_im,
+    )
+    .expect("compile with dynamic IM bypass CIDRs");
+
+    let ns_policy = compiled.value["dns"]["nameserver-policy"]
+        .as_mapping()
+        .expect("dns.nameserver-policy present");
+    for domain in [
+        "+.githubusercontent.com",
+        "+.githubassets.com",
+        "+.ghcr.io",
+        "+.npmjs.org",
+        "+.pypi.org",
+        "+.files.pythonhosted.org",
+        "+.crates.io",
+        "+.static.crates.io",
+    ] {
+        assert!(
+            ns_policy.contains_key(Value::String(domain.to_string())),
+            "missing `{domain}` in dns.nameserver-policy"
+        );
+    }
+
+    let excludes: Vec<&str> = compiled.value["tun"]["route-exclude-address"]
+        .as_sequence()
+        .expect("tun.route-exclude-address sequence")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(excludes.contains(&"203.0.113.0/24"));
+    assert!(excludes.contains(&"198.51.100.0/24"));
+
+    // 3. Unrelated inline_override_yaml preserves dynamic IM bypass CIDRs after reconciliation.
+    let mut cfg_unrelated_ov = cfg.clone();
+    cfg_unrelated_ov.rules_override.inline_override_yaml = Some("log-level: warning\n".to_string());
+    let compiled_ov = super::super::compile_mihomo_config_with_tun_excludes(
+        &CompileInput {
+            config: &cfg_unrelated_ov,
+            nodes: &nodes,
+            groups: &[],
+            relays: &[],
+            controller_secret: "abcdef0123456789abcdef0123456789",
+            allocated_ports: &ports,
+            extra_prepend_rules: &[],
+            extra_fake_ip_filters: &[],
+            group_filtered_members: &empty_filtered,
+        },
+        None,
+        &extra_im,
+    )
+    .expect("compile with unrelated inline override");
+    let ov_excludes: Vec<&str> = compiled_ov.value["tun"]["route-exclude-address"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        ov_excludes.contains(&"203.0.113.0/24"),
+        "unrelated inline_override_yaml must keep IM bypass CIDRs"
+    );
+
+    // 4. Inline override forcing `tun.auto-route: false` MUST strip IM bypass CIDRs (bad counterexample).
+    let mut cfg_no_autoroute = cfg.clone();
+    cfg_no_autoroute.rules_override.inline_override_yaml =
+        Some("tun:\n  auto-route: false\n".to_string());
+    let compiled_no_ar = super::super::compile_mihomo_config_with_tun_excludes(
+        &CompileInput {
+            config: &cfg_no_autoroute,
+            nodes: &nodes,
+            groups: &[],
+            relays: &[],
+            controller_secret: "abcdef0123456789abcdef0123456789",
+            allocated_ports: &ports,
+            extra_prepend_rules: &[],
+            extra_fake_ip_filters: &[],
+            group_filtered_members: &empty_filtered,
+        },
+        None,
+        &extra_im,
+    )
+    .expect("compile with inline tun.auto-route=false");
+    let no_ar_excludes: Vec<&str> = compiled_no_ar.value["tun"]["route-exclude-address"]
+        .as_sequence()
+        .map(|seq| seq.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    assert!(
+        !no_ar_excludes.contains(&"203.0.113.0/24"),
+        "tun.auto-route: false override must strip IM bypass CIDRs"
+    );
+
+    // 5. Explicit escape hatch `tun.route-exclude-address: []` stays empty even when IM CIDRs passed.
+    let mut cfg_escape = cfg.clone();
+    cfg_escape.rules_override.inline_override_yaml =
+        Some("tun:\n  route-exclude-address: []\n".to_string());
+    let compiled_escape = super::super::compile_mihomo_config_with_tun_excludes(
+        &CompileInput {
+            config: &cfg_escape,
+            nodes: &nodes,
+            groups: &[],
+            relays: &[],
+            controller_secret: "abcdef0123456789abcdef0123456789",
+            allocated_ports: &ports,
+            extra_prepend_rules: &[],
+            extra_fake_ip_filters: &[],
+            group_filtered_members: &empty_filtered,
+        },
+        None,
+        &extra_im,
+    )
+    .expect("compile with explicit empty route-exclude-address escape hatch");
+    assert_eq!(
+        compiled_escape.value["tun"]["route-exclude-address"]
+            .as_sequence()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    // 6. Disabling `bypass_domestic_im_tun` suppresses extra IM CIDRs even if passed.
+    let mut cfg_bypass_off = cfg.clone();
+    cfg_bypass_off.tun.bypass_domestic_im_tun = false;
+    let compiled_off = super::super::compile_mihomo_config_with_tun_excludes(
+        &CompileInput {
+            config: &cfg_bypass_off,
+            nodes: &nodes,
+            groups: &[],
+            relays: &[],
+            controller_secret: "abcdef0123456789abcdef0123456789",
+            allocated_ports: &ports,
+            extra_prepend_rules: &[],
+            extra_fake_ip_filters: &[],
+            group_filtered_members: &empty_filtered,
+        },
+        None,
+        &extra_im,
+    )
+    .expect("compile with bypass_domestic_im_tun=false");
+    let off_excludes: Vec<&str> = compiled_off.value["tun"]["route-exclude-address"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!off_excludes.contains(&"203.0.113.0/24"));
+}

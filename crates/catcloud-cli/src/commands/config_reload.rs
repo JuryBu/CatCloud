@@ -4,12 +4,15 @@ use anyhow::{Context, Result};
 use catcloud_core::config;
 use catcloud_core::core_adapter::config_compiler::{
     CompileInput, DanglingRuleRepairAction, GatewayExportOptions, GatewayExportOutput,
-    GatewayExportProfile, audit_dangling_global_rules, compile_mihomo_config_with_runtime_dir,
+    GatewayExportProfile, audit_dangling_global_rules, compile_mihomo_config_with_tun_excludes,
     export_gateway_yaml, format_static_validation_summary_zh, repair_dangling_global_rules,
     resolve_default_fallback_group_name, validate_compiled_yaml,
 };
 use catcloud_core::core_adapter::dns_diag::{
     DNS_TLS_STATUS_CERT_FAILED, DNS_TLS_STATUS_DEGRADED_RECOVERED,
+};
+use catcloud_core::core_adapter::domestic_im_bypass::{
+    filter_im_bypass_cidrs_matching_live, load_effective_domestic_im_bypass_cidrs_for_config,
 };
 use catcloud_core::core_adapter::port_guard::{
     AllocatedPorts, PortShiftNotice, allocate_safe_ports_for_hosts, is_port_available_tcp_udp,
@@ -1088,7 +1091,7 @@ fn summarize_l3_diff_reasons(old: &AppConfig, new: &AppConfig) -> Vec<String> {
     }
     if old.tun.enabled != new.tun.enabled {
         reasons.push(format!("tun.enabled: {} -> {}", old.tun.enabled, new.tun.enabled));
-    } else if new.tun.enabled && old.tun != new.tun {
+    } else if new.tun.enabled && catcloud_core::core_adapter::tun_config_requires_l3_diff(old, new) {
         reasons.push("tun settings changed (stack/mtu/route/device)".to_string());
     }
     if new.tun.enabled && old.dns.fake_ip_range.trim() != new.dns.fake_ip_range.trim() {
@@ -1119,7 +1122,9 @@ pub(super) async fn build_config_validate_payload(paths: &AppPaths) -> Result<(b
         resolve_compile_and_preview_ports(&cfg, &active_ports)?;
 
     let empty_filter = HashMap::new();
-    let compiled = compile_mihomo_config_with_runtime_dir(
+    let im_bypass_cidrs =
+        load_effective_domestic_im_bypass_cidrs_for_config(&paths.root_data_dir, &cfg);
+    let compiled = compile_mihomo_config_with_tun_excludes(
         &CompileInput {
             config: &cfg,
             nodes: &nodes,
@@ -1132,6 +1137,7 @@ pub(super) async fn build_config_validate_payload(paths: &AppPaths) -> Result<(b
             group_filtered_members: &empty_filter,
         },
         Some(&paths.runtime_dir),
+        &im_bypass_cidrs,
     )?;
     let relay_servers: Vec<String> = if cfg.preaccel.enabled {
         relays
@@ -1201,7 +1207,9 @@ async fn build_config_compile_result(
         resolve_compile_and_preview_ports(&cfg, &active_ports)?;
 
     let empty_filter = HashMap::new();
-    let compiled = compile_mihomo_config_with_runtime_dir(
+    let im_bypass_cidrs =
+        load_effective_domestic_im_bypass_cidrs_for_config(&paths.root_data_dir, &cfg);
+    let compiled = compile_mihomo_config_with_tun_excludes(
         &CompileInput {
             config: &cfg,
             nodes: &nodes,
@@ -1218,6 +1226,7 @@ async fn build_config_compile_result(
             group_filtered_members: &empty_filter,
         },
         Some(&paths.runtime_dir),
+        &im_bypass_cidrs,
     )?;
     let rendered_yaml = if reveal_secrets {
         compiled.yaml.clone()
@@ -1565,7 +1574,20 @@ pub(super) async fn run_config_reload_inner_with_options(
             .clone()
             .unwrap_or_else(generate_controller_secret);
         let empty_filter = HashMap::new();
-        let mut compiled = compile_mihomo_config_with_runtime_dir(
+        let disk_im_cidrs = load_effective_domestic_im_bypass_cidrs_for_config(
+            &paths.root_data_dir,
+            &effective_cfg,
+        );
+        let dry_run_im_cidrs = if core_running && !effective_allow_l3_restart {
+            let live_exclude =
+                catcloud_core::core_adapter::read_live_tun_route_exclude_from_path(
+                    &runtime_yaml_path,
+                );
+            filter_im_bypass_cidrs_matching_live(&disk_im_cidrs, live_exclude.as_deref())
+        } else {
+            disk_im_cidrs
+        };
+        let mut compiled = compile_mihomo_config_with_tun_excludes(
             &CompileInput {
                 config: &effective_cfg,
                 nodes: &nodes,
@@ -1578,6 +1600,7 @@ pub(super) async fn run_config_reload_inner_with_options(
                 group_filtered_members: &empty_filter,
             },
             Some(&paths.runtime_dir),
+            &dry_run_im_cidrs,
         )?;
         if !allow_tun {
             catcloud_core::core_adapter::enforce_tun_disabled_on_compiled(&mut compiled)?;
@@ -1610,7 +1633,11 @@ pub(super) async fn run_config_reload_inner_with_options(
             {
                 let next_route_exclude =
                     catcloud_core::core_adapter::compiled_tun_route_exclude(&compiled.value);
-                if live_route_exclude != next_route_exclude {
+                let live_set: std::collections::BTreeSet<&str> =
+                    live_route_exclude.iter().map(|s| s.trim()).collect();
+                let next_set: std::collections::BTreeSet<&str> =
+                    next_route_exclude.iter().map(|s| s.trim()).collect();
+                if live_set != next_set {
                     classified_level = ReloadLevel::L3CoreRestart;
                     requires_l3_restart = true;
                     let reason = format!(
@@ -1911,6 +1938,16 @@ pub(super) async fn run_config_reload_inner_with_options(
         }
     }
 
+    let disk_im_cidrs =
+        load_effective_domestic_im_bypass_cidrs_for_config(&paths.root_data_dir, &effective_cfg);
+    let reload_im_cidrs = if core_running && !effective_allow_l3_restart {
+        let live_exclude =
+            catcloud_core::core_adapter::read_live_tun_route_exclude_from_path(&runtime_yaml_path);
+        filter_im_bypass_cidrs_matching_live(&disk_im_cidrs, live_exclude.as_deref())
+    } else {
+        disk_im_cidrs
+    };
+
     let outcome = coordinator
         .apply_disk_reload(DiskReloadOptions {
             force: true,
@@ -1918,6 +1955,7 @@ pub(super) async fn run_config_reload_inner_with_options(
             allow_l3_restart: effective_allow_l3_restart,
             allow_tun,
             detach_on_drop,
+            extra_tun_route_exclude_cidrs: reload_im_cidrs,
             ..DiskReloadOptions::default()
         })
         .await;

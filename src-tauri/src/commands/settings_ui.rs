@@ -3,8 +3,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use base64::Engine as _;
 use catcloud_core::config;
+use catcloud_core::core_adapter::CoreAdapter;
 use catcloud_core::core_adapter::config_compiler::CompileInput;
-use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_runtime_dir;
+use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_tun_excludes;
+use catcloud_core::core_adapter::config_compiler::is_effective_domestic_im_tun_bypass_enabled;
+use catcloud_core::core_adapter::domestic_im_bypass::config_fake_ip_ranges;
+use catcloud_core::core_adapter::domestic_im_bypass::load_effective_domestic_im_bypass_cidrs_for_config;
+use catcloud_core::core_adapter::domestic_im_bypass::read_domestic_im_bypass_cache_status;
+use catcloud_core::core_adapter::domestic_im_bypass::refresh_domestic_im_bypass_cache;
 use catcloud_core::core_adapter::hot_reload::has_core_config_changes;
 use catcloud_core::core_adapter::port_guard::AllocatedPorts;
 use catcloud_core::models::AppConfig;
@@ -20,17 +26,20 @@ use crate::lifecycle;
 
 use crate::commands::core_lifecycle::check_third_party_tun_conflict_for_cfg;
 use crate::commands::core_lifecycle::format_third_party_tun_conflict_message;
+use crate::commands::core_lifecycle::prewarm_domestic_im_bypass_cache_if_needed;
 use crate::commands::core_lifecycle::schedule_global_to_rule_heap_reclaim;
 use crate::commands::core_lifecycle::start_core_internal;
 use crate::commands::core_lifecycle::stop_core_for_rollback_internal;
 use crate::commands::core_lifecycle::stop_core_internal;
 use crate::commands::core_lifecycle::stop_core_preserving_tun_intent_internal;
-use crate::commands::core_lifecycle::trigger_reload_if_running;
+use crate::commands::core_lifecycle::trigger_reload_if_running_impl;
+use crate::commands::core_lifecycle::trigger_reload_if_running_with_options;
 use crate::commands::hotkeys::sync_app_side_effects;
 use crate::commands::preaccel::spawn_refresh_443_entry_geo;
 use crate::commands::state::AppState;
 #[cfg(target_os = "windows")]
 use crate::commands::state::CapsuleDragAnchor;
+use crate::commands::state::DomesticImBypassStatusDto;
 use crate::commands::state::EVENT_CONFIG_UPDATED;
 use crate::commands::state::MAX_INLINE_OVERRIDE_YAML_BYTES;
 use crate::commands::state::NO_ENABLED_RELAY_ERROR;
@@ -216,7 +225,25 @@ where
         }
         started_core_here = true;
     } else if has_core_config_changes(&old, &next) {
-        if let Some(outcome) = trigger_reload_if_running(app, state, false).await {
+        let old_eff_im = is_effective_domestic_im_tun_bypass_enabled(&old);
+        let next_eff_im = is_effective_domestic_im_tun_bypass_enabled(&next);
+        let im_transition = (!old_eff_tun && next_eff_tun)
+            || (old_eff_im != next_eff_im)
+            || (old.dns.fake_ip_range.trim() != next.dns.fake_ip_range.trim());
+        if im_transition && next_eff_tun && next_eff_im {
+            prewarm_domestic_im_bypass_cache_if_needed(state, &next).await;
+        }
+        if let Some(outcome) = trigger_reload_if_running_impl(
+            app,
+            state,
+            false,
+            true,
+            false,
+            im_transition,
+            Some(&next),
+        )
+        .await
+        {
             if outcome.rejected {
                 let _ = config::save(&state.paths, &old);
                 if let Ok(mut guard) = state.config.write() {
@@ -450,9 +477,14 @@ fn validate_inline_override_yaml_compile(
         group_filtered_members: &empty_filter,
     };
 
-    let compiled =
-        compile_mihomo_config_with_runtime_dir(&input, Some(&state.paths.runtime_dir)).map_err(
-            |e| {
+    let im_bypass_cidrs =
+        load_effective_domestic_im_bypass_cidrs_for_config(&state.paths.root_data_dir, candidate_cfg);
+    let compiled = compile_mihomo_config_with_tun_excludes(
+        &input,
+        Some(&state.paths.runtime_dir),
+        &im_bypass_cidrs,
+    )
+    .map_err(|e| {
                 if has_inline {
                     format_inline_override_validation_error(&e.to_string())
                 } else {
@@ -1279,5 +1311,157 @@ pub async fn open_external_url(url: String) -> Result<String, String> {
         let _ = safe_url;
         Err("当前操作系统暂不支持自动打开外部链接，请手动复制链接后在浏览器打开".to_string())
     }
+}
+
+
+/// Pure read-only status of the local QQ / WeChat TUN route-exclude CIDR cache (0 outbound I/O).
+#[tauri::command]
+pub fn get_domestic_im_bypass_status(
+    state: State<'_, AppState>,
+) -> Result<DomesticImBypassStatusDto, String> {
+    let cfg = state.snapshot_config();
+    let cache = read_domestic_im_bypass_cache_status(&state.paths.root_data_dir);
+    let effective = is_effective_domestic_im_tun_bypass_enabled(&cfg);
+    let fake_ranges = config_fake_ip_ranges(&cfg);
+    let filtered_cidrs = catcloud_core::core_adapter::load_effective_domestic_im_bypass_cidrs(
+        &state.paths.root_data_dir,
+        true,
+        true,
+        true,
+        false,
+        &fake_ranges,
+    );
+    Ok(DomesticImBypassStatusDto {
+        enabled: cfg.tun.bypass_domestic_im_tun,
+        effective,
+        cidr_count: filtered_cidrs.len(),
+        cidrs: filtered_cidrs,
+        updated_at: cache.updated_at,
+        stale: cache.stale,
+        applied_live: false,
+        added_count: 0,
+        domains_queried: 0,
+        domains_resolved: 0,
+        message: None,
+    })
+}
+
+
+/// Actively resolve domestic QQ / WeChat entry CIDRs via direct AliDNS DoH, validate CN via
+/// `Country.mmdb`, update the local rolling cache, and optionally apply live to the running TUN core.
+#[tauri::command]
+pub async fn refresh_domestic_im_bypass_cidrs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    apply_live: Option<bool>,
+) -> Result<DomesticImBypassStatusDto, String> {
+    // Perform bounded DoH resolution strictly outside `config_transition_lock`.
+    let cfg_before = state.snapshot_config();
+    let fake_ranges: Vec<String> = config_fake_ip_ranges(&cfg_before)
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    let fake_range_refs: Vec<&str> = fake_ranges.iter().map(String::as_str).collect();
+    let refreshed = refresh_domestic_im_bypass_cache(
+        &state.paths.root_data_dir,
+        &state.paths.runtime_dir,
+        &fake_range_refs,
+    )
+    .await;
+
+    let want_live = apply_live.unwrap_or(true);
+    let mut applied_live = false;
+    let mut message: Option<String> = None;
+
+    // Acquire `config_transition_lock` before inspecting live config, re-reading cache,
+    // mutating `active_im_bypass_cidrs`, or triggering live reload to eliminate TOCTOU races.
+    let (final_enabled, final_effective, final_cidrs, final_updated_at, final_stale) = {
+        let _cfg_guard = state.config_transition_lock.lock().await;
+        let live_cfg = state.snapshot_config();
+        let effective = is_effective_domestic_im_tun_bypass_enabled(&live_cfg);
+        let cache = read_domestic_im_bypass_cache_status(&state.paths.root_data_dir);
+        let live_fake_ranges = config_fake_ip_ranges(&live_cfg);
+        let display_cidrs = catcloud_core::core_adapter::load_effective_domestic_im_bypass_cidrs(
+            &state.paths.root_data_dir,
+            true,
+            true,
+            true,
+            false,
+            &live_fake_ranges,
+        );
+        let effective_cidrs =
+            load_effective_domestic_im_bypass_cidrs_for_config(&state.paths.root_data_dir, &live_cfg);
+
+        if want_live && effective {
+            let status = state.adapter.status().await;
+            let tun_active_now = is_live_tun_active(&state, &live_cfg, &status, status.running);
+            if status.running && tun_active_now {
+                let prev_cidrs = state.snapshot_active_im_bypass_cidrs();
+                let prev_set: std::collections::BTreeSet<&str> =
+                    prev_cidrs.iter().map(String::as_str).collect();
+                let next_set: std::collections::BTreeSet<&str> =
+                    effective_cidrs.iter().map(String::as_str).collect();
+                if prev_set != next_set {
+                    state.set_active_im_bypass_cidrs(effective_cidrs.clone());
+                    if let Some(outcome) =
+                        trigger_reload_if_running_with_options(&app, &state, true, true).await
+                    {
+                        if outcome.applied {
+                            applied_live = true;
+                            message = Some(format!(
+                                "已实时更新并应用 {} 个 QQ / 微信绕过网段",
+                                effective_cidrs.len()
+                            ));
+                        } else {
+                            state.set_active_im_bypass_cidrs(prev_cidrs);
+                            let detail = outcome
+                                .error
+                                .as_deref()
+                                .map(format_mihomo_error_for_user)
+                                .unwrap_or_else(|| "已保留当前运行配置".to_string());
+                            message = Some(format!("已更新本地缓存，但热切生效失败：{detail}"));
+                        }
+                    } else {
+                        state.set_active_im_bypass_cidrs(prev_cidrs);
+                    }
+                }
+            }
+        }
+
+        (
+            live_cfg.tun.bypass_domestic_im_tun,
+            effective,
+            display_cidrs,
+            cache.updated_at.or(refreshed.updated_at.clone()),
+            cache.stale,
+        )
+    };
+
+    state.log_app_event(
+        "info",
+        "虚拟网卡",
+        &format!(
+            "手动刷新 QQ / 微信绕过网段：解析 {}/{} 域，缓存共 {} 个 /24（新增 {} 个，实时生效={}）",
+            refreshed.domains_resolved,
+            refreshed.domains_queried,
+            final_cidrs.len(),
+            refreshed.added_count,
+            applied_live,
+        ),
+    );
+
+    Ok(DomesticImBypassStatusDto {
+        enabled: final_enabled,
+        effective: final_effective,
+        cidr_count: final_cidrs.len(),
+        cidrs: final_cidrs,
+        updated_at: final_updated_at,
+        stale: final_stale,
+        applied_live,
+        added_count: refreshed.added_count,
+        domains_queried: refreshed.domains_queried,
+        domains_resolved: refreshed.domains_resolved,
+        message,
+    })
 }
 

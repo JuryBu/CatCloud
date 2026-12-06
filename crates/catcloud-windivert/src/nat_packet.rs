@@ -62,6 +62,7 @@ const NON_PROXY_COMMUNICATION_PROCESS_STEMS: &[&str] = &[
     // Domestic IM & collaboration
     "qq",
     "qqnt",
+    "qqex",
     "qqprotect",
     "qqprotectupd",
     "qqexternal",
@@ -2237,5 +2238,23 @@ pub async fn forward_redirected_stream_with_fail_cache(
             ) => {}
             _ = shutdown_rx.changed() => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_proxy_communication_stems_include_qqex_without_excluding_cli_tools() {
+        assert!(is_non_proxy_communication_process("QQEX.exe"));
+        assert!(is_non_proxy_communication_process("qqex.exe"));
+        assert!(is_non_proxy_communication_process(
+            r"C:\Program Files\Tencent\QQNT\QQEX.exe"
+        ));
+        assert!(is_non_proxy_communication_process("QQ.exe"));
+        assert!(is_non_proxy_communication_process("WeChat.exe"));
+        assert!(!is_non_proxy_communication_process("ssh.exe"));
+        assert!(!is_non_proxy_communication_process("git.exe"));
     }
 }

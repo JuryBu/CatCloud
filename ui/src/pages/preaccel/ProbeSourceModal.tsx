@@ -93,7 +93,7 @@ export function ProbeSourceModal({
               type="text"
               value={probeUrl}
               onChange={(e) => onProbeUrlChange(e.target.value)}
-              placeholder="http://connectivitycheck.platform.hicloud.com/generate_204"
+              placeholder="https://connectivitycheck.platform.hicloud.com/generate_204"
               className={`cc-mono w-full rounded-xl border bg-[var(--card)] px-3 py-2 text-xs text-[var(--text)] outline-none ${
                 probeValidation.ok
                   ? "border-[var(--line)] focus:border-[var(--accent)]"

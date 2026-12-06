@@ -30,12 +30,12 @@ export const DOMESTIC_PROBE_PRESETS = [
   {
     id: "hicloud",
     label: "华为国内检测（推荐）",
-    url: "http://connectivitycheck.platform.hicloud.com/generate_204",
+    url: "https://connectivitycheck.platform.hicloud.com/generate_204",
   },
   {
     id: "miui",
     label: "小米国内检测（备用）",
-    url: "http://connect.rom.miui.com/generate_204",
+    url: "https://connect.rom.miui.com/generate_204",
   },
 ] as const;
 

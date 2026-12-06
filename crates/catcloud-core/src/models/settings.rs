@@ -68,12 +68,23 @@ fn default_legacy_schema_version() -> u32 {
     1
 }
 
-/// Default domestic 204 connectivity probe URL (never use overseas domains).
+/// Default domestic HTTPS 204 connectivity probe URL (never use overseas domains).
+/// Uses HTTPS so Mihomo's `unified-delay: true` proxy-group health checks run without
+/// plaintext-HTTP deprecation warnings.
 pub const DEFAULT_PREACCEL_PROBE_URL: &str =
+    "https://connectivitycheck.platform.hicloud.com/generate_204";
+
+/// Default fallback domestic HTTPS 204 probe URL for networks blocking primary host/port.
+pub const DEFAULT_PREACCEL_FALLBACK_PROBE_URL: &str =
+    "https://connect.rom.miui.com/generate_204";
+
+/// Plaintext non-443 domestic HTTP 204 probe URLs reserved for WinDivert dataplane
+/// self-tests and campus captive-portal 302/200 hijack detection.
+pub const DEFAULT_PREACCEL_HTTP_PROBE_URL: &str =
     "http://connectivitycheck.platform.hicloud.com/generate_204";
 
-/// Default fallback domestic 204 probe URL for networks blocking primary host/port.
-pub const DEFAULT_PREACCEL_FALLBACK_PROBE_URL: &str =
+/// Secondary plaintext non-443 domestic HTTP 204 probe URL.
+pub const DEFAULT_PREACCEL_HTTP_FALLBACK_PROBE_URL: &str =
     "http://connect.rom.miui.com/generate_204";
 
 /// Default public GitHub repository for automatic updates.
@@ -349,6 +360,11 @@ pub struct TunConfig {
     /// so matching traffic bypasses the virtual NIC directly over the physical interface.
     #[serde(default)]
     pub route_exclude_addresses: Vec<String>,
+    /// Automatically resolve and exclude domestic IM (QQ/WeChat) long-connection `/24`
+    /// subnets from TUN L3 routing so IM traffic stays on the physical interface when
+    /// `domestic_direct_enabled == true`, `custom_rules_only == false`, and `auto_route == true`.
+    #[serde(default = "default_true_bool")]
+    pub bypass_domestic_im_tun: bool,
 }
 
 impl Default for TunConfig {
@@ -364,6 +380,7 @@ impl Default for TunConfig {
             mtu: 1500,
             device_name: "CatCloud".to_string(),
             route_exclude_addresses: Vec::new(),
+            bypass_domestic_im_tun: true,
         }
     }
 }
@@ -429,6 +446,17 @@ impl Default for DnsFallbackFilter {
                 "+.openai.com".to_string(),
                 "+.chatgpt.com".to_string(),
                 "+.github.com".to_string(),
+                "+.githubusercontent.com".to_string(),
+                "+.githubassets.com".to_string(),
+                "+.github.io".to_string(),
+                "+.github-cloud.s3.amazonaws.com".to_string(),
+                "+.ghcr.io".to_string(),
+                "+.npmjs.org".to_string(),
+                "+.pypi.org".to_string(),
+                "+.files.pythonhosted.org".to_string(),
+                "+.crates.io".to_string(),
+                "+.static.crates.io".to_string(),
+                "+.static.rust-lang.org".to_string(),
                 "+.windsurf.com".to_string(),
                 "+.codeium.com".to_string(),
             ],
@@ -949,6 +977,29 @@ impl PreAccelConfig {
     /// `standalone_windivert_enabled` toggle.
     pub fn wants_standalone_windivert(&self) -> bool {
         self.enabled && self.standalone_windivert_enabled
+    }
+
+    /// Idempotently upgrade legacy plaintext default Huawei/MIUI 204 probe URLs to their
+    /// HTTPS equivalents while preserving any user-customized domestic probe URL untouched.
+    pub fn upgrade_legacy_plaintext_default_probe_urls(&mut self) -> bool {
+        let mut changed = false;
+        if self
+            .probe_url
+            .trim()
+            .eq_ignore_ascii_case(DEFAULT_PREACCEL_HTTP_PROBE_URL)
+        {
+            self.probe_url = DEFAULT_PREACCEL_PROBE_URL.to_string();
+            changed = true;
+        }
+        if self
+            .fallback_probe_url
+            .trim()
+            .eq_ignore_ascii_case(DEFAULT_PREACCEL_HTTP_FALLBACK_PROBE_URL)
+        {
+            self.fallback_probe_url = DEFAULT_PREACCEL_FALLBACK_PROBE_URL.to_string();
+            changed = true;
+        }
+        changed
     }
 }
 

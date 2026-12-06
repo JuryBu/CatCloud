@@ -545,6 +545,45 @@ async fn resolve_host_via_doh(client: &reqwest::Client, host: &str) -> Vec<IpAdd
     Vec::new()
 }
 
+/// Resolve IPv4 (`A`) records for a single domain via direct AliDNS HTTPS DoH JSON
+/// (`223.5.5.5` with `223.6.6.6` fallback), filtering out Fake-IP and non-routable
+/// addresses while preserving answer order and deduplicating results.
+pub(crate) async fn resolve_ipv4_via_ali_doh(
+    client: &reqwest::Client,
+    host: &str,
+) -> Vec<Ipv4Addr> {
+    let Some(normalized) = normalize_host_key(host) else {
+        return Vec::new();
+    };
+    if !is_valid_doh_hostname(&normalized) {
+        return Vec::new();
+    }
+    for endpoint in DOH_ENDPOINTS {
+        let Some((status_a, ips_a)) = query_doh_records(client, endpoint, &normalized, "1").await
+        else {
+            continue;
+        };
+        let mut seen = HashSet::new();
+        let mut v4s = Vec::new();
+        for ip in ips_a {
+            let IpAddr::V4(v4) = ip else {
+                continue;
+            };
+            if !is_non_routable_or_fake_ip(IpAddr::V4(v4)) && seen.insert(v4) {
+                v4s.push(v4);
+            }
+        }
+        if !v4s.is_empty() {
+            return v4s;
+        }
+        // Authoritative NXDOMAIN (Status == 3): no need to query the fallback endpoint.
+        if status_a == 3 {
+            return Vec::new();
+        }
+    }
+    Vec::new()
+}
+
 /// Resolve and classify a deduplicated set of `:443` proxy server hostnames/IPs.
 ///
 /// Pure IP literals are classified locally with zero network I/O. Domain hosts are resolved

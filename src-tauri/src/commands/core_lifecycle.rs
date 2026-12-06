@@ -10,8 +10,15 @@ use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary;
 #[cfg(target_os = "windows")]
 use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary_with_exe_dir;
 use catcloud_core::core_adapter::config_compiler::CompileInput;
-use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_runtime_dir;
+use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_tun_excludes;
+use catcloud_core::core_adapter::config_compiler::is_effective_domestic_im_tun_bypass_enabled;
+use catcloud_core::core_adapter::domestic_im_bypass::config_fake_ip_ranges;
+use catcloud_core::core_adapter::domestic_im_bypass::filter_im_bypass_cidrs_matching_live;
+use catcloud_core::core_adapter::domestic_im_bypass::load_effective_domestic_im_bypass_cidrs_for_config;
+use catcloud_core::core_adapter::domestic_im_bypass::read_domestic_im_bypass_cache_status;
+use catcloud_core::core_adapter::domestic_im_bypass::refresh_domestic_im_bypass_cache;
 use catcloud_core::core_adapter::hot_reload::DiskReloadOptions;
+use catcloud_core::core_adapter::hot_reload::read_live_tun_route_exclude_from_path;
 use catcloud_core::core_adapter::mihomo::generate_controller_secret;
 use catcloud_core::core_adapter::mihomo::verify_config_with_binary;
 use catcloud_core::core_adapter::port_guard::AllocatedPorts;
@@ -193,9 +200,12 @@ pub(in crate::commands) fn refresh_node_proxy_name_map(state: &AppState) {
         extra_fake_ip_filters: &extra_filters,
         group_filtered_members: &empty_filter,
     };
-    if let Ok(compiled) =
-        compile_mihomo_config_with_runtime_dir(&input, Some(&state.paths.runtime_dir))
-    {
+    let im_bypass_cidrs = state.snapshot_active_im_bypass_cidrs();
+    if let Ok(compiled) = compile_mihomo_config_with_tun_excludes(
+        &input,
+        Some(&state.paths.runtime_dir),
+        &im_bypass_cidrs,
+    ) {
         state.set_last_effective_tun_mtu(Some(compiled.stats.effective_tun_mtu));
         state.set_node_proxy_name_map(compiled.node_id_to_proxy_name);
         state.set_compiled_group_ids(Some(
@@ -208,6 +218,42 @@ pub(in crate::commands) fn refresh_node_proxy_name_map(state: &AppState) {
     }
 }
 
+
+/// Prewarm the local domestic IM TUN bypass `/24` cache when empty or stale (<= 1.5s bounded).
+/// Callers must only invoke this when TUN + domestic IM bypass are actually becoming active so
+/// cold idle & system-proxy-only modes maintain strict 0 outbound DoH traffic.
+pub(in crate::commands) async fn prewarm_domestic_im_bypass_cache_if_needed(
+    state: &AppState,
+    cfg: &AppConfig,
+) {
+    if !is_effective_domestic_im_tun_bypass_enabled(cfg) {
+        return;
+    }
+    let status = read_domestic_im_bypass_cache_status(&state.paths.root_data_dir);
+    if !status.stale && !status.cached_cidrs.is_empty() {
+        return;
+    }
+    let fake_ranges = config_fake_ip_ranges(cfg);
+    let refreshed = refresh_domestic_im_bypass_cache(
+        &state.paths.root_data_dir,
+        &state.paths.runtime_dir,
+        &fake_ranges,
+    )
+    .await;
+    if refreshed.total_count > 0 {
+        state.log_app_event(
+            "info",
+            "虚拟网卡",
+            &format!(
+                "QQ / 微信物理网卡绕过网段已同步：共 {} 个 /24（本次解析 {}/{} 域，新增 {} 个）",
+                refreshed.total_count,
+                refreshed.domains_resolved,
+                refreshed.domains_queried,
+                refreshed.added_count,
+            ),
+        );
+    }
+}
 
 /// Start the managed Mihomo core subprocess (caller must hold `state.core_lifecycle_lock`).
 async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRuntimeInfoDto, String> {
@@ -394,6 +440,15 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
     }
     let eff_tun = eff_cfg.tun.enabled;
     let tun_need_elev = cfg.tun.enabled && !tun_ready;
+    // Resolve / refresh domestic IM TUN bypass `/24` CIDRs only when TUN is actually active
+    // and the domestic IM bypass guard is effective (strictly 0 DoH traffic in system-proxy-only
+    // or cold-idle states). Bounded to <= 1.5s and gracefully retains existing cache offline.
+    let im_bypass_cidrs = if eff_tun && is_effective_domestic_im_tun_bypass_enabled(&eff_cfg) {
+        prewarm_domestic_im_bypass_cache_if_needed(state, &eff_cfg).await;
+        load_effective_domestic_im_bypass_cidrs_for_config(&state.paths.root_data_dir, &eff_cfg)
+    } else {
+        Vec::new()
+    };
     let empty_filter = HashMap::new();
     let input = CompileInput {
         config: &eff_cfg,
@@ -406,12 +461,16 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         extra_fake_ip_filters: &extra_filters,
         group_filtered_members: &empty_filter,
     };
-    let mut compiled = compile_mihomo_config_with_runtime_dir(&input, Some(&state.paths.runtime_dir))
-        .map_err(|e| {
-            let msg = format_mihomo_error_for_user(&format!("生成代理配置失败：{e}"));
-            state.log_app_event("error", "核心", &msg);
-            msg
-        })?;
+    let mut compiled = compile_mihomo_config_with_tun_excludes(
+        &input,
+        Some(&state.paths.runtime_dir),
+        &im_bypass_cidrs,
+    )
+    .map_err(|e| {
+        let msg = format_mihomo_error_for_user(&format!("生成代理配置失败：{e}"));
+        state.log_app_event("error", "核心", &msg);
+        msg
+    })?;
     if !tun_ready {
         catcloud_core::core_adapter::enforce_tun_disabled_on_compiled(&mut compiled).map_err(
             |e| {
@@ -505,9 +564,11 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
     state.clear_app_error();
     let real_tun_active = status.running && eff_tun && status.tun_active_in_core;
     if real_tun_active {
+        state.set_active_im_bypass_cidrs(im_bypass_cidrs);
         state.set_tun_fallback_reason(None);
         state.set_third_party_tun_conflict(None);
     } else if eff_tun && !status.tun_active_in_core {
+        state.set_active_im_bypass_cidrs(Vec::new());
         let reason = format_tun_activation_failure_reason(status.last_error.as_deref());
         state.set_tun_fallback_reason(Some(reason.clone()));
         state.log_app_event("warning", "虚拟网卡", &reason);
@@ -537,6 +598,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
             "配置已勾选虚拟网卡（TUN），但当前非管理员权限，当前仅系统代理生效".to_string()
         }));
     } else {
+        state.set_active_im_bypass_cidrs(Vec::new());
         state.set_tun_fallback_reason(None);
         state.set_third_party_tun_conflict(None);
     }
@@ -737,6 +799,14 @@ pub async fn try_adopt_handoff_core_internal(
             )
         })
         .unwrap_or_default();
+    let runtime_yaml_path_for_im = state.hot_reload.runtime_yaml_path();
+    let disk_im_cidrs =
+        load_effective_domestic_im_bypass_cidrs_for_config(&state.paths.root_data_dir, &eff_cfg);
+    let live_route_exclude_for_im =
+        read_live_tun_route_exclude_from_path(&runtime_yaml_path_for_im);
+    let adopted_im_cidrs =
+        filter_im_bypass_cidrs_matching_live(&disk_im_cidrs, live_route_exclude_for_im.as_deref());
+    state.set_active_im_bypass_cidrs(adopted_im_cidrs.clone());
     let mut compiled_yaml_for_diff: Option<String> = None;
     let mut compiled_sha_for_diff: Option<String> = None;
     if let Ok((nodes, groups, relays)) = (|| -> Result<_, String> {
@@ -759,9 +829,11 @@ pub async fn try_adopt_handoff_core_internal(
             extra_fake_ip_filters: &extra_filters,
             group_filtered_members: &empty_filter,
         };
-        if let Ok(mut compiled) =
-            compile_mihomo_config_with_runtime_dir(&compile_input, Some(&state.paths.runtime_dir))
-        {
+        if let Ok(mut compiled) = compile_mihomo_config_with_tun_excludes(
+            &compile_input,
+            Some(&state.paths.runtime_dir),
+            &adopted_im_cidrs,
+        ) {
             if !sync_allow_tun {
                 let _ = catcloud_core::core_adapter::hot_reload::enforce_tun_disabled_on_compiled(
                     &mut compiled,
@@ -864,6 +936,7 @@ pub async fn try_adopt_handoff_core_internal(
                 allow_tun: sync_allow_tun,
                 extra_prepend_rules: extra_rules,
                 extra_fake_ip_filters: extra_filters,
+                extra_tun_route_exclude_cidrs: adopted_im_cidrs,
                 ..DiskReloadOptions::default()
             })
             .await;
@@ -910,6 +983,34 @@ pub async fn try_adopt_handoff_core_internal(
     // state so `suspended_for_tun` stays aligned both when TUN is active and when it is off.
     let latest_cfg = state.snapshot_config();
     let real_tun_active = is_live_tun_active(state, &latest_cfg, &status, status.running);
+    if real_tun_active && is_effective_domestic_im_tun_bypass_enabled(&latest_cfg) {
+        let cache_status = read_domestic_im_bypass_cache_status(&state.paths.root_data_dir);
+        if cache_status.stale || cache_status.cached_cidrs.is_empty() {
+            let data_dir = state.paths.root_data_dir.clone();
+            let runtime_dir = state.paths.runtime_dir.clone();
+            let fake_range = latest_cfg.dns.fake_ip_range.clone();
+            let app_logger = Arc::clone(&state.app_logger);
+            tauri::async_runtime::spawn(async move {
+                let fake_ranges: Vec<&str> = if fake_range.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![fake_range.trim()]
+                };
+                let refreshed =
+                    refresh_domestic_im_bypass_cache(&data_dir, &runtime_dir, &fake_ranges).await;
+                if refreshed.total_count > 0 {
+                    app_logger.append_line(
+                        "info",
+                        "虚拟网卡",
+                        &format!(
+                            "热切后后台已预热 QQ / 微信物理绕过网段缓存（{} 个 /24，下次重载或点击「刷新绕过网段」即生效）",
+                            refreshed.total_count
+                        ),
+                    );
+                }
+            });
+        }
+    }
     if real_tun_active {
         if latest_cfg.preaccel.enabled {
             let active_relays: Vec<String> = load_enabled_preaccel_relays(state)
@@ -975,6 +1076,7 @@ async fn stop_core_for_restart_locked(state: &AppState) -> Result<(), String> {
     state.set_node_proxy_name_map(HashMap::new());
     state.set_compiled_group_ids(None);
     state.set_last_effective_tun_mtu(None);
+    state.set_active_im_bypass_cidrs(Vec::new());
     state.hot_reload.reset_active_state().await;
     let status = state.adapter.status().await;
     state.update_cached_runtime(status);
@@ -1063,6 +1165,7 @@ pub(in crate::commands) async fn stop_core_locked(
     state.set_node_proxy_name_map(HashMap::new());
     state.set_compiled_group_ids(None);
     state.set_last_effective_tun_mtu(None);
+    state.set_active_im_bypass_cidrs(Vec::new());
     state.set_tun_fallback_reason(None);
     state.set_third_party_tun_conflict(None);
     let mut status = state.adapter.status().await;
@@ -1245,6 +1348,35 @@ pub(in crate::commands) async fn trigger_reload_if_running_with_force_close(
     allow_l3_restart: bool,
     close_switched_force_close_groups: bool,
 ) -> Option<ReloadOutcome> {
+    trigger_reload_if_running_impl(
+        app,
+        state,
+        force,
+        allow_l3_restart,
+        close_switched_force_close_groups,
+        false,
+        None,
+    )
+    .await
+}
+
+/// Full reload pipeline supporting explicit IM TUN bypass snapshot refresh and an explicit
+/// `target_cfg` override (used when callers like cross-process disk hot-reload validate and
+/// apply `next_cfg` before committing it into `state.config`).
+///
+/// Crucially, when `refresh_im_bypass_snapshot == false` (all routine L2 operations such as node
+/// switches, rule edits, subscription updates, or preaccel changes), this function strictly pins
+/// `state.snapshot_active_im_bypass_cidrs()` so background cache updates NEVER escalate a routine
+/// L2 hot reload into an unexpected L3 core restart.
+pub(in crate::commands) async fn trigger_reload_if_running_impl(
+    app: &AppHandle,
+    state: &AppState,
+    force: bool,
+    allow_l3_restart: bool,
+    close_switched_force_close_groups: bool,
+    refresh_im_bypass_snapshot: bool,
+    target_cfg: Option<&AppConfig>,
+) -> Option<ReloadOutcome> {
     let _lifecycle_guard = state.core_lifecycle_lock.lock().await;
     if state.shutting_down.load(Ordering::SeqCst) || !state.adapter.has_live_controller().await {
         return None;
@@ -1311,6 +1443,22 @@ pub(in crate::commands) async fn trigger_reload_if_running_with_force_close(
     // Preserve live TUN whenever the running core already has TUN active so an L2 reload
     // (e.g., node switch after a zero-downtime shell hot-swap) never silently tears down Wintun.
     let live_tun_preserved = prev_status.running && prev_status.tun_active_in_core;
+    let effective_target_cfg = target_cfg
+        .cloned()
+        .unwrap_or_else(|| (*state.snapshot_config()).clone());
+    let prev_im_cidrs = state.snapshot_active_im_bypass_cidrs();
+    let im_effective_in_target = effective_target_cfg.tun.enabled
+        && is_effective_domestic_im_tun_bypass_enabled(&effective_target_cfg);
+    let reload_im_cidrs = if !im_effective_in_target {
+        Vec::new()
+    } else if refresh_im_bypass_snapshot {
+        load_effective_domestic_im_bypass_cidrs_for_config(
+            &state.paths.root_data_dir,
+            &effective_target_cfg,
+        )
+    } else {
+        prev_im_cidrs.clone()
+    };
     let outcome = state
         .hot_reload
         .apply_disk_reload(DiskReloadOptions {
@@ -1320,6 +1468,7 @@ pub(in crate::commands) async fn trigger_reload_if_running_with_force_close(
             allow_tun: is_tun_privilege_ready(state) || live_tun_preserved,
             extra_prepend_rules: extra_rules,
             extra_fake_ip_filters: extra_filters,
+            extra_tun_route_exclude_cidrs: reload_im_cidrs.clone(),
             ..DiskReloadOptions::default()
         })
         .await;
@@ -1330,6 +1479,11 @@ pub(in crate::commands) async fn trigger_reload_if_running_with_force_close(
     let cfg = state.snapshot_config();
 
     if outcome.applied {
+        if !status.running || !status.tun_active_in_core || !im_effective_in_target {
+            state.set_active_im_bypass_cidrs(Vec::new());
+        } else if refresh_im_bypass_snapshot {
+            state.set_active_im_bypass_cidrs(reload_im_cidrs);
+        }
         refresh_node_proxy_name_map(state);
         state.clear_app_error();
         state.log_app_event(
@@ -2327,6 +2481,8 @@ pub async fn reload_core_config(
         return Ok(outcome);
     }
     // Core is stopped: still validate & compile candidate YAML so agents get real pre-flight feedback.
+    let offline_im_cidrs =
+        load_effective_domestic_im_bypass_cidrs_for_config(&state.paths.root_data_dir, &disk_cfg);
     let mut outcome = {
         let _lifecycle_guard = state.core_lifecycle_lock.lock().await;
         state
@@ -2336,6 +2492,7 @@ pub async fn reload_core_config(
                 verify_with_binary: true,
                 allow_l3_restart: false,
                 allow_tun: is_tun_privilege_ready(&state),
+                extra_tun_route_exclude_cidrs: offline_im_cidrs,
                 ..DiskReloadOptions::default()
             })
             .await
@@ -2490,7 +2647,19 @@ pub async fn set_tun_enabled_internal(
                 return Err(format!("开启虚拟网卡并启动代理核心失败：{err}"));
             }
         } else {
-            let reload_res = trigger_reload_if_running(app, state, true).await;
+            if is_effective_domestic_im_tun_bypass_enabled(&cfg) {
+                prewarm_domestic_im_bypass_cache_if_needed(state, &cfg).await;
+            }
+            let reload_res = trigger_reload_if_running_impl(
+                app,
+                state,
+                true,
+                true,
+                false,
+                true,
+                Some(&cfg),
+            )
+            .await;
             let failed_detail = match reload_res {
                 Some(outcome) if outcome.rejected => Some(
                     outcome

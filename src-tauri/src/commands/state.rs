@@ -230,6 +230,10 @@ pub struct AppState {
     /// across both `watchdog` and `account_guard` to prevent concurrent file clobbering.
     pub watchdog_snapshot: Mutex<Option<WatchdogStateSnapshot>>,
     pub recently_switched_out_until: RwLock<HashMap<(String, String), Instant>>,
+    /// Session-locked domestic IM TUN bypass `/24` CIDRs active for the current running core.
+    /// Updated on core start/restart, explicit user refresh, or L3-permitted config reload so
+    /// background cache updates never accidentally escalate routine L2 hot reloads to L3.
+    pub active_im_bypass_cidrs: RwLock<Vec<String>>,
 }
 
 
@@ -514,7 +518,23 @@ impl AppState {
             account_guard_status: RwLock::new(initial_guard_status),
             watchdog_snapshot: Mutex::new(None),
             recently_switched_out_until: RwLock::new(HashMap::new()),
+            active_im_bypass_cidrs: RwLock::new(Vec::new()),
         }
+    }
+
+    pub fn snapshot_active_im_bypass_cidrs(&self) -> Vec<String> {
+        self.active_im_bypass_cidrs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_active_im_bypass_cidrs(&self, cidrs: Vec<String>) {
+        let mut guard = self
+            .active_im_bypass_cidrs
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = cidrs;
     }
 
     /// Abort any in-flight runtime account-guard isolated probe core immediately so manual batch
@@ -1911,6 +1931,22 @@ pub struct UninstallTunServiceResultDto {
     pub cancelled: bool,
     pub service_status: TunServiceStatusDto,
     pub runtime: CoreRuntimeInfoDto,
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DomesticImBypassStatusDto {
+    pub enabled: bool,
+    pub effective: bool,
+    pub cidr_count: usize,
+    pub cidrs: Vec<String>,
+    pub updated_at: Option<String>,
+    pub stale: bool,
+    pub applied_live: bool,
+    pub added_count: usize,
+    pub domains_queried: usize,
+    pub domains_resolved: usize,
+    pub message: Option<String>,
 }
 
 

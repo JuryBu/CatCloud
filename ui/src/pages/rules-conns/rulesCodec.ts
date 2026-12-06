@@ -9,8 +9,8 @@ import {
   REGEX_RULE_TYPES,
   isRuleFlagToken,
   parseLogicalRuleParts,
-} from "../../utils/mihomoRuleParser";
-import { oneOfPref } from "../../utils/uiPrefs";
+} from "../../utils/mihomoRuleParser.ts";
+import { oneOfPref } from "../../utils/uiPrefs.ts";
 
 export type ActiveTab = "rules" | "connections";
 export type ConnSortKey = "down" | "up" | "rate" | "age" | "process";
@@ -135,6 +135,7 @@ export const RULE_VALUE_PLACEHOLDERS: Record<RuleMatchType, string> = {
 
 export const IM_DIRECT_PROCESS_RULES: ReadonlyArray<{ process: string; line: string }> = [
   { process: "QQ.exe", line: "PROCESS-NAME,QQ.exe,DIRECT" },
+  { process: "QQEX.exe", line: "PROCESS-NAME,QQEX.exe,DIRECT" },
   { process: "WeChat.exe", line: "PROCESS-NAME,WeChat.exe,DIRECT" },
   { process: "Weixin.exe", line: "PROCESS-NAME,Weixin.exe,DIRECT" },
 ];
@@ -215,6 +216,25 @@ export const AI_PRESETS_TEMPLATE: ReadonlyArray<Omit<AiPresetBundle, "targetGrou
         "devin.ai",
         "cognition.ai",
         "exafunction.com",
+      ],
+    },
+    {
+      id: "dev-github",
+      name: "GitHub / 开发下载",
+      desc: "GitHub 仓库、Release 资产、Raw 与常用开源包源",
+      domains: [
+        "github.com",
+        "githubusercontent.com",
+        "githubassets.com",
+        "github.io",
+        "github-cloud.s3.amazonaws.com",
+        "ghcr.io",
+        "npmjs.org",
+        "pypi.org",
+        "files.pythonhosted.org",
+        "crates.io",
+        "static.crates.io",
+        "static.rust-lang.org",
       ],
     },
   ];

@@ -349,6 +349,7 @@ export interface FullAppConfig {
     stack_mode?: TunStackMode;
     service_mode?: boolean;
     route_exclude_addresses?: string[];
+    bypass_domestic_im_tun?: boolean;
   };
   subscription?: {
     auto_refresh_traffic: boolean;
@@ -1380,4 +1381,18 @@ export interface HotSwapCoreResult {
   sha256: string | null;
   binary_path: string;
   message: string;
+}
+
+export interface DomesticImBypassStatusDto {
+  enabled: boolean;
+  effective: boolean;
+  cidr_count: number;
+  cidrs: string[];
+  updated_at: string | null;
+  stale: boolean;
+  applied_live: boolean;
+  added_count: number;
+  domains_queried: number;
+  domains_resolved: number;
+  message: string | null;
 }

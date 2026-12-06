@@ -227,6 +227,9 @@ pub fn migrate_config_in_memory(cfg: &mut AppConfig) -> bool {
         migrated = true;
     }
 
+    if cfg.preaccel.upgrade_legacy_plaintext_default_probe_urls() {
+        migrated = true;
+    }
     if !is_valid_domestic_probe_url(&cfg.preaccel.probe_url) {
         cfg.preaccel.probe_url = DEFAULT_PREACCEL_PROBE_URL.to_string();
         migrated = true;
@@ -1765,5 +1768,61 @@ mod tests {
         sub_cfg.subscription.normalize();
         assert_eq!(sub_cfg.subscription.traffic_refresh_interval_min, 5);
         assert!(validate_config(&sub_cfg).is_ok());
+    }
+
+    #[test]
+    fn migrates_legacy_plaintext_default_preaccel_probe_urls_idempotently_and_preserves_custom_urls()
+    {
+        let paths = temp_paths("preaccel-https-204-migration");
+        let mgr = ConfigManager::new(paths.clone());
+
+        // 1. Legacy v5 config with exact plaintext Huawei/MIUI defaults upgrades silently to HTTPS.
+        let legacy_raw = r#"{
+            "schema_version": 5,
+            "preaccel": {
+                "probe_url": "http://connectivitycheck.platform.hicloud.com/generate_204",
+                "fallback_probe_url": "http://connect.rom.miui.com/generate_204"
+            }
+        }"#;
+        std::fs::write(&paths.config_path, legacy_raw).unwrap();
+        let upgraded = mgr.load_or_init().expect("upgrade legacy plaintext 204 defaults");
+        assert_eq!(
+            upgraded.preaccel.probe_url,
+            "https://connectivitycheck.platform.hicloud.com/generate_204"
+        );
+        assert_eq!(
+            upgraded.preaccel.fallback_probe_url,
+            "https://connect.rom.miui.com/generate_204"
+        );
+        assert_eq!(upgraded.schema_version, CONFIG_SCHEMA_VERSION);
+        assert!(upgraded.tun.bypass_domestic_im_tun);
+
+        // Idempotency: second call reports false (no redundant disk rewrite).
+        let mut again = upgraded.clone();
+        assert!(
+            !again.preaccel.upgrade_legacy_plaintext_default_probe_urls(),
+            "second upgrade pass must be strictly idempotent"
+        );
+
+        // 2. User-customized plaintext domestic probe URLs must NEVER be overwritten.
+        let custom_raw = r#"{
+            "schema_version": 5,
+            "preaccel": {
+                "probe_url": "http://www.qualcomm.cn/generate_204",
+                "fallback_probe_url": "http://captive.v2ex.co/generate_204"
+            }
+        }"#;
+        std::fs::write(&paths.config_path, custom_raw).unwrap();
+        let preserved = mgr.load_or_init().expect("preserve custom plaintext domestic URLs");
+        assert_eq!(
+            preserved.preaccel.probe_url,
+            "http://www.qualcomm.cn/generate_204"
+        );
+        assert_eq!(
+            preserved.preaccel.fallback_probe_url,
+            "http://captive.v2ex.co/generate_204"
+        );
+
+        cleanup_dir(&paths);
     }
 }

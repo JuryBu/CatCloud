@@ -1,15 +1,16 @@
-import { AlertTriangle, Eye, EyeOff, Keyboard, Loader2, Shield, Trash2, X } from "lucide-react";
+import { AlertTriangle, Eye, EyeOff, Keyboard, Loader2, RefreshCw, Shield, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   type AppConfig,
+  type DomesticImBypassStatusDto,
   type RuntimeInfoDto,
   type TunStackMode,
   catcloudApi,
   formatErrorMessage,
 } from "../../api/tauri";
 import { AppSelect } from "../../components/AppSelect";
-import { normalizeUiLanguage, useUiDict } from "../../i18n";
+import { formatI18nTemplate, normalizeUiLanguage, useUiDict } from "../../i18n";
 import { appActions, useAppSelector } from "../../store/appStore";
 import type { PlatformOs } from "../../utils/platform";
 import {
@@ -62,6 +63,8 @@ export function SystemTab({
   const [serviceAction, setServiceAction] = useState<"install" | "repair" | "uninstall" | null>(
     null
   );
+  const [imBypassStatus, setImBypassStatus] = useState<DomesticImBypassStatusDto | null>(null);
+  const [imBypassRefreshing, setImBypassRefreshing] = useState(false);
   const tunAdminPromptBusy = useAppSelector((s) => s.tunAdminPromptBusy);
   const committedServiceMode = useAppSelector((s) => Boolean(s.config.tun_service_mode));
   const uiLang = normalizeUiLanguage(draft.personalization.ui_language);
@@ -87,6 +90,85 @@ export function SystemTab({
     if (!isWindows) return;
     void appActions.refreshTunServiceStatus();
   }, [isWindows]);
+
+  useEffect(() => {
+    let active = true;
+    void catcloudApi
+      .getDomesticImBypassStatus()
+      .then((res) => {
+        if (active) setImBypassStatus(res);
+      })
+      .catch(() => {
+        // Read-only status hint is best-effort and never blocks settings rendering.
+      });
+    return () => {
+      active = false;
+    };
+  }, [runtime.running, runtime.tun_enabled]);
+
+  const handleRefreshImBypass = async () => {
+    if (imBypassRefreshing) return;
+    setImBypassRefreshing(true);
+    try {
+      const res = await catcloudApi.refreshDomesticImBypassCidrs(true);
+      setImBypassStatus(res);
+      if (res.domains_resolved === 0) {
+        appActions.showToast(
+          formatI18nTemplate(dict.settings.tunImBypassRefreshEmptyToast, {
+            count: String(res.cidr_count),
+          }),
+          "warn"
+        );
+      } else if (!res.applied_live && res.message) {
+        appActions.showToast(res.message, "warn");
+      } else {
+        appActions.showToast(
+          res.applied_live
+            ? formatI18nTemplate(dict.settings.tunImBypassRefreshedLiveToast, {
+                count: String(res.cidr_count),
+              })
+            : formatI18nTemplate(dict.settings.tunImBypassRefreshedToast, {
+                count: String(res.cidr_count),
+                added: String(res.added_count),
+              }),
+          "ok"
+        );
+      }
+    } catch (err) {
+      appActions.showToast(
+        formatI18nTemplate(dict.settings.tunImBypassRefreshFailedToast, {
+          error: formatErrorMessage(err),
+        }),
+        "warn"
+      );
+    } finally {
+      setImBypassRefreshing(false);
+    }
+  };
+
+  const formatImBypassUpdatedAt = (iso: string | null): string => {
+    if (!iso) return "--";
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return iso.slice(0, 16).replace("T", " ");
+    const mm = String(dt.getMonth() + 1).padStart(2, "0");
+    const dd = String(dt.getDate()).padStart(2, "0");
+    const hh = String(dt.getHours()).padStart(2, "0");
+    const min = String(dt.getMinutes()).padStart(2, "0");
+    return `${mm}-${dd} ${hh}:${min}`;
+  };
+
+  const imBypassStatusLine = !ext.bypassDomesticImTun
+    ? dict.settings.tunImBypassStatusDisabled
+    : !ext.domesticDirectEnabled
+      ? dict.settings.tunImBypassStatusInactive
+      : imBypassStatus && imBypassStatus.enabled && !imBypassStatus.effective
+        ? dict.settings.tunImBypassStatusNotEffective
+        : imBypassStatus && imBypassStatus.cidr_count > 0
+          ? formatI18nTemplate(dict.settings.tunImBypassStatusCached, {
+              count: String(imBypassStatus.cidr_count),
+              time: formatImBypassUpdatedAt(imBypassStatus.updated_at),
+            })
+          : dict.settings.tunImBypassStatusEmpty;
 
   useEffect(() => {
     if (!confirmUninstallOpen) return;
@@ -476,6 +558,46 @@ export function SystemTab({
                 ["gvisor", "独立兼容引擎"],
               ]}
             />
+          </div>
+          <div className="space-y-1.5" data-testid="settings-tun-im-bypass-section">
+            <div data-testid="settings-tun-im-bypass-toggle">
+              <SwitchRow
+                title={dict.settings.tunImBypassTitle}
+                desc={dict.settings.tunImBypassDesc}
+                checked={ext.bypassDomesticImTun}
+                onChange={(v) => patchExt("bypassDomesticImTun", v)}
+              />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface)]/55 px-3 py-1.5 text-[11px] text-[var(--muted)]">
+              <span
+                className="min-w-0 flex-1 truncate"
+                title={
+                  imBypassStatus?.cidrs.length
+                    ? imBypassStatus.cidrs.join(", ")
+                    : imBypassStatusLine
+                }
+              >
+                {imBypassStatusLine}
+              </span>
+              <button
+                type="button"
+                data-testid="settings-tun-im-bypass-refresh"
+                disabled={imBypassRefreshing || !ext.bypassDomesticImTun || !ext.domesticDirectEnabled}
+                onClick={() => void handleRefreshImBypass()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)] disabled:cursor-not-allowed disabled:opacity-55"
+              >
+                {imBypassRefreshing ? (
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3 w-3 shrink-0" />
+                )}
+                <span>
+                  {imBypassRefreshing
+                    ? dict.settings.tunImBypassRefreshingBtn
+                    : dict.settings.tunImBypassRefreshBtn}
+                </span>
+              </button>
+            </div>
           </div>
           <label className="block text-[11px] text-[var(--muted)]">
             <span className="font-medium text-[var(--text-secondary)]">

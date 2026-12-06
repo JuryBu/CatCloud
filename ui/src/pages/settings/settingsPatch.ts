@@ -78,6 +78,7 @@ export interface ExtendedSettings {
   subTrafficAutoRefresh: boolean;
   subTrafficRefreshIntervalMin: number;
   tunRouteExcludeAddresses: string;
+  bypassDomesticImTun: boolean;
 }
 
 export const DEFAULT_WEBUI_ENTRIES: WebUiEntry[] = [
@@ -122,7 +123,8 @@ export const DEFAULT_EXTENDED: ExtendedSettings = {
   fallbackFilterGeoip: true,
   fallbackFilterGeoipCode: "CN",
   fallbackFilterIpcidr: "240.0.0.0/4, 0.0.0.0/32, 198.51.100.0/24",
-  fallbackFilterDomain: "+.google.com, +.github.com, +.youtube.com",
+  fallbackFilterDomain:
+    "+.google.com, +.github.com, +.githubusercontent.com, +.githubassets.com, +.github.io, +.github-cloud.s3.amazonaws.com, +.ghcr.io, +.npmjs.org, +.pypi.org, +.files.pythonhosted.org, +.crates.io, +.static.crates.io, +.static.rust-lang.org, +.youtube.com",
   appendRules: "",
   overrideScriptPath: "",
   startupScriptPath: "",
@@ -145,6 +147,7 @@ export const DEFAULT_EXTENDED: ExtendedSettings = {
   subTrafficAutoRefresh: true,
   subTrafficRefreshIntervalMin: SUB_TRAFFIC_INTERVAL_DEFAULT,
   tunRouteExcludeAddresses: "",
+  bypassDomesticImTun: true,
 };
 
 export function getShellEnvOptionsForOs(
@@ -580,6 +583,10 @@ export function hydrateExtendedFromFullConfig(full: FullAppConfig): ExtendedSett
     tunRouteExcludeAddresses: Array.isArray(full.tun?.route_exclude_addresses)
       ? parseTunRouteExcludeAddresses(full.tun.route_exclude_addresses.join("\n")).join("\n")
       : DEFAULT_EXTENDED.tunRouteExcludeAddresses,
+    bypassDomesticImTun:
+      typeof full.tun?.bypass_domestic_im_tun === "boolean"
+        ? full.tun.bypass_domestic_im_tun
+        : DEFAULT_EXTENDED.bypassDomesticImTun,
   };
 }
 
@@ -602,6 +609,7 @@ export function buildExtendedPatch(
     },
     tun: {
       route_exclude_addresses: parseTunRouteExcludeAddresses(ext.tunRouteExcludeAddresses),
+      bypass_domestic_im_tun: ext.bypassDomesticImTun,
     },
     subscription: {
       auto_refresh_traffic: ext.subTrafficAutoRefresh,

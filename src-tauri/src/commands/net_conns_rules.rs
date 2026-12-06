@@ -11,8 +11,9 @@ use catcloud_core::core_adapter::config_compiler::GatewayExportOptions;
 use catcloud_core::core_adapter::config_compiler::GatewayExportOutput;
 use catcloud_core::core_adapter::config_compiler::GatewayExportProfile;
 use catcloud_core::core_adapter::config_compiler::StaticValidationReport;
-use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_runtime_dir;
+use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_tun_excludes;
 use catcloud_core::core_adapter::config_compiler::export_gateway_yaml as core_export_gateway_yaml;
+use catcloud_core::core_adapter::domestic_im_bypass::load_effective_domestic_im_bypass_cidrs_for_config;
 use catcloud_core::core_adapter::config_compiler::parse_bulk_rules_text;
 use catcloud_core::core_adapter::config_compiler::redact_compiled_yaml_for_preview;
 use catcloud_core::core_adapter::port_guard::AllocatedPorts;
@@ -716,8 +717,14 @@ pub fn compile_preview_yaml(state: State<'_, AppState>) -> Result<CompiledYamlPr
         extra_fake_ip_filters: &[],
         group_filtered_members: &empty_filter,
     };
-    let compiled = compile_mihomo_config_with_runtime_dir(&input, Some(&state.paths.runtime_dir))
-        .map_err(|e| e.to_string())?;
+    let im_bypass_cidrs =
+        load_effective_domestic_im_bypass_cidrs_for_config(&state.paths.root_data_dir, &cfg);
+    let compiled = compile_mihomo_config_with_tun_excludes(
+        &input,
+        Some(&state.paths.runtime_dir),
+        &im_bypass_cidrs,
+    )
+    .map_err(|e| e.to_string())?;
     let redacted_yaml =
         redact_compiled_yaml_for_preview(&compiled, &relays).map_err(|e| e.to_string())?;
     Ok(CompiledYamlPreviewDto {

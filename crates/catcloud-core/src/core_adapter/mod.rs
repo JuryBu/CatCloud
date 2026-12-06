@@ -1,6 +1,7 @@
 pub mod binary_resolver;
 pub mod config_compiler;
 pub mod dns_diag;
+pub mod domestic_im_bypass;
 pub mod helper_service;
 pub mod hot_reload;
 pub mod mihomo;
@@ -31,8 +32,10 @@ pub use config_compiler::{
     StaticValidationReport, apply_yaml_merge_patch, audit_dangling_global_rules,
     build_default_ai_routing_rules, cascade_group_name_change_in_global_rules,
     collect_valid_rule_target_names, compile_mihomo_config,
-    compile_mihomo_config_with_runtime_dir, expand_group_match_rule, extract_mihomo_rule_target,
+    compile_mihomo_config_with_runtime_dir, compile_mihomo_config_with_tun_excludes,
+    expand_group_match_rule, extract_mihomo_rule_target,
     format_static_validation_summary_zh, is_builtin_mihomo_rule_target,
+    is_effective_domestic_im_tun_bypass_enabled,
     redact_compiled_yaml_for_preview, repair_dangling_global_rules,
     resolve_default_fallback_group_name, rewrite_mihomo_rule_target,
     sanitize_business_node_transport, validate_compiled_yaml,
@@ -41,6 +44,16 @@ pub use dns_diag::{
     DNS_TLS_CATEGORY, DNS_TLS_STATUS_CERT_FAILED, DNS_TLS_STATUS_DEGRADED_RECOVERED,
     DNS_TLS_STATUS_HEALTHY, DnsTlsDiagnostics, analyze_dns_tls_diagnostics,
     analyze_dns_tls_diagnostics_from_log_file,
+};
+pub use domestic_im_bypass::{
+    DOMESTIC_IM_BYPASS_CACHE_FILENAME, DOMESTIC_IM_BYPASS_CACHE_TTL_SECS,
+    DOMESTIC_IM_BYPASS_DOMAINS, DOMESTIC_IM_BYPASS_REFRESH_INTERVAL_SECS,
+    DomesticImBypassCacheStatus, DomesticImBypassRefreshResult, MAX_DOMESTIC_IM_BYPASS_CIDRS,
+    cache_file_path as domestic_im_bypass_cache_path, config_fake_ip_ranges,
+    filter_im_bypass_cidrs_matching_live, ipv4_to_validated_bypass_slash24,
+    is_ip_strictly_cn_for_tun_bypass, load_effective_domestic_im_bypass_cidrs,
+    load_effective_domestic_im_bypass_cidrs_for_config, read_domestic_im_bypass_cache_status,
+    refresh_domestic_im_bypass_cache,
 };
 pub use helper_service::{
     ClaimHandoffRpcParams, HELPER_BINARY_NAME, HELPER_MAX_RESPONSE_BYTES, HELPER_PROTOCOL_VERSION,
@@ -67,7 +80,7 @@ pub use hot_reload::{
     DiskReloadSnapshot, HotReloadCoordinator, HotReloadDebouncer, classify_config_diff,
     compiled_tun_inet4_address, compiled_tun_route_exclude, enforce_tun_disabled_on_compiled,
     has_core_config_changes, read_live_tun_inet4_address_from_path, read_live_tun_mtu_from_path,
-    read_live_tun_route_exclude_from_path, read_runtime_yaml_tun_mtu,
+    read_live_tun_route_exclude_from_path, read_runtime_yaml_tun_mtu, tun_config_requires_l3_diff,
 };
 pub use mihomo::{
     CORE_HANDOFF_TICKET_FILENAME, ControllerEndpointSource, CoreHandoffMode, CoreHandoffTicket,

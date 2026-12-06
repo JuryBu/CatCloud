@@ -726,6 +726,8 @@ pub fn run_with_paths(paths: AppPaths) {
             commands::open_app_dir,
             commands::open_web_ui,
             commands::open_external_url,
+            commands::get_domestic_im_bypass_status,
+            commands::refresh_domestic_im_bypass_cidrs,
         ])
         .on_window_event(lifecycle::handle_window_event_with_state)
         .setup(move |app| {

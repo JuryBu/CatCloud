@@ -704,6 +704,17 @@ pub(super) fn build_dns_section(
         "+.cognition.ai",
         "+.exafunction.com",
         "+.github.com",
+        "+.githubusercontent.com",
+        "+.githubassets.com",
+        "+.github.io",
+        "+.github-cloud.s3.amazonaws.com",
+        "+.ghcr.io",
+        "+.npmjs.org",
+        "+.pypi.org",
+        "+.files.pythonhosted.org",
+        "+.crates.io",
+        "+.static.crates.io",
+        "+.static.rust-lang.org",
         "+.x.com",
         "+.twitter.com",
         "+.twimg.com",
@@ -1101,6 +1112,28 @@ pub fn build_tun_route_exclude_addresses_with_extras(
     relay_cidrs: &[String],
     user_cidrs: &[String],
 ) -> Vec<String> {
+    build_tun_route_exclude_addresses_with_all_extras(fake_ip_ranges, relay_cidrs, user_cidrs, &[])
+}
+
+/// Returns true when automatic domestic IM (QQ/WeChat) L3 TUN bypass CIDRs are eligible to be
+/// injected into `tun.route-exclude-address` under the current configuration.
+pub fn is_effective_domestic_im_tun_bypass_enabled(cfg: &AppConfig) -> bool {
+    cfg.tun.bypass_domestic_im_tun
+        && cfg.tun.auto_route
+        && cfg.rules_override.domestic_direct_enabled
+        && !cfg.rules_override.custom_rules_only
+}
+
+/// Build `tun.route-exclude-address` combining standard private/LAN CIDRs, public literal domestic
+/// relay CIDRs (`/32` / `/128`), validated user-configured bypass CIDRs, and validated dynamic
+/// domestic IM bypass CIDRs (`/24`), deduplicated and strictly filtered against all active Fake-IP
+/// ranges.
+pub fn build_tun_route_exclude_addresses_with_all_extras(
+    fake_ip_ranges: &[&str],
+    relay_cidrs: &[String],
+    user_cidrs: &[String],
+    im_bypass_cidrs: &[String],
+) -> Vec<String> {
     let active_ranges: Vec<&str> = fake_ip_ranges
         .iter()
         .map(|s| s.trim())
@@ -1120,8 +1153,8 @@ pub fn build_tun_route_exclude_addresses_with_extras(
             out.push(trimmed.to_string());
         }
     }
-    for raw_user in user_cidrs {
-        let Ok(canonical) = crate::config::normalize_tun_route_exclude_entry(raw_user) else {
+    for raw_extra in user_cidrs.iter().chain(im_bypass_cidrs.iter()) {
+        let Ok(canonical) = crate::config::normalize_tun_route_exclude_entry(raw_extra) else {
             continue;
         };
         if active_ranges
@@ -1291,10 +1324,20 @@ pub(super) fn build_tun_section(cfg: &AppConfig, effective_mtu: u16) -> Mapping 
     build_tun_section_with_relays(cfg, effective_mtu, &[])
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build_tun_section_with_relays(
     cfg: &AppConfig,
     effective_mtu: u16,
     relay_exclude_cidrs: &[String],
+) -> Mapping {
+    build_tun_section_with_relays_and_im_bypass(cfg, effective_mtu, relay_exclude_cidrs, &[])
+}
+
+pub(super) fn build_tun_section_with_relays_and_im_bypass(
+    cfg: &AppConfig,
+    effective_mtu: u16,
+    relay_exclude_cidrs: &[String],
+    im_bypass_cidrs: &[String],
 ) -> Mapping {
     let tun = &cfg.tun;
     let mut map = Mapping::new();
@@ -1313,10 +1356,16 @@ pub(super) fn build_tun_section_with_relays(
     insert_bool(&mut map, "strict-route", tun.strict_route);
     insert_bool(&mut map, "endpoint-independent-nat", false);
     insert_u64(&mut map, "mtu", u64::from(effective_mtu));
-    let route_exclude = build_tun_route_exclude_addresses_with_extras(
+    let effective_im_cidrs: &[String] = if is_effective_domestic_im_tun_bypass_enabled(cfg) {
+        im_bypass_cidrs
+    } else {
+        &[]
+    };
+    let route_exclude = build_tun_route_exclude_addresses_with_all_extras(
         &[&cfg.dns.fake_ip_range],
         relay_exclude_cidrs,
         &cfg.tun.route_exclude_addresses,
+        effective_im_cidrs,
     );
     if !route_exclude.is_empty() {
         map.insert(

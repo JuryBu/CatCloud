@@ -3,8 +3,9 @@
 use anyhow::Result;
 use catcloud_core::config::{self, ValidationSeverity};
 use catcloud_core::core_adapter::config_compiler::{
-    CompileInput, compile_mihomo_config_with_runtime_dir,
+    CompileInput, compile_mihomo_config_with_tun_excludes,
 };
+use catcloud_core::core_adapter::domestic_im_bypass::load_effective_domestic_im_bypass_cidrs_for_config;
 use catcloud_core::core_adapter::dns_diag::{
     DNS_TLS_STATUS_CERT_FAILED, DNS_TLS_STATUS_DEGRADED_RECOVERED, DnsTlsDiagnostics,
     analyze_dns_tls_diagnostics, analyze_dns_tls_diagnostics_from_log_file,
@@ -1317,7 +1318,9 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
         shifted: Vec::new(),
     };
     let empty_filter = HashMap::new();
-    let compile_res = compile_mihomo_config_with_runtime_dir(
+    let im_bypass_cidrs =
+        load_effective_domestic_im_bypass_cidrs_for_config(&paths.root_data_dir, &cfg);
+    let compile_res = compile_mihomo_config_with_tun_excludes(
         &CompileInput {
             config: &cfg,
             nodes: &nodes,
@@ -1330,6 +1333,7 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
             group_filtered_members: &empty_filter,
         },
         Some(&paths.runtime_dir),
+        &im_bypass_cidrs,
     );
     let (compile_ok, compile_err, compile_warn_count, compile_stats) = match compile_res {
         Ok(c) => {
@@ -2004,7 +2008,9 @@ pub(super) async fn build_net_match_payload(
         shifted: Vec::new(),
     };
     let empty_filter = HashMap::new();
-    let compiled = compile_mihomo_config_with_runtime_dir(
+    let im_bypass_cidrs =
+        load_effective_domestic_im_bypass_cidrs_for_config(&paths.root_data_dir, &cfg);
+    let compiled = compile_mihomo_config_with_tun_excludes(
         &CompileInput {
             config: &cfg,
             nodes: &nodes,
@@ -2017,6 +2023,7 @@ pub(super) async fn build_net_match_payload(
             group_filtered_members: &empty_filter,
         },
         Some(&paths.runtime_dir),
+        &im_bypass_cidrs,
     )?;
 
     let bypass_fake_ip = matches_compiled_fake_ip_filter(&compiled.value, &host);

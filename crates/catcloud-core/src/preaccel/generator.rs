@@ -22,12 +22,21 @@ pub const PREACCEL_FALLBACK_GROUP: &str = "🔄 预加速自动双活";
 /// Re-export inner `load-balance` group name for multi-cloud physical host aggregation.
 pub const PREACCEL_LB_GROUP: &str = PREACCEL_LB_GROUP_NAME;
 
-/// Primary domestic 204 health-check URL (Huawei Cloud).
+/// Primary domestic HTTPS 204 health-check URL (Huawei Cloud) for Mihomo proxy groups.
 pub const DEFAULT_DOMESTIC_204_PRIMARY: &str =
+    "https://connectivitycheck.platform.hicloud.com/generate_204";
+
+/// Secondary domestic HTTPS 204 health-check URL (Xiaomi MIUI) for Mihomo proxy groups.
+pub const DEFAULT_DOMESTIC_204_FALLBACK: &str = "https://connect.rom.miui.com/generate_204";
+
+/// Plaintext non-443 domestic HTTP 204 primary URL reserved for WinDivert dataplane
+/// self-tests and campus captive-portal detection.
+pub const DEFAULT_DOMESTIC_HTTP_204_PRIMARY: &str =
     "http://connectivitycheck.platform.hicloud.com/generate_204";
 
-/// Secondary domestic 204 health-check URL (Xiaomi MIUI).
-pub const DEFAULT_DOMESTIC_204_FALLBACK: &str = "http://connect.rom.miui.com/generate_204";
+/// Plaintext non-443 domestic HTTP 204 fallback URL reserved for WinDivert dataplane
+/// self-tests and campus captive-portal detection.
+pub const DEFAULT_DOMESTIC_HTTP_204_FALLBACK: &str = "http://connect.rom.miui.com/generate_204";
 
 /// Additional overseas captive/probe endpoints disallowed for domestic pre-acceleration probes.
 const EXTRA_FORBIDDEN_OVERSEAS_PROBE_SUFFIXES: &[&str] = &[

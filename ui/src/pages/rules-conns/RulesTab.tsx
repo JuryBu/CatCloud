@@ -1167,7 +1167,7 @@ export function RulesTab({ onRulesCountChange }: RulesTabProps) {
               type="button"
               disabled={savingRules || loadingRules}
               onClick={() => void handleAddImDirectRules()}
-              title="一键向优先匹配层去重添加 QQ.exe、WeChat.exe、Weixin.exe 进程直连，防止无地理库时国内 IM 纯 IP 流量绕海外"
+              title="一键向优先匹配层去重添加 QQ.exe、QQEX.exe、WeChat.exe、Weixin.exe 进程直连，防止无地理库时国内 IM 纯 IP 流量绕海外"
               className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
                 imDirectAllPresent
                   ? "border-[var(--green)]/40 bg-[var(--green-soft)]/70 text-[var(--green)]"

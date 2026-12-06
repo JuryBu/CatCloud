@@ -68,8 +68,8 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   preaccel: {
     enabled: true,
     skip_443_native: true,
-    probe_url: "http://connectivitycheck.platform.hicloud.com/generate_204",
-    fallback_probe_url: "http://connect.rom.miui.com/generate_204",
+    probe_url: "https://connectivitycheck.platform.hicloud.com/generate_204",
+    fallback_probe_url: "https://connect.rom.miui.com/generate_204",
     campus_portal_guard: true,
     global_bypass_enabled: false,
     standalone_windivert_enabled: true,

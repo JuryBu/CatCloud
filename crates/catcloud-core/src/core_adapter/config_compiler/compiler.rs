@@ -45,6 +45,17 @@ pub fn compile_mihomo_config_with_runtime_dir(
     input: &CompileInput<'_>,
     runtime_dir: Option<&Path>,
 ) -> CatResult<CompiledCoreConfig> {
+    compile_mihomo_config_with_tun_excludes(input, runtime_dir, &[])
+}
+
+/// Compile a full Mihomo YAML configuration with optional `runtime_dir` GeoData detection and
+/// additional dynamic domestic IM L3 TUN bypass CIDRs (`/24`), keeping `CompileInput` backwards
+/// compatible with all existing callers and tests.
+pub fn compile_mihomo_config_with_tun_excludes(
+    input: &CompileInput<'_>,
+    runtime_dir: Option<&Path>,
+    extra_tun_route_exclude_cidrs: &[String],
+) -> CatResult<CompiledCoreConfig> {
     let cfg = input.config;
     validate_config(cfg)?;
     cfg.rules_override
@@ -644,10 +655,11 @@ pub fn compile_mihomo_config_with_runtime_dir(
     } else {
         cfg.tun.mtu
     };
-    let tun_map = super::proxies_net::build_tun_section_with_relays(
+    let tun_map = super::proxies_net::build_tun_section_with_relays_and_im_bypass(
         cfg,
         effective_tun_mtu,
         &enabled_relay_exclude_cidrs,
+        extra_tun_route_exclude_cidrs,
     );
     root.insert(str_val("tun"), Value::Mapping(tun_map));
 
@@ -1097,10 +1109,15 @@ pub fn compile_mihomo_config_with_runtime_dir(
     // customized them in their override patch (allowing `[]` as an opt-out escape hatch).
     if applied_override_patch {
         if !override_explicit_route_exclude {
+            let allow_im_bypass_by_cfg = cfg.tun.bypass_domestic_im_tun
+                && cfg.rules_override.domestic_direct_enabled
+                && !cfg.rules_override.custom_rules_only;
             reconcile_post_override_tun_route_exclude(
                 &mut final_value,
                 &enabled_relay_exclude_cidrs,
                 &cfg.tun.route_exclude_addresses,
+                extra_tun_route_exclude_cidrs,
+                allow_im_bypass_by_cfg,
             );
         }
         if !override_explicit_tun_inet4 {
@@ -1300,6 +1317,7 @@ pub fn domestic_im_direct_process_rules_for_os(target_os: &str) -> &'static [&'s
     if target_os.eq_ignore_ascii_case("windows") {
         &[
             "PROCESS-NAME,QQ.exe,DIRECT",
+            "PROCESS-NAME,QQEX.exe,DIRECT",
             "PROCESS-NAME,QQProtect.exe,DIRECT",
             "PROCESS-NAME,TIM.exe,DIRECT",
             "PROCESS-NAME,WeChat.exe,DIRECT",
@@ -1315,6 +1333,8 @@ fn reconcile_post_override_tun_route_exclude(
     final_value: &mut Value,
     relay_cidrs: &[String],
     user_cidrs: &[String],
+    im_bypass_cidrs: &[String],
+    allow_im_bypass_by_cfg: bool,
 ) {
     let Some(root_map) = final_value.as_mapping_mut() else {
         return;
@@ -1344,10 +1364,23 @@ fn reconcile_post_override_tun_route_exclude(
         ranges.push(v6.as_str());
     }
 
-    let excludes = super::proxies_net::build_tun_route_exclude_addresses_with_extras(
+    let effective_auto_route = root_map
+        .get("tun")
+        .and_then(Value::as_mapping)
+        .and_then(|tun| tun.get("auto-route"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let effective_im_cidrs: &[String] = if allow_im_bypass_by_cfg && effective_auto_route {
+        im_bypass_cidrs
+    } else {
+        &[]
+    };
+
+    let excludes = super::proxies_net::build_tun_route_exclude_addresses_with_all_extras(
         &ranges,
         relay_cidrs,
         user_cidrs,
+        effective_im_cidrs,
     );
     if let Some(tun_map) = root_map.get_mut("tun").and_then(Value::as_mapping_mut) {
         if excludes.is_empty() {

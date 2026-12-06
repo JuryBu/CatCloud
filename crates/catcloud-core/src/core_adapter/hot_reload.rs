@@ -1,7 +1,8 @@
 use crate::config::{load_or_default, validate_config};
 use crate::core_adapter::binary_resolver::resolve_mihomo_binary;
 use crate::core_adapter::config_compiler::{
-    CompileInput, CompiledCoreConfig, compile_mihomo_config_with_runtime_dir,
+    CompileInput, CompiledCoreConfig, compile_mihomo_config_with_tun_excludes,
+    is_effective_domestic_im_tun_bypass_enabled,
 };
 use crate::core_adapter::helper_service::{StopCoreRpcParams, rpc_stop_core};
 use crate::core_adapter::mihomo::{
@@ -134,6 +135,18 @@ impl HotReloadDebouncer {
     }
 }
 
+/// Returns true when structural TUN settings changed (stack, device, MTU, manual route excludes, etc.).
+/// `bypass_domestic_im_tun` is intentionally excluded here and gated by step 6b's actual compiled
+/// `tun.route-exclude-address` set comparison so toggling it when the IM cache is empty never
+/// triggers a pointless L3 core restart.
+pub fn tun_config_requires_l3_diff(old: &AppConfig, new: &AppConfig) -> bool {
+    let mut old_tun = old.tun.clone();
+    let mut new_tun = new.tun.clone();
+    old_tun.bypass_domestic_im_tun = false;
+    new_tun.bypass_domestic_im_tun = false;
+    old_tun != new_tun
+}
+
 /// Classify the reload tier required when transitioning from `old` to `new`:
 /// - `L3CoreRestart`: listening ports, bind/controller/DNS addresses, port guard auto-shift,
 ///   TUN interface/stack settings, kernel kind/binary path, or Go runtime memory/GC parameters.
@@ -154,7 +167,7 @@ pub fn classify_config_diff(old: &AppConfig, new: &AppConfig) -> ReloadLevel {
         || old.dns_listen_port != new.dns_listen_port
         || old.port_guard_auto_shift != new.port_guard_auto_shift
         || old.tun.enabled != new.tun.enabled
-        || (new.tun.enabled && old.tun != new.tun)
+        || (new.tun.enabled && tun_config_requires_l3_diff(old, new))
         || (new.tun.enabled && old.dns.fake_ip_range.trim() != new.dns.fake_ip_range.trim())
         || old.core_runtime.kernel_kind != new.core_runtime.kernel_kind
         || old.core_runtime.custom_binary_path != new.core_runtime.custom_binary_path
@@ -165,7 +178,13 @@ pub fn classify_config_diff(old: &AppConfig, new: &AppConfig) -> ReloadLevel {
         return ReloadLevel::L3CoreRestart;
     }
 
+    let bypass_im_effective_toggled = new.tun.enabled
+        && old.tun.bypass_domestic_im_tun != new.tun.bypass_domestic_im_tun
+        && (is_effective_domestic_im_tun_bypass_enabled(old)
+            || is_effective_domestic_im_tun_bypass_enabled(new));
+
     let requires_l2 = old.route_mode != new.route_mode
+        || bypass_im_effective_toggled
         || old.active_single_node_id != new.active_single_node_id
         || old.active_group_id != new.active_group_id
         || old.controller_secret != new.controller_secret
@@ -249,6 +268,9 @@ pub struct DiskReloadOptions {
     pub extra_prepend_rules: Vec<String>,
     /// Extra temporary fake-ip-filter entries (e.g., captive portal redirect host).
     pub extra_fake_ip_filters: Vec<String>,
+    /// Extra validated dynamic domestic IM L3 TUN bypass CIDRs (`/24`) pinned for the active core
+    /// session so background cache updates never accidentally escalate L2 hot reloads into L3.
+    pub extra_tun_route_exclude_cidrs: Vec<String>,
     /// Optional hard-gate filtered member lists keyed by `group.id` or `group.name`.
     pub group_filtered_members: HashMap<String, Vec<String>>,
     /// When `true` (e.g. headless offline CLI L3 restart via `CatCloudHelperService`),
@@ -268,6 +290,7 @@ impl Default for DiskReloadOptions {
             snapshot_override: None,
             extra_prepend_rules: Vec::new(),
             extra_fake_ip_filters: Vec::new(),
+            extra_tun_route_exclude_cidrs: Vec::new(),
             group_filtered_members: HashMap::new(),
             detach_on_drop: false,
         }
@@ -637,6 +660,7 @@ impl HotReloadCoordinator {
             &snapshot,
             &options.extra_prepend_rules,
             &options.extra_fake_ip_filters,
+            &options.extra_tun_route_exclude_cidrs,
             &options.group_filtered_members,
         );
 
@@ -802,9 +826,10 @@ impl HotReloadCoordinator {
             group_filtered_members: &options.group_filtered_members,
         };
 
-        let mut compiled = match compile_mihomo_config_with_runtime_dir(
+        let mut compiled = match compile_mihomo_config_with_tun_excludes(
             &compile_input,
             Some(&self.paths.runtime_dir),
+            &options.extra_tun_route_exclude_cidrs,
         ) {
             Ok(c) => c,
             Err(err) => {
@@ -939,9 +964,13 @@ impl HotReloadCoordinator {
             && live_prev_tun_mtu
                 .is_some_and(|prev_mtu| prev_mtu != compiled.stats.effective_tun_mtu);
         let effective_tun_route_exclude_changed = compiled_tun_is_enabled
-            && live_prev_tun_route_exclude
-                .as_ref()
-                .is_some_and(|prev_excl| prev_excl != &compiled_route_exclude);
+            && live_prev_tun_route_exclude.as_ref().is_some_and(|prev_excl| {
+                let prev_set: std::collections::BTreeSet<&str> =
+                    prev_excl.iter().map(|s| s.trim()).collect();
+                let next_set: std::collections::BTreeSet<&str> =
+                    compiled_route_exclude.iter().map(|s| s.trim()).collect();
+                prev_set != next_set
+            });
         let effective_tun_inet4_address_changed = compiled_tun_is_enabled
             && live_prev_tun_inet4_address
                 .as_ref()
@@ -1008,9 +1037,10 @@ impl HotReloadCoordinator {
                     extra_fake_ip_filters: &options.extra_fake_ip_filters,
                     group_filtered_members: &options.group_filtered_members,
                 };
-                compiled = match compile_mihomo_config_with_runtime_dir(
+                compiled = match compile_mihomo_config_with_tun_excludes(
                     &recompile_input,
                     Some(&self.paths.runtime_dir),
+                    &options.extra_tun_route_exclude_cidrs,
                 ) {
                     Ok(c) => c,
                     Err(err) => {
@@ -1835,6 +1865,7 @@ fn compute_snapshot_fingerprint(
     snapshot: &DiskReloadSnapshot,
     extra_prepend_rules: &[String],
     extra_fake_ip_filters: &[String],
+    extra_tun_route_exclude_cidrs: &[String],
     group_filtered_members: &HashMap<String, Vec<String>>,
 ) -> String {
     let mut hasher = Sha256::new();
@@ -1851,6 +1882,9 @@ fn compute_snapshot_fingerprint(
         hasher.update(bytes);
     }
     if let Ok(bytes) = serde_json::to_vec(extra_fake_ip_filters) {
+        hasher.update(bytes);
+    }
+    if let Ok(bytes) = serde_json::to_vec(extra_tun_route_exclude_cidrs) {
         hasher.update(bytes);
     }
     let mut keys: Vec<&String> = group_filtered_members.keys().collect();
@@ -3421,5 +3455,55 @@ mod tests {
         assert_eq!(parse_yaml_tun_enabled_bytes(bom_yaml.as_bytes()), Some(true));
 
         let _ = std::fs::remove_dir_all(&paths.root_data_dir);
+    }
+
+    #[test]
+    fn bypass_domestic_im_tun_diff_classifies_l3_only_when_effective_state_flips() {
+        let mut base = AppConfig::default();
+        base.tun.enabled = true;
+        base.tun.auto_route = true;
+        base.tun.bypass_domestic_im_tun = true;
+        base.rules_override.domestic_direct_enabled = true;
+        base.rules_override.custom_rules_only = false;
+
+        // 1. Toggling bypass_domestic_im_tun while all gates are active -> L2HotReload in pure diff
+        //    so empty caches avoid pointless L3 restarts while non-empty cache changes are caught by
+        //    step 6b's unordered `effective_tun_route_exclude_changed` set check.
+        let mut toggled_effective = base.clone();
+        toggled_effective.tun.bypass_domestic_im_tun = false;
+        assert_eq!(
+            classify_config_diff(&base, &toggled_effective),
+            ReloadLevel::L2HotReload
+        );
+        assert!(!tun_config_requires_l3_diff(&base, &toggled_effective));
+
+        // 2. Toggling bypass_domestic_im_tun while domestic_direct_enabled == false (ineffective) -> no L3 restart (L1Rest).
+        let mut inactive_old = base.clone();
+        inactive_old.rules_override.domestic_direct_enabled = false;
+        let mut inactive_new = inactive_old.clone();
+        inactive_new.tun.bypass_domestic_im_tun = false;
+        assert_eq!(
+            classify_config_diff(&inactive_old, &inactive_new),
+            ReloadLevel::L1Rest
+        );
+
+        // 3. Toggling domestic_direct_enabled alone (without changing bypass_domestic_im_tun) stays L2 in pure diff
+        //    so empty IM bypass caches never cause spurious L3 restarts (6b gate handles actual YAML diff).
+        let mut domestic_only_off = base.clone();
+        domestic_only_off.rules_override.domestic_direct_enabled = false;
+        assert_eq!(
+            classify_config_diff(&base, &domestic_only_off),
+            ReloadLevel::L2HotReload
+        );
+
+        // 4. Toggling bypass_domestic_im_tun while TUN is disabled requires no core reload (L1Rest).
+        let mut tun_off_old = base.clone();
+        tun_off_old.tun.enabled = false;
+        let mut tun_off_new = tun_off_old.clone();
+        tun_off_new.tun.bypass_domestic_im_tun = false;
+        assert_eq!(
+            classify_config_diff(&tun_off_old, &tun_off_new),
+            ReloadLevel::L1Rest
+        );
     }
 }

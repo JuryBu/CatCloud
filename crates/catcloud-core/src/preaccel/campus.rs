@@ -222,6 +222,19 @@ pub fn classify_portal_response(
             });
 
         let bypass_host = extract_host_from_url(&resolved_url);
+        // Same-host pure HTTP -> HTTPS upgrade on the same path indicates direct internet
+        // reachability to an HTTPS-only custom probe server rather than a captive portal hijack.
+        if let (Ok(orig), Ok(redir)) = (Url::parse(probe_url.trim()), Url::parse(&resolved_url))
+            && orig.scheme().eq_ignore_ascii_case("http")
+            && redir.scheme().eq_ignore_ascii_case("https")
+            && probe_host
+                .as_deref()
+                .zip(bypass_host.as_deref())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            && orig.path() == redir.path()
+        {
+            return CampusPortalState::Connected;
+        }
         return CampusPortalState::CaptivePortalRequired {
             portal_url: resolved_url,
             bypass_host,
@@ -274,6 +287,26 @@ pub fn build_temporary_bypass_entries(host: &str) -> (Option<String>, Option<Str
     (rule, filter)
 }
 
+/// Normalize a domestic probe URL to plaintext HTTP for captive-portal hijack detection.
+///
+/// Campus gateways intercept plaintext HTTP `:80` requests with 302 `Location` or 200 HTML
+/// portal pages, whereas HTTPS requests fail TLS handshake and look `Offline`. If `raw` uses
+/// `https://` on the default port (443 / omitted), convert it to `http://` on port 80; custom
+/// explicit non-443 ports or `http://` URLs are preserved verbatim.
+pub fn to_campus_plaintext_http_probe_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    if parsed.scheme().eq_ignore_ascii_case("https") && parsed.port().is_none_or(|p| p == 443) {
+        let _ = parsed.set_port(None);
+        if parsed.set_scheme("http").is_ok() {
+            return parsed.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Execute an asynchronous no-proxy, no-redirect domestic 204 probe to detect campus captive portals.
 pub async fn probe_campus_portal(probe_url: &str, timeout: Duration) -> CampusPortalState {
     if let Err(err) = validate_domestic_probe_url(probe_url) {
@@ -281,6 +314,8 @@ pub async fn probe_campus_portal(probe_url: &str, timeout: Duration) -> CampusPo
             reason: err.to_string(),
         };
     }
+
+    let plaintext_url = to_campus_plaintext_http_probe_url(probe_url);
 
     let client = match build_campus_probe_client(timeout) {
         Ok(c) => c,
@@ -291,7 +326,7 @@ pub async fn probe_campus_portal(probe_url: &str, timeout: Duration) -> CampusPo
         }
     };
 
-    let mut resp = match client.get(probe_url).send().await {
+    let mut resp = match client.get(&plaintext_url).send().await {
         Ok(r) => r,
         Err(err) => {
             return CampusPortalState::Offline {
@@ -314,7 +349,7 @@ pub async fn probe_campus_portal(probe_url: &str, timeout: Duration) -> CampusPo
     };
 
     classify_portal_response(
-        probe_url,
+        &plaintext_url,
         status_code,
         location.as_deref(),
         body_snippet.as_deref(),
@@ -418,4 +453,58 @@ fn normalize_host_token(raw: &str) -> String {
         .trim_end_matches(']')
         .trim_end_matches('.')
         .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod campus_plaintext_url_tests {
+    use super::to_campus_plaintext_http_probe_url;
+
+    #[test]
+    fn converts_default_https_probe_urls_to_plaintext_http_for_captive_portal_detection() {
+        assert_eq!(
+            to_campus_plaintext_http_probe_url(
+                "https://connectivitycheck.platform.hicloud.com/generate_204"
+            ),
+            "http://connectivitycheck.platform.hicloud.com/generate_204"
+        );
+        assert_eq!(
+            to_campus_plaintext_http_probe_url(
+                "https://connect.rom.miui.com:443/generate_204"
+            ),
+            "http://connect.rom.miui.com/generate_204"
+        );
+        // Custom non-443 HTTPS port or existing HTTP URL stays intact.
+        assert_eq!(
+            to_campus_plaintext_http_probe_url("https://probe.example.cn:8443/204"),
+            "https://probe.example.cn:8443/204"
+        );
+        assert_eq!(
+            to_campus_plaintext_http_probe_url("http://connect.rom.miui.com/generate_204"),
+            "http://connect.rom.miui.com/generate_204"
+        );
+
+        // Same-host HTTP -> HTTPS upgrade on a custom probe server must NOT falsely report CaptivePortalRequired.
+        let same_host_upgrade = super::classify_portal_response(
+            "http://probe.example.cn/generate_204",
+            301,
+            Some("https://probe.example.cn/generate_204"),
+            None,
+        );
+        assert_eq!(same_host_upgrade, super::CampusPortalState::Connected);
+
+        // Cross-host redirect still accurately triggers CaptivePortalRequired.
+        let real_portal = super::classify_portal_response(
+            "http://connect.rom.miui.com/generate_204",
+            302,
+            Some("http://portal.campus.edu.cn/login"),
+            None,
+        );
+        assert!(matches!(
+            real_portal,
+            super::CampusPortalState::CaptivePortalRequired {
+                status_code: 302,
+                ..
+            }
+        ));
+    }
 }

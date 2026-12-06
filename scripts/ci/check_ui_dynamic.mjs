@@ -1022,6 +1022,82 @@ async function main() {
       );
     }
 
+    // Check 15: v0.2.13 QQ/WeChat TUN IM bypass settings controls + GitHub/Dev Download multi-group template (dual-viewport 0 overflow)
+    const v0213Check = await cdp.evalJson(`(async () => {
+      // 1) Navigate to Settings -> System tab and verify IM TUN bypass toggle + refresh button
+      const settingsBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("设置")
+      );
+      if (!settingsBtn) return { ok: false, reason: "settings nav button not found" };
+      settingsBtn.click();
+      await new Promise((r) => setTimeout(r, 350));
+
+      const imToggleWrap = document.querySelector('[data-testid="settings-tun-im-bypass-toggle"]');
+      const imRefreshBtn = document.querySelector('[data-testid="settings-tun-im-bypass-refresh"]');
+      const settingsText = document.body.innerText || "";
+      const hasImTitle = settingsText.includes("虚拟网卡自动绕开 QQ / 微信长连");
+      let refreshWorked = false;
+      if (imRefreshBtn && !imRefreshBtn.disabled) {
+        imRefreshBtn.click();
+        await new Promise((r) => setTimeout(r, 300));
+        const afterRefreshText = document.body.innerText || "";
+        refreshWorked = afterRefreshText.includes("已缓存 3 个") || afterRefreshText.includes("共 3 个");
+      }
+
+      // 2) Navigate to Smart Multi-Groups and open "New Group" template picker
+      const groupsBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("智能多选组")
+      );
+      if (!groupsBtn) return { ok: false, reason: "groups nav button not found" };
+      groupsBtn.click();
+      await new Promise((r) => setTimeout(r, 350));
+
+      const addGroupBtn = Array.from(document.querySelectorAll("button")).find((b) => {
+        const txt = (b.textContent || "").trim();
+        return txt === "新建" || txt.includes("新建多选组") || txt.includes("新建组");
+      });
+      let hasGithubTemplate = false;
+      if (addGroupBtn) {
+        addGroupBtn.click();
+        await new Promise((r) => setTimeout(r, 250));
+        const bodyText = document.body.innerText || "";
+        hasGithubTemplate = bodyText.includes("GitHub / 开发下载加速");
+      }
+      const overflow1200 = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return {
+        ok: Boolean(imToggleWrap) && Boolean(imRefreshBtn) && hasImTitle && refreshWorked && hasGithubTemplate && !overflow1200,
+        hasImToggle: Boolean(imToggleWrap),
+        hasImRefresh: Boolean(imRefreshBtn),
+        hasImTitle,
+        refreshWorked,
+        hasGithubTemplate,
+        overflow1200,
+      };
+    })()`);
+
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 920,
+      height: 620,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    const v0213Narrow = await cdp.evalJson(`({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    })`);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200,
+      height: 780,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    if (!v0213Check.ok || v0213Narrow.scrollWidth > v0213Narrow.innerWidth + 1) {
+      failures.push(
+        `v0.2.13 IM TUN bypass & GitHub download template check failed: ${JSON.stringify({ v0213Check, v0213Narrow })}`
+      );
+    }
+
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
     if (failures.length > 0) {
       console.error(`DYNAMIC UI CHECK FAILED (${failures.length} issue(s)) in ${elapsedSec}s:`);
@@ -1029,7 +1105,7 @@ async function main() {
       process.exitCode = 1;
     } else {
       console.log(
-        `DYNAMIC UI CHECK PASSED (14/14 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail, smart-443 preaccel badges & override toggle, v0.2.7 sysproxy CN warning + non-443 domestic badge + WinDivert exclusion UI, v0.2.8 runtime AI account guard shield & risk failover + settings toggle, v0.2.12 decoupled subscription traffic refresh + edit/lock modal + 920px zero-overflow + settings controls) in ${elapsedSec}s`
+        `DYNAMIC UI CHECK PASSED (15/15 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail, smart-443 preaccel badges & override toggle, v0.2.7 sysproxy CN warning + non-443 domestic badge + WinDivert exclusion UI, v0.2.8 runtime AI account guard shield & risk failover + settings toggle, v0.2.12 decoupled subscription traffic refresh + edit/lock modal + 920px zero-overflow + settings controls, v0.2.13 IM TUN bypass toggle/refresh + GitHub download template + 920px zero-overflow) in ${elapsedSec}s`
       );
     }
   } finally {

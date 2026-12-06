@@ -171,7 +171,7 @@ export function createNavActions(core: StoreCore) {
       setNav("groups");
     },
 
-    openMultiGroupCreate(template: "wsf" | "ai" | "manual" | "download"): void {
+    openMultiGroupCreate(template: "manual" | "wsf" | "ai" | "github_download" | "download"): void {
       core.setState((prev) => ({ ...prev, multiGroupCreateHint: template }));
       setNav("groups");
     },

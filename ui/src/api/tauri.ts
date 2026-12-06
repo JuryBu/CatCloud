@@ -105,6 +105,7 @@ import type {
   UwpLoopbackResult,
   HotSwapCoreResult,
   AccountGuardStatusDto,
+  DomesticImBypassStatusDto,
 } from "./types";
 
 export type * from "./types";
@@ -1503,6 +1504,24 @@ export const catcloudApi = {
     }
     const { previewApi } = await loadPreviewMock();
     return previewApi.switchToCleanNode();
+  },
+
+  async getDomesticImBypassStatus(): Promise<DomesticImBypassStatusDto> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<DomesticImBypassStatusDto>("get_domestic_im_bypass_status");
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.getDomesticImBypassStatus();
+  },
+
+  async refreshDomesticImBypassCidrs(applyLive = true): Promise<DomesticImBypassStatusDto> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<DomesticImBypassStatusDto>("refresh_domestic_im_bypass_cidrs", {
+        applyLive,
+      });
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.refreshDomesticImBypassCidrs(applyLive);
   },
 
   subscribeAccountGuard(handler: (status: AccountGuardStatusDto) => void): () => void {

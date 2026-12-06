@@ -105,7 +105,7 @@ pub fn analyze_dns_tls_diagnostics(
 
     for (idx, raw_line) in log_lines.iter().enumerate() {
         let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || is_folded_warn_summary_line(trimmed) {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
@@ -186,7 +186,7 @@ pub fn analyze_dns_tls_diagnostics(
     if let Some(last_idx) = last_failure_idx {
         for raw_line in log_lines.iter().skip(last_idx + 1) {
             let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || is_folded_warn_summary_line(trimmed) {
                 continue;
             }
             let lower = trimmed.to_ascii_lowercase();
@@ -303,6 +303,10 @@ pub fn analyze_dns_tls_diagnostics_from_log_file(
     };
 
     analyze_dns_tls_diagnostics(&lines, &window_desc)
+}
+
+fn is_folded_warn_summary_line(line: &str) -> bool {
+    line.contains("[同类告警已折叠") || line.contains("[同类连接告警已折叠")
 }
 
 fn push_unique(list: &mut Vec<String>, item: String) {
@@ -854,5 +858,38 @@ mod tests {
         let diag = analyze_dns_tls_diagnostics(&non_dns_logs, "non-dns cert errors");
         assert_eq!(diag.status, DNS_TLS_STATUS_HEALTHY);
         assert_eq!(diag.failure_count, 0);
+    }
+
+    #[test]
+    fn folded_warn_summary_lines_are_ignored_by_dns_tls_diagnostics() {
+        // Folded summary lines alone must not trigger DNS TLS failure or timeout counts.
+        let only_folded = vec![
+            r#"2026-11-26T03:45:01+08:00 [warning] [mihomo] [同类告警已折叠 18 条，样本：[DNS] direct-nameserver resolve api.example.test failed: Post "https://223.5.5.5/dns-query": x509: cannot validate certificate for 223.5.5.5 because it doesn't contain any IP SANs]"#.to_string(),
+            r#"2026-11-26T03:45:02+08:00 [warning] [mihomo] [同类连接告警已折叠 9 条，样本：[DNS] resolve api.example.test via tls://223.6.6.6:853 failed: dial tcp 223.6.6.6:853: i/o timeout]"#.to_string(),
+        ];
+        let diag_only = analyze_dns_tls_diagnostics(&only_folded, "folded summaries only");
+        assert_eq!(diag_only.status, DNS_TLS_STATUS_HEALTHY);
+        assert_eq!(diag_only.failure_count, 0);
+        assert_eq!(diag_only.network_timeout_only_count, 0);
+        assert!(diag_only.affected_upstreams.is_empty());
+
+        // Real failure followed by folded summaries carrying other upstreams must not double-count
+        // or pollute affected upstreams/paths/timestamps.
+        let mixed = vec![
+            r#"2026-11-26T03:44:51+08:00 [warning] [mihomo] [DNS] direct-nameserver resolve api.example.test failed: Post "https://223.5.5.5/dns-query": tls: failed to verify certificate: x509: cannot validate certificate for 223.5.5.5 because it doesn't contain any IP SANs"#.to_string(),
+            r#"2026-11-26T03:45:01+08:00 [warning] [mihomo] [同类告警已折叠 18 条，样本：[DNS] proxy-server-nameserver resolve api.example.test failed: Post "https://1.12.12.12/dns-query": x509: cannot validate certificate for 1.12.12.12 because it doesn't contain any IP SANs]"#.to_string(),
+            r#"2026-11-26T03:45:02+08:00 [warning] [mihomo] [同类连接告警已折叠 12 条，样本：[DNS] resolve api.example.test via tls://223.6.6.6:853 failed: dial tcp 223.6.6.6:853: i/o timeout]"#.to_string(),
+        ];
+        let diag = analyze_dns_tls_diagnostics(&mixed, "real + folded summaries");
+        assert_eq!(diag.status, DNS_TLS_STATUS_CERT_FAILED);
+        assert_eq!(diag.failure_count, 1);
+        assert_eq!(diag.network_timeout_only_count, 0);
+        assert_eq!(diag.first_seen_at.as_deref(), Some("2026-11-26T03:44:51+08:00"));
+        assert_eq!(diag.last_seen_at.as_deref(), Some("2026-11-26T03:44:51+08:00"));
+        assert_eq!(
+            diag.affected_upstreams,
+            vec!["AliDNS DoH/DoT (223.5.5.*)".to_string()]
+        );
+        assert_eq!(diag.affected_paths, vec!["direct".to_string()]);
     }
 }

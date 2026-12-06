@@ -20,9 +20,10 @@ use crate::commands::core_lifecycle::apply_system_proxy_internal;
 use crate::commands::core_lifecycle::check_third_party_tun_conflict_for_cfg;
 use crate::commands::core_lifecycle::format_third_party_tun_conflict_message;
 use crate::commands::core_lifecycle::set_tun_enabled_internal;
+use crate::commands::core_lifecycle::prewarm_domestic_im_bypass_cache_if_needed;
 use crate::commands::core_lifecycle::start_core_internal;
 use crate::commands::core_lifecycle::stop_core_locked;
-use crate::commands::core_lifecycle::trigger_reload_if_running_with_force_close;
+use crate::commands::core_lifecycle::trigger_reload_if_running_impl;
 use crate::commands::groups_strategy::switch_next_best_internal;
 use crate::commands::state::AppState;
 use crate::commands::state::current_unix_ms;
@@ -366,12 +367,26 @@ pub async fn apply_disk_config_hot_reload_internal(
                 }
             }
 
-            let reload_outcome = trigger_reload_if_running_with_force_close(
+            let old_eff_im =
+                catcloud_core::core_adapter::is_effective_domestic_im_tun_bypass_enabled(&old_cfg);
+            let next_eff_im =
+                catcloud_core::core_adapter::is_effective_domestic_im_tun_bypass_enabled(&next_cfg);
+            let should_refresh_im_snapshot = allow_l3_restart
+                && ((!was_tun_active && next_eff_tun)
+                    || (old_eff_im != next_eff_im)
+                    || (old_cfg.dns.fake_ip_range.trim() != next_cfg.dns.fake_ip_range.trim()));
+            if should_refresh_im_snapshot && next_eff_tun && next_eff_im {
+                prewarm_domestic_im_bypass_cache_if_needed(state, &next_cfg).await;
+            }
+
+            let reload_outcome = trigger_reload_if_running_impl(
                 app,
                 state,
                 false,
                 allow_l3_restart,
                 true,
+                should_refresh_im_snapshot,
+                Some(&next_cfg),
             )
             .await;
             match reload_outcome {

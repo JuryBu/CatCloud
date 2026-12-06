@@ -114,6 +114,7 @@ import type {
   HotSwapCoreResult,
   AccountGuardConfig,
   AccountGuardStatusDto,
+  DomesticImBypassStatusDto,
 } from "./types";
 
 const MOCK_SYNC_QR_SVG =
@@ -706,6 +707,7 @@ let mockFullConfig: FullAppConfig = {
     stack_mode: mockConfig.tun_stack_mode,
     service_mode: initialPreviewTunServiceRunning,
     route_exclude_addresses: [],
+    bypass_domestic_im_tun: true,
   },
   subscription: {
     auto_refresh_traffic: true,
@@ -4039,6 +4041,45 @@ export const previewApi = {
     mockNavigateListeners.add(handler);
     return () => {
       mockNavigateListeners.delete(handler);
+    };
+  },
+
+  async getDomesticImBypassStatus(): Promise<DomesticImBypassStatusDto> {
+    const enabled = mockFullConfig.tun?.bypass_domestic_im_tun !== false;
+    const domesticDirect = mockFullConfig.rules_override?.domestic_direct_enabled !== false;
+    const customOnly = Boolean(mockFullConfig.rules_override?.custom_rules_only);
+    return {
+      enabled,
+      effective: enabled && domesticDirect && !customOnly,
+      cidr_count: 2,
+      cidrs: ["203.0.113.0/24", "198.51.100.0/24"],
+      updated_at: "2026-12-06T08:00:00Z",
+      stale: false,
+      applied_live: false,
+      added_count: 0,
+      domains_queried: 0,
+      domains_resolved: 0,
+      message: null,
+    };
+  },
+
+  async refreshDomesticImBypassCidrs(applyLive = true): Promise<DomesticImBypassStatusDto> {
+    const enabled = mockFullConfig.tun?.bypass_domestic_im_tun !== false;
+    const domesticDirect = mockFullConfig.rules_override?.domestic_direct_enabled !== false;
+    const customOnly = Boolean(mockFullConfig.rules_override?.custom_rules_only);
+    const effective = enabled && domesticDirect && !customOnly;
+    return {
+      enabled,
+      effective,
+      cidr_count: 3,
+      cidrs: ["203.0.113.0/24", "198.51.100.0/24", "192.0.2.0/24"],
+      updated_at: new Date().toISOString(),
+      stale: false,
+      applied_live: Boolean(applyLive && effective && mockRuntime.running && mockRuntime.tun_enabled),
+      added_count: 1,
+      domains_queried: 6,
+      domains_resolved: 6,
+      message: null,
     };
   },
 };

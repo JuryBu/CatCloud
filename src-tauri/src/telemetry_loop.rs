@@ -4,6 +4,7 @@
 //! windows and throttled tray visuals, pauses `/connections` polling while hidden/windowless,
 //! and runs the periodic cross-platform system-proxy drift guard.
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -180,6 +181,574 @@ impl TelemetryForwarderState {
             self.tunnel_connections = 0;
             self.last_traffic_at = None;
         }
+    }
+}
+
+const WARN_FOLD_WINDOW: Duration = Duration::from_secs(10);
+const WARN_FOLD_BURST_ALLOW: usize = 5;
+const WARN_FOLD_MAX_BUCKETS: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FoldedWarnSummary {
+    timestamp: String,
+    level: String,
+    message: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    suppressed: usize,
+}
+
+#[derive(Debug, Clone)]
+struct WarnFoldBucket {
+    window_start: Instant,
+    in_window: usize,
+    suppressed: usize,
+    sample: String,
+    last_ts: String,
+    highest_level: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WarnObserveOutcome {
+    should_write_line: bool,
+    summaries: Vec<FoldedWarnSummary>,
+}
+
+#[derive(Debug, Default)]
+struct MihomoWarnFolder {
+    buckets: HashMap<String, WarnFoldBucket>,
+}
+
+fn trim_token_punct(s: &str) -> &str {
+    s.trim_start_matches(|c: char| matches!(c, '"' | '\'' | '('))
+        .trim_end_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | ':'))
+}
+
+fn extract_go_net_op_right(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    for (pos, _) in s.rmatch_indices("->") {
+        if pos == 0 || pos + 2 >= bytes.len() {
+            continue;
+        }
+        // Exclude `-->` and spaced arrows such as ` -> DIRECT`.
+        if bytes[pos - 1] == b'-'
+            || bytes[pos - 1].is_ascii_whitespace()
+            || bytes[pos + 2].is_ascii_whitespace()
+        {
+            continue;
+        }
+        // Require the left side to look like `ip:ephemeral_port` or `[ipv6]:ephemeral_port`.
+        if !bytes[pos - 1].is_ascii_digit() {
+            continue;
+        }
+        let token_start = s[..pos]
+            .rfind(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '(' | ','))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        if s[token_start..pos].contains(':') {
+            return Some(&s[pos + 2..]);
+        }
+    }
+    None
+}
+
+fn strip_dns_resolve_qname(lower: &str) -> String {
+    let bytes = lower.as_bytes();
+    let needle = "resolve ";
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(needle) {
+        let pos = search_from + rel;
+        let prev_ok =
+            pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        if prev_ok {
+            let after_kw = pos + needle.len();
+            let rest = lower[after_kw..].trim_start();
+            let token_end = rest
+                .find(|c: char| c.is_whitespace() || c == ':')
+                .unwrap_or(rest.len());
+            let token = &rest[..token_end];
+            if !token.is_empty()
+                && !matches!(token, "via" | "failed" | "error" | "to" | "from")
+            {
+                let mut out = String::with_capacity(lower.len());
+                out.push_str(&lower[..after_kw]);
+                out.push_str(rest[token_end..].trim_start());
+                return out;
+            }
+            return lower.to_string();
+        }
+        search_from = pos + needle.len();
+    }
+    lower.to_string()
+}
+
+fn extract_dns_upstream(cleaned_lower: &str) -> String {
+    if let Some(pos) = cleaned_lower.find(" via ") {
+        let rest = cleaned_lower[pos + " via ".len()..].trim_start();
+        if let Some(raw_token) = rest.split_whitespace().next() {
+            let no_query = raw_token.split('?').next().unwrap_or(raw_token);
+            let mut token = trim_token_punct(no_query);
+            if !token.contains('[') {
+                token = token.trim_end_matches(']');
+            }
+            if !token.is_empty() {
+                return token.chars().take(64).collect();
+            }
+        }
+    }
+
+    for scheme in [
+        "https://", "tls://", "quic://", "http://", "tcp://", "udp://", "dhcp://",
+    ] {
+        if let Some(pos) = cleaned_lower.find(scheme) {
+            let rest = &cleaned_lower[pos..];
+            let end = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';' | '?')
+                })
+                .unwrap_or(rest.len());
+            let mut candidate = rest[..end].trim_end_matches(':');
+            if !candidate.contains('[') {
+                candidate = candidate.trim_end_matches(']');
+            }
+            if candidate.len() > scheme.len() {
+                return candidate.chars().take(64).collect();
+            }
+        }
+    }
+
+    if let Some(pos) = cleaned_lower.find("dial ") {
+        let rest = cleaned_lower[pos + "dial ".len()..].trim_start();
+        let mut parts = rest.split_whitespace();
+        if let (Some(proto), Some(raw_addr)) = (parts.next(), parts.next()) {
+            if matches!(proto, "tcp" | "tcp4" | "tcp6" | "udp" | "udp4" | "udp6") {
+                let addr = trim_token_punct(raw_addr);
+                let remote = extract_go_net_op_right(addr).unwrap_or(addr);
+                let remote = trim_token_punct(remote);
+                if !remote.is_empty() && remote != "lookup" {
+                    return remote.chars().take(64).collect();
+                }
+            }
+        }
+    }
+
+    for (needle, label) in [
+        ("direct-nameserver", "direct-nameserver"),
+        ("direct_nameserver", "direct-nameserver"),
+        ("proxy-server-nameserver", "proxy-server-nameserver"),
+        ("proxy_server_nameserver", "proxy-server-nameserver"),
+        ("default-nameserver", "default-nameserver"),
+        ("default_nameserver", "default-nameserver"),
+        ("fallback", "fallback"),
+        ("nameserver", "nameserver"),
+    ] {
+        if cleaned_lower.contains(needle) {
+            return label.to_string();
+        }
+    }
+
+    "unknown".to_string()
+}
+
+fn extract_dns_err_kind(cleaned_lower: &str) -> String {
+    let err_scope = cleaned_lower
+        .split_once("failed:")
+        .or_else(|| cleaned_lower.split_once("error:"))
+        .map(|(_, rhs)| rhs.trim())
+        .unwrap_or(cleaned_lower);
+
+    if err_scope.contains("x509")
+        || err_scope.contains("failed to verify certificate")
+        || err_scope.contains("cannot validate certificate")
+    {
+        return "x509".to_string();
+    }
+    if err_scope.contains("i/o timeout")
+        || err_scope.contains("deadline exceeded")
+        || err_scope.contains("timed out")
+        || err_scope.contains("timeout")
+    {
+        return "i/o timeout".to_string();
+    }
+    if err_scope.contains("unreachable network")
+        || err_scope.contains("network is unreachable")
+        || err_scope.contains("no route to host")
+        || err_scope.contains("unreachable")
+    {
+        return "unreachable network".to_string();
+    }
+    if err_scope.contains("interface not found") {
+        return "interface not found".to_string();
+    }
+    if err_scope.contains("operation was canceled")
+        || err_scope.contains("context canceled")
+        || err_scope.contains("canceled")
+    {
+        return "operation was canceled".to_string();
+    }
+    if err_scope.contains("eof") {
+        return "eof".to_string();
+    }
+
+    let tail = err_scope
+        .rsplit(':')
+        .next()
+        .unwrap_or(err_scope)
+        .trim()
+        .trim_end_matches('.');
+    if tail.is_empty() {
+        "error".to_string()
+    } else {
+        tail.chars().take(40).collect()
+    }
+}
+
+fn is_leading_local_addr_port(token: &str) -> bool {
+    let cleaned = token.trim_end_matches(':');
+    if let Some(port) = cleaned.strip_prefix(':') {
+        return !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    }
+    let Some((host, port)) = cleaned.rsplit_once(':') else {
+        return false;
+    };
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    host == "127.0.0.1"
+        || host == "0.0.0.0"
+        || host == "[::1]"
+        || host == "[::]"
+        || host.starts_with("198.18.")
+        || host.starts_with("198.19.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || is_rfc1918_172_host(host)
+}
+
+fn is_rfc1918_172_host(host: &str) -> bool {
+    let Some(rest) = host.strip_prefix("172.") else {
+        return false;
+    };
+    let Some((second, _)) = rest.split_once('.') else {
+        return false;
+    };
+    second
+        .parse::<u8>()
+        .is_ok_and(|octet| (16..=31).contains(&octet))
+}
+
+/// Strip dynamic `dial <proto> <addr>:<port>:` target addresses inside Mihomo error tails so
+/// upstream outages across dozens of destination hosts fold cleanly into a single bucket.
+fn strip_dial_target_addr(err_tail: &str) -> String {
+    let mut cur = err_tail.trim();
+    if let Some(after_dial) = cur.strip_prefix("dial ") {
+        let mut parts = after_dial.split_whitespace();
+        if let (Some(proto), Some(addr_tok)) = (parts.next(), parts.next()) {
+            if matches!(proto, "tcp" | "tcp4" | "tcp6" | "udp" | "udp4" | "udp6") {
+                if let Some(colon_pos) = after_dial.find(addr_tok).map(|p| p + addr_tok.len()) {
+                    let rest = after_dial[colon_pos..].trim_start_matches(':').trim();
+                    if !rest.is_empty() {
+                        return format!("dial {proto}: {rest}");
+                    }
+                }
+            }
+        }
+    }
+    cur = strip_leading_local_port_noise(cur);
+    cur.to_string()
+}
+
+fn strip_leading_local_port_noise(s: &str) -> &str {
+    let mut cur = s.trim();
+    for tag in ["[tcp]", "[udp]"] {
+        if let Some(rest) = cur.strip_prefix(tag) {
+            cur = rest.trim_start();
+            break;
+        }
+    }
+    if let Some(space_idx) = cur.find(char::is_whitespace) {
+        let first = &cur[..space_idx];
+        let rest = cur[space_idx..].trim_start();
+        if !rest.is_empty() && is_leading_local_addr_port(first) {
+            return rest;
+        }
+    }
+    cur
+}
+
+/// Normalize high-frequency Mihomo warnings/errors into stable low-cardinality fold keys.
+/// Returns `None` for non-spam warnings so they are persisted directly without disturbing
+/// active fold buckets.
+fn normalize_warn_signature(payload: &str) -> Option<String> {
+    let lower = payload.to_ascii_lowercase();
+
+    // Category 1: `[TUN]` interface / routing failures — strip 5-tuple & ephemeral ports completely.
+    if lower.contains("[tun]")
+        && (lower.contains("auto detect interface")
+            || lower.contains("get empty name")
+            || lower.contains("interface not found")
+            || lower.contains("unreachable")
+            || lower.contains("no route to host")
+            || lower.contains("failed"))
+    {
+        if lower.contains("auto detect interface") {
+            return Some("tun:auto_detect_interface".to_string());
+        }
+        if lower.contains("interface not found") {
+            return Some("tun:interface_not_found".to_string());
+        }
+        if lower.contains("unreachable") || lower.contains("no route to host") {
+            return Some("tun:unreachable_network".to_string());
+        }
+        return Some("tun:error".to_string());
+    }
+
+    // Category 2: `[DNS]` upstream failures — strip dynamic `resolve <qname>` and fold by
+    // `<upstream>|<err_kind>` so random query domains cannot explode bucket count.
+    if lower.contains("[dns]")
+        && (lower.contains("failed")
+            || lower.contains("timeout")
+            || lower.contains("error")
+            || lower.contains("unreachable")
+            || lower.contains("interface not found")
+            || lower.contains("eof")
+            || lower.contains("canceled"))
+    {
+        let cleaned = strip_dns_resolve_qname(&lower);
+        let upstream = extract_dns_upstream(&cleaned);
+        let err_kind = extract_dns_err_kind(&cleaned);
+        return Some(format!("dns:{upstream}|{err_kind}"));
+    }
+
+    // Category 3: Connection / dial failures — strip `-->` target host/port when followed by
+    // `error:` / `connect error:`, strip Go `net.OpError` `local:ephemeral->remote:port` source
+    // side, and strip leading local/Fake-IP/RFC1918 port noise so dead upstream storms across
+    // dozens of domains never explode the 16-bucket cap or evict concurrent DNS/TUN buckets.
+    if lower.contains("failed to create session")
+        || lower.contains("connect error:")
+        || lower.contains("dial ")
+        || lower.contains("eof")
+        || lower.contains("interface not found")
+        || lower.contains("unreachable network")
+        || lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+    {
+        let has_double_arrow = lower.contains("-->");
+        let after_double_arrow = lower
+            .rsplit("-->")
+            .next()
+            .unwrap_or(lower.as_str())
+            .trim();
+        let normalized_body = if has_double_arrow {
+            if let Some((_, err_rhs)) = after_double_arrow
+                .split_once("connect error:")
+                .or_else(|| after_double_arrow.split_once(" error:"))
+            {
+                let rhs = err_rhs.trim();
+                let rhs_no_src = extract_go_net_op_right(rhs).unwrap_or(rhs).trim();
+                strip_dial_target_addr(rhs_no_src)
+            } else {
+                let after_op_arrow = extract_go_net_op_right(after_double_arrow)
+                    .unwrap_or(after_double_arrow)
+                    .trim();
+                strip_leading_local_port_noise(after_op_arrow).to_string()
+            }
+        } else {
+            let after_op_arrow = extract_go_net_op_right(after_double_arrow)
+                .unwrap_or(after_double_arrow)
+                .trim();
+            strip_leading_local_port_noise(after_op_arrow).to_string()
+        };
+        let tail: String = normalized_body.chars().take(96).collect();
+        return Some(format!("conn:{tail}"));
+    }
+
+    None
+}
+
+impl MihomoWarnFolder {
+    fn new() -> Self {
+        Self {
+            buckets: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn bucket_count(&self) -> usize {
+        self.buckets.len()
+    }
+
+    fn normalize_bucket_level(level: &str) -> &'static str {
+        if app_log::normalize_log_level(level) == "error" {
+            "error"
+        } else {
+            "warning"
+        }
+    }
+
+    fn bucket_to_summary(bucket: WarnFoldBucket) -> Option<FoldedWarnSummary> {
+        if bucket.suppressed == 0 {
+            return None;
+        }
+        let timestamp = if bucket.last_ts.trim().is_empty() {
+            chrono::Utc::now().to_rfc3339()
+        } else {
+            bucket.last_ts
+        };
+        let message = format!(
+            "[同类告警已折叠 {} 条，样本：{}]",
+            bucket.suppressed, bucket.sample
+        );
+        Some(FoldedWarnSummary {
+            timestamp,
+            level: bucket.highest_level,
+            message,
+            suppressed: bucket.suppressed,
+        })
+    }
+
+    /// Reclaim all buckets whose 10s window has elapsed; cold buckets (`suppressed == 0`) are
+    /// silently dropped without emitting empty summaries.
+    fn flush_expired(&mut self, now: Instant) -> Vec<FoldedWarnSummary> {
+        let expired_keys: Vec<String> = self
+            .buckets
+            .iter()
+            .filter(|(_, b)| now.saturating_duration_since(b.window_start) >= WARN_FOLD_WINDOW)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if expired_keys.is_empty() {
+            return Vec::new();
+        }
+        let mut expired_buckets: Vec<(Instant, String, WarnFoldBucket)> =
+            Vec::with_capacity(expired_keys.len());
+        for key in expired_keys {
+            if let Some(bucket) = self.buckets.remove(&key) {
+                expired_buckets.push((bucket.window_start, key, bucket));
+            }
+        }
+        expired_buckets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        expired_buckets
+            .into_iter()
+            .filter_map(|(_, _, bucket)| Self::bucket_to_summary(bucket))
+            .collect()
+    }
+
+    /// Earliest flush deadline among buckets that actually suppressed >= 1 log line.
+    /// Returns `None` when idle or only cold buckets exist so `tokio::select!` sleeps with zero
+    /// timer wakeups.
+    fn next_flush_deadline(&self) -> Option<Instant> {
+        self.buckets
+            .values()
+            .filter(|b| b.suppressed > 0)
+            .map(|b| b.window_start + WARN_FOLD_WINDOW)
+            .min()
+    }
+
+    /// Drain all buckets (used on stream shutdown) and return deterministic summaries for those
+    /// that suppressed at least one line.
+    fn flush_all(&mut self) -> Vec<FoldedWarnSummary> {
+        let mut all: Vec<(Instant, String, WarnFoldBucket)> = self
+            .buckets
+            .drain()
+            .map(|(k, b)| (b.window_start, k, b))
+            .collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        all.into_iter()
+            .filter_map(|(_, _, bucket)| Self::bucket_to_summary(bucket))
+            .collect()
+    }
+
+    fn observe(
+        &mut self,
+        level: &str,
+        payload: &str,
+        timestamp: &str,
+        now: Instant,
+    ) -> WarnObserveOutcome {
+        // Always reclaim expired buckets first so cold buckets never occupy slots or evict active spam.
+        let mut summaries = self.flush_expired(now);
+
+        let Some(key) = normalize_warn_signature(payload) else {
+            return WarnObserveOutcome {
+                should_write_line: true,
+                summaries,
+            };
+        };
+
+        let incoming_level = Self::normalize_bucket_level(level);
+
+        if let Some(bucket) = self.buckets.get_mut(&key) {
+            if incoming_level == "error" {
+                bucket.highest_level = "error".to_string();
+            }
+            bucket.in_window += 1;
+            bucket.last_ts = timestamp.to_string();
+            let should_write_line = if bucket.in_window > WARN_FOLD_BURST_ALLOW {
+                bucket.suppressed += 1;
+                false
+            } else {
+                true
+            };
+            return WarnObserveOutcome {
+                should_write_line,
+                summaries,
+            };
+        }
+
+        if self.buckets.len() >= WARN_FOLD_MAX_BUCKETS {
+            if let Some(oldest_key) = self
+                .buckets
+                .iter()
+                .min_by(|(ka, ba), (kb, bb)| {
+                    ba.window_start
+                        .cmp(&bb.window_start)
+                        .then_with(|| ka.cmp(kb))
+                })
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(evicted) = self.buckets.remove(&oldest_key) {
+                    if let Some(summary) = Self::bucket_to_summary(evicted) {
+                        summaries.push(summary);
+                    }
+                }
+            }
+        }
+
+        self.buckets.insert(
+            key,
+            WarnFoldBucket {
+                window_start: now,
+                in_window: 1,
+                suppressed: 0,
+                sample: payload.chars().take(120).collect(),
+                last_ts: timestamp.to_string(),
+                highest_level: incoming_level.to_string(),
+            },
+        );
+
+        WarnObserveOutcome {
+            should_write_line: true,
+            summaries,
+        }
+    }
+}
+
+fn write_folded_summaries(st: &AppState, summaries: Vec<FoldedWarnSummary>) {
+    for summary in summaries {
+        st.app_logger.append_formatted(
+            &summary.timestamp,
+            &summary.level,
+            "mihomo",
+            &summary.message,
+        );
+    }
+}
+
+fn persist_folded_summaries(app_h: &tauri::AppHandle, summaries: Vec<FoldedWarnSummary>) {
+    if summaries.is_empty() {
+        return;
+    }
+    if let Some(st) = app_h.try_state::<AppState>() {
+        write_folded_summaries(&st, summaries);
     }
 }
 
@@ -361,94 +930,35 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
         });
     }
 
-    // 2. Core log forwarder -> persists Mihomo warn/error (with bounded repetitive-error folding
-    //    so a dead upstream node spamming identical EOF/connect errors never wipes 6 MiB rotating
-    //    logs) and throttled info lines to `catcloud.log`, and emits `catcloud://core-log` only
-    //    while the main window is visible.
+    // 2. Core log forwarder -> persists Mihomo warn/error (with bounded multi-key repetitive-error
+    //    folding so dead upstream nodes, DNS bursts, or TUN interface errors never wipe 6 MiB
+    //    rotating logs) and throttled info lines to `catcloud.log`, and emits `catcloud://core-log`
+    //    only while the main window is visible.
     {
         let app_h = app.clone();
         let mut rx_logs = state.telemetry.subscribe_logs();
         tauri::async_runtime::spawn(async move {
             let mut last_info_persisted: Option<Instant> = None;
-            let mut warn_fold_key: Option<String> = None;
-            let mut warn_fold_window_start = Instant::now();
-            let mut warn_fold_in_window: usize = 0;
-            let mut warn_fold_suppressed: usize = 0;
-            let mut warn_fold_sample = String::new();
-            let mut warn_fold_last_ts = String::new();
-            const WARN_FOLD_WINDOW: Duration = Duration::from_secs(10);
-            const WARN_FOLD_BURST_ALLOW: usize = 5;
-
-            let normalize_warn_signature = |payload: &str| -> Option<String> {
-                let lower = payload.to_ascii_lowercase();
-                if lower.contains("failed to create session")
-                    || lower.contains("connect error:")
-                    || lower.contains("dial ")
-                    || lower.contains("eof")
-                {
-                    let tail = payload
-                        .rsplit("-->")
-                        .next()
-                        .unwrap_or(payload)
-                        .trim();
-                    let sig: String = tail.chars().take(96).collect();
-                    Some(sig)
-                } else {
-                    None
-                }
-            };
-
-            let flush_folded_warn = |app_h: &tauri::AppHandle,
-                                     warn_fold_key: &mut Option<String>,
-                                     warn_fold_in_window: &mut usize,
-                                     warn_fold_suppressed: &mut usize,
-                                     warn_fold_sample: &str,
-                                     warn_fold_last_ts: &str| {
-                if *warn_fold_suppressed > 0 {
-                    if let Some(st) = app_h.try_state::<AppState>() {
-                        let ts = if warn_fold_last_ts.is_empty() {
-                            chrono::Utc::now().to_rfc3339()
-                        } else {
-                            warn_fold_last_ts.to_string()
-                        };
-                        st.app_logger.append_formatted(
-                            &ts,
-                            "warning",
-                            "mihomo",
-                            &format!(
-                                "[同类连接告警已折叠 {} 条，样本：{}]",
-                                *warn_fold_suppressed, warn_fold_sample
-                            ),
-                        );
-                    }
-                }
-                *warn_fold_key = None;
-                *warn_fold_in_window = 0;
-                *warn_fold_suppressed = 0;
-            };
+            let mut warn_folder = MihomoWarnFolder::new();
 
             loop {
-                let recv_res = if warn_fold_suppressed > 0 {
-                    let deadline = tokio::time::Instant::from_std(
-                        warn_fold_window_start + WARN_FOLD_WINDOW,
-                    );
+                let next_deadline = warn_folder.next_flush_deadline();
+                let recv_res = if let Some(deadline) = next_deadline {
+                    let tokio_deadline = tokio::time::Instant::from_std(deadline);
                     tokio::select! {
                         r = rx_logs.recv() => Some(r),
-                        _ = tokio::time::sleep_until(deadline) => None,
+                        _ = tokio::time::sleep_until(tokio_deadline) => None,
                     }
                 } else {
                     Some(rx_logs.recv().await)
                 };
 
                 let Some(recv_outcome) = recv_res else {
-                    flush_folded_warn(
-                        &app_h,
-                        &mut warn_fold_key,
-                        &mut warn_fold_in_window,
-                        &mut warn_fold_suppressed,
-                        &warn_fold_sample,
-                        &warn_fold_last_ts,
-                    );
+                    let flush_now = next_deadline
+                        .map(|d| Instant::now().max(d))
+                        .unwrap_or_else(Instant::now);
+                    let summaries = warn_folder.flush_expired(flush_now);
+                    persist_folded_summaries(&app_h, summaries);
                     continue;
                 };
 
@@ -466,19 +976,8 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                             ) {
                                 let norm_level = app_log::normalize_log_level(&line.level);
                                 if norm_level == "info" {
-                                    if warn_fold_suppressed > 0
-                                        && now.saturating_duration_since(warn_fold_window_start)
-                                            >= WARN_FOLD_WINDOW
-                                    {
-                                        flush_folded_warn(
-                                            &app_h,
-                                            &mut warn_fold_key,
-                                            &mut warn_fold_in_window,
-                                            &mut warn_fold_suppressed,
-                                            &warn_fold_sample,
-                                            &warn_fold_last_ts,
-                                        );
-                                    }
+                                    let expired = warn_folder.flush_expired(now);
+                                    write_folded_summaries(&st, expired);
                                     last_info_persisted = Some(now);
                                     st.app_logger.append_formatted(
                                         &line.timestamp,
@@ -487,49 +986,14 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                                         &line.payload,
                                     );
                                 } else {
-                                    let sig = normalize_warn_signature(&line.payload);
-                                    let mut should_write_line = true;
-                                    match sig {
-                                        Some(key) => {
-                                            let same_key = warn_fold_key.as_deref() == Some(key.as_str());
-                                            let in_window = now.saturating_duration_since(warn_fold_window_start)
-                                                < WARN_FOLD_WINDOW;
-                                            if same_key && in_window {
-                                                warn_fold_in_window += 1;
-                                                if warn_fold_in_window > WARN_FOLD_BURST_ALLOW {
-                                                    warn_fold_suppressed += 1;
-                                                    warn_fold_last_ts = line.timestamp.clone();
-                                                    should_write_line = false;
-                                                }
-                                            } else {
-                                                flush_folded_warn(
-                                                    &app_h,
-                                                    &mut warn_fold_key,
-                                                    &mut warn_fold_in_window,
-                                                    &mut warn_fold_suppressed,
-                                                    &warn_fold_sample,
-                                                    &warn_fold_last_ts,
-                                                );
-                                                warn_fold_key = Some(key);
-                                                warn_fold_window_start = now;
-                                                warn_fold_in_window = 1;
-                                                warn_fold_suppressed = 0;
-                                                warn_fold_sample = line.payload.chars().take(120).collect();
-                                                warn_fold_last_ts = line.timestamp.clone();
-                                            }
-                                        }
-                                        None => {
-                                            flush_folded_warn(
-                                                &app_h,
-                                                &mut warn_fold_key,
-                                                &mut warn_fold_in_window,
-                                                &mut warn_fold_suppressed,
-                                                &warn_fold_sample,
-                                                &warn_fold_last_ts,
-                                            );
-                                        }
-                                    }
-                                    if should_write_line {
+                                    let outcome = warn_folder.observe(
+                                        &line.level,
+                                        &line.payload,
+                                        &line.timestamp,
+                                        now,
+                                    );
+                                    write_folded_summaries(&st, outcome.summaries);
+                                    if outcome.should_write_line {
                                         st.app_logger.append_formatted(
                                             &line.timestamp,
                                             &line.level,
@@ -538,6 +1002,12 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                                         );
                                     }
                                 }
+                            } else if warn_folder
+                                .next_flush_deadline()
+                                .is_some_and(|d| now >= d)
+                            {
+                                let expired = warn_folder.flush_expired(now);
+                                write_folded_summaries(&st, expired);
                             }
                         }
                         if lifecycle::is_main_window_visible(&app_h) {
@@ -547,18 +1017,337 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        flush_folded_warn(
-                            &app_h,
-                            &mut warn_fold_key,
-                            &mut warn_fold_in_window,
-                            &mut warn_fold_suppressed,
-                            &warn_fold_sample,
-                            &warn_fold_last_ts,
-                        );
+                        let summaries = warn_folder.flush_all();
+                        persist_folded_summaries(&app_h, summaries);
                         break;
                     }
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dns_four_upstreams_random_qnames_and_tun_interleaved_fold_without_eviction() {
+        let mut folder = MihomoWarnFolder::new();
+        let t0 = Instant::now();
+        let mut dns_written = [0usize; 4];
+        let mut tun_written = 0usize;
+
+        for i in 0..50usize {
+            let now = t0 + Duration::from_millis((i as u64) * 100);
+            let ts = format!("2026-12-06T08:00:{:02}Z", i % 60);
+            let port = 50000 + i;
+            let upstream_idx = i % 4;
+            let dns_payload = match upstream_idx {
+                0 => format!(
+                    "[DNS] resolve q{i}-alpha.example.test via https://223.5.5.5/dns-query failed: dial tcp 198.51.100.10:{port}->223.5.5.5:443: i/o timeout"
+                ),
+                1 => format!(
+                    "[DNS] resolve q{i}-beta.example.test via tls://223.6.6.6:853 failed: dial tcp 198.51.100.10:{port}->223.6.6.6:853: i/o timeout"
+                ),
+                2 => format!(
+                    "[DNS] direct-nameserver resolve q{i}-gamma.example.test failed: Post \"https://1.12.12.12/dns-query\": dial tcp 198.51.100.10:{port}->1.12.12.12:443: unreachable network"
+                ),
+                _ => format!(
+                    "[DNS] resolve q{i}-delta.example.test failed: dial tcp 198.51.100.10:{port}->120.53.53.53:853: i/o timeout"
+                ),
+            };
+            let dns_out = folder.observe("warning", &dns_payload, &ts, now);
+            assert!(
+                dns_out.summaries.is_empty(),
+                "no bucket should be evicted mid-window"
+            );
+            if dns_out.should_write_line {
+                dns_written[upstream_idx] += 1;
+            }
+
+            if i < 15 {
+                let tun_payload = format!(
+                    "[TUN] Auto detect interface for 198.51.100.10:{port} --> 223.5.5.5:443 failed: get empty name"
+                );
+                let tun_out = folder.observe("warning", &tun_payload, &ts, now);
+                assert!(
+                    tun_out.summaries.is_empty(),
+                    "interleaved TUN warn should not evict DNS buckets"
+                );
+                if tun_out.should_write_line {
+                    tun_written += 1;
+                }
+            }
+        }
+
+        assert!(
+            folder.bucket_count() <= 5,
+            "expected <= 5 active buckets, got {}",
+            folder.bucket_count()
+        );
+        assert_eq!(folder.bucket_count(), 5);
+        assert_eq!(dns_written, [WARN_FOLD_BURST_ALLOW; 4]);
+        assert_eq!(tun_written, WARN_FOLD_BURST_ALLOW);
+
+        let flushed = folder.flush_expired(t0 + WARN_FOLD_WINDOW + Duration::from_secs(5));
+        assert_eq!(flushed.len(), 5);
+        let total_suppressed: usize = flushed.iter().map(|s| s.suppressed).sum();
+        assert_eq!(total_suppressed, (50 - 20) + (15 - 5));
+        assert!(flushed
+            .iter()
+            .all(|s| s.message.starts_with("[同类告警已折叠 ")));
+        assert_eq!(folder.bucket_count(), 0);
+    }
+
+    #[test]
+    fn go_net_operror_single_arrow_ephemeral_ports_fold_into_single_bucket() {
+        let mut folder = MihomoWarnFolder::new();
+        let t0 = Instant::now();
+        let mut written = 0usize;
+        let expected_sig = Some("conn:223.5.5.5:443: i/o timeout".to_string());
+
+        for i in 0..50usize {
+            let payload = format!(
+                "dial tcp 198.51.100.10:{}->223.5.5.5:443: i/o timeout",
+                50001 + i
+            );
+            assert_eq!(normalize_warn_signature(&payload), expected_sig);
+            let out = folder.observe(
+                "warning",
+                &payload,
+                "2026-12-06T08:01:00Z",
+                t0 + Duration::from_millis((i as u64) * 50),
+            );
+            assert!(out.summaries.is_empty());
+            if out.should_write_line {
+                written += 1;
+            }
+        }
+
+        assert_eq!(folder.bucket_count(), 1);
+        assert_eq!(written, WARN_FOLD_BURST_ALLOW);
+
+        let summaries = folder.flush_expired(t0 + WARN_FOLD_WINDOW);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].suppressed, 45);
+        assert_eq!(summaries[0].level, "warning");
+        assert!(summaries[0]
+            .message
+            .starts_with("[同类告警已折叠 45 条，样本："));
+    }
+
+    #[test]
+    fn cold_buckets_expire_silently_without_empty_summary_or_evicting_active_spam() {
+        let mut folder = MihomoWarnFolder::new();
+        let t0 = Instant::now();
+
+        for i in 1..=WARN_FOLD_MAX_BUCKETS {
+            let payload = format!(
+                "[TCP] dial group-node-{i} failed: connect error: err-kind-{i}"
+            );
+            let out = folder.observe("warning", &payload, "2026-12-06T08:02:00Z", t0);
+            assert!(out.should_write_line);
+            assert!(out.summaries.is_empty());
+        }
+        assert_eq!(folder.bucket_count(), WARN_FOLD_MAX_BUCKETS);
+        assert!(folder.next_flush_deadline().is_none());
+
+        let t1 = t0 + WARN_FOLD_WINDOW;
+        let mut spam_written = 0usize;
+        for i in 0..12usize {
+            let payload = format!(
+                "dial tcp 198.51.100.20:{}->203.0.113.10:443: i/o timeout",
+                51000 + i
+            );
+            let out = folder.observe(
+                "warning",
+                &payload,
+                "2026-12-06T08:02:10Z",
+                t1 + Duration::from_millis((i as u64) * 100),
+            );
+            assert!(
+                out.summaries.is_empty(),
+                "expired cold buckets must never emit empty summaries"
+            );
+            if out.should_write_line {
+                spam_written += 1;
+            }
+        }
+
+        assert_eq!(folder.bucket_count(), 1);
+        assert_eq!(spam_written, WARN_FOLD_BURST_ALLOW);
+
+        let summaries = folder.flush_expired(t1 + WARN_FOLD_WINDOW);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].suppressed, 7);
+    }
+
+    #[test]
+    fn non_foldable_warn_does_not_interrupt_active_bucket_and_error_level_preserved() {
+        let mut folder = MihomoWarnFolder::new();
+        let t0 = Instant::now();
+        let spam_payload =
+            "[TUN] Auto detect interface for 198.51.100.10:52001 --> 203.0.113.20:443 failed: get empty name";
+        let plain_warn = "config hint: deprecated dns fallback-filter option ignored";
+        assert!(normalize_warn_signature(plain_warn).is_none());
+
+        // First 5 warnings pass through; 6th is suppressed.
+        for i in 0..6usize {
+            let out = folder.observe(
+                "warning",
+                spam_payload,
+                "2026-12-06T08:03:00Z",
+                t0 + Duration::from_millis((i as u64) * 200),
+            );
+            assert_eq!(out.should_write_line, i < WARN_FOLD_BURST_ALLOW);
+            assert!(out.summaries.is_empty());
+        }
+
+        // Insert a non-foldable warning mid-window: must pass through without flushing or resetting the bucket.
+        let plain_out = folder.observe(
+            "warning",
+            plain_warn,
+            "2026-12-06T08:03:02Z",
+            t0 + Duration::from_secs(2),
+        );
+        assert!(plain_out.should_write_line);
+        assert!(plain_out.summaries.is_empty());
+        assert_eq!(folder.bucket_count(), 1);
+
+        // Next line escalates bucket severity to `error`, followed by 2 more `warning` lines — all folded.
+        let err_out = folder.observe(
+            "error",
+            spam_payload,
+            "2026-12-06T08:03:03Z",
+            t0 + Duration::from_secs(3),
+        );
+        assert!(!err_out.should_write_line);
+        assert!(err_out.summaries.is_empty());
+
+        for s in 4..=5u64 {
+            let out = folder.observe(
+                "warning",
+                spam_payload,
+                "2026-12-06T08:03:05Z",
+                t0 + Duration::from_secs(s),
+            );
+            assert!(!out.should_write_line);
+            assert!(out.summaries.is_empty());
+        }
+
+        let summaries = folder.flush_expired(t0 + WARN_FOLD_WINDOW);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].suppressed, 4);
+        assert_eq!(
+            summaries[0].level, "error",
+            "folded summary must preserve error severity when any line in bucket was error"
+        );
+    }
+
+    #[test]
+    fn next_flush_deadline_picks_earliest_suppressed_bucket_and_flush_all_drains() {
+        let mut folder = MihomoWarnFolder::new();
+        let t0 = Instant::now();
+        assert!(folder.next_flush_deadline().is_none());
+
+        let payload_a = "[TUN] interface not found for 198.51.100.10:53001";
+        let payload_b = "dial tcp 198.51.100.10:53002->192.0.2.50:443: i/o timeout";
+        let payload_c = "[DNS] resolve c.example.test via https://223.5.5.5/dns-query failed: EOF";
+
+        // Bucket A starts at t0 with only 3 lines (cold, suppressed == 0) -> no wake deadline.
+        for _ in 0..3 {
+            let out = folder.observe("warning", payload_a, "2026-12-06T08:04:00Z", t0);
+            assert!(out.should_write_line);
+        }
+        assert!(folder.next_flush_deadline().is_none());
+
+        // Bucket B starts at t0 + 2s and suppresses 2 lines -> deadline is t0 + 12s.
+        let t_b = t0 + Duration::from_secs(2);
+        for _ in 0..7 {
+            let _ = folder.observe("warning", payload_b, "2026-12-06T08:04:02Z", t_b);
+        }
+        assert_eq!(folder.next_flush_deadline(), Some(t_b + WARN_FOLD_WINDOW));
+
+        // Bucket C starts at t0 + 5s and suppresses 1 line -> earliest deadline remains B (t0 + 12s).
+        let t_c = t0 + Duration::from_secs(5);
+        for _ in 0..6 {
+            let _ = folder.observe("warning", payload_c, "2026-12-06T08:04:05Z", t_c);
+        }
+        assert_eq!(folder.next_flush_deadline(), Some(t_b + WARN_FOLD_WINDOW));
+
+        // Bucket A receives 4 more lines at t0 + 6s (total 7 -> suppressed 2, window started at t0)
+        // -> earliest deadline shifts to A (t0 + 10s).
+        let t_a2 = t0 + Duration::from_secs(6);
+        for _ in 0..4 {
+            let _ = folder.observe("warning", payload_a, "2026-12-06T08:04:06Z", t_a2);
+        }
+        assert_eq!(folder.next_flush_deadline(), Some(t0 + WARN_FOLD_WINDOW));
+
+        // Channel shutdown `flush_all` drains all 3 suppressed buckets in window_start order.
+        let drained = folder.flush_all();
+        assert_eq!(drained.len(), 3);
+        assert_eq!(drained[0].suppressed, 2);
+        assert_eq!(drained[1].suppressed, 2);
+        assert_eq!(drained[2].suppressed, 1);
+        assert_eq!(folder.bucket_count(), 0);
+        assert!(folder.next_flush_deadline().is_none());
+        assert!(folder.flush_all().is_empty());
+    }
+
+    #[test]
+    fn multi_destination_dead_upstream_storm_folds_without_evicting_dns_or_tun_buckets() {
+        let mut folder = MihomoWarnFolder::new();
+        let t0 = Instant::now();
+        let mut storm_written = 0usize;
+
+        // Seed concurrent DNS and TUN buckets first.
+        for i in 0..8usize {
+            let now = t0 + Duration::from_millis((i as u64) * 50);
+            let _ = folder.observe(
+                "warning",
+                &format!("[DNS] resolve d{i}.example.test via https://223.5.5.5/dns-query failed: i/o timeout"),
+                "2026-12-06T08:05:00Z",
+                now,
+            );
+            let _ = folder.observe(
+                "warning",
+                &format!("[TUN] Auto detect interface for 198.19.0.1:{} --> 223.5.5.5:443 failed: get empty name", 54000 + i),
+                "2026-12-06T08:05:00Z",
+                now,
+            );
+        }
+
+        // Blast 32 distinct destination domains (real Mihomo dead-upstream format) + 198.19.* leading source.
+        for i in 0..32usize {
+            let now = t0 + Duration::from_millis(500 + (i as u64) * 50);
+            let payload = format!(
+                "[TCP] dial AI-Group (match Match/) 198.19.0.1:{} --> host-{i}.example.test:443 error: failed to create session: use of closed network connection",
+                55000 + i
+            );
+            let out = folder.observe("warning", &payload, "2026-12-06T08:05:01Z", now);
+            assert!(
+                out.summaries.is_empty(),
+                "multi-destination upstream storm must NOT evict concurrent DNS/TUN buckets"
+            );
+            if out.should_write_line {
+                storm_written += 1;
+            }
+        }
+
+        // Also verify leading `198.19.0.1:<ephemeral>` without arrow folds into a single bucket.
+        for i in 0..8usize {
+            let now = t0 + Duration::from_millis(2500 + (i as u64) * 30);
+            let payload = format!("[TCP] 198.19.0.1:{} connect error: EOF", 56000 + i);
+            let out = folder.observe("warning", &payload, "2026-12-06T08:05:03Z", now);
+            assert!(out.summaries.is_empty());
+        }
+
+        assert_eq!(storm_written, WARN_FOLD_BURST_ALLOW);
+        assert_eq!(folder.bucket_count(), 4);
+
+        let flushed = folder.flush_expired(t0 + WARN_FOLD_WINDOW + Duration::from_secs(3));
+        assert_eq!(flushed.len(), 4);
+        assert!(flushed.iter().any(|s| s.suppressed == 27));
     }
 }
