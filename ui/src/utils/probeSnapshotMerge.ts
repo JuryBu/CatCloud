@@ -103,18 +103,19 @@ function isLatencyProbeId(
   return lower.includes("latency") || lower.includes("ping");
 }
 
-function pickLatestSuccessfulRate(
+function pickLatestRateInMap(
   rateMap: Record<string, number>,
   okMap: Record<string, boolean>,
   testedAtMap: Record<string, string>,
-  preferredBuiltinId: string
+  preferredBuiltinId: string,
+  allowFailedHistorical: boolean
 ): number | null {
   let bestVal: number | null = null;
   let bestTs = "";
 
   for (const [pid, val] of Object.entries(rateMap)) {
     if (!isValidPositive(val)) continue;
-    if (okMap[pid] === false) continue;
+    if (!allowFailedHistorical && okMap[pid] === false) continue;
     const ts = testedAtMap[pid] ?? "";
     if (bestVal === null) {
       bestVal = val;
@@ -138,17 +139,45 @@ function pickLatestSuccessfulRate(
   return bestVal;
 }
 
+function pickLatestRateWithHistoricalFallback(
+  rateMap: Record<string, number>,
+  okMap: Record<string, boolean>,
+  testedAtMap: Record<string, string>,
+  preferredBuiltinId: string
+): number | null {
+  const healthy = pickLatestRateInMap(
+    rateMap,
+    okMap,
+    testedAtMap,
+    preferredBuiltinId,
+    false
+  );
+  if (healthy !== null) {
+    return healthy;
+  }
+  return pickLatestRateInMap(
+    rateMap,
+    okMap,
+    testedAtMap,
+    preferredBuiltinId,
+    true
+  );
+}
+
 /**
  * Safely merge an incoming `ProbeSnapshot` onto a previous cached snapshot while
  * staying 100% consistent with cold SQLite re-reads:
  *
  * - Full DB aggregated snapshots (whose `per_probe_ok` covers all previously known
- *   probe IDs) act as the authoritative source of truth so cleared/failed metrics
- *   never resurrect stale values.
+ *   probe IDs) act as the authoritative source of truth for latency, unlocks, and
+ *   deleted probes, while strictly retaining last-known positive historical upload /
+ *   download speeds whenever bandwidth retests fail (`per_probe_ok[pid] === false`)
+ *   so valid speeds are never wiped to `--`.
  * - Partial single-tier / single-probe snapshots preserve historical fields for
  *   probe categories that did NOT run (including `latency_ms`/`jitter_ms`/`loss_pct`
- *   when latency probes did not run), while strictly clearing stale speeds/green
- *   badges whenever a probe ran in `incoming` with `per_probe_ok[id] === false`.
+ *   when latency probes did not run), clear stale latency/unlock badges on failure,
+ *   and retain historical positive upload/download rates on bandwidth failure while
+ *   keeping `per_probe_ok[pid] = false` and the latest `per_probe_detail[pid]`.
  * - Merges `per_probe_tested_at` per probe ID keeping the newest timestamp.
  */
 export function mergeProbeSnapshotSafe(
@@ -158,16 +187,47 @@ export function mergeProbeSnapshotSafe(
 ): ProbeSnapshot {
   if (options?.authoritative === true) {
     const incomingOkMap: Record<string, boolean> = { ...(incoming.per_probe_ok ?? {}) };
+    const refSnap = prev ?? incoming;
     const nextUpMap: Record<string, number> = {};
     for (const [pid, val] of Object.entries(incoming.per_probe_up_mbps ?? {})) {
-      if (isValidPositive(val) && incomingOkMap[pid] !== false) {
+      if (
+        isValidPositive(val) &&
+        (incomingOkMap[pid] !== false || isUploadProbeId(pid, refSnap, incoming))
+      ) {
         nextUpMap[pid] = val;
       }
     }
     const nextDownMap: Record<string, number> = {};
     for (const [pid, val] of Object.entries(incoming.per_probe_down_mbps ?? {})) {
-      if (isValidPositive(val) && incomingOkMap[pid] !== false) {
+      if (
+        isValidPositive(val) &&
+        (incomingOkMap[pid] !== false || isDownloadProbeId(pid, refSnap, incoming))
+      ) {
         nextDownMap[pid] = val;
+      }
+    }
+    if (prev) {
+      for (const [pid, val] of Object.entries(prev.per_probe_up_mbps ?? {})) {
+        if (
+          isValidPositive(val) &&
+          nextUpMap[pid] === undefined &&
+          Object.prototype.hasOwnProperty.call(incomingOkMap, pid) &&
+          incomingOkMap[pid] === false &&
+          isUploadProbeId(pid, prev, incoming)
+        ) {
+          nextUpMap[pid] = val;
+        }
+      }
+      for (const [pid, val] of Object.entries(prev.per_probe_down_mbps ?? {})) {
+        if (
+          isValidPositive(val) &&
+          nextDownMap[pid] === undefined &&
+          Object.prototype.hasOwnProperty.call(incomingOkMap, pid) &&
+          incomingOkMap[pid] === false &&
+          isDownloadProbeId(pid, prev, incoming)
+        ) {
+          nextDownMap[pid] = val;
+        }
       }
     }
     const nextPingMap: Record<string, number> = {};
@@ -176,6 +236,35 @@ export function mergeProbeSnapshotSafe(
         nextPingMap[pid] = val;
       }
     }
+    const incomingTestedAt: Record<string, string> = {
+      ...(incoming.per_probe_tested_at ?? {}),
+    };
+    const anyFailedUploadInAuth =
+      prev !== undefined &&
+      Object.entries(incomingOkMap).some(
+        ([pid, ok]) => ok === false && isUploadProbeId(pid, prev, incoming)
+      );
+    const anyFailedDownloadInAuth =
+      prev !== undefined &&
+      Object.entries(incomingOkMap).some(
+        ([pid, ok]) => ok === false && isDownloadProbeId(pid, prev, incoming)
+      );
+    const nextUpMbps = isValidPositive(incoming.up_mbps)
+      ? incoming.up_mbps
+      : (pickLatestRateWithHistoricalFallback(
+          nextUpMap,
+          incomingOkMap,
+          incomingTestedAt,
+          BUILTIN_UPLOAD_ID
+        ) ?? (anyFailedUploadInAuth && isValidPositive(prev?.up_mbps) ? prev.up_mbps : null));
+    const nextDownMbps = isValidPositive(incoming.down_mbps)
+      ? incoming.down_mbps
+      : (pickLatestRateWithHistoricalFallback(
+          nextDownMap,
+          incomingOkMap,
+          incomingTestedAt,
+          BUILTIN_DOWNLOAD_ID
+        ) ?? (anyFailedDownloadInAuth && isValidPositive(prev?.down_mbps) ? prev.down_mbps : null));
     return {
       ...incoming,
       latency_ms:
@@ -183,15 +272,15 @@ export function mergeProbeSnapshotSafe(
           ? incoming.latency_ms
           : null,
       jitter_ms: incoming.ok ? incoming.jitter_ms : null,
-      up_mbps: isValidPositive(incoming.up_mbps) ? incoming.up_mbps : null,
-      down_mbps: isValidPositive(incoming.down_mbps) ? incoming.down_mbps : null,
+      up_mbps: nextUpMbps,
+      down_mbps: nextDownMbps,
       unlocked_sites: { ...(incoming.unlocked_sites ?? {}) },
       per_probe_ok: incomingOkMap,
       per_probe_up_mbps: nextUpMap,
       per_probe_down_mbps: nextDownMap,
       per_probe_ping_ms: nextPingMap,
       per_probe_detail: { ...(incoming.per_probe_detail ?? {}) },
-      per_probe_tested_at: { ...(incoming.per_probe_tested_at ?? {}) },
+      per_probe_tested_at: incomingTestedAt,
     };
   }
 
@@ -258,7 +347,10 @@ export function mergeProbeSnapshotSafe(
     ...(prev.per_probe_up_mbps ?? {}),
   };
   for (const [pid, val] of Object.entries(incoming.per_probe_up_mbps ?? {})) {
-    if (isValidPositive(val) && incomingOkMap[pid] !== false) {
+    if (
+      isValidPositive(val) &&
+      (incomingOkMap[pid] !== false || isUploadProbeId(pid, prev, incoming))
+    ) {
       mergedPerProbeUp[pid] = val;
     }
   }
@@ -267,7 +359,10 @@ export function mergeProbeSnapshotSafe(
     ...(prev.per_probe_down_mbps ?? {}),
   };
   for (const [pid, val] of Object.entries(incoming.per_probe_down_mbps ?? {})) {
-    if (isValidPositive(val) && incomingOkMap[pid] !== false) {
+    if (
+      isValidPositive(val) &&
+      (incomingOkMap[pid] !== false || isDownloadProbeId(pid, prev, incoming))
+    ) {
       mergedPerProbeDown[pid] = val;
     }
   }
@@ -290,8 +385,14 @@ export function mergeProbeSnapshotSafe(
 
   for (const [pid, ok] of Object.entries(incomingOkMap)) {
     if (ok === false) {
-      delete mergedPerProbeUp[pid];
-      delete mergedPerProbeDown[pid];
+      // Bandwidth probes retain their last valid historical speed when a retest fails
+      // (while `per_probe_ok[pid] = false` and `per_probe_detail[pid]` expose the failure).
+      if (!isUploadProbeId(pid, prev, incoming)) {
+        delete mergedPerProbeUp[pid];
+      }
+      if (!isDownloadProbeId(pid, prev, incoming)) {
+        delete mergedPerProbeDown[pid];
+      }
       delete mergedPerProbePing[pid];
     } else if (
       ok === true &&
@@ -301,10 +402,15 @@ export function mergeProbeSnapshotSafe(
     }
   }
 
-  // When a full DB snapshot explicitly dropped a per-probe speed entry, honor that removal.
+  // When a full DB snapshot drops a non-bandwidth speed entry, honor that removal,
+  // while preserving historical positive speeds for failed upload/download probes
+  // (as well as any backend-backfilled positive rates).
   if (isFullDbSnapshot) {
     for (const pid of Object.keys(mergedPerProbeUp)) {
+      const keepFailedUploadHistory =
+        incomingOkMap[pid] === false && isUploadProbeId(pid, prev, incoming);
       if (
+        !keepFailedUploadHistory &&
         Object.prototype.hasOwnProperty.call(incomingOkMap, pid) &&
         !isValidPositive(incoming.per_probe_up_mbps?.[pid])
       ) {
@@ -312,7 +418,10 @@ export function mergeProbeSnapshotSafe(
       }
     }
     for (const pid of Object.keys(mergedPerProbeDown)) {
+      const keepFailedDownloadHistory =
+        incomingOkMap[pid] === false && isDownloadProbeId(pid, prev, incoming);
       if (
+        !keepFailedDownloadHistory &&
         Object.prototype.hasOwnProperty.call(incomingOkMap, pid) &&
         !isValidPositive(incoming.per_probe_down_mbps?.[pid])
       ) {
@@ -370,10 +479,21 @@ export function mergeProbeSnapshotSafe(
     nextLossPct = prev.loss_pct;
   }
 
-  // 4. Resolve top-level upload/download throughput without resurrecting failed stale speeds.
+  // 4. Resolve top-level upload/download throughput while preserving last-known valid
+  //    historical rates whenever bandwidth probes fail (`per_probe_ok[pid] === false`).
+  const anyFailedUploadInIncoming = incomingProbeIds.some(
+    (pid) => isUploadProbeId(pid, prev, incoming) && incomingOkMap[pid] === false
+  );
   let nextUpMbps: number | null;
   if (isFullDbSnapshot) {
-    nextUpMbps = isValidPositive(incoming.up_mbps) ? incoming.up_mbps : null;
+    nextUpMbps = isValidPositive(incoming.up_mbps)
+      ? incoming.up_mbps
+      : (pickLatestRateWithHistoricalFallback(
+          mergedPerProbeUp,
+          mergedPerProbeOk,
+          mergedPerProbeTestedAt,
+          BUILTIN_UPLOAD_ID
+        ) ?? (anyFailedUploadInIncoming && isValidPositive(prev.up_mbps) ? prev.up_mbps : null));
   } else if (incomingTouchedUpload) {
     if (isValidPositive(incoming.up_mbps)) {
       const anyIncomingUploadOk = incomingProbeIds.some(
@@ -383,28 +503,42 @@ export function mergeProbeSnapshotSafe(
         incomingProbeIds.some((pid) => isUploadProbeId(pid, prev, incoming)) &&
         !anyIncomingUploadOk;
       nextUpMbps = allIncomingUploadsFailed
-        ? pickLatestSuccessfulRate(
+        ? (pickLatestRateWithHistoricalFallback(
             mergedPerProbeUp,
             mergedPerProbeOk,
             mergedPerProbeTestedAt,
             BUILTIN_UPLOAD_ID
-          )
+          ) ?? incoming.up_mbps)
         : incoming.up_mbps;
     } else {
-      nextUpMbps = pickLatestSuccessfulRate(
-        mergedPerProbeUp,
-        mergedPerProbeOk,
-        mergedPerProbeTestedAt,
-        BUILTIN_UPLOAD_ID
-      );
+      nextUpMbps =
+        pickLatestRateWithHistoricalFallback(
+          mergedPerProbeUp,
+          mergedPerProbeOk,
+          mergedPerProbeTestedAt,
+          BUILTIN_UPLOAD_ID
+        ) ?? (anyFailedUploadInIncoming && isValidPositive(prev.up_mbps) ? prev.up_mbps : null);
     }
   } else {
     nextUpMbps = prev.up_mbps;
   }
 
+  const anyFailedDownloadInIncoming = incomingProbeIds.some(
+    (pid) => isDownloadProbeId(pid, prev, incoming) && incomingOkMap[pid] === false
+  );
   let nextDownMbps: number | null;
   if (isFullDbSnapshot) {
-    nextDownMbps = isValidPositive(incoming.down_mbps) ? incoming.down_mbps : null;
+    nextDownMbps = isValidPositive(incoming.down_mbps)
+      ? incoming.down_mbps
+      : (pickLatestRateWithHistoricalFallback(
+          mergedPerProbeDown,
+          mergedPerProbeOk,
+          mergedPerProbeTestedAt,
+          BUILTIN_DOWNLOAD_ID
+        ) ??
+          (anyFailedDownloadInIncoming && isValidPositive(prev.down_mbps)
+            ? prev.down_mbps
+            : null));
   } else if (incomingTouchedDownload) {
     if (isValidPositive(incoming.down_mbps)) {
       const anyIncomingDownloadOk = incomingProbeIds.some(
@@ -414,20 +548,24 @@ export function mergeProbeSnapshotSafe(
         incomingProbeIds.some((pid) => isDownloadProbeId(pid, prev, incoming)) &&
         !anyIncomingDownloadOk;
       nextDownMbps = allIncomingDownloadsFailed
-        ? pickLatestSuccessfulRate(
+        ? (pickLatestRateWithHistoricalFallback(
             mergedPerProbeDown,
             mergedPerProbeOk,
             mergedPerProbeTestedAt,
             BUILTIN_DOWNLOAD_ID
-          )
+          ) ?? incoming.down_mbps)
         : incoming.down_mbps;
     } else {
-      nextDownMbps = pickLatestSuccessfulRate(
-        mergedPerProbeDown,
-        mergedPerProbeOk,
-        mergedPerProbeTestedAt,
-        BUILTIN_DOWNLOAD_ID
-      );
+      nextDownMbps =
+        pickLatestRateWithHistoricalFallback(
+          mergedPerProbeDown,
+          mergedPerProbeOk,
+          mergedPerProbeTestedAt,
+          BUILTIN_DOWNLOAD_ID
+        ) ??
+        (anyFailedDownloadInIncoming && isValidPositive(prev.down_mbps)
+          ? prev.down_mbps
+          : null);
     }
   } else {
     nextDownMbps = prev.down_mbps;

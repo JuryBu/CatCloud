@@ -223,17 +223,19 @@ export function resolveNodeDisplayLatency(
 /**
  * Returns true when `snap.up_mbps` carries a trustworthy positive upload speed.
  *
- * Compatible with custom upload / external_cmd speed probes: when `builtin_upload`
- * failed, a positive `up_mbps` is still accepted if another non-failed upload probe
- * recorded a positive rate in `per_probe_up_mbps`.
+ * Compatible with both custom upload / external_cmd speed probes and historical
+ * valid-rate preservation: when `builtin_upload` fails on a retest, a positive
+ * `up_mbps` is retained whenever any probe entry in `per_probe_up_mbps` (including
+ * a backend-backfilled or preserved historical `builtin_upload` rate) holds a
+ * valid positive rate, while empty-map stale remnants without per-probe backing
+ * are still rejected.
  */
 export function hasValidUpMbps(snap?: ProbeSnapshot | null): boolean {
   if (!snap || !isValidPositiveRate(snap.up_mbps)) return false;
   if (snap.per_probe_ok?.builtin_upload !== false) return true;
   const perUp = snap.per_probe_up_mbps ?? {};
-  for (const [pid, val] of Object.entries(perUp)) {
-    if (pid === "builtin_upload") continue;
-    if (isValidPositiveRate(val) && snap.per_probe_ok?.[pid] !== false) {
+  for (const val of Object.values(perUp)) {
+    if (isValidPositiveRate(val)) {
       return true;
     }
   }
@@ -243,17 +245,19 @@ export function hasValidUpMbps(snap?: ProbeSnapshot | null): boolean {
 /**
  * Returns true when `snap.down_mbps` carries a trustworthy positive download speed.
  *
- * Compatible with custom download / external_cmd speed probes: when `builtin_download`
- * failed, a positive `down_mbps` is still accepted if another non-failed download probe
- * recorded a positive rate in `per_probe_down_mbps`.
+ * Compatible with both custom download / external_cmd speed probes and historical
+ * valid-rate preservation: when `builtin_download` fails on a retest, a positive
+ * `down_mbps` is retained whenever any probe entry in `per_probe_down_mbps`
+ * (including a backend-backfilled or preserved historical `builtin_download` rate)
+ * holds a valid positive rate, while empty-map stale remnants without per-probe
+ * backing are still rejected.
  */
 export function hasValidDownMbps(snap?: ProbeSnapshot | null): boolean {
   if (!snap || !isValidPositiveRate(snap.down_mbps)) return false;
   if (snap.per_probe_ok?.builtin_download !== false) return true;
   const perDown = snap.per_probe_down_mbps ?? {};
-  for (const [pid, val] of Object.entries(perDown)) {
-    if (pid === "builtin_download") continue;
-    if (isValidPositiveRate(val) && snap.per_probe_ok?.[pid] !== false) {
+  for (const val of Object.values(perDown)) {
+    if (isValidPositiveRate(val)) {
       return true;
     }
   }

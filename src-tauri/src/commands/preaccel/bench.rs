@@ -34,6 +34,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 use crate::commands::core_lifecycle::trigger_reload_if_running;
+use crate::commands::preaccel::ctrl::maybe_auto_failover_degraded_preaccel_relay;
 use crate::commands::state::AppState;
 use crate::commands::strategy_rank::resolve_valid_group_active_node;
 use crate::commands::tray_runtime::ProbeRunningGuard;
@@ -762,7 +763,8 @@ pub async fn test_preaccel_relays(
             }
         }
     }
-    if !metrics_updates.is_empty() {
+    let updated_any_rtt = !metrics_updates.is_empty();
+    if updated_any_rtt {
         if let Ok(db) = state.storage.lock() {
             for (relay_id, rounded, last_up_mbps, last_down_mbps) in metrics_updates {
                 let _ = db.update_preaccel_speed_metrics(
@@ -780,6 +782,9 @@ pub async fn test_preaccel_relays(
         "国内提速",
         &format!("国内中转真实 RTT 测速完成：可用 {ok_count}/{total_count}"),
     );
+    if updated_any_rtt {
+        let _ = maybe_auto_failover_degraded_preaccel_relay(&app, &state, "延迟测速").await;
+    }
     Ok(serde_json::Value::Array(results))
 }
 
@@ -1496,7 +1501,9 @@ pub async fn benchmark_preaccel_comparison(
     } else {
         None
     };
-    if recorded_relay_ms.is_some() || recorded_up_mbps.is_some() || recorded_down_mbps.is_some() {
+    let updated_cmp_metrics =
+        recorded_relay_ms.is_some() || recorded_up_mbps.is_some() || recorded_down_mbps.is_some();
+    if updated_cmp_metrics {
         if let Ok(db) = state.storage.lock() {
             let _ = db.update_preaccel_speed_metrics_with_ref(
                 &relay.id,
@@ -1549,6 +1556,11 @@ pub async fn benchmark_preaccel_comparison(
             down_boost_ratio
         ),
     );
+
+    drop(_isolated_probe_guard);
+    if updated_cmp_metrics {
+        let _ = maybe_auto_failover_degraded_preaccel_relay(&app, &state, "对比测速").await;
+    }
 
     Ok(serde_json::json!({
         "ok": overall_ok,
@@ -2099,6 +2111,7 @@ pub async fn test_preaccel_relay_speeds(
     }
 
     let _ = probe_core.shutdown().await;
+    drop(_isolated_probe_guard);
     if any_metrics_updated {
         emit_relays_updated(&app);
     }
@@ -2114,6 +2127,11 @@ pub async fn test_preaccel_relay_speeds(
             "国内中转真实上下行测速完成：可用 {ok_count}/{total_count}（模式：{mode_desc}）"
         ),
     );
+
+    if any_metrics_updated {
+        let _ =
+            maybe_auto_failover_degraded_preaccel_relay(&app, &state, "双口径上下行测速").await;
+    }
 
     serde_json::to_value(results).map_err(|e| e.to_string())
 }

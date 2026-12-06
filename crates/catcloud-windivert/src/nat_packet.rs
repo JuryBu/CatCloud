@@ -1755,6 +1755,8 @@ struct CountingTcpStream {
     metrics: Arc<GlobalPreAccelMetrics>,
     process_counters: Option<Arc<ProcessCounters>>,
     bytes_since_refresh: u64,
+    flow_tx_bytes: u64,
+    flow_rx_bytes: u64,
 }
 
 impl CountingTcpStream {
@@ -1768,7 +1770,14 @@ impl CountingTcpStream {
             metrics,
             process_counters,
             bytes_since_refresh: 0,
+            flow_tx_bytes: 0,
+            flow_rx_bytes: 0,
         }
+    }
+
+    #[inline]
+    fn flow_bytes(&self) -> (u64, u64) {
+        (self.flow_tx_bytes, self.flow_rx_bytes)
     }
 
     #[inline]
@@ -1795,6 +1804,7 @@ impl AsyncRead for CountingTcpStream {
         if let Poll::Ready(Ok(())) = &res {
             let delta = buf.filled().len().saturating_sub(before) as u64;
             if delta > 0 {
+                this.flow_tx_bytes = this.flow_tx_bytes.saturating_add(delta);
                 this.metrics.up_bytes.fetch_add(delta, Ordering::Relaxed);
                 if let Some(ref pc) = this.process_counters {
                     pc.tx_bytes.fetch_add(delta, Ordering::Relaxed);
@@ -1817,6 +1827,7 @@ impl AsyncWrite for CountingTcpStream {
         if let Poll::Ready(Ok(n)) = &res {
             if *n > 0 {
                 let delta = *n as u64;
+                this.flow_rx_bytes = this.flow_rx_bytes.saturating_add(delta);
                 this.metrics
                     .down_bytes
                     .fetch_add(delta, Ordering::Relaxed);
@@ -1903,11 +1914,55 @@ pub const MAX_RELAY_FAIL_BYPASS_ENTRIES: usize = 512;
 /// Sliding window for counting consecutive relay dial failures to the same `(dst_ip, dst_port)`.
 pub const RELAY_FAIL_WINDOW: Duration = Duration::from_secs(60);
 
-/// Consecutive relay dial failures within [`RELAY_FAIL_WINDOW`] required to engage direct bypass.
+/// Consecutive relay dial/data failures within [`RELAY_FAIL_WINDOW`] required to engage direct
+/// bypass for an overseas `(dst_ip, dst_port)` endpoint.
 pub const RELAY_FAIL_THRESHOLD: u32 = 2;
 
-/// Duration a tripped `(dst_ip, dst_port)` bypass entry stays active before re-trying the relay.
+/// Failures within [`RELAY_FAIL_WINDOW`] required to immediately bypass a China Mainland IPv4
+/// destination across all ports (domestic transit/IDC entries are fast directly and commonly reject
+/// relay datacenter IPs with an immediate EOF right after an optimistic SOCKS5 `0x05 0x00` reply).
+pub const DOMESTIC_RELAY_FAIL_THRESHOLD: u32 = 1;
+
+/// Number of distinct tripped ports on the same overseas IPv4 required to escalate to IP-wide
+/// direct bypass so multi-port relay-incompatible servers recover immediately.
+pub const RELAY_IP_MULTI_PORT_THRESHOLD: usize = 2;
+
+/// Early post-handshake window in which an error with zero downstream bytes (`rx == 0`) is treated
+/// as a relay forwarding failure rather than a normal idle disconnect.
+pub const RELAY_EARLY_ZERO_RX_WINDOW: Duration = Duration::from_secs(10);
+
+/// Duration a tripped bypass entry stays active before re-trying the relay.
 pub const RELAY_BYPASS_TTL: Duration = Duration::from_secs(600);
+
+/// Post-copy verdict for a transparently redirected TCP flow through the standalone SOCKS5 tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayStreamOutcome {
+    /// Upstream returned at least 1 byte of real application payload (`rx > 0`).
+    HealthyPayload,
+    /// Client sent payload (or copy errored early) yet upstream closed with `0` downstream bytes
+    /// (typical of optimistic Mihomo SOCKS5 `0x05 0x00` followed by immediate upstream EOF/RST).
+    ZeroDownstreamFailure,
+    /// Client closed cleanly without sending payload and without error (e.g. port check); neutral.
+    NeutralEmptyClose,
+}
+
+/// Classify a completed redirected TCP stream by real transferred bytes `(tx_bytes, rx_bytes)`,
+/// copy error status, and elapsed duration since SOCKS5 handshake completed.
+#[inline]
+pub fn classify_relay_stream_outcome(
+    tx_bytes: u64,
+    rx_bytes: u64,
+    copy_errored: bool,
+    elapsed: Duration,
+) -> RelayStreamOutcome {
+    if rx_bytes > 0 {
+        RelayStreamOutcome::HealthyPayload
+    } else if tx_bytes > 0 || (copy_errored && elapsed <= RELAY_EARLY_ZERO_RX_WINDOW) {
+        RelayStreamOutcome::ZeroDownstreamFailure
+    } else {
+        RelayStreamOutcome::NeutralEmptyClose
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct RelayFailEntry {
@@ -1917,17 +1972,27 @@ struct RelayFailEntry {
     bypass_until: Option<Instant>,
 }
 
-/// Bounded `(dst_ip, dst_port)` relay-failure circuit breaker for standalone WinDivert forwarding.
+#[derive(Debug, Default)]
+struct RelayFailState {
+    port_entries: HashMap<(Ipv4Addr, u16), RelayFailEntry>,
+    ip_entries: HashMap<Ipv4Addr, RelayFailEntry>,
+}
+
+/// Bounded `(dst_ip, dst_port)` + IP-level relay-failure circuit breaker for standalone WinDivert
+/// forwarding.
 ///
 /// Uses a lock-free `AtomicUsize` active-bypass sentinel so the packet worker SYN hot path pays
-/// zero lock overhead when no destinations are currently tripped. When a destination fails
-/// `socks5_noauth_connect_ipv4` twice within 60 seconds (excluding self-test and shutdown), it is
-/// bypassed straight to the physical NIC for 10 minutes so third-party proxy clients with
-/// relay-incompatible domestic/broadcast entrances are never blackholed.
+/// zero lock overhead when no destinations are currently tripped:
+/// - For China Mainland IPv4 destinations (`is_domestic_ipv4(dst_ip)`), a **single** dial failure
+///   or zero-downstream-byte immediate EOF trips an IP-wide 10-minute direct bypass covering all
+///   ports of that domestic server.
+/// - For overseas IPv4 destinations, 2 consecutive failures within 60 seconds trip a 10-minute
+///   bypass on that exact `(dst_ip, dst_port)`; once `>= 2` distinct ports on the same IP are
+///   tripped, the breaker escalates to an IP-wide 10-minute bypass.
 #[derive(Debug)]
 pub struct RelayFailBypassCache {
     active_bypass_count: AtomicUsize,
-    entries: std::sync::RwLock<HashMap<(Ipv4Addr, u16), RelayFailEntry>>,
+    state: std::sync::RwLock<RelayFailState>,
 }
 
 impl Default for RelayFailBypassCache {
@@ -1940,47 +2005,93 @@ impl RelayFailBypassCache {
     pub fn new() -> Self {
         Self {
             active_bypass_count: AtomicUsize::new(0),
-            entries: std::sync::RwLock::new(HashMap::new()),
+            state: std::sync::RwLock::new(RelayFailState::default()),
         }
     }
 
-    fn recount_active_bypasses(
-        map: &HashMap<(Ipv4Addr, u16), RelayFailEntry>,
-        now: Instant,
-    ) -> usize {
-        map.values()
-            .filter(|e| e.bypass_until.is_some_and(|until| until > now))
-            .count()
+    fn recount_active_bypasses(state: &RelayFailState, now: Instant) -> usize {
+        let mut active_ips: HashSet<Ipv4Addr> = HashSet::new();
+        for (ip, entry) in &state.ip_entries {
+            if entry.bypass_until.is_some_and(|until| until > now) {
+                active_ips.insert(*ip);
+            }
+        }
+        let port_only_active = state
+            .port_entries
+            .iter()
+            .filter(|((ip, _), entry)| {
+                !active_ips.contains(ip) && entry.bypass_until.is_some_and(|until| until > now)
+            })
+            .count();
+        active_ips.len().saturating_add(port_only_active)
     }
 
-    /// Lock-free fast check on the SYN hot path: returns `true` when `(dst_ip, dst_port)` is
-    /// currently inside an active direct-bypass TTL window. Lazily prunes expired bypass entries
-    /// via non-blocking `try_write` so `active_bypass_count` returns to 0 after TTL expiration.
+    fn evict_if_full<K: Copy + Eq + std::hash::Hash>(
+        map: &mut HashMap<K, RelayFailEntry>,
+        key: &K,
+        now: Instant,
+    ) {
+        if map.len() >= MAX_RELAY_FAIL_BYPASS_ENTRIES && !map.contains_key(key) {
+            map.retain(|_, v| {
+                v.bypass_until.is_some_and(|until| until > now)
+                    || now.saturating_duration_since(v.last_fail_at) < RELAY_FAIL_WINDOW
+            });
+            if map.len() >= MAX_RELAY_FAIL_BYPASS_ENTRIES {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_fail_at)
+                    .map(|(k, _)| *k)
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+        }
+    }
+
+    /// Lock-free fast check on the SYN hot path: returns `true` when `(dst_ip, dst_port)` or its
+    /// parent `dst_ip` is currently inside an active direct-bypass TTL window. Lazily prunes
+    /// expired bypass entries via non-blocking `try_write` so `active_bypass_count` returns to 0
+    /// after TTL expiration.
     #[inline]
     pub fn is_bypassed(&self, dst_ip: Ipv4Addr, dst_port: u16, now: Instant) -> bool {
         if self.active_bypass_count.load(Ordering::Acquire) == 0 {
             return false;
         }
         let (hit, needs_prune) = {
-            let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get(&(dst_ip, dst_port)) {
-                match entry.bypass_until {
-                    Some(until) if until > now => (true, false),
-                    Some(_) => (false, true),
-                    None => (false, false),
-                }
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let ip_state = guard.ip_entries.get(&dst_ip).and_then(|e| e.bypass_until);
+            let port_state = guard
+                .port_entries
+                .get(&(dst_ip, dst_port))
+                .and_then(|e| e.bypass_until);
+
+            if ip_state.is_some_and(|until| until > now)
+                || port_state.is_some_and(|until| until > now)
+            {
+                (true, false)
+            } else if ip_state.is_some() || port_state.is_some() {
+                (false, true)
             } else {
-                // Check cheaply if any active bypass expired when table is small so idle expired
-                // entries do not permanently pin `active_bypass_count > 0`.
+                // Check cheaply if any active bypass expired so idle expired entries do not
+                // permanently pin `active_bypass_count > 0`.
                 let any_expired = guard
+                    .ip_entries
                     .values()
-                    .any(|e| e.bypass_until.is_some_and(|until| until <= now));
+                    .any(|e| e.bypass_until.is_some_and(|until| until <= now))
+                    || guard
+                        .port_entries
+                        .values()
+                        .any(|e| e.bypass_until.is_some_and(|until| until <= now));
                 (false, any_expired)
             }
         };
         if needs_prune {
-            if let Ok(mut guard) = self.entries.try_write() {
-                guard.retain(|_, v| {
+            if let Ok(mut guard) = self.state.try_write() {
+                guard.port_entries.retain(|_, v| {
+                    v.bypass_until.is_some_and(|until| until > now)
+                        || now.saturating_duration_since(v.last_fail_at) < RELAY_FAIL_WINDOW
+                });
+                guard.ip_entries.retain(|_, v| {
                     v.bypass_until.is_some_and(|until| until > now)
                         || now.saturating_duration_since(v.last_fail_at) < RELAY_FAIL_WINDOW
                 });
@@ -1991,48 +2102,84 @@ impl RelayFailBypassCache {
         hit
     }
 
-    /// Record a genuine upstream SOCKS5 dial failure for `(dst_ip, dst_port)`.
-    /// Returns `true` when this failure newly activates or re-activates a 10-minute bypass.
+    /// Record a genuine upstream SOCKS5 dial or zero-downstream-byte EOF failure for
+    /// `(dst_ip, dst_port)`. Returns `true` when this failure newly activates a 10-minute bypass.
     pub fn record_failure(&self, dst_ip: Ipv4Addr, dst_port: u16, now: Instant) -> bool {
-        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        let key = (dst_ip, dst_port);
-        if guard.len() >= MAX_RELAY_FAIL_BYPASS_ENTRIES && !guard.contains_key(&key) {
-            guard.retain(|_, v| {
-                v.bypass_until.is_some_and(|until| until > now)
-                    || now.saturating_duration_since(v.last_fail_at) < RELAY_FAIL_WINDOW
-            });
-            if guard.len() >= MAX_RELAY_FAIL_BYPASS_ENTRIES {
-                if let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, v)| v.last_fail_at)
-                    .map(|(k, _)| *k)
-                {
-                    guard.remove(&oldest_key);
-                }
-            }
-        }
-
-        let entry = guard.entry(key).or_insert(RelayFailEntry {
-            fail_count: 0,
-            first_fail_at: now,
-            last_fail_at: now,
-            bypass_until: None,
-        });
-
-        let was_bypassed = entry.bypass_until.is_some_and(|until| until > now);
-        if now.saturating_duration_since(entry.first_fail_at) > RELAY_FAIL_WINDOW {
-            entry.fail_count = 1;
-            entry.first_fail_at = now;
-        } else {
-            entry.fail_count = entry.fail_count.saturating_add(1);
-        }
-        entry.last_fail_at = now;
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let domestic = is_domestic_ipv4(dst_ip);
+        let was_already_bypassed = guard
+            .ip_entries
+            .get(&dst_ip)
+            .is_some_and(|e| e.bypass_until.is_some_and(|until| until > now))
+            || guard
+                .port_entries
+                .get(&(dst_ip, dst_port))
+                .is_some_and(|e| e.bypass_until.is_some_and(|until| until > now));
 
         let mut newly_tripped = false;
-        if entry.fail_count >= RELAY_FAIL_THRESHOLD {
-            entry.bypass_until = Some(now + RELAY_BYPASS_TTL);
-            if !was_bypassed {
-                newly_tripped = true;
+        if domestic {
+            Self::evict_if_full(&mut guard.ip_entries, &dst_ip, now);
+            let entry = guard.ip_entries.entry(dst_ip).or_insert(RelayFailEntry {
+                fail_count: 0,
+                first_fail_at: now,
+                last_fail_at: now,
+                bypass_until: None,
+            });
+            if now.saturating_duration_since(entry.first_fail_at) > RELAY_FAIL_WINDOW {
+                entry.fail_count = 1;
+                entry.first_fail_at = now;
+            } else {
+                entry.fail_count = entry.fail_count.saturating_add(1);
+            }
+            entry.last_fail_at = now;
+            if entry.fail_count >= DOMESTIC_RELAY_FAIL_THRESHOLD {
+                entry.bypass_until = Some(now + RELAY_BYPASS_TTL);
+                if !was_already_bypassed {
+                    newly_tripped = true;
+                }
+            }
+        } else {
+            let key = (dst_ip, dst_port);
+            Self::evict_if_full(&mut guard.port_entries, &key, now);
+            let entry = guard.port_entries.entry(key).or_insert(RelayFailEntry {
+                fail_count: 0,
+                first_fail_at: now,
+                last_fail_at: now,
+                bypass_until: None,
+            });
+            if now.saturating_duration_since(entry.first_fail_at) > RELAY_FAIL_WINDOW {
+                entry.fail_count = 1;
+                entry.first_fail_at = now;
+            } else {
+                entry.fail_count = entry.fail_count.saturating_add(1);
+            }
+            entry.last_fail_at = now;
+            if entry.fail_count >= RELAY_FAIL_THRESHOLD {
+                entry.bypass_until = Some(now + RELAY_BYPASS_TTL);
+                if !was_already_bypassed {
+                    newly_tripped = true;
+                }
+            }
+
+            // Escalate overseas IP to IP-wide bypass once `>= 2` distinct ports on that IP are
+            // actively bypassed so multi-port relay-incompatible hosts stop failing on new ports.
+            let active_ports_for_ip = guard
+                .port_entries
+                .iter()
+                .filter(|((ip, _), e)| {
+                    *ip == dst_ip && e.bypass_until.is_some_and(|until| until > now)
+                })
+                .count();
+            if active_ports_for_ip >= RELAY_IP_MULTI_PORT_THRESHOLD {
+                Self::evict_if_full(&mut guard.ip_entries, &dst_ip, now);
+                let ip_entry = guard.ip_entries.entry(dst_ip).or_insert(RelayFailEntry {
+                    fail_count: active_ports_for_ip as u32,
+                    first_fail_at: now,
+                    last_fail_at: now,
+                    bypass_until: None,
+                });
+                ip_entry.last_fail_at = now;
+                ip_entry.bypass_until = Some(now + RELAY_BYPASS_TTL);
             }
         }
 
@@ -2041,19 +2188,21 @@ impl RelayFailBypassCache {
         newly_tripped
     }
 
-    /// Reset failure/bypass tracking for `(dst_ip, dst_port)` after a successful relay handshake.
-    /// Always checks membership under a shared read lock first so healthy connections never
-    /// contend on the write lock against the WinDivert packet hot path.
+    /// Reset failure/bypass tracking for `(dst_ip, dst_port)` after a genuinely healthy relayed
+    /// stream (`rx > 0`). Always checks membership under a shared read lock first so healthy
+    /// connections never contend on the write lock against the WinDivert packet hot path.
     pub fn record_success(&self, dst_ip: Ipv4Addr, dst_port: u16) {
         let key = (dst_ip, dst_port);
         {
-            let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
-            if !guard.contains_key(&key) {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if !guard.port_entries.contains_key(&key) && !guard.ip_entries.contains_key(&dst_ip) {
                 return;
             }
         }
-        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        if guard.remove(&key).is_some() {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let removed_port = guard.port_entries.remove(&key).is_some();
+        let removed_ip = guard.ip_entries.remove(&dst_ip).is_some();
+        if removed_port || removed_ip {
             let active = Self::recount_active_bypasses(&guard, Instant::now());
             self.active_bypass_count.store(active, Ordering::Release);
         }
@@ -2061,9 +2210,11 @@ impl RelayFailBypassCache {
 
     /// Clear all recorded failure and bypass entries (e.g. when relays change or engine restarts).
     pub fn clear(&self) {
-        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
-        guard.shrink_to_fit();
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.port_entries.clear();
+        guard.port_entries.shrink_to_fit();
+        guard.ip_entries.clear();
+        guard.ip_entries.shrink_to_fit();
         self.active_bypass_count.store(0, Ordering::Release);
     }
 
@@ -2207,12 +2358,11 @@ pub async fn forward_redirected_stream_with_fail_cache(
         return;
     }
 
-    if !is_self_test {
-        if let Some(ref fail_cache) = relay_fail_cache {
-            fail_cache.record_success(entry.orig_dst_ip, entry.orig_dst_port);
-        }
-    }
-
+    // NOTE: Do NOT call `fail_cache.record_success(...)` right after `socks5_noauth_connect_ipv4`!
+    // Mihomo's SOCKS5 inbound replies optimistically (`0x05 0x00`) BEFORE dialing the remote target;
+    // when a domestic transit/IDC entry drops the relay datacenter connection with an immediate EOF,
+    // `socks5_noauth_connect_ipv4` still returns `Ok(())` in ~1ms. We must evaluate real transferred
+    // bytes `(tx, rx)` after `copy_bidirectional_with_sizes` finishes.
     if *shutdown_rx.borrow() {
         return;
     }
@@ -2229,14 +2379,70 @@ pub async fn forward_redirected_stream_with_fail_cache(
     } else {
         let mut counting_client =
             CountingTcpStream::client_side(client_stream, metrics, process_counters);
-        tokio::select! {
-            _ = tokio::io::copy_bidirectional_with_sizes(
+        let copy_started = Instant::now();
+        let copy_result: Option<std::io::Result<(u64, u64)>> = tokio::select! {
+            res = tokio::io::copy_bidirectional_with_sizes(
                 &mut counting_client,
                 &mut upstream,
                 REDIRECT_COPY_BUFFER_BYTES,
                 REDIRECT_COPY_BUFFER_BYTES,
-            ) => {}
-            _ = shutdown_rx.changed() => {}
+            ) => Some(res),
+            _ = shutdown_rx.changed() => None,
+        };
+        if let Some(res) = copy_result {
+            if !*shutdown_rx.borrow() {
+                if let Some(ref fail_cache) = relay_fail_cache {
+                    let (flow_tx, flow_rx) = counting_client.flow_bytes();
+                    let (tx, rx, copy_errored) = match &res {
+                        Ok((t, r)) => (flow_tx.max(*t), flow_rx.max(*r), false),
+                        Err(_) => (flow_tx, flow_rx, true),
+                    };
+                    let elapsed = copy_started.elapsed();
+                    match classify_relay_stream_outcome(tx, rx, copy_errored, elapsed) {
+                        RelayStreamOutcome::HealthyPayload => {
+                            fail_cache.record_success(entry.orig_dst_ip, entry.orig_dst_port);
+                        }
+                        RelayStreamOutcome::ZeroDownstreamFailure => {
+                            let tripped = fail_cache.record_failure(
+                                entry.orig_dst_ip,
+                                entry.orig_dst_port,
+                                Instant::now(),
+                            );
+                            if tripped {
+                                let scope_label = if is_domestic_ipv4(entry.orig_dst_ip) {
+                                    "domestic-ip-wide"
+                                } else {
+                                    "endpoint"
+                                };
+                                tracing::warn!(
+                                    "global preaccel auto-bypassed {}:{} (scope={}, process={}) for {}s after zero-downstream relay EOF/drop (tx={}B, rx={}B, elapsed={}ms, err={})",
+                                    entry.orig_dst_ip,
+                                    entry.orig_dst_port,
+                                    scope_label,
+                                    entry.process_name,
+                                    RELAY_BYPASS_TTL.as_secs(),
+                                    tx,
+                                    rx,
+                                    elapsed.as_millis(),
+                                    copy_errored,
+                                );
+                            } else {
+                                tracing::debug!(
+                                    "global preaccel recorded zero-downstream relay EOF/drop for {}:{} (process={}, tx={}B, rx={}B, elapsed={}ms, err={})",
+                                    entry.orig_dst_ip,
+                                    entry.orig_dst_port,
+                                    entry.process_name,
+                                    tx,
+                                    rx,
+                                    elapsed.as_millis(),
+                                    copy_errored,
+                                );
+                            }
+                        }
+                        RelayStreamOutcome::NeutralEmptyClose => {}
+                    }
+                }
+            }
         }
     }
 }
@@ -2244,6 +2450,8 @@ pub async fn forward_redirected_stream_with_fail_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn non_proxy_communication_stems_include_qqex_without_excluding_cli_tools() {
@@ -2256,5 +2464,156 @@ mod tests {
         assert!(is_non_proxy_communication_process("WeChat.exe"));
         assert!(!is_non_proxy_communication_process("ssh.exe"));
         assert!(!is_non_proxy_communication_process("git.exe"));
+    }
+
+    #[test]
+    fn classify_relay_stream_outcome_catches_optimistic_socks5_zero_rx_eof() {
+        assert_eq!(
+            classify_relay_stream_outcome(128, 64, false, Duration::from_millis(40)),
+            RelayStreamOutcome::HealthyPayload
+        );
+        assert_eq!(
+            classify_relay_stream_outcome(128, 64, true, Duration::from_millis(40)),
+            RelayStreamOutcome::HealthyPayload
+        );
+        assert_eq!(
+            classify_relay_stream_outcome(256, 0, false, Duration::from_millis(25)),
+            RelayStreamOutcome::ZeroDownstreamFailure
+        );
+        assert_eq!(
+            classify_relay_stream_outcome(0, 0, true, Duration::from_secs(2)),
+            RelayStreamOutcome::ZeroDownstreamFailure
+        );
+        assert_eq!(
+            classify_relay_stream_outcome(0, 0, false, Duration::from_millis(10)),
+            RelayStreamOutcome::NeutralEmptyClose
+        );
+        assert_eq!(
+            classify_relay_stream_outcome(0, 0, true, Duration::from_secs(30)),
+            RelayStreamOutcome::NeutralEmptyClose
+        );
+    }
+
+    #[test]
+    fn domestic_ip_single_failure_bypasses_all_ports_and_overseas_escalates_on_two_ports() {
+        let cache = RelayFailBypassCache::new();
+        let t0 = Instant::now();
+
+        // China Mainland public IPv4 example (domestic transit/entry class): 1 failure trips IP-wide.
+        let cn_entry = Ipv4Addr::new(223, 5, 5, 5);
+        assert!(is_domestic_ipv4(cn_entry));
+        assert!(cache.record_failure(cn_entry, 12306, t0));
+        assert_eq!(cache.active_bypass_len(), 1);
+        assert!(cache.is_bypassed(cn_entry, 12306, t0 + Duration::from_secs(1)));
+        assert!(cache.is_bypassed(cn_entry, 45678, t0 + Duration::from_secs(1)));
+
+        // Overseas host (RFC 5737 TEST-NET-3): 2 failures on port A only bypasses port A; 2 failures on port B escalates IP-wide.
+        let overseas = Ipv4Addr::new(203, 0, 113, 108);
+        assert!(!is_domestic_ipv4(overseas));
+        assert!(!cache.record_failure(overseas, 10001, t0));
+        assert!(cache.record_failure(overseas, 10001, t0 + Duration::from_secs(1)));
+        assert!(cache.is_bypassed(overseas, 10001, t0 + Duration::from_secs(2)));
+        assert!(!cache.is_bypassed(overseas, 10002, t0 + Duration::from_secs(2)));
+        assert_eq!(cache.active_bypass_len(), 2);
+
+        assert!(!cache.record_failure(overseas, 10002, t0 + Duration::from_secs(3)));
+        assert!(cache.record_failure(overseas, 10002, t0 + Duration::from_secs(4)));
+        assert!(cache.is_bypassed(overseas, 10003, t0 + Duration::from_secs(5)));
+        assert_eq!(cache.active_bypass_len(), 2);
+
+        // Expiry lazily clears both tables back to 0.
+        let after_ttl = t0 + RELAY_BYPASS_TTL + Duration::from_secs(10);
+        assert!(!cache.is_bypassed(cn_entry, 12306, after_ttl));
+        assert_eq!(cache.active_bypass_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn forward_stream_trips_bypass_after_optimistic_socks5_zero_rx_eof() {
+        // Fake Mihomo SOCKS5 server that immediately replies 0x05 0x00 and then drops the stream
+        // with immediate EOF after the client sends its first payload bytes (0 downstream bytes).
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind socks");
+        let socks_port = socks_listener.local_addr().expect("socks addr").port();
+        let socks_task = tokio::spawn(async move {
+            let (mut sock, _) = socks_listener.accept().await.expect("accept socks");
+            let mut greet = [0u8; 3];
+            sock.read_exact(&mut greet).await.expect("read greet");
+            sock.write_all(&[0x05, 0x00]).await.expect("write method");
+            let mut req = [0u8; 10];
+            sock.read_exact(&mut req).await.expect("read req");
+            // Optimistic CONNECT OK reply (BND 0.0.0.0:0)
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .expect("write ok");
+            // Read client's first payload bytes then drop immediately without writing any response.
+            let mut buf = [0u8; 64];
+            let _ = sock.read(&mut buf).await;
+            drop(sock);
+        });
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redir");
+        let redir_addr = redir_listener.local_addr().expect("redir addr");
+
+        let nat_table = Arc::new(NatTable::new(16, Duration::from_secs(60)));
+        let metrics = Arc::new(GlobalPreAccelMetrics::default());
+        let fail_cache = Arc::new(RelayFailBypassCache::new());
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let dst_ip = Ipv4Addr::new(223, 5, 5, 5);
+        let dst_port = 12306u16;
+
+        let client_connect = TcpStream::connect(redir_addr);
+        let server_accept = redir_listener.accept();
+        let (client_res, accept_res) = tokio::join!(client_connect, server_accept);
+        let mut client = client_res.expect("client connect");
+        let (server_side, peer_addr) = accept_res.expect("server accept");
+        let peer_port = peer_addr.port();
+
+        nat_table.insert(
+            (Ipv4Addr::LOCALHOST, peer_port),
+            NatEntry {
+                orig_src_ip: Ipv4Addr::new(192, 168, 1, 5),
+                orig_dst_ip: dst_ip,
+                orig_dst_port: dst_port,
+                if_idx: 1,
+                sub_if_idx: 0,
+                owner_pid: 20604,
+                process_name: "third-party-proxy.exe".to_string(),
+                detected_by: "open_core_name".to_string(),
+                last_seen: Instant::now(),
+                closing_since: None,
+            },
+        );
+
+        let forward_task = tokio::spawn(forward_redirected_stream_with_fail_cache(
+            server_side,
+            peer_addr,
+            socks_port,
+            Arc::clone(&nat_table),
+            Arc::clone(&metrics),
+            shutdown_rx,
+            None,
+            Some(Arc::clone(&fail_cache)),
+        ));
+
+        client
+            .write_all(b"\x16\x03\x01\x00\x05hello")
+            .await
+            .expect("client write");
+        let mut rx_buf = [0u8; 32];
+        let n = client.read(&mut rx_buf).await.expect("client read eof");
+        assert_eq!(n, 0, "expected immediate EOF from upstream");
+        drop(client);
+
+        forward_task.await.expect("forward task");
+        socks_task.await.expect("socks task");
+
+        assert!(
+            fail_cache.is_bypassed(dst_ip, dst_port, Instant::now()),
+            "domestic IP must be bypassed immediately after 1 optimistic-SOCKS5 zero-rx EOF"
+        );
+        assert!(
+            fail_cache.is_bypassed(dst_ip, 23456, Instant::now()),
+            "all ports on the same domestic IP must be bypassed"
+        );
     }
 }

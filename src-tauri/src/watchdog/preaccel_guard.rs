@@ -1,0 +1,1248 @@
+//! Runtime domestic pre-acceleration relay health guard integrated into the strategy watchdog.
+//!
+//! Performs low-overhead domestic 204 health checks against Mihomo's `⚡ 国内预加速入口`
+//! (`PREACCEL_SELECT_GROUP`) and enabled domestic relays (at most once every 45s or immediately
+//! during confirmed session storms), automatically:
+//! - failing over via Controller `PUT /proxies/⚡ 国内预加速入口` when the active relay times out,
+//!   suffers sustained high latency (`>= 120ms` for 2 consecutive rounds vs a `< 60ms` healthy
+//!   backup), or is flagged throughput-degraded while a healthy `< 60ms` backup exists;
+//! - temporarily degrading to `DIRECT` when every enabled relay is unreachable, and smoothly
+//!   restoring `🔄 预加速自动双活` (`PREACCEL_FALLBACK_GROUP`) once relays recover;
+//! - enforcing a strict `>= 120s` anti-ping-pong cooldown between automatic switches.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use catcloud_core::models::{AppConfig, PreAccelRelay};
+use catcloud_core::preaccel::generator::{
+    DEFAULT_DOMESTIC_204_PRIMARY, PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP,
+    PREACCEL_SELECT_GROUP, is_relay_throughput_degraded, validate_domestic_probe_url,
+};
+
+use crate::commands::{self, AppState};
+
+/// Routine check cadence for domestic pre-acceleration relays (zero excess overhead).
+pub(crate) const PREACCEL_GUARD_CHECK_INTERVAL: Duration = Duration::from_secs(45);
+
+/// Minimum spacing between storm-triggered checks to prevent probe flooding during error bursts.
+pub(crate) const PREACCEL_GUARD_STORM_MIN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Anti-ping-pong cooldown enforced after any automatic pre-acceleration relay switch or recovery.
+pub(crate) const PREACCEL_GUARD_SWITCH_COOLDOWN: Duration = Duration::from_secs(120);
+
+/// Domestic HTTPS 204 probe timeout passed to Mihomo Controller `/proxies/<relay>/delay`.
+pub(crate) const PREACCEL_GUARD_PROBE_TIMEOUT_MS: u64 = 3500;
+
+/// Live domestic 204 latency threshold (ms) considered severely degraded.
+pub(crate) const PREACCEL_GUARD_HIGH_LATENCY_MS: u64 = 120;
+
+/// Maximum live latency (ms) required for a backup relay to qualify as a fast healthy alternative.
+pub(crate) const PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS: u64 = 60;
+
+/// Consecutive high-latency rounds (`>= 120ms`) required before switching away from the active relay.
+pub(crate) const PREACCEL_GUARD_HIGH_LATENCY_ROUNDS: u32 = 2;
+
+/// Consecutive healthy rounds on `PREACCEL_FALLBACK_GROUP` required before restoring auto-fallback
+/// from a temporary backup pin (after cooldown has elapsed).
+pub(crate) const PREACCEL_GUARD_RECOVERY_ROUNDS: u32 = 2;
+
+/// Upper bound on relays probed in a single watchdog tick to keep overhead strictly bounded.
+const MAX_RELAYS_PROBED_PER_TICK: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RelayLiveSample {
+    /// Exact Mihomo proxy name registered under `PREACCEL_SELECT_GROUP`.
+    pub proxy_name: String,
+    /// Live domestic 204 RTT in milliseconds (`None` = timeout / 0ms / unreachable).
+    pub live_delay_ms: Option<u64>,
+    /// True when persisted throughput metrics classify this relay as throughput-degraded.
+    pub throughput_degraded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreAccelGuardSnapshot {
+    /// Currently selected target of `PREACCEL_SELECT_GROUP` (`PREACCEL_FALLBACK_GROUP`, relay name, or `"DIRECT"`).
+    pub select_target: String,
+    /// Currently effective relay proxy carrying traffic (`None` when `DIRECT` or unknown).
+    pub effective_relay_name: Option<String>,
+    /// Current live target selected inside `PREACCEL_FALLBACK_GROUP` (if readable).
+    pub fallback_group_now: Option<String>,
+    /// Live probe results for all enabled compiled relays.
+    pub samples: Vec<RelayLiveSample>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PreAccelGuardDecision {
+    Hold,
+    SwitchToBackup {
+        from_target: String,
+        to_relay: String,
+        to_relay_delay_ms: u64,
+        reason: String,
+    },
+    DegradeToDirect {
+        from_target: String,
+        reason: String,
+    },
+    RestoreAutoFallback {
+        from_target: String,
+        recovered_relay: String,
+        recovered_delay_ms: u64,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PreAccelGuardState {
+    pub last_check_at: Option<Instant>,
+    pub last_switch_at: Option<Instant>,
+    pub consecutive_high_latency_rounds: u32,
+    pub tracked_active_relay: Option<String>,
+    pub degraded_to_direct_by_guard: bool,
+    pub pinned_backup_by_guard: Option<String>,
+    pub consecutive_recovery_rounds: u32,
+}
+
+impl PreAccelGuardState {
+    pub(crate) fn reset(&mut self) {
+        self.last_check_at = None;
+        self.last_switch_at = None;
+        self.consecutive_high_latency_rounds = 0;
+        self.tracked_active_relay = None;
+        self.degraded_to_direct_by_guard = false;
+        self.pinned_backup_by_guard = None;
+        self.consecutive_recovery_rounds = 0;
+    }
+
+    fn is_cooldown_elapsed(&self, now: Instant) -> bool {
+        self.last_switch_at.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= PREACCEL_GUARD_SWITCH_COOLDOWN
+        })
+    }
+
+    /// Pure deterministic state-machine tick evaluating whether to hold, fail over to the fastest
+    /// healthy backup relay, degrade to `DIRECT` on total relay outage, or restore
+    /// `PREACCEL_FALLBACK_GROUP` once healthy again after the 120s anti-ping-pong cooldown.
+    pub(crate) fn evaluate(
+        &mut self,
+        snapshot: &PreAccelGuardSnapshot,
+        now: Instant,
+    ) -> PreAccelGuardDecision {
+        if snapshot.samples.is_empty() {
+            return PreAccelGuardDecision::Hold;
+        }
+
+        // Reconcile manual user changes to `PREACCEL_SELECT_GROUP`.
+        if self.degraded_to_direct_by_guard
+            && !snapshot.select_target.eq_ignore_ascii_case("DIRECT")
+        {
+            self.degraded_to_direct_by_guard = false;
+            self.consecutive_recovery_rounds = 0;
+        }
+        if self
+            .pinned_backup_by_guard
+            .as_deref()
+            .is_some_and(|pinned| pinned != snapshot.select_target)
+        {
+            self.pinned_backup_by_guard = None;
+            self.consecutive_recovery_rounds = 0;
+        }
+
+        let cooldown_elapsed = self.is_cooldown_elapsed(now);
+
+        // Case 1: Entry currently points to `DIRECT`.
+        if snapshot.select_target.eq_ignore_ascii_case("DIRECT") {
+            self.consecutive_high_latency_rounds = 0;
+            if !self.degraded_to_direct_by_guard {
+                // Respect explicit manual `DIRECT` selection.
+                return PreAccelGuardDecision::Hold;
+            }
+            let best_healthy = pick_fastest_backup(&snapshot.samples, None, None, true);
+            let best_any = best_healthy
+                .or_else(|| pick_fastest_backup(&snapshot.samples, None, None, false));
+            let Some(recovered) = best_any else {
+                self.consecutive_recovery_rounds = 0;
+                return PreAccelGuardDecision::Hold;
+            };
+            if !cooldown_elapsed {
+                return PreAccelGuardDecision::Hold;
+            }
+
+            let recovered_ms = recovered.live_delay_ms.unwrap_or(1);
+            // If `PREACCEL_FALLBACK_GROUP` itself is pointing to an unhealthy/degraded relay while
+            // a clean fast relay is already back online, switch straight to the clean relay.
+            if let Some(ref fb_now) = snapshot.fallback_group_now
+                && let Some(fb_sample) = snapshot.samples.iter().find(|s| &s.proxy_name == fb_now)
+                && (fb_sample.live_delay_ms.is_none()
+                    || fb_sample.throughput_degraded
+                    || fb_sample
+                        .live_delay_ms
+                        .is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS))
+                && let Some(clean_fast) = pick_fastest_backup(
+                    &snapshot.samples,
+                    Some(fb_now.as_str()),
+                    Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
+                    true,
+                )
+            {
+                let to_ms = clean_fast.live_delay_ms.unwrap_or(1);
+                let to_name = clean_fast.proxy_name.clone();
+                self.degraded_to_direct_by_guard = false;
+                self.pinned_backup_by_guard = Some(to_name.clone());
+                self.last_switch_at = Some(now);
+                self.consecutive_recovery_rounds = 0;
+                return PreAccelGuardDecision::SwitchToBackup {
+                    from_target: "DIRECT".to_string(),
+                    to_relay: to_name,
+                    to_relay_delay_ms: to_ms,
+                    reason: format!(
+                        "国内中转已恢复可达（自动池首选中转「{fb_now}」仍异常，先切至健康备线）"
+                    ),
+                };
+            }
+
+            self.degraded_to_direct_by_guard = false;
+            self.pinned_backup_by_guard = None;
+            self.last_switch_at = Some(now);
+            self.consecutive_recovery_rounds = 0;
+            return PreAccelGuardDecision::RestoreAutoFallback {
+                from_target: "DIRECT".to_string(),
+                recovered_relay: recovered.proxy_name.clone(),
+                recovered_delay_ms: recovered_ms,
+                reason: "临时 DIRECT 保通期间检测到国内中转恢复可达且已过冷却窗".to_string(),
+            };
+        }
+
+        // Case 2: Total relay pool outage -> immediately degrade to `DIRECT` to keep internet alive.
+        if snapshot.samples.iter().all(|s| s.live_delay_ms.is_none()) {
+            self.consecutive_high_latency_rounds = 0;
+            self.consecutive_recovery_rounds = 0;
+            self.degraded_to_direct_by_guard = true;
+            self.pinned_backup_by_guard = None;
+            self.last_switch_at = Some(now);
+            return PreAccelGuardDecision::DegradeToDirect {
+                from_target: snapshot.select_target.clone(),
+                reason: format!(
+                    "全部 {} 条已启用国内中转实时 204 探活均超时或无响应",
+                    snapshot.samples.len()
+                ),
+            };
+        }
+
+        // Case 3: Active relay inspection (at least one enabled relay is reachable).
+        let Some(active_name) = snapshot.effective_relay_name.as_deref() else {
+            return PreAccelGuardDecision::Hold;
+        };
+
+        if self.tracked_active_relay.as_deref() != Some(active_name) {
+            self.tracked_active_relay = Some(active_name.to_string());
+            self.consecutive_high_latency_rounds = 0;
+        }
+
+        let active_sample = snapshot
+            .samples
+            .iter()
+            .find(|s| s.proxy_name == active_name);
+
+        // Subcase 3a: Active relay live probe failed (timeout / 0ms).
+        let Some(active_ms) = active_sample.and_then(|s| s.live_delay_ms) else {
+            self.consecutive_high_latency_rounds = 0;
+            self.consecutive_recovery_rounds = 0;
+            let backup = pick_fastest_backup(&snapshot.samples, Some(active_name), None, true)
+                .or_else(|| pick_fastest_backup(&snapshot.samples, Some(active_name), None, false));
+            let Some(target) = backup else {
+                return PreAccelGuardDecision::Hold;
+            };
+            if !cooldown_elapsed {
+                return PreAccelGuardDecision::Hold;
+            }
+            let to_name = target.proxy_name.clone();
+            let to_ms = target.live_delay_ms.unwrap_or(1);
+            self.pinned_backup_by_guard = Some(to_name.clone());
+            self.degraded_to_direct_by_guard = false;
+            self.last_switch_at = Some(now);
+            return PreAccelGuardDecision::SwitchToBackup {
+                from_target: active_name.to_string(),
+                to_relay: to_name,
+                to_relay_delay_ms: to_ms,
+                reason: format!("当前在用中转「{active_name}」实时 204 探活失败（超时/0ms）"),
+            };
+        };
+
+        // Subcase 3b: Active relay live latency >= 120ms for 2 consecutive rounds while a healthy
+        // non-degraded backup measures < 60ms.
+        if active_ms >= PREACCEL_GUARD_HIGH_LATENCY_MS {
+            self.consecutive_recovery_rounds = 0;
+            self.consecutive_high_latency_rounds =
+                self.consecutive_high_latency_rounds.saturating_add(1);
+            if self.consecutive_high_latency_rounds < PREACCEL_GUARD_HIGH_LATENCY_ROUNDS {
+                return PreAccelGuardDecision::Hold;
+            }
+            let Some(target) = pick_fastest_backup(
+                &snapshot.samples,
+                Some(active_name),
+                Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
+                true,
+            ) else {
+                return PreAccelGuardDecision::Hold;
+            };
+            if !cooldown_elapsed {
+                return PreAccelGuardDecision::Hold;
+            }
+            let rounds = self.consecutive_high_latency_rounds;
+            let to_name = target.proxy_name.clone();
+            let to_ms = target.live_delay_ms.unwrap_or(1);
+            self.consecutive_high_latency_rounds = 0;
+            self.pinned_backup_by_guard = Some(to_name.clone());
+            self.degraded_to_direct_by_guard = false;
+            self.last_switch_at = Some(now);
+            return PreAccelGuardDecision::SwitchToBackup {
+                from_target: active_name.to_string(),
+                to_relay: to_name,
+                to_relay_delay_ms: to_ms,
+                reason: format!(
+                    "当前在用中转「{active_name}」连续 {rounds} 轮高延迟（实测 {active_ms} ms >= {PREACCEL_GUARD_HIGH_LATENCY_MS} ms），同池存在低延迟健康备线"
+                ),
+            };
+        }
+
+        // Active relay live latency is healthy (< 120ms).
+        self.consecutive_high_latency_rounds = 0;
+
+        // Subcase 3c: Active relay has low 204 RTT (green light) yet is flagged throughput-degraded
+        // (e.g. 19.1ms RTT with 0.7 Mbps collapse) while a healthy non-degraded < 60ms backup exists.
+        if active_sample.is_some_and(|s| s.throughput_degraded) {
+            self.consecutive_recovery_rounds = 0;
+            if let Some(target) = pick_fastest_backup(
+                &snapshot.samples,
+                Some(active_name),
+                Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
+                true,
+            ) && cooldown_elapsed
+            {
+                let to_name = target.proxy_name.clone();
+                let to_ms = target.live_delay_ms.unwrap_or(1);
+                self.pinned_backup_by_guard = Some(to_name.clone());
+                self.degraded_to_direct_by_guard = false;
+                self.last_switch_at = Some(now);
+                return PreAccelGuardDecision::SwitchToBackup {
+                    from_target: active_name.to_string(),
+                    to_relay: to_name,
+                    to_relay_delay_ms: to_ms,
+                    reason: format!(
+                        "当前在用中转「{active_name}」虽 204 延迟正常（{active_ms} ms）但实测吞吐已跌穿劣化，自动切至未劣化健康备线"
+                    ),
+                };
+            }
+            return PreAccelGuardDecision::Hold;
+        }
+
+        // Subcase 3d: Currently pinned on a healthy backup by the guard — smoothly restore
+        // `PREACCEL_FALLBACK_GROUP` once cooldown (>= 120s) has elapsed and the fallback pool's
+        // live head proves consistently healthy (< 60ms, non-degraded) for 2 consecutive rounds.
+        if self.pinned_backup_by_guard.as_deref() == Some(snapshot.select_target.as_str()) {
+            if !cooldown_elapsed {
+                self.consecutive_recovery_rounds = 0;
+                return PreAccelGuardDecision::Hold;
+            }
+            let fb_healthy = snapshot
+                .fallback_group_now
+                .as_deref()
+                .and_then(|fb_name| snapshot.samples.iter().find(|s| s.proxy_name == fb_name))
+                .and_then(|s| {
+                    let ms = s.live_delay_ms?;
+                    if !s.throughput_degraded && ms < PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS {
+                        Some((s.proxy_name.clone(), ms))
+                    } else {
+                        None
+                    }
+                });
+            if let Some((fb_name, fb_ms)) = fb_healthy {
+                self.consecutive_recovery_rounds =
+                    self.consecutive_recovery_rounds.saturating_add(1);
+                if self.consecutive_recovery_rounds >= PREACCEL_GUARD_RECOVERY_ROUNDS {
+                    let from_target = snapshot.select_target.clone();
+                    self.pinned_backup_by_guard = None;
+                    self.consecutive_recovery_rounds = 0;
+                    self.last_switch_at = Some(now);
+                    return PreAccelGuardDecision::RestoreAutoFallback {
+                        from_target,
+                        recovered_relay: fb_name,
+                        recovered_delay_ms: fb_ms,
+                        reason: format!(
+                            "已过 {cooldown}s 防乒乓冷却且「{PREACCEL_FALLBACK_GROUP}」连续 {rounds} 轮实测健康",
+                            cooldown = PREACCEL_GUARD_SWITCH_COOLDOWN.as_secs(),
+                            rounds = PREACCEL_GUARD_RECOVERY_ROUNDS,
+                        ),
+                    };
+                }
+            } else {
+                self.consecutive_recovery_rounds = 0;
+            }
+        }
+
+        PreAccelGuardDecision::Hold
+    }
+}
+
+fn pick_fastest_backup<'a>(
+    samples: &'a [RelayLiveSample],
+    exclude_name: Option<&str>,
+    max_delay_exclusive_ms: Option<u64>,
+    require_not_throughput_degraded: bool,
+) -> Option<&'a RelayLiveSample> {
+    samples
+        .iter()
+        .filter(|s| {
+            if exclude_name.is_some_and(|ex| ex == s.proxy_name) {
+                return false;
+            }
+            if require_not_throughput_degraded && s.throughput_degraded {
+                return false;
+            }
+            let Some(ms) = s.live_delay_ms else {
+                return false;
+            };
+            max_delay_exclusive_ms.is_none_or(|limit| ms < limit)
+        })
+        .min_by(|a, b| {
+            a.live_delay_ms
+                .unwrap_or(u64::MAX)
+                .cmp(&b.live_delay_ms.unwrap_or(u64::MAX))
+                .then_with(|| a.proxy_name.cmp(&b.proxy_name))
+        })
+}
+
+/// Pure cadence gate deciding whether the domestic pre-acceleration guard should run on this tick.
+///
+/// - Disabled (`!preaccel_enabled || !auto_failover`) => always `false` (zero overhead).
+/// - Active session storm (`has_pending_storms`) => allowed once `>= 10s` since last check.
+/// - High throughput without storm => suppressed unless currently degraded to `DIRECT` waiting
+///   to detect relay recovery.
+/// - Routine tick => allowed once `>= 45s` since last check.
+pub(crate) fn should_run_preaccel_guard_check(
+    preaccel_enabled: bool,
+    auto_failover: bool,
+    has_pending_storms: bool,
+    high_throughput: bool,
+    degraded_to_direct: bool,
+    last_check_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !preaccel_enabled || !auto_failover {
+        return false;
+    }
+    if has_pending_storms {
+        return last_check_at.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= PREACCEL_GUARD_STORM_MIN_INTERVAL
+        });
+    }
+    if high_throughput && !degraded_to_direct {
+        return false;
+    }
+    last_check_at.is_none_or(|prev| {
+        now.saturating_duration_since(prev) >= PREACCEL_GUARD_CHECK_INTERVAL
+    })
+}
+
+/// Select the worst-health member inside a multi-cloud `load-balance` group as the effective
+/// inspection target so any dead or congested LB member triggers timely failover.
+pub(crate) fn pick_worst_lb_member_name(
+    lb_member_names: &[String],
+    samples: &[RelayLiveSample],
+) -> Option<String> {
+    let mut worst: Option<(&str, u8, u64)> = None;
+    for member in lb_member_names {
+        let Some(sample) = samples.iter().find(|s| &s.proxy_name == member) else {
+            continue;
+        };
+        // Higher severity rank wins: 3 = dead, 2 = high-latency, 1 = throughput-degraded, 0 = healthy.
+        let (rank, delay) = match sample.live_delay_ms {
+            None => (3u8, u64::MAX),
+            Some(ms) if ms >= PREACCEL_GUARD_HIGH_LATENCY_MS => (2u8, ms),
+            Some(ms) if sample.throughput_degraded => (1u8, ms),
+            Some(ms) => (0u8, ms),
+        };
+        let is_worse = match worst {
+            None => true,
+            Some((prev_name, prev_rank, prev_delay)) => {
+                (rank, delay, prev_name) > (prev_rank, prev_delay, member.as_str())
+            }
+        };
+        if is_worse {
+            worst = Some((member.as_str(), rank, delay));
+        }
+    }
+    worst.map(|(name, _, _)| name.to_string())
+}
+
+/// Mirror `catcloud_core::preaccel::generator::allocate_unique_relay_name` so compiled Mihomo
+/// proxy names resolve back to their persisted SQLite `PreAccelRelay` records accurately.
+fn build_compiled_relay_lookup<'a>(
+    enabled_relays_sorted: &'a [PreAccelRelay],
+) -> HashMap<String, &'a PreAccelRelay> {
+    let mut used: HashSet<String> = [
+        "DIRECT",
+        "REJECT",
+        "PASS",
+        PREACCEL_SELECT_GROUP,
+        PREACCEL_FALLBACK_GROUP,
+        PREACCEL_LB_GROUP,
+    ]
+    .into_iter()
+    .map(ToString::to_string)
+    .collect();
+
+    let mut out: HashMap<String, &'a PreAccelRelay> =
+        HashMap::with_capacity(enabled_relays_sorted.len());
+    for (idx, relay) in enabled_relays_sorted.iter().enumerate() {
+        let base = if !relay.name.trim().is_empty() {
+            relay.name.trim().to_string()
+        } else if !relay.id.trim().is_empty() {
+            relay.id.trim().to_string()
+        } else {
+            format!("preaccel-relay-{}", idx + 1)
+        };
+        let allocated = if used.insert(base.clone()) {
+            base
+        } else if !relay.id.trim().is_empty() {
+            let with_id = format!("{base} ({})", relay.id.trim());
+            if used.insert(with_id.clone()) {
+                with_id
+            } else {
+                allocate_numbered_fallback(&base, &mut used)
+            }
+        } else {
+            allocate_numbered_fallback(&base, &mut used)
+        };
+        out.insert(allocated, relay);
+    }
+    out
+}
+
+fn allocate_numbered_fallback(base: &str, used: &mut HashSet<String>) -> String {
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base} #{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn is_control_proxy_entry(name: &str) -> bool {
+    name.eq_ignore_ascii_case("DIRECT")
+        || name.eq_ignore_ascii_case("REJECT")
+        || name.eq_ignore_ascii_case("PASS")
+        || name == PREACCEL_SELECT_GROUP
+        || name == PREACCEL_FALLBACK_GROUP
+        || name == PREACCEL_LB_GROUP
+}
+
+#[derive(Debug, Clone)]
+struct ControllerProxyGroupInfo {
+    now: Option<String>,
+    all: Vec<String>,
+}
+
+async fn fetch_controller_proxy_group(
+    http_client: &reqwest::Client,
+    ctrl_host: &str,
+    port: u16,
+    secret: &str,
+    group_name: &str,
+) -> Option<ControllerProxyGroupInfo> {
+    let encoded = commands::percent_encode_path_segment(group_name);
+    let url = format!("http://{ctrl_host}:{port}/proxies/{encoded}");
+    let mut req = http_client.get(&url).timeout(Duration::from_secs(3));
+    if !secret.trim().is_empty() {
+        req = req.bearer_auth(secret);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.json::<serde_json::Value>().await.ok()?;
+    let now = body
+        .get("now")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let all = body
+        .get("all")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ControllerProxyGroupInfo { now, all })
+}
+
+async fn probe_relay_domestic_delay_ms(
+    http_client: &reqwest::Client,
+    ctrl_host: &str,
+    port: u16,
+    secret: &str,
+    relay_proxy_name: &str,
+    probe_url: &str,
+    timeout_ms: u64,
+) -> Option<u64> {
+    let encoded_proxy = commands::percent_encode_path_segment(relay_proxy_name);
+    let encoded_url = commands::percent_encode_path_segment(probe_url);
+    let url = format!(
+        "http://{ctrl_host}:{port}/proxies/{encoded_proxy}/delay?url={encoded_url}&timeout={timeout_ms}"
+    );
+    let mut req = http_client
+        .get(&url)
+        .timeout(Duration::from_millis(timeout_ms.saturating_add(1500)));
+    if !secret.trim().is_empty() {
+        req = req.bearer_auth(secret);
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("delay").and_then(serde_json::Value::as_u64))
+            .filter(|&delay| delay > 0),
+        _ => None,
+    }
+}
+
+/// Low-overhead runtime domestic pre-acceleration health check executed inside the strategy
+/// watchdog loop. Returns `true` when an automatic controller switch was performed.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn maybe_run_preaccel_guard_tick(
+    app_h: &tauri::AppHandle,
+    st: &AppState,
+    cfg: &AppConfig,
+    http_client: &reqwest::Client,
+    ctrl_host: &str,
+    controller_port: u16,
+    secret: &str,
+    has_pending_storms: bool,
+    high_throughput: bool,
+    guard_state: &mut PreAccelGuardState,
+) -> bool {
+    if !cfg.preaccel.enabled || !cfg.preaccel.auto_failover {
+        guard_state.reset();
+        return false;
+    }
+
+    let now = Instant::now();
+    if !should_run_preaccel_guard_check(
+        cfg.preaccel.enabled,
+        cfg.preaccel.auto_failover,
+        has_pending_storms,
+        high_throughput,
+        guard_state.degraded_to_direct_by_guard,
+        guard_state.last_check_at,
+        now,
+    ) {
+        return false;
+    }
+    guard_state.last_check_at = Some(now);
+
+    let mut enabled_relays: Vec<PreAccelRelay> = st
+        .storage
+        .lock()
+        .ok()
+        .and_then(|db| db.list_preaccel_relays(true).ok())
+        .unwrap_or_default();
+    if enabled_relays.is_empty() {
+        return false;
+    }
+    enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+
+    let Some(select_info) = fetch_controller_proxy_group(
+        http_client,
+        ctrl_host,
+        controller_port,
+        secret,
+        PREACCEL_SELECT_GROUP,
+    )
+    .await
+    else {
+        return false;
+    };
+    let Some(select_target) = select_info.now else {
+        return false;
+    };
+
+    let relay_names: Vec<String> = select_info
+        .all
+        .into_iter()
+        .filter(|name| !is_control_proxy_entry(name))
+        .take(MAX_RELAYS_PROBED_PER_TICK)
+        .collect();
+    if relay_names.is_empty() {
+        return false;
+    }
+
+    let fallback_info = fetch_controller_proxy_group(
+        http_client,
+        ctrl_host,
+        controller_port,
+        secret,
+        PREACCEL_FALLBACK_GROUP,
+    )
+    .await;
+    let fallback_now_raw = fallback_info.and_then(|info| info.now);
+
+    let lb_members: Vec<String> = if fallback_now_raw.as_deref() == Some(PREACCEL_LB_GROUP) {
+        fetch_controller_proxy_group(
+            http_client,
+            ctrl_host,
+            controller_port,
+            secret,
+            PREACCEL_LB_GROUP,
+        )
+        .await
+        .map(|info| {
+            info.all
+                .into_iter()
+                .filter(|name| !is_control_proxy_entry(name))
+                .collect()
+        })
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let probe_url = if validate_domestic_probe_url(&cfg.preaccel.probe_url).is_ok() {
+        cfg.preaccel.probe_url.trim()
+    } else {
+        DEFAULT_DOMESTIC_204_PRIMARY
+    };
+
+    let relay_lookup = build_compiled_relay_lookup(&enabled_relays);
+    let mut samples: Vec<RelayLiveSample> = Vec::with_capacity(relay_names.len());
+    for chunk in relay_names.chunks(4) {
+        if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut batch = tokio::task::JoinSet::new();
+        for (idx, proxy_name) in chunk.iter().cloned().enumerate() {
+            let client = http_client.clone();
+            let host = ctrl_host.to_string();
+            let sec = secret.to_string();
+            let url = probe_url.to_string();
+            batch.spawn(async move {
+                let delay = probe_relay_domestic_delay_ms(
+                    &client,
+                    &host,
+                    controller_port,
+                    &sec,
+                    &proxy_name,
+                    &url,
+                    PREACCEL_GUARD_PROBE_TIMEOUT_MS,
+                )
+                .await;
+                (idx, proxy_name, delay)
+            });
+        }
+        let mut results: Vec<(usize, String, Option<u64>)> = Vec::with_capacity(chunk.len());
+        while let Some(joined) = batch.join_next().await {
+            if let Ok(item) = joined {
+                results.push(item);
+            }
+        }
+        results.sort_by_key(|(idx, _, _)| *idx);
+        for (_, proxy_name, live_delay_ms) in results {
+            let matched = relay_lookup.get(&proxy_name).copied();
+            samples.push(RelayLiveSample {
+                proxy_name,
+                live_delay_ms,
+                throughput_degraded: matched.is_some_and(is_relay_throughput_degraded),
+            });
+        }
+    }
+
+    if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
+        return false;
+    }
+
+    let resolved_fallback_now = match fallback_now_raw.as_deref() {
+        Some(PREACCEL_LB_GROUP) => pick_worst_lb_member_name(&lb_members, &samples),
+        Some(other) if !is_control_proxy_entry(other) => Some(other.to_string()),
+        _ => None,
+    };
+
+    let effective_relay_name = if select_target.eq_ignore_ascii_case("DIRECT") {
+        None
+    } else if select_target == PREACCEL_FALLBACK_GROUP {
+        resolved_fallback_now.clone()
+    } else {
+        Some(select_target.clone())
+    };
+
+    let snapshot = PreAccelGuardSnapshot {
+        select_target,
+        effective_relay_name,
+        fallback_group_now: resolved_fallback_now,
+        samples,
+    };
+
+    let eval_now = Instant::now();
+    let prev_state = guard_state.clone();
+    let decision = guard_state.evaluate(&snapshot, eval_now);
+
+    match decision {
+        PreAccelGuardDecision::Hold => false,
+        PreAccelGuardDecision::SwitchToBackup {
+            from_target,
+            to_relay,
+            to_relay_delay_ms,
+            reason,
+        } => {
+            match st
+                .adapter
+                .select_group_proxy(PREACCEL_SELECT_GROUP, &to_relay)
+                .await
+            {
+                Ok(()) => {
+                    st.log_app_event(
+                        "warning",
+                        "国内提速",
+                        &format!(
+                            "运行时看门狗熔断切备：{from_target} -> {to_relay}（实测 {to_relay_delay_ms} ms，原因：{reason}；已启用 {} 秒防乒乓冷却）",
+                            PREACCEL_GUARD_SWITCH_COOLDOWN.as_secs()
+                        ),
+                    );
+                    commands::emit_runtime_snapshot(app_h, st);
+                    commands::emit_relays_updated(app_h);
+                    commands::refresh_tray(app_h, st);
+                    true
+                }
+                Err(err) => {
+                    *guard_state = prev_state;
+                    st.log_app_event(
+                        "warning",
+                        "国内提速",
+                        &format!(
+                            "运行时看门狗尝试切备（{from_target} -> {to_relay}）失败：{err}"
+                        ),
+                    );
+                    false
+                }
+            }
+        }
+        PreAccelGuardDecision::DegradeToDirect {
+            from_target,
+            reason,
+        } => {
+            match st
+                .adapter
+                .select_group_proxy(PREACCEL_SELECT_GROUP, "DIRECT")
+                .await
+            {
+                Ok(()) => {
+                    st.log_app_event(
+                        "warning",
+                        "国内提速",
+                        &format!(
+                            "国内提速全池中转不可达，已安全临时降级为 DIRECT 保通（原入口：{from_target}，原因：{reason}；待中转恢复后自动切回「{PREACCEL_FALLBACK_GROUP}」）"
+                        ),
+                    );
+                    commands::emit_runtime_snapshot(app_h, st);
+                    commands::emit_relays_updated(app_h);
+                    commands::refresh_tray(app_h, st);
+                    true
+                }
+                Err(err) => {
+                    *guard_state = prev_state;
+                    st.log_app_event(
+                        "warning",
+                        "国内提速",
+                        &format!("国内提速全池不可达时尝试临时降级 DIRECT 失败：{err}"),
+                    );
+                    false
+                }
+            }
+        }
+        PreAccelGuardDecision::RestoreAutoFallback {
+            from_target,
+            recovered_relay,
+            recovered_delay_ms,
+            reason,
+        } => {
+            match st
+                .adapter
+                .select_group_proxy(PREACCEL_SELECT_GROUP, PREACCEL_FALLBACK_GROUP)
+                .await
+            {
+                Ok(()) => {
+                    st.log_app_event(
+                        "info",
+                        "国内提速",
+                        &format!(
+                            "国内提速中转已恢复健康（{recovered_relay} 实测 {recovered_delay_ms} ms），已从「{from_target}」平滑切回「{PREACCEL_FALLBACK_GROUP}」（{reason}）"
+                        ),
+                    );
+                    commands::emit_runtime_snapshot(app_h, st);
+                    commands::emit_relays_updated(app_h);
+                    commands::refresh_tray(app_h, st);
+                    true
+                }
+                Err(err) => {
+                    *guard_state = prev_state;
+                    st.log_app_event(
+                        "warning",
+                        "国内提速",
+                        &format!(
+                            "国内提速恢复后尝试切回「{PREACCEL_FALLBACK_GROUP}」失败：{err}"
+                        ),
+                    );
+                    false
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catcloud_core::models::PreAccelRelay;
+    use catcloud_core::preaccel::generator::is_relay_throughput_degraded;
+
+    fn sample(name: &str, live_delay_ms: Option<u64>, throughput_degraded: bool) -> RelayLiveSample {
+        RelayLiveSample {
+            proxy_name: name.to_string(),
+            live_delay_ms,
+            throughput_degraded,
+        }
+    }
+
+    #[test]
+    fn guard_cadence_respects_flags_45s_interval_storm_override_and_high_throughput() {
+        let t0 = Instant::now();
+
+        // Disabled or auto_failover=false -> never runs.
+        assert!(!should_run_preaccel_guard_check(
+            false, true, true, false, false, None, t0
+        ));
+        assert!(!should_run_preaccel_guard_check(
+            true, false, true, false, false, None, t0
+        ));
+
+        // Routine first check runs immediately; subsequent check < 45s is suppressed; >= 45s runs.
+        assert!(should_run_preaccel_guard_check(
+            true, true, false, false, false, None, t0
+        ));
+        assert!(!should_run_preaccel_guard_check(
+            true,
+            true,
+            false,
+            false,
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(44)
+        ));
+        assert!(should_run_preaccel_guard_check(
+            true,
+            true,
+            false,
+            false,
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(45)
+        ));
+
+        // Storm triggers promptly after 10s min interval even inside the 45s routine window.
+        assert!(!should_run_preaccel_guard_check(
+            true,
+            true,
+            true,
+            true,
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(5)
+        ));
+        assert!(should_run_preaccel_guard_check(
+            true,
+            true,
+            true,
+            true,
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(10)
+        ));
+
+        // High throughput without storm skips routine probe UNLESS degraded to DIRECT waiting for recovery.
+        assert!(!should_run_preaccel_guard_check(
+            true,
+            true,
+            false,
+            true,
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(60)
+        ));
+        assert!(should_run_preaccel_guard_check(
+            true,
+            true,
+            false,
+            true,
+            true,
+            Some(t0),
+            t0 + Duration::from_secs(45)
+        ));
+    }
+
+    #[test]
+    fn guard_trips_on_two_round_high_latency_126ms_vs_19ms_and_never_false_trips_cf_direct_throttle()
+    {
+        // End-to-end healthy (31M/57M) with CF direct download 0.7M -> throughput_degraded == false.
+        let mut cf_limited_but_e2e_healthy = PreAccelRelay {
+            id: "r-hz".to_string(),
+            name: "Ali-HZ-AnyTLS".to_string(),
+            last_probe_ms: Some(19.1),
+            last_up_mbps: Some(31.0),
+            last_down_mbps: Some(57.0),
+            last_direct_down_mbps: Some(0.7),
+            ..Default::default()
+        };
+        assert!(!is_relay_throughput_degraded(&cf_limited_but_e2e_healthy));
+
+        let t0 = Instant::now();
+        let mut state = PreAccelGuardState::default();
+
+        // Healthy active relay (19ms, not degraded) -> Hold, never falsely tripped.
+        let healthy_snap = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample(
+                    "Ali-HZ-AnyTLS",
+                    Some(19),
+                    is_relay_throughput_degraded(&cf_limited_but_e2e_healthy),
+                ),
+                sample("Ali-HZ-HY2", Some(20), false),
+            ],
+        };
+        assert_eq!(state.evaluate(&healthy_snap, t0), PreAccelGuardDecision::Hold);
+
+        // True end-to-end collapse (< 3M) -> throughput_degraded == true -> immediately switches
+        // even though 204 RTT still shows green 19ms.
+        cf_limited_but_e2e_healthy.last_down_mbps = Some(1.5);
+        assert!(is_relay_throughput_degraded(&cf_limited_but_e2e_healthy));
+        let e2e_collapsed_snap = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample(
+                    "Ali-HZ-AnyTLS",
+                    Some(19),
+                    is_relay_throughput_degraded(&cf_limited_but_e2e_healthy),
+                ),
+                sample("Ali-HZ-HY2", Some(20), false),
+            ],
+        };
+        let mut e2e_state = PreAccelGuardState::default();
+        assert!(matches!(
+            e2e_state.evaluate(&e2e_collapsed_snap, t0),
+            PreAccelGuardDecision::SwitchToBackup {
+                ref to_relay,
+                to_relay_delay_ms: 20,
+                ..
+            } if to_relay == "Ali-HZ-HY2"
+        ));
+
+        // 126.8ms (~127ms) high latency vs 19ms healthy backup:
+        // Round 1 -> Hold (single spike protection); Round 2 -> SwitchToBackup to 19ms backup.
+        let high_lat_snap = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-SH-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-SH-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", Some(127), false),
+                sample("Ali-HZ-AnyTLS-Bad", Some(18), true), // throughput degraded -> must skip!
+                sample("Ali-HZ-HY2", Some(19), false),
+                sample("Ali-SH-HY2", Some(26), false),
+            ],
+        };
+        assert_eq!(
+            state.evaluate(&high_lat_snap, t0 + Duration::from_secs(45)),
+            PreAccelGuardDecision::Hold
+        );
+        assert_eq!(state.consecutive_high_latency_rounds, 1);
+
+        let dec2 = state.evaluate(&high_lat_snap, t0 + Duration::from_secs(90));
+        assert!(matches!(
+            dec2,
+            PreAccelGuardDecision::SwitchToBackup {
+                ref from_target,
+                ref to_relay,
+                to_relay_delay_ms: 19,
+                ..
+            } if from_target == "Ali-SH-AnyTLS" && to_relay == "Ali-HZ-HY2"
+        ));
+    }
+
+    #[test]
+    fn guard_degrades_to_direct_on_total_outage_and_restores_after_120s_cooldown() {
+        let t0 = Instant::now();
+        let mut state = PreAccelGuardState::default();
+
+        // 1. All relays unreachable -> immediately degrade to DIRECT.
+        let all_dead = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-HZ-AnyTLS", None, false),
+                sample("Ali-HZ-HY2", None, false),
+            ],
+        };
+        assert!(matches!(
+            state.evaluate(&all_dead, t0),
+            PreAccelGuardDecision::DegradeToDirect { ref from_target, .. }
+                if from_target == PREACCEL_FALLBACK_GROUP
+        ));
+        assert!(state.degraded_to_direct_by_guard);
+
+        // 2. Relays recover at +60s (< 120s cooldown) -> Hold to prevent flapping.
+        let recovered_snap = PreAccelGuardSnapshot {
+            select_target: "DIRECT".to_string(),
+            effective_relay_name: None,
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-HZ-AnyTLS", Some(22), false),
+                sample("Ali-HZ-HY2", Some(19), false),
+            ],
+        };
+        assert_eq!(
+            state.evaluate(&recovered_snap, t0 + Duration::from_secs(60)),
+            PreAccelGuardDecision::Hold
+        );
+
+        // 3. After >= 120s cooldown, restores `PREACCEL_FALLBACK_GROUP`.
+        let restore = state.evaluate(&recovered_snap, t0 + Duration::from_secs(125));
+        assert!(matches!(
+            restore,
+            PreAccelGuardDecision::RestoreAutoFallback {
+                ref from_target,
+                ref recovered_relay,
+                recovered_delay_ms: 19,
+                ..
+            } if from_target == "DIRECT" && recovered_relay == "Ali-HZ-HY2"
+        ));
+        assert!(!state.degraded_to_direct_by_guard);
+
+        // 4. Manual DIRECT (not initiated by guard) is NEVER overridden.
+        let mut manual_state = PreAccelGuardState::default();
+        assert_eq!(
+            manual_state.evaluate(&recovered_snap, t0 + Duration::from_secs(200)),
+            PreAccelGuardDecision::Hold
+        );
+    }
+
+    #[test]
+    fn guard_enforces_120s_cooldown_anti_ping_pong_and_smooth_recovery_from_backup_pin() {
+        let t0 = Instant::now();
+        let mut state = PreAccelGuardState::default();
+
+        // Active relay times out -> immediate failover to Ali-HZ-HY2 at t0.
+        let dead_active = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-HZ-AnyTLS", None, false),
+                sample("Ali-HZ-HY2", Some(19), false),
+            ],
+        };
+        assert!(matches!(
+            state.evaluate(&dead_active, t0),
+            PreAccelGuardDecision::SwitchToBackup { ref to_relay, .. } if to_relay == "Ali-HZ-HY2"
+        ));
+        assert_eq!(state.pinned_backup_by_guard.as_deref(), Some("Ali-HZ-HY2"));
+
+        // At +45s and +90s (inside 120s cooldown): even if primary looks healthy again, MUST Hold!
+        let primary_recovered = PreAccelGuardSnapshot {
+            select_target: "Ali-HZ-HY2".to_string(),
+            effective_relay_name: Some("Ali-HZ-HY2".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-HZ-AnyTLS", Some(20), false),
+                sample("Ali-HZ-HY2", Some(19), false),
+            ],
+        };
+        assert_eq!(
+            state.evaluate(&primary_recovered, t0 + Duration::from_secs(45)),
+            PreAccelGuardDecision::Hold
+        );
+        assert_eq!(
+            state.evaluate(&primary_recovered, t0 + Duration::from_secs(90)),
+            PreAccelGuardDecision::Hold
+        );
+
+        // Even if backup glitches to timeout at +100s inside 120s cooldown, anti-ping-pong holds!
+        let backup_glitch = PreAccelGuardSnapshot {
+            select_target: "Ali-HZ-HY2".to_string(),
+            effective_relay_name: Some("Ali-HZ-HY2".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-HZ-AnyTLS", Some(20), false),
+                sample("Ali-HZ-HY2", None, false),
+            ],
+        };
+        assert_eq!(
+            state.evaluate(&backup_glitch, t0 + Duration::from_secs(100)),
+            PreAccelGuardDecision::Hold
+        );
+
+        // After >= 120s cooldown: requires 2 consecutive healthy rounds on fallback head to restore.
+        assert_eq!(
+            state.evaluate(&primary_recovered, t0 + Duration::from_secs(125)),
+            PreAccelGuardDecision::Hold
+        );
+        assert_eq!(state.consecutive_recovery_rounds, 1);
+
+        let restore = state.evaluate(&primary_recovered, t0 + Duration::from_secs(170));
+        assert!(matches!(
+            restore,
+            PreAccelGuardDecision::RestoreAutoFallback {
+                ref from_target,
+                ref recovered_relay,
+                recovered_delay_ms: 20,
+                ..
+            } if from_target == "Ali-HZ-HY2" && recovered_relay == "Ali-HZ-AnyTLS"
+        ));
+        assert_eq!(state.pinned_backup_by_guard, None);
+    }
+
+    #[test]
+    fn worst_lb_member_resolution_detects_single_bad_member_in_multi_cloud_pool() {
+        let members = vec!["Ali-HZ-AnyTLS".to_string(), "Ali-SH-AnyTLS".to_string()];
+
+        let one_high_lat = vec![
+            sample("Ali-HZ-AnyTLS", Some(19), false),
+            sample("Ali-SH-AnyTLS", Some(127), false),
+        ];
+        assert_eq!(
+            pick_worst_lb_member_name(&members, &one_high_lat).as_deref(),
+            Some("Ali-SH-AnyTLS")
+        );
+
+        let one_dead = vec![
+            sample("Ali-HZ-AnyTLS", None, false),
+            sample("Ali-SH-AnyTLS", Some(127), false),
+        ];
+        assert_eq!(
+            pick_worst_lb_member_name(&members, &one_dead).as_deref(),
+            Some("Ali-HZ-AnyTLS")
+        );
+    }
+}

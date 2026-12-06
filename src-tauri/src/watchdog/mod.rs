@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 mod policy;
+mod preaccel_guard;
 mod probes;
 mod runner;
 mod storm;

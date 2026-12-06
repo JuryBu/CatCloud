@@ -12,13 +12,15 @@ pub mod windivert_win;
 
 pub use error::{WinDivertError, WinDivertResult};
 pub use nat_packet::{
-    AcceleratedProcessStat, CN_IPV4_RANGES, DOMESTIC_PUBLIC_DNS_IPV4S, ExcludedPidTracker,
-    GlobalPreAccelMetrics, Ipv4TcpMeta, MAX_NAT_ENTRIES, MAX_PROCESS_STATS,
-    MAX_RELAY_FAIL_BYPASS_ENTRIES, NAT_CLOSING_GRACE, NAT_IDLE_TIMEOUT, NatEntry, NatKey,
-    NatPacketView, NatTable, RELAY_BYPASS_TTL, RELAY_FAIL_THRESHOLD, RELAY_FAIL_WINDOW,
-    RelayFailBypassCache, SELF_TEST_DETECTED_BY, build_windivert_filter,
-    build_windivert_filter_with_options, clamp_tcp_syn_mss, classify_intercept_process,
-    classify_intercept_process_with_exclusions, forward_redirected_stream,
+    AcceleratedProcessStat, CN_IPV4_RANGES, DOMESTIC_PUBLIC_DNS_IPV4S,
+    DOMESTIC_RELAY_FAIL_THRESHOLD, ExcludedPidTracker, GlobalPreAccelMetrics, Ipv4TcpMeta,
+    MAX_NAT_ENTRIES, MAX_PROCESS_STATS, MAX_RELAY_FAIL_BYPASS_ENTRIES, NAT_CLOSING_GRACE,
+    NAT_IDLE_TIMEOUT, NatEntry, NatKey, NatPacketView, NatTable, RELAY_BYPASS_TTL,
+    RELAY_EARLY_ZERO_RX_WINDOW, RELAY_FAIL_THRESHOLD, RELAY_FAIL_WINDOW,
+    RELAY_IP_MULTI_PORT_THRESHOLD, RelayFailBypassCache, RelayStreamOutcome, SELF_TEST_DETECTED_BY,
+    build_windivert_filter, build_windivert_filter_with_options, clamp_tcp_syn_mss,
+    classify_intercept_process, classify_intercept_process_with_exclusions,
+    classify_relay_stream_outcome, forward_redirected_stream,
     forward_redirected_stream_with_fail_cache, is_domestic_ipv4,
     is_non_proxy_communication_process, is_open_source_proxy_core_name,
     is_physical_nic_descriptor, is_system_or_self_excluded_process, normalize_process_basename,

@@ -49,137 +49,447 @@ const VIEWPORT_PADDING = 8;
 const TOP_PADDING = 44; // Reserve clearance for 36px frameless TitleBar + 8px gap
 
 /* ============================================================================
- * Per-Group Serialized Mutation Queue & Optimistic Version Guard
- * Ensures rapid multi-clicks (same node or multiple nodes in the same group)
- * never race or drop members by reading latest confirmed state in strict order.
+ * Per-Group 650ms Coalesced Debouncer & Optimistic Mutation Coordinator
+ * Shared by both GroupMembershipPopover and MultiGroupPage so rapid edits
+ * (e.g. 8 adds/removes in 20ms) apply 0ms optimistic UI updates while
+ * collapsing into a single `updateMultiGroupMembers` RPC per group:
+ *   - Identical final member set vs. last confirmed baseline => 0 RPCs;
+ *   - Edits arriving while an RPC is in-flight => queued and coalesced into
+ *     one follow-up RPC after the in-flight call settles (no lost edits,
+ *     no stale out-of-order overwrite);
+ *   - Window `beforeunload` & exported `flushPendingGroupMemberUpdates`
+ *     immediately flush pending edits so closing the window never drops work.
  * ============================================================================ */
 
-const groupSerialQueues = new Map<string, Promise<void>>();
-const groupLatestIntentVersion = new Map<string, number>();
-const groupConfirmedMembers = new Map<string, string[]>();
+export const GROUP_MEMBERS_DEBOUNCE_MS = 650;
 
-function enqueueGroupMembershipToggle(
+export function dedupeMemberIds(ids: readonly string[]): string[] {
+  return Array.from(new Set(ids));
+}
+
+export function areMemberSetsEqual(a: readonly string[], b: readonly string[]): boolean {
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size !== setB.size) return false;
+  for (const id of setA) {
+    if (!setB.has(id)) return false;
+  }
+  return true;
+}
+
+export interface GroupMembersUpdateOptions {
+  immediate?: boolean;
+  confirmedBaselineIds?: string[];
+  onSuccess?: (saved: MultiGroup, meta: { coalescedCount: number }) => void;
+  onError?: (err: unknown, rollbackIds: string[]) => void;
+  onSettled?: () => void;
+  onOptimisticSync?: (groupId: string, optimisticIds: string[]) => void;
+  onAuthoritativeSync?: (saved: MultiGroup, preserveOptimisticMembers: boolean) => void;
+  onRollbackSync?: (groupId: string, rollbackIds: string[]) => void;
+}
+
+export interface GroupMembersBatcherDeps {
+  debounceMs?: number;
+  getStoreGroupMembers: (groupId: string) => string[] | null;
+  applyOptimisticMembers: (groupId: string, nextIds: string[]) => void;
+  applyAuthoritativeGroup: (saved: MultiGroup, preserveOptimisticMembers: boolean) => void;
+  updateMultiGroupMembers: (groupId: string, memberNodeIds: string[]) => Promise<MultiGroup>;
+}
+
+interface GroupMembersBatchEntry {
+  confirmedIds: string[];
+  latestIds: string[];
+  hasPending: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+  inFlight: boolean;
+  flushRequested: boolean;
+  intentVersion: number;
+  pendingOpsCount: number;
+  waiters: Array<(ok: boolean) => void>;
+  idleWaiters: Array<() => void>;
+  onSettledCallbacks: Array<() => void>;
+  onSuccess?: (saved: MultiGroup, meta: { coalescedCount: number }) => void;
+  onError?: (err: unknown, rollbackIds: string[]) => void;
+  authoritativeSyncListeners: Set<(saved: MultiGroup, preserveOptimisticMembers: boolean) => void>;
+  rollbackSyncListeners: Set<(groupId: string, rollbackIds: string[]) => void>;
+}
+
+export interface GroupMembersBatcher {
+  schedule: (
+    groupId: string,
+    nextMemberIds: string[],
+    options?: GroupMembersUpdateOptions
+  ) => Promise<boolean>;
+  flush: (groupId?: string) => Promise<void>;
+  cancel: (groupId: string) => void;
+  getPendingIds: (groupId: string) => string[] | null;
+  hasPending: (groupId?: string) => boolean;
+}
+
+export function createGroupMembersBatcher(deps: GroupMembersBatcherDeps): GroupMembersBatcher {
+  const debounceMs = deps.debounceMs ?? GROUP_MEMBERS_DEBOUNCE_MS;
+  const entries = new Map<string, GroupMembersBatchEntry>();
+
+  const finishEntryIfIdle = (groupId: string, entry: GroupMembersBatchEntry): void => {
+    if (entries.get(groupId) !== entry) return;
+    if (!entry.inFlight && !entry.hasPending && entry.timer === null) {
+      const idle = entry.idleWaiters.splice(0);
+      entries.delete(groupId);
+      for (const resolveIdle of idle) resolveIdle();
+    }
+  };
+
+  const pump = async (groupId: string): Promise<void> => {
+    const entry = entries.get(groupId);
+    if (!entry) return;
+    if (entry.inFlight) return;
+    if (!entry.hasPending) {
+      entry.flushRequested = false;
+      finishEntryIfIdle(groupId, entry);
+      return;
+    }
+    if (entry.timer !== null && !entry.flushRequested) {
+      return;
+    }
+
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    entry.flushRequested = false;
+
+    // Skip RPC completely when coalesced edits return to the exact server-confirmed set
+    if (areMemberSetsEqual(entry.latestIds, entry.confirmedIds)) {
+      const alignedIds = [...entry.confirmedIds];
+      const waiters = entry.waiters.splice(0);
+      const settled = entry.onSettledCallbacks.splice(0);
+      const rollbackListeners = Array.from(entry.rollbackSyncListeners);
+      entry.hasPending = false;
+      entry.pendingOpsCount = 0;
+      entry.latestIds = alignedIds;
+      entry.onSuccess = undefined;
+      entry.onError = undefined;
+      entry.authoritativeSyncListeners.clear();
+      entry.rollbackSyncListeners.clear();
+
+      deps.applyOptimisticMembers(groupId, alignedIds);
+      for (const cb of rollbackListeners) cb(groupId, alignedIds);
+      for (const fn of settled) fn();
+      for (const resolveWaiter of waiters) resolveWaiter(true);
+      finishEntryIfIdle(groupId, entry);
+      return;
+    }
+
+    entry.inFlight = true;
+    entry.hasPending = false;
+    const targetIds = [...entry.latestIds];
+    const dispatchedVersion = entry.intentVersion;
+    const coalescedCount = Math.max(1, entry.pendingOpsCount);
+    entry.pendingOpsCount = 0;
+
+    const batchWaiters = entry.waiters.splice(0);
+    const batchSettled = entry.onSettledCallbacks.splice(0);
+    const batchOnSuccess = entry.onSuccess;
+    const batchOnError = entry.onError;
+    const batchAuthListeners = Array.from(entry.authoritativeSyncListeners);
+    const batchRollbackListeners = Array.from(entry.rollbackSyncListeners);
+    entry.onSuccess = undefined;
+    entry.onError = undefined;
+    entry.authoritativeSyncListeners.clear();
+    entry.rollbackSyncListeners.clear();
+
+    try {
+      const saved = await deps.updateMultiGroupMembers(groupId, targetIds);
+      if (entries.get(groupId) !== entry) {
+        for (const resolveWaiter of batchWaiters) resolveWaiter(true);
+        return;
+      }
+
+      entry.confirmedIds = dedupeMemberIds(saved.member_node_ids);
+      const hasNewerIntent = entry.intentVersion !== dispatchedVersion || entry.hasPending;
+      if (!hasNewerIntent) {
+        entry.latestIds = [...entry.confirmedIds];
+        deps.applyAuthoritativeGroup(saved, false);
+        for (const cb of batchAuthListeners) cb(saved, false);
+        batchOnSuccess?.(saved, { coalescedCount });
+      } else {
+        // Newer edits landed during in-flight RPC: preserve optimistic member list while
+        // still accepting non-conflicting server metadata (e.g. active_node_id).
+        deps.applyAuthoritativeGroup(saved, true);
+        for (const cb of batchAuthListeners) cb(saved, true);
+      }
+      for (const resolveWaiter of batchWaiters) resolveWaiter(true);
+    } catch (err) {
+      if (entries.get(groupId) !== entry) {
+        for (const resolveWaiter of batchWaiters) resolveWaiter(false);
+        return;
+      }
+
+      const hasNewerIntent = entry.intentVersion !== dispatchedVersion || entry.hasPending;
+      if (!hasNewerIntent) {
+        const rollbackIds = [...entry.confirmedIds];
+        entry.latestIds = rollbackIds;
+        deps.applyOptimisticMembers(groupId, rollbackIds);
+        for (const cb of batchRollbackListeners) cb(groupId, rollbackIds);
+        batchOnError?.(err, rollbackIds);
+      }
+      for (const resolveWaiter of batchWaiters) resolveWaiter(false);
+    } finally {
+      entry.inFlight = false;
+      for (const fn of batchSettled) fn();
+      if (entries.get(groupId) === entry) {
+        if (entry.hasPending && (entry.timer === null || entry.flushRequested)) {
+          void pump(groupId);
+        } else {
+          finishEntryIfIdle(groupId, entry);
+        }
+      }
+    }
+  };
+
+  const schedule = (
+    groupId: string,
+    nextMemberIds: string[],
+    options?: GroupMembersUpdateOptions
+  ): Promise<boolean> => {
+    let entry = entries.get(groupId);
+    if (!entry) {
+      const baseline =
+        options?.confirmedBaselineIds ?? deps.getStoreGroupMembers(groupId) ?? [];
+      entry = {
+        confirmedIds: dedupeMemberIds(baseline),
+        latestIds: dedupeMemberIds(baseline),
+        hasPending: false,
+        timer: null,
+        inFlight: false,
+        flushRequested: false,
+        intentVersion: 0,
+        pendingOpsCount: 0,
+        waiters: [],
+        idleWaiters: [],
+        onSettledCallbacks: [],
+        authoritativeSyncListeners: new Set(),
+        rollbackSyncListeners: new Set(),
+      };
+      entries.set(groupId, entry);
+    }
+
+    const uniqueNext = dedupeMemberIds(nextMemberIds);
+    entry.latestIds = uniqueNext;
+    entry.hasPending = true;
+    entry.intentVersion += 1;
+    entry.pendingOpsCount += 1;
+
+    if (options?.onSuccess) entry.onSuccess = options.onSuccess;
+    if (options?.onError) entry.onError = options.onError;
+    if (options?.onSettled) entry.onSettledCallbacks.push(options.onSettled);
+    if (options?.onAuthoritativeSync) {
+      entry.authoritativeSyncListeners.add(options.onAuthoritativeSync);
+    }
+    if (options?.onRollbackSync) {
+      entry.rollbackSyncListeners.add(options.onRollbackSync);
+    }
+
+    // Immediate 0ms optimistic UI update
+    deps.applyOptimisticMembers(groupId, [...uniqueNext]);
+    options?.onOptimisticSync?.(groupId, [...uniqueNext]);
+
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+
+    const resultPromise = new Promise<boolean>((resolve) => {
+      entry!.waiters.push(resolve);
+    });
+
+    if (options?.immediate) {
+      entry.flushRequested = true;
+      void pump(groupId);
+    } else {
+      entry.timer = setTimeout(() => {
+        if (entries.get(groupId) === entry) {
+          entry.timer = null;
+          void pump(groupId);
+        }
+      }, debounceMs);
+    }
+
+    return resultPromise;
+  };
+
+  const flush = async (groupId?: string): Promise<void> => {
+    const targetIds = groupId ? [groupId] : Array.from(entries.keys());
+    await Promise.all(
+      targetIds.map(async (gid) => {
+        const entry = entries.get(gid);
+        if (!entry) return;
+        if (entry.timer !== null) {
+          clearTimeout(entry.timer);
+          entry.timer = null;
+        }
+        entry.flushRequested = true;
+        if (!entry.inFlight) {
+          void pump(gid);
+        }
+        const active = entries.get(gid);
+        if (active) {
+          await new Promise<void>((resolve) => {
+            active.idleWaiters.push(resolve);
+          });
+        }
+      })
+    );
+  };
+
+  const cancel = (groupId: string): void => {
+    const entry = entries.get(groupId);
+    if (!entry) return;
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    entries.delete(groupId);
+    const settled = entry.onSettledCallbacks.splice(0);
+    const waiters = entry.waiters.splice(0);
+    const idle = entry.idleWaiters.splice(0);
+    for (const fn of settled) fn();
+    for (const resolveWaiter of waiters) resolveWaiter(false);
+    for (const resolveIdle of idle) resolveIdle();
+  };
+
+  const getPendingIds = (groupId: string): string[] | null => {
+    const entry = entries.get(groupId);
+    if (!entry || (!entry.hasPending && !entry.inFlight)) return null;
+    return [...entry.latestIds];
+  };
+
+  const hasPending = (groupId?: string): boolean => {
+    if (groupId !== undefined) {
+      const entry = entries.get(groupId);
+      return Boolean(entry && (entry.hasPending || entry.inFlight));
+    }
+    for (const entry of entries.values()) {
+      if (entry.hasPending || entry.inFlight) return true;
+    }
+    return false;
+  };
+
+  return { schedule, flush, cancel, getPendingIds, hasPending };
+}
+
+const defaultGroupMembersBatcher = createGroupMembersBatcher({
+  debounceMs: GROUP_MEMBERS_DEBOUNCE_MS,
+  getStoreGroupMembers: (groupId) => {
+    const grp = appStore.getState().groups.find((g) => g.id === groupId);
+    return grp ? grp.member_node_ids : null;
+  },
+  applyOptimisticMembers: (groupId, nextIds) => {
+    appActions.syncGroups(
+      appStore
+        .getState()
+        .groups.map((g) => (g.id === groupId ? { ...g, member_node_ids: [...nextIds] } : g))
+    );
+  },
+  applyAuthoritativeGroup: (saved, preserveOptimisticMembers) => {
+    appActions.syncGroups(
+      appStore.getState().groups.map((g) =>
+        g.id === saved.id
+          ? preserveOptimisticMembers
+            ? { ...saved, member_node_ids: g.member_node_ids }
+            : saved
+          : g
+      )
+    );
+  },
+  updateMultiGroupMembers: (groupId, memberNodeIds) =>
+    catcloudApi.updateMultiGroupMembers(groupId, memberNodeIds),
+});
+
+export function scheduleGroupMembersUpdate(
+  groupId: string,
+  nextMemberIds: string[],
+  options?: GroupMembersUpdateOptions
+): Promise<boolean> {
+  return defaultGroupMembersBatcher.schedule(groupId, nextMemberIds, options);
+}
+
+export function flushPendingGroupMemberUpdates(groupId?: string): Promise<void> {
+  return defaultGroupMembersBatcher.flush(groupId);
+}
+
+export function cancelPendingGroupMemberUpdates(groupId: string): void {
+  defaultGroupMembersBatcher.cancel(groupId);
+}
+
+export function getPendingGroupMemberIds(groupId: string): string[] | null {
+  return defaultGroupMembersBatcher.getPendingIds(groupId);
+}
+
+const flushAllOnBeforeUnload = (): void => {
+  void flushPendingGroupMemberUpdates();
+};
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("beforeunload", flushAllOnBeforeUnload);
+}
+
+export function enqueueGroupMembershipToggle(
   groupId: string,
   node: ProxyNode,
   desiredInGroup: boolean,
   formatGroupName: (name: string) => string,
   onSettled?: () => void
-): void {
+): Promise<boolean> {
   const storeState = appStore.getState();
   const currentGroup = storeState.groups.find((g) => g.id === groupId);
   if (!currentGroup) {
     onSettled?.();
-    return;
+    return Promise.resolve(false);
   }
 
-  // Snapshot confirmed baseline before any queued optimistic edits exist for this group
-  if (!groupSerialQueues.has(groupId)) {
-    groupConfirmedMembers.set(groupId, [...currentGroup.member_node_ids]);
-  }
+  const currentMembers =
+    getPendingGroupMemberIds(groupId) ?? currentGroup.member_node_ids;
+  const wasActiveNode =
+    !desiredInGroup &&
+    (currentGroup.active_node_id === node.id ||
+      (storeState.runtime.route_mode !== "single" &&
+        storeState.runtime.active_group_id === groupId &&
+        storeState.runtime.active_node_id === node.id));
 
-  const nextVersion = (groupLatestIntentVersion.get(groupId) ?? 0) + 1;
-  groupLatestIntentVersion.set(groupId, nextVersion);
+  const nextMembers = desiredInGroup
+    ? dedupeMemberIds([...currentMembers, node.id])
+    : currentMembers.filter((id) => id !== node.id);
 
-  // Immediate optimistic UI update so rapid clicks feel instant
-  const optimisticIds = desiredInGroup
-    ? Array.from(new Set([...currentGroup.member_node_ids, node.id]))
-    : currentGroup.member_node_ids.filter((id) => id !== node.id);
+  const groupDisplayName = formatGroupName(currentGroup.name);
 
-  appActions.syncGroups(
-    storeState.groups.map((g) =>
-      g.id === groupId ? { ...g, member_node_ids: optimisticIds } : g
-    )
-  );
-
-  const prevChain = groupSerialQueues.get(groupId) ?? Promise.resolve();
-
-  const task = prevChain
-    .catch(() => {
-      /* isolate previous error so subsequent queued toggles proceed cleanly */
-    })
-    .then(async () => {
-      const latestState = appStore.getState();
-      const latestGroup = latestState.groups.find((g) => g.id === groupId);
-      if (!latestGroup) return;
-
-      const baseMembers =
-        groupConfirmedMembers.get(groupId) ?? latestGroup.member_node_ids;
-      const wasActiveNode =
-        !desiredInGroup &&
-        (latestGroup.active_node_id === node.id ||
-          (latestState.runtime.route_mode !== "single" &&
-            latestState.runtime.active_group_id === groupId &&
-            latestState.runtime.active_node_id === node.id));
-
-      const nextMembers = desiredInGroup
-        ? Array.from(new Set([...baseMembers, node.id]))
-        : baseMembers.filter((id) => id !== node.id);
-
-      const groupDisplayName = formatGroupName(latestGroup.name);
-
-      try {
-        const updated = await catcloudApi.updateMultiGroupMembers(
-          groupId,
-          nextMembers
+  return scheduleGroupMembersUpdate(groupId, nextMembers, {
+    onSettled,
+    onSuccess: (updated, { coalescedCount }) => {
+      if (coalescedCount > 1) {
+        appActions.showToast(
+          `已更新「${groupDisplayName}」成员（共 ${updated.member_node_ids.length} 个节点）`,
+          "ok"
         );
-        groupConfirmedMembers.set(groupId, [...updated.member_node_ids]);
-
-        // Only write authoritative member list back when no newer optimistic intent is pending
-        const isLatestIntent =
-          groupLatestIntentVersion.get(groupId) === nextVersion;
-        if (isLatestIntent) {
-          appActions.syncGroups(
-            appStore
-              .getState()
-              .groups.map((g) => (g.id === updated.id ? updated : g))
-          );
-          if (desiredInGroup) {
-            appActions.showToast(
-              `已将「${node.name}」加入「${groupDisplayName}」`,
-              "ok"
-            );
-          } else if (wasActiveNode) {
-            appActions.showToast(
-              `已将当前在用节点「${node.name}」移出「${groupDisplayName}」，多选组将自动切换至其它可用节点`,
-              "info",
-              3800
-            );
-          } else {
-            appActions.showToast(
-              `已将「${node.name}」移出「${groupDisplayName}」`,
-              "info"
-            );
-          }
-        }
-      } catch (err) {
-        const isLatestIntent =
-          groupLatestIntentVersion.get(groupId) === nextVersion;
-        if (isLatestIntent) {
-          const rollbackMembers = groupConfirmedMembers.get(groupId) ?? baseMembers;
-          appActions.syncGroups(
-            appStore
-              .getState()
-              .groups.map((g) =>
-                g.id === groupId ? { ...g, member_node_ids: [...rollbackMembers] } : g
-              )
-          );
-          appActions.showToast(
-            `${desiredInGroup ? "加入" : "移出"}「${groupDisplayName}」失败：${formatErrorMessage(err)}`,
-            "warn"
-          );
-        }
-      } finally {
-        onSettled?.();
+      } else if (desiredInGroup) {
+        appActions.showToast(`已将「${node.name}」加入「${groupDisplayName}」`, "ok");
+      } else if (wasActiveNode) {
+        appActions.showToast(
+          `已将当前在用节点「${node.name}」移出「${groupDisplayName}」，多选组将自动切换至其它可用节点`,
+          "info",
+          3800
+        );
+      } else {
+        appActions.showToast(`已将「${node.name}」移出「${groupDisplayName}」`, "info");
       }
-    });
-
-  const cleanupChain = task.finally(() => {
-    if (groupSerialQueues.get(groupId) === cleanupChain) {
-      groupSerialQueues.delete(groupId);
-      groupConfirmedMembers.delete(groupId);
-    }
+    },
+    onError: (err) => {
+      appActions.showToast(
+        `${desiredInGroup ? "加入" : "移出"}「${groupDisplayName}」失败：${formatErrorMessage(err)}`,
+        "warn"
+      );
+    },
   });
-  groupSerialQueues.set(groupId, cleanupChain);
 }
 
 export interface GroupMembershipPopoverProps {

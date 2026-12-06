@@ -22,6 +22,12 @@ import {
   isTauriEnv,
 } from "../api/tauri";
 import { PaginationBar } from "../components/ContinentRegionFilter";
+import {
+  cancelPendingGroupMemberUpdates,
+  flushPendingGroupMemberUpdates,
+  getPendingGroupMemberIds,
+  scheduleGroupMembersUpdate,
+} from "../components/GroupMembershipPopover";
 import { formatI18nTemplate, normalizeUiLanguage, useUiDict } from "../i18n";
 import {
   appActions,
@@ -350,7 +356,6 @@ export function MultiGroupPage() {
   const dirtyGroupIdsRef = useRef(dirtyGroupIds);
   dirtyGroupIdsRef.current = dirtyGroupIds;
   const latestMembersRef = useRef<Record<string, string[]>>({});
-  const memberReqSeqRef = useRef<Record<string, number>>({});
   const clearConfirmTimerRef = useRef<number | null>(null);
   const section5Ref = useRef<HTMLDivElement | null>(null);
   const pendingScrollSection5Ref = useRef(false);
@@ -423,21 +428,24 @@ export function MultiGroupPage() {
       }
     }
     for (const sg of storeGroups) {
-      latestMembersRef.current[sg.id] = sg.member_node_ids;
+      const pendingIds = getPendingGroupMemberIds(sg.id);
+      latestMembersRef.current[sg.id] = pendingIds ?? sg.member_node_ids;
     }
     setGroups((prev) => {
       const prevById = new Map(prev.map((g) => [g.id, g]));
       return storeGroups.map((sg) => {
+        const pendingIds = getPendingGroupMemberIds(sg.id);
+        const effectiveMembers = pendingIds ?? sg.member_node_ids;
         const local = prevById.get(sg.id) ?? multiGroupDraftCache.draftGroupsById[sg.id];
         if (local && dirtyGroupIdsRef.current[sg.id]) {
           return {
             ...local,
             name: sg.name,
-            member_node_ids: sg.member_node_ids,
+            member_node_ids: effectiveMembers,
             active_node_id: sg.active_node_id,
           };
         }
-        return sg;
+        return pendingIds ? { ...sg, member_node_ids: effectiveMembers } : sg;
       });
     });
     setSelectedId((prev) => {
@@ -1095,8 +1103,6 @@ export function MultiGroupPage() {
     });
   };
 
-  const groupsRef = useRef(groups);
-  groupsRef.current = groups;
   const selectedGroupRef = useRef(selectedGroup);
   selectedGroupRef.current = selectedGroup;
   const storeGroupsRef = useRef(storeGroups);
@@ -1113,70 +1119,54 @@ export function MultiGroupPage() {
   selectingNodeIdRef.current = selectingNodeId;
 
   const persistGroupMembers = useCallback(
-    async (groupId: string, nextMemberIds: string[], toastText?: string): Promise<boolean> => {
-      const prevIds =
-        latestMembersRef.current[groupId] ??
-        groupsRef.current.find((g) => g.id === groupId)?.member_node_ids ??
-        [];
+    async (
+      groupId: string,
+      nextMemberIds: string[],
+      toastText?: string,
+      options?: { immediate?: boolean }
+    ): Promise<boolean> => {
       const uniqueNext = Array.from(new Set(nextMemberIds));
       latestMembersRef.current[groupId] = uniqueNext;
 
-      const seq = (memberReqSeqRef.current[groupId] ?? 0) + 1;
-      memberReqSeqRef.current[groupId] = seq;
-
-      setGroups((prev) =>
-        prev.map((g) => (g.id === groupId ? { ...g, member_node_ids: uniqueNext } : g))
-      );
-      appActions.syncGroups(
-        appStore
-          .getState()
-          .groups.map((g) => (g.id === groupId ? { ...g, member_node_ids: uniqueNext } : g))
-      );
-
-      try {
-        const saved = await catcloudApi.updateMultiGroupMembers(groupId, uniqueNext);
-        if (memberReqSeqRef.current[groupId] === seq) {
-          latestMembersRef.current[groupId] = saved.member_node_ids;
+      return scheduleGroupMembersUpdate(groupId, uniqueNext, {
+        immediate: options?.immediate,
+        onOptimisticSync: (gid, optimisticIds) => {
+          latestMembersRef.current[gid] = optimisticIds;
+          setGroups((prev) =>
+            prev.map((g) => (g.id === gid ? { ...g, member_node_ids: optimisticIds } : g))
+          );
+        },
+        onAuthoritativeSync: (saved, preserveOptimisticMembers) => {
+          if (!preserveOptimisticMembers) {
+            latestMembersRef.current[saved.id] = saved.member_node_ids;
+          }
           setGroups((prev) =>
             prev.map((g) =>
-              g.id === groupId
+              g.id === saved.id
                 ? {
                     ...g,
-                    member_node_ids: saved.member_node_ids,
+                    member_node_ids: preserveOptimisticMembers
+                      ? (latestMembersRef.current[saved.id] ?? g.member_node_ids)
+                      : saved.member_node_ids,
                     active_node_id: saved.active_node_id,
                   }
                 : g
             )
           );
-          appActions.syncGroups(
-            appStore.getState().groups.map((g) =>
-              g.id === groupId
-                ? {
-                    ...g,
-                    member_node_ids: saved.member_node_ids,
-                    active_node_id: saved.active_node_id,
-                  }
-                : g
-            )
-          );
-          if (toastText) appActions.showToast(toastText, "ok");
-        }
-        return true;
-      } catch (err) {
-        if (memberReqSeqRef.current[groupId] === seq) {
-          latestMembersRef.current[groupId] = prevIds;
+        },
+        onRollbackSync: (gid, rollbackIds) => {
+          latestMembersRef.current[gid] = rollbackIds;
           setGroups((prev) =>
-            prev.map((g) => (g.id === groupId ? { ...g, member_node_ids: prevIds } : g))
+            prev.map((g) => (g.id === gid ? { ...g, member_node_ids: rollbackIds } : g))
           );
-          appActions.syncGroups(
-            appStore
-              .getState()
-              .groups.map((g) => (g.id === groupId ? { ...g, member_node_ids: prevIds } : g))
-          );
+        },
+        onSuccess: () => {
+          if (toastText) appActions.showToast(toastText, "ok");
+        },
+        onError: (err) => {
           appActions.showToast(`更新组成员失败：${formatErrorMessage(err)}`, "warn");
-        }
-        return false;
-      }
+        },
+      });
     },
     []
   );
@@ -1186,7 +1176,8 @@ export function MultiGroupPage() {
     (node: ProxyNode) => {
       const grp = selectedGroupRef.current;
       if (!grp) return;
-      const currentIds = latestMembersRef.current[grp.id] ?? grp.member_node_ids;
+      const currentIds =
+        getPendingGroupMemberIds(grp.id) ?? latestMembersRef.current[grp.id] ?? grp.member_node_ids;
       const exists = currentIds.includes(node.id);
       if (exists && grp.active_node_id === node.id) {
         appActions.showToast("当前正在使用这个节点，请先切到其它节点再移出", "info");
@@ -1206,10 +1197,20 @@ export function MultiGroupPage() {
       if (!grp || selectingNodeIdRef.current === node.id) return;
       setSelectingNodeId(node.id);
       try {
-        const currentIds = latestMembersRef.current[grp.id] ?? grp.member_node_ids;
+        const currentIds =
+          getPendingGroupMemberIds(grp.id) ??
+          latestMembersRef.current[grp.id] ??
+          grp.member_node_ids;
         if (!currentIds.includes(node.id)) {
-          const joined = await persistGroupMembers(grp.id, [...currentIds, node.id]);
+          const joined = await persistGroupMembers(
+            grp.id,
+            [...currentIds, node.id],
+            undefined,
+            { immediate: true }
+          );
           if (!joined) return;
+        } else {
+          await flushPendingGroupMemberUpdates(grp.id);
         }
         const closeOld = grp.switch_mode === "force_close_old";
         const persistedGroup = storeGroupsRef.current.find((g) => g.id === grp.id);
@@ -1268,7 +1269,9 @@ export function MultiGroupPage() {
   const handleAddFilteredToGroup = () => {
     if (!selectedGroup || unjoinedInFilterIds.length === 0) return;
     const currentIds =
-      latestMembersRef.current[selectedGroup.id] ?? selectedGroup.member_node_ids;
+      getPendingGroupMemberIds(selectedGroup.id) ??
+      latestMembersRef.current[selectedGroup.id] ??
+      selectedGroup.member_node_ids;
     const nextIds = [...currentIds, ...unjoinedInFilterIds];
     void persistGroupMembers(
       selectedGroup.id,
@@ -1375,6 +1378,7 @@ export function MultiGroupPage() {
     }
     setSwitchingNext(true);
     try {
+      await flushPendingGroupMemberUpdates(selectedGroup.id);
       const res = await catcloudApi.switchNextBestNode(selectedGroup.id);
       const rt = await catcloudApi.getRuntimeInfo();
       appActions.syncRuntime({
@@ -1410,6 +1414,7 @@ export function MultiGroupPage() {
   };
 
   const handleGroupDeleted = (group: MultiGroup) => {
+    cancelPendingGroupMemberUpdates(group.id);
     const next = groups.filter((g) => g.id !== group.id);
     delete latestMembersRef.current[group.id];
     setGroups(next);
@@ -1432,7 +1437,9 @@ export function MultiGroupPage() {
     }
 
     const wasDirty = Boolean(dirtyGroupIds[selectedGroup.id]);
-    const persistedBase = storeGroups.find((g) => g.id === selectedGroup.id) ?? selectedGroup;
+    await flushPendingGroupMemberUpdates(selectedGroup.id);
+    const persistedBase =
+      appStore.getState().groups.find((g) => g.id === selectedGroup.id) ?? selectedGroup;
     const latestMembers =
       latestMembersRef.current[selectedGroup.id] ?? persistedBase.member_node_ids;
     const renamePayloadSource: MultiGroup = {
@@ -1468,7 +1475,15 @@ export function MultiGroupPage() {
     if (!selectedGroup || savingGroup) return;
     setSavingGroup(true);
     try {
-      const payload = normalizeGroupForBackend(selectedGroup, currentTriggerMeta);
+      await flushPendingGroupMemberUpdates(selectedGroup.id);
+      const latestMemberIds =
+        appStore.getState().groups.find((g) => g.id === selectedGroup.id)?.member_node_ids ??
+        latestMembersRef.current[selectedGroup.id] ??
+        selectedGroup.member_node_ids;
+      const payload = normalizeGroupForBackend(
+        { ...selectedGroup, member_node_ids: latestMemberIds },
+        currentTriggerMeta
+      );
       const saved = await catcloudApi.upsertMultiGroup(payload);
       latestMembersRef.current[saved.id] = saved.member_node_ids;
       setGroups((prev) => {
@@ -1610,6 +1625,7 @@ export function MultiGroupPage() {
 
   const handleEvaluateBackend = async () => {
     if (!selectedGroup || evaluating || anyEvaluating || savingGroup) return;
+    await flushPendingGroupMemberUpdates(selectedGroup.id);
     if (isSelectedDirty) {
       setSavingGroup(true);
       try {

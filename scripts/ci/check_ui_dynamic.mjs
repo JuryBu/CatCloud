@@ -1098,6 +1098,113 @@ async function main() {
       );
     }
 
+    // Check 16: v0.2.14 Home full exit node name (no hard ellipsis truncation) + Quick Picker sort controls & real order flip
+    const v0214Check = await cdp.evalJson(`(async () => {
+      const homeBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").trim() === "总览"
+      );
+      if (!homeBtn) return { ok: false, reason: "home nav button not found" };
+      homeBtn.click();
+      await new Promise((r) => setTimeout(r, 350));
+
+      const nameEl = document.querySelector('[data-testid="home-active-exit-node-name"]');
+      const renderedName = (nameEl?.textContent || "").trim();
+      const titleName = (nameEl?.getAttribute("title") || "").trim();
+      const fullNameShown = Boolean(
+        nameEl &&
+        renderedName.length > 0 &&
+        renderedName === titleName &&
+        !renderedName.endsWith("...") &&
+        !renderedName.endsWith("…")
+      );
+
+      // Open "组内快选" popover and verify sort bar + order flip
+      const quickTrigger = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("组内快选")
+      );
+      if (!quickTrigger) return { ok: false, reason: "quick picker trigger not found", fullNameShown, renderedName, titleName };
+      quickTrigger.click();
+      await new Promise((r) => setTimeout(r, 250));
+
+      const sortBar = document.querySelector('[data-testid="home-quick-sort-bar"]');
+      const latBtn = document.querySelector('[data-testid="home-quick-sort-latency"]');
+      const nameBtn = document.querySelector('[data-testid="home-quick-sort-name"]');
+      const dirBtn = document.querySelector('[data-testid="home-quick-sort-dir"]');
+      if (!sortBar || !latBtn || !nameBtn || !dirBtn) {
+        return { ok: false, reason: "quick sort controls missing", fullNameShown };
+      }
+
+      const readListNames = () => {
+        const popover = sortBar.parentElement;
+        if (!popover) return [];
+        return Array.from(popover.querySelectorAll("button"))
+          .map((b) => (b.querySelector("span[title]")?.getAttribute("title") || "").trim())
+          .filter(Boolean);
+      };
+
+      nameBtn.click();
+      await new Promise((r) => setTimeout(r, 120));
+      const ascNames = readListNames();
+      dirBtn.click();
+      await new Promise((r) => setTimeout(r, 120));
+      const descNames = readListNames();
+      const reversedOk =
+        ascNames.length >= 2 &&
+        descNames.length === ascNames.length &&
+        ascNames[0] === descNames[descNames.length - 1] &&
+        ascNames[0] !== descNames[0];
+
+      latBtn.click();
+      await new Promise((r) => setTimeout(r, 120));
+      const popoverRect = sortBar.parentElement?.getBoundingClientRect();
+      const sortBarOverflow = sortBar.scrollWidth > sortBar.clientWidth + 1;
+      const popoverInViewport = Boolean(
+        popoverRect && popoverRect.left >= 0 && popoverRect.right <= window.innerWidth + 1
+      );
+      const overflow1200 = document.documentElement.scrollWidth > window.innerWidth + 1;
+
+      // Close popover cleanly
+      quickTrigger.click();
+      await new Promise((r) => setTimeout(r, 150));
+
+      return {
+        ok: fullNameShown && reversedOk && !sortBarOverflow && popoverInViewport && !overflow1200,
+        fullNameShown,
+        renderedName,
+        titleName,
+        ascFirst: ascNames[0],
+        descFirst: descNames[0],
+        count: ascNames.length,
+        reversedOk,
+        sortBarOverflow,
+        popoverInViewport,
+        overflow1200,
+      };
+    })()`);
+
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 920,
+      height: 620,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    const v0214Narrow = await cdp.evalJson(`({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    })`);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200,
+      height: 780,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    if (!v0214Check.ok || v0214Narrow.scrollWidth > v0214Narrow.innerWidth + 1) {
+      failures.push(
+        `v0.2.14 home full exit name & quick-picker sort check failed: ${JSON.stringify({ v0214Check, v0214Narrow })}`
+      );
+    }
+
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
     if (failures.length > 0) {
       console.error(`DYNAMIC UI CHECK FAILED (${failures.length} issue(s)) in ${elapsedSec}s:`);
@@ -1105,7 +1212,7 @@ async function main() {
       process.exitCode = 1;
     } else {
       console.log(
-        `DYNAMIC UI CHECK PASSED (15/15 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail, smart-443 preaccel badges & override toggle, v0.2.7 sysproxy CN warning + non-443 domestic badge + WinDivert exclusion UI, v0.2.8 runtime AI account guard shield & risk failover + settings toggle, v0.2.12 decoupled subscription traffic refresh + edit/lock modal + 920px zero-overflow + settings controls, v0.2.13 IM TUN bypass toggle/refresh + GitHub download template + 920px zero-overflow) in ${elapsedSec}s`
+        `DYNAMIC UI CHECK PASSED (16/16 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail, smart-443 preaccel badges & override toggle, v0.2.7 sysproxy CN warning + non-443 domestic badge + WinDivert exclusion UI, v0.2.8 runtime AI account guard shield & risk failover + settings toggle, v0.2.12 decoupled subscription traffic refresh + edit/lock modal + 920px zero-overflow + settings controls, v0.2.13 IM TUN bypass toggle/refresh + GitHub download template + 920px zero-overflow, v0.2.14 home full exit name + quick-picker sort & asc/desc flip + 920px zero-overflow) in ${elapsedSec}s`
       );
     }
   } finally {

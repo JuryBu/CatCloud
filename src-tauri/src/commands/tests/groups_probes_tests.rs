@@ -1826,3 +1826,138 @@ fn v028_strategy_rank_ai_gates_strict_circuit_break_and_clean_backup_priority() 
     );
     assert_eq!(clean_cands, vec!["n-clean-slower".to_string()]);
 }
+
+#[test]
+fn should_reload_core_for_group_member_update_skips_idle_groups_and_reloads_active_or_independent() {
+    let active_group = MultiGroup {
+        id: "g-active".to_string(),
+        name: "主力多选组".to_string(),
+        independent_routing: false,
+        ..Default::default()
+    };
+    let idle_group = MultiGroup {
+        id: "g-idle".to_string(),
+        name: "备用空闲组".to_string(),
+        independent_routing: false,
+        ..Default::default()
+    };
+    let indep_group = MultiGroup {
+        id: "g-indep".to_string(),
+        name: "独立分流组".to_string(),
+        independent_routing: true,
+        ..Default::default()
+    };
+
+    // Group mode: active primary group & independent-routing group require reload; idle group skips L2 reload.
+    let mut group_cfg = AppConfig::default();
+    group_cfg.route_mode = RouteTargetMode::Group;
+    group_cfg.active_group_id = Some("g-active".to_string());
+    assert!(should_reload_core_for_group_member_update(&group_cfg, &active_group));
+    assert!(!should_reload_core_for_group_member_update(&group_cfg, &idle_group));
+    assert!(should_reload_core_for_group_member_update(&group_cfg, &indep_group));
+
+    // Single-node mode: non-independent groups (even matching active_group_id) skip reload; independent still reloads.
+    let mut single_cfg = AppConfig::default();
+    single_cfg.route_mode = RouteTargetMode::Single;
+    single_cfg.active_group_id = Some("g-active".to_string());
+    assert!(!should_reload_core_for_group_member_update(&single_cfg, &active_group));
+    assert!(!should_reload_core_for_group_member_update(&single_cfg, &idle_group));
+    assert!(should_reload_core_for_group_member_update(&single_cfg, &indep_group));
+}
+
+#[test]
+fn rank_switch_next_group_candidates_prefers_healthy_non_udp_before_udp_only() {
+    let hy2_top = ProxyNode {
+        id: "n-hy2".to_string(),
+        sub_id: "sub-1".to_string(),
+        name: "日本 Hy2".to_string(),
+        protocol: "hysteria2".to_string(),
+        enabled: true,
+        multiplier: 1.0,
+        ..Default::default()
+    };
+    let vless_a = ProxyNode {
+        id: "n-vless-a".to_string(),
+        sub_id: "sub-1".to_string(),
+        name: "台湾 VLESS A".to_string(),
+        protocol: "vless".to_string(),
+        enabled: true,
+        multiplier: 1.0,
+        ..Default::default()
+    };
+    let trojan_b = ProxyNode {
+        id: "n-trojan-b".to_string(),
+        sub_id: "sub-1".to_string(),
+        name: "新加坡 Trojan B".to_string(),
+        protocol: "trojan".to_string(),
+        enabled: true,
+        multiplier: 1.0,
+        ..Default::default()
+    };
+    let nodes = vec![hy2_top, vless_a, trojan_b];
+
+    let mut snaps = HashMap::new();
+    snaps.insert(
+        "n-hy2".to_string(),
+        ProbeSnapshot {
+            node_id: "n-hy2".to_string(),
+            ok: true,
+            latency_ms: Some(28.0),
+            up_mbps: Some(260.0),
+            down_mbps: Some(600.0),
+            google_clean: Some(true),
+            ..Default::default()
+        },
+    );
+    snaps.insert(
+        "n-vless-a".to_string(),
+        ProbeSnapshot {
+            node_id: "n-vless-a".to_string(),
+            ok: true,
+            latency_ms: Some(65.0),
+            up_mbps: Some(50.0),
+            down_mbps: Some(180.0),
+            google_clean: Some(true),
+            ..Default::default()
+        },
+    );
+    snaps.insert(
+        "n-trojan-b".to_string(),
+        ProbeSnapshot {
+            node_id: "n-trojan-b".to_string(),
+            ok: true,
+            latency_ms: Some(85.0),
+            up_mbps: Some(30.0),
+            down_mbps: Some(120.0),
+            google_clean: Some(true),
+            ..Default::default()
+        },
+    );
+
+    let group = MultiGroup {
+        id: "g-next".to_string(),
+        name: "换下一个组".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        hard_gates: vec!["google_clean == 1".to_string()],
+        member_node_ids: vec![
+            "n-hy2".to_string(),
+            "n-vless-a".to_string(),
+            "n-trojan-b".to_string(),
+        ],
+        active_node_id: Some("n-vless-a".to_string()),
+        ..Default::default()
+    };
+
+    // Healthy non-UDP candidates must precede higher-scoring UDP-only `n-hy2`.
+    let ordered = rank_switch_next_group_candidates(&group, &nodes, &snaps, None, Instant::now());
+    let ids: Vec<&str> = ordered.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids, vec!["n-vless-a", "n-trojan-b", "n-hy2"]);
+
+    // When all non-UDP candidates fail hard gates / disconnect, healthy UDP-only `n-hy2` wins.
+    snaps.get_mut("n-vless-a").unwrap().ok = false;
+    snaps.get_mut("n-trojan-b").unwrap().google_clean = Some(false);
+    let fallback_ordered =
+        rank_switch_next_group_candidates(&group, &nodes, &snaps, None, Instant::now());
+    let fb_ids: Vec<&str> = fallback_ordered.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(fb_ids, vec!["n-hy2"]);
+}

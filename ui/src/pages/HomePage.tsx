@@ -93,7 +93,14 @@ import {
   summarizeProbeFailureReason,
 } from "../utils/probeMetricsDisplay";
 import { resolvePlatformOs } from "../utils/platform";
-import { formatCompactNodeName } from "../utils/nodePreAccelDisposition";
+import {
+  QUICK_NODE_SORT_DIRS,
+  QUICK_NODE_SORT_KEYS,
+  type QuickNodeSortDir,
+  type QuickNodeSortKey,
+  defaultQuickNodeSortDir,
+  sortQuickPickerNodes,
+} from "../utils/quickNodeSort";
 import {
   resolveNodePreAccelDisposition,
   resolvePreAccelSummary,
@@ -106,7 +113,7 @@ import {
 } from "../utils/tunServiceDisplay";
 import { getRegionLabel, resolveNodeRegionCode } from "../utils/regions";
 import { getLatencyColor } from "../utils/releaseUrl";
-import { isBoolPref, usePersistedState } from "../utils/uiPrefs";
+import { isBoolPref, oneOfPref, usePersistedState } from "../utils/uiPrefs";
 import {
   TITLE_BAR_SAFE_TOP_PX,
   isAnchorVisibleInScrollHierarchy,
@@ -658,8 +665,34 @@ export function HomePage() {
   const [nodeMenuOpen, setNodeMenuOpen] = useState(false);
   const [nodeMenuPos, setNodeMenuPos] = useState<QuickNodeMenuPosition | null>(null);
   const [nodeSearch, setNodeSearch] = useState("");
+  const [quickSortKey, setQuickSortKey] = usePersistedState<QuickNodeSortKey>(
+    "home.quickNodeSortKey",
+    "recommended",
+    oneOfPref(QUICK_NODE_SORT_KEYS)
+  );
+  const [quickSortDir, setQuickSortDir] = usePersistedState<QuickNodeSortDir>(
+    "home.quickNodeSortDir",
+    "desc",
+    oneOfPref(QUICK_NODE_SORT_DIRS)
+  );
   const [switchingNode, setSwitchingNode] = useState(false);
   const [relativeNowMs, setRelativeNowMs] = useState(() => Date.now());
+
+  const handleQuickSortKeyChange = useCallback(
+    (nextKey: QuickNodeSortKey) => {
+      if (nextKey === quickSortKey) {
+        setQuickSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
+      } else {
+        setQuickSortKey(nextKey);
+        setQuickSortDir(defaultQuickNodeSortDir(nextKey));
+      }
+    },
+    [quickSortKey, setQuickSortDir, setQuickSortKey]
+  );
+
+  const handleToggleQuickSortDir = useCallback(() => {
+    setQuickSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
+  }, [setQuickSortDir]);
 
   useEffect(() => {
     let timerId: number | null = null;
@@ -936,27 +969,13 @@ export function HomePage() {
         })
       : groupCandidateNodes;
 
-    const healthHints = runtime.node_health_hints;
-    const resolveSortMetric = (id: string) => {
-      const resolved = resolveNodeDisplayLatency(probes[id], healthHints?.[id]);
-      return {
-        ok: resolved.ok && resolved.latencyMs !== null,
-        latency: resolved.latencyMs,
-        failed: resolved.state === "failed",
-      };
-    };
-
-    return [...filtered].sort((a, b) => {
-      if (a.id === currentNodeId) return -1;
-      if (b.id === currentNodeId) return 1;
-      const ma = resolveSortMetric(a.id);
-      const mb = resolveSortMetric(b.id);
-      if (ma.ok !== mb.ok) return ma.ok ? -1 : 1;
-      if (ma.ok && mb.ok && ma.latency !== null && mb.latency !== null) {
-        return ma.latency - mb.latency;
-      }
-      if (ma.failed !== mb.failed) return ma.failed ? 1 : -1;
-      return a.name.localeCompare(b.name);
+    return sortQuickPickerNodes({
+      nodes: filtered,
+      probes,
+      healthHints: runtime.node_health_hints,
+      currentNodeId,
+      sortKey: quickSortKey,
+      sortDir: quickSortDir,
     });
   }, [
     currentNodeId,
@@ -964,6 +983,8 @@ export function HomePage() {
     nodeMenuOpen,
     nodeSearch,
     probes,
+    quickSortDir,
+    quickSortKey,
     runtime.node_health_hints,
   ]);
 
@@ -2473,10 +2494,11 @@ export function HomePage() {
                       >
                         <div className="flex flex-wrap items-center gap-2">
                           <span
-                            className="truncate text-base font-semibold tracking-tight text-[var(--text)]"
+                            data-testid="home-active-exit-node-name"
+                            className="break-words text-base font-semibold leading-snug tracking-tight text-[var(--text)]"
                             title={displayNodeName}
                           >
-                            {formatCompactNodeName(displayNodeName, 34)}
+                            {displayNodeName}
                           </span>
                           {displayRegionLabel && (
                             <span
@@ -2725,15 +2747,16 @@ export function HomePage() {
                       {/* Bottom Half: Current Active Exit Node inside Group + Quick Switch Popover */}
                       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)]/70 px-3.5 py-2 text-xs">
                         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-[var(--muted)]">
-                          <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 text-[var(--text-secondary)]">
+                          <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[var(--text-secondary)]">
                             <span className="shrink-0 whitespace-nowrap text-[var(--muted)]">
                               当前出口：
                             </span>
                             <span
-                              className="min-w-0 max-w-[230px] truncate font-medium text-[var(--text)]"
+                              data-testid="home-active-exit-node-name"
+                              className="min-w-0 break-words font-medium leading-snug text-[var(--text)]"
                               title={displayNodeName}
                             >
-                              {formatCompactNodeName(displayNodeName, 26)}
+                              {displayNodeName}
                             </span>
                             {displayRegionCode && displayRegionCode !== "UNK" && (
                               <span
@@ -3001,12 +3024,10 @@ export function HomePage() {
                                   </span>
                                   <span className="flex shrink-0 items-center gap-1.5 text-[10.5px]">
                                     <span
-                                      className="max-w-[140px] truncate text-[var(--text-secondary)]"
+                                      className="max-w-[220px] break-words text-[var(--text-secondary)]"
                                       title={exitNode?.name ?? "待选节点"}
                                     >
-                                      {exitNode?.name
-                                        ? formatCompactNodeName(exitNode.name, 16)
-                                        : "待选节点"}
+                                      {exitNode?.name ?? "待选节点"}
                                     </span>
                                     {exitLatMs !== null && (
                                       <span
@@ -3051,7 +3072,7 @@ export function HomePage() {
                             boxShadow: "var(--shadow-popover)",
                           }}
                         >
-                          <div className="relative mb-2 shrink-0">
+                          <div className="relative mb-1.5 shrink-0">
                             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
                             <input
                               ref={nodeSearchInputRef}
@@ -3071,6 +3092,66 @@ export function HomePage() {
                                 <X className="h-3.5 w-3.5" />
                               </button>
                             )}
+                          </div>
+
+                          <div
+                            data-testid="home-quick-sort-bar"
+                            className="mb-2 flex shrink-0 flex-wrap items-center justify-between gap-1.5 rounded-xl border border-[var(--line)]/70 bg-[var(--bg-elevated)]/70 px-2 py-1 text-[10.5px]"
+                          >
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span className="mr-0.5 shrink-0 whitespace-nowrap text-[10px] text-[var(--muted)]">
+                                {dict.home.quickSortLabel}:
+                              </span>
+                              {(
+                                [
+                                  { key: "recommended", label: dict.home.quickSortRecommended },
+                                  { key: "latency", label: dict.home.quickSortLatency },
+                                  { key: "down", label: dict.home.quickSortDown },
+                                  { key: "up", label: dict.home.quickSortUp },
+                                  { key: "name", label: dict.home.quickSortName },
+                                ] as const
+                              ).map((opt) => {
+                                const active = quickSortKey === opt.key;
+                                return (
+                                  <button
+                                    key={opt.key}
+                                    type="button"
+                                    data-testid={`home-quick-sort-${opt.key}`}
+                                    aria-pressed={active}
+                                    onClick={() => handleQuickSortKeyChange(opt.key)}
+                                    className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-lg px-1.5 py-0.5 font-medium transition-colors ${
+                                      active
+                                        ? "bg-[var(--accent)] text-[var(--accent-ink)]"
+                                        : "text-[var(--text-secondary)] hover:bg-[var(--card)] hover:text-[var(--text)]"
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <button
+                              type="button"
+                              data-testid="home-quick-sort-dir"
+                              onClick={handleToggleQuickSortDir}
+                              className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-lg border border-[var(--line)] bg-[var(--card)] px-1.5 py-0.5 font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                              title={
+                                quickSortDir === "asc"
+                                  ? dict.home.quickSortAsc
+                                  : dict.home.quickSortDesc
+                              }
+                            >
+                              {quickSortDir === "asc" ? (
+                                <ArrowUp className="h-3 w-3 shrink-0" />
+                              ) : (
+                                <ArrowDown className="h-3 w-3 shrink-0" />
+                              )}
+                              <span>
+                                {quickSortDir === "asc"
+                                  ? dict.home.quickSortAsc
+                                  : dict.home.quickSortDesc}
+                              </span>
+                            </button>
                           </div>
 
                           <div className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain pr-0.5">
@@ -3153,7 +3234,7 @@ export function HomePage() {
                                       style={{ backgroundColor: latColor }}
                                     />
                                     <span
-                                      className="min-w-0 flex-1 truncate font-medium text-[var(--text)]"
+                                      className="min-w-0 flex-1 break-words font-medium leading-snug text-[var(--text)]"
                                       title={node.name}
                                     >
                                       {node.name}

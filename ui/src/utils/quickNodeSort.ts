@@ -1,0 +1,172 @@
+import type { NodeHealthHint, ProbeSnapshot, ProxyNode } from "../api/tauri";
+import {
+  hasValidDownMbps,
+  hasValidUpMbps,
+  resolveNodeDisplayLatency,
+} from "./latencyDisplay.ts";
+
+export type QuickNodeSortKey = "recommended" | "latency" | "down" | "up" | "name";
+export type QuickNodeSortDir = "asc" | "desc";
+
+export const QUICK_NODE_SORT_KEYS = [
+  "recommended",
+  "latency",
+  "down",
+  "up",
+  "name",
+] as const satisfies readonly QuickNodeSortKey[];
+
+export const QUICK_NODE_SORT_DIRS = [
+  "asc",
+  "desc",
+] as const satisfies readonly QuickNodeSortDir[];
+
+export function defaultQuickNodeSortDir(key: QuickNodeSortKey): QuickNodeSortDir {
+  switch (key) {
+    case "latency":
+    case "name":
+      return "asc";
+    case "recommended":
+    case "down":
+    case "up":
+      return "desc";
+  }
+}
+
+function googleCleanTier(snap: ProbeSnapshot | undefined): number {
+  if (!snap) return 1;
+  if (snap.google_clean === false) return 0;
+  if ((snap.recent_google_dirty_count ?? 0) > 0) return 1;
+  if (snap.google_clean === true) return 3;
+  return 2;
+}
+
+function aiUnlockCount(snap: ProbeSnapshot | undefined): number {
+  const sites = snap?.unlocked_sites;
+  if (!sites) return 0;
+  let count = 0;
+  if (sites.gemini === true) count += 1;
+  if (sites.chatgpt === true) count += 1;
+  if (sites.claude === true) count += 1;
+  if (sites.windsurf === true) count += 1;
+  return count;
+}
+
+function compareNullableMetric(
+  a: number | null,
+  b: number | null,
+  dir: QuickNodeSortDir
+): number {
+  const aValid = a !== null && Number.isFinite(a);
+  const bValid = b !== null && Number.isFinite(b);
+  if (aValid !== bValid) {
+    // Missing/untested metrics always sink to the bottom regardless of sort direction
+    // so flipping asc/desc compares real measured nodes instead of pushing "--" to the top.
+    return aValid ? -1 : 1;
+  }
+  if (!aValid || !bValid) return 0;
+  return dir === "asc" ? a! - b! : b! - a!;
+}
+
+export interface SortQuickPickerNodesParams {
+  nodes: readonly ProxyNode[];
+  probes: Readonly<Record<string, ProbeSnapshot | undefined>>;
+  healthHints?: Readonly<Record<string, NodeHealthHint | undefined>>;
+  currentNodeId: string;
+  sortKey: QuickNodeSortKey;
+  sortDir: QuickNodeSortDir;
+}
+
+export function sortQuickPickerNodes({
+  nodes,
+  probes,
+  healthHints,
+  currentNodeId,
+  sortKey,
+  sortDir,
+}: SortQuickPickerNodesParams): ProxyNode[] {
+  const metrics = new Map<
+    string,
+    {
+      ok: boolean;
+      failed: boolean;
+      latency: number | null;
+      down: number | null;
+      up: number | null;
+      googleTier: number;
+      aiCount: number;
+    }
+  >();
+
+  for (const node of nodes) {
+    const snap = probes[node.id];
+    const resolved = resolveNodeDisplayLatency(snap, healthHints?.[node.id]);
+    const ok = resolved.ok && resolved.latencyMs !== null;
+    metrics.set(node.id, {
+      ok,
+      failed: resolved.state === "failed",
+      latency: ok ? resolved.latencyMs : null,
+      down: hasValidDownMbps(snap) ? snap!.down_mbps! : null,
+      up: hasValidUpMbps(snap) ? snap!.up_mbps! : null,
+      googleTier: googleCleanTier(snap),
+      aiCount: aiUnlockCount(snap),
+    });
+  }
+
+  const compareByName = (a: ProxyNode, b: ProxyNode) =>
+    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+
+  const compareRecommendedDesc = (a: ProxyNode, b: ProxyNode) => {
+    const ma = metrics.get(a.id)!;
+    const mb = metrics.get(b.id)!;
+    if (ma.ok !== mb.ok) return ma.ok ? -1 : 1;
+    if (ma.failed !== mb.failed) return ma.failed ? 1 : -1;
+    if (ma.googleTier !== mb.googleTier) return mb.googleTier - ma.googleTier;
+    if (ma.aiCount !== mb.aiCount) return mb.aiCount - ma.aiCount;
+    if (ma.latency !== null && mb.latency !== null && ma.latency !== mb.latency) {
+      return ma.latency - mb.latency;
+    }
+    return compareByName(a, b);
+  };
+
+  return [...nodes].sort((a, b) => {
+    if (sortKey === "recommended") {
+      if (sortDir === "desc") {
+        if (a.id === currentNodeId) return -1;
+        if (b.id === currentNodeId) return 1;
+        return compareRecommendedDesc(a, b);
+      }
+      return -compareRecommendedDesc(a, b);
+    }
+
+    const ma = metrics.get(a.id)!;
+    const mb = metrics.get(b.id)!;
+
+    if (sortKey === "latency") {
+      const cmp = compareNullableMetric(ma.latency, mb.latency, sortDir);
+      if (cmp !== 0) return cmp;
+      if (ma.failed !== mb.failed) return ma.failed ? 1 : -1;
+      return compareByName(a, b);
+    }
+
+    if (sortKey === "down") {
+      const cmp = compareNullableMetric(ma.down, mb.down, sortDir);
+      if (cmp !== 0) return cmp;
+      const latCmp = compareNullableMetric(ma.latency, mb.latency, "asc");
+      if (latCmp !== 0) return latCmp;
+      return compareByName(a, b);
+    }
+
+    if (sortKey === "up") {
+      const cmp = compareNullableMetric(ma.up, mb.up, sortDir);
+      if (cmp !== 0) return cmp;
+      const latCmp = compareNullableMetric(ma.latency, mb.latency, "asc");
+      if (latCmp !== 0) return latCmp;
+      return compareByName(a, b);
+    }
+
+    // sortKey === "name"
+    const cmp = compareByName(a, b);
+    return sortDir === "asc" ? cmp : -cmp;
+  });
+}

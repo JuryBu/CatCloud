@@ -1675,6 +1675,68 @@ pub fn build_direct_no_proxy_client(
     Ok(builder.build()?)
 }
 
+/// Build a dedicated HTTP/1.1, zero-decompression, zero-idle-pool `reqwest::Client` for L2
+/// upload/download throughput probes routed through `127.0.0.1:<proxy_port>`.
+///
+/// Enforced invariants:
+/// - `.http1_only()` + `.pool_max_idle_per_host(0)`: never reuses HTTP/2 streams or idle TCP
+///   sockets, preventing a failed/aborted download from poisoning a subsequent upload request.
+/// - `.no_gzip()` + `.no_brotli()`: measures raw wire payload bytes without automatic response
+///   decompression that can throw misleading `error decoding response body` on mid-stream cutoffs.
+/// - No global `.timeout(...)`: only `.connect_timeout(...)` (capped at 8s) is configured on the
+///   client so per-chunk stall timers and overall transfer budgets are owned deterministically by
+///   `execute_download_transfer` / `execute_upload_transfer`.
+pub fn build_isolated_throughput_client(
+    proxy_port: u16,
+    connect_timeout: Duration,
+    scheme: IsolatedProxyScheme,
+) -> CatResult<reqwest::Client> {
+    if proxy_port == 0 {
+        return Err(CatError::Validation(
+            "isolated throughput HTTP client proxy_port must be non-zero".into(),
+        ));
+    }
+
+    crate::init_crypto_provider();
+    let proxy_url = isolated_proxy_url(proxy_port, scheme);
+    let proxy = reqwest::Proxy::all(&proxy_url)?;
+    let effective_connect_timeout = connect_timeout
+        .max(Duration::from_millis(200))
+        .min(Duration::from_secs(8));
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(proxy)
+        .http1_only()
+        .no_gzip()
+        .no_brotli()
+        .pool_max_idle_per_host(0)
+        .connect_timeout(effective_connect_timeout)
+        .build()?;
+
+    Ok(client)
+}
+
+/// Build a direct `.no_proxy()` HTTP/1.1, zero-decompression, zero-idle-pool `reqwest::Client`
+/// for loopback throughput tests (mirroring [`build_isolated_throughput_client`]).
+pub fn build_direct_throughput_client(connect_timeout: Duration) -> CatResult<reqwest::Client> {
+    crate::init_crypto_provider();
+    let effective_connect_timeout = connect_timeout
+        .max(Duration::from_millis(200))
+        .min(Duration::from_secs(8));
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .http1_only()
+        .no_gzip()
+        .no_brotli()
+        .pool_max_idle_per_host(0)
+        .connect_timeout(effective_connect_timeout)
+        .build()?;
+
+    Ok(client)
+}
+
 /// Generate a 32-byte (64 hex chars) cryptographic-quality random secret using UUID v4 entropy.
 pub fn generate_controller_secret() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
@@ -4096,5 +4158,91 @@ mod tests {
         assert_eq!(chain["idle-session-check-interval"].as_u64(), Some(10));
         // Positive custom idle-session-timeout (45) preserved
         assert_eq!(chain["idle-session-timeout"].as_u64(), Some(45));
+    }
+
+    #[tokio::test]
+    async fn dedicated_throughput_clients_enforce_http1_zero_pool_and_port_validation() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Zero proxy port must be rejected with Validation error.
+        let err = build_isolated_throughput_client(
+            0,
+            Duration::from_secs(12),
+            IsolatedProxyScheme::Socks5h,
+        )
+        .expect_err("port 0 must fail");
+        assert!(matches!(err, CatError::Validation(_)));
+
+        // 2. Valid proxy port builds cleanly for both socks5h and http connect.
+        let _s5 = build_isolated_throughput_client(
+            18080,
+            Duration::from_secs(12),
+            IsolatedProxyScheme::Socks5h,
+        )
+        .expect("socks5h throughput client");
+        let _hc = build_isolated_throughput_client(
+            18081,
+            Duration::from_secs(3),
+            IsolatedProxyScheme::HttpConnect,
+        )
+        .expect("http-connect throughput client");
+
+        // 3. Direct throughput client forces HTTP/1.1, disables automatic decompression,
+        //    and never reuses idle connections across consecutive requests.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_bg = Arc::clone(&accepted);
+        let saw_gzip_accept = Arc::new(AtomicUsize::new(0));
+        let saw_gzip_bg = Arc::clone(&saw_gzip_accept);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepted_bg.fetch_add(1, Ordering::SeqCst);
+                let saw_gzip_req = Arc::clone(&saw_gzip_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if req.contains("accept-encoding:")
+                        && (req.contains("gzip") || req.contains("br"))
+                    {
+                        saw_gzip_req.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nraw!",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let client = build_direct_throughput_client(Duration::from_secs(12))
+            .expect("direct throughput client");
+        for _ in 0..2 {
+            let resp = client
+                .get(format!("http://127.0.0.1:{port}/raw"))
+                .send()
+                .await
+                .expect("direct throughput GET");
+            assert_eq!(resp.version(), reqwest::Version::HTTP_11);
+            let body = resp.bytes().await.expect("raw bytes");
+            assert_eq!(&body[..], b"raw!");
+        }
+        server.abort();
+
+        assert_eq!(
+            saw_gzip_accept.load(Ordering::SeqCst),
+            0,
+            "throughput client must not advertise gzip/brotli auto-decompression"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "throughput client with pool_max_idle_per_host(0) must open a fresh TCP connection per request"
+        );
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
@@ -6,16 +7,19 @@ use catcloud_core::core_adapter::SINGLE_NODE_GROUP_NAME;
 use catcloud_core::models::AppConfig;
 use catcloud_core::models::MultiGroup;
 use catcloud_core::models::MultiGroupMode;
+use catcloud_core::models::ProbeSnapshot;
 use catcloud_core::models::ProxyNode;
 use catcloud_core::models::RouteTargetMode;
 use catcloud_core::models::SwitchMode;
 use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
+use catcloud_core::strategy::health_pool::NodeHealthPool;
 use catcloud_core::strategy::health_pool::RuntimeDualHealth;
 use tauri::AppHandle;
 use tauri::Emitter;
 use tauri::State;
 
 use crate::commands::core_lifecycle::trigger_reload_if_running;
+use crate::commands::core_lifecycle::trigger_reload_if_running_with_options;
 use crate::commands::state::AppState;
 use crate::commands::state::CoreRuntimeInfoDto;
 use crate::commands::state::EVENT_STRATEGY_SWITCH;
@@ -105,39 +109,42 @@ pub async fn switch_next_best_internal(
             let health_pool = state.snapshot_node_health_pool();
             let now = Instant::now();
             enabled_nodes.sort_by(|(idx_a, a), (idx_b, b)| {
-                let rank = |n: &ProxyNode| -> (u8, u8, f64, f64) {
+                let rank = |n: &ProxyNode| -> (u8, u8, u8, f64, f64) {
                     let snap = snaps.get(&n.id);
                     let purity_tier = google_purity_tier(snap);
+                    let udp_tier = u8::from(n.is_udp_only_transport());
                     if let Some(rt) = health_pool.get(&n.id) {
                         if rt.is_in_cooldown(now) || rt.last_health == Some(RuntimeDualHealth::Failed)
                         {
-                            return (2, purity_tier, f64::INFINITY, 0.0);
+                            return (2, purity_tier, udp_tier, f64::INFINITY, 0.0);
                         }
                         if let Some(live_ms) = health_pool.live_latency_ms(&n.id) {
                             let up = snap
                                 .and_then(|s| s.up_mbps)
                                 .filter(|v| v.is_finite())
                                 .unwrap_or(0.0);
-                            return (0, purity_tier, live_ms + rt.penalty_score, -up);
+                            return (0, purity_tier, udp_tier, live_ms + rt.penalty_score, -up);
                         }
                     }
                     match snap {
                         Some(s) if s.ok => (
                             0,
                             purity_tier,
+                            udp_tier,
                             s.latency_ms.filter(|v| v.is_finite()).unwrap_or(f64::INFINITY),
                             -s.up_mbps.filter(|v| v.is_finite()).unwrap_or(0.0),
                         ),
-                        None => (1, purity_tier, f64::INFINITY, 0.0),
-                        Some(_) => (2, purity_tier, f64::INFINITY, 0.0),
+                        None => (1, purity_tier, udp_tier, f64::INFINITY, 0.0),
+                        Some(_) => (2, purity_tier, udp_tier, f64::INFINITY, 0.0),
                     }
                 };
                 let ra = rank(a);
                 let rb = rank(b);
                 ra.0.cmp(&rb.0)
                     .then_with(|| ra.1.cmp(&rb.1))
-                    .then_with(|| ra.2.total_cmp(&rb.2))
+                    .then_with(|| ra.2.cmp(&rb.2))
                     .then_with(|| ra.3.total_cmp(&rb.3))
+                    .then_with(|| ra.4.total_cmp(&rb.4))
                     .then_with(|| idx_a.cmp(idx_b))
             });
 
@@ -220,110 +227,16 @@ pub async fn switch_next_best_internal(
         .map(|n| n.name.clone());
 
     // Rank candidates using the real strategy formula evaluator fused with runtime health pool;
-    // when all members fail hard gates, keep honoring probed-ok scores in `gate_rejected` before
-    // falling back to enabled member order.
+    // within each Google/AI purity tier, healthy gate-passing non-UDP-only nodes strictly precede
+    // UDP-only (unaccelerated) nodes so "switch next best" never jumps blindly onto bare UDP.
     let health_pool = state.snapshot_node_health_pool();
-    let ranked_ids: Vec<String> = match evaluate_group_candidates_with_runtime(
+    let ordered_candidates = rank_switch_next_group_candidates(
         &group,
         &nodes,
         &snaps,
         Some(&health_pool),
         Instant::now(),
-    ) {
-        Ok(report) => {
-            let pick_ordered = |ids: Vec<String>| -> Vec<String> {
-                let mut out = Vec::new();
-                for target_tier in [0u8, 1u8, 2u8] {
-                    for id in &ids {
-                        let snap = snaps.get(id);
-                        if is_explicitly_google_or_gemini_restricted(&group, snap) {
-                            continue;
-                        }
-                        if google_purity_tier(snap) != target_tier {
-                            continue;
-                        }
-                        if target_tier < 2 && is_softly_google_or_gemini_restricted(snap) {
-                            continue;
-                        }
-                        if !out.contains(id) {
-                            out.push(id.clone());
-                        }
-                    }
-                }
-                out
-            };
-            let healthy = pick_ordered(
-                report
-                    .healthy_candidates
-                    .iter()
-                    .map(|c| c.node_id.clone())
-                    .collect(),
-            );
-            if !healthy.is_empty() {
-                healthy
-            } else {
-                let passed = pick_ordered(
-                    report
-                        .gate_passed
-                        .iter()
-                        .map(|c| c.node_id.clone())
-                        .collect(),
-                );
-                if !passed.is_empty() {
-                    passed
-                } else {
-                    pick_ordered(
-                        report
-                            .gate_rejected
-                            .iter()
-                            .filter(|c| c.ok)
-                            .map(|c| c.node_id.clone())
-                            .collect(),
-                    )
-                }
-            }
-        }
-        Err(_) => Vec::new(),
-    };
-
-    let ordered_candidates: Vec<&ProxyNode> = if !ranked_ids.is_empty() {
-        ranked_ids
-            .iter()
-            .filter_map(|id| nodes.iter().find(|n| &n.id == id && n.enabled))
-            .collect()
-    } else {
-        let base_pool: Vec<&ProxyNode> = if group.member_node_ids.is_empty() {
-            if group_uses_all_enabled_nodes_when_members_empty(&group) {
-                nodes.iter().filter(|n| n.enabled).collect()
-            } else {
-                Vec::new()
-            }
-        } else {
-            nodes
-                .iter()
-                .filter(|n| n.enabled && group.member_node_ids.contains(&n.id))
-                .collect()
-        };
-        let mut out: Vec<&ProxyNode> = Vec::with_capacity(base_pool.len());
-        for target_tier in [0u8, 1u8, 2u8] {
-            for n in &base_pool {
-                let snap = snaps.get(&n.id);
-                if is_explicitly_google_or_gemini_restricted(&group, snap) {
-                    continue;
-                }
-                if google_purity_tier(snap) != target_tier {
-                    continue;
-                }
-                if target_tier < 2 && is_softly_google_or_gemini_restricted(snap) {
-                    continue;
-                }
-                if !out.iter().any(|existing| existing.id == n.id) {
-                    out.push(*n);
-                }
-            }
-        }
-        out
-    };
+    );
 
     if ordered_candidates.is_empty() {
         return Err(
@@ -348,6 +261,143 @@ pub async fn switch_next_best_internal(
         prev_node_name,
     )
     .await
+}
+
+/// Rank group members for "switch to next best node" with outer-layer Google/AI purity
+/// stratification (`Tier 0 > Tier 1 > Tier 2`) and non-UDP-only transport priority so healthy
+/// gate-passing TCP/acceleratable nodes always precede bare UDP-only nodes (`hysteria2`/`tuic`/
+/// `wireguard`), falling back to UDP-only only after eligible non-UDP-only candidates.
+pub(in crate::commands) fn rank_switch_next_group_candidates<'a>(
+    group: &MultiGroup,
+    nodes: &'a [ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+) -> Vec<&'a ProxyNode> {
+    let node_by_id: HashMap<&str, &ProxyNode> = nodes
+        .iter()
+        .filter(|n| n.enabled)
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    let is_udp_only = |id: &str| {
+        node_by_id
+            .get(id)
+            .is_some_and(|n| n.is_udp_only_transport())
+    };
+
+    let ranked_ids: Vec<String> =
+        match evaluate_group_candidates_with_runtime(group, nodes, snaps, health_pool, now) {
+            Ok(report) => {
+                let pick_ordered = |buckets: &[Vec<String>]| -> Vec<String> {
+                    let mut out = Vec::new();
+                    for target_tier in [0u8, 1u8, 2u8] {
+                        for want_udp_only in [false, true] {
+                            for ids in buckets {
+                                for id in ids {
+                                    let snap = snaps.get(id);
+                                    if is_explicitly_google_or_gemini_restricted(group, snap) {
+                                        continue;
+                                    }
+                                    if google_purity_tier(snap) != target_tier
+                                        || is_udp_only(id) != want_udp_only
+                                    {
+                                        continue;
+                                    }
+                                    if target_tier < 2
+                                        && is_softly_google_or_gemini_restricted(snap)
+                                    {
+                                        continue;
+                                    }
+                                    if !out.contains(id) {
+                                        out.push(id.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out
+                };
+
+                let healthy_ok: Vec<String> = report
+                    .healthy_candidates
+                    .iter()
+                    .filter(|c| c.ok)
+                    .map(|c| c.node_id.clone())
+                    .collect();
+                let gate_passed_ok: Vec<String> = report
+                    .gate_passed
+                    .iter()
+                    .filter(|c| c.ok)
+                    .map(|c| c.node_id.clone())
+                    .collect();
+                let reachable_gate_passed = pick_ordered(&[healthy_ok, gate_passed_ok]);
+                if !reachable_gate_passed.is_empty() {
+                    reachable_gate_passed
+                } else {
+                    let gate_passed_all: Vec<String> = report
+                        .gate_passed
+                        .iter()
+                        .map(|c| c.node_id.clone())
+                        .collect();
+                    let passed = pick_ordered(&[gate_passed_all]);
+                    if !passed.is_empty() {
+                        passed
+                    } else {
+                        let rejected_ok: Vec<String> = report
+                            .gate_rejected
+                            .iter()
+                            .filter(|c| c.ok)
+                            .map(|c| c.node_id.clone())
+                            .collect();
+                        pick_ordered(&[rejected_ok])
+                    }
+                }
+            }
+            Err(_) => Vec::new(),
+        };
+
+    if !ranked_ids.is_empty() {
+        return ranked_ids
+            .iter()
+            .filter_map(|id| node_by_id.get(id.as_str()).copied())
+            .collect();
+    }
+
+    let base_pool: Vec<&ProxyNode> = if group.member_node_ids.is_empty() {
+        if group_uses_all_enabled_nodes_when_members_empty(group) {
+            nodes.iter().filter(|n| n.enabled).collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        nodes
+            .iter()
+            .filter(|n| n.enabled && group.member_node_ids.contains(&n.id))
+            .collect()
+    };
+    let mut out: Vec<&ProxyNode> = Vec::with_capacity(base_pool.len());
+    for target_tier in [0u8, 1u8, 2u8] {
+        for want_udp_only in [false, true] {
+            for n in &base_pool {
+                let snap = snaps.get(&n.id);
+                if is_explicitly_google_or_gemini_restricted(group, snap) {
+                    continue;
+                }
+                if google_purity_tier(snap) != target_tier
+                    || n.is_udp_only_transport() != want_udp_only
+                {
+                    continue;
+                }
+                if target_tier < 2 && is_softly_google_or_gemini_restricted(snap) {
+                    continue;
+                }
+                if !out.iter().any(|existing| existing.id == n.id) {
+                    out.push(*n);
+                }
+            }
+        }
+    }
+    out
 }
 
 
@@ -1902,6 +1952,19 @@ pub async fn delete_multi_group(
 }
 
 
+/// Determine whether mutating `group`'s member list affects any live running core route.
+/// Inactive / idle groups (not the active primary group in Group mode and not carrying
+/// `independent_routing`) only persist to SQLite and emit UI/tray updates with zero L2 reloads.
+pub(in crate::commands) fn should_reload_core_for_group_member_update(
+    cfg: &AppConfig,
+    group: &MultiGroup,
+) -> bool {
+    (cfg.route_mode == RouteTargetMode::Group
+        && cfg.active_group_id.as_deref() == Some(group.id.as_str()))
+        || group.independent_routing
+}
+
+
 #[tauri::command]
 pub async fn update_multi_group_members(
     app: AppHandle,
@@ -1969,45 +2032,59 @@ pub async fn update_multi_group_members(
         db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
         (group, prev_group, prev_active, prev_name, next_name)
     };
-    if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
-        if outcome.rejected {
-            if let Ok(db) = state.storage.lock() {
-                let _ = db.upsert_multi_group(&prev_group);
+    let cfg_before_reload = state.snapshot_config();
+    let is_running_group = should_reload_core_for_group_member_update(&cfg_before_reload, &updated);
+    let active_changed = updated.active_node_id != prev_active_id;
+    let members_changed = updated.member_node_ids != prev_group.member_node_ids;
+    if is_running_group && (members_changed || active_changed) {
+        // When the active node itself did not change (only idle members added/removed), restrict
+        // the reload strictly to non-disruptive L2 (`allow_l3_restart = false`) and never tear down
+        // any live connections.
+        let reload_outcome = if active_changed {
+            trigger_reload_if_running(&app, &state, false).await
+        } else {
+            trigger_reload_if_running_with_options(&app, &state, false, false).await
+        };
+        if let Some(outcome) = reload_outcome {
+            if outcome.rejected {
+                if let Ok(db) = state.storage.lock() {
+                    let _ = db.upsert_multi_group(&prev_group);
+                }
+                let cfg = state.snapshot_config();
+                sync_tray_and_window_side_effects(&app, &state, &cfg);
+                let detail = outcome
+                    .error
+                    .as_deref()
+                    .map(format_mihomo_error_for_user)
+                    .unwrap_or_else(|| "未知原因".to_string());
+                return Err(format!(
+                    "更新路线分组「{}」成员失败，核心配置重载未通过：{detail}",
+                    updated.name
+                ));
             }
-            let cfg = state.snapshot_config();
-            sync_tray_and_window_side_effects(&app, &state, &cfg);
-            let detail = outcome
-                .error
-                .as_deref()
-                .map(format_mihomo_error_for_user)
-                .unwrap_or_else(|| "未知原因".to_string());
-            return Err(format!(
-                "更新路线分组「{}」成员失败，核心配置重载未通过：{detail}",
-                updated.name
-            ));
         }
-    }
-    if updated.active_node_id != prev_active_id && state.adapter.has_live_controller().await {
-        if let Some(ref next_id) = updated.active_node_id {
-            let fallback = next_active_name.as_deref().unwrap_or(next_id.as_str());
-            let target_proxy = state.resolve_compiled_proxy_name(next_id, fallback);
+        if active_changed && state.adapter.has_live_controller().await {
+            if let Some(ref next_id) = updated.active_node_id {
+                let fallback = next_active_name.as_deref().unwrap_or(next_id.as_str());
+                let target_proxy = state.resolve_compiled_proxy_name(next_id, fallback);
+                let _ = state
+                    .adapter
+                    .select_group_proxy(&updated.name, &target_proxy)
+                    .await;
+            }
+            let prev_compiled = prev_active_id.as_deref().map(|pid| {
+                let fb = prev_active_name.as_deref().unwrap_or("");
+                state.resolve_compiled_proxy_name(pid, fb)
+            });
+            let prev_target = prev_compiled
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(prev_active_name.as_deref());
             let _ = state
                 .adapter
-                .select_group_proxy(&updated.name, &target_proxy)
+                .close_connections_for_group_or_node(Some(&updated.name), prev_target)
                 .await;
         }
-        let prev_compiled = prev_active_id.as_deref().map(|pid| {
-            let fb = prev_active_name.as_deref().unwrap_or("");
-            state.resolve_compiled_proxy_name(pid, fb)
-        });
-        let prev_target = prev_compiled
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or(prev_active_name.as_deref());
-        let _ = state
-            .adapter
-            .close_connections_for_group_or_node(Some(&updated.name), prev_target)
-            .await;
     }
     let cfg = state.snapshot_config();
     sync_tray_and_window_side_effects(&app, &state, &cfg);

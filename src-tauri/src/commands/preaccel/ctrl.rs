@@ -8,7 +8,11 @@ use catcloud_core::models::PreAccelDispatchStrategy;
 use catcloud_core::models::PreAccelRelay;
 use catcloud_core::platform::default_platform;
 use catcloud_core::preaccel::classify_443_hosts_is_cn;
+use catcloud_core::preaccel::generator::{
+    describe_relay_degradation_reason, is_relay_degraded_in_pool, pick_best_healthy_relay_id,
+};
 use catcloud_core::preaccel::global_tunnel::GlobalPreAccelStatus;
+use catcloud_core::preaccel::schema::select_physical_host_relays;
 #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
 use catcloud_core::preaccel::global_tunnel::build_default_windivert_proxy_candidates;
 #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
@@ -1257,6 +1261,220 @@ async fn select_preaccel_relay_locked(
     emit_config_updated(app, &cfg);
     emit_relays_updated(app);
     Ok(relay.id)
+}
+
+
+fn format_relay_health_brief(relay: &PreAccelRelay) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ms) = relay.last_probe_ms.filter(|v| v.is_finite() && *v > 0.0) {
+        parts.push(format!("延迟 {ms:.1} ms"));
+    }
+    let e2e_up = relay
+        .last_up_mbps
+        .or(relay.last_mbps)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let e2e_down = relay.last_down_mbps.filter(|v| v.is_finite() && *v > 0.0);
+    if e2e_up.is_some() || e2e_down.is_some() {
+        let up_s = e2e_up
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "--".to_string());
+        let down_s = e2e_down
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "--".to_string());
+        parts.push(format!("端到端 {up_s}/{down_s} Mbps"));
+    } else {
+        let d_up = relay
+            .last_direct_up_mbps
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let d_down = relay
+            .last_direct_down_mbps
+            .filter(|v| v.is_finite() && *v > 0.0);
+        if d_up.is_some() || d_down.is_some() {
+            let up_s = d_up
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "--".to_string());
+            let down_s = d_down
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "--".to_string());
+            parts.push(format!("直连 {up_s}/{down_s} Mbps"));
+        }
+    }
+    if parts.is_empty() {
+        "未测速健康备线".to_string()
+    } else {
+        parts.join("，")
+    }
+}
+
+
+/// After relay latency or throughput benchmarks persist fresh metrics, check whether the active
+/// domestic pre-acceleration relay is degraded while a healthy enabled backup exists.
+///
+/// When `cfg.preaccel.enabled && cfg.preaccel.auto_failover`, automatically switches
+/// `active_relay_id` to the best healthy backup, hot-reloads the running core & standalone
+/// tunnel, records a clear `[国内提速]` event, and refreshes UI / tray state.
+pub(in crate::commands) async fn maybe_auto_failover_degraded_preaccel_relay(
+    app: &AppHandle,
+    state: &AppState,
+    trigger_source: &str,
+) -> Option<String> {
+    let quick_cfg = state.snapshot_config();
+    if !quick_cfg.preaccel.enabled || !quick_cfg.preaccel.auto_failover {
+        return None;
+    }
+
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    let prev_cfg = state.snapshot_config();
+    if !prev_cfg.preaccel.enabled || !prev_cfg.preaccel.auto_failover {
+        return None;
+    }
+
+    let mut enabled_relays = match state.storage.lock() {
+        Ok(db) => db.list_preaccel_relays(true).unwrap_or_default(),
+        Err(_) => return None,
+    };
+    if enabled_relays.len() < 2 {
+        return None;
+    }
+    enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+
+    let explicit_active_id = prev_cfg
+        .preaccel
+        .active_relay_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let host_selection = select_physical_host_relays(&enabled_relays);
+    let in_two_layer_lb = explicit_active_id.is_none()
+        && host_selection.distinct_host_count >= 2
+        && matches!(
+            prev_cfg.preaccel.dispatch_strategy,
+            PreAccelDispatchStrategy::Auto | PreAccelDispatchStrategy::LoadBalance
+        );
+
+    let current_primary = if let Some(aid) = explicit_active_id {
+        enabled_relays.iter().find(|r| r.id == aid)
+    } else if in_two_layer_lb {
+        host_selection
+            .primary_host_relays
+            .first()
+            .and_then(|p| enabled_relays.iter().find(|r| r.id == p.id))
+            .or_else(|| enabled_relays.first())
+    } else {
+        enabled_relays.first()
+    };
+
+    let current_primary = current_primary?;
+
+    if !is_relay_degraded_in_pool(current_primary, &enabled_relays) {
+        // In auto multi-cloud LB mode, if another primary host representative is degraded,
+        // silently hot-reload so `build_preaccel_proxy_groups` demotes the degraded member
+        // out of the inner LB group without overriding the user's multi-cloud auto mode.
+        if in_two_layer_lb {
+            let degraded_lb_members: Vec<String> = host_selection
+                .primary_host_relays
+                .iter()
+                .filter(|r| is_relay_degraded_in_pool(r, &enabled_relays))
+                .map(|r| {
+                    let reason = describe_relay_degradation_reason(r, &enabled_relays)
+                        .unwrap_or_else(|| "性能劣化".to_string());
+                    format!("「{}」({reason})", r.name)
+                })
+                .collect();
+            if !degraded_lb_members.is_empty() {
+                let _ = trigger_reload_if_running(app, state, false).await;
+                sync_running_global_preaccel_if_active(state, &prev_cfg).await;
+                state.log_app_event(
+                    "warning",
+                    "国内提速",
+                    &format!(
+                        "{trigger_source}检测到多云均衡池内中转劣化：{}，已自动重编译并移出均衡主池（保留兜底）",
+                        degraded_lb_members.join("、")
+                    ),
+                );
+                sync_tray_and_window_side_effects(app, state, &prev_cfg);
+                emit_relays_updated(app);
+                emit_runtime_snapshot(app, state);
+            }
+        }
+        return None;
+    }
+
+    let best_id = pick_best_healthy_relay_id(&enabled_relays, Some(&current_primary.id))?;
+    if best_id == current_primary.id {
+        return None;
+    }
+    let best_relay = enabled_relays.iter().find(|r| r.id == best_id)?;
+
+    let degradation_reason = describe_relay_degradation_reason(current_primary, &enabled_relays)
+        .unwrap_or_else(|| "吞吐或延迟劣化".to_string());
+    let backup_brief = format_relay_health_brief(best_relay);
+
+    let mut cfg = (*prev_cfg).clone();
+    apply_preaccel_relay_selection_to_config(&mut cfg, Some(best_relay), None);
+    if let Err(err) = config::save(&state.paths, &cfg) {
+        state.log_app_event(
+            "warning",
+            "国内提速",
+            &format!(
+                "{trigger_source}检测到主力中转「{}」劣化（{degradation_reason}），自动切备至「{}」保存配置失败：{err}",
+                current_primary.name, best_relay.name
+            ),
+        );
+        return None;
+    }
+    if let Ok(mut guard) = state.config.write() {
+        *guard = Arc::new(cfg.clone());
+    }
+
+    if state.adapter.has_live_controller().await {
+        if let Some(outcome) = trigger_reload_if_running(app, state, true).await {
+            if outcome.rejected {
+                let _ = config::save(&state.paths, &prev_cfg);
+                if let Ok(mut guard) = state.config.write() {
+                    *guard = Arc::clone(&prev_cfg);
+                }
+                sync_tray_and_window_side_effects(app, state, &prev_cfg);
+                let detail = outcome
+                    .error
+                    .as_deref()
+                    .map(format_mihomo_error_for_user)
+                    .unwrap_or_else(|| "未知原因".to_string());
+                state.log_app_event(
+                    "warning",
+                    "国内提速",
+                    &format!(
+                        "{trigger_source}检测到主力中转「{}」劣化（{degradation_reason}），自动切备至「{}」热重载未通过已回滚：{detail}",
+                        current_primary.name, best_relay.name
+                    ),
+                );
+                return None;
+            }
+        }
+        let _ = state
+            .adapter
+            .select_group_proxy(
+                catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
+                catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME,
+            )
+            .await;
+    }
+
+    sync_running_global_preaccel_if_active(state, &cfg).await;
+    state.log_app_event(
+        "warning",
+        "国内提速",
+        &format!(
+            "{trigger_source}触发国内提速自动熔断切备：原主力「{}」劣化（{degradation_reason}）→ 已切换至健康备线「{}」（{backup_brief}）",
+            current_primary.name, best_relay.name
+        ),
+    );
+    sync_tray_and_window_side_effects(app, state, &cfg);
+    emit_config_updated(app, &cfg);
+    emit_relays_updated(app);
+    emit_runtime_snapshot(app, state);
+    Some(best_relay.id.clone())
 }
 
 

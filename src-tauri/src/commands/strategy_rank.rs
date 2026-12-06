@@ -7,11 +7,239 @@ use catcloud_core::models::MultiGroupMode;
 use catcloud_core::models::NodeSummary;
 use catcloud_core::models::ProbeSnapshot;
 use catcloud_core::models::ProxyNode;
+use catcloud_core::strategy::evaluator::TriggerRuleHit;
+use catcloud_core::strategy::evaluator::build_eval_context_for_probe;
 use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
+use catcloud_core::strategy::formula::EvalContext;
+use catcloud_core::strategy::formula::FormulaExpr;
 use catcloud_core::strategy::health_pool::NodeHealthPool;
 use catcloud_core::strategy::health_pool::RuntimeDualHealth;
 
 use crate::commands::state::CachedRealtimeMetrics;
+
+/// Extract single-argument string literals from calls like `fn_name("arg")` or `fn_name('arg')`
+/// inside a formula expression. Used to detect unmeasured per-probe/site metrics without altering
+/// upstream formula evaluation semantics.
+fn extract_formula_call_string_args(expr: &str, fn_name: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let bytes = expr.as_bytes();
+    let needle = fn_name.as_bytes();
+    let mut i = 0usize;
+    while i + needle.len() < bytes.len() {
+        let matched = bytes[i..].starts_with(needle)
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'));
+        if !matched {
+            i += 1;
+            continue;
+        }
+        let mut j = i + needle.len();
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'(' {
+            i += 1;
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || (bytes[j] != b'"' && bytes[j] != b'\'') {
+            i = j;
+            continue;
+        }
+        let quote = bytes[j];
+        j += 1;
+        let start = j;
+        while j < bytes.len() && bytes[j] != quote {
+            j += 1;
+        }
+        if j < bytes.len() && j > start {
+            if let Ok(arg) = std::str::from_utf8(&bytes[start..j]) {
+                let trimmed = arg.trim();
+                if !trimmed.is_empty() {
+                    args.push(trimmed.to_string());
+                }
+            }
+            i = j + 1;
+        } else {
+            break;
+        }
+    }
+    args
+}
+
+fn has_measured_unlocked_site(snap: &ProbeSnapshot, site_name: &str) -> bool {
+    let trimmed = site_name.trim();
+    let contains_ci = |target: &str| {
+        snap.unlocked_sites
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(target))
+    };
+    if contains_ci(trimmed) {
+        return true;
+    }
+    let aliases: &[&str] = match trimmed.to_ascii_lowercase().as_str() {
+        "google_ai" => &["gemini", "gemini_aistudio"],
+        "gemini" => &["gemini_aistudio", "google_ai"],
+        "gemini_aistudio" => &["gemini", "google_ai"],
+        _ => &[],
+    };
+    aliases.iter().any(|alias| contains_ci(alias))
+}
+
+fn has_positive_finite(value: Option<f64>) -> bool {
+    value.is_some_and(|v| v.is_finite() && v > 0.0)
+}
+
+/// Build an evaluation context for a reachable (`snap.ok == true`) active node where *missing /
+/// unmeasured* fields (such as cleared or untested `up_mbps == None`, `down_mbps == None`,
+/// `keepalive_60s_ok == None`, untested `google_clean`/`ip_clean`/`site_unlocked`) are treated
+/// optimistically, while every *measured* value (including explicit `Some(false)` or a real
+/// positive slow throughput like `up_mbps = Some(1.21)`) is preserved verbatim.
+fn build_optimistic_missing_metric_context(
+    group: &MultiGroup,
+    node: &ProxyNode,
+    snap: &ProbeSnapshot,
+    expr: &str,
+) -> EvalContext {
+    const OPTIMISTIC_UNMEASURED_MBPS: f64 = 1_000_000.0;
+    const OPTIMISTIC_UNMEASURED_PING_MS: f64 = 1.0;
+
+    let primary_id = group
+        .primary_probe_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut ctx = build_eval_context_for_probe(node, Some(snap), primary_id);
+    // Active reachability is already verified from `snap.ok` and runtime health before calling
+    // this helper; never let a failed throughput `primary_probe_id` masquerade as `ok == false`.
+    ctx.ok = snap.ok;
+
+    let has_measured_up = primary_id
+        .and_then(|pid| snap.per_probe_up_mbps.get(pid).copied())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| snap.up_mbps.filter(|v| v.is_finite() && *v > 0.0))
+        .is_some();
+    if !has_measured_up {
+        ctx.up_mbps = OPTIMISTIC_UNMEASURED_MBPS;
+    }
+
+    let has_measured_down = primary_id
+        .and_then(|pid| snap.per_probe_down_mbps.get(pid).copied())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| snap.down_mbps.filter(|v| v.is_finite() && *v > 0.0))
+        .is_some();
+    if !has_measured_down {
+        ctx.down_mbps = OPTIMISTIC_UNMEASURED_MBPS;
+    }
+
+    if !has_positive_finite(snap.latency_ms) && !(ctx.ping_ms.is_finite() && ctx.ping_ms > 0.0 && ctx.ping_ms < 9000.0) {
+        ctx.ping_ms = OPTIMISTIC_UNMEASURED_PING_MS;
+    }
+
+    if snap.keepalive_60s_ok.is_none() {
+        ctx.keepalive_ok = true;
+    }
+    if snap.google_clean.is_none() {
+        ctx.google_clean = true;
+    }
+    if snap.ip_clean.is_none() {
+        ctx.ip_clean = true;
+    }
+    if snap.unlocked_sites.is_empty() {
+        ctx.unlocked = true;
+    }
+
+    for pid in extract_formula_call_string_args(expr, "probe_up") {
+        let measured = snap.per_probe_up_mbps.get(&pid).copied();
+        if !has_positive_finite(measured) {
+            if !has_positive_finite(snap.up_mbps) {
+                ctx.per_probe_up_mbps.insert(pid, OPTIMISTIC_UNMEASURED_MBPS);
+            } else {
+                // Remove zero/non-positive placeholder so formula lookup falls back to positive `snap.up_mbps`.
+                ctx.per_probe_up_mbps.remove(&pid);
+            }
+        }
+    }
+    for pid in extract_formula_call_string_args(expr, "probe_down") {
+        let measured = snap.per_probe_down_mbps.get(&pid).copied();
+        if !has_positive_finite(measured) {
+            if !has_positive_finite(snap.down_mbps) {
+                ctx.per_probe_down_mbps.insert(pid, OPTIMISTIC_UNMEASURED_MBPS);
+            } else {
+                ctx.per_probe_down_mbps.remove(&pid);
+            }
+        }
+    }
+    for pid in extract_formula_call_string_args(expr, "probe_ping") {
+        let measured = snap.per_probe_ping_ms.get(&pid).copied();
+        if !has_positive_finite(measured) && !has_positive_finite(snap.latency_ms) {
+            ctx.per_probe_ping_ms.insert(pid, OPTIMISTIC_UNMEASURED_PING_MS);
+        }
+    }
+    for pid in extract_formula_call_string_args(expr, "probe_ok") {
+        if !snap.per_probe_ok.contains_key(&pid) {
+            ctx.per_probe_ok.insert(pid, true);
+        }
+    }
+    for site in extract_formula_call_string_args(expr, "site_unlocked") {
+        if !has_measured_unlocked_site(snap, &site) {
+            ctx.unlocked_sites.insert(site, true);
+        }
+    }
+
+    ctx
+}
+
+fn active_has_measured_hard_gate_failure(
+    group: &MultiGroup,
+    node: &ProxyNode,
+    snap: &ProbeSnapshot,
+    failed_gates: &[String],
+) -> bool {
+    for raw_gate in failed_gates {
+        let trimmed = raw_gate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = FormulaExpr::parse(trimmed) else {
+            return true;
+        };
+        let ctx = build_optimistic_missing_metric_context(group, node, snap, trimmed);
+        match parsed.eval_bool(&ctx) {
+            Ok(false) => return true,
+            Ok(true) => continue,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+fn active_has_measured_trigger_rule_hit(
+    group: &MultiGroup,
+    node: &ProxyNode,
+    snap: &ProbeSnapshot,
+    triggered_rules: &[TriggerRuleHit],
+) -> bool {
+    for hit in triggered_rules.iter().filter(|r| r.triggered) {
+        let trimmed = hit.expr.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = FormulaExpr::parse(trimmed) else {
+            return true;
+        };
+        let ctx = build_optimistic_missing_metric_context(group, node, snap, trimmed);
+        match parsed.eval_bool(&ctx) {
+            Ok(true) => return true,
+            Ok(false) => continue,
+            Err(_) => return true,
+        }
+    }
+    false
+}
 
 /// Return whether `group` intentionally selects from all enabled nodes when
 /// `group.member_node_ids` is empty (`ConditionalPool` or explicit `dynamic_filter`).
@@ -315,6 +543,11 @@ pub fn pick_best_group_candidate_with_runtime(
     now: Instant,
 ) -> Option<String> {
     let excluded = exclude_node_id.map(str::trim).filter(|s| !s.is_empty());
+    let node_udp_only: HashMap<&str, bool> = nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.is_udp_only_transport()))
+        .collect();
+    let is_udp_only = |id: &str| node_udp_only.get(id).copied().unwrap_or(false);
     let allowed = |id: &str| excluded != Some(id) && is_valid_group_member(group, id, nodes);
     let fallback_allowed = |id: &str| {
         allowed(id) && !is_explicitly_google_or_gemini_restricted(group, snaps.get(id))
@@ -322,42 +555,54 @@ pub fn pick_best_group_candidate_with_runtime(
 
     if let Ok(report) = evaluate_group_candidates_with_runtime(group, nodes, snaps, health_pool, now)
     {
-        // Outer-layer purity stratification for reachable gate-passing candidates (`Tier 0 > Tier 1 > Tier 2`):
-        // as long as ANY reachable gate-passing Tier 0 candidate exists, a whitewashed Tier 1 node
-        // with higher throughput or fresher speedtest can NEVER displace it.
+        // Outer-layer purity stratification (`Tier 0 > Tier 1 > Tier 2`) combined with transport
+        // preference (non-UDP-only before UDP-only) across reachable gate-passing candidates:
+        // 1. A whitewashed Tier 1 node can NEVER displace a reachable gate-passing Tier 0 node;
+        // 2. Within the same purity tier, a UDP-only (unaccelerated) node can NEVER jump ahead of
+        //    any reachable gate-passing non-UDP-only node.
         for target_tier in [0u8, 1u8, 2u8] {
-            if let Some(best) = report.healthy_candidates.iter().find(|c| {
-                c.ok && fallback_allowed(&c.node_id)
-                    && google_purity_tier(snaps.get(&c.node_id)) == target_tier
-            }) {
-                return Some(best.node_id.clone());
-            }
-            if let Some(best) = report.gate_passed.iter().find(|c| {
-                c.ok && fallback_allowed(&c.node_id)
-                    && google_purity_tier(snaps.get(&c.node_id)) == target_tier
-            }) {
-                return Some(best.node_id.clone());
-            }
-        }
-        if !group.hard_gates.is_empty() || health_pool.is_some() {
-            for target_tier in [0u8, 1u8, 2u8] {
-                if let Some(best) = report.gate_passed.iter().find(|c| {
-                    fallback_allowed(&c.node_id)
+            for want_udp_only in [false, true] {
+                if let Some(best) = report.healthy_candidates.iter().find(|c| {
+                    c.ok && fallback_allowed(&c.node_id)
                         && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                        && is_udp_only(&c.node_id) == want_udp_only
+                }) {
+                    return Some(best.node_id.clone());
+                }
+                if let Some(best) = report.gate_passed.iter().find(|c| {
+                    c.ok && fallback_allowed(&c.node_id)
+                        && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                        && is_udp_only(&c.node_id) == want_udp_only
                 }) {
                     return Some(best.node_id.clone());
                 }
             }
         }
+        if !group.hard_gates.is_empty() || health_pool.is_some() {
+            for target_tier in [0u8, 1u8, 2u8] {
+                for want_udp_only in [false, true] {
+                    if let Some(best) = report.gate_passed.iter().find(|c| {
+                        fallback_allowed(&c.node_id)
+                            && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                            && is_udp_only(&c.node_id) == want_udp_only
+                    }) {
+                        return Some(best.node_id.clone());
+                    }
+                }
+            }
+        }
         // Fallback when all candidates failed hard gates (e.g. unprobed `keepalive_ok == 1`):
         // never re-admit nodes explicitly proven Google-dirty or Gemini-restricted against the
-        // group's gates/circuit-break policy, and prefer Tier 0 > Tier 1 > Tier 2.
+        // group's gates/circuit-break policy, and prefer Tier 0 > Tier 1 > Tier 2 (non-UDP-only first).
         for target_tier in [0u8, 1u8, 2u8] {
-            if let Some(best) = report.gate_rejected.iter().find(|c| {
-                c.ok && fallback_allowed(&c.node_id)
-                    && google_purity_tier(snaps.get(&c.node_id)) == target_tier
-            }) {
-                return Some(best.node_id.clone());
+            for want_udp_only in [false, true] {
+                if let Some(best) = report.gate_rejected.iter().find(|c| {
+                    c.ok && fallback_allowed(&c.node_id)
+                        && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                        && is_udp_only(&c.node_id) == want_udp_only
+                }) {
+                    return Some(best.node_id.clone());
+                }
             }
         }
         let allowed_rejected: Vec<_> = report
@@ -366,12 +611,15 @@ pub fn pick_best_group_candidate_with_runtime(
             .filter(|c| fallback_allowed(&c.node_id))
             .collect();
         for target_tier in [0u8, 1u8, 2u8] {
-            if let Some(best) = allowed_rejected.iter().find(|c| {
-                snaps.contains_key(&c.node_id)
-                    && c.score.is_finite()
-                    && google_purity_tier(snaps.get(&c.node_id)) == target_tier
-            }) {
-                return Some(best.node_id.clone());
+            for want_udp_only in [false, true] {
+                if let Some(best) = allowed_rejected.iter().find(|c| {
+                    snaps.contains_key(&c.node_id)
+                        && c.score.is_finite()
+                        && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                        && is_udp_only(&c.node_id) == want_udp_only
+                }) {
+                    return Some(best.node_id.clone());
+                }
             }
         }
         if let (Some(first), Some(last)) = (allowed_rejected.first(), allowed_rejected.last()) {
@@ -379,11 +627,14 @@ pub fn pick_best_group_candidate_with_runtime(
                 && (!last.score.is_finite() || (first.score - last.score).abs() > 1e-9)
             {
                 for target_tier in [0u8, 1u8, 2u8] {
-                    if let Some(best) = allowed_rejected.iter().find(|c| {
-                        c.score.is_finite()
-                            && google_purity_tier(snaps.get(&c.node_id)) == target_tier
-                    }) {
-                        return Some(best.node_id.clone());
+                    for want_udp_only in [false, true] {
+                        if let Some(best) = allowed_rejected.iter().find(|c| {
+                            c.score.is_finite()
+                                && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                                && is_udp_only(&c.node_id) == want_udp_only
+                        }) {
+                            return Some(best.node_id.clone());
+                        }
                     }
                 }
             }
@@ -417,15 +668,19 @@ pub fn pick_best_group_candidate_with_runtime(
         .map(|idx| (idx + 1) % enabled_members.len())
         .unwrap_or(0);
     for target_tier in [0u8, 1u8, 2u8] {
-        for offset in 0..enabled_members.len() {
-            let id = enabled_members[(start_idx + offset) % enabled_members.len()];
-            if !fallback_allowed(id) {
-                continue;
+        for want_udp_only in [false, true] {
+            for offset in 0..enabled_members.len() {
+                let id = enabled_members[(start_idx + offset) % enabled_members.len()];
+                if !fallback_allowed(id) {
+                    continue;
+                }
+                if google_purity_tier(snaps.get(id)) != target_tier
+                    || is_udp_only(id) != want_udp_only
+                {
+                    continue;
+                }
+                return Some(id.to_string());
             }
-            if google_purity_tier(snaps.get(id)) != target_tier {
-                continue;
-            }
-            return Some(id.to_string());
         }
     }
     None
@@ -482,6 +737,11 @@ fn collect_ranked_group_candidates(
         return Vec::new();
     }
     let active_trimmed = active_node_id.map(str::trim).filter(|s| !s.is_empty());
+    let node_udp_only: HashMap<&str, bool> = nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.is_udp_only_transport()))
+        .collect();
+    let is_udp_only = |id: &str| node_udp_only.get(id).copied().unwrap_or(false);
     let allowed = |id: &str| {
         active_trimmed != Some(id)
             && !cooldown_node_ids.contains(id)
@@ -511,32 +771,25 @@ fn collect_ranked_group_candidates(
 
     if let Ok(report) = evaluate_group_candidates_with_runtime(group, nodes, snaps, health_pool, now)
     {
-        // Outer-layer purity stratification (`Tier 0 > Tier 1 > Tier 2`) across reachable
-        // gate-passing candidates (`healthy_candidates` -> `gate_passed` with `c.ok`).
+        // Outer-layer purity stratification (`Tier 0 > Tier 1 > Tier 2`) with non-UDP-only
+        // transport priority (`false > true`) across reachable gate-passing candidates
+        // (`healthy_candidates` -> `gate_passed` with `c.ok`).
         for target_tier in [0u8, 1u8, 2u8] {
-            for c in report.healthy_candidates.iter().filter(|c| c.ok) {
-                if google_purity_tier(snaps.get(&c.node_id)) != target_tier {
-                    continue;
+            for want_udp_only in [false, true] {
+                for c in report.healthy_candidates.iter().filter(|c| c.ok) {
+                    if google_purity_tier(snaps.get(&c.node_id)) != target_tier
+                        || is_udp_only(&c.node_id) != want_udp_only
+                    {
+                        continue;
+                    }
+                    if push_candidate(&c.node_id, true) {
+                        return out;
+                    }
                 }
-                if push_candidate(&c.node_id, true) {
-                    return out;
-                }
-            }
-            for c in report.gate_passed.iter().filter(|c| c.ok) {
-                if google_purity_tier(snaps.get(&c.node_id)) != target_tier {
-                    continue;
-                }
-                if push_candidate(&c.node_id, true) {
-                    return out;
-                }
-            }
-        }
-        // Remaining gate-passing candidates when static hard gates are configured
-        // or a runtime health pool is active (preserving shortest-cooldown fallback order).
-        if !group.hard_gates.is_empty() || health_pool.is_some() {
-            for target_tier in [0u8, 1u8, 2u8] {
-                for c in &report.gate_passed {
-                    if google_purity_tier(snaps.get(&c.node_id)) != target_tier {
+                for c in report.gate_passed.iter().filter(|c| c.ok) {
+                    if google_purity_tier(snaps.get(&c.node_id)) != target_tier
+                        || is_udp_only(&c.node_id) != want_udp_only
+                    {
                         continue;
                     }
                     if push_candidate(&c.node_id, true) {
@@ -545,46 +798,15 @@ fn collect_ranked_group_candidates(
                 }
             }
         }
-        // Gate-rejected candidates preserving ok -> probed finite score -> distinct score order,
-        // strictly stratified by `Tier 0 > Tier 1 > Tier 2` while excluding explicit gate violations.
-        for target_tier in [0u8, 1u8, 2u8] {
-            for c in report.gate_rejected.iter().filter(|c| c.ok) {
-                if google_purity_tier(snaps.get(&c.node_id)) != target_tier {
-                    continue;
-                }
-                if push_candidate(&c.node_id, true) {
-                    return out;
-                }
-            }
-        }
-        let allowed_rejected: Vec<_> = report
-            .gate_rejected
-            .iter()
-            .filter(|c| fallback_allowed(&c.node_id))
-            .collect();
-        for target_tier in [0u8, 1u8, 2u8] {
-            for c in allowed_rejected
-                .iter()
-                .filter(|c| snaps.contains_key(&c.node_id) && c.score.is_finite())
-            {
-                if google_purity_tier(snaps.get(&c.node_id)) != target_tier {
-                    continue;
-                }
-                if push_candidate(&c.node_id, true) {
-                    return out;
-                }
-            }
-        }
-        if let (Some(first), Some(last)) = (allowed_rejected.first(), allowed_rejected.last()) {
-            if first.score.is_finite()
-                && (!last.score.is_finite() || (first.score - last.score).abs() > 1e-9)
-            {
-                for target_tier in [0u8, 1u8, 2u8] {
-                    for c in &allowed_rejected {
-                        if !c.score.is_finite() {
-                            continue;
-                        }
-                        if google_purity_tier(snaps.get(&c.node_id)) != target_tier {
+        // Remaining gate-passing candidates when static hard gates are configured
+        // or a runtime health pool is active (preserving shortest-cooldown fallback order).
+        if !group.hard_gates.is_empty() || health_pool.is_some() {
+            for target_tier in [0u8, 1u8, 2u8] {
+                for want_udp_only in [false, true] {
+                    for c in &report.gate_passed {
+                        if google_purity_tier(snaps.get(&c.node_id)) != target_tier
+                            || is_udp_only(&c.node_id) != want_udp_only
+                        {
                             continue;
                         }
                         if push_candidate(&c.node_id, true) {
@@ -594,10 +816,72 @@ fn collect_ranked_group_candidates(
                 }
             }
         }
+        // Gate-rejected candidates preserving ok -> probed finite score -> distinct score order,
+        // strictly stratified by `Tier 0 > Tier 1 > Tier 2` and non-UDP-only first while excluding
+        // explicit gate violations.
+        for target_tier in [0u8, 1u8, 2u8] {
+            for want_udp_only in [false, true] {
+                for c in report.gate_rejected.iter().filter(|c| c.ok) {
+                    if google_purity_tier(snaps.get(&c.node_id)) != target_tier
+                        || is_udp_only(&c.node_id) != want_udp_only
+                    {
+                        continue;
+                    }
+                    if push_candidate(&c.node_id, true) {
+                        return out;
+                    }
+                }
+            }
+        }
+        let allowed_rejected: Vec<_> = report
+            .gate_rejected
+            .iter()
+            .filter(|c| fallback_allowed(&c.node_id))
+            .collect();
+        for target_tier in [0u8, 1u8, 2u8] {
+            for want_udp_only in [false, true] {
+                for c in allowed_rejected
+                    .iter()
+                    .filter(|c| snaps.contains_key(&c.node_id) && c.score.is_finite())
+                {
+                    if google_purity_tier(snaps.get(&c.node_id)) != target_tier
+                        || is_udp_only(&c.node_id) != want_udp_only
+                    {
+                        continue;
+                    }
+                    if push_candidate(&c.node_id, true) {
+                        return out;
+                    }
+                }
+            }
+        }
+        if let (Some(first), Some(last)) = (allowed_rejected.first(), allowed_rejected.last()) {
+            if first.score.is_finite()
+                && (!last.score.is_finite() || (first.score - last.score).abs() > 1e-9)
+            {
+                for target_tier in [0u8, 1u8, 2u8] {
+                    for want_udp_only in [false, true] {
+                        for c in &allowed_rejected {
+                            if !c.score.is_finite() {
+                                continue;
+                            }
+                            if google_purity_tier(snaps.get(&c.node_id)) != target_tier
+                                || is_udp_only(&c.node_id) != want_udp_only
+                            {
+                                continue;
+                            }
+                            if push_candidate(&c.node_id, true) {
+                                return out;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Fallback to enabled member order starting right after `active_node_id`, respecting explicit
-    // Google/Gemini gate restrictions and stratifying by `Tier 0 > Tier 1 > Tier 2`.
+    // Google/Gemini gate restrictions and stratifying by `Tier 0 > Tier 1 > Tier 2` + non-UDP-only first.
     let mut enabled_members: Vec<&str> = Vec::new();
     let mut member_seen: HashSet<&str> = HashSet::new();
     if !group.member_node_ids.is_empty() {
@@ -625,13 +909,17 @@ fn collect_ranked_group_candidates(
         .map(|idx| (idx + 1) % enabled_members.len())
         .unwrap_or(0);
     for target_tier in [0u8, 1u8, 2u8] {
-        for offset in 0..enabled_members.len() {
-            let id = enabled_members[(start_idx + offset) % enabled_members.len()];
-            if google_purity_tier(snaps.get(id)) != target_tier {
-                continue;
-            }
-            if push_candidate(id, true) {
-                return out;
+        for want_udp_only in [false, true] {
+            for offset in 0..enabled_members.len() {
+                let id = enabled_members[(start_idx + offset) % enabled_members.len()];
+                if google_purity_tier(snaps.get(id)) != target_tier
+                    || is_udp_only(id) != want_udp_only
+                {
+                    continue;
+                }
+                if push_candidate(id, true) {
+                    return out;
+                }
             }
         }
     }
@@ -855,34 +1143,53 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
         return None;
     };
 
+    let node_udp_only: HashMap<&str, bool> = nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.is_udp_only_transport()))
+        .collect();
+    let is_udp_only = |id: &str| node_udp_only.get(id).copied().unwrap_or(false);
+
     let best = [0u8, 1u8, 2u8]
         .into_iter()
         .find_map(|target_tier| {
-            report
-                .healthy_candidates
-                .iter()
-                .find(|c| {
-                    c.ok && is_valid_group_member(group, &c.node_id, nodes)
-                        && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
-                        && google_purity_tier(snaps.get(&c.node_id)) == target_tier
-                })
-                .or_else(|| {
-                    report.gate_passed.iter().find(|c| {
+            [false, true].into_iter().find_map(|want_udp_only| {
+                report
+                    .healthy_candidates
+                    .iter()
+                    .find(|c| {
                         c.ok && is_valid_group_member(group, &c.node_id, nodes)
                             && !is_explicitly_google_or_gemini_restricted(
                                 group,
                                 snaps.get(&c.node_id),
                             )
                             && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                            && is_udp_only(&c.node_id) == want_udp_only
                     })
-                })
+                    .or_else(|| {
+                        report.gate_passed.iter().find(|c| {
+                            c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                                && !is_explicitly_google_or_gemini_restricted(
+                                    group,
+                                    snaps.get(&c.node_id),
+                                )
+                                && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                                && is_udp_only(&c.node_id) == want_udp_only
+                        })
+                    })
+            })
         })
         .or_else(|| {
             [0u8, 1u8, 2u8].into_iter().find_map(|target_tier| {
-                report.gate_rejected.iter().find(|c| {
-                    c.ok && is_valid_group_member(group, &c.node_id, nodes)
-                        && !is_explicitly_google_or_gemini_restricted(group, snaps.get(&c.node_id))
-                        && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                [false, true].into_iter().find_map(|want_udp_only| {
+                    report.gate_rejected.iter().find(|c| {
+                        c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                            && !is_explicitly_google_or_gemini_restricted(
+                                group,
+                                snaps.get(&c.node_id),
+                            )
+                            && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                            && is_udp_only(&c.node_id) == want_udp_only
+                    })
                 })
             })
         })?;
@@ -891,12 +1198,17 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
         return None;
     }
 
+    let cur_node = nodes.iter().find(|n| n.id == cur_id);
     let cur_snap = snaps.get(cur_id);
-    let cur_runtime_healthy = health_pool
-        .and_then(|p| p.get(cur_id))
-        .is_some_and(|h| {
-            h.last_health == Some(RuntimeDualHealth::FullHealthy) && !h.is_in_cooldown(now)
-        });
+    let cur_runtime_health = health_pool.and_then(|p| p.get(cur_id));
+    let cur_runtime_healthy = cur_runtime_health.is_some_and(|h| {
+        h.last_health == Some(RuntimeDualHealth::FullHealthy) && !h.is_in_cooldown(now)
+    });
+    let cur_runtime_failed = cur_runtime_health.is_some_and(|h| {
+        h.is_in_cooldown(now)
+            || h.backoff_stage > 0
+            || h.last_health == Some(RuntimeDualHealth::Failed)
+    });
     let assessment = report.active_assessment.as_ref();
     let cur_tier = google_purity_tier(cur_snap);
     let best_tier = google_purity_tier(snaps.get(&best.node_id));
@@ -906,25 +1218,43 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
     // it to a Tier 1 (intermittent dirty history) or Tier 2 node merely due to triggered rules
     // (such as stale upload throughput) or non-purity hard-gate/score gaps.
     let block_tier0_downgrade = cur_tier == 0 && !cur_is_explicitly_restricted && best_tier > 0;
+    let cur_is_disconnected = cur_runtime_failed
+        || cur_snap.is_some_and(|s| !s.ok)
+        || (cur_snap.is_none() && assessment.is_some_and(|a| a.is_disconnected));
+
+    // When the current active node has a reachable snapshot (`cur_snap.ok`), never hijack it on
+    // core-start/reconcile merely because throughput is missing (`up_mbps == None` / `0.0`) or
+    // optional probes (`keepalive_60s_ok`, `ip_clean`, etc.) are unmeasured (`None`). Only switch
+    // when the node is truly disconnected, explicitly restricted, or violates a gate/trigger rule
+    // backed by real measured metrics (e.g., positive measured `up_mbps < threshold`).
+    let has_measured_gate_failure = match (cur_node, cur_snap, assessment) {
+        (Some(node), Some(snap), Some(a)) if !a.passed_hard_gates => {
+            cur_is_explicitly_restricted
+                || active_has_measured_hard_gate_failure(group, node, snap, &a.failed_hard_gates)
+        }
+        (_, _, Some(a)) => !a.passed_hard_gates,
+        _ => false,
+    };
+    let has_measured_rule_trigger = match (cur_node, cur_snap, assessment) {
+        (Some(node), Some(snap), Some(a)) if a.any_rule_triggered => {
+            active_has_measured_trigger_rule_hit(group, node, snap, &a.triggered_rules)
+        }
+        (_, _, Some(a)) => a.any_rule_triggered,
+        _ => false,
+    };
 
     let reason = if cur_snap.is_none() && !cur_runtime_healthy {
         "当前节点尚未测速，已自动选用组内最优合格节点"
-    } else if assessment.map_or(cur_snap.is_some_and(|s| !s.ok), |a| a.is_disconnected) {
+    } else if cur_is_disconnected {
         "当前节点测速未通过，已自动切换至组内最优健康节点"
-    } else if best.passed_hard_gates
-        && assessment.is_some_and(|a| !a.passed_hard_gates)
-        && !block_tier0_downgrade
-    {
+    } else if best.passed_hard_gates && has_measured_gate_failure && !block_tier0_downgrade {
         "当前节点未满足本组硬性门禁条件，已自动切换至达标最优节点"
-    } else if best.meets_thresholds
-        && assessment.is_some_and(|a| a.any_rule_triggered)
-        && !block_tier0_downgrade
-    {
+    } else if best.meets_thresholds && has_measured_rule_trigger && !block_tier0_downgrade {
         "当前节点已触发本组自动切换条件，已切换至达标最优节点"
     } else {
-        // Current active node is in-group, probed, healthy, passes all hard gates (or is a clean
-        // Tier 0 node protected from downgrading onto Tier 1/2), and triggers no permissible
-        // switch rules: preserve sticky selection to avoid IP drift.
+        // Current active node is in-group, probed, healthy, passes all measured hard gates (or is
+        // a clean Tier 0 node protected from downgrading onto Tier 1/2), and triggers no
+        // measured switch rules: preserve sticky selection to avoid IP drift.
         return None;
     };
 
@@ -1254,6 +1584,254 @@ mod tests {
         );
         assert_eq!(count_enabled_group_members(&dynamic_filtered, &nodes), 2);
         assert!(pick_best_group_candidate(&dynamic_filtered, &nodes, &snaps, None).is_some());
+    }
+
+    #[test]
+    fn reconcile_preserves_healthy_tier0_node_with_missing_bandwidth_or_unmeasured_gates() {
+        // Reproduces real-device incident:
+        // User selected healthy Tier-0 `家宽5` whose upload throughput was cleared (`up_mbps: None`,
+        // `per_probe_ok["builtin_upload"] = false`) and `keepalive_60s_ok: None`, while peer
+        // `台湾 04 [Home]` is also Tier-0 with measured speed `up_mbps = Some(28.0)`.
+        // Starting the core / reconciling MUST NOT hijack `家宽5` onto `台湾 04 [Home]`.
+        let mut home5 = mk_node("home-5", "家宽5");
+        home5.protocol = "vless".into();
+        let mut tw04 = mk_node("tw-04", "台湾 04 [Home]");
+        tw04.protocol = "vless".into();
+        let nodes = vec![home5, tw04];
+
+        let mut snap_home5 = ProbeSnapshot {
+            node_id: "home-5".into(),
+            tested_at: "2026-12-06T11:20:00Z".into(),
+            ok: true,
+            latency_ms: Some(46.0),
+            up_mbps: None,
+            down_mbps: None,
+            google_clean: Some(true),
+            keepalive_60s_ok: None,
+            recent_google_dirty_count: 0,
+            ..Default::default()
+        };
+        snap_home5.unlocked_sites.insert("gemini".into(), true);
+        snap_home5
+            .per_probe_ok
+            .insert("builtin_latency".into(), true);
+        snap_home5
+            .per_probe_ok
+            .insert("builtin_upload".into(), false);
+
+        let mut snap_tw04 = ProbeSnapshot {
+            node_id: "tw-04".into(),
+            tested_at: "2026-12-06T11:10:00Z".into(),
+            ok: true,
+            latency_ms: Some(52.0),
+            up_mbps: Some(28.0),
+            down_mbps: Some(150.0),
+            google_clean: Some(true),
+            keepalive_60s_ok: Some(true),
+            recent_google_dirty_count: 0,
+            ..Default::default()
+        };
+        snap_tw04.unlocked_sites.insert("gemini".into(), true);
+        snap_tw04
+            .per_probe_ok
+            .insert("builtin_latency".into(), true);
+        snap_tw04.per_probe_ok.insert("builtin_upload".into(), true);
+
+        let mut snaps = HashMap::new();
+        snaps.insert("home-5".into(), snap_home5.clone());
+        snaps.insert("tw-04".into(), snap_tw04.clone());
+
+        let base_group = MultiGroup {
+            id: "g-ai".into(),
+            name: "AI 主力组".into(),
+            mode: MultiGroupMode::StickyBest,
+            primary_probe_id: Some("builtin_upload".into()),
+            hard_gates: vec![
+                "google_clean == 1".into(),
+                "site_unlocked(\"gemini\") == 1".into(),
+                "keepalive_ok == 1".into(),
+                "up_mbps >= 2.0".into(),
+            ],
+            trigger_rules: vec![
+                TriggerRule {
+                    expr: "probe_up(\"builtin_upload\") < 2.0".into(),
+                    consecutive_failures: 2,
+                    bypass_cooldown_on_disconnect: true,
+                },
+                TriggerRule {
+                    expr: "up_mbps < 2.0".into(),
+                    consecutive_failures: 2,
+                    bypass_cooldown_on_disconnect: true,
+                },
+            ],
+            member_node_ids: vec!["home-5".into(), "tw-04".into()],
+            active_node_id: Some("home-5".into()),
+            ..Default::default()
+        };
+
+        // 1. Healthy Tier-0 `家宽5` with `up_mbps == None` & `keepalive_60s_ok == None` must stay active.
+        let mut g_missing_bw = base_group.clone();
+        let dec = reconcile_group_best_node_in_memory(&mut g_missing_bw, &nodes, &snaps);
+        assert!(
+            dec.is_none(),
+            "reconcile must NOT hijack healthy Tier-0 node with missing bandwidth, got {dec:?}"
+        );
+        assert_eq!(g_missing_bw.active_node_id.as_deref(), Some("home-5"));
+
+        // 2. Real positive measured low upload (`up_mbps = Some(0.9) < 2.0`) DOES trigger switch to healthy Tier-0 peer.
+        let mut snaps_measured_slow = snaps.clone();
+        let s_slow = snaps_measured_slow.get_mut("home-5").unwrap();
+        s_slow.up_mbps = Some(0.9);
+        s_slow
+            .per_probe_up_mbps
+            .insert("builtin_upload".into(), 0.9);
+        let mut g_measured_slow = base_group.clone();
+        let dec_slow =
+            reconcile_group_best_node_in_memory(&mut g_measured_slow, &nodes, &snaps_measured_slow)
+                .expect("positive measured slow throughput must still trigger switch");
+        assert_eq!(dec_slow.to_node_id, "tw-04");
+        assert_eq!(g_measured_slow.active_node_id.as_deref(), Some("tw-04"));
+
+        // 3. Explicit Google/AI restriction MUST still switch even when `up_mbps == None`.
+        let mut snaps_restricted = snaps.clone();
+        snaps_restricted
+            .get_mut("home-5")
+            .unwrap()
+            .google_clean = Some(false);
+        let mut g_restricted = base_group.clone();
+        let dec_restricted =
+            reconcile_group_best_node_in_memory(&mut g_restricted, &nodes, &snaps_restricted)
+                .expect("explicit Google restriction must still switch");
+        assert_eq!(dec_restricted.to_node_id, "tw-04");
+
+        // 4. Explicit disconnect (`ok == false`) MUST still switch even when `up_mbps == None`.
+        let mut snaps_down = snaps;
+        snaps_down.get_mut("home-5").unwrap().ok = false;
+        let mut g_down = base_group;
+        let dec_down = reconcile_group_best_node_in_memory(&mut g_down, &nodes, &snaps_down)
+            .expect("disconnected active node must still fail over");
+        assert_eq!(dec_down.to_node_id, "tw-04");
+    }
+
+    #[test]
+    fn candidate_ranking_prefers_healthy_non_udp_over_udp_only_unless_non_udp_unhealthy() {
+        let mut hy2_fast = mk_node("hy2-fast", "日本 Hy2 极速");
+        hy2_fast.protocol = "hysteria2".into();
+        let mut tuic_fast = mk_node("tuic-fast", "香港 TUIC");
+        tuic_fast.protocol = "tuic".into();
+        let mut vless_ok = mk_node("vless-ok", "台湾 VLESS");
+        vless_ok.protocol = "vless".into();
+        let mut trojan_cur_down = mk_node("trojan-down", "新加坡 Trojan");
+        trojan_cur_down.protocol = "trojan".into();
+        let nodes = vec![hy2_fast, tuic_fast, vless_ok, trojan_cur_down];
+
+        let mut snaps = HashMap::new();
+        snaps.insert(
+            "hy2-fast".into(),
+            ProbeSnapshot {
+                node_id: "hy2-fast".into(),
+                ok: true,
+                latency_ms: Some(25.0),
+                up_mbps: Some(220.0),
+                down_mbps: Some(500.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "tuic-fast".into(),
+            ProbeSnapshot {
+                node_id: "tuic-fast".into(),
+                ok: true,
+                latency_ms: Some(30.0),
+                up_mbps: Some(180.0),
+                down_mbps: Some(400.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "vless-ok".into(),
+            ProbeSnapshot {
+                node_id: "vless-ok".into(),
+                ok: true,
+                latency_ms: Some(75.0),
+                up_mbps: Some(35.0),
+                down_mbps: Some(120.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "trojan-down".into(),
+            ProbeSnapshot {
+                node_id: "trojan-down".into(),
+                ok: false,
+                latency_ms: None,
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+
+        let base_group = MultiGroup {
+            id: "g-udp-pref".into(),
+            name: "提速优先组".into(),
+            mode: MultiGroupMode::StickyBest,
+            hard_gates: vec!["google_clean == 1".into()],
+            member_node_ids: vec![
+                "hy2-fast".into(),
+                "tuic-fast".into(),
+                "vless-ok".into(),
+                "trojan-down".into(),
+            ],
+            active_node_id: Some("trojan-down".into()),
+            ..Default::default()
+        };
+
+        // 1. Even though `hy2-fast` & `tuic-fast` have much higher score, healthy gate-passing
+        //    non-UDP `vless-ok` must win in pick_best, ranked backup list, and reconcile failover.
+        assert_eq!(
+            pick_best_group_candidate(&base_group, &nodes, &snaps, None).as_deref(),
+            Some("vless-ok")
+        );
+        let ranked = pick_group_candidates_with_cooldown(
+            &base_group,
+            &nodes,
+            &snaps,
+            Some("trojan-down"),
+            &HashSet::new(),
+            4,
+        );
+        assert_eq!(
+            ranked,
+            vec![
+                "vless-ok".to_string(),
+                "hy2-fast".to_string(),
+                "tuic-fast".to_string(),
+            ]
+        );
+        let mut g_reconcile = base_group.clone();
+        let dec = reconcile_group_best_node_in_memory(&mut g_reconcile, &nodes, &snaps)
+            .expect("disconnected active node must fail over to non-UDP healthy candidate first");
+        assert_eq!(dec.to_node_id, "vless-ok");
+        assert_eq!(g_reconcile.active_node_id.as_deref(), Some("vless-ok"));
+
+        // 2. Fallback: if non-UDP `vless-ok` fails hard gate or disconnects, healthy UDP-only
+        //    `hy2-fast` is cleanly selected instead of an unhealthy/restricted non-UDP node.
+        let mut snaps_non_udp_failed = snaps;
+        snaps_non_udp_failed
+            .get_mut("vless-ok")
+            .unwrap()
+            .google_clean = Some(false);
+        assert_eq!(
+            pick_best_group_candidate(&base_group, &nodes, &snaps_non_udp_failed, None).as_deref(),
+            Some("hy2-fast")
+        );
+        let mut g_fallback = base_group;
+        let dec_fb =
+            reconcile_group_best_node_in_memory(&mut g_fallback, &nodes, &snaps_non_udp_failed)
+                .expect("must fall back to healthy UDP-only when all non-UDP fail gates/health");
+        assert_eq!(dec_fb.to_node_id, "hy2-fast");
     }
 }
 

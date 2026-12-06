@@ -36,8 +36,10 @@ pub use isolated_runner::{
     DEFAULT_READY_TIMEOUT, ISOLATED_BIND_HOST, ISOLATED_CORE_GOGC, ISOLATED_CORE_GOMEMLIMIT,
     IsolatedProbeCore, IsolatedProxyScheme, NodeProbeBinding, PROBE_RELAY_PROXY_NAME,
     RelayDualSpeedPorts, allocate_ephemeral_ports, build_direct_no_proxy_client,
-    build_isolated_http_client, build_isolated_http_client_with_options, build_isolated_probe_yaml,
-    build_isolated_probe_yaml_with_preaccel, generate_controller_secret,
+    build_direct_throughput_client, build_isolated_http_client,
+    build_isolated_http_client_with_options, build_isolated_probe_yaml,
+    build_isolated_probe_yaml_with_preaccel, build_isolated_throughput_client,
+    generate_controller_secret,
     generate_preaccel_comparison_yaml, generate_preaccel_relay_dual_speed_yaml,
     generate_preaccel_relay_speed_yaml, isolated_proxy_url, resolve_unique_proxy_names,
 };
@@ -119,18 +121,18 @@ pub async fn run_single_probe(
     options: &FunnelOptions,
     job_guard: Option<&JobGuard>,
 ) -> CatResult<ProbeResultRecord> {
-    run_single_probe_with_client(def, node_id, proxy_port, options, job_guard, None, None).await
+    run_single_probe_with_context(def, node_id, proxy_port, options, job_guard, None).await
 }
 
-/// Internal probe runner allowing L2 throughput probes (`Upload`/`Download`) to share a warmed
-/// Keep-Alive `reqwest::Client` and L1 semantic AI probes to share one per-node `L1SharedProbeContext`.
-async fn run_single_probe_with_client(
+/// Internal probe runner allowing L1 semantic AI probes to share one per-node
+/// `L1SharedProbeContext`, while L2 `Upload`/`Download` probes each construct an isolated
+/// HTTP/1.1 zero-decompression zero-pool throughput client.
+async fn run_single_probe_with_context(
     def: &ProbeDefinition,
     node_id: &str,
     proxy_port: u16,
     options: &FunnelOptions,
     job_guard: Option<&JobGuard>,
-    shared_client: Option<&reqwest::Client>,
     shared_l1: Option<&L1SharedProbeContext>,
 ) -> CatResult<ProbeResultRecord> {
     validate_definition(def)?;
@@ -210,20 +212,12 @@ async fn run_single_probe_with_client(
             Ok(run_unlock_regex_probe_with_context(&client, node_id, def, shared_l1).await)
         }
         ProbeKind::Upload => {
-            if let Some(client) = shared_client {
-                Ok(run_upload_probe_with_config(client, node_id, def, &options.throughput).await)
-            } else {
-                let client = build_client_for_mode(proxy_port, timeout, options, true, None)?;
-                Ok(run_upload_probe_with_config(&client, node_id, def, &options.throughput).await)
-            }
+            let client = build_throughput_client_for_mode(proxy_port, timeout, options)?;
+            Ok(run_upload_probe_with_config(&client, node_id, def, &options.throughput).await)
         }
         ProbeKind::Download => {
-            if let Some(client) = shared_client {
-                Ok(run_download_probe_with_config(client, node_id, def, &options.throughput).await)
-            } else {
-                let client = build_client_for_mode(proxy_port, timeout, options, true, None)?;
-                Ok(run_download_probe_with_config(&client, node_id, def, &options.throughput).await)
-            }
+            let client = build_throughput_client_for_mode(proxy_port, timeout, options)?;
+            Ok(run_download_probe_with_config(&client, node_id, def, &options.throughput).await)
         }
         ProbeKind::Keepalive => {
             let max_interval = options
@@ -281,8 +275,10 @@ pub(crate) fn build_l2_warmup_request(target_url: &str) -> Option<(reqwest::Meth
     }
 }
 
-/// Best-effort 3-second Keep-Alive connection warmup for L2 throughput probes using the same
-/// shared `reqwest::Client`. Never blocks or aborts subsequent probes on failure/timeout.
+/// Best-effort 3-second Keep-Alive connection warmup helper kept for compatibility.
+/// L2 throughput probes now use dedicated HTTP/1.1 zero-pool clients so download anomalies
+/// can never poison subsequent upload sockets.
+#[allow(dead_code)]
 async fn warm_l2_throughput_client(client: &reqwest::Client, l2_defs: &[&ProbeDefinition]) {
     let mut warmed_origins: HashSet<String> = HashSet::new();
     for def in l2_defs {
@@ -345,8 +341,7 @@ pub async fn run_funnel_for_node(
     let mut l0_any_ok = false;
     for def in &l0_defs {
         let rec =
-            execute_or_capture_error(def, node_id, proxy_port, options, job_guard, None, None)
-                .await?;
+            execute_or_capture_error(def, node_id, proxy_port, options, job_guard, None).await?;
         if rec.ok {
             l0_any_ok = true;
         }
@@ -411,8 +406,7 @@ pub async fn run_funnel_for_node(
     // ground truth (`google_clean`, `yt_gl`, `cf_loc`) regardless of registry ordering.
     for def in l1_defs.iter().filter(|d| d.kind == ProbeKind::GoogleCn) {
         let rec =
-            execute_or_capture_error(def, node_id, proxy_port, options, job_guard, None, None)
-                .await?;
+            execute_or_capture_error(def, node_id, proxy_port, options, job_guard, None).await?;
         if rec.google_clean == Some(false) {
             google_dirty = true;
         }
@@ -435,7 +429,6 @@ pub async fn run_funnel_for_node(
             proxy_port,
             options,
             job_guard,
-            None,
             Some(&shared_l1),
         )
         .await?;
@@ -472,48 +465,15 @@ pub async fn run_funnel_for_node(
     }
 
     // -------------------------------------------------------------------------
-    // Tier L2: Upload/Download throughput (512 KiB fast fuse + shared Keep-Alive client),
-    // Keep-Alive, ExternalCmd
+    // Tier L2: Upload/Download throughput (512 KiB fast fuse + independent HTTP/1.1
+    // zero-decompression zero-pool client per probe), Keep-Alive, ExternalCmd
     // -------------------------------------------------------------------------
     reached_tier = FunnelTier::L2ThroughputAndKeepalive;
     let l2_defs = registry.select_funnel_tier(FunnelTier::L2ThroughputAndKeepalive);
-    let max_tp_timeout_ms = l2_defs
-        .iter()
-        .filter(|d| matches!(d.kind, ProbeKind::Upload | ProbeKind::Download))
-        .map(|d| d.timeout_ms.max(MIN_TIMEOUT_MS))
-        .max();
-    let shared_l2_client = if let Some(tp_timeout_ms) = max_tp_timeout_ms {
-        let client = build_client_for_mode(
-            proxy_port,
-            Duration::from_millis(tp_timeout_ms),
-            options,
-            true,
-            Some(Duration::from_secs(30)),
-        )?;
-        if !options.bypass_proxy_for_loopback_test {
-            warm_l2_throughput_client(&client, &l2_defs).await;
-        }
-        Some(client)
-    } else {
-        None
-    };
 
     for def in &l2_defs {
-        let tp_client = if matches!(def.kind, ProbeKind::Upload | ProbeKind::Download) {
-            shared_l2_client.as_ref()
-        } else {
-            None
-        };
-        let rec = execute_or_capture_error(
-            def,
-            node_id,
-            proxy_port,
-            options,
-            job_guard,
-            tp_client,
-            None,
-        )
-        .await?;
+        let rec =
+            execute_or_capture_error(def, node_id, proxy_port, options, job_guard, None).await?;
         records.push(rec);
     }
 
@@ -535,19 +495,10 @@ async fn execute_or_capture_error(
     proxy_port: u16,
     options: &FunnelOptions,
     job_guard: Option<&JobGuard>,
-    shared_client: Option<&reqwest::Client>,
     shared_l1: Option<&L1SharedProbeContext>,
 ) -> CatResult<ProbeResultRecord> {
-    match run_single_probe_with_client(
-        def,
-        node_id,
-        proxy_port,
-        options,
-        job_guard,
-        shared_client,
-        shared_l1,
-    )
-    .await
+    match run_single_probe_with_context(def, node_id, proxy_port, options, job_guard, shared_l1)
+        .await
     {
         Ok(rec) => Ok(rec),
         Err(CatError::Security(msg)) => Err(CatError::Security(msg)),
@@ -559,6 +510,18 @@ async fn execute_or_capture_error(
             detail: Some(err.to_string()),
             ..Default::default()
         }),
+    }
+}
+
+fn build_throughput_client_for_mode(
+    proxy_port: u16,
+    connect_timeout: Duration,
+    options: &FunnelOptions,
+) -> CatResult<reqwest::Client> {
+    if options.bypass_proxy_for_loopback_test {
+        build_direct_throughput_client(connect_timeout)
+    } else {
+        build_isolated_throughput_client(proxy_port, connect_timeout, options.proxy_scheme)
     }
 }
 
@@ -1516,10 +1479,69 @@ mod tests {
             report.snapshot.latency_ms.is_none(),
             "L2 throughput probes must NOT populate top-level latency_ms"
         );
-        assert_eq!(
-            counters.accepted_conns.load(Ordering::SeqCst) - conns_before,
-            1,
-            "L2 upload and download must reuse a single shared Keep-Alive connection"
+        assert!(
+            counters.accepted_conns.load(Ordering::SeqCst) - conns_before >= 2,
+            "L2 upload and download must use independent fresh HTTP/1.1 zero-pool connections"
         );
+    }
+
+    #[tokio::test]
+    async fn l2_download_failure_never_poisons_subsequent_upload_probe() {
+        let (port, counters) = spawn_local_probe_mock_server().await;
+        let mut reg = ProbeRegistry::new();
+        // Download hits `/dead` (503 + Connection: close) before Upload hits `/__up`.
+        // Because each throughput probe builds its own HTTP/1.1 zero-pool client, the failed
+        // download can NEVER poison or abort the subsequent upload request.
+        reg.register(ProbeDefinition {
+            id: "l2_down_fail".to_string(),
+            name: "Broken Download".to_string(),
+            kind: ProbeKind::Download,
+            target_url: format!("http://127.0.0.1:{port}/dead"),
+            method: "GET".to_string(),
+            expected_status: Some(200),
+            payload_bytes: Some(512 * 1024),
+            timeout_ms: 4000,
+            ..Default::default()
+        })
+        .unwrap();
+        reg.register(ProbeDefinition {
+            id: "l2_up_after_fail".to_string(),
+            name: "Upload After Broken Download".to_string(),
+            kind: ProbeKind::Upload,
+            target_url: format!("http://127.0.0.1:{port}/__up"),
+            method: "POST".to_string(),
+            expected_status: Some(200),
+            payload_bytes: Some(512 * 1024),
+            timeout_ms: 4000,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let opts = FunnelOptions {
+            max_tier: FunnelTier::L2ThroughputAndKeepalive,
+            bypass_proxy_for_loopback_test: true,
+            ..Default::default()
+        };
+
+        let conns_before = counters.accepted_conns.load(Ordering::SeqCst);
+        let report = run_funnel_for_node(&reg, "node-isolated-l2", 0, &opts, None, None)
+            .await
+            .expect("isolated L2 funnel run");
+        assert_eq!(report.records.len(), 2);
+        let down_rec = report
+            .records
+            .iter()
+            .find(|r| r.probe_id == "l2_down_fail")
+            .expect("download record");
+        let up_rec = report
+            .records
+            .iter()
+            .find(|r| r.probe_id == "l2_up_after_fail")
+            .expect("upload record");
+        assert!(!down_rec.ok);
+        assert!(up_rec.ok, "upload must succeed cleanly on isolated HTTP/1.1 client: {:?}", up_rec.detail);
+        assert!(up_rec.up_mbps.unwrap_or(0.0) > 0.2);
+        assert!(report.snapshot.up_mbps.unwrap_or(0.0) > 0.2);
+        assert!(counters.accepted_conns.load(Ordering::SeqCst) - conns_before >= 2);
     }
 }

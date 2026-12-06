@@ -19,6 +19,7 @@ use super::policy::{
     resolve_node_compiled_proxy, resolve_watchdog_switch_close_policy,
     should_suppress_watchdog_for_high_throughput,
 };
+use super::preaccel_guard::{PreAccelGuardState, maybe_run_preaccel_guard_tick};
 use super::probes::{
     maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput,
     probe_compiled_proxy_dual_health_with_retry, probe_node_batch_bounded,
@@ -52,6 +53,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
         let mut last_checked_node: HashMap<String, String> = HashMap::new();
         let mut storm_strikes: HashMap<(String, String), VecDeque<Instant>> = HashMap::new();
         let mut last_ht_recovery_refresh_at: HashMap<String, Instant> = HashMap::new();
+        let mut preaccel_guard_state = PreAccelGuardState::default();
 
         loop {
             let wake_notify = app_h
@@ -90,6 +92,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 let _ = st.drain_session_storm_alerts();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
+                preaccel_guard_state.reset();
                 continue;
             }
 
@@ -97,6 +100,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 let _ = st.drain_session_storm_alerts();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
+                preaccel_guard_state.reset();
                 continue;
             }
             let rt = st.adapter.runtime_status().await;
@@ -104,6 +108,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 let _ = st.drain_session_storm_alerts();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
+                preaccel_guard_state.reset();
                 continue;
             }
 
@@ -117,6 +122,30 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
                 h => h.to_string(),
             };
+
+            // Domestic pre-acceleration runtime health guard: runs at most once every 45s (or
+            // promptly during confirmed session storms) when `preaccel.enabled && auto_failover`,
+            // failing over broken/high-latency/degraded relays before overseas node checks run.
+            if !(woken_by_storm && !has_pending_storms) {
+                maybe_run_preaccel_guard_tick(
+                    &app_h,
+                    &st,
+                    &cfg,
+                    &http_client,
+                    &ctrl_host,
+                    rt.controller_port,
+                    &secret,
+                    has_pending_storms,
+                    high_throughput,
+                    &mut preaccel_guard_state,
+                )
+                .await;
+                if st.shutting_down.load(Ordering::SeqCst)
+                    || st.probe_running.load(Ordering::SeqCst)
+                {
+                    continue;
+                }
+            }
 
             // Guard #1: suppress routine probing & reset failure counters whenever sustained
             // high-throughput traffic (>= 256 KiB/s within the 10s sliding window) is active and

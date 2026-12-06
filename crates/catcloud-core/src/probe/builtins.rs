@@ -6,7 +6,9 @@ use crate::probe::registry::{
 use chrono::Utc;
 use regex::Regex;
 use reqwest::Method;
-use reqwest::header::{ACCEPT_LANGUAGE, CONNECTION, CONTENT_TYPE, COOKIE, LOCATION};
+use reqwest::header::{
+    ACCEPT_ENCODING, ACCEPT_LANGUAGE, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, COOKIE, LOCATION,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -3002,6 +3004,23 @@ pub fn build_download_stage_url(base_url: &str, stage_bytes: usize) -> String {
     parsed.to_string()
 }
 
+/// Decide whether Stage 2 scaling to `target_bytes` is projected to exceed 70% of the probe
+/// `timeout` budget at the measured `stage1_mbps`. When true, low-bandwidth links adopt the real
+/// Stage 1 speed immediately (`stage1_low_bw_early_done`) instead of marching into a guaranteed
+/// Stage 2 timeout.
+fn should_early_stop_after_stage1(
+    stage1_mbps: f64,
+    target_bytes: usize,
+    timeout: Duration,
+) -> bool {
+    if !stage1_mbps.is_finite() || stage1_mbps <= 0.0 {
+        return false;
+    }
+    let estimated_stage2_secs = (target_bytes as f64 * 8.0) / (stage1_mbps * 1_000_000.0);
+    let budget_secs = timeout.as_secs_f64() * 0.70;
+    estimated_stage2_secs > budget_secs
+}
+
 /// Execute an L2 upload throughput probe with default 512 KiB fast-fuse config.
 pub async fn run_upload_probe(
     client: &reqwest::Client,
@@ -3090,6 +3109,21 @@ pub async fn run_upload_probe_with_config(
         };
     }
 
+    if should_early_stop_after_stage1(stage1_mbps, target_bytes, timeout) {
+        return ProbeResultRecord {
+            node_id: node_id.to_string(),
+            probe_id: def.id.clone(),
+            tested_at: now_rfc3339(),
+            ok: true,
+            latency_ms: Some(stage1_ms),
+            up_mbps: Some(stage1_mbps),
+            detail: Some(format!(
+                "stage1_low_bw_early_done: stage1_bytes={stage1_bytes}, target_bytes={target_bytes}, up_mbps={stage1_mbps:.2}"
+            )),
+            ..Default::default()
+        };
+    }
+
     // Stage 2: scale up to configured payload_bytes (capped at 8 MiB)
     match execute_upload_transfer(
         client,
@@ -3160,14 +3194,29 @@ async fn execute_upload_transfer(
 ) -> CatResult<(f64, f64)> {
     let payload = generate_incompressible_upload_payload(payload_bytes);
     let started = Instant::now();
-    let resp = client
-        .request(method, url)
-        .timeout(timeout)
-        .body(payload)
-        .send()
-        .await?;
-    let status = resp.status().as_u16();
-    let _ = drain_capped_body(resp, 16 * 1024).await;
+    let transfer_fut = async {
+        let resp = client
+            .request(method, url)
+            .header(ACCEPT_ENCODING, "identity")
+            .header(CONNECTION, "close")
+            .header(CACHE_CONTROL, "no-store")
+            .body(payload)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let _ = drain_capped_body(resp, 16 * 1024).await;
+        Ok::<u16, reqwest::Error>(status)
+    };
+    let status = match tokio::time::timeout(timeout, transfer_fut).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => return Err(err.into()),
+        Err(_) => {
+            return Err(CatError::Process(format!(
+                "upload timed out after {:.2}s ({payload_bytes} bytes)",
+                started.elapsed().as_secs_f64()
+            )));
+        }
+    };
     let elapsed = started.elapsed();
 
     let status_ok = match expected_status {
@@ -3183,6 +3232,14 @@ async fn execute_upload_transfer(
     let mbps = compute_mbps(payload_bytes, elapsed);
     let ms = round2(elapsed.as_secs_f64() * 1000.0);
     Ok((mbps, ms))
+}
+
+struct DownloadTransferOutcome {
+    bytes_read: usize,
+    mbps: f64,
+    elapsed_ms: f64,
+    partial_budget_ok: bool,
+    partial_reason: Option<String>,
 }
 
 /// Execute an L2 download throughput probe with default 512 KiB fast-fuse config.
@@ -3222,13 +3279,14 @@ pub async fn run_download_probe_with_config(
     let timeout = Duration::from_millis(def.timeout_ms.max(200));
 
     let stage1_url = build_download_stage_url(&def.target_url, stage1_bytes);
-    let (stage1_read, stage1_mbps, stage1_ms) = match execute_download_transfer(
+    let stage1 = match execute_download_transfer(
         client,
         method.clone(),
         &stage1_url,
         stage1_bytes,
         def.expected_status,
         timeout,
+        None,
     )
     .await
     {
@@ -3241,6 +3299,9 @@ pub async fn run_download_probe_with_config(
             );
         }
     };
+    let stage1_read = stage1.bytes_read;
+    let stage1_mbps = stage1.mbps;
+    let stage1_ms = stage1.elapsed_ms;
 
     if stage1_read == 0 || stage1_mbps < cfg.fuse_min_mbps {
         return ProbeResultRecord {
@@ -3273,8 +3334,26 @@ pub async fn run_download_probe_with_config(
         };
     }
 
-    // Stage 2: scale up to target payload_bytes (capped at 8 MiB)
+    if should_early_stop_after_stage1(stage1_mbps, target_bytes, timeout) {
+        return ProbeResultRecord {
+            node_id: node_id.to_string(),
+            probe_id: def.id.clone(),
+            tested_at: now_rfc3339(),
+            ok: true,
+            latency_ms: Some(stage1_ms),
+            down_mbps: Some(stage1_mbps),
+            detail: Some(format!(
+                "stage1_low_bw_early_done: stage1_read={stage1_read}, target_bytes={target_bytes}, down_mbps={stage1_mbps:.2}"
+            )),
+            ..Default::default()
+        };
+    }
+
+    // Stage 2: scale up to target payload_bytes (capped at 8 MiB); once >= min(fuse_bytes, target/2)
+    // real bytes have been read, any wall-clock budget exhaustion or mid-stream EOF/decode cutoff
+    // converts into an honest `partial_budget_ok` rate rather than discarding real transferred data.
     let stage2_url = build_download_stage_url(&def.target_url, target_bytes);
+    let stage2_partial_min = fuse_bytes.min(target_bytes / 2).max(1);
     match execute_download_transfer(
         client,
         method,
@@ -3282,25 +3361,39 @@ pub async fn run_download_probe_with_config(
         target_bytes,
         def.expected_status,
         timeout,
+        Some(stage2_partial_min),
     )
     .await
     {
-        Ok((stage2_read, stage2_mbps, stage2_ms)) => ProbeResultRecord {
-            node_id: node_id.to_string(),
-            probe_id: def.id.clone(),
-            tested_at: now_rfc3339(),
-            ok: stage2_read > 0,
-            latency_ms: Some(stage2_ms),
-            down_mbps: if stage2_read > 0 {
-                Some(stage2_mbps)
+        Ok(outcome) => {
+            let detail = if outcome.partial_budget_ok {
+                format!(
+                    "partial_budget_ok: stage1_mbps={stage1_mbps:.2}, stage2_read={}/{target_bytes}, down_mbps={:.2}, reason={}",
+                    outcome.bytes_read,
+                    outcome.mbps,
+                    outcome.partial_reason.as_deref().unwrap_or("budget_reached")
+                )
             } else {
-                None
-            },
-            detail: Some(format!(
-                "scaled_download_ok: stage1_mbps={stage1_mbps:.2}, stage2_read={stage2_read}, down_mbps={stage2_mbps:.2}"
-            )),
-            ..Default::default()
-        },
+                format!(
+                    "scaled_download_ok: stage1_mbps={stage1_mbps:.2}, stage2_read={}, down_mbps={:.2}",
+                    outcome.bytes_read, outcome.mbps
+                )
+            };
+            ProbeResultRecord {
+                node_id: node_id.to_string(),
+                probe_id: def.id.clone(),
+                tested_at: now_rfc3339(),
+                ok: outcome.bytes_read > 0,
+                latency_ms: Some(outcome.elapsed_ms),
+                down_mbps: if outcome.bytes_read > 0 {
+                    Some(outcome.mbps)
+                } else {
+                    None
+                },
+                detail: Some(detail),
+                ..Default::default()
+            }
+        }
         Err(err) => ProbeResultRecord {
             node_id: node_id.to_string(),
             probe_id: def.id.clone(),
@@ -3323,13 +3416,25 @@ async fn execute_download_transfer(
     max_bytes: usize,
     expected_status: Option<u16>,
     timeout: Duration,
-) -> CatResult<(usize, f64, f64)> {
+    partial_ok_min_bytes: Option<usize>,
+) -> CatResult<DownloadTransferOutcome> {
     let started = Instant::now();
-    let mut resp = client
+    let send_fut = client
         .request(method, url)
-        .timeout(timeout)
-        .send()
-        .await?;
+        .header(ACCEPT_ENCODING, "identity")
+        .header(CONNECTION, "close")
+        .header(CACHE_CONTROL, "no-store")
+        .send();
+    let mut resp = match tokio::time::timeout(timeout, send_fut).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => return Err(err.into()),
+        Err(_) => {
+            return Err(CatError::Process(format!(
+                "download header timed out after {:.2}s",
+                started.elapsed().as_secs_f64()
+            )));
+        }
+    };
     let status = resp.status().as_u16();
     let status_ok = match expected_status {
         Some(exp) => status == exp,
@@ -3341,25 +3446,62 @@ async fn execute_download_transfer(
         )));
     }
 
+    let can_accept_partial = |read_bytes: usize| -> bool {
+        partial_ok_min_bytes.is_some_and(|min_b| min_b > 0 && read_bytes >= min_b)
+    };
+
     let mut total_read = 0usize;
+    let mut partial_budget_ok = false;
+    let mut partial_reason: Option<String> = None;
+
     while total_read < max_bytes {
         let elapsed = started.elapsed();
         if elapsed >= timeout {
+            if can_accept_partial(total_read) {
+                partial_budget_ok = true;
+                partial_reason = Some(format!(
+                    "budget_exhausted({:.2}s)",
+                    elapsed.as_secs_f64()
+                ));
+                break;
+            }
             return Err(CatError::Process(format!(
                 "download timed out after {:.2}s ({total_read} bytes received)",
                 elapsed.as_secs_f64()
             )));
         }
         let remaining = timeout.saturating_sub(elapsed);
-        let chunk_res = tokio::time::timeout(remaining, resp.chunk()).await;
+        let chunk_timeout = remaining.min(Duration::from_secs(6));
+        let chunk_res = tokio::time::timeout(chunk_timeout, resp.chunk()).await;
         match chunk_res {
             Ok(Ok(Some(chunk))) => {
                 let take = chunk.len().min(max_bytes - total_read);
                 total_read += take;
             }
-            Ok(Ok(None)) => break,
-            Ok(Err(err)) => return Err(err.into()),
+            Ok(Ok(None)) => {
+                if total_read < max_bytes && can_accept_partial(total_read) {
+                    partial_budget_ok = true;
+                    partial_reason = Some(format!("early_eof({total_read}B)"));
+                }
+                break;
+            }
+            Ok(Err(err)) => {
+                if can_accept_partial(total_read) {
+                    partial_budget_ok = true;
+                    partial_reason = Some(format!("mid_stream_err({err})"));
+                    break;
+                }
+                return Err(err.into());
+            }
             Err(_) => {
+                if can_accept_partial(total_read) {
+                    partial_budget_ok = true;
+                    partial_reason = Some(format!(
+                        "chunk_stall_or_budget({:.2}s)",
+                        started.elapsed().as_secs_f64()
+                    ));
+                    break;
+                }
                 return Err(CatError::Process(format!(
                     "download stalled after {total_read} bytes"
                 )));
@@ -3369,8 +3511,14 @@ async fn execute_download_transfer(
 
     let elapsed = started.elapsed();
     let mbps = compute_mbps(total_read, elapsed);
-    let ms = round2(elapsed.as_secs_f64() * 1000.0);
-    Ok((total_read, mbps, ms))
+    let elapsed_ms = round2(elapsed.as_secs_f64() * 1000.0);
+    Ok(DownloadTransferOutcome {
+        bytes_read: total_read,
+        mbps,
+        elapsed_ms,
+        partial_budget_ok,
+        partial_reason,
+    })
 }
 
 // ============================================================================
@@ -5156,5 +5304,324 @@ mod tests {
             detail2.contains("no_google_ground_truth"),
             "incomplete 3-pass timeout must downgrade to no_google_ground_truth, got {detail2}"
         );
+    }
+
+    #[tokio::test]
+    async fn throughput_probes_send_identity_close_headers_and_early_stop_low_bw_stage1() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let down_hits = Arc::new(AtomicUsize::new(0));
+        let up_hits = Arc::new(AtomicUsize::new(0));
+        let headers_ok = Arc::new(AtomicUsize::new(0));
+
+        let c_down = Arc::clone(&down_hits);
+        let c_up = Arc::clone(&up_hits);
+        let c_hdr = Arc::clone(&headers_ok);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let c_down = Arc::clone(&c_down);
+                let c_up = Arc::clone(&c_up);
+                let c_hdr = Arc::clone(&c_hdr);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]);
+                    let lower = header_str.to_ascii_lowercase();
+                    if lower.contains("accept-encoding: identity")
+                        && lower.contains("connection: close")
+                        && lower.contains("cache-control: no-store")
+                    {
+                        c_hdr.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let first = header_str.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+                    let content_len: usize = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body_read = buf.len().saturating_sub(header_end + 4);
+                    while body_read < content_len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        body_read += n;
+                    }
+
+                    if path.starts_with("/low_bw_down") {
+                        c_down.fetch_add(1, Ordering::SeqCst);
+                        // 16 KiB over 180ms => ~0.73 Mbps (>= 0.2 Mbps fuse), so Stage 2 (512 KiB)
+                        // is projected to take ~5.6s > 1.2s * 0.70 (0.84s) -> early stop!
+                        sleep(Duration::from_millis(180)).await;
+                        let body = vec![b'L'; 16 * 1024];
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    } else if path.starts_with("/low_bw_up") {
+                        c_up.fetch_add(1, Ordering::SeqCst);
+                        sleep(Duration::from_millis(180)).await;
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let client = crate::probe::isolated_runner::build_direct_throughput_client(
+            Duration::from_secs(5),
+        )
+        .expect("direct throughput client");
+        let cfg = ThroughputProbeConfig {
+            fuse_bytes: 16 * 1024,
+            fuse_min_mbps: 0.2,
+            max_payload_bytes: 512 * 1024,
+        };
+
+        let down_def = ProbeDefinition {
+            id: "builtin_download".to_string(),
+            kind: crate::models::ProbeKind::Download,
+            target_url: format!("http://127.0.0.1:{port}/low_bw_down?bytes=524288"),
+            method: "GET".to_string(),
+            expected_status: Some(200),
+            payload_bytes: Some(512 * 1024),
+            timeout_ms: 1200,
+            ..Default::default()
+        };
+        let down_rec = run_download_probe_with_config(&client, "n-low", &down_def, &cfg).await;
+        assert!(down_rec.ok, "low-bw download should early-stop ok: {:?}", down_rec.detail);
+        assert!(down_rec.down_mbps.unwrap_or(0.0) >= 0.2);
+        assert!(
+            down_rec
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("stage1_low_bw_early_done"),
+            "detail={:?}",
+            down_rec.detail
+        );
+        assert_eq!(down_hits.load(Ordering::SeqCst), 1, "must NOT launch doomed Stage 2 download");
+
+        let up_def = ProbeDefinition {
+            id: "builtin_upload".to_string(),
+            kind: crate::models::ProbeKind::Upload,
+            target_url: format!("http://127.0.0.1:{port}/low_bw_up"),
+            method: "POST".to_string(),
+            expected_status: Some(200),
+            payload_bytes: Some(512 * 1024),
+            timeout_ms: 1200,
+            ..Default::default()
+        };
+        let up_rec = run_upload_probe_with_config(&client, "n-low", &up_def, &cfg).await;
+        assert!(up_rec.ok, "low-bw upload should early-stop ok: {:?}", up_rec.detail);
+        assert!(up_rec.up_mbps.unwrap_or(0.0) >= 0.2);
+        assert!(
+            up_rec
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("stage1_low_bw_early_done"),
+            "detail={:?}",
+            up_rec.detail
+        );
+        assert_eq!(up_hits.load(Ordering::SeqCst), 1, "must NOT launch doomed Stage 2 upload");
+        assert_eq!(
+            headers_ok.load(Ordering::SeqCst),
+            2,
+            "both download and upload must send Accept-Encoding: identity, Connection: close, Cache-Control: no-store"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_stage2_partial_budget_ok_recovers_speed_on_eof_and_budget_timeout_while_failing_small_aborts() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let eof_hits = Arc::new(AtomicUsize::new(0));
+        let stall_hits = Arc::new(AtomicUsize::new(0));
+        let tiny_fail_hits = Arc::new(AtomicUsize::new(0));
+
+        let c_eof = Arc::clone(&eof_hits);
+        let c_stall = Arc::clone(&stall_hits);
+        let c_tiny = Arc::clone(&tiny_fail_hits);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let c_eof = Arc::clone(&c_eof);
+                let c_stall = Arc::clone(&c_stall);
+                let c_tiny = Arc::clone(&c_tiny);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    if path.starts_with("/stage2_mid_eof") {
+                        let hit = c_eof.fetch_add(1, Ordering::SeqCst);
+                        if hit == 0 {
+                            // Stage 1: fast 16 KiB completes cleanly
+                            let body = vec![b'A'; 16 * 1024];
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&body).await;
+                        } else {
+                            // Stage 2: advertise 64 KiB, deliver 48 KiB (>= 16 KiB threshold), then drop TCP (unexpected EOF)
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&vec![b'B'; 48 * 1024]).await;
+                            let _ = sock.shutdown().await;
+                        }
+                    } else if path.starts_with("/stage2_budget_stall") {
+                        let hit = c_stall.fetch_add(1, Ordering::SeqCst);
+                        if hit == 0 {
+                            let body = vec![b'A'; 16 * 1024];
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&body).await;
+                        } else {
+                            // Stage 2: advertise 64 KiB, send 40 KiB, then stall past the 600ms timeout
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&vec![b'C'; 40 * 1024]).await;
+                            sleep(Duration::from_secs(3)).await;
+                        }
+                    } else if path.starts_with("/stage2_tiny_abort") {
+                        let hit = c_tiny.fetch_add(1, Ordering::SeqCst);
+                        if hit == 0 {
+                            let body = vec![b'A'; 16 * 1024];
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&body).await;
+                        } else {
+                            // Stage 2: advertise 64 KiB, send only 2 KiB (< 16 KiB threshold), then drop TCP
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&vec![b'X'; 2 * 1024]).await;
+                            let _ = sock.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = crate::probe::isolated_runner::build_direct_throughput_client(
+            Duration::from_secs(5),
+        )
+        .expect("direct throughput client");
+        let cfg = ThroughputProbeConfig {
+            fuse_bytes: 16 * 1024,
+            fuse_min_mbps: 0.05,
+            max_payload_bytes: 64 * 1024,
+        };
+
+        // 1. Mid-stream EOF after reading 48 KiB (>= 16 KiB) -> partial_budget_ok with real speed!
+        let eof_def = ProbeDefinition {
+            id: "builtin_download".to_string(),
+            kind: crate::models::ProbeKind::Download,
+            target_url: format!("http://127.0.0.1:{port}/stage2_mid_eof?bytes=65536"),
+            method: "GET".to_string(),
+            expected_status: Some(200),
+            payload_bytes: Some(64 * 1024),
+            timeout_ms: 2000,
+            ..Default::default()
+        };
+        let eof_rec = run_download_probe_with_config(&client, "n-eof", &eof_def, &cfg).await;
+        assert!(eof_rec.ok, "detail={:?}", eof_rec.detail);
+        assert!(eof_rec.down_mbps.unwrap_or(0.0) > 0.0);
+        assert!(
+            eof_rec
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("partial_budget_ok"),
+            "expected partial_budget_ok, got {:?}",
+            eof_rec.detail
+        );
+
+        // 2. Budget timeout after reading 40 KiB (>= 16 KiB) -> partial_budget_ok with real speed!
+        let stall_def = ProbeDefinition {
+            target_url: format!("http://127.0.0.1:{port}/stage2_budget_stall?bytes=65536"),
+            timeout_ms: 600,
+            ..eof_def.clone()
+        };
+        let stall_rec = run_download_probe_with_config(&client, "n-stall", &stall_def, &cfg).await;
+        assert!(stall_rec.ok, "detail={:?}", stall_rec.detail);
+        assert!(stall_rec.down_mbps.unwrap_or(0.0) > 0.0);
+        assert!(
+            stall_rec
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("partial_budget_ok"),
+            "expected partial_budget_ok, got {:?}",
+            stall_rec.detail
+        );
+
+        // 3. Negative case: Stage 2 drops after only 2 KiB (< 16 KiB threshold) -> MUST fail!
+        let tiny_def = ProbeDefinition {
+            target_url: format!("http://127.0.0.1:{port}/stage2_tiny_abort?bytes=65536"),
+            ..eof_def
+        };
+        let tiny_rec = run_download_probe_with_config(&client, "n-tiny", &tiny_def, &cfg).await;
+        assert!(!tiny_rec.ok, "tiny 2KiB abort must fail: {:?}", tiny_rec.detail);
+        assert_eq!(tiny_rec.down_mbps, None);
+        assert!(
+            tiny_rec
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("stage2_download_failed"),
+            "detail={:?}",
+            tiny_rec.detail
+        );
+
+        server.abort();
     }
 }

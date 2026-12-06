@@ -315,13 +315,28 @@ describe("latencyDisplay", () => {
     });
     assert.equal(hasValidDownMbps(customDownSucceeded), true);
 
-    // Builtin download failed + custom download also failed => false
-    const allDownFailed = makeSnap({
+    // Builtin download failed + preserved historical per_probe_down_mbps => retain valid rate (never wipe to --)
+    const preservedHistoricalDown = makeSnap({
       down_mbps: 100.0,
       per_probe_ok: { builtin_download: false, ext_speed: false },
       per_probe_down_mbps: { ext_speed: 100.0 },
     });
-    assert.equal(hasValidDownMbps(allDownFailed), false);
+    assert.equal(hasValidDownMbps(preservedHistoricalDown), true);
+
+    const preservedHistoricalBuiltinUp = makeSnap({
+      up_mbps: 12.6,
+      per_probe_ok: { builtin_upload: false },
+      per_probe_up_mbps: { builtin_upload: 12.6 },
+    });
+    assert.equal(hasValidUpMbps(preservedHistoricalBuiltinUp), true);
+
+    // Builtin download failed + no per_probe_down_mbps backing => reject unbacked remnant
+    const unbackedDownRemnant = makeSnap({
+      down_mbps: 100.0,
+      per_probe_ok: { builtin_download: false },
+      per_probe_down_mbps: {},
+    });
+    assert.equal(hasValidDownMbps(unbackedDownRemnant), false);
 
     assert.equal(hasValidUpMbps(null), false);
     assert.equal(hasValidDownMbps(makeSnap({ down_mbps: 0 })), false);

@@ -4,9 +4,11 @@ use super::helpers::{
     seed_builtin_probes_in_tx, upsert_probe_definition_with_conn,
 };
 use crate::error::{CatError, CatResult};
-use crate::models::{ProbeDefinition, ProbeKind, ProbeResultRecord, ProbeSnapshot};
+use crate::models::{
+    ProbeDefinition, ProbeKind, ProbeResultRecord, ProbeSnapshot, infer_builtin_probe_kind,
+};
 use rusqlite::{OptionalExtension, params, params_from_iter};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 impl Storage {
     // -------------------------------------------------------------------------
@@ -207,8 +209,230 @@ impl Storage {
             .collect())
     }
 
+    /// Backfill historical valid upload/download throughput for snapshots whose latest
+    /// `Upload`/`Download` probe failed (`ok == false`) with no positive rate, using a single
+    /// batched SQLite query per node chunk.
+    ///
+    /// Strictly preserves `per_probe_ok[pid] = false`, `per_probe_detail[pid]`, and
+    /// `per_probe_tested_at[pid]` so callers retain last-known valid speeds without masking the
+    /// latest failure warning.
+    fn backfill_historical_throughput_for_snapshots(
+        &self,
+        snaps: &mut [&mut ProbeSnapshot],
+        probe_kinds: &HashMap<String, ProbeKind>,
+        primary_probe_id: Option<&str>,
+    ) -> CatResult<()> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
+
+        let mut down_nodes_set: HashSet<String> = HashSet::new();
+        let mut down_probes_set: HashSet<String> = HashSet::new();
+        let mut up_nodes_set: HashSet<String> = HashSet::new();
+        let mut up_probes_set: HashSet<String> = HashSet::new();
+        let mut all_need_nodes_set: HashSet<String> = HashSet::new();
+
+        for snap in snaps.iter() {
+            for (pid, &ok) in &snap.per_probe_ok {
+                if ok {
+                    continue;
+                }
+                if is_download_probe_kind(pid, probe_kinds)
+                    && !snap.per_probe_down_mbps.contains_key(pid)
+                {
+                    down_nodes_set.insert(snap.node_id.clone());
+                    down_probes_set.insert(pid.clone());
+                    all_need_nodes_set.insert(snap.node_id.clone());
+                }
+                if is_upload_probe_kind(pid, probe_kinds)
+                    && !snap.per_probe_up_mbps.contains_key(pid)
+                {
+                    up_nodes_set.insert(snap.node_id.clone());
+                    up_probes_set.insert(pid.clone());
+                    all_need_nodes_set.insert(snap.node_id.clone());
+                }
+            }
+        }
+
+        if all_need_nodes_set.is_empty() {
+            return Ok(());
+        }
+
+        let mut all_need_nodes: Vec<String> = all_need_nodes_set.into_iter().collect();
+        all_need_nodes.sort();
+        let mut down_probe_ids: Vec<String> = down_probes_set.into_iter().collect();
+        down_probe_ids.sort();
+        let mut up_probe_ids: Vec<String> = up_probes_set.into_iter().collect();
+        up_probe_ids.sort();
+
+        let probe_param_overhead = down_probe_ids.len().saturating_add(up_probe_ids.len());
+        let chunk_size = 200usize
+            .min(900usize.saturating_sub(probe_param_overhead) / 2)
+            .max(1);
+
+        let mut hist_down: HashMap<(String, String), (f64, String)> = HashMap::new();
+        let mut hist_up: HashMap<(String, String), (f64, String)> = HashMap::new();
+
+        for node_chunk in all_need_nodes.chunks(chunk_size) {
+            let chunk_down_nodes: Vec<&str> = node_chunk
+                .iter()
+                .filter(|nid| down_nodes_set.contains(nid.as_str()))
+                .map(String::as_str)
+                .collect();
+            let chunk_up_nodes: Vec<&str> = node_chunk
+                .iter()
+                .filter(|nid| up_nodes_set.contains(nid.as_str()))
+                .map(String::as_str)
+                .collect();
+
+            let mut sql_branches: Vec<String> = Vec::with_capacity(2);
+            let mut query_params: Vec<&str> = Vec::new();
+
+            if !chunk_down_nodes.is_empty() && !down_probe_ids.is_empty() {
+                let node_ph = make_placeholders(chunk_down_nodes.len());
+                let probe_ph = make_placeholders(down_probe_ids.len());
+                sql_branches.push(format!(
+                    "
+                    SELECT 'down' AS dir, node_id, probe_id, tested_at, down_mbps AS rate
+                    FROM (
+                        SELECT node_id, probe_id, tested_at, down_mbps,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY node_id, probe_id
+                                   ORDER BY tested_at DESC, id DESC
+                               ) AS rn
+                        FROM probe_results
+                        WHERE node_id IN ({node_ph})
+                          AND probe_id IN ({probe_ph})
+                          AND ok = 1
+                          AND down_mbps IS NOT NULL
+                          AND down_mbps > 0
+                    )
+                    WHERE rn = 1
+                    "
+                ));
+                for nid in &chunk_down_nodes {
+                    query_params.push(nid);
+                }
+                for pid in &down_probe_ids {
+                    query_params.push(pid.as_str());
+                }
+            }
+
+            if !chunk_up_nodes.is_empty() && !up_probe_ids.is_empty() {
+                let node_ph = make_placeholders(chunk_up_nodes.len());
+                let probe_ph = make_placeholders(up_probe_ids.len());
+                sql_branches.push(format!(
+                    "
+                    SELECT 'up' AS dir, node_id, probe_id, tested_at, up_mbps AS rate
+                    FROM (
+                        SELECT node_id, probe_id, tested_at, up_mbps,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY node_id, probe_id
+                                   ORDER BY tested_at DESC, id DESC
+                               ) AS rn
+                        FROM probe_results
+                        WHERE node_id IN ({node_ph})
+                          AND probe_id IN ({probe_ph})
+                          AND ok = 1
+                          AND up_mbps IS NOT NULL
+                          AND up_mbps > 0
+                    )
+                    WHERE rn = 1
+                    "
+                ));
+                for nid in &chunk_up_nodes {
+                    query_params.push(nid);
+                }
+                for pid in &up_probe_ids {
+                    query_params.push(pid.as_str());
+                }
+            }
+
+            if sql_branches.is_empty() {
+                continue;
+            }
+
+            let sql = sql_branches.join(" UNION ALL ");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(query_params), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, f64>(4)?,
+                ))
+            })?;
+
+            for row in rows {
+                let (dir, nid, pid, tested_at, rate) = row?;
+                if !rate.is_finite() || rate <= 0.0 {
+                    continue;
+                }
+                match dir.as_str() {
+                    "down" => {
+                        hist_down.insert((nid, pid), (rate, tested_at));
+                    }
+                    "up" => {
+                        hist_up.insert((nid, pid), (rate, tested_at));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let primary_id = primary_probe_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+
+        for snap in snaps.iter_mut() {
+            let mut down_candidates: Vec<(String, f64, String)> = Vec::new();
+            let mut up_candidates: Vec<(String, f64, String)> = Vec::new();
+
+            let failed_pids: Vec<String> = snap
+                .per_probe_ok
+                .iter()
+                .filter_map(|(pid, &ok)| (!ok).then(|| pid.clone()))
+                .collect();
+
+            for pid in failed_pids {
+                if is_download_probe_kind(&pid, probe_kinds)
+                    && !snap.per_probe_down_mbps.contains_key(&pid)
+                {
+                    if let Some((rate, ts)) = hist_down.get(&(snap.node_id.clone(), pid.clone())) {
+                        snap.per_probe_down_mbps.insert(pid.clone(), *rate);
+                        down_candidates.push((pid.clone(), *rate, ts.clone()));
+                    }
+                }
+                if is_upload_probe_kind(&pid, probe_kinds)
+                    && !snap.per_probe_up_mbps.contains_key(&pid)
+                {
+                    if let Some((rate, ts)) = hist_up.get(&(snap.node_id.clone(), pid.clone())) {
+                        snap.per_probe_up_mbps.insert(pid.clone(), *rate);
+                        up_candidates.push((pid, *rate, ts.clone()));
+                    }
+                }
+            }
+
+            if snap.down_mbps.is_none() && !down_candidates.is_empty() {
+                snap.down_mbps = pick_preferred_historical_rate(
+                    &down_candidates,
+                    primary_id,
+                    "builtin_download",
+                );
+            }
+            if snap.up_mbps.is_none() && !up_candidates.is_empty() {
+                snap.up_mbps =
+                    pick_preferred_historical_rate(&up_candidates, primary_id, "builtin_upload");
+            }
+        }
+
+        Ok(())
+    }
+
     /// Build an aggregated formula-ready `ProbeSnapshot` from the latest per-probe results,
-    /// enriched with the exact 24-hour confirmed Google dirty history for `node_id`.
+    /// enriched with historical valid throughput backfill (when latest upload/download failed)
+    /// and the exact 24-hour confirmed Google dirty history for `node_id`.
     pub fn get_probe_snapshot(
         &self,
         node_id: &str,
@@ -225,6 +449,11 @@ impl Storage {
             primary_probe_id,
             &probe_kinds,
         );
+        self.backfill_historical_throughput_for_snapshots(
+            &mut [&mut snap],
+            &probe_kinds,
+            primary_probe_id,
+        )?;
         let ids = [node_id.to_string()];
         let dirty_stats =
             self.load_recent_google_dirty_stats_for_nodes(&ids, chrono::Utc::now())?;
@@ -236,7 +465,8 @@ impl Storage {
     }
 
     /// Batch-fetch aggregated snapshots for multiple nodes in a single SQL query,
-    /// enriched with exact 24-hour confirmed Google dirty counts and latest timestamps.
+    /// enriched with historical valid throughput backfill (when latest upload/download failed)
+    /// and exact 24-hour confirmed Google dirty counts and latest timestamps.
     pub fn get_probe_snapshots_batch(
         &self,
         node_ids: &[String],
@@ -283,6 +513,14 @@ impl Storage {
         }
 
         if !out.is_empty() {
+            {
+                let mut snap_refs: Vec<&mut ProbeSnapshot> = out.values_mut().collect();
+                self.backfill_historical_throughput_for_snapshots(
+                    &mut snap_refs,
+                    &probe_kinds,
+                    primary_probe_id,
+                )?;
+            }
             let present_ids: Vec<String> = out.keys().cloned().collect();
             let dirty_stats =
                 self.load_recent_google_dirty_stats_for_nodes(&present_ids, chrono::Utc::now())?;
@@ -410,4 +648,274 @@ pub fn is_confirmed_google_dirty_record(
         "/sorry?",
     ];
     FALLBACK_CONFIRMED_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn is_download_probe_kind(pid: &str, probe_kinds: &HashMap<String, ProbeKind>) -> bool {
+    if pid == "builtin_download" {
+        return true;
+    }
+    matches!(
+        probe_kinds
+            .get(pid)
+            .cloned()
+            .or_else(|| infer_builtin_probe_kind(pid)),
+        Some(ProbeKind::Download)
+    )
+}
+
+fn is_upload_probe_kind(pid: &str, probe_kinds: &HashMap<String, ProbeKind>) -> bool {
+    if pid == "builtin_upload" {
+        return true;
+    }
+    matches!(
+        probe_kinds
+            .get(pid)
+            .cloned()
+            .or_else(|| infer_builtin_probe_kind(pid)),
+        Some(ProbeKind::Upload)
+    )
+}
+
+fn pick_preferred_historical_rate(
+    candidates: &[(String, f64, String)],
+    primary_id: Option<&str>,
+    builtin_id: &str,
+) -> Option<f64> {
+    if let Some(pid) = primary_id {
+        if let Some((_, rate, _)) = candidates.iter().find(|(id, _, _)| id == pid) {
+            return Some(*rate);
+        }
+    }
+    if let Some((_, rate, _)) = candidates.iter().find(|(id, _, _)| id == builtin_id) {
+        return Some(*rate);
+    }
+    candidates
+        .iter()
+        .max_by(|(id_a, _, ts_a), (id_b, _, ts_b)| {
+            let dt_a = chrono::DateTime::parse_from_rfc3339(ts_a.trim())
+                .ok()
+                .map(|d| d.with_timezone(&chrono::Utc));
+            let dt_b = chrono::DateTime::parse_from_rfc3339(ts_b.trim())
+                .ok()
+                .map(|d| d.with_timezone(&chrono::Utc));
+            dt_a.cmp(&dt_b)
+                .then_with(|| ts_a.cmp(ts_b))
+                .then_with(|| id_b.cmp(id_a))
+        })
+        .map(|(_, rate, _)| *rate)
+}
+
+#[cfg(test)]
+mod historical_throughput_tests {
+    use super::*;
+    use crate::models::{ProxyNode, SubscriptionKind, SubscriptionRecord};
+
+    fn setup_storage_with_nodes(node_ids: &[&str]) -> Storage {
+        let mut storage = Storage::open_in_memory().expect("in-memory sqlite");
+        storage.seed_builtin_probes().expect("seed builtins");
+        storage
+            .upsert_subscription(&SubscriptionRecord {
+                id: "sub-bw".to_string(),
+                name: "BW Sub".to_string(),
+                kind: SubscriptionKind::Url,
+                url_or_cmd: "https://example.invalid/sub".to_string(),
+                enabled: true,
+                ..Default::default()
+            })
+            .expect("upsert sub");
+        for nid in node_ids {
+            storage
+                .upsert_node(&ProxyNode {
+                    id: (*nid).to_string(),
+                    sub_id: "sub-bw".to_string(),
+                    name: format!("Node-{nid}"),
+                    protocol: "vless".to_string(),
+                    server: format!("{nid}.example.invalid"),
+                    port: 443,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .expect("upsert node");
+        }
+        storage
+    }
+
+    #[test]
+    fn failed_bandwidth_probes_backfill_last_valid_historical_rates_and_keep_ok_false_with_detail() {
+        let mut storage = setup_storage_with_nodes(&["n-hist", "n-never", "n-custom"]);
+
+        // Register a custom download probe to verify non-builtin ProbeKind::Download backfill too.
+        storage
+            .upsert_probe_definition(&ProbeDefinition {
+                id: "custom_dl_cf".to_string(),
+                name: "Custom Download".to_string(),
+                kind: ProbeKind::Download,
+                target_url: "https://example.invalid/dl".to_string(),
+                method: "GET".to_string(),
+                expected_status: Some(200),
+                payload_bytes: Some(1024 * 1024),
+                timeout_ms: 10_000,
+                builtin: false,
+                ..Default::default()
+            })
+            .expect("upsert custom dl");
+
+        storage
+            .insert_probe_results_batch(&[
+                // n-hist: older successful download (120.5) + newer successful download (185.2), then latest FAILED
+                ProbeResultRecord {
+                    node_id: "n-hist".into(),
+                    probe_id: "builtin_download".into(),
+                    tested_at: "2026-12-06T09:00:00Z".into(),
+                    ok: true,
+                    down_mbps: Some(120.5),
+                    ..Default::default()
+                },
+                ProbeResultRecord {
+                    node_id: "n-hist".into(),
+                    probe_id: "builtin_download".into(),
+                    tested_at: "2026-12-06T10:00:00Z".into(),
+                    ok: true,
+                    down_mbps: Some(185.2),
+                    ..Default::default()
+                },
+                ProbeResultRecord {
+                    node_id: "n-hist".into(),
+                    probe_id: "builtin_download".into(),
+                    tested_at: "2026-12-06T11:00:00Z".into(),
+                    ok: false,
+                    down_mbps: None,
+                    detail: Some("stage2_download_failed: timeout".into()),
+                    ..Default::default()
+                },
+                // n-hist: older successful upload (28.4), then latest FAILED (with residual None)
+                ProbeResultRecord {
+                    node_id: "n-hist".into(),
+                    probe_id: "builtin_upload".into(),
+                    tested_at: "2026-12-06T10:01:00Z".into(),
+                    ok: true,
+                    up_mbps: Some(28.4),
+                    ..Default::default()
+                },
+                ProbeResultRecord {
+                    node_id: "n-hist".into(),
+                    probe_id: "builtin_upload".into(),
+                    tested_at: "2026-12-06T11:01:00Z".into(),
+                    ok: false,
+                    up_mbps: None,
+                    detail: Some("fast_fuse_upload_abort: error sending request".into()),
+                    ..Default::default()
+                },
+                // n-hist: healthy latency
+                ProbeResultRecord {
+                    node_id: "n-hist".into(),
+                    probe_id: "builtin_latency".into(),
+                    tested_at: "2026-12-06T11:00:00Z".into(),
+                    ok: true,
+                    latency_ms: Some(45.0),
+                    ..Default::default()
+                },
+                // n-never: only failed download & upload rows (never succeeded) -> MUST stay None!
+                ProbeResultRecord {
+                    node_id: "n-never".into(),
+                    probe_id: "builtin_download".into(),
+                    tested_at: "2026-12-06T11:00:00Z".into(),
+                    ok: false,
+                    down_mbps: Some(0.11), // leaked failed rate must NEVER be backfilled!
+                    detail: Some("fast_fuse_triggered".into()),
+                    ..Default::default()
+                },
+                ProbeResultRecord {
+                    node_id: "n-never".into(),
+                    probe_id: "builtin_upload".into(),
+                    tested_at: "2026-12-06T11:01:00Z".into(),
+                    ok: false,
+                    up_mbps: None,
+                    detail: Some("fast_fuse_upload_abort".into()),
+                    ..Default::default()
+                },
+                // n-custom: custom ProbeKind::Download succeeded at 77.7 then failed -> must backfill!
+                ProbeResultRecord {
+                    node_id: "n-custom".into(),
+                    probe_id: "custom_dl_cf".into(),
+                    tested_at: "2026-12-06T10:00:00Z".into(),
+                    ok: true,
+                    down_mbps: Some(77.7),
+                    ..Default::default()
+                },
+                ProbeResultRecord {
+                    node_id: "n-custom".into(),
+                    probe_id: "custom_dl_cf".into(),
+                    tested_at: "2026-12-06T11:00:00Z".into(),
+                    ok: false,
+                    down_mbps: None,
+                    detail: Some("custom_dl_timeout".into()),
+                    ..Default::default()
+                },
+            ])
+            .expect("insert results");
+
+        // 1. Single-node `get_probe_snapshot`
+        let snap_hist = storage
+            .get_probe_snapshot("n-hist", None)
+            .expect("get_probe_snapshot")
+            .expect("snapshot exists");
+        assert!(snap_hist.ok);
+        assert_eq!(snap_hist.down_mbps, Some(185.2));
+        assert_eq!(snap_hist.up_mbps, Some(28.4));
+        assert_eq!(snap_hist.probe_down("builtin_download"), Some(185.2));
+        assert_eq!(snap_hist.probe_up("builtin_upload"), Some(28.4));
+        // Strictly preserve ok=false and latest failure detail!
+        assert_eq!(snap_hist.probe_ok("builtin_download"), Some(false));
+        assert_eq!(snap_hist.probe_ok("builtin_upload"), Some(false));
+        assert_eq!(
+            snap_hist.per_probe_detail.get("builtin_download").map(String::as_str),
+            Some("stage2_download_failed: timeout")
+        );
+        assert_eq!(
+            snap_hist.per_probe_detail.get("builtin_upload").map(String::as_str),
+            Some("fast_fuse_upload_abort: error sending request")
+        );
+
+        let snap_never = storage
+            .get_probe_snapshot("n-never", None)
+            .expect("get_probe_snapshot never")
+            .expect("snapshot exists");
+        assert_eq!(snap_never.down_mbps, None);
+        assert_eq!(snap_never.up_mbps, None);
+        assert_eq!(snap_never.probe_down("builtin_download"), None);
+        assert_eq!(snap_never.probe_ok("builtin_download"), Some(false));
+
+        // 2. Batch `get_probe_snapshots_batch` matches single-node behavior across all 3 nodes
+        let batch = storage
+            .get_probe_snapshots_batch(
+                &[
+                    "n-hist".to_string(),
+                    "n-never".to_string(),
+                    "n-custom".to_string(),
+                ],
+                None,
+            )
+            .expect("batch snapshots");
+        let b_hist = batch.get("n-hist").expect("n-hist in batch");
+        assert_eq!(b_hist.down_mbps, Some(185.2));
+        assert_eq!(b_hist.up_mbps, Some(28.4));
+        assert_eq!(b_hist.probe_down("builtin_download"), Some(185.2));
+        assert_eq!(b_hist.probe_up("builtin_upload"), Some(28.4));
+        assert_eq!(b_hist.probe_ok("builtin_download"), Some(false));
+        assert_eq!(b_hist.probe_ok("builtin_upload"), Some(false));
+
+        let b_never = batch.get("n-never").expect("n-never in batch");
+        assert_eq!(b_never.down_mbps, None);
+        assert_eq!(b_never.up_mbps, None);
+
+        let b_custom = batch.get("n-custom").expect("n-custom in batch");
+        assert_eq!(b_custom.down_mbps, Some(77.7));
+        assert_eq!(b_custom.probe_down("custom_dl_cf"), Some(77.7));
+        assert_eq!(b_custom.probe_ok("custom_dl_cf"), Some(false));
+        assert_eq!(
+            b_custom.per_probe_detail.get("custom_dl_cf").map(String::as_str),
+            Some("custom_dl_timeout")
+        );
+    }
 }

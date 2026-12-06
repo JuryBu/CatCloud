@@ -59,7 +59,7 @@ describe("mergeProbeSnapshotSafe", () => {
     assert.equal(merged.per_probe_tested_at?.builtin_latency, "2026-11-27T04:00:00Z");
   });
 
-  it("lets authoritative full DB snapshot clear stale speeds and green flags on retest failure (matches cold SQLite read)", () => {
+  it("preserves historical valid speeds on full DB bandwidth failure while updating failure ok/detail and clearing failed keepalive", () => {
     const prev = makeSnap();
     const fullDbAfterFailure = makeSnap({
       tested_at: "2026-11-27T05:00:00Z",
@@ -91,12 +91,16 @@ describe("mergeProbeSnapshotSafe", () => {
 
     const merged = mergeProbeSnapshotSafe(prev, fullDbAfterFailure);
     assert.equal(merged.latency_ms, 72);
-    assert.equal(merged.up_mbps, null);
-    assert.equal(merged.down_mbps, null);
+    // Bandwidth retest failure MUST retain last valid historical speeds rather than wiping to --
+    assert.equal(merged.up_mbps, 18.4);
+    assert.equal(merged.down_mbps, 185.2);
     assert.equal(merged.keepalive_60s_ok, false);
     assert.equal(merged.per_probe_ok?.builtin_upload, false);
-    assert.equal(merged.per_probe_up_mbps.builtin_upload, undefined);
-    assert.equal(merged.per_probe_down_mbps.builtin_download, undefined);
+    assert.equal(merged.per_probe_ok?.builtin_download, false);
+    assert.equal(merged.per_probe_up_mbps.builtin_upload, 18.4);
+    assert.equal(merged.per_probe_down_mbps.builtin_download, 185.2);
+    assert.equal(merged.per_probe_detail?.builtin_upload, "fast_fuse_triggered");
+    assert.equal(merged.per_probe_detail?.builtin_download, "stage2_download_failed");
     assert.equal(merged.per_probe_tested_at?.builtin_upload, "2026-11-27T05:00:03Z");
   });
 
@@ -190,7 +194,7 @@ describe("mergeProbeSnapshotSafe", () => {
     assert.equal(merged.per_probe_tested_at?.builtin_upload, "2026-11-27T04:00:05Z");
   });
 
-  it("clears stale upload rate when partial upload retest fails while keeping prior latency and download", () => {
+  it("retains historical upload rate when partial upload retest fails while keeping per_probe_ok=false and prior latency/download", () => {
     const prev = makeSnap({
       ok: true,
       latency_ms: 68,
@@ -223,14 +227,15 @@ describe("mergeProbeSnapshotSafe", () => {
     const merged = mergeProbeSnapshotSafe(prev, failedUploadPartial);
     assert.equal(merged.ok, true);
     assert.equal(merged.latency_ms, 68);
-    assert.equal(merged.up_mbps, null);
-    assert.equal(merged.per_probe_up_mbps.builtin_upload, undefined);
+    assert.equal(merged.up_mbps, 18.4);
+    assert.equal(merged.per_probe_up_mbps.builtin_upload, 18.4);
     assert.equal(merged.down_mbps, 185.2);
     assert.equal(merged.per_probe_ok?.builtin_upload, false);
+    assert.equal(merged.per_probe_detail?.builtin_upload, "fast_fuse_triggered");
     assert.equal(merged.per_probe_tested_at?.builtin_upload, "2026-11-27T05:30:00Z");
   });
 
-  it("clears stale custom upload speed on partial retest failure and clears failed unlock badge", () => {
+  it("retains historical custom upload speed on partial retest failure while still clearing failed unlock badge", () => {
     const prev = makeSnap({
       up_mbps: 31.2,
       per_probe_ok: {
@@ -272,8 +277,9 @@ describe("mergeProbeSnapshotSafe", () => {
     const merged = mergeProbeSnapshotSafe(prev, partialFail);
     assert.equal(merged.latency_ms, 68);
     assert.equal(merged.ok, true);
-    assert.equal(merged.up_mbps, null);
-    assert.equal(merged.per_probe_up_mbps.custom_up, undefined);
+    assert.equal(merged.up_mbps, 31.2);
+    assert.equal(merged.per_probe_up_mbps.custom_up, 31.2);
+    assert.equal(merged.per_probe_ok?.custom_up, false);
     assert.equal(merged.unlocked_sites.windsurf, false);
     assert.equal(merged.unlocked_sites.chatgpt, true);
   });
@@ -406,7 +412,8 @@ describe("mergeProbeSnapshotSafe", () => {
     assert.equal(mergedCustomLat.latency_ms, null);
     assert.equal(mergedCustomLat.loss_pct, 100);
 
-    // 2. Authoritative full DB snapshot without `deleted_old_probe` drops deleted key & clears failed upload
+    // 2. Authoritative full DB snapshot without `deleted_old_probe` drops deleted key while
+    //    preserving historical valid upload speed when `builtin_upload` fails (`ok === false`).
     const authoritativeDbSnap = makeSnap({
       tested_at: "2026-11-27T06:20:00Z",
       ok: true,
@@ -421,7 +428,8 @@ describe("mergeProbeSnapshotSafe", () => {
     const mergedAuth = mergeProbeSnapshotSafe(prev, authoritativeDbSnap, {
       authoritative: true,
     });
-    assert.equal(mergedAuth.up_mbps, null);
+    assert.equal(mergedAuth.up_mbps, 22.0);
+    assert.equal(mergedAuth.per_probe_up_mbps.builtin_upload, 22.0);
     assert.equal(mergedAuth.latency_ms, 62);
     assert.equal(mergedAuth.per_probe_ok?.deleted_old_probe, undefined);
     assert.equal(mergedAuth.per_probe_ok?.builtin_upload, false);
@@ -472,5 +480,95 @@ describe("mergeProbeSnapshotSafe", () => {
     assert.equal(merged.ip_risk_level, "proxy_risk");
     assert.equal(merged.ip_asn, "AS38136 Akari Networks");
     assert.equal(merged.ip_risk_flags, "proxy,datacenter");
+  });
+
+  it("retains backend-backfilled historical upload/download rates in authoritative mode while keeping per_probe_ok=false and never fabricating rates for never-succeeded nodes", () => {
+    const backendBackfilled = makeSnap({
+      tested_at: "2026-12-06T11:30:00Z",
+      ok: true,
+      latency_ms: 58,
+      up_mbps: 19.6,
+      down_mbps: 142.8,
+      per_probe_ok: {
+        builtin_latency: true,
+        builtin_upload: false,
+        builtin_download: false,
+      },
+      per_probe_up_mbps: { builtin_upload: 19.6 },
+      per_probe_down_mbps: { builtin_download: 142.8 },
+      per_probe_detail: {
+        builtin_upload: "fast_fuse_upload_abort: timeout",
+        builtin_download: "stage2_download_failed: error decoding response body",
+      },
+    });
+
+    // Cold authoritative load (prev = undefined) must preserve SQLite-backfilled rates
+    const coldAuth = mergeProbeSnapshotSafe(undefined, backendBackfilled, {
+      authoritative: true,
+    });
+    assert.equal(coldAuth.up_mbps, 19.6);
+    assert.equal(coldAuth.down_mbps, 142.8);
+    assert.equal(coldAuth.per_probe_up_mbps.builtin_upload, 19.6);
+    assert.equal(coldAuth.per_probe_down_mbps.builtin_download, 142.8);
+    assert.equal(coldAuth.per_probe_ok?.builtin_upload, false);
+    assert.equal(coldAuth.per_probe_ok?.builtin_download, false);
+    assert.equal(
+      coldAuth.per_probe_detail?.builtin_download,
+      "stage2_download_failed: error decoding response body"
+    );
+
+    // Negative case: node that never succeeded keeps up_mbps/down_mbps as null on failure
+    const prevNever = makeSnap({
+      up_mbps: null,
+      down_mbps: null,
+      per_probe_ok: { builtin_latency: true },
+      per_probe_up_mbps: {},
+      per_probe_down_mbps: {},
+    });
+    const failedFirstSpeed: ProbeSnapshot = {
+      ...prevNever,
+      tested_at: "2026-12-06T11:35:00Z",
+      per_probe_ok: {
+        builtin_latency: true,
+        builtin_upload: false,
+        builtin_download: false,
+      },
+      per_probe_detail: {
+        builtin_upload: "fast_fuse_upload_abort",
+        builtin_download: "fast_fuse_download_abort",
+      },
+    };
+    const mergedNever = mergeProbeSnapshotSafe(prevNever, failedFirstSpeed);
+    assert.equal(mergedNever.up_mbps, null);
+    assert.equal(mergedNever.down_mbps, null);
+    assert.equal(mergedNever.per_probe_ok?.builtin_upload, false);
+    assert.equal(mergedNever.per_probe_ok?.builtin_download, false);
+
+    // Multi-probe preference: when builtin_upload fails (retaining 18.4) but custom_upload
+    // succeeds (45.0), top-level up_mbps prefers the healthy probe while keeping builtin history.
+    const prevMulti = makeSnap({
+      up_mbps: 18.4,
+      per_probe_ok: { builtin_latency: true, builtin_upload: true },
+      per_probe_up_mbps: { builtin_upload: 18.4 },
+    });
+    const partialMulti: ProbeSnapshot = {
+      ...prevMulti,
+      tested_at: "2026-12-06T11:40:00Z",
+      up_mbps: 45.0,
+      per_probe_ok: { builtin_upload: false, custom_upload: true },
+      per_probe_up_mbps: { custom_upload: 45.0 },
+      per_probe_down_mbps: {},
+      per_probe_ping_ms: {},
+      per_probe_tested_at: {
+        builtin_upload: "2026-12-06T11:40:00Z",
+        custom_upload: "2026-12-06T11:40:01Z",
+      },
+    };
+    const mergedMulti = mergeProbeSnapshotSafe(prevMulti, partialMulti);
+    assert.equal(mergedMulti.up_mbps, 45.0);
+    assert.equal(mergedMulti.per_probe_up_mbps.builtin_upload, 18.4);
+    assert.equal(mergedMulti.per_probe_up_mbps.custom_upload, 45.0);
+    assert.equal(mergedMulti.per_probe_ok?.builtin_upload, false);
+    assert.equal(mergedMulti.per_probe_ok?.custom_upload, true);
   });
 });
