@@ -18,7 +18,8 @@ use super::policy::{
     collect_enabled_group_member_ids, collect_enabled_group_member_ids_from_summaries,
     dual_health_to_runtime, evaluate_storm_assisted_tick, evaluate_watchdog_active_health_tick,
     format_dual_probe_summary, format_trigger_reason, format_watchdog_decision_log_line,
-    node_entry_needs_high_throughput_recovery, record_watchdog_decision_event_and_persist,
+    node_entry_needs_high_throughput_recovery, prioritize_watchdog_failover_candidates,
+    record_watchdog_decision_event_and_persist, resolve_effective_watchdog_switch_close_policy,
     resolve_watchdog_switch_close_policy, should_run_high_throughput_recovery_refresh,
     should_suppress_watchdog_for_high_throughput,
 };
@@ -730,19 +731,53 @@ fn storm_assisted_tick_observes_first_self_healed_strike_and_migrates_gracefully
 
 
 #[test]
-fn repeated_session_storm_policy_forces_graceful_and_full_healthy_only() {
+fn repeated_session_storm_and_total_outage_honor_switch_mode_even_under_high_throughput() {
     let storm_trigger = WatchdogFailoverTrigger::RepeatedSessionStorm {
         burst_count: 12,
         strikes_in_window: 2,
     };
-    // Always preserves live connections even when group switch_mode is ForceCloseOld.
+    let outage_trigger = WatchdogFailoverTrigger::TotalOutage { fail_count: 2 };
+    let degraded_trigger = WatchdogFailoverTrigger::SustainedDegraded {
+        degraded_rounds: 4,
+        failed_source: "Google",
+    };
+
+    // RepeatedSessionStorm & TotalOutage strictly honor group SwitchMode (draining stale
+    // connections under ForceCloseOld; preserving under GracefulNewOnly).
     assert_eq!(
         resolve_watchdog_switch_close_policy(storm_trigger, &SwitchMode::ForceCloseOld),
-        (Some(false), true)
+        (None, false)
     );
     assert_eq!(
         resolve_watchdog_switch_close_policy(storm_trigger, &SwitchMode::GracefulNewOnly),
-        (Some(false), true)
+        (None, true)
+    );
+    assert_eq!(
+        resolve_effective_watchdog_switch_close_policy(
+            storm_trigger,
+            &SwitchMode::ForceCloseOld,
+            true
+        ),
+        (None, false),
+        "high throughput must NOT block draining dead connections on RepeatedSessionStorm"
+    );
+    assert_eq!(
+        resolve_effective_watchdog_switch_close_policy(
+            outage_trigger,
+            &SwitchMode::ForceCloseOld,
+            true
+        ),
+        (None, false),
+        "high throughput must NOT block draining dead connections on TotalOutage"
+    );
+    assert_eq!(
+        resolve_effective_watchdog_switch_close_policy(
+            degraded_trigger,
+            &SwitchMode::ForceCloseOld,
+            true
+        ),
+        (Some(false), true),
+        "SustainedDegraded still preserves live streams during high throughput"
     );
 
     // Only accepts 2/2 FullHealthy backups; refuses to migrate into a half-broken node.
@@ -771,6 +806,96 @@ fn repeated_session_storm_policy_forces_graceful_and_full_healthy_only() {
     assert_eq!(
         choose_verified_candidate_from_probes(storm_trigger, &with_healthy),
         Some(("jp-healthy", 76, true))
+    );
+}
+
+#[test]
+fn failover_candidate_prioritization_diversifies_provider_prefers_preaccel_and_respects_purity() {
+    let make_node = |id: &str, sub: &str, srv: &str, cn: Option<bool>, direct_verified: bool| ProxyNode {
+        id: id.to_string(),
+        sub_id: sub.to_string(),
+        name: id.to_string(),
+        protocol: "anytls".to_string(),
+        server: srv.to_string(),
+        port: 443,
+        enabled: true,
+        entry_is_cn: cn,
+        entry_direct_verified: direct_verified,
+        ..Default::default()
+    };
+
+    let active = make_node("ns-a4", "sub-nightsha", "vc.fireduocc.com", Some(false), false);
+    let nodes = vec![
+        active.clone(),
+        make_node("ns-a2", "sub-nightsha", "vc.fireduocc.com", Some(false), false),
+        make_node("ns-vss", "sub-nightsha", "vss.fireduocc.com", Some(false), false),
+        make_node("ns-iepl", "sub-nightsha", "2xp.fireduocc.com", Some(true), false),
+        make_node("tag-bare", "sub-tag", "tw.feishupkg.net", Some(true), true),
+        make_node("shark-02", "sub-shark", "yhth.sharkm.xyz", Some(false), false),
+        make_node("luoyun-dirty", "sub-luoyun", "clean.luoyun2.com", Some(false), false),
+        make_node("other-rejected", "sub-other", "bad.other.invalid", Some(false), false),
+    ];
+
+    let mut snaps: HashMap<String, ProbeSnapshot> = HashMap::new();
+    for id in ["ns-a2", "ns-vss", "ns-iepl", "tag-bare", "shark-02", "other-rejected"] {
+        snaps.insert(
+            id.to_string(),
+            ProbeSnapshot {
+                node_id: id.to_string(),
+                ok: true,
+                google_clean: Some(true),
+                recent_google_dirty_count: 0,
+                ..Default::default()
+            },
+        );
+    }
+    // Tier 1 (intermittent dirty in 24h) MUST stay behind all Tier 0 clean nodes even if cross-sub + preaccel.
+    snaps.insert(
+        "luoyun-dirty".to_string(),
+        ProbeSnapshot {
+            node_id: "luoyun-dirty".to_string(),
+            ok: true,
+            google_clean: Some(true),
+            recent_google_dirty_count: 1,
+            ..Default::default()
+        },
+    );
+
+    // Input carries exact health/gate stratum buckets (`0 = healthy_ok`, `3 = gate_rejected_ok`).
+    let ranked_bucketed = vec![
+        ("ns-a2".to_string(), 0u8),
+        ("tag-bare".to_string(), 0u8),
+        ("ns-iepl".to_string(), 0u8),
+        ("ns-vss".to_string(), 0u8),
+        ("shark-02".to_string(), 0u8),
+        ("luoyun-dirty".to_string(), 0u8),
+        ("other-rejected".to_string(), 3u8),
+    ];
+    let storm = WatchdogFailoverTrigger::RepeatedSessionStorm {
+        burst_count: 8,
+        strikes_in_window: 2,
+    };
+
+    let ordered = prioritize_watchdog_failover_candidates(
+        ranked_bucketed,
+        &active,
+        &nodes,
+        &snaps,
+        storm,
+        true, // domestic 443 pre-acceleration active
+        7,
+    );
+    assert_eq!(
+        ordered,
+        vec![
+            "shark-02",       // bucket 0 + Tier 0 + preaccel + cross-sub & cross-host
+            "ns-iepl",        // bucket 0 + Tier 0 + true domestic IEPL (`entry_direct_verified=false`) + different host
+            "ns-vss",         // bucket 0 + Tier 0 + preaccel + same-sub, different host
+            "ns-a2",          // bucket 0 + Tier 0 + preaccel + same-sub & same-host (storm cluster)
+            "tag-bare",       // bucket 0 + Tier 0 + forced bare-direct (`entry_direct_verified=true`) deferred
+            "luoyun-dirty",   // bucket 0 + Tier 1 (24h dirty history) strictly behind all Tier 0 nodes
+            "other-rejected", // bucket 3 (`gate_rejected`) MUST NEVER overtake healthy bucket 0 nodes!
+        ]
     );
 }
 

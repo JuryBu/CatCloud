@@ -25,6 +25,7 @@ pub(super) const WATCHDOG_INTERVAL_SECS: u64 = 25;
 pub(super) const WATCHDOG_RETRY_DELAY_MS: u64 = 1500;
 pub(super) const WATCHDOG_ACTIVE_PROBE_TIMEOUT_MS: u64 = 4500;
 pub(super) const WATCHDOG_CANDIDATE_PROBE_TIMEOUT_MS: u64 = 3500;
+pub(super) const WATCHDOG_MAX_FAILOVER_CANDIDATES: usize = 6;
 pub(super) const WATCHDOG_SWEEP_BATCH_SIZE: usize = 3;
 pub(super) const WATCHDOG_SWEEP_TIMEOUT_MS: u64 = 3000;
 pub(super) const WATCHDOG_RECOVERY_LIMIT: usize = 2;

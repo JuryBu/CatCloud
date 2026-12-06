@@ -59,17 +59,80 @@ pub fn build_eval_context_for_probe(
         .and_then(|pid| snap.per_probe_ok.get(pid).copied())
         .unwrap_or(snap.ok);
 
-    let up_mbps = primary_id
-        .and_then(|pid| snap.per_probe_up_mbps.get(pid).copied())
-        .filter(|v| v.is_finite())
-        .or_else(|| snap.up_mbps.filter(|v| v.is_finite()))
-        .unwrap_or(0.0);
+    let builtin_upload_failed = snap.per_probe_ok.get("builtin_upload") == Some(&false);
+    let builtin_download_failed = snap.per_probe_ok.get("builtin_download") == Some(&false);
 
-    let down_mbps = primary_id
-        .and_then(|pid| snap.per_probe_down_mbps.get(pid).copied())
-        .filter(|v| v.is_finite())
-        .or_else(|| snap.down_mbps.filter(|v| v.is_finite()))
-        .unwrap_or(0.0);
+    // Never let a latest-failed throughput probe (`per_probe_ok[pid] == false`) feed a
+    // UI-backfilled historical high rate into scoring or ranking formulas.
+    let per_probe_up_mbps: HashMap<String, f64> = snap
+        .per_probe_up_mbps
+        .iter()
+        .filter(|(pid, v)| v.is_finite() && snap.per_probe_ok.get(pid.as_str()) != Some(&false))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    let per_probe_down_mbps: HashMap<String, f64> = snap
+        .per_probe_down_mbps
+        .iter()
+        .filter(|(pid, v)| v.is_finite() && snap.per_probe_ok.get(pid.as_str()) != Some(&false))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+
+    let primary_upload_explicitly_failed = primary_id.is_some_and(|pid| {
+        snap.per_probe_ok.get(pid) == Some(&false)
+            && (snap.per_probe_up_mbps.contains_key(pid)
+                || matches!(infer_builtin_probe_kind(pid), Some(ProbeKind::Upload))
+                || pid.to_ascii_lowercase().contains("upload"))
+    });
+    let primary_download_explicitly_failed = primary_id.is_some_and(|pid| {
+        snap.per_probe_ok.get(pid) == Some(&false)
+            && (snap.per_probe_down_mbps.contains_key(pid)
+                || matches!(infer_builtin_probe_kind(pid), Some(ProbeKind::Download))
+                || pid.to_ascii_lowercase().contains("download"))
+    });
+    let all_recorded_uploads_failed =
+        !snap.per_probe_up_mbps.is_empty() && per_probe_up_mbps.is_empty();
+    let all_recorded_downloads_failed =
+        !snap.per_probe_down_mbps.is_empty() && per_probe_down_mbps.is_empty();
+
+    let up_mbps = if primary_upload_explicitly_failed {
+        0.0
+    } else {
+        primary_id
+            .and_then(|pid| per_probe_up_mbps.get(pid).copied())
+            .or_else(|| {
+                (!builtin_upload_failed && !all_recorded_uploads_failed)
+                    .then_some(snap.up_mbps)
+                    .flatten()
+                    .filter(|v| v.is_finite())
+            })
+            .or_else(|| {
+                per_probe_up_mbps
+                    .values()
+                    .copied()
+                    .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))))
+            })
+            .unwrap_or(0.0)
+    };
+
+    let down_mbps = if primary_download_explicitly_failed {
+        0.0
+    } else {
+        primary_id
+            .and_then(|pid| per_probe_down_mbps.get(pid).copied())
+            .or_else(|| {
+                (!builtin_download_failed && !all_recorded_downloads_failed)
+                    .then_some(snap.down_mbps)
+                    .flatten()
+                    .filter(|v| v.is_finite())
+            })
+            .or_else(|| {
+                per_probe_down_mbps
+                    .values()
+                    .copied()
+                    .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))))
+            })
+            .unwrap_or(0.0)
+    };
 
     let primary_explicitly_failed =
         primary_id.and_then(|pid| snap.per_probe_ok.get(pid).copied()) == Some(false);
@@ -134,8 +197,8 @@ pub fn build_eval_context_for_probe(
         unlocked,
         is_443_native: node.is_443_native,
         ok,
-        per_probe_up_mbps: snap.per_probe_up_mbps.clone(),
-        per_probe_down_mbps: snap.per_probe_down_mbps.clone(),
+        per_probe_up_mbps,
+        per_probe_down_mbps,
         per_probe_ping_ms: snap.per_probe_ping_ms.clone(),
         per_probe_ok: snap.per_probe_ok.clone(),
         unlocked_sites: snap.unlocked_sites.clone(),
@@ -1592,5 +1655,128 @@ mod tests {
             ..Default::default()
         };
         assert!(has_probe_data(Some(&ip_only)));
+    }
+
+    #[test]
+    fn failed_latest_bandwidth_probe_does_not_score_with_backfilled_historical_rate() {
+        let nodes = vec![
+            test_node("tw-stale-fail", "TW-Stale-Upload-Failed", "TW"),
+            test_node("tw-live-ok", "TW-Live-Measured", "TW"),
+        ];
+
+        // `tw-stale-fail` failed its latest `builtin_upload` & `builtin_download` probes (`ok=false`),
+        // while storage backfilled its historical `12.13 Mbps` / `80.0 Mbps` for UI display.
+        let mut stale_snap = ProbeSnapshot {
+            node_id: "tw-stale-fail".to_string(),
+            tested_at: "2026-12-06T14:50:59Z".to_string(),
+            ok: true,
+            latency_ms: Some(66.0),
+            up_mbps: Some(12.13),
+            down_mbps: Some(80.0),
+            google_clean: Some(true),
+            ..Default::default()
+        };
+        stale_snap
+            .per_probe_ok
+            .insert("builtin_upload".to_string(), false);
+        stale_snap
+            .per_probe_up_mbps
+            .insert("builtin_upload".to_string(), 12.13);
+        stale_snap
+            .per_probe_ok
+            .insert("builtin_download".to_string(), false);
+        stale_snap
+            .per_probe_down_mbps
+            .insert("builtin_download".to_string(), 80.0);
+
+        let mut live_snap = ProbeSnapshot {
+            node_id: "tw-live-ok".to_string(),
+            tested_at: "2026-12-06T14:51:10Z".to_string(),
+            ok: true,
+            latency_ms: Some(150.0),
+            up_mbps: Some(9.07),
+            down_mbps: Some(9.07),
+            google_clean: Some(true),
+            ..Default::default()
+        };
+        live_snap
+            .per_probe_ok
+            .insert("builtin_upload".to_string(), true);
+        live_snap
+            .per_probe_up_mbps
+            .insert("builtin_upload".to_string(), 9.07);
+        live_snap
+            .per_probe_ok
+            .insert("builtin_download".to_string(), true);
+        live_snap
+            .per_probe_down_mbps
+            .insert("builtin_download".to_string(), 9.07);
+
+        let ctx_stale = build_eval_context(&nodes[0], Some(&stale_snap));
+        assert_eq!(ctx_stale.up_mbps, 0.0, "failed upload must not score with backfilled 12.13 Mbps");
+        assert_eq!(ctx_stale.down_mbps, 0.0, "failed download must not score with backfilled 80 Mbps");
+        assert!(!ctx_stale.per_probe_up_mbps.contains_key("builtin_upload"));
+        assert!(!ctx_stale.per_probe_down_mbps.contains_key("builtin_download"));
+
+        let mut snaps = HashMap::new();
+        snaps.insert("tw-stale-fail".to_string(), stale_snap);
+        snaps.insert("tw-live-ok".to_string(), live_snap);
+
+        let group = MultiGroup {
+            id: "grp-tw-score".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["tw-stale-fail".to_string(), "tw-live-ok".to_string()],
+            hard_gates: vec!["google_clean == 1".to_string()],
+            formula_expr: "up_mbps * 35 + down_mbps * 0.25 - ping_ms * 0.08".to_string(),
+            ..Default::default()
+        };
+        let rep = evaluate_group_candidates(&group, &nodes, &snaps).unwrap();
+        assert_eq!(
+            rep.gate_passed[0].node_id, "tw-live-ok",
+            "live measured 9.07 Mbps node must outrank node whose latest upload failed"
+        );
+
+        // Custom upload probe failed (no builtin_upload recorded) -> must also NOT leak backfilled snap.up_mbps!
+        let mut custom_fail = ProbeSnapshot {
+            node_id: "tw-stale-fail".to_string(),
+            ok: true,
+            up_mbps: Some(45.0),
+            ..Default::default()
+        };
+        custom_fail.per_probe_ok.insert("custom_up".to_string(), false);
+        custom_fail
+            .per_probe_up_mbps
+            .insert("custom_up".to_string(), 45.0);
+        assert_eq!(
+            build_eval_context_for_probe(&nodes[0], Some(&custom_fail), None).up_mbps,
+            0.0,
+            "failed custom upload probe must not leak backfilled snap.up_mbps"
+        );
+
+        // Failed primary upload probe must NOT fall back to a different unrelated probe's rate.
+        let mut mixed_primary_fail = ProbeSnapshot {
+            node_id: "tw-stale-fail".to_string(),
+            ok: true,
+            up_mbps: Some(30.0),
+            ..Default::default()
+        };
+        mixed_primary_fail
+            .per_probe_ok
+            .insert("builtin_upload".to_string(), false);
+        mixed_primary_fail
+            .per_probe_up_mbps
+            .insert("builtin_upload".to_string(), 25.0);
+        mixed_primary_fail
+            .per_probe_ok
+            .insert("other_up".to_string(), true);
+        mixed_primary_fail
+            .per_probe_up_mbps
+            .insert("other_up".to_string(), 30.0);
+        assert_eq!(
+            build_eval_context_for_probe(&nodes[0], Some(&mixed_primary_fail), Some("builtin_upload"))
+                .up_mbps,
+            0.0,
+            "failed primary upload probe must yield 0.0 instead of falling back to unrelated probe"
+        );
     }
 }

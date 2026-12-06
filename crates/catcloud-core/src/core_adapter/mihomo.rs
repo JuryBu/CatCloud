@@ -7,8 +7,8 @@ use crate::core_adapter::helper_service::{
 use crate::core_adapter::port_guard::PortShiftNotice;
 use crate::core_adapter::stream_client::{MihomoStreamClient, RawConnectionsResponse};
 use crate::core_adapter::{
-    BoxFuture, ConnectionsSnapshot, CoreAdapter, CoreRuntimeStatus, CoreStartRequest, ReloadLevel,
-    format_http_base_url, percent_encode_path_segment,
+    ActiveConnection, BoxFuture, ConnectionsSnapshot, CoreAdapter, CoreRuntimeStatus,
+    CoreStartRequest, ReloadLevel, format_http_base_url, percent_encode_path_segment,
 };
 use crate::error::{CatError, CatResult};
 use crate::models::{AppConfig, CoreKind, ProxyMode};
@@ -3329,6 +3329,10 @@ impl MihomoAdapter {
 
     /// Close all active connections inside `group_name` whose chain does NOT route through
     /// `keep_node_name` (excluding internal `Inner` pre-acceleration tunnels).
+    ///
+    /// Performs a brief 80ms follow-up sweep after the initial close pass so in-flight HTTP/2 or
+    /// gRPC streams that were mid-handshake during `PUT /proxies/:group` cannot linger on the old
+    /// faulty exit node.
     pub async fn close_stale_group_connections_except(
         &self,
         group_name: &str,
@@ -3340,16 +3344,50 @@ impl MihomoAdapter {
             return Ok(0);
         }
         let snapshot = self.list_connections().await?;
-        let target_ids: Vec<String> = snapshot
-            .connections
-            .into_iter()
-            .filter(|conn| {
-                !conn.conn_type.eq_ignore_ascii_case("Inner")
-                    && conn.chains.iter().any(|c| c == trimmed_group)
-                    && (trimmed_keep.is_empty() || !conn.chains.iter().any(|c| c == trimmed_keep))
-            })
-            .map(|conn| conn.id)
-            .collect();
+        let target_ids =
+            select_stale_group_connection_ids(&snapshot.connections, trimmed_group, trimmed_keep);
+        let mut total_closed = if target_ids.is_empty() {
+            0
+        } else {
+            self.close_connection_ids_best_effort(&target_ids).await?
+        };
+
+        // Short follow-up sweep catches connections that finished opening on the previous exit
+        // right as the selector changed, without noticeably delaying UI switches.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if let Ok(follow_snap) = self.list_connections().await {
+            let follow_ids = select_stale_group_connection_ids(
+                &follow_snap.connections,
+                trimmed_group,
+                trimmed_keep,
+            );
+            if !follow_ids.is_empty() {
+                if let Ok(extra) = self.close_connection_ids_best_effort(&follow_ids).await {
+                    total_closed = total_closed.saturating_add(extra);
+                }
+            }
+        }
+        Ok(total_closed)
+    }
+
+    /// Close lingering `Inner` pre-acceleration tunnels targeting a specific old exit endpoint
+    /// (`server:port`), strictly excluding `DIRECT`/`REJECT` tunnels so DoH and other healthy
+    /// relays/nodes are untouched.
+    pub async fn close_orphan_inner_connections_for_endpoint(
+        &self,
+        server: &str,
+        port: u16,
+    ) -> CatResult<usize> {
+        let trimmed_server = server.trim();
+        if trimmed_server.is_empty() || port == 0 {
+            return Ok(0);
+        }
+        let snapshot = self.list_connections().await?;
+        let target_ids = select_orphan_inner_connection_ids_for_endpoint(
+            &snapshot.connections,
+            trimmed_server,
+            port,
+        );
         if target_ids.is_empty() {
             return Ok(0);
         }
@@ -3432,6 +3470,59 @@ impl MihomoAdapter {
         }
         Ok(closed)
     }
+}
+
+fn select_stale_group_connection_ids(
+    conns: &[ActiveConnection],
+    trimmed_group: &str,
+    trimmed_keep: &str,
+) -> Vec<String> {
+    conns
+        .iter()
+        .filter(|conn| {
+            !conn.conn_type.eq_ignore_ascii_case("Inner")
+                && conn.chains.iter().any(|c| c == trimmed_group)
+                && (trimmed_keep.is_empty() || !conn.chains.iter().any(|c| c == trimmed_keep))
+        })
+        .map(|conn| conn.id.clone())
+        .collect()
+}
+
+fn normalize_endpoint_host(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn select_orphan_inner_connection_ids_for_endpoint(
+    conns: &[ActiveConnection],
+    trimmed_server: &str,
+    port: u16,
+) -> Vec<String> {
+    let target_host = normalize_endpoint_host(trimmed_server);
+    if target_host.is_empty() {
+        return Vec::new();
+    }
+    let port_str = port.to_string();
+    conns
+        .iter()
+        .filter(|conn| {
+            conn.conn_type.eq_ignore_ascii_case("Inner")
+                && !conn
+                    .chains
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case("DIRECT") || c.eq_ignore_ascii_case("REJECT"))
+                && conn.destination_port.trim() == port_str
+                && (normalize_endpoint_host(&conn.host) == target_host
+                    || normalize_endpoint_host(&conn.destination_ip) == target_host)
+        })
+        .map(|conn| conn.id.clone())
+        .collect()
+}
+
+impl MihomoAdapter {
 
     /// Trigger an immediate active delay check for `group_name` via `GET /group/{name}/delay`.
     pub async fn trigger_group_delay_check(
@@ -5287,6 +5378,82 @@ mod tests {
         assert!(
             msg.contains("The object already exists"),
             "unexpected extracted error: {msg}"
+        );
+    }
+
+    #[test]
+    fn stale_group_and_orphan_inner_connection_selectors_target_only_old_exit() {
+        let conns = vec![
+            ActiveConnection {
+                id: "app-old-1".into(),
+                conn_type: "Tun".into(),
+                chains: vec!["TW04 [A]".into(), "台湾多选组".into()],
+                host: "daily-cloudcode-pa.googleapis.com".into(),
+                destination_port: "443".into(),
+                ..Default::default()
+            },
+            ActiveConnection {
+                id: "app-new-1".into(),
+                conn_type: "Tun".into(),
+                chains: vec!["台湾02|负载均衡".into(), "台湾多选组".into()],
+                host: "daily-cloudcode-pa.googleapis.com".into(),
+                destination_port: "443".into(),
+                ..Default::default()
+            },
+            ActiveConnection {
+                id: "inner-old-exit".into(),
+                conn_type: "Inner".into(),
+                chains: vec!["阿里云杭州443".into(), "🔄 预加速自动双活".into()],
+                host: "vc.fireduocc.com".into(),
+                destination_port: "24744".into(),
+                ..Default::default()
+            },
+            ActiveConnection {
+                id: "inner-new-exit".into(),
+                conn_type: "Inner".into(),
+                chains: vec!["阿里云杭州443".into(), "🔄 预加速自动双活".into()],
+                host: "YHTH.SHARKM.XYZ".into(),
+                destination_port: "443".into(),
+                ..Default::default()
+            },
+            ActiveConnection {
+                id: "inner-doh-direct".into(),
+                conn_type: "Inner".into(),
+                chains: vec!["DIRECT".into()],
+                destination_ip: "223.5.5.5".into(),
+                destination_port: "443".into(),
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            select_stale_group_connection_ids(&conns, "台湾多选组", "台湾02|负载均衡"),
+            vec!["app-old-1"]
+        );
+        assert_eq!(
+            select_orphan_inner_connection_ids_for_endpoint(&conns, "vc.fireduocc.com", 24744),
+            vec!["inner-old-exit"]
+        );
+        // Must NEVER touch DIRECT DoH Inner tunnels even if server/port matched.
+        assert!(
+            select_orphan_inner_connection_ids_for_endpoint(&conns, "223.5.5.5", 443).is_empty()
+        );
+        // Host normalization: trailing dot & IPv6 brackets must match consistently.
+        assert_eq!(
+            select_orphan_inner_connection_ids_for_endpoint(&conns, "VC.FIREDUOCC.COM.", 24744),
+            vec!["inner-old-exit"]
+        );
+        let ipv6_conns = vec![ActiveConnection {
+            id: "inner-v6".into(),
+            conn_type: "Inner".into(),
+            chains: vec!["阿里云杭州443".into()],
+            destination_ip: "2001:db8::1".into(),
+            destination_port: "443".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            select_orphan_inner_connection_ids_for_endpoint(&ipv6_conns, "[2001:DB8::1]", 443),
+            vec!["inner-v6"]
         );
     }
 }

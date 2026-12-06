@@ -16,8 +16,8 @@ use crate::commands::{self, AppState};
 
 use super::storm::SessionStormAlert;
 use super::{
-    WATCHDOG_DEGRADED_THRESHOLD_ROUNDS, WATCHDOG_STORM_STRIKE_THRESHOLD,
-    WATCHDOG_STORM_STRIKE_WINDOW,
+    WATCHDOG_DEGRADED_THRESHOLD_ROUNDS, WATCHDOG_MAX_FAILOVER_CANDIDATES,
+    WATCHDOG_STORM_STRIKE_THRESHOLD, WATCHDOG_STORM_STRIKE_WINDOW,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,24 +325,114 @@ pub(super) fn format_trigger_reason(trigger: WatchdogFailoverTrigger) -> String 
 }
 
 /// Resolve `(close_old_override, keep_existing_connections)` for multi-group watchdog failover:
-/// - `SustainedDegraded` and `RepeatedSessionStorm` always preserve live streams
+/// - `SustainedDegraded` (partial single-origin degradation) preserves live streams by default
 ///   (`Some(false)`, `true`).
-/// - `TotalOutage` strictly preserves the group's `SwitchMode::{ForceCloseOld, GracefulNewOnly}`
-///   policy without mutating or simplifying user-selected switch semantics.
+/// - `TotalOutage` and `RepeatedSessionStorm` strictly honor the group's
+///   `SwitchMode::{ForceCloseOld, GracefulNewOnly}` policy so dead/storm-looping connections
+///   (e.g. pinned HTTP/2 or AI RPC pools) are actively drained when `ForceCloseOld` is configured.
 pub(super) fn resolve_watchdog_switch_close_policy(
     trigger: WatchdogFailoverTrigger,
     switch_mode: &SwitchMode,
 ) -> (Option<bool>, bool) {
     let close_old_override = match trigger {
-        WatchdogFailoverTrigger::SustainedDegraded { .. }
-        | WatchdogFailoverTrigger::RepeatedSessionStorm { .. } => Some(false),
-        WatchdogFailoverTrigger::TotalOutage { .. } => None,
+        WatchdogFailoverTrigger::SustainedDegraded { .. } => Some(false),
+        WatchdogFailoverTrigger::TotalOutage { .. }
+        | WatchdogFailoverTrigger::RepeatedSessionStorm { .. } => None,
     };
     let keep_existing_connections = match close_old_override {
         Some(close_old) => !close_old,
         None => matches!(switch_mode, SwitchMode::GracefulNewOnly),
     };
     (close_old_override, keep_existing_connections)
+}
+
+/// Apply the high-throughput live-stream guard on top of `resolve_watchdog_switch_close_policy`:
+/// - High-throughput keep-alive applies ONLY to `SustainedDegraded` (partial degradation).
+/// - `TotalOutage` and `RepeatedSessionStorm` NEVER override `ForceCloseOld` to `Some(false)`,
+///   even during active high-throughput traffic/retries, so broken connections cannot stay pinned
+///   to a dead or storm-failing exit node.
+pub(super) fn resolve_effective_watchdog_switch_close_policy(
+    trigger: WatchdogFailoverTrigger,
+    switch_mode: &SwitchMode,
+    high_throughput_active: bool,
+) -> (Option<bool>, bool) {
+    let (close_old_override, keep_existing_connections) =
+        resolve_watchdog_switch_close_policy(trigger, switch_mode);
+    if high_throughput_active && matches!(trigger, WatchdogFailoverTrigger::SustainedDegraded { .. })
+    {
+        (Some(false), true)
+    } else {
+        (close_old_override, keep_existing_connections)
+    }
+}
+
+/// Re-order full ranked failover candidates while strictly preserving all outer safety strata:
+/// 1. Health & hard-gate bucket (`0: healthy_ok < 1: gate_passed_ok < 2: gate_passed_other <
+///    3: gate_rejected_ok < 4: gate_rejected_other < 5: enabled_fallback`) — NEVER violated.
+/// 2. Google/AI purity tier (`Tier 0 > Tier 1 > Tier 2`) — NEVER violated.
+/// 3. Non-UDP-only transport priority (`false > true`) — NEVER violated.
+/// 4. When domestic 443 pre-acceleration is active (`preaccel_active == true`), prefer nodes that
+///    can use pre-acceleration or true domestic IEPL entry (`!entry_direct_verified`) ahead of
+///    forced bare-direct nodes (`entry_direct_verified == true` without explicit force-preaccel
+///    override), keeping bare-direct as fallback when all accelerated candidates fail.
+/// 5. On `TotalOutage` or `RepeatedSessionStorm`, diversify away from the failing node's
+///    subscription and entry host first (`0: different sub & host < 1: same sub, different host <
+///    2: same sub & same host`) to avoid colliding with a provider-wide outage cluster.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prioritize_watchdog_failover_candidates(
+    ranked_bucketed_ids: Vec<(String, u8)>,
+    active_node: &ProxyNode,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    trigger: WatchdogFailoverTrigger,
+    preaccel_active: bool,
+    max_candidates: usize,
+) -> Vec<String> {
+    if max_candidates == 0 || ranked_bucketed_ids.is_empty() {
+        return Vec::new();
+    }
+    let node_by_id: HashMap<&str, &ProxyNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let active_sub = active_node.sub_id.trim();
+    let active_host = active_node.server.trim().to_ascii_lowercase();
+    let diversify_provider = matches!(
+        trigger,
+        WatchdogFailoverTrigger::TotalOutage { .. }
+            | WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
+    );
+
+    let mut ordered = ranked_bucketed_ids;
+    ordered.sort_by_key(|(cid, rank_bucket)| {
+        let cand = node_by_id.get(cid.as_str()).copied();
+        let purity_tier = commands::google_purity_tier(snaps.get(cid));
+        let udp_only = cand.is_some_and(ProxyNode::is_udp_only_transport);
+        let forced_bare_direct = preaccel_active
+            && cand.is_some_and(|n| n.entry_direct_verified && n.preaccel_override != Some(true));
+        let provider_penalty: u8 = if !diversify_provider {
+            0
+        } else if let Some(n) = cand {
+            let same_sub = !active_sub.is_empty() && n.sub_id.trim() == active_sub;
+            let same_host =
+                !active_host.is_empty() && n.server.trim().to_ascii_lowercase() == active_host;
+            if !same_sub && !same_host {
+                0
+            } else if !same_host {
+                1
+            } else {
+                2
+            }
+        } else {
+            1
+        };
+        (
+            *rank_bucket,
+            purity_tier,
+            udp_only,
+            forced_bare_direct,
+            provider_penalty,
+        )
+    });
+    ordered.truncate(max_candidates);
+    ordered.into_iter().map(|(id, _)| id).collect()
 }
 
 /// Build per-candidate decision traces across every enabled member in `group`, recording why each
@@ -527,7 +617,7 @@ pub(super) fn build_watchdog_candidate_traces(
             reason: if selected_node_id.is_some() {
                 "顺位靠后，更高顺位备用已实测通过".to_string()
             } else {
-                "顺位超出本轮探活上限（前 4 名）".to_string()
+                format!("顺位超出本轮探活上限（前 {} 名）", WATCHDOG_MAX_FAILOVER_CANDIDATES)
             },
         });
     }

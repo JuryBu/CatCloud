@@ -117,20 +117,15 @@ fn build_optimistic_missing_metric_context(
     // this helper; never let a failed throughput `primary_probe_id` masquerade as `ok == false`.
     ctx.ok = snap.ok;
 
-    let has_measured_up = primary_id
-        .and_then(|pid| snap.per_probe_up_mbps.get(pid).copied())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .or_else(|| snap.up_mbps.filter(|v| v.is_finite() && *v > 0.0))
-        .is_some();
+    // Check freshness against the already-filtered `ctx` (which strips latest-failed backfilled
+    // historical rates) so a live active node whose latest upload probe failed is treated as
+    // having unmeasured fresh throughput rather than `0.0 < threshold`.
+    let has_measured_up = ctx.up_mbps.is_finite() && ctx.up_mbps > 0.0;
     if !has_measured_up {
         ctx.up_mbps = OPTIMISTIC_UNMEASURED_MBPS;
     }
 
-    let has_measured_down = primary_id
-        .and_then(|pid| snap.per_probe_down_mbps.get(pid).copied())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .or_else(|| snap.down_mbps.filter(|v| v.is_finite() && *v > 0.0))
-        .is_some();
+    let has_measured_down = ctx.down_mbps.is_finite() && ctx.down_mbps > 0.0;
     if !has_measured_down {
         ctx.down_mbps = OPTIMISTIC_UNMEASURED_MBPS;
     }
@@ -153,20 +148,20 @@ fn build_optimistic_missing_metric_context(
     }
 
     for pid in extract_formula_call_string_args(expr, "probe_up") {
-        let measured = snap.per_probe_up_mbps.get(&pid).copied();
+        let measured = ctx.per_probe_up_mbps.get(&pid).copied();
         if !has_positive_finite(measured) {
-            if !has_positive_finite(snap.up_mbps) {
+            if !has_measured_up {
                 ctx.per_probe_up_mbps.insert(pid, OPTIMISTIC_UNMEASURED_MBPS);
             } else {
-                // Remove zero/non-positive placeholder so formula lookup falls back to positive `snap.up_mbps`.
+                // Remove zero/non-positive placeholder so formula lookup falls back to positive `ctx.up_mbps`.
                 ctx.per_probe_up_mbps.remove(&pid);
             }
         }
     }
     for pid in extract_formula_call_string_args(expr, "probe_down") {
-        let measured = snap.per_probe_down_mbps.get(&pid).copied();
+        let measured = ctx.per_probe_down_mbps.get(&pid).copied();
         if !has_positive_finite(measured) {
-            if !has_positive_finite(snap.down_mbps) {
+            if !has_measured_down {
                 ctx.per_probe_down_mbps.insert(pid, OPTIMISTIC_UNMEASURED_MBPS);
             } else {
                 ctx.per_probe_down_mbps.remove(&pid);
@@ -722,7 +717,7 @@ pub(crate) fn is_high_throughput_active(
 }
 
 
-fn collect_ranked_group_candidates(
+fn collect_ranked_group_candidates_with_buckets(
     group: &MultiGroup,
     nodes: &[ProxyNode],
     snaps: &HashMap<String, ProbeSnapshot>,
@@ -732,7 +727,7 @@ fn collect_ranked_group_candidates(
     now: Instant,
     exclude_pool_cooldowns: bool,
     max_candidates: usize,
-) -> Vec<String> {
+) -> Vec<(String, u8)> {
     if max_candidates == 0 {
         return Vec::new();
     }
@@ -752,9 +747,9 @@ fn collect_ranked_group_candidates(
         allowed(id) && !is_explicitly_google_or_gemini_restricted(group, snaps.get(id))
     };
 
-    let mut out: Vec<String> = Vec::with_capacity(max_candidates);
+    let mut out: Vec<(String, u8)> = Vec::with_capacity(max_candidates);
     let mut seen: HashSet<String> = HashSet::new();
-    let mut push_candidate = |id: &str, fallback_only: bool| -> bool {
+    let mut push_candidate = |id: &str, fallback_only: bool, bucket: u8| -> bool {
         if out.len() >= max_candidates {
             return true;
         }
@@ -764,7 +759,7 @@ fn collect_ranked_group_candidates(
             allowed(id)
         };
         if ok && seen.insert(id.to_string()) {
-            out.push(id.to_string());
+            out.push((id.to_string(), bucket));
         }
         out.len() >= max_candidates
     };
@@ -773,7 +768,7 @@ fn collect_ranked_group_candidates(
     {
         // Outer-layer purity stratification (`Tier 0 > Tier 1 > Tier 2`) with non-UDP-only
         // transport priority (`false > true`) across reachable gate-passing candidates
-        // (`healthy_candidates` -> `gate_passed` with `c.ok`).
+        // (`healthy_candidates` bucket 0 -> `gate_passed` with `c.ok` bucket 1).
         for target_tier in [0u8, 1u8, 2u8] {
             for want_udp_only in [false, true] {
                 for c in report.healthy_candidates.iter().filter(|c| c.ok) {
@@ -782,7 +777,7 @@ fn collect_ranked_group_candidates(
                     {
                         continue;
                     }
-                    if push_candidate(&c.node_id, true) {
+                    if push_candidate(&c.node_id, true, 0) {
                         return out;
                     }
                 }
@@ -792,13 +787,13 @@ fn collect_ranked_group_candidates(
                     {
                         continue;
                     }
-                    if push_candidate(&c.node_id, true) {
+                    if push_candidate(&c.node_id, true, 1) {
                         return out;
                     }
                 }
             }
         }
-        // Remaining gate-passing candidates when static hard gates are configured
+        // Remaining gate-passing candidates (bucket 2) when static hard gates are configured
         // or a runtime health pool is active (preserving shortest-cooldown fallback order).
         if !group.hard_gates.is_empty() || health_pool.is_some() {
             for target_tier in [0u8, 1u8, 2u8] {
@@ -809,16 +804,16 @@ fn collect_ranked_group_candidates(
                         {
                             continue;
                         }
-                        if push_candidate(&c.node_id, true) {
+                        if push_candidate(&c.node_id, true, 2) {
                             return out;
                         }
                     }
                 }
             }
         }
-        // Gate-rejected candidates preserving ok -> probed finite score -> distinct score order,
-        // strictly stratified by `Tier 0 > Tier 1 > Tier 2` and non-UDP-only first while excluding
-        // explicit gate violations.
+        // Gate-rejected candidates (buckets 3-4) preserving ok -> probed finite score -> distinct
+        // score order, strictly stratified by `Tier 0 > Tier 1 > Tier 2` and non-UDP-only first
+        // while excluding explicit gate violations.
         for target_tier in [0u8, 1u8, 2u8] {
             for want_udp_only in [false, true] {
                 for c in report.gate_rejected.iter().filter(|c| c.ok) {
@@ -827,7 +822,7 @@ fn collect_ranked_group_candidates(
                     {
                         continue;
                     }
-                    if push_candidate(&c.node_id, true) {
+                    if push_candidate(&c.node_id, true, 3) {
                         return out;
                     }
                 }
@@ -849,7 +844,7 @@ fn collect_ranked_group_candidates(
                     {
                         continue;
                     }
-                    if push_candidate(&c.node_id, true) {
+                    if push_candidate(&c.node_id, true, 4) {
                         return out;
                     }
                 }
@@ -870,7 +865,7 @@ fn collect_ranked_group_candidates(
                             {
                                 continue;
                             }
-                            if push_candidate(&c.node_id, true) {
+                            if push_candidate(&c.node_id, true, 4) {
                                 return out;
                             }
                         }
@@ -880,8 +875,8 @@ fn collect_ranked_group_candidates(
         }
     }
 
-    // Fallback to enabled member order starting right after `active_node_id`, respecting explicit
-    // Google/Gemini gate restrictions and stratifying by `Tier 0 > Tier 1 > Tier 2` + non-UDP-only first.
+    // Fallback to enabled member order (bucket 5) starting right after `active_node_id`, respecting
+    // explicit Google/Gemini gate restrictions and stratifying by `Tier 0 > Tier 1 > Tier 2` + non-UDP-only first.
     let mut enabled_members: Vec<&str> = Vec::new();
     let mut member_seen: HashSet<&str> = HashSet::new();
     if !group.member_node_ids.is_empty() {
@@ -917,7 +912,7 @@ fn collect_ranked_group_candidates(
                 {
                     continue;
                 }
-                if push_candidate(id, true) {
+                if push_candidate(id, true, 5) {
                     return out;
                 }
             }
@@ -928,11 +923,11 @@ fn collect_ranked_group_candidates(
 }
 
 
-/// Rank up to `max_candidates` backup nodes for watchdog failover using the same 5-tier priority
-/// order as `pick_best_group_candidate`, excluding both `active_node_id` and nodes currently in
-/// `cooldown_node_ids` or active runtime cooldown in `health_pool`. If every non-active member is
-/// in cooldown, relaxes the cooldown filter as a last resort while still excluding `active_node_id`.
-pub(crate) fn pick_group_candidates_with_cooldown_and_runtime(
+/// Rank up to `max_candidates` backup nodes for watchdog failover, preserving the exact health/gate
+/// stratum bucket (`0..=5`) for each candidate so outer failover prioritization (e.g. provider
+/// diversification and pre-acceleration preference) never promotes `gate_rejected` or unhealthy
+/// nodes ahead of healthy gate-passing nodes.
+pub(crate) fn pick_group_candidates_with_buckets_and_runtime(
     group: &MultiGroup,
     nodes: &[ProxyNode],
     snaps: &HashMap<String, ProbeSnapshot>,
@@ -941,8 +936,8 @@ pub(crate) fn pick_group_candidates_with_cooldown_and_runtime(
     health_pool: Option<&NodeHealthPool>,
     now: Instant,
     max_candidates: usize,
-) -> Vec<String> {
-    let ranked = collect_ranked_group_candidates(
+) -> Vec<(String, u8)> {
+    let ranked = collect_ranked_group_candidates_with_buckets(
         group,
         nodes,
         snaps,
@@ -962,7 +957,7 @@ pub(crate) fn pick_group_candidates_with_cooldown_and_runtime(
         return ranked;
     }
     let empty = HashSet::new();
-    collect_ranked_group_candidates(
+    collect_ranked_group_candidates_with_buckets(
         group,
         nodes,
         snaps,
@@ -973,6 +968,37 @@ pub(crate) fn pick_group_candidates_with_cooldown_and_runtime(
         false,
         max_candidates,
     )
+}
+
+
+/// Rank up to `max_candidates` backup nodes for watchdog failover using the same 5-tier priority
+/// order as `pick_best_group_candidate`, excluding both `active_node_id` and nodes currently in
+/// `cooldown_node_ids` or active runtime cooldown in `health_pool`. If every non-active member is
+/// in cooldown, relaxes the cooldown filter as a last resort while still excluding `active_node_id`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn pick_group_candidates_with_cooldown_and_runtime(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    active_node_id: Option<&str>,
+    cooldown_node_ids: &HashSet<String>,
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+    max_candidates: usize,
+) -> Vec<String> {
+    pick_group_candidates_with_buckets_and_runtime(
+        group,
+        nodes,
+        snaps,
+        active_node_id,
+        cooldown_node_ids,
+        health_pool,
+        now,
+        max_candidates,
+    )
+    .into_iter()
+    .map(|(id, _)| id)
+    .collect()
 }
 
 
@@ -1678,10 +1704,26 @@ mod tests {
         );
         assert_eq!(g_missing_bw.active_node_id.as_deref(), Some("home-5"));
 
-        // 2. Real positive measured low upload (`up_mbps = Some(0.9) < 2.0`) DOES trigger switch to healthy Tier-0 peer.
+        // 1b. Healthy Tier-0 `家宽5` whose latest `builtin_upload` failed (`ok=false`) while storage
+        //     backfilled historical `25.0 Mbps` MUST STILL stay protected and NOT be hijacked as `0.0 < 2.0`.
+        let mut snaps_backfilled_fail = snaps.clone();
+        let s_bf = snaps_backfilled_fail.get_mut("home-5").unwrap();
+        s_bf.up_mbps = Some(25.0);
+        s_bf.per_probe_up_mbps.insert("builtin_upload".into(), 25.0);
+        s_bf.per_probe_ok.insert("builtin_upload".into(), false);
+        let mut g_bf = base_group.clone();
+        let dec_bf = reconcile_group_best_node_in_memory(&mut g_bf, &nodes, &snaps_backfilled_fail);
+        assert!(
+            dec_bf.is_none(),
+            "reconcile must NOT hijack healthy active node with failed upload + backfilled historical rate, got {dec_bf:?}"
+        );
+        assert_eq!(g_bf.active_node_id.as_deref(), Some("home-5"));
+
+        // 2. Real positive measured low upload (`up_mbps = Some(0.9) < 2.0`, `ok=true`) DOES trigger switch to healthy Tier-0 peer.
         let mut snaps_measured_slow = snaps.clone();
         let s_slow = snaps_measured_slow.get_mut("home-5").unwrap();
         s_slow.up_mbps = Some(0.9);
+        s_slow.per_probe_ok.insert("builtin_upload".into(), true);
         s_slow
             .per_probe_up_mbps
             .insert("builtin_upload".into(), 0.9);

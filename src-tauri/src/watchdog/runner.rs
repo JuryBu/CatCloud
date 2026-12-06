@@ -16,8 +16,8 @@ use super::policy::{
     collect_enabled_group_member_ids_from_summaries, dual_health_to_runtime,
     evaluate_storm_assisted_tick, evaluate_watchdog_active_health_tick, format_dual_probe_summary,
     format_trigger_reason, format_watchdog_decision_log_line, is_watchdog_high_throughput,
-    resolve_node_compiled_proxy, resolve_watchdog_switch_close_policy,
-    should_suppress_watchdog_for_high_throughput,
+    prioritize_watchdog_failover_candidates, resolve_effective_watchdog_switch_close_policy,
+    resolve_node_compiled_proxy, should_suppress_watchdog_for_high_throughput,
 };
 use super::preaccel_guard::{PreAccelGuardState, maybe_run_preaccel_guard_tick};
 use super::probes::{
@@ -26,8 +26,8 @@ use super::probes::{
 };
 use super::{
     WATCHDOG_ACTIVE_PROBE_TIMEOUT_MS, WATCHDOG_CANDIDATE_PROBE_TIMEOUT_MS, WATCHDOG_INTERVAL_SECS,
-    WATCHDOG_RECOVERY_LIMIT, WATCHDOG_STORM_STRIKE_WINDOW, WATCHDOG_STORM_WAKE_DEBOUNCE_MS,
-    WATCHDOG_SWEEP_BATCH_SIZE, WATCHDOG_SWEEP_TIMEOUT_MS,
+    WATCHDOG_MAX_FAILOVER_CANDIDATES, WATCHDOG_RECOVERY_LIMIT, WATCHDOG_STORM_STRIKE_WINDOW,
+    WATCHDOG_STORM_WAKE_DEBOUNCE_MS, WATCHDOG_SWEEP_BATCH_SIZE, WATCHDOG_SWEEP_TIMEOUT_MS,
 };
 
 pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
@@ -44,7 +44,6 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
         };
 
         const ALL_CANDIDATES_FAILED_BACKOFF: Duration = Duration::from_secs(180);
-        const MAX_FAILOVER_CANDIDATES: usize = 4;
 
         let mut consecutive_fail_counts: HashMap<String, u32> = HashMap::new();
         let mut consecutive_degraded_counts: HashMap<String, u32> = HashMap::new();
@@ -546,7 +545,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         let health_pool_snap = st.snapshot_node_health_pool();
 
                         // Re-read latest group, nodes, and probe snapshots under a brief sync lock
-                        // before ranking up to 4 backup candidates fused with runtime health pool.
+                        // before ranking up to `WATCHDOG_MAX_FAILOVER_CANDIDATES` backup candidates
+                        // fused with the runtime health pool, pre-acceleration preference, and
+                        // cross-provider diversification.
                         let candidate_plan = st.storage.lock().ok().and_then(|db| {
                             let latest_group = db.get_multi_group(&group.id).ok().flatten()?;
                             let latest_nodes = db.list_nodes().ok()?;
@@ -565,8 +566,13 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     latest_group.primary_probe_id.as_deref(),
                                 )
                                 .unwrap_or_default();
-                            let candidate_ids =
-                                commands::pick_group_candidates_with_cooldown_and_runtime(
+                            let preaccel_active = cfg.preaccel.enabled
+                                && db
+                                    .list_preaccel_relays(true)
+                                    .map(|relays| !relays.is_empty())
+                                    .unwrap_or(false);
+                            let full_ranked_bucketed =
+                                commands::pick_group_candidates_with_buckets_and_runtime(
                                     &latest_group,
                                     &latest_nodes,
                                     &snaps,
@@ -574,8 +580,17 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     &switch_out_cooldowns,
                                     Some(&health_pool_snap),
                                     rank_now,
-                                    MAX_FAILOVER_CANDIDATES,
+                                    latest_nodes.len().max(WATCHDOG_MAX_FAILOVER_CANDIDATES),
                                 );
+                            let candidate_ids = prioritize_watchdog_failover_candidates(
+                                full_ranked_bucketed,
+                                &latest_active,
+                                &latest_nodes,
+                                &snaps,
+                                trigger,
+                                preaccel_active,
+                                WATCHDOG_MAX_FAILOVER_CANDIDATES,
+                            );
                             if candidate_ids.is_empty() {
                                 return Some((latest_group, latest_nodes, snaps, Vec::new()));
                             }
@@ -713,10 +728,12 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             let current_probe_summary = format_dual_probe_summary(health);
                             let trigger_reason_text = format_trigger_reason(trigger);
 
-                            // Guard #3: sequentially dual-probe top 4 candidates outside sync locks
+                            // Guard #3: sequentially dual-probe top candidates outside sync locks
                             // with retry-before-penalize (`timeout=3500ms`), and run bounded
                             // pre-switch cleanliness verification (`<= 6s` total budget, max 2 live
                             // probes) so dirty/hijacked backups are skipped BEFORE switching.
+                            let bypass_ht_guard = storm_alert.is_some()
+                                || matches!(trigger, WatchdogFailoverTrigger::TotalOutage { .. });
                             let probed_total = candidates.len();
                             let mut probed_results: Vec<((String, String), DualProbeHealth)> =
                                 Vec::with_capacity(probed_total);
@@ -727,7 +744,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             for (cand_id, cand_name, cand_compiled) in candidates {
                                 if st.shutting_down.load(Ordering::SeqCst)
                                     || st.probe_running.load(Ordering::SeqCst)
-                                    || (storm_alert.is_none() && is_watchdog_high_throughput(&st))
+                                    || (!bypass_ht_guard && is_watchdog_high_throughput(&st))
                                 {
                                     break;
                                 }
@@ -744,7 +761,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 probed_this_round.insert(cand_id.clone());
                                 if st.shutting_down.load(Ordering::SeqCst)
                                     || st.probe_running.load(Ordering::SeqCst)
-                                    || (storm_alert.is_none() && is_watchdog_high_throughput(&st))
+                                    || (!bypass_ht_guard && is_watchdog_high_throughput(&st))
                                 {
                                     break;
                                 }
@@ -831,10 +848,12 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 choose_verified_candidate_from_probes(trigger, &probed_results)
                             {
                                 // Re-check latest user config and high-throughput state right
-                                // before failover so we never interrupt active transfers or mode changes.
+                                // before failover so we never interrupt active transfers or mode
+                                // changes; confirmed TotalOutage / storm failover bypasses the
+                                // global high-throughput block so a dead active node is never trapped.
                                 let latest_cfg = st.snapshot_config();
                                 let ht_now = is_watchdog_high_throughput(&st);
-                                let blocked_by_ht = storm_alert.is_none() && ht_now;
+                                let blocked_by_ht = !bypass_ht_guard && ht_now;
                                 let aborted_by_env = latest_cfg.route_mode != RouteTargetMode::Group
                                     || latest_cfg.proxy_mode == ProxyMode::Direct
                                     || st.probe_running.load(Ordering::SeqCst)
@@ -880,18 +899,17 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                             ),
                                         );
                                     } else {
-                                        // Guard #5: smooth migration on partial degradation never
-                                        // force-kills live streams; storm failover during high
-                                        // throughput also preserves existing healthy transfers.
-                                        let (mut close_old_override, mut keep_existing_connections) =
-                                            resolve_watchdog_switch_close_policy(
+                                        // Guard #5: smooth migration on partial degradation keeps
+                                        // live streams intact, whereas TotalOutage and
+                                        // RepeatedSessionStorm strictly honor the group's
+                                        // SwitchMode (draining stale connections under
+                                        // ForceCloseOld even during high-throughput retries).
+                                        let (close_old_override, keep_existing_connections) =
+                                            resolve_effective_watchdog_switch_close_policy(
                                                 trigger,
                                                 &latest_group.switch_mode,
+                                                ht_now,
                                             );
-                                        if ht_now {
-                                            close_old_override = Some(false);
-                                            keep_existing_connections = true;
-                                        }
                                         let expected_active = latest_group.active_node_id.as_deref();
                                         let switch_res =
                                             commands::select_group_node_in_place_checked_internal(
@@ -944,23 +962,28 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 } else {
                                                     "单源兜底"
                                                 };
+                                                let conn_action_note = if keep_existing_connections {
+                                                    "不断开存量连接"
+                                                } else {
+                                                    "已断开旧节点存量连接"
+                                                };
                                                 let reason = match trigger {
                                                     WatchdogFailoverTrigger::TotalOutage {
                                                         fail_count,
                                                     } => format!(
-                                                        "原节点连续 {fail_count} 次双源健康探活失败，已自动切换至{health_tag}备用节点（{verified_delay_ms} ms）"
+                                                        "原节点连续 {fail_count} 次双源健康探活失败，已自动切换至{health_tag}备用节点（{verified_delay_ms} ms，{conn_action_note}）"
                                                     ),
                                                     WatchdogFailoverTrigger::SustainedDegraded {
                                                         degraded_rounds,
                                                         failed_source,
                                                     } => format!(
-                                                        "原节点连续 {degraded_rounds} 轮对 {failed_source} 单源超时（部分丢包），已平滑切换至{health_tag}节点（{verified_delay_ms} ms，不断开存量连接）"
+                                                        "原节点连续 {degraded_rounds} 轮对 {failed_source} 单源超时（部分丢包），已平滑切换至{health_tag}节点（{verified_delay_ms} ms，{conn_action_note}）"
                                                     ),
                                                     WatchdogFailoverTrigger::RepeatedSessionStorm {
                                                         burst_count,
                                                         strikes_in_window,
                                                     } => format!(
-                                                        "原节点在 15 分钟内第 {strikes_in_window} 次突发断流风暴（10 秒内 {burst_count} 次失败），已平滑切换至{health_tag}节点（{verified_delay_ms} ms，不断开存量连接）"
+                                                        "原节点在 15 分钟内第 {strikes_in_window} 次突发断流风暴（10 秒内 {burst_count} 次失败），已自动切换至{health_tag}节点（{verified_delay_ms} ms，{conn_action_note}）"
                                                     ),
                                                 };
 

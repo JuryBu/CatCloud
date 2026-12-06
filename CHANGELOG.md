@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.2.16] - 2026-12-07
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.2.16-windows-x64-setup.exe`（安装版）或 `CatCloud-0.2.16-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.2.16-windows-arm64-setup.exe` 或 `CatCloud-0.2.16-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.2.16-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.2.16-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 故障与断流风暴切线彻底排空旧连接、阻断失败测速历史高分误排与故障切备跨订阅源及提速优选
+- **看门狗故障/断流风暴切线彻底排空旧连接**：
+  - 修正看门狗在触发 `TotalOutage`（双源全挂）与 `RepeatedSessionStorm`（连续断流风暴）时不再强行覆写为保留存量连接，严格遵守分组 `ForceCloseOld` / `GracefulNewOnly` 切换策略；
+  - 高吞吐保活守卫收敛至 `SustainedDegraded`（单源部分劣化），不再于高并发重试/传输期拦停已确认双源全挂的切线或阻断故障清旧连，同步如实记录是否已断开存量连接；
+  - 分组切线清旧连接增加 `80ms` 二次扫尾以回收切换瞬间刚建成的旧流，并在旧节点出口独占且未被其他活跃单节点或分组复用时（含 IPv6/尾点规范化与失败闭环保护）同步排空对应旧出口的孤儿 `Inner` 多路复用隧道；同步统一空名称分组编译名解析与自动择优切线清旧连路径。
+- **阻断最新测速失败节点凭历史高分霸榜误排**：
+  - 保留前端卡片与快照对历史带宽参考值的展示不变，同时在公式评分与自动选优引擎中严格过滤最新结果已失败（`per_probe_ok == false`）的上传/下载探针回填速率（涵盖内置与自定义探针及失败主探针不回退原则）；
+  - 同步对齐现役健康连通节点的乐观保护上下文，避免最新单次测速超时但历史回填有效的在用节点被误判低速切换。
+- **故障切备严守健康与纯净度分层并新增提速优先与跨订阅源避撞**：
+  - 看门狗故障切备先拉取带健康/硬门禁桶号的全量候选，再于同桶、同 Google 纯净度分层（Tier 0 > Tier 1 > Tier 2）与同传输类型内，优先选择可享受国内 443 提速或真国内入口专线的节点（将受迫裸直连节点 `entry_direct_verified` 延后兜底），并在双源全挂或断流风暴时优先切换至不同订阅源与不同入口主机的备用节点，降低同集群连环故障概率；同步将单轮备选探活上限扩展至 6 名并统一日志口径。
+
 ## [0.2.15] - 2026-12-06
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

@@ -663,6 +663,26 @@ pub async fn select_single_node_internal(
 }
 
 
+fn resolve_compiled_group_name(group: &MultiGroup) -> String {
+    let trimmed = group.name.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let id_trimmed = group.id.trim();
+    if !id_trimmed.is_empty() {
+        return id_trimmed.to_string();
+    }
+    catcloud_core::core_adapter::config_compiler::DEFAULT_FALLBACK_GROUP_NAME.to_string()
+}
+
+fn normalize_endpoint_host(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 async fn select_group_node_core(
     app: &AppHandle,
     state: &AppState,
@@ -676,7 +696,17 @@ async fn select_group_node_core(
     let _switching_guard = SwitchingActiveGuard::enter(app, state);
     let _cfg_guard = state.config_transition_lock.lock().await;
     let prev_cfg = state.snapshot_config();
-    let (mut group, prev_group, target_node, prev_id, prev_node_name, snap, prev_main_route) = {
+    let (
+        mut group,
+        prev_group,
+        target_node,
+        prev_id,
+        prev_node_name,
+        effective_activate_group,
+        prev_exclusive_endpoint,
+        snap,
+        prev_main_route,
+    ) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let group = db
             .get_multi_group(&group_id)
@@ -699,17 +729,95 @@ async fn select_group_node_core(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("未找到指定节点（{node_id}）"))?;
         let prev_id = group.active_node_id.clone();
-        let prev_node_name = prev_node_name_hint.or_else(|| {
-            prev_id
-                .as_deref()
-                .and_then(|id| db.get_node(id).ok().flatten())
-                .map(|n| n.name)
+        let prev_node = prev_id
+            .as_deref()
+            .and_then(|id| db.get_node(id).ok().flatten());
+        let prev_node_name =
+            prev_node_name_hint.or_else(|| prev_node.as_ref().map(|n| n.name.clone()));
+        let effective_activate_group = should_activate_group_on_node_select(
+            activate_group,
+            group.independent_routing,
+            &group.id,
+            prev_cfg.route_mode,
+            prev_cfg.active_group_id.as_deref(),
+        );
+        // Fail-closed exclusivity check before closing `Inner` tunnels for `prev_node`:
+        // verify neither `target_node`, an active single-node main route, nor any other active
+        // multi-group (including LB groups and implicit first-member groups) shares `(host, port)`.
+        let prev_exclusive_endpoint = prev_node.as_ref().and_then(|prev| {
+            let prev_host = normalize_endpoint_host(&prev.server);
+            let target_host = normalize_endpoint_host(&target_node.server);
+            if prev.id == target_node.id
+                || prev_host.is_empty()
+                || prev.port == 0
+                || (prev_host == target_host && prev.port == target_node.port)
+            {
+                return None;
+            }
+            let Ok(all_groups) = db.list_multi_groups() else {
+                return None;
+            };
+            let Ok(all_nodes) = db.list_nodes() else {
+                return None;
+            };
+            let matches_prev = |n: &catcloud_core::models::ProxyNode| {
+                n.port == prev.port && normalize_endpoint_host(&n.server) == prev_host
+            };
+            // 1. Check active single-node primary route when this switch stays in-place.
+            if !effective_activate_group && prev_cfg.route_mode == RouteTargetMode::Single {
+                if let Some(single_id) = prev_cfg.active_single_node_id.as_deref() {
+                    if all_nodes
+                        .iter()
+                        .any(|n| n.enabled && n.id == single_id && matches_prev(n))
+                    {
+                        return None;
+                    }
+                }
+            }
+            // 2. Check every other non-circuit-open multi-group (both LB pools & selector groups).
+            for other_g in all_groups
+                .iter()
+                .filter(|g| g.id != group.id && g.state != catcloud_core::models::MultiGroupState::CircuitOpen)
+            {
+                let is_lb = matches!(
+                    other_g.mode,
+                    catcloud_core::models::MultiGroupMode::LoadBalanceConsistentHash
+                        | catcloud_core::models::MultiGroupMode::LoadBalanceRoundRobin
+                );
+                if is_lb {
+                    let lb_uses_prev = all_nodes.iter().any(|n| {
+                        n.enabled
+                            && matches_prev(n)
+                            && is_valid_group_member(other_g, &n.id, &all_nodes)
+                    });
+                    if lb_uses_prev {
+                        return None;
+                    }
+                } else if let Some(other_active) =
+                    crate::commands::resolve_valid_group_active_node(other_g, &all_nodes)
+                {
+                    if matches_prev(&other_active) {
+                        return None;
+                    }
+                }
+            }
+            Some((prev.server.trim().to_string(), prev.port))
         });
         let snap = db
             .get_probe_snapshot(&target_node.id, group.primary_probe_id.as_deref())
             .map_err(|e| e.to_string())?;
         let prev_route = snapshot_prev_main_route(state, &prev_cfg, &db);
-        (group, prev_group, target_node, prev_id, prev_node_name, snap, prev_route)
+        (
+            group,
+            prev_group,
+            target_node,
+            prev_id,
+            prev_node_name,
+            effective_activate_group,
+            prev_exclusive_endpoint,
+            snap,
+            prev_route,
+        )
     };
 
     let mut members_changed = false;
@@ -728,13 +836,6 @@ async fn select_group_node_core(
         db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
     }
 
-    let effective_activate_group = should_activate_group_on_node_select(
-        activate_group,
-        group.independent_routing,
-        &group.id,
-        prev_cfg.route_mode,
-        prev_cfg.active_group_id.as_deref(),
-    );
     let mut cfg = (*prev_cfg).clone();
     let was_single = cfg.route_mode == RouteTargetMode::Single;
     let active_group_changed = cfg.active_group_id.as_deref() != Some(group.id.as_str());
@@ -781,11 +882,12 @@ async fn select_group_node_core(
                 }
             }
         }
+        let compiled_group_name = resolve_compiled_group_name(&group);
         let target_proxy_name =
             state.resolve_compiled_proxy_name(&target_node.id, &target_node.name);
         if let Err(e) = state
             .adapter
-            .select_group_proxy(&group.name, &target_proxy_name)
+            .select_group_proxy(&compiled_group_name, &target_proxy_name)
             .await
         {
             if let Ok(db) = state.storage.lock() {
@@ -811,7 +913,7 @@ async fn select_group_node_core(
             // guaranteed to reconnect promptly, and log errors instead of silently swallowing them.
             match state
                 .adapter
-                .close_stale_group_connections_except(&group.name, &target_proxy_name)
+                .close_stale_group_connections_except(&compiled_group_name, &target_proxy_name)
                 .await
             {
                 Ok(closed) => {
@@ -828,6 +930,30 @@ async fn select_group_node_core(
                     );
                 }
             }
+            // Also drain lingering `Inner` pre-acceleration tunnels targeting the exclusive old
+            // exit node endpoint (e.g. dead AnyTLS/Trojan multiplexed sessions) without touching
+            // `DIRECT` or any other active route sharing the same endpoint.
+            if let Some((ref prev_srv, prev_port)) = prev_exclusive_endpoint {
+                match state
+                    .adapter
+                    .close_orphan_inner_connections_for_endpoint(prev_srv, prev_port)
+                    .await
+                {
+                    Ok(inner_closed) => {
+                        closed_connections = closed_connections.saturating_add(inner_closed);
+                    }
+                    Err(err) => {
+                        state.log_app_event(
+                            "warning",
+                            "节点切换",
+                            &format!(
+                                "分组「{}」切换至 {} 后清理旧节点预加速隧道未完全成功：{err}",
+                                group.name, target_node.name
+                            ),
+                        );
+                    }
+                }
+            }
             // When switching primary route (e.g. Single -> Group or Group A -> Group B), also close
             // lingering connections on the previous primary route so clients don't stay pinned to it.
             if route_cfg_changed {
@@ -835,11 +961,11 @@ async fn select_group_node_core(
                     resolve_prev_main_route_close_spec(
                         prev,
                         RouteTargetMode::Group,
-                        &group.name,
+                        &compiled_group_name,
                         Some(target_node.id.as_str()),
                     )
                 }) {
-                    if old_group != &group.name {
+                    if old_group != &compiled_group_name {
                         match state
                             .adapter
                             .close_connections_for_group_or_node(
@@ -1014,12 +1140,7 @@ pub async fn circuit_break_group_to_reject_internal(
         group.state = catcloud_core::models::MultiGroupState::CircuitOpen;
         group.active_node_id = None;
         db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
-        let trimmed = group.name.trim();
-        let cname = if trimmed.is_empty() {
-            catcloud_core::core_adapter::config_compiler::DEFAULT_FALLBACK_GROUP_NAME.to_string()
-        } else {
-            trimmed.to_string()
-        };
+        let cname = resolve_compiled_group_name(&group);
         (prev_group, cname, is_lb)
     };
 
@@ -1387,7 +1508,7 @@ pub async fn reconcile_group_best_node_internal(
     sync_live_core: bool,
     emit_notification: bool,
 ) -> Result<Option<SwitchResultDto>, String> {
-    let (group_name, switch_mode, decision, target_node_region, target_snap) = {
+    let (group_name, compiled_group_name, switch_mode, decision, target_node_region, target_snap) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let Some(mut group) = db
             .get_multi_group(group_id)
@@ -1423,7 +1544,8 @@ pub async fn reconcile_group_best_node_internal(
             .map(|n| n.region_code.clone())
             .unwrap_or_else(|| "--".to_string());
         let snap = snaps.get(&dec.to_node_id).cloned();
-        (group.name, group.switch_mode, dec, target_region, snap)
+        let compiled_group_name = resolve_compiled_group_name(&group);
+        (group.name, compiled_group_name, group.switch_mode, dec, target_region, snap)
     };
 
     let mut closed_connections = 0usize;
@@ -1433,26 +1555,19 @@ pub async fn reconcile_group_best_node_internal(
             state.resolve_compiled_proxy_name(&decision.to_node_id, &decision.to_node_name);
         if let Err(err) = state
             .adapter
-            .select_group_proxy(&group_name, &target_proxy_name)
+            .select_group_proxy(&compiled_group_name, &target_proxy_name)
             .await
         {
             live_switch_ok = false;
             tracing::debug!(
-                group = %group_name,
+                group = %compiled_group_name,
                 proxy = %target_proxy_name,
                 "reconcile_group_best_node_internal hot-switch skipped: {err}"
             );
         } else if matches!(switch_mode, SwitchMode::ForceCloseOld) {
-            let prev_compiled_name = decision.from_node_id.as_deref().map(|pid| {
-                state.resolve_compiled_proxy_name(pid, &decision.from_node_name)
-            });
-            let prev_target = prev_compiled_name
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or(Some(decision.from_node_name.as_str()));
             if let Ok(closed) = state
                 .adapter
-                .close_connections_for_group_or_node(Some(&group_name), prev_target)
+                .close_stale_group_connections_except(&compiled_group_name, &target_proxy_name)
                 .await
             {
                 closed_connections = closed;
