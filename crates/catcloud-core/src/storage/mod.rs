@@ -1,0 +1,207 @@
+use crate::error::{CatError, CatResult};
+use crate::models::{MultiGroup, PreAccelRelay, ProbeDefinition};
+use rusqlite::{Connection, Transaction};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+
+mod groups;
+mod helpers;
+mod nodes;
+mod preaccel_rules;
+mod probes;
+mod schema;
+mod subscriptions;
+#[cfg(test)]
+mod tests;
+
+pub use probes::is_confirmed_google_dirty_record;
+
+/// Current SQLite schema version tracked via `PRAGMA user_version`.
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
+
+/// Strategy used by `Storage::update_subscription_nodes_with_mode` when updating an existing
+/// subscription group with newly fetched, captured, or imported nodes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionUpdateMode {
+    /// Keep only nodes present in the incoming payload while reusing existing node IDs
+    /// (first by exact `id`, then by `node_dedup_fingerprint`) to preserve probe history
+    /// and multi-group references.
+    ReplaceLatest,
+    /// Preserve all existing nodes and their IDs, updating in-place any matching fingerprint
+    /// nodes and inserting only truly new fingerprints.
+    MergeDedup,
+}
+
+/// Summary returned by `Storage::update_subscription_nodes_with_mode`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubscriptionNodesUpdateResult {
+    pub sub_id: String,
+    pub kept_count: usize,
+    pub added_count: usize,
+    pub replaced_count: usize,
+    pub total_count: usize,
+    pub id_remap: HashMap<String, String>,
+}
+
+/// Strategy for reconciling subscription traffic quota and expiry metadata when merging two
+/// subscription groups (`source` into `target`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeTrafficPolicy {
+    /// Preserve the target subscription's existing traffic usage, total quota, and expiry date.
+    #[default]
+    KeepTarget,
+    /// Adopt the source subscription's traffic usage, total quota, and expiry date onto the target.
+    KeepSource,
+    /// Sum both subscriptions' traffic usage and total quota, picking the earlier expiry date.
+    SumTraffic,
+    /// Clear traffic usage, total quota, and expiry date on the merged subscription.
+    Clear,
+}
+
+impl MergeTrafficPolicy {
+    pub fn parse_opt(raw: Option<&str>) -> CatResult<Self> {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::KeepTarget);
+        };
+        match trimmed.to_ascii_lowercase().as_str() {
+            "keep_target" => Ok(Self::KeepTarget),
+            "keep_source" => Ok(Self::KeepSource),
+            "sum_traffic" => Ok(Self::SumTraffic),
+            "clear" => Ok(Self::Clear),
+            other => Err(CatError::Validation(format!(
+                "无效的合并流量统计策略：{other}（支持 keep_target / keep_source / sum_traffic / clear）"
+            ))),
+        }
+    }
+}
+
+/// Summary returned by `Storage::merge_subscriptions`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MergeSubscriptionsResult {
+    pub target_sub_id: String,
+    pub source_sub_id: String,
+    pub moved_count: usize,
+    pub deduplicated_count: usize,
+    pub total_count: usize,
+    pub id_remap: HashMap<String, String>,
+}
+
+/// Consistent snapshot of backup-managed SQLite entities (`multi_groups`, `preaccel_relays`,
+/// `probe_definitions`) used for atomic backup restore and deterministic rollback.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BackupDbSnapshot {
+    pub groups: Vec<MultiGroup>,
+    pub relays: Vec<PreAccelRelay>,
+    pub probes: Vec<ProbeDefinition>,
+}
+
+/// SQLite persistence layer backed by bundled `rusqlite` in WAL mode.
+pub struct Storage {
+    conn: Connection,
+}
+
+impl Storage {
+    /// Open (or create) an on-disk SQLite database, apply required PRAGMAs, and run migrations.
+    pub fn open(path: &Path) -> CatResult<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        let mut storage = Self { conn };
+        storage.configure_pragmas()?;
+        storage.migrate()?;
+        let _ = storage.repair_misclassified_cn_region_codes();
+        Ok(storage)
+    }
+
+    /// Open an isolated in-memory SQLite database (primarily for tests and ephemeral dry-runs).
+    pub fn open_in_memory() -> CatResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        let mut storage = Self { conn };
+        storage.configure_pragmas()?;
+        storage.migrate()?;
+        let _ = storage.repair_misclassified_cn_region_codes();
+        Ok(storage)
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    fn configure_pragmas(&self) -> CatResult<()> {
+        self.conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -1024;
+            PRAGMA mmap_size = 0;
+            PRAGMA wal_autocheckpoint = 200;
+            ",
+        )?;
+        self.conn.set_prepared_statement_cache_capacity(24);
+        Ok(())
+    }
+
+    /// Release cached prepared statements, run a passive WAL checkpoint, and shrink SQLite
+    /// page-cache memory back to the OS. Best-effort: logs errors at debug level and never panics.
+    pub fn compact_memory(&self) {
+        self.conn.flush_prepared_statement_cache();
+        if let Err(err) = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);") {
+            tracing::debug!("sqlite passive wal_checkpoint skipped during compact_memory: {err}");
+        }
+        if let Err(err) = self.conn.execute_batch("PRAGMA shrink_memory;") {
+            tracing::debug!("sqlite shrink_memory skipped during compact_memory: {err}");
+        }
+    }
+
+    pub fn schema_version(&self) -> CatResult<u32> {
+        let v: i64 = self
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        Ok(v.max(0) as u32)
+    }
+
+    pub fn journal_mode(&self) -> CatResult<String> {
+        let mode: String = self
+            .conn
+            .query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
+        Ok(mode)
+    }
+
+    pub fn foreign_keys_enabled(&self) -> CatResult<bool> {
+        let enabled: i64 = self
+            .conn
+            .query_row("PRAGMA foreign_keys;", [], |row| row.get(0))?;
+        Ok(enabled != 0)
+    }
+
+    pub fn busy_timeout_ms(&self) -> CatResult<i64> {
+        let ms: i64 = self
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))?;
+        Ok(ms)
+    }
+
+    /// Execute an atomic closure inside a SQLite transaction; any error rolls back all writes.
+    pub fn in_transaction<T, F>(&mut self, op: F) -> CatResult<T>
+    where
+        F: FnOnce(&Transaction<'_>) -> CatResult<T>,
+    {
+        let tx = self.conn.transaction()?;
+        let res = op(&tx)?;
+        tx.commit()?;
+        Ok(res)
+    }
+}

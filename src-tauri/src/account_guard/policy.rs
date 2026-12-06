@@ -1,0 +1,682 @@
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use catcloud_core::models::{MultiGroup, ProbeSnapshot, ProxyNode};
+use catcloud_core::probe::account_guard::{AccountGuardService, AccountGuardVerdict};
+use chrono::{DateTime, Utc};
+
+use crate::commands::{
+    self, AccountGuardEventDto, AccountGuardStatusDto, AccountGuardTargetStatusDto,
+};
+
+use super::{
+    ACCOUNT_GUARD_ALL_DIRTY_BACKOFF_SECS, ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS,
+    ACCOUNT_GUARD_MAX_RECENT_EVENTS, PreSwitchVerifyOutcome,
+};
+
+#[derive(Debug, Clone)]
+pub(super) struct GuardTargetSpec {
+    pub(super) target_kind: &'static str,
+    pub(super) group: Option<MultiGroup>,
+    pub(super) active_node: ProxyNode,
+    pub(super) active_node_id_in_db: Option<String>,
+    pub(super) required_services: Vec<AccountGuardService>,
+    pub(super) prewarm_candidates: Vec<ProxyNode>,
+}
+
+/// Compute the oldest (`min`) timestamp across every required L1 account-guard probe inside
+/// `snap.per_probe_tested_at`. Returns `None` if any required service has never been probed,
+/// deliberately ignoring top-level `snap.tested_at` (which L0 latency checks overwrite).
+pub(crate) fn oldest_required_l1_tested_at(
+    snap: Option<&ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+) -> Option<DateTime<Utc>> {
+    let snap = snap?;
+    if required_services.is_empty() {
+        return None;
+    }
+    let mut oldest: Option<DateTime<Utc>> = None;
+    for svc in required_services {
+        let raw = snap.per_probe_tested_at.get(svc.probe_id())?;
+        let parsed = DateTime::parse_from_rfc3339(raw.trim())
+            .ok()?
+            .with_timezone(&Utc);
+        oldest = Some(match oldest {
+            Some(cur) if cur <= parsed => cur,
+            _ => parsed,
+        });
+    }
+    oldest
+}
+
+/// Compute the newest (`max`) L1 timestamp across all required services AND any recorded L1
+/// unlock/google probes (falling back to top-level `snap.tested_at`), so a node recently flagged
+/// `proxy_risk` by any L1 probe (even outside `required_services`) honors the dirty recheck
+/// cooldown instead of being immediately re-probed.
+pub(crate) fn latest_required_l1_tested_at(
+    snap: Option<&ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+) -> Option<DateTime<Utc>> {
+    let snap = snap?;
+    let mut newest: Option<DateTime<Utc>> = None;
+    let parse_and_merge = |target: &mut Option<DateTime<Utc>>, raw: &str| {
+        if let Ok(parsed) = DateTime::parse_from_rfc3339(raw.trim()) {
+            let utc = parsed.with_timezone(&Utc);
+            *target = Some(match *target {
+                Some(cur) if cur >= utc => cur,
+                _ => utc,
+            });
+        }
+    };
+    for svc in required_services {
+        if let Some(raw) = snap.per_probe_tested_at.get(svc.probe_id()) {
+            parse_and_merge(&mut newest, raw);
+        }
+    }
+    for (pid, raw) in &snap.per_probe_tested_at {
+        if pid == "builtin_google_cn" || pid.starts_with("builtin_unlock_") {
+            parse_and_merge(&mut newest, raw);
+        }
+    }
+    if newest.is_none() && !snap.tested_at.trim().is_empty() {
+        parse_and_merge(&mut newest, &snap.tested_at);
+    }
+    newest
+}
+
+/// Resolve tiered anti-whitewash cooldown duration (in seconds) for background dirty-node
+/// rechecks based on the node's confirmed 24-hour Google dirty incident count:
+/// - `0` incidents: `Some(min_age_secs)` (preserves existing 30m default for non-Google / AI-only dirty nodes);
+/// - `1` incident: `Some(min_age_secs.max(7200))` (2 hours);
+/// - `2` incidents: `Some(min_age_secs.max(21600))` (6 hours);
+/// - `>= 3` incidents: `None` (blocks automatic background whitewash rechecks for 24h).
+pub(crate) fn stale_dirty_recheck_cooldown_secs(
+    recent_google_dirty_count: u32,
+    min_age_secs: i64,
+) -> Option<i64> {
+    let base = min_age_secs.max(60);
+    match recent_google_dirty_count {
+        0 => Some(base),
+        1 => Some(base.max(7_200)),
+        2 => Some(base.max(21_600)),
+        _ => None,
+    }
+}
+
+/// Choose the number of independent HTTP/1.1 `www.google.com/` verification passes for L1
+/// account-guard checks: nodes with any confirmed Google dirty incident in the last 24 hours
+/// are strictly verified with 3 passes (`3`), while clean nodes default to `2`.
+pub(crate) fn google_home_passes_for_snapshot(snap: Option<&ProbeSnapshot>) -> usize {
+    if snap.is_some_and(|s| s.recent_google_dirty_count > 0) {
+        3
+    } else {
+        2
+    }
+}
+
+/// Pick up to `limit` enabled group members that are currently flagged dirty/restricted by stale
+/// L1 snapshots, applying tiered anti-whitewash cooldowns based on `recent_google_dirty_count`:
+/// - When `allow_repeat_offender_fallback == false` (normal background cycles), nodes with
+///   `recent_google_dirty_count >= 3` in the past 24 hours are strictly excluded from auto-recheck.
+/// - When `allow_repeat_offender_fallback == true` (all-dirty group failover rescue only),
+///   `>= 3` repeat-offender nodes may be rechecked once older than `min_age_secs`, ranked strictly
+///   behind lower-incident nodes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pick_stale_dirty_recheck_candidates(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+    exclude_ids: &HashSet<String>,
+    min_age_secs: i64,
+    now_utc: DateTime<Utc>,
+    limit: usize,
+    allow_repeat_offender_fallback: bool,
+) -> Vec<ProxyNode> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let fallback_min_secs = min_age_secs.max(60);
+    let mut eligible: Vec<(u32, f64, i64, String, ProxyNode)> = Vec::new();
+    for node in nodes {
+        if !node.enabled || exclude_ids.contains(&node.id) {
+            continue;
+        }
+        if !commands::is_valid_group_member(group, &node.id, nodes) {
+            continue;
+        }
+        let Some(snap) = snaps.get(&node.id) else {
+            continue;
+        };
+        if evaluate_fresh_snapshot_risk(snap, required_services).is_none() {
+            continue;
+        }
+        let Some(cooldown_secs) =
+            stale_dirty_recheck_cooldown_secs(snap.recent_google_dirty_count, min_age_secs)
+                .or_else(|| allow_repeat_offender_fallback.then_some(fallback_min_secs))
+        else {
+            continue;
+        };
+        // Require a parseable timestamp strictly older than the tiered cooldown so freshly
+        // flagged dirty records are never immediately whitewashed.
+        let mut latest_ts = latest_required_l1_tested_at(Some(snap), required_services);
+        if let Some(dirty_raw) = snap.last_google_dirty_at.as_deref() {
+            if let Ok(parsed_dirty) = DateTime::parse_from_rfc3339(dirty_raw.trim()) {
+                let dirty_utc = parsed_dirty.with_timezone(&Utc);
+                latest_ts = Some(match latest_ts {
+                    Some(cur) if cur >= dirty_utc => cur,
+                    _ => dirty_utc,
+                });
+            }
+        }
+        let Some(ts) = latest_ts else {
+            continue;
+        };
+        if now_utc.signed_duration_since(ts) < chrono::Duration::seconds(cooldown_secs) {
+            continue;
+        }
+        let up_mbps = snap
+            .up_mbps
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        eligible.push((
+            snap.recent_google_dirty_count,
+            up_mbps,
+            ts.timestamp(),
+            node.id.clone(),
+            node.clone(),
+        ));
+    }
+    eligible.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    eligible.into_iter().take(limit).map(|(_, _, _, _, n)| n).collect()
+}
+
+/// Return `true` when `snap` lacks any required L1 check or its oldest required L1 record is
+/// at least `stale_snapshot_min` minutes old.
+pub(crate) fn is_l1_snapshot_stale(
+    snap: Option<&ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(oldest) = oldest_required_l1_tested_at(snap, required_services) else {
+        return true;
+    };
+    let threshold = chrono::Duration::minutes(stale_snapshot_min.clamp(5, 1440) as i64);
+    now.signed_duration_since(oldest) >= threshold
+}
+
+/// Evaluate whether a still-fresh cached `ProbeSnapshot` already proves explicit account risk
+/// for `required_services`.
+pub(crate) fn evaluate_fresh_snapshot_risk(
+    snap: &ProbeSnapshot,
+    required_services: &[AccountGuardService],
+) -> Option<Vec<String>> {
+    let mut reasons = Vec::new();
+    if snap.ip_risk_level.as_deref() == Some("proxy_risk") {
+        reasons.push("多源 IP 风险库判定为高危代理/滥用 IP".to_string());
+    }
+    for svc in required_services {
+        match svc {
+            AccountGuardService::GoogleClean => {
+                if snap.google_clean == Some(false) {
+                    reasons.push("Google 地区纯净度检测未通过（存在送中或风控限制）".to_string());
+                }
+            }
+            AccountGuardService::Gemini => {
+                if snap.unlocked_sites.get("gemini") == Some(&false) {
+                    reasons.push("Gemini 地区访问受限".to_string());
+                }
+            }
+            AccountGuardService::Claude => {
+                if snap.unlocked_sites.get("claude") == Some(&false) {
+                    reasons.push("Claude 地区访问受限".to_string());
+                }
+            }
+            AccountGuardService::ChatGpt => {
+                if snap.unlocked_sites.get("chatgpt") == Some(&false) {
+                    reasons.push("ChatGPT 地区访问受限".to_string());
+                }
+            }
+            AccountGuardService::Windsurf => {
+                if snap.unlocked_sites.get("windsurf") == Some(&false) {
+                    reasons.push("Windsurf 地区访问受限".to_string());
+                }
+            }
+        }
+    }
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons)
+    }
+}
+
+pub(super) fn state_severity(state: &str) -> u8 {
+    match state {
+        "risk_alert" => 6,
+        "switched" => 5,
+        "checking" => 4,
+        "inconclusive" => 3,
+        "protected" => 2,
+        "idle" => 1,
+        _ => 0,
+    }
+}
+
+pub(crate) fn aggregate_overall_guard_state(
+    enabled: bool,
+    running: bool,
+    targets: &[AccountGuardTargetStatusDto],
+) -> String {
+    if !enabled {
+        return "disabled".to_string();
+    }
+    if running {
+        return "checking".to_string();
+    }
+    targets
+        .iter()
+        .max_by_key(|t| state_severity(&t.state))
+        .map(|t| t.state.clone())
+        .unwrap_or_else(|| "idle".to_string())
+}
+
+pub(super) fn active_signature_for_targets(targets: &[GuardTargetSpec]) -> Vec<(String, String)> {
+    targets
+        .iter()
+        .map(|t| {
+            let scope = t
+                .group
+                .as_ref()
+                .map(|g| g.id.clone())
+                .unwrap_or_else(|| "__single__".to_string());
+            (scope, t.active_node.id.clone())
+        })
+        .collect()
+}
+
+pub(super) fn push_recent_event(events: &mut Vec<AccountGuardEventDto>, event: AccountGuardEventDto) {
+    events.insert(0, event);
+    if events.len() > ACCOUNT_GUARD_MAX_RECENT_EVENTS {
+        events.truncate(ACCOUNT_GUARD_MAX_RECENT_EVENTS);
+    }
+}
+
+pub(super) fn push_unique_service(vec: &mut Vec<AccountGuardService>, svc: AccountGuardService) {
+    if !vec.contains(&svc) {
+        vec.push(svc);
+    }
+}
+
+pub(super) fn build_target_status_from_verdict(
+    target: &GuardTargetSpec,
+    verdict: &AccountGuardVerdict,
+    override_state: Option<&str>,
+    switched_from: Option<String>,
+    switched_to: Option<String>,
+    closed_connections: usize,
+) -> AccountGuardTargetStatusDto {
+    let (default_state, exit_country, ip_risk_level, checked_services, failed_services, reasons, checked_at) =
+        match verdict {
+            AccountGuardVerdict::Clean {
+                exit_country,
+                ip_risk_level,
+                checked_services,
+                checked_at,
+            } => (
+                "protected",
+                exit_country.clone(),
+                ip_risk_level.clone(),
+                checked_services.clone(),
+                Vec::new(),
+                Vec::new(),
+                Some(checked_at.clone()),
+            ),
+            AccountGuardVerdict::RiskDetected {
+                reasons,
+                failed_services,
+                exit_country,
+                ip_risk_level,
+                checked_services,
+                checked_at,
+            } => (
+                "risk_alert",
+                exit_country.clone(),
+                ip_risk_level.clone(),
+                checked_services.clone(),
+                failed_services.clone(),
+                reasons.clone(),
+                Some(checked_at.clone()),
+            ),
+            AccountGuardVerdict::Inconclusive {
+                reasons,
+                exit_country,
+                ip_risk_level,
+                checked_services,
+                checked_at,
+            } => (
+                "inconclusive",
+                exit_country.clone(),
+                ip_risk_level.clone(),
+                checked_services.clone(),
+                Vec::new(),
+                reasons.clone(),
+                Some(checked_at.clone()),
+            ),
+        };
+    AccountGuardTargetStatusDto {
+        target_kind: target.target_kind.to_string(),
+        group_id: target.group.as_ref().map(|g| g.id.clone()),
+        group_name: target.group.as_ref().map(|g| g.name.clone()),
+        node_id: Some(target.active_node.id.clone()),
+        node_name: Some(target.active_node.name.clone()),
+        state: override_state.unwrap_or(default_state).to_string(),
+        exit_country,
+        ip_risk_level,
+        checked_services,
+        failed_services,
+        reasons,
+        checked_at,
+        last_switched_from: switched_from,
+        last_switched_to: switched_to,
+        closed_connections,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GuardCycleMode {
+    Manual,
+    FullPeriodic,
+    TargetedRetryOrStale,
+}
+
+pub(super) struct GuardCycleOutcome {
+    pub(super) status: AccountGuardStatusDto,
+    pub(super) covered_all_targets: bool,
+}
+
+#[derive(Default)]
+pub(super) struct GuardBackoffTracker {
+    pub(super) inconclusive_counts: HashMap<String, usize>,
+    pub(super) inconclusive_until: HashMap<String, Instant>,
+    pub(super) all_dirty_group_until: HashMap<String, Instant>,
+}
+
+impl GuardBackoffTracker {
+    pub(super) fn clear_all(&mut self) {
+        self.inconclusive_counts.clear();
+        self.inconclusive_until.clear();
+        self.all_dirty_group_until.clear();
+    }
+
+    pub(super) fn clear_node(&mut self, node_id: &str) {
+        self.inconclusive_counts.remove(node_id);
+        self.inconclusive_until.remove(node_id);
+    }
+
+    pub(super) fn prune_inactive(&mut self, active_node_ids: &HashSet<&str>) {
+        self.inconclusive_counts
+            .retain(|nid, _| active_node_ids.contains(nid.as_str()));
+        self.inconclusive_until
+            .retain(|nid, _| active_node_ids.contains(nid.as_str()));
+    }
+
+    pub(super) fn record_inconclusive(&mut self, node_id: &str, now: Instant) -> Duration {
+        let count = self.inconclusive_counts.entry(node_id.to_string()).or_insert(0);
+        let idx = (*count).min(ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS.len() - 1);
+        let dur = Duration::from_secs(ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS[idx]);
+        *count = count.saturating_add(1);
+        self.inconclusive_until.insert(node_id.to_string(), now + dur);
+        dur
+    }
+
+    pub(super) fn is_node_in_inconclusive_backoff(&self, node_id: &str, now: Instant) -> bool {
+        self.inconclusive_until
+            .get(node_id)
+            .is_some_and(|until| now < *until)
+    }
+
+    pub(super) fn is_node_inconclusive_retry_due(&self, node_id: &str, now: Instant) -> bool {
+        self.inconclusive_until
+            .get(node_id)
+            .is_some_and(|until| *until <= now)
+    }
+
+    pub(super) fn has_due_inconclusive_retry(&self, active_node_ids: &HashSet<&str>, now: Instant) -> bool {
+        self.inconclusive_until
+            .iter()
+            .any(|(nid, until)| active_node_ids.contains(nid.as_str()) && *until <= now)
+    }
+
+    pub(super) fn next_inconclusive_retry_at(
+        &self,
+        active_node_ids: &HashSet<&str>,
+        now: Instant,
+    ) -> Option<Instant> {
+        self.inconclusive_until
+            .iter()
+            .filter(|(nid, until)| active_node_ids.contains(nid.as_str()) && **until > now)
+            .map(|(_, until)| *until)
+            .min()
+    }
+
+    pub(super) fn earliest_active_inconclusive_until(
+        &self,
+        active_node_ids: &HashSet<&str>,
+    ) -> Option<Instant> {
+        self.inconclusive_until
+            .iter()
+            .filter(|(nid, _)| active_node_ids.contains(nid.as_str()))
+            .map(|(_, until)| *until)
+            .min()
+    }
+
+    pub(super) fn record_group_all_dirty(&mut self, group_id: &str, now: Instant) {
+        self.all_dirty_group_until.insert(
+            group_id.to_string(),
+            now + Duration::from_secs(ACCOUNT_GUARD_ALL_DIRTY_BACKOFF_SECS),
+        );
+    }
+
+    pub(super) fn clear_group_all_dirty(&mut self, group_id: &str) {
+        self.all_dirty_group_until.remove(group_id);
+    }
+
+    pub(super) fn is_group_all_dirty_backoff(&self, group_id: &str, now: Instant) -> bool {
+        self.all_dirty_group_until
+            .get(group_id)
+            .is_some_and(|until| now < *until)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn should_probe_guard_target(
+    mode: GuardCycleMode,
+    node_id: &str,
+    snap: Option<&ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    backoffs: &GuardBackoffTracker,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    match mode {
+        GuardCycleMode::Manual => true,
+        GuardCycleMode::FullPeriodic => !backoffs.is_node_in_inconclusive_backoff(node_id, now_inst),
+        GuardCycleMode::TargetedRetryOrStale => {
+            if backoffs.is_node_in_inconclusive_backoff(node_id, now_inst) {
+                return false;
+            }
+            backoffs.is_node_inconclusive_retry_due(node_id, now_inst)
+                || is_l1_snapshot_stale(snap, required_services, stale_snapshot_min, now_utc)
+        }
+    }
+}
+
+pub(super) fn select_target_indices_for_guard_cycle(
+    mode: GuardCycleMode,
+    targets: &[GuardTargetSpec],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    stale_snapshot_min: u32,
+    backoffs: &GuardBackoffTracker,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+) -> Vec<usize> {
+    targets
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            should_probe_guard_target(
+                mode,
+                &t.active_node.id,
+                snaps.get(&t.active_node.id),
+                &t.required_services,
+                stale_snapshot_min,
+                backoffs,
+                now_inst,
+                now_utc,
+            )
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+pub(super) fn compute_next_check_remaining(
+    mode: GuardCycleMode,
+    covered_all_targets: bool,
+    interval: Duration,
+    last_periodic_run_at: Option<Instant>,
+    earliest_active_retry: Option<Instant>,
+    now: Instant,
+) -> Duration {
+    let periodic_remaining =
+        if matches!(mode, GuardCycleMode::Manual | GuardCycleMode::FullPeriodic)
+            || (last_periodic_run_at.is_none() && covered_all_targets)
+        {
+            interval
+        } else if let Some(last) = last_periodic_run_at {
+            (last + interval).saturating_duration_since(now)
+        } else {
+            interval
+        };
+    match earliest_active_retry {
+        Some(until) => periodic_remaining.min(until.saturating_duration_since(now)),
+        None => periodic_remaining,
+    }
+}
+
+pub(super) fn compute_guard_loop_next_sleep(
+    now_inst: Instant,
+    interval: Duration,
+    last_periodic_run_at: Option<Instant>,
+    pending_switch_debounce_until: Option<Instant>,
+    next_inconclusive_retry_at: Option<Instant>,
+    inconclusive_retry_due: bool,
+    debounce_waiting: bool,
+) -> Duration {
+    let mut next_sleep = Duration::from_secs(30);
+    if let Some(deadline) = pending_switch_debounce_until {
+        if deadline > now_inst {
+            next_sleep = next_sleep.min(deadline.saturating_duration_since(now_inst));
+        }
+    }
+    if let Some(last) = last_periodic_run_at {
+        let due_at = last + interval;
+        if due_at > now_inst {
+            next_sleep = next_sleep.min(due_at.saturating_duration_since(now_inst));
+        } else {
+            next_sleep = next_sleep.min(Duration::from_secs(5));
+        }
+    }
+    if let Some(retry_at) = next_inconclusive_retry_at {
+        if retry_at > now_inst {
+            next_sleep = next_sleep.min(retry_at.saturating_duration_since(now_inst));
+        }
+    }
+    if inconclusive_retry_due && debounce_waiting {
+        next_sleep = next_sleep.max(Duration::from_secs(1));
+    }
+    next_sleep.max(Duration::from_millis(100))
+}
+
+/// Bounded pre-switch cleanliness verification gate invoked from `watchdog.rs` inside the
+/// failover candidate loop before committing a backup node switch.
+/// When `budget == Duration::ZERO`, executes ONLY the 0 ms fresh-snapshot risk check without
+/// Helper: when a live pre-switch verification cannot complete (lock busy, budget exhausted,
+/// timeout, or inconclusive probe), fail-CLOSED (`RiskDetected`) whenever the candidate already
+/// carries a confirmed risk verdict in its latest DB snapshot OR any confirmed Google dirty hit
+/// within the last 24 hours. Only candidates with a clean/unknown history may fail-open during
+/// emergency failover.
+pub(super) fn resolve_pre_switch_fallback_outcome(
+    effective_snap: Option<&ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+    fallback_reason: String,
+) -> PreSwitchVerifyOutcome {
+    if let Some(snap) = effective_snap {
+        let mut block_reasons: Vec<String> = Vec::new();
+        if let Some(reasons) = evaluate_fresh_snapshot_risk(snap, required_services) {
+            block_reasons.extend(reasons);
+        }
+        if snap.recent_google_dirty_count > 0 {
+            let dirty_note = format!(
+                "近 24h 已确认送中 {} 次且未能实时验净，禁止盲切放行",
+                snap.recent_google_dirty_count
+            );
+            if !block_reasons.iter().any(|r| r.contains("24h")) {
+                block_reasons.push(dirty_note);
+            }
+        }
+        if !block_reasons.is_empty() {
+            return PreSwitchVerifyOutcome::RiskDetected {
+                reasons: block_reasons,
+            };
+        }
+    }
+    PreSwitchVerifyOutcome::Inconclusive {
+        reason: fallback_reason,
+    }
+}
+
+/// Evaluate a fresh L1 snapshot on the 0 ms pre-switch fast path.
+/// - Confirmed risks -> immediately return `Some(RiskDetected)`.
+/// - When Google protection is required and the candidate has >= 3 confirmed dirty hits in the
+///   last 24 hours, reject immediately (aligning with the 24h ban against auto-rehabilitating
+///   chronic hijacked nodes).
+/// - When the candidate has 1–2 confirmed dirty hits in the last 24 hours, refuse the 0 ms fast
+///   path (`None`) so the caller must perform live 3-pass verification (or fail closed if busy).
+/// - Only fresh snapshots with zero risk and zero 24h dirty hits return `Some(Clean)`.
+pub(super) fn evaluate_pre_switch_fresh_snapshot(
+    effective_snap: Option<&ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    now_utc: DateTime<Utc>,
+) -> Option<PreSwitchVerifyOutcome> {
+    if is_l1_snapshot_stale(effective_snap, required_services, stale_snapshot_min, now_utc) {
+        return None;
+    }
+    if let Some(snap) = effective_snap {
+        if let Some(reasons) = evaluate_fresh_snapshot_risk(snap, required_services) {
+            return Some(PreSwitchVerifyOutcome::RiskDetected { reasons });
+        }
+        if required_services.contains(&AccountGuardService::GoogleClean) {
+            if snap.recent_google_dirty_count >= 3 {
+                return Some(PreSwitchVerifyOutcome::RiskDetected {
+                    reasons: vec![format!(
+                        "近 24h 已确认送中 {} 次（高频送中节点禁止切入）",
+                        snap.recent_google_dirty_count
+                    )],
+                });
+            }
+            if snap.recent_google_dirty_count > 0 {
+                return None;
+            }
+        }
+    }
+    Some(PreSwitchVerifyOutcome::Clean)
+}

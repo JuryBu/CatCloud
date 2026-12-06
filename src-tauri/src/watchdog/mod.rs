@@ -1,0 +1,41 @@
+//! Multi-group health watchdog and automatic failover engine.
+//!
+//! Periodically probes active nodes and round-robin backup candidates via dual independent
+//! 204 origins (Google + Cloudflare), enforcing retry-before-penalize, high-throughput
+//! transfer suppression, exponential backoff cooldowns, anti-ping-pong protection, and
+//! atomic `watchdog-state.json` persistence.
+
+use std::time::Duration;
+
+mod policy;
+mod probes;
+mod runner;
+mod storm;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use runner::spawn_group_strategy_watchdog;
+pub use storm::{SessionStormAlert, SessionStormTracker};
+
+pub(super) const WATCHDOG_PROBE_PRIMARY_URL: &str = "https://www.gstatic.com/generate_204";
+pub(super) const WATCHDOG_PROBE_SECONDARY_URL: &str = "https://cp.cloudflare.com/generate_204";
+pub(super) const WATCHDOG_DEGRADED_THRESHOLD_ROUNDS: u32 = 4;
+pub(super) const WATCHDOG_INTERVAL_SECS: u64 = 25;
+pub(super) const WATCHDOG_RETRY_DELAY_MS: u64 = 1500;
+pub(super) const WATCHDOG_ACTIVE_PROBE_TIMEOUT_MS: u64 = 4500;
+pub(super) const WATCHDOG_CANDIDATE_PROBE_TIMEOUT_MS: u64 = 3500;
+pub(super) const WATCHDOG_SWEEP_BATCH_SIZE: usize = 3;
+pub(super) const WATCHDOG_SWEEP_TIMEOUT_MS: u64 = 3000;
+pub(super) const WATCHDOG_RECOVERY_LIMIT: usize = 2;
+
+pub(super) const WATCHDOG_STORM_BURST_WINDOW: Duration = Duration::from_secs(10);
+pub(super) const WATCHDOG_STORM_BURST_THRESHOLD: usize = 6;
+pub(super) const WATCHDOG_STORM_WAKE_COOLDOWN: Duration = Duration::from_secs(12);
+pub(super) const WATCHDOG_STORM_ALERT_TTL: Duration = Duration::from_secs(45);
+pub(super) const WATCHDOG_STORM_DIRECT_OUTAGE_WINDOW: Duration = Duration::from_secs(15);
+pub(super) const WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD: usize = 3;
+pub(super) const WATCHDOG_STORM_STRIKE_WINDOW: Duration = Duration::from_secs(900);
+pub(super) const WATCHDOG_STORM_STRIKE_THRESHOLD: u32 = 2;
+pub(super) const WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP: usize = 64;
+pub(super) const WATCHDOG_STORM_MAX_TRACKED_GROUPS: usize = 32;
+pub(super) const WATCHDOG_STORM_WAKE_DEBOUNCE_MS: u64 = 1200;

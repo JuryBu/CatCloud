@@ -1,0 +1,1275 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use catcloud_core::models::{MultiGroup, MultiGroupMode, ProxyMode, RouteTargetMode};
+use catcloud_core::strategy::health_pool::{RuntimeDualHealth, WatchdogDecisionEvent};
+use tauri::{Emitter, Manager};
+
+use crate::commands::{self, AppState};
+
+use super::policy::{
+    DualProbeHealth, WatchdogFailoverTrigger, WatchdogTickDecision,
+    build_watchdog_backoff_entries, build_watchdog_candidate_traces,
+    build_watchdog_cooldown_entries, choose_verified_candidate_from_probes,
+    collect_enabled_group_member_ids_from_summaries, dual_health_to_runtime,
+    evaluate_storm_assisted_tick, evaluate_watchdog_active_health_tick, format_dual_probe_summary,
+    format_trigger_reason, format_watchdog_decision_log_line, is_watchdog_high_throughput,
+    resolve_node_compiled_proxy, resolve_watchdog_switch_close_policy,
+    should_suppress_watchdog_for_high_throughput,
+};
+use super::probes::{
+    maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput,
+    probe_compiled_proxy_dual_health_with_retry, probe_node_batch_bounded,
+};
+use super::{
+    WATCHDOG_ACTIVE_PROBE_TIMEOUT_MS, WATCHDOG_CANDIDATE_PROBE_TIMEOUT_MS, WATCHDOG_INTERVAL_SECS,
+    WATCHDOG_RECOVERY_LIMIT, WATCHDOG_STORM_STRIKE_WINDOW, WATCHDOG_STORM_WAKE_DEBOUNCE_MS,
+    WATCHDOG_SWEEP_BATCH_SIZE, WATCHDOG_SWEEP_TIMEOUT_MS,
+};
+
+pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
+    let app_h = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Ok(http_client) = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(6))
+            .build()
+        else {
+            tracing::warn!("failed to initialize multi-group strategy watchdog HTTP client");
+            return;
+        };
+
+        const ALL_CANDIDATES_FAILED_BACKOFF: Duration = Duration::from_secs(180);
+        const MAX_FAILOVER_CANDIDATES: usize = 4;
+
+        let mut consecutive_fail_counts: HashMap<String, u32> = HashMap::new();
+        let mut consecutive_degraded_counts: HashMap<String, u32> = HashMap::new();
+        let mut last_auto_switch_at: HashMap<String, Instant> = HashMap::new();
+        let mut failed_group_backoff_until: HashMap<String, Instant> = HashMap::new();
+        let mut last_checked_node: HashMap<String, String> = HashMap::new();
+        let mut storm_strikes: HashMap<(String, String), VecDeque<Instant>> = HashMap::new();
+        let mut last_ht_recovery_refresh_at: HashMap<String, Instant> = HashMap::new();
+
+        loop {
+            let wake_notify = app_h
+                .try_state::<AppState>()
+                .map(|st| Arc::clone(&st.watchdog_wake_notify));
+            let woken_by_storm = if let Some(ref notify) = wake_notify {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(WATCHDOG_INTERVAL_SECS)) => false,
+                    _ = notify.notified() => true,
+                }
+            } else {
+                tokio::time::sleep(Duration::from_secs(WATCHDOG_INTERVAL_SECS)).await;
+                false
+            };
+
+            if woken_by_storm {
+                // Brief debounce so a short error burst finishes coalescing before probing.
+                tokio::time::sleep(Duration::from_millis(WATCHDOG_STORM_WAKE_DEBOUNCE_MS)).await;
+            }
+
+            let Some(st) = app_h.try_state::<AppState>() else {
+                break;
+            };
+            if st.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+
+            // Skip health checks while isolated speed probes are saturating local bandwidth
+            // (do NOT drain pending storm alerts here so real storms survive brief probes).
+            if st.probe_running.load(Ordering::SeqCst) {
+                continue;
+            }
+
+            let cfg = st.snapshot_config();
+            if cfg.proxy_mode == ProxyMode::Direct {
+                let _ = st.drain_session_storm_alerts();
+                consecutive_fail_counts.clear();
+                consecutive_degraded_counts.clear();
+                continue;
+            }
+
+            if !st.adapter.has_live_controller().await {
+                let _ = st.drain_session_storm_alerts();
+                consecutive_fail_counts.clear();
+                consecutive_degraded_counts.clear();
+                continue;
+            }
+            let rt = st.adapter.runtime_status().await;
+            if !rt.running {
+                let _ = st.drain_session_storm_alerts();
+                consecutive_fail_counts.clear();
+                consecutive_degraded_counts.clear();
+                continue;
+            }
+
+            let mut pending_storms = st.drain_session_storm_alerts();
+            let high_throughput = is_watchdog_high_throughput(&st);
+            let has_pending_storms = !pending_storms.is_empty();
+
+            let secret = st.adapter.controller_secret().await;
+            let ctrl_host = match rt.controller_host.trim() {
+                "" | "0.0.0.0" | "::" => "127.0.0.1".to_string(),
+                h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+                h => h.to_string(),
+            };
+
+            // Guard #1: suppress routine probing & reset failure counters whenever sustained
+            // high-throughput traffic (>= 256 KiB/s within the 10s sliding window) is active and
+            // no session-storm alert is pending. Still allow a throttled read-only recovery probe
+            // for active nodes stuck in Failed/Degraded so post-outage red badges self-clear.
+            if should_suppress_watchdog_for_high_throughput(high_throughput, has_pending_storms) {
+                consecutive_fail_counts.clear();
+                consecutive_degraded_counts.clear();
+                maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput(
+                    &app_h,
+                    &st,
+                    &cfg,
+                    &http_client,
+                    &ctrl_host,
+                    rt.controller_port,
+                    &secret,
+                    &mut last_ht_recovery_refresh_at,
+                    &mut failed_group_backoff_until,
+                )
+                .await;
+                tracing::debug!(
+                    "group strategy watchdog skipped routine round: active high-throughput transfer detected"
+                );
+                continue;
+            }
+
+            if woken_by_storm && !has_pending_storms {
+                continue;
+            }
+
+            // When high throughput is active and we only bypassed Guard #1 due to a confirmed
+            // session storm, restrict this round strictly to storm-affected groups and skip
+            // unrelated read-only / background sweeps.
+            let storm_only_round = woken_by_storm || (high_throughput && has_pending_storms);
+
+            // Single-node mode: run one read-only dual 204 health check (no failover) so the
+            // home page and floating capsule always receive fresh real-time latency.
+            if cfg.route_mode == RouteTargetMode::Single {
+                consecutive_fail_counts.clear();
+                consecutive_degraded_counts.clear();
+                if storm_only_round {
+                    if high_throughput {
+                        maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput(
+                            &app_h,
+                            &st,
+                            &cfg,
+                            &http_client,
+                            &ctrl_host,
+                            rt.controller_port,
+                            &secret,
+                            &mut last_ht_recovery_refresh_at,
+                            &mut failed_group_backoff_until,
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+                let single_target: Option<(String, String)> = st.storage.lock().ok().and_then(|db| {
+                    let nodes = db.list_node_summaries().ok()?;
+                    let active = cfg
+                        .active_single_node_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|id| nodes.iter().find(|n| n.id == id && n.enabled))
+                        .or_else(|| nodes.iter().find(|n| n.enabled))?;
+                    let compiled = st.resolve_compiled_proxy_name(&active.id, &active.name);
+                    Some((active.id.clone(), compiled))
+                });
+                if let Some((node_id, compiled_proxy)) = single_target {
+                    let health = probe_compiled_proxy_dual_health_with_retry(
+                        &http_client,
+                        &ctrl_host,
+                        rt.controller_port,
+                        &secret,
+                        &compiled_proxy,
+                        WATCHDOG_ACTIVE_PROBE_TIMEOUT_MS,
+                        &st.shutting_down,
+                    )
+                    .await;
+                    if !st.shutting_down.load(Ordering::SeqCst)
+                        && !st.probe_running.load(Ordering::SeqCst)
+                        && !is_watchdog_high_throughput(&st)
+                    {
+                        let (rt_h, rt_ms) = dual_health_to_runtime(health);
+                        st.record_node_health_probe(&node_id, rt_h, rt_ms);
+                        commands::emit_runtime_snapshot(&app_h, &st);
+                    }
+                }
+                continue;
+            }
+
+            // Snapshot groups & lightweight node summaries under a brief sync lock; NEVER hold across `.await`.
+            let snapshot_res = st.storage.lock().ok().map(|db| {
+                (
+                    db.list_multi_groups().unwrap_or_default(),
+                    db.list_node_summaries().unwrap_or_default(),
+                )
+            });
+            let Some((groups, nodes)) = snapshot_res else {
+                continue;
+            };
+            if groups.is_empty() || nodes.is_empty() {
+                continue;
+            }
+
+            let primary_gid = cfg
+                .active_group_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|aid| groups.iter().find(|g| g.id == aid).map(|g| g.id.clone()))
+                .or_else(|| groups.first().map(|g| g.id.clone()));
+
+            let mut failover_groups: Vec<MultiGroup> = Vec::new();
+            let mut readonly_groups: Vec<MultiGroup> = Vec::new();
+            for g in &groups {
+                let is_primary = primary_gid.as_deref() == Some(g.id.as_str());
+                if !(is_primary || g.independent_routing) {
+                    continue;
+                }
+                let supports_failover = matches!(
+                    g.mode,
+                    MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
+                ) && commands::count_enabled_group_members_from_summaries(g, &nodes) >= 2;
+                if supports_failover {
+                    if !failover_groups.iter().any(|existing| existing.id == g.id) {
+                        failover_groups.push(g.clone());
+                    }
+                } else if !readonly_groups.iter().any(|existing| existing.id == g.id) {
+                    readonly_groups.push(g.clone());
+                }
+            }
+
+            consecutive_fail_counts
+                .retain(|gid, _| failover_groups.iter().any(|g| &g.id == gid));
+            consecutive_degraded_counts
+                .retain(|gid, _| failover_groups.iter().any(|g| &g.id == gid));
+            last_auto_switch_at.retain(|gid, _| failover_groups.iter().any(|g| &g.id == gid));
+            failed_group_backoff_until.retain(|gid, until| {
+                Instant::now() < *until && failover_groups.iter().any(|g| &g.id == gid)
+            });
+            last_checked_node.retain(|gid, _| failover_groups.iter().any(|g| &g.id == gid));
+            let retain_now = Instant::now();
+            let valid_failover_gids: HashSet<String> =
+                failover_groups.iter().map(|g| g.id.clone()).collect();
+            st.retain_recently_switched_out(retain_now, &valid_failover_gids);
+            storm_strikes.retain(|(gid, _), strikes| {
+                while let Some(&front) = strikes.front() {
+                    if retain_now.saturating_duration_since(front) > WATCHDOG_STORM_STRIKE_WINDOW {
+                        strikes.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !strikes.is_empty() && failover_groups.iter().any(|g| &g.id == gid)
+            });
+
+            if failover_groups.is_empty() && readonly_groups.is_empty() {
+                continue;
+            }
+
+            let mut should_emit_runtime = false;
+
+            // Read-only latency refresh for single-member groups and non-failover active groups
+            // (skipped on targeted session-storm wakeups to keep storm probing zero-overhead).
+            if !storm_only_round {
+                for group in &readonly_groups {
+                if st.shutting_down.load(Ordering::SeqCst)
+                    || st.probe_running.load(Ordering::SeqCst)
+                    || is_watchdog_high_throughput(&st)
+                {
+                    break;
+                }
+                let Some(active_node) =
+                    commands::resolve_valid_group_active_node_summary(group, &nodes)
+                else {
+                    continue;
+                };
+                let compiled_proxy =
+                    st.resolve_compiled_proxy_name(&active_node.id, &active_node.name);
+                let health = probe_compiled_proxy_dual_health_with_retry(
+                    &http_client,
+                    &ctrl_host,
+                    rt.controller_port,
+                    &secret,
+                    &compiled_proxy,
+                    WATCHDOG_ACTIVE_PROBE_TIMEOUT_MS,
+                    &st.shutting_down,
+                )
+                .await;
+                if !st.shutting_down.load(Ordering::SeqCst)
+                    && !st.probe_running.load(Ordering::SeqCst)
+                    && !is_watchdog_high_throughput(&st)
+                {
+                    let (rt_h, rt_ms) = dual_health_to_runtime(health);
+                    st.record_node_health_probe(&active_node.id, rt_h, rt_ms);
+                    commands::emit_runtime_snapshot(&app_h, &st);
+                }
+            }
+            }
+
+            let mut handled_any_storm_group = false;
+
+            for group in failover_groups {
+                if st.shutting_down.load(Ordering::SeqCst)
+                    || st.probe_running.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                let g_proxy_name = if group.name.trim().is_empty() {
+                    group.id.as_str()
+                } else {
+                    group.name.trim()
+                };
+                let is_primary_group = primary_gid.as_deref() == Some(group.id.as_str());
+                let storm_alert = pending_storms.remove(g_proxy_name).or_else(|| {
+                    if is_primary_group {
+                        pending_storms
+                            .remove("PROXY")
+                            .or_else(|| pending_storms.remove("GLOBAL"))
+                    } else {
+                        None
+                    }
+                });
+                if storm_alert.is_some() {
+                    handled_any_storm_group = true;
+                }
+                if storm_only_round && storm_alert.is_none() {
+                    continue;
+                }
+                if storm_alert.is_none() && is_watchdog_high_throughput(&st) {
+                    if pending_storms.is_empty() {
+                        consecutive_fail_counts.clear();
+                        consecutive_degraded_counts.clear();
+                        break;
+                    }
+                    consecutive_fail_counts.remove(&group.id);
+                    consecutive_degraded_counts.remove(&group.id);
+                    continue;
+                }
+                let Some(active_node) =
+                    commands::resolve_valid_group_active_node_summary(&group, &nodes)
+                else {
+                    continue;
+                };
+                if last_checked_node.get(&group.id).map(String::as_str)
+                    != Some(active_node.id.as_str())
+                {
+                    consecutive_fail_counts.remove(&group.id);
+                    consecutive_degraded_counts.remove(&group.id);
+                    failed_group_backoff_until.remove(&group.id);
+                    st.set_group_backoff_until(&group.id, None);
+                    last_checked_node.insert(group.id.clone(), active_node.id.clone());
+                }
+
+                let mut effective_active_id = active_node.id.clone();
+                let mut probed_this_round: HashSet<String> = HashSet::new();
+                let in_group_backoff = failed_group_backoff_until
+                    .get(&group.id)
+                    .is_some_and(|until| Instant::now() < *until);
+
+                // Step 1: Active node dual 204 health check with retry-before-penalize (1500ms)
+                // and runtime-health-aware failover when confirmed outage / sustained degradation.
+                if !in_group_backoff {
+                    let compiled_proxy =
+                        st.resolve_compiled_proxy_name(&active_node.id, &active_node.name);
+                    let health = probe_compiled_proxy_dual_health_with_retry(
+                        &http_client,
+                        &ctrl_host,
+                        rt.controller_port,
+                        &secret,
+                        &compiled_proxy,
+                        WATCHDOG_ACTIVE_PROBE_TIMEOUT_MS,
+                        &st.shutting_down,
+                    )
+                    .await;
+                    probed_this_round.insert(active_node.id.clone());
+
+                    if st.shutting_down.load(Ordering::SeqCst)
+                        || st.probe_running.load(Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    // Guard #1 (re-check): abort routine penalty & failover if high-throughput
+                    // transfer started during the probe (never suppress confirmed storm alerts or
+                    // skip remaining storm-affected groups still waiting in `pending_storms`).
+                    if storm_alert.is_none() && is_watchdog_high_throughput(&st) {
+                        tracing::debug!(
+                            group = %group.name,
+                            "group strategy watchdog aborted penalty/failover: high-throughput transfer active"
+                        );
+                        if pending_storms.is_empty() {
+                            consecutive_fail_counts.clear();
+                            consecutive_degraded_counts.clear();
+                            break;
+                        }
+                        consecutive_fail_counts.remove(&group.id);
+                        consecutive_degraded_counts.remove(&group.id);
+                        continue;
+                    }
+
+                    let (rt_health, rt_ms) = dual_health_to_runtime(health);
+                    st.record_node_health_probe(&active_node.id, rt_health, rt_ms);
+                    should_emit_runtime = true;
+
+                    let cooldown = Duration::from_secs(group.cooldown_sec.max(45));
+                    let local_cooldown_elapsed = last_auto_switch_at
+                        .get(&group.id)
+                        .is_none_or(|last| last.elapsed() >= cooldown);
+                    let shared_cooldown_elapsed = st
+                        .group_last_auto_switch_elapsed(&group.id)
+                        .is_none_or(|elapsed| elapsed >= cooldown);
+                    let cooldown_elapsed = local_cooldown_elapsed && shared_cooldown_elapsed;
+                    let required_failures = commands::group_watchdog_failure_threshold(&group);
+
+                    let mut cur_fails = consecutive_fail_counts.get(&group.id).copied().unwrap_or(0);
+                    let mut cur_degraded = consecutive_degraded_counts
+                        .get(&group.id)
+                        .copied()
+                        .unwrap_or(0);
+                    let strike_key = (group.id.clone(), active_node.id.clone());
+                    let tick_decision = if storm_alert.is_some() {
+                        let strikes_entry = storm_strikes.entry(strike_key).or_default();
+                        evaluate_storm_assisted_tick(
+                            health,
+                            storm_alert.as_ref(),
+                            &mut cur_fails,
+                            &mut cur_degraded,
+                            required_failures,
+                            cooldown_elapsed,
+                            strikes_entry,
+                            Instant::now(),
+                        )
+                    } else {
+                        evaluate_watchdog_active_health_tick(
+                            health,
+                            &mut cur_fails,
+                            &mut cur_degraded,
+                            required_failures,
+                            cooldown_elapsed,
+                        )
+                    };
+                    if cur_fails == 0 {
+                        consecutive_fail_counts.remove(&group.id);
+                    } else {
+                        consecutive_fail_counts.insert(group.id.clone(), cur_fails);
+                    }
+                    if cur_degraded == 0 {
+                        consecutive_degraded_counts.remove(&group.id);
+                    } else {
+                        consecutive_degraded_counts.insert(group.id.clone(), cur_degraded);
+                    }
+
+                    let failover_trigger = match tick_decision {
+                        WatchdogTickDecision::HoldHealthy => None,
+                        WatchdogTickDecision::HoldTransient { count, threshold } => {
+                            tracing::debug!(
+                                group = %group.name,
+                                node = %active_node.name,
+                                count,
+                                threshold,
+                                "group strategy watchdog observed transient anomaly (holding)"
+                            );
+                            None
+                        }
+                        WatchdogTickDecision::HoldStormFirstStrike {
+                            burst_count,
+                            strikes,
+                        } => {
+                            st.log_app_event(
+                                "warning",
+                                "自动切优",
+                                &format!(
+                                    "分组「{}」当前节点「{}」在 10 秒内出现 {burst_count} 次连接断流风暴，实时复测已自愈（15 分钟内第 {strikes} 次观察，暂保持当前节点）",
+                                    group.name, active_node.name
+                                ),
+                            );
+                            None
+                        }
+                        WatchdogTickDecision::HoldCooldown => {
+                            tracing::debug!(
+                                group = %group.name,
+                                node = %active_node.name,
+                                "group strategy watchdog holding failover during cooldown"
+                            );
+                            None
+                        }
+                        WatchdogTickDecision::Trigger(trigger) => Some(trigger),
+                    };
+
+                    if let Some(trigger) = failover_trigger {
+                        // Guard #2: combine `NodeHealthPool` exponential backoff with shared
+                        // per-group recently-switched-out anti-ping-pong cooldowns.
+                        let rank_now = Instant::now();
+                        let switch_out_cooldowns =
+                            st.active_recently_switched_out_for_group(&group.id, rank_now);
+                        let health_pool_snap = st.snapshot_node_health_pool();
+
+                        // Re-read latest group, nodes, and probe snapshots under a brief sync lock
+                        // before ranking up to 4 backup candidates fused with runtime health pool.
+                        let candidate_plan = st.storage.lock().ok().and_then(|db| {
+                            let latest_group = db.get_multi_group(&group.id).ok().flatten()?;
+                            let latest_nodes = db.list_nodes().ok()?;
+                            let latest_active = commands::resolve_valid_group_active_node(
+                                &latest_group,
+                                &latest_nodes,
+                            )?;
+                            if latest_active.id != active_node.id {
+                                return None;
+                            }
+                            let node_ids: Vec<String> =
+                                latest_nodes.iter().map(|n| n.id.clone()).collect();
+                            let snaps = db
+                                .get_probe_snapshots_batch(
+                                    &node_ids,
+                                    latest_group.primary_probe_id.as_deref(),
+                                )
+                                .unwrap_or_default();
+                            let candidate_ids =
+                                commands::pick_group_candidates_with_cooldown_and_runtime(
+                                    &latest_group,
+                                    &latest_nodes,
+                                    &snaps,
+                                    Some(&active_node.id),
+                                    &switch_out_cooldowns,
+                                    Some(&health_pool_snap),
+                                    rank_now,
+                                    MAX_FAILOVER_CANDIDATES,
+                                );
+                            if candidate_ids.is_empty() {
+                                return Some((latest_group, latest_nodes, snaps, Vec::new()));
+                            }
+                            let candidates: Vec<(String, String, String)> = candidate_ids
+                                .into_iter()
+                                .map(|cid| {
+                                    let cname = latest_nodes
+                                        .iter()
+                                        .find(|n| n.id == cid)
+                                        .map(|n| n.name.clone())
+                                        .unwrap_or_else(|| cid.clone());
+                                    let compiled = st.resolve_compiled_proxy_name(&cid, &cname);
+                                    (cid, cname, compiled)
+                                })
+                                .collect();
+                            Some((latest_group, latest_nodes, snaps, candidates))
+                        });
+
+                        if let Some((latest_group, latest_nodes, latest_snaps, candidates)) =
+                            candidate_plan
+                        {
+                            if candidates.is_empty() {
+                                let gid = latest_group.id.clone();
+                                let gname = latest_group.name.clone();
+                                let any_restricted = latest_nodes.iter().any(|n| {
+                                    n.enabled
+                                        && n.id != active_node.id
+                                        && commands::is_valid_group_member(
+                                            &latest_group,
+                                            &n.id,
+                                            &latest_nodes,
+                                        )
+                                        && commands::is_explicitly_google_or_gemini_restricted(
+                                            &latest_group,
+                                            latest_snaps.get(&n.id),
+                                        )
+                                });
+                                if any_restricted {
+                                    let now_inst = Instant::now();
+                                    let now_utc = chrono::Utc::now();
+                                    last_auto_switch_at.insert(gid.clone(), now_inst);
+                                    st.record_group_auto_switch(&gid);
+                                    if latest_group.fallback_policy
+                                        == catcloud_core::models::FallbackPolicy::StrictCircuitBreak
+                                    {
+                                        consecutive_fail_counts.remove(&gid);
+                                        consecutive_degraded_counts.remove(&gid);
+                                        let expected_active = latest_group.active_node_id.as_deref();
+                                        match commands::circuit_break_group_to_reject_internal(
+                                            &app_h,
+                                            &st,
+                                            &gid,
+                                            Some(expected_active),
+                                        )
+                                        .await
+                                        {
+                                            Ok(_) => {
+                                                let current_probe_summary =
+                                                    format_dual_probe_summary(health);
+                                                let trigger_reason_text =
+                                                    format_trigger_reason(trigger);
+                                                let decision_event = WatchdogDecisionEvent {
+                                                    timestamp: now_utc.to_rfc3339(),
+                                                    group_id: gid.clone(),
+                                                    group_name: gname.clone(),
+                                                    trigger_reason: format!(
+                                                        "{trigger_reason_text}（其余备用节点均未通过 AI/Google 纯净度要求，严格熔断切至 REJECT）"
+                                                    ),
+                                                    action: "circuit_break_reject".to_string(),
+                                                    from_node_id: Some(active_node.id.clone()),
+                                                    from_node_name: Some(active_node.name.clone()),
+                                                    to_node_id: Some("REJECT".to_string()),
+                                                    to_node_name: Some("REJECT".to_string()),
+                                                    current_probe_summary,
+                                                    candidates: Vec::new(),
+                                                    next_recheck_at: None,
+                                                    keep_existing_connections: false,
+                                                };
+                                                let updated_pool = st.snapshot_node_health_pool();
+                                                let active_backoffs =
+                                                    build_watchdog_backoff_entries(
+                                                        &failed_group_backoff_until,
+                                                        &groups,
+                                                        &consecutive_fail_counts,
+                                                        now_inst,
+                                                        now_utc,
+                                                    );
+                                                let cooldown_entries =
+                                                    build_watchdog_cooldown_entries(
+                                                        &updated_pool,
+                                                        &latest_nodes,
+                                                        now_inst,
+                                                    );
+                                                let _ = st.record_watchdog_decision_event(
+                                                    decision_event,
+                                                    Some(active_backoffs),
+                                                    Some(cooldown_entries),
+                                                );
+                                                should_emit_runtime = true;
+                                                st.log_app_event(
+                                                    "warning",
+                                                    "自动切优",
+                                                    &format!(
+                                                        "分组「{gname}」其余备用节点均未通过 AI/Google 纯净度要求，已按严格熔断策略持久化熔断状态并切换为 REJECT 保护账号纯净度（绝不回退直连）"
+                                                    ),
+                                                );
+                                            }
+                                            Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                                                st.log_app_event(
+                                                    "info",
+                                                    "自动切优",
+                                                    &format!(
+                                                        "分组「{gname}」在严格熔断前已被手动切换节点，放弃覆盖"
+                                                    ),
+                                                );
+                                            }
+                                            Err(err) => {
+                                                st.log_app_event("error", "自动切优", &err);
+                                            }
+                                        }
+                                    } else {
+                                        st.log_app_event(
+                                            "warning",
+                                            "自动切优",
+                                            &format!(
+                                                "分组「{gname}」其余备用节点均未通过 AI/Google 纯净度要求，拒绝捞回受限节点并保持现网等待恢复"
+                                            ),
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                            let gid = latest_group.id.clone();
+                            let gname = latest_group.name.clone();
+                            let current_probe_summary = format_dual_probe_summary(health);
+                            let trigger_reason_text = format_trigger_reason(trigger);
+
+                            // Guard #3: sequentially dual-probe top 4 candidates outside sync locks
+                            // with retry-before-penalize (`timeout=3500ms`), and run bounded
+                            // pre-switch cleanliness verification (`<= 6s` total budget, max 2 live
+                            // probes) so dirty/hijacked backups are skipped BEFORE switching.
+                            let probed_total = candidates.len();
+                            let mut probed_results: Vec<((String, String), DualProbeHealth)> =
+                                Vec::with_capacity(probed_total);
+                            let pre_verify_total_budget = Duration::from_secs(6);
+                            let mut pre_verify_elapsed = Duration::ZERO;
+                            let mut pre_verify_live_probes: usize = 0;
+                            let mut rejected_dirty_backup_ids: HashSet<String> = HashSet::new();
+                            for (cand_id, cand_name, cand_compiled) in candidates {
+                                if st.shutting_down.load(Ordering::SeqCst)
+                                    || st.probe_running.load(Ordering::SeqCst)
+                                    || (storm_alert.is_none() && is_watchdog_high_throughput(&st))
+                                {
+                                    break;
+                                }
+                                let cand_health = probe_compiled_proxy_dual_health_with_retry(
+                                    &http_client,
+                                    &ctrl_host,
+                                    rt.controller_port,
+                                    &secret,
+                                    &cand_compiled,
+                                    WATCHDOG_CANDIDATE_PROBE_TIMEOUT_MS,
+                                    &st.shutting_down,
+                                )
+                                .await;
+                                probed_this_round.insert(cand_id.clone());
+                                if st.shutting_down.load(Ordering::SeqCst)
+                                    || st.probe_running.load(Ordering::SeqCst)
+                                    || (storm_alert.is_none() && is_watchdog_high_throughput(&st))
+                                {
+                                    break;
+                                }
+                                let (cand_rt_h, cand_rt_ms) = dual_health_to_runtime(cand_health);
+                                st.record_node_health_probe(&cand_id, cand_rt_h, cand_rt_ms);
+                                should_emit_runtime = true;
+
+                                let passes_trigger_health = match cand_health {
+                                    DualProbeHealth::FullHealthy(_) => true,
+                                    DualProbeHealth::Degraded { .. } => {
+                                        matches!(trigger, WatchdogFailoverTrigger::TotalOutage { .. })
+                                    }
+                                    DualProbeHealth::TotalFailure => false,
+                                };
+
+                                if passes_trigger_health {
+                                    if let Some(cand_node) =
+                                        latest_nodes.iter().find(|n| n.id == cand_id)
+                                    {
+                                        // Beyond the live-probe cap (2 backups), pass Duration::ZERO
+                                        // so the 0 ms fresh-snapshot dirty check still blocks known-dirty
+                                        // backups without spawning another isolated probe core.
+                                        let remaining_budget = if pre_verify_live_probes < 2 {
+                                            pre_verify_total_budget.saturating_sub(pre_verify_elapsed)
+                                        } else {
+                                            Duration::ZERO
+                                        };
+                                        let verify_started = Instant::now();
+                                        let verify_outcome =
+                                            crate::account_guard::verify_candidate_clean_before_switch(
+                                                &app_h,
+                                                &st,
+                                                &latest_group,
+                                                cand_node,
+                                                latest_snaps.get(&cand_id),
+                                                remaining_budget,
+                                            )
+                                            .await;
+                                        let took = verify_started.elapsed();
+                                        if remaining_budget > Duration::ZERO
+                                            && took >= Duration::from_millis(50)
+                                        {
+                                            pre_verify_elapsed =
+                                                pre_verify_elapsed.saturating_add(took);
+                                            pre_verify_live_probes += 1;
+                                        }
+                                        match verify_outcome {
+                                            crate::account_guard::PreSwitchVerifyOutcome::RiskDetected {
+                                                reasons,
+                                            } => {
+                                                rejected_dirty_backup_ids.insert(cand_id.clone());
+                                                st.log_app_event(
+                                                    "warning",
+                                                    "保号守卫",
+                                                    &format!(
+                                                        "自动切优切入前验净拦截脏备用「{cand_name}」（{}），继续检测下一候选",
+                                                        reasons.join("；")
+                                                    ),
+                                                );
+                                                continue;
+                                            }
+                                            crate::account_guard::PreSwitchVerifyOutcome::Inconclusive {
+                                                reason,
+                                            } => {
+                                                tracing::info!(
+                                                    "pre-switch verify inconclusive for clean-history backup '{}': {}",
+                                                    cand_name,
+                                                    reason
+                                                );
+                                            }
+                                            crate::account_guard::PreSwitchVerifyOutcome::Clean => {}
+                                        }
+                                    }
+                                }
+
+                                let is_full = matches!(cand_health, DualProbeHealth::FullHealthy(_));
+                                probed_results.push(((cand_id, cand_name), cand_health));
+                                if is_full {
+                                    break;
+                                }
+                            }
+
+                            if let Some(((next_id, next_name), verified_delay_ms, is_full_healthy)) =
+                                choose_verified_candidate_from_probes(trigger, &probed_results)
+                            {
+                                // Re-check latest user config and high-throughput state right
+                                // before failover so we never interrupt active transfers or mode changes.
+                                let latest_cfg = st.snapshot_config();
+                                let ht_now = is_watchdog_high_throughput(&st);
+                                let blocked_by_ht = storm_alert.is_none() && ht_now;
+                                let aborted_by_env = latest_cfg.route_mode != RouteTargetMode::Group
+                                    || latest_cfg.proxy_mode == ProxyMode::Direct
+                                    || st.probe_running.load(Ordering::SeqCst)
+                                    || blocked_by_ht;
+                                if aborted_by_env {
+                                    if blocked_by_ht {
+                                        if pending_storms.is_empty() {
+                                            consecutive_fail_counts.clear();
+                                            consecutive_degraded_counts.clear();
+                                        } else {
+                                            consecutive_fail_counts.remove(&gid);
+                                            consecutive_degraded_counts.remove(&gid);
+                                        }
+                                    }
+                                } else {
+                                    // Guard #4: briefly re-verify DB `active_node_id` right before
+                                    // switching so we never overwrite a manual node selection.
+                                    let still_same_active = st
+                                        .storage
+                                        .lock()
+                                        .ok()
+                                        .and_then(|db| db.get_multi_group(&gid).ok().flatten())
+                                        .map(|db_group| {
+                                            let unchanged_explicit =
+                                                db_group.active_node_id.as_deref()
+                                                    == Some(active_node.id.as_str());
+                                            let unchanged_implicit = group.active_node_id.is_none()
+                                                && db_group.active_node_id.is_none();
+                                            unchanged_explicit || unchanged_implicit
+                                        })
+                                        .unwrap_or(false);
+                                    if !still_same_active {
+                                        consecutive_fail_counts.remove(&gid);
+                                        consecutive_degraded_counts.remove(&gid);
+                                        failed_group_backoff_until.remove(&gid);
+                                        st.set_group_backoff_until(&gid, None);
+                                        st.log_app_event(
+                                            "info",
+                                            "自动切优",
+                                            &format!(
+                                                "分组「{gname}」在备用候选探活期间已被手动切换节点，后台守护已放弃本次自动覆盖（原探测节点：{}）",
+                                                active_node.name
+                                            ),
+                                        );
+                                    } else {
+                                        // Guard #5: smooth migration on partial degradation never
+                                        // force-kills live streams; storm failover during high
+                                        // throughput also preserves existing healthy transfers.
+                                        let (mut close_old_override, mut keep_existing_connections) =
+                                            resolve_watchdog_switch_close_policy(
+                                                trigger,
+                                                &latest_group.switch_mode,
+                                            );
+                                        if ht_now {
+                                            close_old_override = Some(false);
+                                            keep_existing_connections = true;
+                                        }
+                                        let expected_active = latest_group.active_node_id.as_deref();
+                                        let switch_res =
+                                            commands::select_group_node_in_place_checked_internal(
+                                                &app_h,
+                                                &st,
+                                                gid.clone(),
+                                                next_id.clone(),
+                                                close_old_override,
+                                                Some(active_node.name.clone()),
+                                                expected_active,
+                                            )
+                                            .await;
+
+                                        match switch_res {
+                                            Ok(_) => {
+                                                let now_inst = Instant::now();
+                                                let now_utc = chrono::Utc::now();
+                                                consecutive_fail_counts.remove(&gid);
+                                                consecutive_degraded_counts.remove(&gid);
+                                                failed_group_backoff_until.remove(&gid);
+                                                storm_strikes
+                                                    .remove(&(gid.clone(), active_node.id.clone()));
+                                                if matches!(
+                                                    trigger,
+                                                    WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
+                                                ) {
+                                                    st.record_node_health_probe(
+                                                        &active_node.id,
+                                                        RuntimeDualHealth::Degraded,
+                                                        rt_ms,
+                                                    );
+                                                }
+                                                st.set_group_backoff_until(&gid, None);
+                                                last_auto_switch_at.insert(gid.clone(), now_inst);
+                                                st.record_group_auto_switch(&gid);
+                                                // Anti-ping-pong protection shared with account_guard:
+                                                // shield the switched-out old node inside cooldown_sec.
+                                                st.record_recently_switched_out(
+                                                    &gid,
+                                                    &active_node.id,
+                                                    cooldown,
+                                                );
+                                                last_checked_node
+                                                    .insert(gid.clone(), next_id.clone());
+                                                effective_active_id = next_id.clone();
+                                                should_emit_runtime = true;
+
+                                                let health_tag = if is_full_healthy {
+                                                    "双源全绿"
+                                                } else {
+                                                    "单源兜底"
+                                                };
+                                                let reason = match trigger {
+                                                    WatchdogFailoverTrigger::TotalOutage {
+                                                        fail_count,
+                                                    } => format!(
+                                                        "原节点连续 {fail_count} 次双源健康探活失败，已自动切换至{health_tag}备用节点（{verified_delay_ms} ms）"
+                                                    ),
+                                                    WatchdogFailoverTrigger::SustainedDegraded {
+                                                        degraded_rounds,
+                                                        failed_source,
+                                                    } => format!(
+                                                        "原节点连续 {degraded_rounds} 轮对 {failed_source} 单源超时（部分丢包），已平滑切换至{health_tag}节点（{verified_delay_ms} ms，不断开存量连接）"
+                                                    ),
+                                                    WatchdogFailoverTrigger::RepeatedSessionStorm {
+                                                        burst_count,
+                                                        strikes_in_window,
+                                                    } => format!(
+                                                        "原节点在 15 分钟内第 {strikes_in_window} 次突发断流风暴（10 秒内 {burst_count} 次失败），已平滑切换至{health_tag}节点（{verified_delay_ms} ms，不断开存量连接）"
+                                                    ),
+                                                };
+
+                                                let updated_pool = st.snapshot_node_health_pool();
+                                                let candidate_traces = build_watchdog_candidate_traces(
+                                                    &latest_group,
+                                                    &latest_nodes,
+                                                    &latest_snaps,
+                                                    &updated_pool,
+                                                    now_inst,
+                                                    &active_node.id,
+                                                    &switch_out_cooldowns,
+                                                    &probed_results,
+                                                    Some(&rejected_dirty_backup_ids),
+                                                    Some(&next_id),
+                                                );
+                                                let next_recheck_at = (now_utc
+                                                    + chrono::Duration::seconds(
+                                                        cooldown.as_secs().min(i64::MAX as u64)
+                                                            as i64,
+                                                    ))
+                                                .to_rfc3339();
+                                                let decision_event = WatchdogDecisionEvent {
+                                                    timestamp: now_utc.to_rfc3339(),
+                                                    group_id: gid.clone(),
+                                                    group_name: gname.clone(),
+                                                    trigger_reason: trigger_reason_text.clone(),
+                                                    action: "switch_node".to_string(),
+                                                    from_node_id: Some(active_node.id.clone()),
+                                                    from_node_name: Some(active_node.name.clone()),
+                                                    to_node_id: Some(next_id.clone()),
+                                                    to_node_name: Some(next_name.clone()),
+                                                    current_probe_summary: current_probe_summary
+                                                        .clone(),
+                                                    candidates: candidate_traces,
+                                                    next_recheck_at: Some(next_recheck_at),
+                                                    keep_existing_connections,
+                                                };
+                                                let structured_log =
+                                                    format_watchdog_decision_log_line(
+                                                        &decision_event,
+                                                    );
+                                                st.log_app_event(
+                                                    "warning",
+                                                    "自动切优",
+                                                    &structured_log,
+                                                );
+                                                let active_backoffs = build_watchdog_backoff_entries(
+                                                    &failed_group_backoff_until,
+                                                    &groups,
+                                                    &consecutive_fail_counts,
+                                                    now_inst,
+                                                    now_utc,
+                                                );
+                                                let cooldown_entries =
+                                                    build_watchdog_cooldown_entries(
+                                                        &updated_pool,
+                                                        &latest_nodes,
+                                                        now_inst,
+                                                    );
+                                                let _ = st.record_watchdog_decision_event(
+                                                    decision_event,
+                                                    Some(active_backoffs),
+                                                    Some(cooldown_entries),
+                                                );
+                                                let _ = app_h.emit(
+                                                    commands::EVENT_STRATEGY_SWITCH,
+                                                    serde_json::json!({
+                                                        "group_name": gname,
+                                                        "from_node": active_node.name,
+                                                        "to_node": next_name,
+                                                        "reason": reason,
+                                                    }),
+                                                );
+                                            }
+                                            Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                                                st.log_app_event(
+                                                    "info",
+                                                    "自动切优",
+                                                    &format!(
+                                                        "分组「{gname}」在切优提交瞬间已被手动切换，已放弃覆盖"
+                                                    ),
+                                                );
+                                            }
+                                            Err(err) => {
+                                                st.log_app_event(
+                                                    "error",
+                                                    "自动切优",
+                                                    &format!(
+                                                        "分组「{gname}」后台自动切优失败（{} -> {}）：{err}",
+                                                        active_node.name, next_name
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if !probed_results.is_empty() || !rejected_dirty_backup_ids.is_empty() {
+                                if matches!(
+                                    trigger,
+                                    WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
+                                ) && matches!(health, DualProbeHealth::FullHealthy(_))
+                                {
+                                    // Active node already self-healed; do not lock the whole group
+                                    // into 180s outage backoff just because no better 2/2 backup
+                                    // passed right now. Enter regular cooldown instead.
+                                    last_auto_switch_at.insert(gid.clone(), Instant::now());
+                                    st.record_group_auto_switch(&gid);
+                                    st.log_app_event(
+                                        "warning",
+                                        "自动切优",
+                                        &format!(
+                                            "分组「{gname}」节点「{}」已自愈，但顺位前 {probed_total} 个备用均未通过双源全绿及纯净度复核，暂维持当前节点",
+                                            active_node.name
+                                        ),
+                                    );
+                                } else {
+                                    consecutive_fail_counts.remove(&gid);
+                                    consecutive_degraded_counts.remove(&gid);
+                                    let now = Instant::now();
+                                    let now_utc = chrono::Utc::now();
+                                    let backoff_until = now + ALL_CANDIDATES_FAILED_BACKOFF;
+                                    last_auto_switch_at.insert(gid.clone(), now);
+                                    st.record_group_auto_switch(&gid);
+                                    failed_group_backoff_until.insert(gid.clone(), backoff_until);
+                                    st.set_group_backoff_until(&gid, Some(backoff_until));
+                                    if latest_group.fallback_policy
+                                        == catcloud_core::models::FallbackPolicy::StrictCircuitBreak
+                                        && matches!(trigger, WatchdogFailoverTrigger::TotalOutage { .. })
+                                    {
+                                        let expected_active =
+                                            latest_group.active_node_id.as_deref();
+                                        let _ = commands::circuit_break_group_to_reject_internal(
+                                            &app_h,
+                                            &st,
+                                            &gid,
+                                            Some(expected_active),
+                                        )
+                                        .await;
+                                    }
+                                    should_emit_runtime = true;
+                                    commands::refresh_tray(&app_h, &st);
+
+                                    let updated_pool = st.snapshot_node_health_pool();
+                                    let candidate_traces = build_watchdog_candidate_traces(
+                                        &latest_group,
+                                        &latest_nodes,
+                                        &latest_snaps,
+                                        &updated_pool,
+                                        now,
+                                        &active_node.id,
+                                        &switch_out_cooldowns,
+                                        &probed_results,
+                                        Some(&rejected_dirty_backup_ids),
+                                        None,
+                                    );
+                                    let next_recheck_at = (now_utc
+                                        + chrono::Duration::seconds(
+                                            ALL_CANDIDATES_FAILED_BACKOFF.as_secs() as i64,
+                                        ))
+                                    .to_rfc3339();
+                                    let decision_event = WatchdogDecisionEvent {
+                                        timestamp: now_utc.to_rfc3339(),
+                                        group_id: gid.clone(),
+                                        group_name: gname.clone(),
+                                        trigger_reason: format!(
+                                            "{trigger_reason_text}（顺位前 {probed_total} 个备选均未通过实测或纯净度复核，进入 180 秒退避）"
+                                        ),
+                                        action: "backoff_all_candidates_failed".to_string(),
+                                        from_node_id: Some(active_node.id.clone()),
+                                        from_node_name: Some(active_node.name.clone()),
+                                        to_node_id: None,
+                                        to_node_name: None,
+                                        current_probe_summary,
+                                        candidates: candidate_traces,
+                                        next_recheck_at: Some(next_recheck_at),
+                                        keep_existing_connections: true,
+                                    };
+                                    let structured_log =
+                                        format_watchdog_decision_log_line(&decision_event);
+                                    st.log_app_event("warning", "自动切优", &structured_log);
+                                    let active_backoffs = build_watchdog_backoff_entries(
+                                        &failed_group_backoff_until,
+                                        &groups,
+                                        &consecutive_fail_counts,
+                                        now,
+                                        now_utc,
+                                    );
+                                    let cooldown_entries = build_watchdog_cooldown_entries(
+                                        &updated_pool,
+                                        &latest_nodes,
+                                        now,
+                                    );
+                                    let _ = st.record_watchdog_decision_event(
+                                        decision_event,
+                                        Some(active_backoffs),
+                                        Some(cooldown_entries),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if storm_only_round {
+                    continue;
+                }
+
+                // Step 2: Lightweight round-robin background 204 sweep of 2-3 non-cooling backup
+                // members (bounded concurrency <= 2, 3000ms timeout, retry-before-penalize).
+                if st.shutting_down.load(Ordering::SeqCst)
+                    || st.probe_running.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                if is_watchdog_high_throughput(&st) {
+                    if pending_storms.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                let member_ids = collect_enabled_group_member_ids_from_summaries(&group, &nodes);
+                let sweep_ids: Vec<String> = {
+                    let now = Instant::now();
+                    st.node_health_pool
+                        .write()
+                        .map(|mut pool| {
+                            pool.select_background_sweep_ids(
+                                &group.id,
+                                &member_ids,
+                                Some(&effective_active_id),
+                                WATCHDOG_SWEEP_BATCH_SIZE,
+                                now,
+                            )
+                        })
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|id| !probed_this_round.contains(id))
+                        .collect()
+                };
+                if !sweep_ids.is_empty() {
+                    let sweep_targets: Vec<(String, String)> = sweep_ids
+                        .iter()
+                        .map(|id| (id.clone(), resolve_node_compiled_proxy(&st, &nodes, id)))
+                        .collect();
+                    let sweep_results = probe_node_batch_bounded(
+                        &st,
+                        &http_client,
+                        &ctrl_host,
+                        rt.controller_port,
+                        &secret,
+                        &sweep_targets,
+                        WATCHDOG_SWEEP_TIMEOUT_MS,
+                    )
+                    .await;
+                    for (node_id, health) in sweep_results {
+                        let (rt_h, rt_ms) = dual_health_to_runtime(health);
+                        st.record_node_health_probe(&node_id, rt_h, rt_ms);
+                        probed_this_round.insert(node_id);
+                        should_emit_runtime = true;
+                    }
+                }
+
+                // Step 3: Low-frequency background recovery check for 1-2 cooldown-expired or
+                // penalized members (two consecutive 2/2 probes lift cooldown into probation,
+                // never permanently banning any node).
+                if st.shutting_down.load(Ordering::SeqCst)
+                    || st.probe_running.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                if is_watchdog_high_throughput(&st) {
+                    if pending_storms.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                let recovery_ids: Vec<String> = {
+                    let now = Instant::now();
+                    st.node_health_pool
+                        .read()
+                        .map(|pool| {
+                            pool.select_recovery_check_ids(
+                                &member_ids,
+                                WATCHDOG_RECOVERY_LIMIT,
+                                now,
+                            )
+                        })
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|id| !probed_this_round.contains(id))
+                        .collect()
+                };
+                if !recovery_ids.is_empty() {
+                    let recovery_targets: Vec<(String, String)> = recovery_ids
+                        .iter()
+                        .map(|id| (id.clone(), resolve_node_compiled_proxy(&st, &nodes, id)))
+                        .collect();
+                    let recovery_results = probe_node_batch_bounded(
+                        &st,
+                        &http_client,
+                        &ctrl_host,
+                        rt.controller_port,
+                        &secret,
+                        &recovery_targets,
+                        WATCHDOG_SWEEP_TIMEOUT_MS,
+                    )
+                    .await;
+                    for (node_id, health) in recovery_results {
+                        let (rt_h, rt_ms) = dual_health_to_runtime(health);
+                        st.record_node_health_probe(&node_id, rt_h, rt_ms);
+                        should_emit_runtime = true;
+                    }
+                }
+            }
+
+            if high_throughput
+                && !handled_any_storm_group
+                && !st.shutting_down.load(Ordering::SeqCst)
+                && !st.probe_running.load(Ordering::SeqCst)
+            {
+                maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput(
+                    &app_h,
+                    &st,
+                    &cfg,
+                    &http_client,
+                    &ctrl_host,
+                    rt.controller_port,
+                    &secret,
+                    &mut last_ht_recovery_refresh_at,
+                    &mut failed_group_backoff_until,
+                )
+                .await;
+            }
+
+            if should_emit_runtime && !st.shutting_down.load(Ordering::SeqCst) {
+                commands::emit_runtime_snapshot(&app_h, &st);
+            }
+        }
+    });
+}

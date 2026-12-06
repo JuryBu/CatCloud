@@ -1,0 +1,931 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use catcloud_core::models::{
+    MultiGroup, MultiGroupMode, NodeSummary, ProbeSnapshot, ProxyNode, SwitchMode,
+};
+use catcloud_core::strategy::health_pool::{
+    NodeHealthPool, RuntimeDualHealth, WatchdogDecisionEvent, WatchdogStateSnapshot,
+    read_watchdog_state_snapshot,
+};
+
+use crate::commands;
+
+use super::policy::{
+    DualProbeHealth, WatchdogFailoverTrigger, WatchdogTickDecision,
+    build_watchdog_candidate_traces, build_watchdog_cooldown_entries,
+    choose_verified_candidate_from_probes, classify_dual_probe_health,
+    collect_enabled_group_member_ids, collect_enabled_group_member_ids_from_summaries,
+    dual_health_to_runtime, evaluate_storm_assisted_tick, evaluate_watchdog_active_health_tick,
+    format_dual_probe_summary, format_trigger_reason, format_watchdog_decision_log_line,
+    node_entry_needs_high_throughput_recovery, record_watchdog_decision_event_and_persist,
+    resolve_watchdog_switch_close_policy, should_run_high_throughput_recovery_refresh,
+    should_suppress_watchdog_for_high_throughput,
+};
+use super::storm::{
+    DialLogClassification, SessionStormAlert, SessionStormTracker, classify_mihomo_dial_log,
+};
+use super::WATCHDOG_DEGRADED_THRESHOLD_ROUNDS;
+
+#[test]
+fn dual_probe_watchdog_classifies_health_and_blocks_half_broken_ping_pong() {
+    assert_eq!(
+        classify_dual_probe_health(Some(60), Some(80)),
+        DualProbeHealth::FullHealthy(70)
+    );
+    assert_eq!(
+        classify_dual_probe_health(Some(64), None),
+        DualProbeHealth::Degraded {
+            passed_delay_ms: 64,
+            failed_source: "Cloudflare",
+        }
+    );
+    assert_eq!(
+        classify_dual_probe_health(None, Some(65)),
+        DualProbeHealth::Degraded {
+            passed_delay_ms: 65,
+            failed_source: "Google",
+        }
+    );
+    assert_eq!(
+        classify_dual_probe_health(None, None),
+        DualProbeHealth::TotalFailure
+    );
+
+    let degraded_trigger = WatchdogFailoverTrigger::SustainedDegraded {
+        degraded_rounds: WATCHDOG_DEGRADED_THRESHOLD_ROUNDS,
+        failed_source: "Cloudflare",
+    };
+    let outage_trigger = WatchdogFailoverTrigger::TotalOutage { fail_count: 2 };
+
+    // Sustained degraded node must SKIP another degraded candidate and pick the verified 2/2 node.
+    let mixed_candidates = vec![
+        (
+            "tw-02",
+            DualProbeHealth::Degraded {
+                passed_delay_ms: 64,
+                failed_source: "Google",
+            },
+        ),
+        ("tw-05", DualProbeHealth::FullHealthy(108)),
+    ];
+    assert_eq!(
+        choose_verified_candidate_from_probes(degraded_trigger, &mixed_candidates),
+        Some(("tw-05", 108, true))
+    );
+
+    // If NO 2/2 healthy candidate exists, a degraded node must NOT ping-pong into another degraded node.
+    let only_degraded = vec![
+        (
+            "tw-02",
+            DualProbeHealth::Degraded {
+                passed_delay_ms: 64,
+                failed_source: "Google",
+            },
+        ),
+        ("tw-04", DualProbeHealth::TotalFailure),
+    ];
+    assert_eq!(
+        choose_verified_candidate_from_probes(degraded_trigger, &only_degraded),
+        None
+    );
+
+    // On total outage (0/2), a full-healthy backup still wins, and degraded is only last-resort fallback.
+    assert_eq!(
+        choose_verified_candidate_from_probes(outage_trigger, &mixed_candidates),
+        Some(("tw-05", 108, true))
+    );
+    assert_eq!(
+        choose_verified_candidate_from_probes(outage_trigger, &only_degraded),
+        Some(("tw-02", 64, false))
+    );
+}
+
+
+#[test]
+fn dual_health_to_runtime_and_member_collection_behave_accurately() {
+    assert_eq!(
+        dual_health_to_runtime(DualProbeHealth::FullHealthy(82)),
+        (RuntimeDualHealth::FullHealthy, Some(82.0))
+    );
+    assert_eq!(
+        dual_health_to_runtime(DualProbeHealth::Degraded {
+            passed_delay_ms: 95,
+            failed_source: "Google",
+        }),
+        (RuntimeDualHealth::Degraded, Some(95.0))
+    );
+    assert_eq!(
+        dual_health_to_runtime(DualProbeHealth::TotalFailure),
+        (RuntimeDualHealth::Failed, None)
+    );
+
+    let make_node = |id: &str, enabled: bool| ProxyNode {
+        id: id.to_string(),
+        name: format!("node-{id}"),
+        enabled,
+        ..Default::default()
+    };
+    let nodes = vec![
+        make_node("a", true),
+        make_node("b", false),
+        make_node("c", true),
+    ];
+    let explicit_group = MultiGroup {
+        id: "g1".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["a".into(), "b".into(), "a".into(), "c".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        collect_enabled_group_member_ids(&explicit_group, &nodes),
+        vec!["a".to_string(), "c".to_string()]
+    );
+
+    let dynamic_pool = MultiGroup {
+        id: "g2".to_string(),
+        mode: MultiGroupMode::ConditionalPool,
+        member_node_ids: Vec::new(),
+        ..Default::default()
+    };
+    assert_eq!(
+        collect_enabled_group_member_ids(&dynamic_pool, &nodes),
+        vec!["a".to_string(), "c".to_string()]
+    );
+
+    let summaries: Vec<NodeSummary> = nodes
+        .iter()
+        .map(|n| NodeSummary {
+            id: n.id.clone(),
+            sub_id: n.sub_id.clone(),
+            name: n.name.clone(),
+            region_code: n.region_code.clone(),
+            protocol: n.protocol.clone(),
+            server: n.server.clone(),
+            port: n.port,
+            multiplier: n.multiplier,
+            enabled: n.enabled,
+            ..Default::default()
+        })
+        .collect();
+    assert_eq!(
+        collect_enabled_group_member_ids_from_summaries(&explicit_group, &summaries),
+        vec!["a".to_string(), "c".to_string()]
+    );
+    assert_eq!(
+        collect_enabled_group_member_ids_from_summaries(&dynamic_pool, &summaries),
+        vec!["a".to_string(), "c".to_string()]
+    );
+    assert_eq!(
+        commands::count_enabled_group_members_from_summaries(&explicit_group, &summaries),
+        2
+    );
+}
+
+
+#[test]
+fn watchdog_does_not_flap_when_business_healthy_or_single_transient_jitter() {
+    let mut fails = 0u32;
+    let mut degraded = 0u32;
+    let required_failures = 2u32;
+
+    // 1. Healthy dual-origin probe -> stays sticky, zero switch.
+    assert_eq!(
+        evaluate_watchdog_active_health_tick(
+            DualProbeHealth::FullHealthy(62),
+            &mut fails,
+            &mut degraded,
+            required_failures,
+            true,
+        ),
+        WatchdogTickDecision::HoldHealthy
+    );
+    assert_eq!(fails, 0);
+    assert_eq!(degraded, 0);
+
+    // 2. Single transient total failure (1 < 2) followed by recovery -> holds and resets, never flaps.
+    assert_eq!(
+        evaluate_watchdog_active_health_tick(
+            DualProbeHealth::TotalFailure,
+            &mut fails,
+            &mut degraded,
+            required_failures,
+            true,
+        ),
+        WatchdogTickDecision::HoldTransient {
+            count: 1,
+            threshold: 2,
+        }
+    );
+    assert_eq!(
+        evaluate_watchdog_active_health_tick(
+            DualProbeHealth::FullHealthy(68),
+            &mut fails,
+            &mut degraded,
+            required_failures,
+            true,
+        ),
+        WatchdogTickDecision::HoldHealthy
+    );
+    assert_eq!(fails, 0);
+
+    // 3. Partial single-origin timeouts (business still reachable on the other origin) for 1..3 rounds
+    //    followed by recovery -> holds and resets without spurious switching.
+    for round in 1..WATCHDOG_DEGRADED_THRESHOLD_ROUNDS {
+        assert_eq!(
+            evaluate_watchdog_active_health_tick(
+                DualProbeHealth::Degraded {
+                    passed_delay_ms: 74,
+                    failed_source: "Cloudflare",
+                },
+                &mut fails,
+                &mut degraded,
+                required_failures,
+                true,
+            ),
+            WatchdogTickDecision::HoldTransient {
+                count: round,
+                threshold: WATCHDOG_DEGRADED_THRESHOLD_ROUNDS,
+            }
+        );
+    }
+    assert_eq!(
+        evaluate_watchdog_active_health_tick(
+            DualProbeHealth::FullHealthy(70),
+            &mut fails,
+            &mut degraded,
+            required_failures,
+            true,
+        ),
+        WatchdogTickDecision::HoldHealthy
+    );
+    assert_eq!(degraded, 0);
+
+    // 4. Inside cooldown window, even consecutive total failures hold to prevent ping-pong.
+    let _ = evaluate_watchdog_active_health_tick(
+        DualProbeHealth::TotalFailure,
+        &mut fails,
+        &mut degraded,
+        required_failures,
+        false,
+    );
+    assert_eq!(
+        evaluate_watchdog_active_health_tick(
+            DualProbeHealth::TotalFailure,
+            &mut fails,
+            &mut degraded,
+            required_failures,
+            false,
+        ),
+        WatchdogTickDecision::HoldCooldown
+    );
+}
+
+
+#[test]
+fn watchdog_switches_to_verified_backup_and_persists_structured_event_on_sustained_outage() {
+    let tmp = std::env::temp_dir().join(format!(
+        "catcloud_watchdog_event_test_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let make_node = |id: &str, name: &str| ProxyNode {
+        id: id.to_string(),
+        name: name.to_string(),
+        region_code: "TW".to_string(),
+        protocol: "vless".to_string(),
+        server: "203.0.113.10".to_string(),
+        port: 443,
+        multiplier: 1.0,
+        enabled: true,
+        ..Default::default()
+    };
+    let nodes = vec![
+        make_node("n-active", "TW-Primary"),
+        make_node("n-old-cool", "JP-RecentlySwitchedOut"),
+        make_node("n-bad-bak", "SG-Backup-Down"),
+        make_node("n-good-bak", "HK-Backup-Healthy"),
+    ];
+    let group = MultiGroup {
+        id: "grp-ai".to_string(),
+        name: "AI主力组".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec![
+            "n-active".into(),
+            "n-old-cool".into(),
+            "n-bad-bak".into(),
+            "n-good-bak".into(),
+        ],
+        active_node_id: Some("n-active".to_string()),
+        switch_mode: SwitchMode::GracefulNewOnly,
+        cooldown_sec: 60,
+        ..Default::default()
+    };
+    let mut snaps = HashMap::new();
+    for (nid, up, lat) in [
+        ("n-active", 12.0, 50.0),
+        ("n-old-cool", 18.0, 45.0),
+        ("n-bad-bak", 15.0, 55.0),
+        ("n-good-bak", 14.0, 60.0),
+    ] {
+        snaps.insert(
+            nid.to_string(),
+            ProbeSnapshot {
+                node_id: nid.to_string(),
+                ok: true,
+                up_mbps: Some(up),
+                down_mbps: Some(120.0),
+                latency_ms: Some(lat),
+                google_clean: Some(true),
+                keepalive_60s_ok: Some(true),
+                ..Default::default()
+            },
+        );
+    }
+
+    // 1. Sustained dual-origin outage hits threshold (2/2) with cooldown elapsed -> triggers failover.
+    let mut fails = 0u32;
+    let mut degraded = 0u32;
+    assert_eq!(
+        evaluate_watchdog_active_health_tick(
+            DualProbeHealth::TotalFailure,
+            &mut fails,
+            &mut degraded,
+            2,
+            true,
+        ),
+        WatchdogTickDecision::HoldTransient {
+            count: 1,
+            threshold: 2,
+        }
+    );
+    let trigger = match evaluate_watchdog_active_health_tick(
+        DualProbeHealth::TotalFailure,
+        &mut fails,
+        &mut degraded,
+        2,
+        true,
+    ) {
+        WatchdogTickDecision::Trigger(t) => t,
+        other => panic!("expected Trigger on 2nd failure, got {other:?}"),
+    };
+    assert_eq!(trigger, WatchdogFailoverTrigger::TotalOutage { fail_count: 2 });
+
+    // 2. Recently switched-out old node is shielded from ping-pong candidate ranking.
+    let now = Instant::now();
+    let mut pool = NodeHealthPool::new();
+    pool.record_probe_result("n-active", RuntimeDualHealth::Failed, None, now);
+    let switch_out_cooldowns: HashSet<String> =
+        ["n-old-cool".to_string()].into_iter().collect();
+    let ranked = commands::pick_group_candidates_with_cooldown_and_runtime(
+        &group,
+        &nodes,
+        &snaps,
+        Some("n-active"),
+        &switch_out_cooldowns,
+        Some(&pool),
+        now,
+        4,
+    );
+    assert!(
+        !ranked.contains(&"n-old-cool".to_string()),
+        "recently switched-out node must be excluded during cooldown window: {ranked:?}"
+    );
+    assert_eq!(ranked, vec!["n-bad-bak".to_string(), "n-good-bak".to_string()]);
+
+    // 3. Live probing: n-bad-bak fails, n-good-bak passes 2/2 -> decisively selects n-good-bak.
+    pool.record_probe_result("n-bad-bak", RuntimeDualHealth::Failed, None, now);
+    pool.record_probe_result("n-good-bak", RuntimeDualHealth::FullHealthy, Some(58.0), now);
+    let probed_results = vec![
+        (
+            ("n-bad-bak".to_string(), "SG-Backup-Down".to_string()),
+            DualProbeHealth::TotalFailure,
+        ),
+        (
+            ("n-good-bak".to_string(), "HK-Backup-Healthy".to_string()),
+            DualProbeHealth::FullHealthy(58),
+        ),
+    ];
+    let ((chosen_id, chosen_name), delay_ms, full_healthy) =
+        choose_verified_candidate_from_probes(trigger, &probed_results)
+            .expect("verified backup must be selected");
+    assert_eq!(chosen_id, "n-good-bak");
+    assert_eq!(chosen_name, "HK-Backup-Healthy");
+    assert_eq!(delay_ms, 58);
+    assert!(full_healthy);
+
+    // 4. Construct structured decision event and atomically persist `watchdog-state.json`.
+    let traces = build_watchdog_candidate_traces(
+        &group,
+        &nodes,
+        &snaps,
+        &pool,
+        now,
+        "n-active",
+        &switch_out_cooldowns,
+        &probed_results,
+        None,
+        Some(&chosen_id),
+    );
+    assert_eq!(traces.len(), 4);
+    assert_eq!(
+        traces
+            .iter()
+            .find(|t| t.node_id == "n-old-cool")
+            .map(|t| t.status.as_str()),
+        Some("skipped_recently_switched_out")
+    );
+    assert_eq!(
+        traces
+            .iter()
+            .find(|t| t.node_id == "n-bad-bak")
+            .map(|t| t.status.as_str()),
+        Some("probed_failed")
+    );
+    assert_eq!(
+        traces
+            .iter()
+            .find(|t| t.node_id == "n-good-bak")
+            .map(|t| t.status.as_str()),
+        Some("selected")
+    );
+
+    let event = WatchdogDecisionEvent {
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        group_id: group.id.clone(),
+        group_name: group.name.clone(),
+        trigger_reason: format_trigger_reason(trigger),
+        action: "switch_node".to_string(),
+        from_node_id: Some("n-active".to_string()),
+        from_node_name: Some("TW-Primary".to_string()),
+        to_node_id: Some(chosen_id.clone()),
+        to_node_name: Some(chosen_name.clone()),
+        current_probe_summary: format_dual_probe_summary(DualProbeHealth::TotalFailure),
+        candidates: traces,
+        next_recheck_at: Some((chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc3339()),
+        keep_existing_connections: true,
+    };
+    let log_line = format_watchdog_decision_log_line(&event);
+    assert!(log_line.contains("AI主力组"));
+    assert!(log_line.contains("TW-Primary -> HK-Backup-Healthy"));
+    assert!(log_line.contains("skipped_recently_switched_out"));
+
+    let mut snapshot = WatchdogStateSnapshot::default();
+    let cooldown_entries = build_watchdog_cooldown_entries(&pool, &nodes, now);
+    assert!(cooldown_entries.iter().any(|c| c.node_id == "n-active"));
+    assert!(cooldown_entries.iter().any(|c| c.node_id == "n-bad-bak"));
+
+    // Persist 22 events to verify atomic disk persistence + 20-event ring cap.
+    for _ in 0..22 {
+        record_watchdog_decision_event_and_persist(
+            &tmp,
+            &mut snapshot,
+            event.clone(),
+            Vec::new(),
+            cooldown_entries.clone(),
+        )
+        .expect("persist watchdog-state.json");
+    }
+    let reloaded =
+        read_watchdog_state_snapshot(&tmp).expect("read persisted watchdog-state.json");
+    assert_eq!(reloaded.recent_events.len(), 20);
+    let last = reloaded.recent_events.last().unwrap();
+    assert_eq!(last.action, "switch_node");
+    assert_eq!(last.from_node_id.as_deref(), Some("n-active"));
+    assert_eq!(last.to_node_id.as_deref(), Some("n-good-bak"));
+    assert!(last.keep_existing_connections);
+    assert!(last.next_recheck_at.is_some());
+    assert_eq!(last.candidates.len(), 4);
+    assert!(!reloaded.cooldown_nodes.is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[test]
+fn watchdog_switch_policy_preserves_both_switch_modes_and_failure_threshold_floor() {
+    use catcloud_core::models::TriggerRule;
+
+    let degraded = WatchdogFailoverTrigger::SustainedDegraded {
+        degraded_rounds: 4,
+        failed_source: "Google",
+    };
+    let outage = WatchdogFailoverTrigger::TotalOutage { fail_count: 2 };
+
+    // Partial degradation always keeps existing live connections regardless of switch_mode.
+    assert_eq!(
+        resolve_watchdog_switch_close_policy(degraded, &SwitchMode::ForceCloseOld),
+        (Some(false), true)
+    );
+    assert_eq!(
+        resolve_watchdog_switch_close_policy(degraded, &SwitchMode::GracefulNewOnly),
+        (Some(false), true)
+    );
+
+    // Total outage strictly preserves both SwitchMode options without regression.
+    assert_eq!(
+        resolve_watchdog_switch_close_policy(outage, &SwitchMode::ForceCloseOld),
+        (None, false)
+    );
+    assert_eq!(
+        resolve_watchdog_switch_close_policy(outage, &SwitchMode::GracefulNewOnly),
+        (None, true)
+    );
+
+    // SwitchMode serialization contract remains untouched.
+    assert_eq!(
+        serde_json::to_string(&SwitchMode::ForceCloseOld).unwrap(),
+        "\"force_close_old\""
+    );
+    assert_eq!(
+        serde_json::to_string(&SwitchMode::GracefulNewOnly).unwrap(),
+        "\"graceful_new_only\""
+    );
+
+    // Failure threshold guard stays clamped at >= 2.
+    let mut group = MultiGroup::default();
+    assert!(commands::group_watchdog_failure_threshold(&group) >= 2);
+    group.trigger_rules = vec![TriggerRule {
+        expr: "ok == 0".to_string(),
+        consecutive_failures: 1,
+        bypass_cooldown_on_disconnect: true,
+    }];
+    assert_eq!(commands::group_watchdog_failure_threshold(&group), 2);
+    group.trigger_rules = vec![TriggerRule {
+        expr: "ok == 0".to_string(),
+        consecutive_failures: 3,
+        bypass_cooldown_on_disconnect: true,
+    }];
+    assert_eq!(commands::group_watchdog_failure_threshold(&group), 3);
+}
+
+
+#[test]
+fn session_storm_tracker_detects_burst_ignores_dns_noise_and_suppresses_direct_outage() {
+    // 1. Log classification accurately separates proxy-group AnyTLS bursts, DIRECT network
+    //    failures, and benign DNS race cancellations.
+    assert_eq!(
+        classify_mihomo_dial_log(
+            "warning",
+            "[TCP] dial 测试多选组 (match Match/) 198.18.0.1:50123 --> api.github.com:443 error: failed to create session: use of closed network connection"
+        ),
+        DialLogClassification::ProxyGroupSessionError {
+            group_name: "测试多选组".to_string()
+        }
+    );
+    assert_eq!(
+        classify_mihomo_dial_log(
+            "warning",
+            "[TCP] dial DIRECT (match DomainSuffix/qq.com) 198.18.0.1:50124 --> oth.eve.mdt.qq.com:8081 error: dial tcp 203.0.113.10:8081: i/o timeout"
+        ),
+        DialLogClassification::DirectNetworkError
+    );
+    assert_eq!(
+        classify_mihomo_dial_log(
+            "warning",
+            "[TCP] dial DIRECT 198.18.0.1:50125 --> 120.53.53.53:853 error: i/o timeout"
+        ),
+        DialLogClassification::DirectNetworkError
+    );
+    assert_eq!(
+        classify_mihomo_dial_log(
+            "warning",
+            "[TCP] dial DIRECT 198.18.0.1:50126 --> 223.5.5.5:853 error: operation was canceled"
+        ),
+        DialLogClassification::Ignore
+    );
+    assert_eq!(
+        classify_mihomo_dial_log(
+            "info",
+            "[TCP] dial 测试多选组 (match Match/) 198.18.0.1:50123 --> api.github.com:443 error: failed to create session"
+        ),
+        DialLogClassification::Ignore
+    );
+
+    // 2. Six burst errors within 10s trigger exactly once, then throttle for 12s.
+    let mut tracker = SessionStormTracker::new();
+    let t0 = Instant::now();
+    let line = "[TCP] dial 测试多选组 (match Match/) 198.18.0.1:50123 --> api.github.com:443 error: failed to create session: io: read/write on closed pipe";
+    for i in 0..5 {
+        assert!(
+            tracker
+                .observe_log("warning", line, t0 + Duration::from_millis(i * 500))
+                .is_none(),
+            "must not fire before threshold 6"
+        );
+    }
+    let alert = tracker
+        .observe_log("warning", line, t0 + Duration::from_secs(3))
+        .expect("6th burst error must emit storm alert");
+    assert_eq!(alert.group_name, "测试多选组");
+    assert_eq!(alert.burst_count, 6);
+
+    // Immediate follow-up burst within 12s wake cooldown is throttled.
+    for i in 0..8 {
+        assert!(
+            tracker
+                .observe_log("warning", line, t0 + Duration::from_secs(5) + Duration::from_millis(i * 100))
+                .is_none()
+        );
+    }
+    let drained = tracker.drain_pending_alerts(t0 + Duration::from_secs(6));
+    assert!(drained.contains_key("测试多选组"));
+    assert!(tracker.drain_pending_alerts(t0 + Duration::from_secs(7)).is_empty());
+
+    // 3. Physical upstream internet outage (>= 3 DIRECT failures in 15s) suppresses storm alerts.
+    let t1 = t0 + Duration::from_secs(40);
+    let direct_line = "[TCP] dial DIRECT 198.18.0.1:50200 --> 120.53.53.53:853 error: i/o timeout";
+    for i in 0..3 {
+        assert!(
+            tracker
+                .observe_log("warning", direct_line, t1 + Duration::from_millis(i * 300))
+                .is_none()
+        );
+    }
+    for i in 0..10 {
+        assert!(
+            tracker
+                .observe_log("warning", line, t1 + Duration::from_secs(2) + Duration::from_millis(i * 100))
+                .is_none(),
+            "proxy storm must be suppressed while DIRECT is failing"
+        );
+    }
+    assert!(tracker.drain_pending_alerts(t1 + Duration::from_secs(4)).is_empty());
+}
+
+
+#[test]
+fn storm_assisted_tick_observes_first_self_healed_strike_and_migrates_gracefully_on_repeat() {
+    let t0 = Instant::now();
+    let mut fails = 0u32;
+    let mut degraded = 0u32;
+    let mut strikes = VecDeque::new();
+    let alert = SessionStormAlert {
+        group_name: "测试多选组".to_string(),
+        burst_count: 14,
+        triggered_at: t0,
+    };
+
+    // 1. First self-healed storm strike -> observe & hold, never flap on a one-off blip.
+    assert_eq!(
+        evaluate_storm_assisted_tick(
+            DualProbeHealth::FullHealthy(142),
+            Some(&alert),
+            &mut fails,
+            &mut degraded,
+            2,
+            true,
+            &mut strikes,
+            t0,
+        ),
+        WatchdogTickDecision::HoldStormFirstStrike {
+            burst_count: 14,
+            strikes: 1,
+        }
+    );
+
+    // 2. Second self-healed storm within 15 minutes -> triggers RepeatedSessionStorm.
+    let alert2 = SessionStormAlert {
+        group_name: "测试多选组".to_string(),
+        burst_count: 18,
+        triggered_at: t0 + Duration::from_secs(300),
+    };
+    assert_eq!(
+        evaluate_storm_assisted_tick(
+            DualProbeHealth::FullHealthy(148),
+            Some(&alert2),
+            &mut fails,
+            &mut degraded,
+            2,
+            true,
+            &mut strikes,
+            t0 + Duration::from_secs(300),
+        ),
+        WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::RepeatedSessionStorm {
+            burst_count: 18,
+            strikes_in_window: 2,
+        })
+    );
+
+    // 3. Storm + active node actually dead right now -> immediate TotalOutage escalation
+    //    without waiting another 25s tick.
+    let mut fails2 = 0u32;
+    let mut degraded2 = 0u32;
+    let mut strikes2 = VecDeque::new();
+    assert_eq!(
+        evaluate_storm_assisted_tick(
+            DualProbeHealth::TotalFailure,
+            Some(&alert),
+            &mut fails2,
+            &mut degraded2,
+            2,
+            true,
+            &mut strikes2,
+            t0,
+        ),
+        WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::TotalOutage { fail_count: 2 })
+    );
+}
+
+
+#[test]
+fn repeated_session_storm_policy_forces_graceful_and_full_healthy_only() {
+    let storm_trigger = WatchdogFailoverTrigger::RepeatedSessionStorm {
+        burst_count: 12,
+        strikes_in_window: 2,
+    };
+    // Always preserves live connections even when group switch_mode is ForceCloseOld.
+    assert_eq!(
+        resolve_watchdog_switch_close_policy(storm_trigger, &SwitchMode::ForceCloseOld),
+        (Some(false), true)
+    );
+    assert_eq!(
+        resolve_watchdog_switch_close_policy(storm_trigger, &SwitchMode::GracefulNewOnly),
+        (Some(false), true)
+    );
+
+    // Only accepts 2/2 FullHealthy backups; refuses to migrate into a half-broken node.
+    let only_degraded = vec![(
+        "tw-degraded",
+        DualProbeHealth::Degraded {
+            passed_delay_ms: 88,
+            failed_source: "Google",
+        },
+    )];
+    assert_eq!(
+        choose_verified_candidate_from_probes(storm_trigger, &only_degraded),
+        None
+    );
+
+    let with_healthy = vec![
+        (
+            "tw-degraded",
+            DualProbeHealth::Degraded {
+                passed_delay_ms: 88,
+                failed_source: "Google",
+            },
+        ),
+        ("jp-healthy", DualProbeHealth::FullHealthy(76)),
+    ];
+    assert_eq!(
+        choose_verified_candidate_from_probes(storm_trigger, &with_healthy),
+        Some(("jp-healthy", 76, true))
+    );
+}
+
+#[test]
+fn high_throughput_guard_never_swallows_storms_and_allows_throttled_stale_unhealthy_recovery() {
+    // 1. Routine high-throughput rounds stay suppressed when no session storm is pending.
+    assert!(should_suppress_watchdog_for_high_throughput(true, false));
+    assert!(!should_suppress_watchdog_for_high_throughput(false, false));
+    // 2. Confirmed session-storm alerts MUST bypass high-throughput suppression.
+    assert!(!should_suppress_watchdog_for_high_throughput(true, true));
+    assert!(!should_suppress_watchdog_for_high_throughput(false, true));
+
+    // 3. During high-throughput suppression, any active node that still needs recovery
+    //    attention (Failed/Degraded/cooldown/probation) qualifies for read-only recovery
+    //    probes throttled to 20s until NodeHealthPool returns all the way to "healthy".
+    let t0 = Instant::now();
+    assert!(!should_run_high_throughput_recovery_refresh(false, None, t0));
+    assert!(should_run_high_throughput_recovery_refresh(true, None, t0));
+    assert!(!should_run_high_throughput_recovery_refresh(
+        true,
+        Some(t0),
+        t0 + Duration::from_secs(19),
+    ));
+    assert!(should_run_high_throughput_recovery_refresh(
+        true,
+        Some(t0),
+        t0 + Duration::from_secs(20),
+    ));
+
+    // 4. Full NodeHealthPool state-machine progression under sustained high throughput:
+    //    Failed (cooldown) -> FullHealthy #1 (still cooldown, must NOT stop refreshing!)
+    //    -> FullHealthy #2 (probation, still needs 1 more tick) -> FullHealthy #3 (healthy).
+    let mut pool = catcloud_core::strategy::NodeHealthPool::new();
+    pool.record_probe_result("tw04", RuntimeDualHealth::Failed, None, t0);
+    let e0 = pool.get("tw04").expect("entry exists after Failed");
+    assert_eq!(e0.status_label(t0), "cooldown");
+    assert!(node_entry_needs_high_throughput_recovery(e0));
+
+    let t1 = t0 + Duration::from_secs(25);
+    pool.record_probe_result("tw04", RuntimeDualHealth::FullHealthy, Some(141.0), t1);
+    let e1 = pool.get("tw04").expect("entry after 1st FullHealthy");
+    assert_eq!(e1.status_label(t1), "cooldown");
+    assert!(
+        node_entry_needs_high_throughput_recovery(e1),
+        "must keep refreshing after 1st FullHealthy while cooldown/backoff_stage still active"
+    );
+
+    let t2 = t1 + Duration::from_secs(25);
+    pool.record_probe_result("tw04", RuntimeDualHealth::FullHealthy, Some(138.0), t2);
+    let e2 = pool.get("tw04").expect("entry after 2nd FullHealthy");
+    assert!(!e2.is_in_cooldown(t2), "2nd FullHealthy must lift cooldown");
+    assert_eq!(e2.status_label(t2), "probation");
+    assert!(
+        node_entry_needs_high_throughput_recovery(e2),
+        "must keep refreshing through probation until fully healthy"
+    );
+
+    let t3 = t2 + Duration::from_secs(25);
+    pool.record_probe_result("tw04", RuntimeDualHealth::FullHealthy, Some(135.0), t3);
+    let e3 = pool.get("tw04").expect("entry after 3rd FullHealthy");
+    assert_eq!(e3.status_label(t3), "healthy");
+    assert!(
+        !node_entry_needs_high_throughput_recovery(e3),
+        "fully recovered healthy node must stop high-throughput recovery probes"
+    );
+}
+
+#[test]
+fn session_storm_cooldown_drops_tail_packets_preventing_single_log_false_retrigger() {
+    let mut tracker = SessionStormTracker::new();
+    let t0 = Instant::now();
+    let line = "[TCP] dial 测试多选组 (match Match/) 198.18.0.1:50123 --> api.github.com:443 error: failed to create session: use of closed network connection";
+
+    // 1. Trigger first storm within t=0..2s (6 errors, alert emitted at t=2s; 12s cooldown runs until t=14s).
+    for i in 0..5 {
+        assert!(
+            tracker
+                .observe_log("warning", line, t0 + Duration::from_millis(i * 400))
+                .is_none()
+        );
+    }
+    let first = tracker
+        .observe_log("warning", line, t0 + Duration::from_secs(2))
+        .expect("6th log at t=2s must trigger 1st storm");
+    assert_eq!(first.burst_count, 6);
+
+    // 2. Residual tail logs arrive during t=5..8s (still inside the 12s cooldown, yet <= 10s
+    //    before t=15s). They MUST be dropped before entering the sliding window.
+    for sec in 5..=8 {
+        for sub in 0..2 {
+            assert!(
+                tracker
+                    .observe_log(
+                        "warning",
+                        line,
+                        t0 + Duration::from_secs(sec) + Duration::from_millis(sub * 200),
+                    )
+                    .is_none(),
+                "tail logs inside 12s cooldown must be dropped"
+            );
+        }
+    }
+
+    // 3. At t=15s (just past the 12s cooldown), a single isolated error MUST NOT re-trigger
+    //    using leftover tail packets from t=5..8s.
+    assert!(
+        tracker
+            .observe_log("warning", line, t0 + Duration::from_secs(15))
+            .is_none(),
+        "isolated single log at t=15s must NOT trigger 2nd storm via stale cooldown tail packets"
+    );
+}
+
+#[test]
+fn session_storm_12s_cooldown_retriggers_promptly_on_sustained_burst() {
+    let mut tracker = SessionStormTracker::new();
+    let t0 = Instant::now();
+    let line = "[TCP] dial 测试多选组 (match Match/) 198.18.0.1:50123 --> api.github.com:443 error: failed to create session: io: read/write on closed pipe";
+
+    // 1. Trigger 1st storm at t=0.5s (12s cooldown expires at t=12.5s).
+    for i in 0..5 {
+        assert!(
+            tracker
+                .observe_log("warning", line, t0 + Duration::from_millis(i * 100))
+                .is_none()
+        );
+    }
+    let first = tracker
+        .observe_log("warning", line, t0 + Duration::from_millis(500))
+        .expect("initial burst must trigger 1st storm");
+    assert_eq!(first.burst_count, 6);
+
+    // 2. Errors continue through cooldown (t=2..11s) -> throttled & dropped.
+    for sec in 2..=11 {
+        assert!(
+            tracker
+                .observe_log("warning", line, t0 + Duration::from_secs(sec))
+                .is_none()
+        );
+    }
+
+    // 3. Sustained burst continues after cooldown (t=13..22s): first 5 fresh errors accumulate
+    //    at t=13..17s, and the 6th fresh error at t=18s (earlier than legacy 20s cooldown)
+    //    promptly triggers the 2nd storm alert.
+    for sec in 13..=17 {
+        assert!(
+            tracker
+                .observe_log("warning", line, t0 + Duration::from_secs(sec))
+                .is_none(),
+            "fresh errors 1..5 after cooldown must not fire prematurely"
+        );
+    }
+    let second = tracker
+        .observe_log("warning", line, t0 + Duration::from_secs(18))
+        .expect("6th fresh error after 12s cooldown must promptly trigger 2nd storm alert");
+    assert_eq!(second.group_name, "测试多选组");
+    assert_eq!(second.burst_count, 6);
+}

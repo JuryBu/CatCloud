@@ -1,0 +1,767 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use catcloud_core::models::{
+    MultiGroup, MultiGroupMode, NodeSummary, ProbeSnapshot, ProxyNode, SwitchMode,
+};
+use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
+use catcloud_core::strategy::health_pool::{
+    NodeHealthPool, RuntimeDualHealth, WatchdogCandidateTrace, WatchdogCooldownNodeEntry,
+    WatchdogDecisionEvent, WatchdogGroupBackoffEntry,
+};
+#[cfg(test)]
+use catcloud_core::strategy::health_pool::{WatchdogStateSnapshot, write_watchdog_state_snapshot};
+
+use crate::commands::{self, AppState};
+
+use super::storm::SessionStormAlert;
+use super::{
+    WATCHDOG_DEGRADED_THRESHOLD_ROUNDS, WATCHDOG_STORM_STRIKE_THRESHOLD,
+    WATCHDOG_STORM_STRIKE_WINDOW,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DualProbeHealth {
+    /// Both independent origins (Google + Cloudflare) succeeded.
+    FullHealthy(u64),
+    /// Exactly one origin succeeded while the other timed out / errored (partial outage or
+    /// probabilistic packet loss such as 50% broken new-connection routing).
+    Degraded {
+        passed_delay_ms: u64,
+        failed_source: &'static str,
+    },
+    /// Both independent origins failed — confirmed true outage.
+    TotalFailure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WatchdogFailoverTrigger {
+    TotalOutage {
+        fail_count: u32,
+    },
+    SustainedDegraded {
+        degraded_rounds: u32,
+        failed_source: &'static str,
+    },
+    RepeatedSessionStorm {
+        burst_count: usize,
+        strikes_in_window: u32,
+    },
+}
+
+pub(super) fn classify_dual_probe_health(
+    primary_google_ms: Option<u64>,
+    secondary_cf_ms: Option<u64>,
+) -> DualProbeHealth {
+    match (primary_google_ms, secondary_cf_ms) {
+        (Some(g), Some(c)) => DualProbeHealth::FullHealthy((g.saturating_add(c)) / 2),
+        (Some(g), None) => DualProbeHealth::Degraded {
+            passed_delay_ms: g,
+            failed_source: "Cloudflare",
+        },
+        (None, Some(c)) => DualProbeHealth::Degraded {
+            passed_delay_ms: c,
+            failed_source: "Google",
+        },
+        (None, None) => DualProbeHealth::TotalFailure,
+    }
+}
+
+pub(super) fn dual_health_to_runtime(health: DualProbeHealth) -> (RuntimeDualHealth, Option<f64>) {
+    match health {
+        DualProbeHealth::FullHealthy(avg_ms) => {
+            (RuntimeDualHealth::FullHealthy, Some(avg_ms as f64))
+        }
+        DualProbeHealth::Degraded {
+            passed_delay_ms, ..
+        } => (RuntimeDualHealth::Degraded, Some(passed_delay_ms as f64)),
+        DualProbeHealth::TotalFailure => (RuntimeDualHealth::Failed, None),
+    }
+}
+
+pub(super) fn collect_enabled_group_member_ids(group: &MultiGroup, nodes: &[ProxyNode]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    if !group.member_node_ids.is_empty() {
+        for mid in &group.member_node_ids {
+            if let Some(n) = nodes.iter().find(|n| &n.id == mid && n.enabled) {
+                if seen.insert(n.id.as_str()) {
+                    out.push(n.id.clone());
+                }
+            }
+        }
+    } else if matches!(group.mode, MultiGroupMode::ConditionalPool)
+        || group.dynamic_filter.is_some()
+    {
+        for n in nodes.iter().filter(|n| n.enabled) {
+            if seen.insert(n.id.as_str()) {
+                out.push(n.id.clone());
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn collect_enabled_group_member_ids_from_summaries(
+    group: &MultiGroup,
+    nodes: &[NodeSummary],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    if !group.member_node_ids.is_empty() {
+        for mid in &group.member_node_ids {
+            if let Some(n) = nodes.iter().find(|n| &n.id == mid && n.enabled) {
+                if seen.insert(n.id.as_str()) {
+                    out.push(n.id.clone());
+                }
+            }
+        }
+    } else if matches!(group.mode, MultiGroupMode::ConditionalPool)
+        || group.dynamic_filter.is_some()
+    {
+        for n in nodes.iter().filter(|n| n.enabled) {
+            if seen.insert(n.id.as_str()) {
+                out.push(n.id.clone());
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn resolve_node_compiled_proxy(st: &AppState, nodes: &[NodeSummary], node_id: &str) -> String {
+    let fallback = nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .map(|n| n.name.as_str())
+        .unwrap_or(node_id);
+    st.resolve_compiled_proxy_name(node_id, fallback)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WatchdogTickDecision {
+    HoldHealthy,
+    HoldTransient { count: u32, threshold: u32 },
+    HoldStormFirstStrike { burst_count: usize, strikes: u32 },
+    HoldCooldown,
+    Trigger(WatchdogFailoverTrigger),
+}
+
+/// Pure watchdog state-transition evaluator for one active-node dual-probe tick:
+/// - `FullHealthy`: clears both failure/degraded counters and holds sticky.
+/// - `TotalFailure`: increments `consecutive_failures`, clears `consecutive_degraded`; triggers
+///   only when `count >= required_failures` AND `cooldown_elapsed`.
+/// - `Degraded`: increments `consecutive_degraded`, clears `consecutive_failures`; triggers
+///   only when `count >= WATCHDOG_DEGRADED_THRESHOLD_ROUNDS` AND `cooldown_elapsed`.
+pub(super) fn evaluate_watchdog_active_health_tick(
+    health: DualProbeHealth,
+    consecutive_failures: &mut u32,
+    consecutive_degraded: &mut u32,
+    required_failures: u32,
+    cooldown_elapsed: bool,
+) -> WatchdogTickDecision {
+    let min_failures = required_failures.max(2);
+    match health {
+        DualProbeHealth::FullHealthy(_) => {
+            *consecutive_failures = 0;
+            *consecutive_degraded = 0;
+            WatchdogTickDecision::HoldHealthy
+        }
+        DualProbeHealth::TotalFailure => {
+            *consecutive_degraded = 0;
+            *consecutive_failures = consecutive_failures.saturating_add(1);
+            let fail_count = *consecutive_failures;
+            if fail_count < min_failures {
+                WatchdogTickDecision::HoldTransient {
+                    count: fail_count,
+                    threshold: min_failures,
+                }
+            } else if !cooldown_elapsed {
+                WatchdogTickDecision::HoldCooldown
+            } else {
+                WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::TotalOutage { fail_count })
+            }
+        }
+        DualProbeHealth::Degraded { failed_source, .. } => {
+            *consecutive_failures = 0;
+            *consecutive_degraded = consecutive_degraded.saturating_add(1);
+            let degraded_rounds = *consecutive_degraded;
+            if degraded_rounds < WATCHDOG_DEGRADED_THRESHOLD_ROUNDS {
+                WatchdogTickDecision::HoldTransient {
+                    count: degraded_rounds,
+                    threshold: WATCHDOG_DEGRADED_THRESHOLD_ROUNDS,
+                }
+            } else if !cooldown_elapsed {
+                WatchdogTickDecision::HoldCooldown
+            } else {
+                WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::SustainedDegraded {
+                    degraded_rounds,
+                    failed_source,
+                })
+            }
+        }
+    }
+}
+
+/// Combine a dual-origin active-node probe result with an optional live session-storm alert:
+/// - Without a storm alert, delegates identically to `evaluate_watchdog_active_health_tick`.
+/// - With a storm alert + `TotalFailure`, escalates immediately once cooldown has elapsed.
+/// - With a storm alert + `Degraded`, records a strike and triggers graceful storm migration once
+///   cooldown has elapsed.
+/// - With a storm alert + `FullHealthy` (brief storm that self-healed), records a 15-minute
+///   strike: the first strike observes silently without flapping; the second strike within 15
+///   minutes triggers `RepeatedSessionStorm` graceful migration.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_storm_assisted_tick(
+    health: DualProbeHealth,
+    storm_alert: Option<&SessionStormAlert>,
+    consecutive_failures: &mut u32,
+    consecutive_degraded: &mut u32,
+    required_failures: u32,
+    cooldown_elapsed: bool,
+    storm_strikes: &mut VecDeque<Instant>,
+    now: Instant,
+) -> WatchdogTickDecision {
+    let Some(alert) = storm_alert else {
+        return evaluate_watchdog_active_health_tick(
+            health,
+            consecutive_failures,
+            consecutive_degraded,
+            required_failures,
+            cooldown_elapsed,
+        );
+    };
+
+    while let Some(&front) = storm_strikes.front() {
+        if now.saturating_duration_since(front) > WATCHDOG_STORM_STRIKE_WINDOW {
+            storm_strikes.pop_front();
+        } else {
+            break;
+        }
+    }
+
+    let min_failures = required_failures.max(2);
+    match health {
+        DualProbeHealth::TotalFailure => {
+            *consecutive_degraded = 0;
+            *consecutive_failures = consecutive_failures.saturating_add(1).max(min_failures);
+            let fail_count = *consecutive_failures;
+            if !cooldown_elapsed {
+                WatchdogTickDecision::HoldCooldown
+            } else {
+                WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::TotalOutage { fail_count })
+            }
+        }
+        DualProbeHealth::Degraded { .. } => {
+            *consecutive_failures = 0;
+            *consecutive_degraded = consecutive_degraded.saturating_add(1);
+            if storm_strikes.len() >= 16 {
+                storm_strikes.pop_front();
+            }
+            storm_strikes.push_back(now);
+            let strikes_in_window = storm_strikes.len() as u32;
+            if !cooldown_elapsed {
+                WatchdogTickDecision::HoldCooldown
+            } else {
+                WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::RepeatedSessionStorm {
+                    burst_count: alert.burst_count,
+                    strikes_in_window,
+                })
+            }
+        }
+        DualProbeHealth::FullHealthy(_) => {
+            *consecutive_failures = 0;
+            *consecutive_degraded = 0;
+            if storm_strikes.len() >= 16 {
+                storm_strikes.pop_front();
+            }
+            storm_strikes.push_back(now);
+            let strikes_in_window = storm_strikes.len() as u32;
+            if strikes_in_window < WATCHDOG_STORM_STRIKE_THRESHOLD {
+                WatchdogTickDecision::HoldStormFirstStrike {
+                    burst_count: alert.burst_count,
+                    strikes: strikes_in_window,
+                }
+            } else if !cooldown_elapsed {
+                WatchdogTickDecision::HoldCooldown
+            } else {
+                WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::RepeatedSessionStorm {
+                    burst_count: alert.burst_count,
+                    strikes_in_window,
+                })
+            }
+        }
+    }
+}
+
+pub(super) fn format_dual_probe_summary(health: DualProbeHealth) -> String {
+    match health {
+        DualProbeHealth::FullHealthy(ms) => format!("双源全绿（均 {ms} ms）"),
+        DualProbeHealth::Degraded {
+            passed_delay_ms,
+            failed_source,
+        } => format!("单源超时（{failed_source} 失败，另一侧通过 {passed_delay_ms} ms）"),
+        DualProbeHealth::TotalFailure => "双源全挂（Google 与 Cloudflare 均失败）".to_string(),
+    }
+}
+
+pub(super) fn format_trigger_reason(trigger: WatchdogFailoverTrigger) -> String {
+    match trigger {
+        WatchdogFailoverTrigger::TotalOutage { fail_count } => {
+            format!("当前节点连续 {fail_count} 次双源健康探活全挂")
+        }
+        WatchdogFailoverTrigger::SustainedDegraded {
+            degraded_rounds,
+            failed_source,
+        } => {
+            format!("当前节点连续 {degraded_rounds} 轮对 {failed_source} 单源超时（持续半残）")
+        }
+        WatchdogFailoverTrigger::RepeatedSessionStorm {
+            burst_count,
+            strikes_in_window,
+        } => {
+            format!("当前节点在 15 分钟内第 {strikes_in_window} 次突发连接断流风暴（10 秒内 {burst_count} 次失败）")
+        }
+    }
+}
+
+/// Resolve `(close_old_override, keep_existing_connections)` for multi-group watchdog failover:
+/// - `SustainedDegraded` and `RepeatedSessionStorm` always preserve live streams
+///   (`Some(false)`, `true`).
+/// - `TotalOutage` strictly preserves the group's `SwitchMode::{ForceCloseOld, GracefulNewOnly}`
+///   policy without mutating or simplifying user-selected switch semantics.
+pub(super) fn resolve_watchdog_switch_close_policy(
+    trigger: WatchdogFailoverTrigger,
+    switch_mode: &SwitchMode,
+) -> (Option<bool>, bool) {
+    let close_old_override = match trigger {
+        WatchdogFailoverTrigger::SustainedDegraded { .. }
+        | WatchdogFailoverTrigger::RepeatedSessionStorm { .. } => Some(false),
+        WatchdogFailoverTrigger::TotalOutage { .. } => None,
+    };
+    let keep_existing_connections = match close_old_override {
+        Some(close_old) => !close_old,
+        None => matches!(switch_mode, SwitchMode::GracefulNewOnly),
+    };
+    (close_old_override, keep_existing_connections)
+}
+
+/// Build per-candidate decision traces across every enabled member in `group`, recording why each
+/// candidate was selected, passed/degraded/failed live probing, or skipped due to cooldown,
+/// recent switch-out anti-ping-pong protection, hard gates, or lower rank.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_watchdog_candidate_traces(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    health_pool: &NodeHealthPool,
+    now: Instant,
+    active_node_id: &str,
+    recently_switched_out: &HashSet<String>,
+    probed_results: &[((String, String), DualProbeHealth)],
+    rejected_dirty_ids: Option<&HashSet<String>>,
+    selected_node_id: Option<&str>,
+) -> Vec<WatchdogCandidateTrace> {
+    let member_ids = collect_enabled_group_member_ids(group, nodes);
+    let eval_report = evaluate_group_candidates_with_runtime(
+        group,
+        nodes,
+        snaps,
+        Some(health_pool),
+        now,
+    )
+    .ok();
+
+    let mut score_map: HashMap<&str, (Option<f64>, bool, Vec<String>)> = HashMap::new();
+    if let Some(ref rep) = eval_report {
+        for c in rep.gate_passed.iter().chain(rep.gate_rejected.iter()) {
+            score_map.insert(
+                c.node_id.as_str(),
+                (
+                    c.score.is_finite().then_some(c.score),
+                    c.passed_hard_gates,
+                    c.failed_hard_gates.clone(),
+                ),
+            );
+        }
+    }
+
+    let probed_map: HashMap<&str, DualProbeHealth> = probed_results
+        .iter()
+        .map(|((id, _), h)| (id.as_str(), *h))
+        .collect();
+
+    let mut traces = Vec::with_capacity(member_ids.len());
+    for mid in member_ids {
+        let node_name = nodes
+            .iter()
+            .find(|n| n.id == mid)
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| mid.clone());
+        let (score, passed_gates, failed_gates) = score_map
+            .get(mid.as_str())
+            .cloned()
+            .unwrap_or((None, true, Vec::new()));
+
+        if mid == active_node_id {
+            traces.push(WatchdogCandidateTrace {
+                node_id: mid,
+                node_name,
+                status: "active_current".to_string(),
+                score,
+                latency_ms: health_pool.live_latency_ms(active_node_id),
+                reason: "触发切换的原当前节点".to_string(),
+            });
+            continue;
+        }
+
+        if rejected_dirty_ids.is_some_and(|set| set.contains(&mid)) {
+            traces.push(WatchdogCandidateTrace {
+                node_id: mid.clone(),
+                node_name,
+                status: "rejected_account_risk".to_string(),
+                score,
+                latency_ms: health_pool.live_latency_ms(&mid),
+                reason: "切入前 AI 保号验净检出送中/风控风险，已拦截并跳过该候选".to_string(),
+            });
+            continue;
+        }
+
+        if let Some(&cand_health) = probed_map.get(mid.as_str()) {
+            let is_selected = selected_node_id == Some(mid.as_str());
+            let (status, latency_ms, reason) = match cand_health {
+                DualProbeHealth::FullHealthy(ms) => (
+                    if is_selected { "selected" } else { "probed_passed" },
+                    Some(ms as f64),
+                    if is_selected {
+                        format!("双源实测通过（{ms} ms），已选为切换目标")
+                    } else {
+                        format!("双源实测通过（{ms} ms）")
+                    },
+                ),
+                DualProbeHealth::Degraded {
+                    passed_delay_ms,
+                    failed_source,
+                } => (
+                    if is_selected {
+                        "selected_degraded_fallback"
+                    } else {
+                        "probed_degraded"
+                    },
+                    Some(passed_delay_ms as f64),
+                    if is_selected {
+                        format!(
+                            "无双源全绿备用，仅 {failed_source} 单侧超时（{passed_delay_ms} ms），作为全挂兜底切换目标"
+                        )
+                    } else {
+                        format!("单源半残（{failed_source} 超时，另一侧 {passed_delay_ms} ms），未达到双源全绿标准")
+                    },
+                ),
+                DualProbeHealth::TotalFailure => (
+                    "probed_failed",
+                    None,
+                    "实测双源探测均失败，已记入退避冷却".to_string(),
+                ),
+            };
+            traces.push(WatchdogCandidateTrace {
+                node_id: mid,
+                node_name,
+                status: status.to_string(),
+                score,
+                latency_ms,
+                reason,
+            });
+            continue;
+        }
+
+        let live_latency = health_pool.live_latency_ms(&mid);
+
+        if recently_switched_out.contains(&mid) {
+            traces.push(WatchdogCandidateTrace {
+                node_id: mid,
+                node_name,
+                status: "skipped_recently_switched_out".to_string(),
+                score,
+                latency_ms: live_latency,
+                reason: "刚切出的旧节点处于冷却防乒乓保护窗内，本次跳过切回".to_string(),
+            });
+            continue;
+        }
+
+        if let Some(entry) = health_pool.get(&mid) {
+            if entry.is_in_cooldown(now) {
+                traces.push(WatchdogCandidateTrace {
+                    node_id: mid,
+                    node_name,
+                    status: "skipped_cooldown".to_string(),
+                    score,
+                    latency_ms: None,
+                    reason: entry.reason_zh(now),
+                });
+                continue;
+            }
+        }
+
+        if !passed_gates {
+            let gate_desc = if failed_gates.is_empty() {
+                "未通过硬门槛约束".to_string()
+            } else {
+                format!("未通过硬门槛：{}", failed_gates.join("；"))
+            };
+            traces.push(WatchdogCandidateTrace {
+                node_id: mid,
+                node_name,
+                status: "skipped_hard_gate".to_string(),
+                score,
+                latency_ms: live_latency,
+                reason: gate_desc,
+            });
+            continue;
+        }
+
+        traces.push(WatchdogCandidateTrace {
+            node_id: mid,
+            node_name,
+            status: "skipped_unprobed".to_string(),
+            score,
+            latency_ms: live_latency,
+            reason: if selected_node_id.is_some() {
+                "顺位靠后，更高顺位备用已实测通过".to_string()
+            } else {
+                "顺位超出本轮探活上限（前 4 名）".to_string()
+            },
+        });
+    }
+
+    traces
+}
+
+pub(super) fn build_watchdog_cooldown_entries(
+    health_pool: &NodeHealthPool,
+    nodes: &[ProxyNode],
+    now: Instant,
+) -> Vec<WatchdogCooldownNodeEntry> {
+    let name_map: HashMap<&str, &str> = nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.name.as_str()))
+        .collect();
+    let hints = health_pool.build_hints_snapshot(now);
+    let mut entries: Vec<WatchdogCooldownNodeEntry> = hints
+        .into_iter()
+        .filter(|(_, h)| h.status != "healthy" || h.cooldown_remaining_sec > 0)
+        .map(|(node_id, h)| {
+            let node_name = name_map
+                .get(node_id.as_str())
+                .copied()
+                .unwrap_or(node_id.as_str())
+                .to_string();
+            WatchdogCooldownNodeEntry {
+                node_id,
+                node_name,
+                stage: h.stage,
+                cooldown_remaining_sec: h.cooldown_remaining_sec,
+                reason: h.reason,
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.cooldown_remaining_sec
+            .cmp(&a.cooldown_remaining_sec)
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+    entries
+}
+
+pub(super) fn build_watchdog_backoff_entries(
+    failed_group_backoff_until: &HashMap<String, Instant>,
+    groups: &[MultiGroup],
+    consecutive_fail_counts: &HashMap<String, u32>,
+    now: Instant,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> Vec<WatchdogGroupBackoffEntry> {
+    let mut out = Vec::new();
+    for (gid, until) in failed_group_backoff_until {
+        if let Some(rem) = until.checked_duration_since(now) {
+            if rem.is_zero() {
+                continue;
+            }
+            let gname = groups
+                .iter()
+                .find(|g| &g.id == gid)
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| gid.clone());
+            let backoff_at = now_utc
+                + chrono::Duration::seconds(rem.as_secs().min(i64::MAX as u64) as i64);
+            out.push(WatchdogGroupBackoffEntry {
+                group_id: gid.clone(),
+                group_name: gname,
+                consecutive_failures: consecutive_fail_counts.get(gid).copied().unwrap_or(0),
+                backoff_until: Some(backoff_at.to_rfc3339()),
+                reason: "全组顺位候选实测未通过，进入 180 秒退避保护".to_string(),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.group_id.cmp(&b.group_id));
+    out
+}
+
+pub(super) fn format_watchdog_decision_log_line(event: &WatchdogDecisionEvent) -> String {
+    let target_desc = match (&event.from_node_name, &event.to_node_name) {
+        (Some(from), Some(to)) => format!("{from} -> {to}"),
+        (Some(from), None) => format!("保持 {from}（进入退避）"),
+        _ => event.action.clone(),
+    };
+    let cand_briefs: Vec<String> = event
+        .candidates
+        .iter()
+        .filter(|c| c.status != "active_current")
+        .take(8)
+        .map(|c| {
+            let score_txt = c
+                .score
+                .map(|s| format!(" score={s:.1}"))
+                .unwrap_or_default();
+            let lat_txt = c
+                .latency_ms
+                .map(|ms| format!(" {ms:.0}ms"))
+                .unwrap_or_default();
+            format!("{}[{}]{score_txt}{lat_txt}:{}", c.node_name, c.status, c.reason)
+        })
+        .collect();
+    let cand_section = if cand_briefs.is_empty() {
+        "无备选".to_string()
+    } else {
+        cand_briefs.join(" | ")
+    };
+    let next_check = event.next_recheck_at.as_deref().unwrap_or("下轮周期");
+    let conn_policy = if event.keep_existing_connections {
+        "保留存量连接"
+    } else {
+        "断开旧节点存量连接"
+    };
+    format!(
+        "分组「{}」调度决策[{}]：{} ｜ 触发：{} ｜ 当前探测：{} ｜ 存量连接：{} ｜ 下次复检：{} ｜ 备选轨迹：[{}]",
+        event.group_name,
+        event.action,
+        target_desc,
+        event.trigger_reason,
+        event.current_probe_summary,
+        conn_policy,
+        next_check,
+        cand_section,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn record_watchdog_decision_event_and_persist(
+    data_dir: &std::path::Path,
+    state_snapshot: &mut WatchdogStateSnapshot,
+    event: WatchdogDecisionEvent,
+    active_backoffs: Vec<WatchdogGroupBackoffEntry>,
+    cooldown_nodes: Vec<WatchdogCooldownNodeEntry>,
+) -> Result<(), String> {
+    state_snapshot.updated_at = chrono::Utc::now().to_rfc3339();
+    state_snapshot.active_backoffs = active_backoffs;
+    state_snapshot.cooldown_nodes = cooldown_nodes;
+    state_snapshot.push_event(event);
+    write_watchdog_state_snapshot(data_dir, state_snapshot).map_err(|e| e.to_string())
+}
+
+/// Decide whether a probed backup candidate should be accepted for the given trigger.
+/// - For `SustainedDegraded` and `RepeatedSessionStorm`, ONLY a `FullHealthy` (2/2) candidate may
+///   replace the active node so we never migrate into a half-broken backup.
+/// - For `TotalOutage`, a `FullHealthy` candidate always wins immediately; a `Degraded` (1/2)
+///   candidate is only kept as last-resort fallback if no `FullHealthy` backup exists.
+pub(super) fn choose_verified_candidate_from_probes<T: Clone>(
+    trigger: WatchdogFailoverTrigger,
+    probed: &[(T, DualProbeHealth)],
+) -> Option<(T, u64, bool)> {
+    let mut degraded_fallback: Option<(T, u64)> = None;
+    for (cand, health) in probed {
+        match *health {
+            DualProbeHealth::FullHealthy(avg_ms) => {
+                return Some((cand.clone(), avg_ms, true));
+            }
+            DualProbeHealth::Degraded { passed_delay_ms, .. } => {
+                if matches!(trigger, WatchdogFailoverTrigger::TotalOutage { .. })
+                    && degraded_fallback.is_none()
+                {
+                    degraded_fallback = Some((cand.clone(), passed_delay_ms));
+                }
+            }
+            DualProbeHealth::TotalFailure => {}
+        }
+    }
+    degraded_fallback.map(|(cand, ms)| (cand, ms, false))
+}
+
+const WATCHDOG_HIGH_THROUGHPUT_RECOVERY_REFRESH_COOLDOWN: Duration = Duration::from_secs(20);
+
+/// Guard #1 policy: high-throughput traffic suppresses routine periodic probing and background
+/// sweeps, but MUST NEVER silently swallow confirmed session-storm alerts (`!pending_storms.is_empty()`).
+pub(super) fn should_suppress_watchdog_for_high_throughput(
+    high_throughput: bool,
+    has_pending_storms: bool,
+) -> bool {
+    high_throughput && !has_pending_storms
+}
+
+/// Guard #1 recovery exception: while high-throughput traffic is active (e.g. immediately after a
+/// brief host internet blip self-heals), allow a throttled read-only probe for any active node
+/// that still needs recovery attention (`cooldown`, `backoff_stage`, `penalty_score`, `probation`,
+/// or `last_health == Failed/Degraded`) so both Mihomo Controller and CatCloud's `NodeHealthPool`
+/// progress cleanly through the full recovery streak & probation back to `"healthy"` (~20-25s per
+/// tick) without ever penalizing or switching live transfers.
+pub(super) fn should_run_high_throughput_recovery_refresh(
+    needs_recovery: bool,
+    last_refresh_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !needs_recovery {
+        return false;
+    }
+    last_refresh_at.is_none_or(|prev| {
+        now.saturating_duration_since(prev) >= WATCHDOG_HIGH_THROUGHPUT_RECOVERY_REFRESH_COOLDOWN
+    })
+}
+
+pub(super) fn node_entry_needs_high_throughput_recovery(
+    entry: &catcloud_core::strategy::RuntimeNodeHealth,
+) -> bool {
+    entry.needs_recovery_attention()
+        || matches!(
+            entry.last_health,
+            Some(RuntimeDualHealth::Failed | RuntimeDualHealth::Degraded)
+        )
+}
+
+pub(super) fn is_watchdog_high_throughput(st: &AppState) -> bool {
+    let cached = st
+        .cached_metrics
+        .read()
+        .map(|m| *m)
+        .unwrap_or_default();
+    let threshold = commands::WATCHDOG_HIGH_THROUGHPUT_THRESHOLD_BPS;
+    if cached.up_bps.max(cached.down_bps) >= threshold {
+        return true;
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let cutoff_ms = now_ms.saturating_sub(commands::WATCHDOG_HIGH_THROUGHPUT_WINDOW_MS.max(0));
+    let (peak_up, peak_down) = st.telemetry.traffic_peak_since(cutoff_ms);
+    peak_up.max(peak_down) >= threshold
+}
+
+pub(super) fn snapshot_node_needs_high_throughput_recovery(st: &AppState, node_id: &str) -> bool {
+    st.node_health_pool
+        .read()
+        .ok()
+        .and_then(|pool| pool.get(node_id).map(node_entry_needs_high_throughput_recovery))
+        .unwrap_or(false)
+}
+
+pub(super) fn snapshot_node_in_cooldown(st: &AppState, node_id: &str, now: Instant) -> bool {
+    st.node_health_pool
+        .read()
+        .ok()
+        .and_then(|pool| pool.get(node_id).map(|entry| entry.is_in_cooldown(now)))
+        .unwrap_or(false)
+}

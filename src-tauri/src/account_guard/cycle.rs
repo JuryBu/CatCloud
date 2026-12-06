@@ -1,0 +1,1413 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use catcloud_core::models::{
+    AccountGuardConfig, FallbackPolicy, ProbeDefinition, ProbeSnapshot, ProxyMode, ProxyNode,
+    RouteTargetMode,
+};
+use catcloud_core::probe::account_guard::{AccountGuardService, AccountGuardVerdict};
+use catcloud_core::strategy::health_pool::WatchdogDecisionEvent;
+use chrono::{DateTime, Utc};
+use tauri::{AppHandle, Emitter};
+
+use crate::commands::{
+    self, AccountGuardEventDto, AccountGuardStatusDto, AccountGuardTargetStatusDto, AppState,
+    EVENT_STRATEGY_SWITCH,
+};
+
+use super::policy::{
+    GuardBackoffTracker, GuardCycleMode, GuardCycleOutcome, GuardTargetSpec,
+    aggregate_overall_guard_state, build_target_status_from_verdict, compute_next_check_remaining,
+    evaluate_fresh_snapshot_risk, google_home_passes_for_snapshot, is_l1_snapshot_stale,
+    pick_stale_dirty_recheck_candidates, push_recent_event, push_unique_service,
+    select_target_indices_for_guard_cycle, state_severity,
+};
+use super::probe_exec::{
+    CancelSlotGuard, emit_guard_status, is_high_throughput_busy, persist_confirmed_reports,
+    probe_nodes_batch_locked,
+};
+use super::{
+    ACCOUNT_GUARD_ANTI_PINGPONG_MIN_SECS, ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS,
+    ACCOUNT_GUARD_FAILOVER_TOTAL_BUDGET_SECS, ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS,
+    ACCOUNT_GUARD_MAX_FAILOVER_CANDIDATES, ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL,
+    ACCOUNT_GUARD_PER_REQ_TIMEOUT_SECS,
+};
+
+pub(super) fn collect_active_guard_targets(
+    st: &AppState,
+    cfg: &catcloud_core::models::AppConfig,
+    now_utc: DateTime<Utc>,
+) -> (Vec<GuardTargetSpec>, Vec<ProxyNode>, HashMap<String, ProbeSnapshot>, Vec<ProbeDefinition>) {
+    let health_pool = st.snapshot_node_health_pool();
+    let now_inst = Instant::now();
+    let guard_cfg = &cfg.account_guard;
+    let prewarm_count = (guard_cfg.prewarm_backup_count as usize).min(2);
+
+    let Ok(db) = st.storage.lock() else {
+        return (Vec::new(), Vec::new(), HashMap::new(), Vec::new());
+    };
+    let nodes = db.list_nodes().unwrap_or_default();
+    if nodes.is_empty() {
+        return (Vec::new(), nodes, HashMap::new(), Vec::new());
+    }
+    let probe_defs = db.list_probe_definitions().unwrap_or_default();
+    let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    let snaps = db
+        .get_probe_snapshots_batch(&node_ids, None)
+        .unwrap_or_default();
+
+    let mut targets: Vec<GuardTargetSpec> = Vec::new();
+    if cfg.route_mode == RouteTargetMode::Single {
+        let active = cfg
+            .active_single_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|id| nodes.iter().find(|n| n.id == id && n.enabled))
+            .or_else(|| nodes.iter().find(|n| n.enabled));
+        if let Some(node) = active {
+            let required_services = AccountGuardService::collect_from_tokens_and_gates(&guard_cfg.protected_services, &[]);
+            targets.push(GuardTargetSpec {
+                target_kind: "single",
+                group: None,
+                active_node: node.clone(),
+                active_node_id_in_db: Some(node.id.clone()),
+                required_services,
+                prewarm_candidates: Vec::new(),
+            });
+        }
+        return (targets, nodes, snaps, probe_defs);
+    }
+
+    let groups = db.list_multi_groups().unwrap_or_default();
+    if groups.is_empty() {
+        return (targets, nodes, snaps, probe_defs);
+    }
+
+    let primary_gid = cfg
+        .active_group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|aid| groups.iter().find(|g| g.id == aid).map(|g| g.id.clone()))
+        .or_else(|| groups.first().map(|g| g.id.clone()));
+
+    let mut seen_gids: HashSet<String> = HashSet::new();
+    for g in &groups {
+        let is_primary = primary_gid.as_deref() == Some(g.id.as_str());
+        if !(is_primary || g.independent_routing) {
+            continue;
+        }
+        if !seen_gids.insert(g.id.clone()) {
+            continue;
+        }
+        let Some(active_node) = commands::resolve_valid_group_active_node(g, &nodes) else {
+            continue;
+        };
+        let required_services =
+            AccountGuardService::collect_from_tokens_and_gates(&guard_cfg.protected_services, &g.hard_gates);
+        let mut prewarm_candidates = Vec::new();
+        if prewarm_count > 0 {
+            let cooldowns = st.active_recently_switched_out_for_group(&g.id, now_inst);
+            let ranked_ids = commands::pick_group_candidates_with_cooldown_and_runtime(
+                g,
+                &nodes,
+                &snaps,
+                Some(&active_node.id),
+                &cooldowns,
+                Some(&health_pool),
+                now_inst,
+                prewarm_count.saturating_add(2),
+            );
+            for cid in ranked_ids {
+                if prewarm_candidates.len() >= prewarm_count {
+                    break;
+                }
+                if !is_l1_snapshot_stale(
+                    snaps.get(&cid),
+                    &required_services,
+                    guard_cfg.stale_snapshot_min,
+                    now_utc,
+                ) {
+                    continue;
+                }
+                if let Some(cnode) = nodes.iter().find(|n| n.id == cid && n.enabled) {
+                    prewarm_candidates.push(cnode.clone());
+                }
+            }
+        }
+        // Piggyback at most 1 stale dirty high-upload node into the SAME isolated probe core
+        // (even when `prewarm_backup_count == 0`) so temporarily flagged fast nodes recover
+        // automatically once clean again without spawning an extra probe core.
+        let mut dirty_exclude: HashSet<String> = HashSet::new();
+        dirty_exclude.insert(active_node.id.clone());
+        for pre in &prewarm_candidates {
+            dirty_exclude.insert(pre.id.clone());
+        }
+        let min_dirty_age_secs = i64::from(guard_cfg.stale_snapshot_min)
+            .saturating_mul(60)
+            .max(ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS);
+        for recheck_node in pick_stale_dirty_recheck_candidates(
+            g,
+            &nodes,
+            &snaps,
+            &required_services,
+            &dirty_exclude,
+            min_dirty_age_secs,
+            now_utc,
+            1,
+            false,
+        ) {
+            prewarm_candidates.push(recheck_node);
+        }
+        targets.push(GuardTargetSpec {
+            target_kind: if is_primary {
+                "primary_group"
+            } else {
+                "independent_group"
+            },
+            group: Some(g.clone()),
+            active_node: active_node.clone(),
+            active_node_id_in_db: g.active_node_id.clone(),
+            required_services,
+            prewarm_candidates,
+        });
+    }
+
+    (targets, nodes, snaps, probe_defs)
+}
+
+/// Reconcile each multi-group target's active node against the live Mihomo controller's actual
+/// selected outbound (`now`). Prevents blind-checking a stale DB node if the controller was
+/// switched externally or out of band, and gently persists the aligned `active_node_id` to DB.
+pub(super) async fn reconcile_live_group_active_nodes(
+    app: &AppHandle,
+    st: &AppState,
+    targets: &mut [GuardTargetSpec],
+    all_nodes: &[ProxyNode],
+) -> bool {
+    // Non-blocking lock acquisition: if a user switch or hot-reload currently owns
+    // `config_transition_lock`, skip reconciliation on this tick so we never race an in-flight
+    // DB + Mihomo transition or revert a user's manual selection.
+    let Ok(_cfg_guard) = st.config_transition_lock.try_lock() else {
+        return false;
+    };
+
+    let compiled_name_map: HashMap<String, String> = st
+        .node_proxy_name_map
+        .read()
+        .map(|m| m.clone())
+        .unwrap_or_default();
+    let mut reconciled_any = false;
+
+    for target in targets.iter_mut() {
+        let Some(ref mut group) = target.group else {
+            continue;
+        };
+        let compiled_group_name = {
+            let trimmed = group.name.trim();
+            if trimmed.is_empty() {
+                group.id.trim()
+            } else {
+                trimmed
+            }
+        };
+        if compiled_group_name.is_empty() {
+            continue;
+        }
+        let Ok(Some(live_now)) = st.adapter.get_group_selected_proxy(compiled_group_name).await else {
+            continue;
+        };
+        let live_now_trimmed = live_now.trim();
+        if live_now_trimmed.is_empty() {
+            continue;
+        }
+        let matches_member = |n: &ProxyNode| -> bool {
+            n.enabled && commands::is_valid_group_member(group, &n.id, all_nodes)
+        };
+        let resolved_node = compiled_name_map
+            .iter()
+            .find(|(_, compiled)| compiled.as_str() == live_now_trimmed)
+            .and_then(|(nid, _)| all_nodes.iter().find(|n| n.id == *nid && matches_member(n)))
+            .or_else(|| {
+                all_nodes
+                    .iter()
+                    .find(|n| n.name == live_now_trimmed && matches_member(n))
+            });
+        let Some(live_node) = resolved_node else {
+            continue;
+        };
+        if live_node.id == target.active_node.id {
+            continue;
+        }
+
+        // CAS check against DB before persisting so an earlier manual change before `_cfg_guard`
+        // was acquired can never be overwritten.
+        let expected_db_id = target.active_node_id_in_db.as_deref();
+        let mut db_synced = false;
+        if let Ok(db) = st.storage.lock() {
+            if let Ok(Some(mut stored_group)) = db.get_multi_group(&group.id) {
+                if stored_group.active_node_id.as_deref() == expected_db_id {
+                    stored_group.active_node_id = Some(live_node.id.clone());
+                    if db.upsert_multi_group(&stored_group).is_ok() {
+                        db_synced = true;
+                    }
+                }
+            }
+        }
+        if !db_synced {
+            continue;
+        }
+
+        let old_name = target.active_node.name.clone();
+        target.active_node = live_node.clone();
+        target.active_node_id_in_db = Some(live_node.id.clone());
+        group.active_node_id = Some(live_node.id.clone());
+        target.prewarm_candidates.retain(|p| p.id != live_node.id);
+        reconciled_any = true;
+        st.log_app_event(
+            "info",
+            "保号守卫",
+            &format!(
+                "分组「{}」实时内核出口「{}」与库内记录「{old_name}」不一致，已自动校准并对准真实出口验净",
+                compiled_group_name, live_node.name
+            ),
+        );
+    }
+    drop(_cfg_guard);
+    if reconciled_any {
+        commands::emit_groups_updated(app);
+        commands::emit_nodes_updated(app);
+        commands::emit_runtime_snapshot(app, st);
+        commands::refresh_tray(app, st);
+    }
+    reconciled_any
+}
+
+/// Execute one complete runtime account-guard inspection cycle (shared by periodic rounds,
+/// targeted retry / stale-snapshot rounds, and manual `run_account_guard_now` calls).
+/// Returns `Ok(GuardCycleOutcome)` on completion or `Err(reason)` when skipped/cancelled/failed so
+/// callers never mistake an aborted/busy round for a clean pass.
+pub(super) async fn run_guard_cycle(
+    app: &AppHandle,
+    st: &AppState,
+    mode: GuardCycleMode,
+    last_periodic_run_at: Option<Instant>,
+    backoffs: &mut GuardBackoffTracker,
+) -> Result<GuardCycleOutcome, String> {
+    let manual = matches!(mode, GuardCycleMode::Manual);
+    let cfg = st.snapshot_config();
+    let guard_cfg: AccountGuardConfig = cfg.account_guard.clone();
+    if !manual && !guard_cfg.enabled {
+        let prev = st.snapshot_account_guard_status();
+        let mut next = AccountGuardStatusDto::initial_for_config(&guard_cfg);
+        next.recent_events = prev.recent_events;
+        emit_guard_status(app, st, next.clone());
+        return Ok(GuardCycleOutcome {
+            status: next,
+            covered_all_targets: false,
+        });
+    }
+
+    if st.shutting_down.load(Ordering::SeqCst) {
+        return Err("应用正在退出，已中止验净".to_string());
+    }
+    if cfg.proxy_mode == ProxyMode::Direct || !st.adapter.has_live_controller().await {
+        let mut prev = st.snapshot_account_guard_status();
+        prev.enabled = guard_cfg.enabled;
+        prev.running = false;
+        prev.state = if guard_cfg.enabled {
+            "idle".to_string()
+        } else {
+            "disabled".to_string()
+        };
+        emit_guard_status(app, st, prev);
+        return Err("代理核心未运行或处于直连模式，无法执行验净".to_string());
+    }
+    if st.probe_running.load(Ordering::SeqCst) {
+        return Err("当前正在进行批量测速，请稍后再试".to_string());
+    }
+    if !manual && is_high_throughput_busy(st) {
+        tracing::debug!("runtime account guard deferred: active high-throughput transfer");
+        return Err("deferred_high_throughput".to_string());
+    }
+
+    let now_utc = Utc::now();
+    let (mut targets, all_nodes, all_snaps, probe_defs) =
+        collect_active_guard_targets(st, &cfg, now_utc);
+    if targets.is_empty() {
+        return Err("暂无活跃代理节点可供验净".to_string());
+    }
+    reconcile_live_group_active_nodes(app, st, &mut targets, &all_nodes).await;
+
+    let active_node_ids_initial: HashSet<&str> = targets
+        .iter()
+        .map(|t| t.active_node.id.as_str())
+        .collect();
+    backoffs.prune_inactive(&active_node_ids_initial);
+
+    let select_now_inst = Instant::now();
+    let select_now_utc = Utc::now();
+    let selected_indices = select_target_indices_for_guard_cycle(
+        mode,
+        &targets,
+        &all_snaps,
+        guard_cfg.stale_snapshot_min,
+        backoffs,
+        select_now_inst,
+        select_now_utc,
+    );
+    let selected_target_set: HashSet<usize> = selected_indices.iter().copied().collect();
+    let covered_all_targets = !targets.is_empty() && selected_target_set.len() == targets.len();
+
+    st.account_guard_running.store(true, Ordering::SeqCst);
+
+    // Emit `checking` status immediately so the home pill provides instant feedback.
+    {
+        let mut checking_status = st.snapshot_account_guard_status();
+        checking_status.enabled = guard_cfg.enabled;
+        checking_status.running = true;
+        checking_status.state = "checking".to_string();
+        if let Some(primary) = targets.first() {
+            checking_status.active_node_id = Some(primary.active_node.id.clone());
+            checking_status.active_node_name = Some(primary.active_node.name.clone());
+        }
+        emit_guard_status(app, st, checking_status);
+    }
+
+    // Deduplicate nodes across selected targets + prewarm backups, unioning required services.
+    // In `TargetedRetryOrStale` mode, healthy fresh sibling targets are skipped completely.
+    let mut node_map: HashMap<String, ProxyNode> = HashMap::new();
+    let mut svc_union: HashMap<String, Vec<AccountGuardService>> = HashMap::new();
+    let mut probed_active_node_ids: HashSet<String> = HashSet::new();
+    for &idx in &selected_indices {
+        let target = &targets[idx];
+        probed_active_node_ids.insert(target.active_node.id.clone());
+        node_map
+            .entry(target.active_node.id.clone())
+            .or_insert_with(|| target.active_node.clone());
+        let entry = svc_union.entry(target.active_node.id.clone()).or_default();
+        for &s in &target.required_services {
+            push_unique_service(entry, s);
+        }
+        for pre in &target.prewarm_candidates {
+            if !manual && backoffs.is_node_in_inconclusive_backoff(&pre.id, select_now_inst) {
+                continue;
+            }
+            node_map.entry(pre.id.clone()).or_insert_with(|| pre.clone());
+            let pentry = svc_union.entry(pre.id.clone()).or_default();
+            for &s in &target.required_services {
+                push_unique_service(pentry, s);
+            }
+        }
+    }
+
+    let batch_items: Vec<(ProxyNode, Vec<AccountGuardService>, usize)> = node_map
+        .into_iter()
+        .map(|(nid, node)| {
+            let svcs = svc_union.remove(&nid).unwrap_or_default();
+            let home_passes = google_home_passes_for_snapshot(all_snaps.get(&nid));
+            (node, svcs, home_passes)
+        })
+        .collect();
+
+    // Hold `isolated_probe_lock` ONLY while the ephemeral `IsolatedProbeCore` is alive (never
+    // across node switching / config reload / circuit-break operations).
+    let probe_res = if batch_items.is_empty() {
+        Ok(HashMap::new())
+    } else {
+        let iso_guard_res = if manual {
+            tokio::time::timeout(Duration::from_secs(5), st.isolated_probe_lock.lock())
+                .await
+                .map_err(|_| "隔离测速通道忙碌，请稍后再试".to_string())
+        } else {
+            st.isolated_probe_lock
+                .try_lock()
+                .map_err(|_| "busy".to_string())
+        };
+        match iso_guard_res {
+            Ok(_iso_guard) => {
+                // Install cancellation slot strictly WHILE holding `isolated_probe_lock` so a
+                // failed `try_lock` can never overwrite or clear another holder's (e.g. watchdog's)
+                // active cancel channel.
+                let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+                if let Ok(mut slot) = st.account_guard_cancel_tx.lock() {
+                    *slot = Some(cancel_tx);
+                }
+                let _cancel_slot_guard = CancelSlotGuard { st };
+                if st.probe_running.load(Ordering::SeqCst)
+                    || st.shutting_down.load(Ordering::SeqCst)
+                    || *cancel_rx.borrow()
+                {
+                    Err("cancelled".to_string())
+                } else {
+                    probe_nodes_batch_locked(
+                        st,
+                        &cfg,
+                        &batch_items,
+                        &probe_defs,
+                        Duration::from_secs(ACCOUNT_GUARD_PER_REQ_TIMEOUT_SECS),
+                        &mut cancel_rx,
+                    )
+                    .await
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    let reports = match probe_res {
+        Ok(r) => r,
+        Err(err) => {
+            if err != "cancelled" && err != "busy" {
+                st.log_app_event(
+                    "warning",
+                    "保号守卫",
+                    &format!("运行时 AI 账号保号复核未完成：{err}"),
+                );
+            }
+            st.account_guard_running.store(false, Ordering::SeqCst);
+            let mut restored = st.snapshot_account_guard_status();
+            restored.running = false;
+            if restored.state == "checking" {
+                restored.state = if guard_cfg.enabled {
+                    "idle".to_string()
+                } else {
+                    "disabled".to_string()
+                };
+            }
+            emit_guard_status(app, st, restored);
+            let user_err = if err == "cancelled" {
+                "验净已中止（代理停止、切直连或批量测速接管）".to_string()
+            } else {
+                err
+            };
+            return Err(user_err);
+        }
+    };
+
+    persist_confirmed_reports(app, st, &reports);
+
+    // Advance tiered backoff (120s -> 300s -> 600s) once per actually probed active target node
+    // whose verdict is neither `Clean` nor `RiskDetected` (including `Inconclusive` or missing
+    // report due to isolated probe error), and clear on `Clean` / `RiskDetected`.
+    let post_probe_now = Instant::now();
+    let mut recorded_inconclusive_durs: HashMap<String, Duration> = HashMap::new();
+    for nid in &probed_active_node_ids {
+        match reports.get(nid).map(|r| &r.verdict) {
+            Some(AccountGuardVerdict::Clean { .. })
+            | Some(AccountGuardVerdict::RiskDetected { .. }) => {
+                backoffs.clear_node(nid);
+            }
+            Some(AccountGuardVerdict::Inconclusive { .. }) | None => {
+                let dur = backoffs.record_inconclusive(nid, post_probe_now);
+                recorded_inconclusive_durs.insert(nid.clone(), dur);
+            }
+        }
+    }
+
+    let mut prev_status = st.snapshot_account_guard_status();
+    let mut target_statuses: Vec<AccountGuardTargetStatusDto> = Vec::with_capacity(targets.len());
+    let mut final_active_node_ids: Vec<String> = Vec::with_capacity(targets.len());
+    let mut last_action_summary: Option<String> = prev_status.last_action_summary.clone();
+    let mut last_switched_from: Option<String> = prev_status.last_switched_from.clone();
+    let mut last_switched_to: Option<String> = prev_status.last_switched_to.clone();
+    let mut total_closed_connections: usize = 0;
+
+    for (idx, target) in targets.iter().enumerate() {
+        let was_selected = selected_target_set.contains(&idx);
+        let Some(report) = reports.get(&target.active_node.id) else {
+            final_active_node_ids.push(target.active_node.id.clone());
+            if !was_selected {
+                // Skipped in `TargetedRetryOrStale` or still inside inconclusive backoff:
+                // preserve prior target status without disturbing healthy sibling targets.
+                if let Some(prev_t) = prev_status.targets.iter().find(|t| {
+                    t.target_kind == target.target_kind
+                        && t.group_id == target.group.as_ref().map(|g| g.id.clone())
+                }) {
+                    target_statuses.push(prev_t.clone());
+                }
+                continue;
+            }
+            // Selected & probed in `batch_items` but produced no report (e.g. per-node probe error):
+            // backoff was already advanced above so the loop will not hot-spin.
+            let dur = recorded_inconclusive_durs
+                .get(&target.active_node.id)
+                .copied()
+                .unwrap_or_else(|| Duration::from_secs(ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS[0]));
+            let target_label = target
+                .group
+                .as_ref()
+                .map(|g| format!("分组「{}」", g.name))
+                .unwrap_or_else(|| "单节点模式".to_string());
+            let summary = format!(
+                "{target_label}节点「{}」本次复核未返回检测结果，暂保留原状态（{} 秒后再试）",
+                target.active_node.name,
+                dur.as_secs()
+            );
+            last_action_summary = Some(summary.clone());
+            st.log_app_event("info", "保号守卫", &summary);
+            target_statuses.push(AccountGuardTargetStatusDto {
+                target_kind: target.target_kind.to_string(),
+                group_id: target.group.as_ref().map(|g| g.id.clone()),
+                group_name: target.group.as_ref().map(|g| g.name.clone()),
+                node_id: Some(target.active_node.id.clone()),
+                node_name: Some(target.active_node.name.clone()),
+                state: "inconclusive".to_string(),
+                exit_country: None,
+                ip_risk_level: None,
+                checked_services: Vec::new(),
+                failed_services: Vec::new(),
+                reasons: vec!["隔离探针未返回检测结果，已进入退避重试".to_string()],
+                checked_at: Some(Utc::now().to_rfc3339()),
+                last_switched_from: None,
+                last_switched_to: None,
+                closed_connections: 0,
+            });
+            continue;
+        };
+
+        let target_label = target
+            .group
+            .as_ref()
+            .map(|g| format!("分组「{}」", g.name))
+            .unwrap_or_else(|| "单节点模式".to_string());
+
+        match &report.verdict {
+            AccountGuardVerdict::Clean {
+                exit_country,
+                ip_risk_level,
+                ..
+            } => {
+                final_active_node_ids.push(target.active_node.id.clone());
+                if let Some(ref g) = target.group {
+                    backoffs.clear_group_all_dirty(&g.id);
+                }
+                let t_dto = build_target_status_from_verdict(
+                    target,
+                    &report.verdict,
+                    Some("protected"),
+                    None,
+                    None,
+                    0,
+                );
+                target_statuses.push(t_dto);
+                let loc = exit_country.as_deref().unwrap_or("--");
+                let risk = ip_risk_level.as_deref().unwrap_or("clean");
+                if manual {
+                    let summary = format!(
+                        "{target_label}当前节点「{}」验净通过（出口 {loc}，IP 评级 {risk}）",
+                        target.active_node.name
+                    );
+                    last_action_summary = Some(summary.clone());
+                    push_recent_event(
+                        &mut prev_status.recent_events,
+                        AccountGuardEventDto {
+                            timestamp: Utc::now().to_rfc3339(),
+                            kind: "protected".to_string(),
+                            target_label,
+                            from_node_name: Some(target.active_node.name.clone()),
+                            to_node_name: None,
+                            reasons: Vec::new(),
+                            closed_connections: 0,
+                            summary,
+                        },
+                    );
+                }
+            }
+            AccountGuardVerdict::Inconclusive { reasons, .. } => {
+                final_active_node_ids.push(target.active_node.id.clone());
+                let dur = recorded_inconclusive_durs
+                    .get(&target.active_node.id)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        Duration::from_secs(ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS[0])
+                    });
+                let t_dto = build_target_status_from_verdict(
+                    target,
+                    &report.verdict,
+                    Some("inconclusive"),
+                    None,
+                    None,
+                    0,
+                );
+                target_statuses.push(t_dto);
+                let summary = format!(
+                    "{target_label}节点「{}」本次复核网络超时未确认，暂保留原状态（{} 秒后再试）",
+                    target.active_node.name,
+                    dur.as_secs()
+                );
+                last_action_summary = Some(summary.clone());
+                st.log_app_event("info", "保号守卫", &summary);
+                push_recent_event(
+                    &mut prev_status.recent_events,
+                    AccountGuardEventDto {
+                        timestamp: Utc::now().to_rfc3339(),
+                        kind: "inconclusive".to_string(),
+                        target_label,
+                        from_node_name: Some(target.active_node.name.clone()),
+                        to_node_name: None,
+                        reasons: reasons.clone(),
+                        closed_connections: 0,
+                        summary,
+                    },
+                );
+            }
+            AccountGuardVerdict::RiskDetected {
+                reasons,
+                failed_services,
+                ..
+            } => {
+                let reasons_joined = reasons.join("；");
+                st.log_app_event(
+                    "warning",
+                    "保号守卫",
+                    &format!(
+                        "{target_label}当前节点「{}」检测到账号风险（受影响：{}）：{reasons_joined}",
+                        target.active_node.name,
+                        if failed_services.is_empty() {
+                            "ip_risk".to_string()
+                        } else {
+                            failed_services.join(", ")
+                        }
+                    ),
+                );
+
+                // Single-node mode OR auto_switch disabled -> surface clear risk alert without switching.
+                let Some(ref group) = target.group else {
+                    final_active_node_ids.push(target.active_node.id.clone());
+                    let summary = format!(
+                        "当前单节点「{}」已变脏（{reasons_joined}），请立即切至干净节点保护账号",
+                        target.active_node.name
+                    );
+                    last_action_summary = Some(summary.clone());
+                    target_statuses.push(build_target_status_from_verdict(
+                        target,
+                        &report.verdict,
+                        Some("risk_alert"),
+                        None,
+                        None,
+                        0,
+                    ));
+                    push_recent_event(
+                        &mut prev_status.recent_events,
+                        AccountGuardEventDto {
+                            timestamp: Utc::now().to_rfc3339(),
+                            kind: "risk_alert".to_string(),
+                            target_label,
+                            from_node_name: Some(target.active_node.name.clone()),
+                            to_node_name: None,
+                            reasons: reasons.clone(),
+                            closed_connections: 0,
+                            summary,
+                        },
+                    );
+                    continue;
+                };
+
+                if !guard_cfg.auto_switch_on_risk {
+                    final_active_node_ids.push(target.active_node.id.clone());
+                    let summary = format!(
+                        "{target_label}节点「{}」已检出异常（{reasons_joined}），当前已关闭自动切离",
+                        target.active_node.name
+                    );
+                    last_action_summary = Some(summary.clone());
+                    target_statuses.push(build_target_status_from_verdict(
+                        target,
+                        &report.verdict,
+                        Some("risk_alert"),
+                        None,
+                        None,
+                        0,
+                    ));
+                    push_recent_event(
+                        &mut prev_status.recent_events,
+                        AccountGuardEventDto {
+                            timestamp: Utc::now().to_rfc3339(),
+                            kind: "risk_alert".to_string(),
+                            target_label,
+                            from_node_name: Some(target.active_node.name.clone()),
+                            to_node_name: None,
+                            reasons: reasons.clone(),
+                            closed_connections: 0,
+                            summary,
+                        },
+                    );
+                    continue;
+                }
+
+                if !manual && backoffs.is_group_all_dirty_backoff(&group.id, Instant::now()) {
+                    final_active_node_ids.push(target.active_node.id.clone());
+                    target_statuses.push(build_target_status_from_verdict(
+                        target,
+                        &report.verdict,
+                        Some("risk_alert"),
+                        None,
+                        None,
+                        0,
+                    ));
+                    continue;
+                }
+
+                // Load-balance groups do not support `PUT /proxies/:group` single-node switching:
+                // on `StrictCircuitBreak` trigger a config reload to `REJECT`, otherwise raise an
+                // explicit `risk_alert` without firing a guaranteed-400 selector PUT.
+                if matches!(
+                    group.mode,
+                    catcloud_core::models::MultiGroupMode::LoadBalanceConsistentHash
+                        | catcloud_core::models::MultiGroupMode::LoadBalanceRoundRobin
+                ) {
+                    final_active_node_ids.push(target.active_node.id.clone());
+                    if group.fallback_policy == FallbackPolicy::StrictCircuitBreak {
+                        match commands::circuit_break_group_to_reject_internal(
+                            app,
+                            st,
+                            &group.id,
+                            Some(target.active_node_id_in_db.as_deref()),
+                        )
+                        .await
+                        {
+                            Ok((_cname, closed)) => {
+                                total_closed_connections =
+                                    total_closed_connections.saturating_add(closed);
+                                let summary = format!(
+                                    "{target_label}（负载均衡组）检出账号风险（{reasons_joined}），已按严格熔断策略重载切至 REJECT 并断开 {closed} 条旧连"
+                                );
+                                last_action_summary = Some(summary.clone());
+                                last_switched_from = Some(target.active_node.name.clone());
+                                last_switched_to = Some("REJECT".to_string());
+                                st.log_app_event("warning", "保号守卫", &summary);
+                                target_statuses.push(build_target_status_from_verdict(
+                                    target,
+                                    &report.verdict,
+                                    Some("risk_alert"),
+                                    Some(target.active_node.name.clone()),
+                                    Some("REJECT".to_string()),
+                                    closed,
+                                ));
+                            }
+                            Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                                st.log_app_event("info", "保号守卫", &format!("{target_label}：{err}"));
+                            }
+                            Err(err) => {
+                                st.log_app_event(
+                                    "error",
+                                    "保号守卫",
+                                    &format!("{target_label}负载均衡组严格熔断失败：{err}"),
+                                );
+                                target_statuses.push(build_target_status_from_verdict(
+                                    target,
+                                    &report.verdict,
+                                    Some("risk_alert"),
+                                    None,
+                                    None,
+                                    0,
+                                ));
+                            }
+                        }
+                    } else {
+                        let summary = format!(
+                            "{target_label}（负载均衡组）成员「{}」检出账号风险（{reasons_joined}），请到「智能多选组」移出该成员",
+                            target.active_node.name
+                        );
+                        last_action_summary = Some(summary.clone());
+                        st.log_app_event("warning", "保号守卫", &summary);
+                        target_statuses.push(build_target_status_from_verdict(
+                            target,
+                            &report.verdict,
+                            Some("risk_alert"),
+                            None,
+                            None,
+                            0,
+                        ));
+                    }
+                    continue;
+                }
+
+                if !st.snapshot_runtime().running
+                    || st.snapshot_config().proxy_mode == ProxyMode::Direct
+                    || st.shutting_down.load(Ordering::SeqCst)
+                    || st.probe_running.load(Ordering::SeqCst)
+                {
+                    st.account_guard_running.store(false, Ordering::SeqCst);
+                    let mut restored = st.snapshot_account_guard_status();
+                    restored.running = false;
+                    if restored.state == "checking" {
+                        restored.state = if guard_cfg.enabled {
+                            "idle".to_string()
+                        } else {
+                            "disabled".to_string()
+                        };
+                    }
+                    emit_guard_status(app, st, restored);
+                    return Err("验净已中止（代理停止、切直连或批量测速接管）".to_string());
+                }
+
+                // Multi-group failover: pull up to `ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL` (16)
+                // unflagged candidates across ALL tiers and scan them in bounded chunks of 4 so
+                // a cluster of 4 newly-dirty top backups never prevents discovering clean backups
+                // ranked #5+. If all unflagged backups fail, also recheck up to 4 stale-dirty
+                // high-upload members (>30 min old) to rescue recovered fast nodes.
+                let latest_snaps = st
+                    .storage
+                    .lock()
+                    .ok()
+                    .and_then(|db| {
+                        let ids: Vec<String> = all_nodes.iter().map(|n| n.id.clone()).collect();
+                        db.get_probe_snapshots_batch(&ids, group.primary_probe_id.as_deref())
+                            .ok()
+                    })
+                    .unwrap_or_else(|| all_snaps.clone());
+                let health_pool = st.snapshot_node_health_pool();
+                let switch_cooldowns =
+                    st.active_recently_switched_out_for_group(&group.id, Instant::now());
+                // Request `ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL + 1` to detect whether the
+                // unflagged pool was truncated by the scan cap (never trigger `StrictCircuitBreak`
+                // if untested unflagged backups remain beyond the scan cap or in cooldown).
+                let mut candidate_ids = commands::pick_strictly_clean_group_candidates_with_runtime(
+                    group,
+                    &all_nodes,
+                    &latest_snaps,
+                    Some(&target.active_node.id),
+                    &switch_cooldowns,
+                    Some(&health_pool),
+                    Instant::now(),
+                    ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL.saturating_add(1),
+                );
+                let unflagged_pool_truncated =
+                    candidate_ids.len() > ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL;
+                candidate_ids.truncate(ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL);
+
+                // First see if any candidate was ALREADY verified Clean in this round's prewarm
+                // or holds a fresh clean snapshot.
+                let mut verified_clean_candidate: Option<(ProxyNode, Option<AccountGuardVerdict>)> =
+                    None;
+                let mut candidates_to_probe: Vec<(ProxyNode, Vec<AccountGuardService>, usize)> =
+                    Vec::new();
+                let mut probed_or_seen_ids: HashSet<String> = HashSet::new();
+                probed_or_seen_ids.insert(target.active_node.id.clone());
+                for cool_id in &switch_cooldowns {
+                    probed_or_seen_ids.insert(cool_id.clone());
+                }
+                let mut backup_inconclusive_or_aborted =
+                    unflagged_pool_truncated || !switch_cooldowns.is_empty();
+                for cid in &candidate_ids {
+                    probed_or_seen_ids.insert(cid.clone());
+                    let Some(cnode) = all_nodes.iter().find(|n| &n.id == cid && n.enabled) else {
+                        continue;
+                    };
+                    if let Some(pre_rep) = reports.get(cid) {
+                        match pre_rep.verdict {
+                            AccountGuardVerdict::Clean { .. } => {
+                                verified_clean_candidate =
+                                    Some((cnode.clone(), Some(pre_rep.verdict.clone())));
+                                break;
+                            }
+                            AccountGuardVerdict::Inconclusive { .. } => {
+                                backup_inconclusive_or_aborted = true;
+                            }
+                            AccountGuardVerdict::RiskDetected { .. } => {}
+                        }
+                        continue;
+                    }
+                    let csnap = latest_snaps.get(cid);
+                    if !is_l1_snapshot_stale(
+                        csnap,
+                        &target.required_services,
+                        guard_cfg.stale_snapshot_min,
+                        Utc::now(),
+                    ) {
+                        if csnap.is_some_and(|s| {
+                            evaluate_fresh_snapshot_risk(s, &target.required_services).is_none()
+                        }) {
+                            verified_clean_candidate = Some((cnode.clone(), None));
+                            break;
+                        }
+                        continue;
+                    }
+                    candidates_to_probe.push((
+                        cnode.clone(),
+                        target.required_services.clone(),
+                        google_home_passes_for_snapshot(csnap),
+                    ));
+                }
+
+                // Append up to 4 stale-dirty high-upload members (>30 min old) after all unflagged
+                // backups so temporarily flagged fast nodes can be rescued if unflagged pool fails.
+                if verified_clean_candidate.is_none() {
+                    let min_dirty_age_secs = i64::from(guard_cfg.stale_snapshot_min)
+                        .saturating_mul(60)
+                        .max(ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS);
+                    for rescue_node in pick_stale_dirty_recheck_candidates(
+                        group,
+                        &all_nodes,
+                        &latest_snaps,
+                        &target.required_services,
+                        &probed_or_seen_ids,
+                        min_dirty_age_secs,
+                        Utc::now(),
+                        ACCOUNT_GUARD_MAX_FAILOVER_CANDIDATES,
+                        true,
+                    ) {
+                        if let Some(pre_rep) = reports.get(&rescue_node.id) {
+                            match pre_rep.verdict {
+                                AccountGuardVerdict::Clean { .. } => {
+                                    verified_clean_candidate =
+                                        Some((rescue_node.clone(), Some(pre_rep.verdict.clone())));
+                                    break;
+                                }
+                                AccountGuardVerdict::RiskDetected { .. } => {}
+                                AccountGuardVerdict::Inconclusive { .. } => {
+                                    backup_inconclusive_or_aborted = true;
+                                }
+                            }
+                            continue;
+                        }
+                        let rescue_passes =
+                            google_home_passes_for_snapshot(latest_snaps.get(&rescue_node.id));
+                        candidates_to_probe.push((
+                            rescue_node,
+                            target.required_services.clone(),
+                            rescue_passes,
+                        ));
+                    }
+                }
+
+                // Probe remaining backup candidates in bounded chunks of 4 under minimal-scope
+                // `isolated_probe_lock` (dropped immediately before switching), honoring a total
+                // wall-clock budget and stopping as soon as the first verified `Clean` node is found.
+                if verified_clean_candidate.is_none() && !candidates_to_probe.is_empty() {
+                    let failover_started = Instant::now();
+                    let failover_budget = Duration::from_secs(ACCOUNT_GUARD_FAILOVER_TOTAL_BUDGET_SECS);
+                    for chunk in candidates_to_probe.chunks(ACCOUNT_GUARD_MAX_FAILOVER_CANDIDATES) {
+                        if verified_clean_candidate.is_some() {
+                            break;
+                        }
+                        if failover_started.elapsed() >= failover_budget {
+                            backup_inconclusive_or_aborted = true;
+                            st.log_app_event(
+                                "warning",
+                                "保号守卫",
+                                &format!("{target_label}跨脏池备用扫描达到时间预算上限，暂保留风险提醒"),
+                            );
+                            break;
+                        }
+                        let backup_probe_res = {
+                            let wait_dur = if manual {
+                                Duration::from_secs(5)
+                            } else {
+                                Duration::from_secs(2)
+                            };
+                            let lock_res = tokio::time::timeout(
+                                wait_dur,
+                                st.isolated_probe_lock.lock(),
+                            )
+                            .await
+                            .map_err(|_| "busy".to_string());
+                            match lock_res {
+                                Ok(_iso_guard) => {
+                                    let (b_cancel_tx, mut b_cancel_rx) =
+                                        tokio::sync::watch::channel(false);
+                                    if let Ok(mut slot) = st.account_guard_cancel_tx.lock() {
+                                        *slot = Some(b_cancel_tx);
+                                    }
+                                    let _b_cancel_slot_guard = CancelSlotGuard { st };
+                                    if *b_cancel_rx.borrow()
+                                        || st.shutting_down.load(Ordering::SeqCst)
+                                        || st.probe_running.load(Ordering::SeqCst)
+                                    {
+                                        Err("cancelled".to_string())
+                                    } else {
+                                        probe_nodes_batch_locked(
+                                            st,
+                                            &cfg,
+                                            chunk,
+                                            &probe_defs,
+                                            Duration::from_secs(ACCOUNT_GUARD_PER_REQ_TIMEOUT_SECS),
+                                            &mut b_cancel_rx,
+                                        )
+                                        .await
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            }
+                        };
+                        match backup_probe_res {
+                            Ok(backup_reports) => {
+                                persist_confirmed_reports(app, st, &backup_reports);
+                                for (cnode, _, _) in chunk {
+                                    match backup_reports.get(&cnode.id).map(|r| &r.verdict) {
+                                        Some(AccountGuardVerdict::Clean { .. }) => {
+                                            let v = backup_reports
+                                                .get(&cnode.id)
+                                                .map(|r| r.verdict.clone());
+                                            verified_clean_candidate = Some((cnode.clone(), v));
+                                            break;
+                                        }
+                                        Some(AccountGuardVerdict::RiskDetected { .. }) => {}
+                                        _ => {
+                                            backup_inconclusive_or_aborted = true;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) if err == "cancelled" => {
+                                st.account_guard_running.store(false, Ordering::SeqCst);
+                                let mut restored = st.snapshot_account_guard_status();
+                                restored.running = false;
+                                if restored.state == "checking" {
+                                    restored.state = if guard_cfg.enabled {
+                                        "idle".to_string()
+                                    } else {
+                                        "disabled".to_string()
+                                    };
+                                }
+                                emit_guard_status(app, st, restored);
+                                return Err("验净已中止（代理停止、切直连或批量测速接管）".to_string());
+                            }
+                            Err(err) => {
+                                backup_inconclusive_or_aborted = true;
+                                st.log_app_event(
+                                    "warning",
+                                    "保号守卫",
+                                    &format!("{target_label}备用节点验净未完成（{err}），暂不触发熔断，改为风险提醒"),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if let Some((clean_node, clean_verdict)) = verified_clean_candidate {
+                    let switch_res = commands::select_group_node_in_place_checked_internal(
+                        app,
+                        st,
+                        group.id.clone(),
+                        clean_node.id.clone(),
+                        Some(guard_cfg.force_close_old_on_risk),
+                        Some(target.active_node.name.clone()),
+                        target.active_node_id_in_db.as_deref(),
+                    )
+                    .await;
+
+                    match switch_res {
+                        Ok(sw) => {
+                            let anti_pp = Duration::from_secs(
+                                group
+                                    .cooldown_sec
+                                    .max(45)
+                                    .max(ACCOUNT_GUARD_ANTI_PINGPONG_MIN_SECS),
+                            );
+                            st.record_group_auto_switch(&group.id);
+                            st.record_recently_switched_out(
+                                &group.id,
+                                &target.active_node.id,
+                                anti_pp,
+                            );
+                            backoffs.clear_node(&clean_node.id);
+                            backoffs.clear_group_all_dirty(&group.id);
+                            final_active_node_ids.push(clean_node.id.clone());
+                            total_closed_connections =
+                                total_closed_connections.saturating_add(sw.closed_connections);
+
+                            let summary = format!(
+                                "已自动保号切离：{target_label}「{}」→「{}」（原节点风险：{reasons_joined}，强制断开旧连接 {} 条）",
+                                target.active_node.name, clean_node.name, sw.closed_connections
+                            );
+                            last_action_summary = Some(summary.clone());
+                            last_switched_from = Some(target.active_node.name.clone());
+                            last_switched_to = Some(clean_node.name.clone());
+                            st.log_app_event("warning", "保号守卫", &summary);
+
+                            let wd_event = WatchdogDecisionEvent {
+                                timestamp: Utc::now().to_rfc3339(),
+                                group_id: group.id.clone(),
+                                group_name: group.name.clone(),
+                                trigger_reason: format!(
+                                    "运行时保号守卫检出出口风险：{reasons_joined}"
+                                ),
+                                action: "account_guard_switch".to_string(),
+                                from_node_id: Some(target.active_node.id.clone()),
+                                from_node_name: Some(target.active_node.name.clone()),
+                                to_node_id: Some(clean_node.id.clone()),
+                                to_node_name: Some(clean_node.name.clone()),
+                                current_probe_summary: reasons_joined.clone(),
+                                candidates: Vec::new(),
+                                next_recheck_at: None,
+                                keep_existing_connections: !guard_cfg.force_close_old_on_risk,
+                            };
+                            let _ = st.record_watchdog_decision_event(wd_event, None, None);
+
+                            let _ = app.emit(
+                                EVENT_STRATEGY_SWITCH,
+                                serde_json::json!({
+                                    "group_name": group.name,
+                                    "from_node": target.active_node.name,
+                                    "to_node": clean_node.name,
+                                    "reason": format!("保号守卫检出节点风险（{reasons_joined}），已自动切至已验净节点并断开旧连接"),
+                                }),
+                            );
+
+                            let switched_verdict = clean_verdict.unwrap_or_else(|| {
+                                AccountGuardVerdict::Clean {
+                                    exit_country: None,
+                                    ip_risk_level: None,
+                                    checked_services: target
+                                        .required_services
+                                        .iter()
+                                        .map(|s| s.as_str().to_string())
+                                        .collect(),
+                                    checked_at: Utc::now().to_rfc3339(),
+                                }
+                            });
+                            let mut t_dto = build_target_status_from_verdict(
+                                target,
+                                &switched_verdict,
+                                Some("switched"),
+                                Some(target.active_node.name.clone()),
+                                Some(clean_node.name.clone()),
+                                sw.closed_connections,
+                            );
+                            t_dto.node_id = Some(clean_node.id.clone());
+                            t_dto.node_name = Some(clean_node.name.clone());
+                            t_dto.reasons = reasons.clone();
+                            target_statuses.push(t_dto);
+
+                            push_recent_event(
+                                &mut prev_status.recent_events,
+                                AccountGuardEventDto {
+                                    timestamp: Utc::now().to_rfc3339(),
+                                    kind: "switched".to_string(),
+                                    target_label,
+                                    from_node_name: Some(target.active_node.name.clone()),
+                                    to_node_name: Some(clean_node.name.clone()),
+                                    reasons: reasons.clone(),
+                                    closed_connections: sw.closed_connections,
+                                    summary,
+                                },
+                            );
+                        }
+                        Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                            final_active_node_ids.push(target.active_node.id.clone());
+                            st.log_app_event(
+                                "info",
+                                "保号守卫",
+                                &format!(
+                                    "{target_label}在保号复核期间已手动切换节点，放弃覆盖原自动切换"
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            final_active_node_ids.push(target.active_node.id.clone());
+                            let summary = format!(
+                                "{target_label}检出风险但自动切离至「{}」失败：{err}",
+                                clean_node.name
+                            );
+                            last_action_summary = Some(summary.clone());
+                            st.log_app_event("error", "保号守卫", &summary);
+                            target_statuses.push(build_target_status_from_verdict(
+                                target,
+                                &report.verdict,
+                                Some("risk_alert"),
+                                None,
+                                None,
+                                0,
+                            ));
+                        }
+                    }
+                } else if !backup_inconclusive_or_aborted
+                    && group.fallback_policy == FallbackPolicy::StrictCircuitBreak
+                {
+                    final_active_node_ids.push(target.active_node.id.clone());
+                    backoffs.record_group_all_dirty(&group.id, Instant::now());
+                    match commands::circuit_break_group_to_reject_internal(
+                        app,
+                        st,
+                        &group.id,
+                        Some(target.active_node_id_in_db.as_deref()),
+                    )
+                    .await
+                    {
+                        Ok((_compiled_name, closed)) => {
+                            total_closed_connections =
+                                total_closed_connections.saturating_add(closed);
+                            let summary = format!(
+                                "{target_label}当前节点与全部候选备用均未通过保号验净，已按严格熔断策略切至 REJECT 并断开 {closed} 条旧连保护账号"
+                            );
+                            last_action_summary = Some(summary.clone());
+                            last_switched_from = Some(target.active_node.name.clone());
+                            last_switched_to = Some("REJECT".to_string());
+                            st.log_app_event("warning", "保号守卫", &summary);
+                            let wd_event = WatchdogDecisionEvent {
+                                timestamp: Utc::now().to_rfc3339(),
+                                group_id: group.id.clone(),
+                                group_name: group.name.clone(),
+                                trigger_reason: format!(
+                                    "运行时保号守卫：当前节点与全部备用均未通过纯净度复核（{reasons_joined}），严格熔断切至 REJECT"
+                                ),
+                                action: "circuit_break_reject".to_string(),
+                                from_node_id: Some(target.active_node.id.clone()),
+                                from_node_name: Some(target.active_node.name.clone()),
+                                to_node_id: Some("REJECT".to_string()),
+                                to_node_name: Some("REJECT".to_string()),
+                                current_probe_summary: reasons_joined.clone(),
+                                candidates: Vec::new(),
+                                next_recheck_at: None,
+                                keep_existing_connections: false,
+                            };
+                            let _ = st.record_watchdog_decision_event(wd_event, None, None);
+                            target_statuses.push(build_target_status_from_verdict(
+                                target,
+                                &report.verdict,
+                                Some("risk_alert"),
+                                Some(target.active_node.name.clone()),
+                                Some("REJECT".to_string()),
+                                closed,
+                            ));
+                            push_recent_event(
+                                &mut prev_status.recent_events,
+                                AccountGuardEventDto {
+                                    timestamp: Utc::now().to_rfc3339(),
+                                    kind: "circuit_break".to_string(),
+                                    target_label,
+                                    from_node_name: Some(target.active_node.name.clone()),
+                                    to_node_name: Some("REJECT".to_string()),
+                                    reasons: reasons.clone(),
+                                    closed_connections: closed,
+                                    summary,
+                                },
+                            );
+                        }
+                        Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                            st.log_app_event(
+                                "info",
+                                "保号守卫",
+                                &format!("{target_label}在熔断前已由用户手动切换，跳过 REJECT 熔断"),
+                            );
+                        }
+                        Err(err) => {
+                            st.log_app_event(
+                                "error",
+                                "保号守卫",
+                                &format!("{target_label}严格熔断切至 REJECT 失败：{err}"),
+                            );
+                            target_statuses.push(build_target_status_from_verdict(
+                                target,
+                                &report.verdict,
+                                Some("risk_alert"),
+                                None,
+                                None,
+                                0,
+                            ));
+                        }
+                    }
+                } else {
+                    final_active_node_ids.push(target.active_node.id.clone());
+                    if !backup_inconclusive_or_aborted {
+                        backoffs.record_group_all_dirty(&group.id, Instant::now());
+                    }
+                    let summary = if backup_inconclusive_or_aborted {
+                        format!(
+                            "{target_label}当前节点「{}」检出账号风险（{reasons_joined}），备用复核遇网络抖动暂未确认干净，请及时手动切换干净节点",
+                            target.active_node.name
+                        )
+                    } else {
+                        format!(
+                            "{target_label}当前节点「{}」检出账号风险（{reasons_joined}），且组内暂无已验净备用节点，请尽快切换其他干净分组或订阅",
+                            target.active_node.name
+                        )
+                    };
+                    last_action_summary = Some(summary.clone());
+                    st.log_app_event("warning", "保号守卫", &summary);
+                    target_statuses.push(build_target_status_from_verdict(
+                        target,
+                        &report.verdict,
+                        Some("risk_alert"),
+                        None,
+                        None,
+                        0,
+                    ));
+                    push_recent_event(
+                        &mut prev_status.recent_events,
+                        AccountGuardEventDto {
+                            timestamp: Utc::now().to_rfc3339(),
+                            kind: "risk_alert".to_string(),
+                            target_label,
+                            from_node_name: Some(target.active_node.name.clone()),
+                            to_node_name: None,
+                            reasons: reasons.clone(),
+                            closed_connections: 0,
+                            summary,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    st.account_guard_running.store(false, Ordering::SeqCst);
+
+    let overall_state =
+        aggregate_overall_guard_state(guard_cfg.enabled || manual, false, &target_statuses);
+    let primary_target = target_statuses
+        .iter()
+        .max_by_key(|t| state_severity(&t.state))
+        .or_else(|| target_statuses.first());
+    let interval = Duration::from_secs((guard_cfg.interval_min.clamp(3, 120) as u64) * 60);
+    let now_after = Instant::now();
+    let final_active_set: HashSet<&str> = final_active_node_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    backoffs.prune_inactive(&final_active_set);
+    let earliest_active_retry = backoffs.earliest_active_inconclusive_until(&final_active_set);
+    let next_check_at = if guard_cfg.enabled {
+        let remaining = compute_next_check_remaining(
+            mode,
+            covered_all_targets,
+            interval,
+            last_periodic_run_at,
+            earliest_active_retry,
+            now_after,
+        );
+        let delta = chrono::Duration::from_std(remaining)
+            .unwrap_or_else(|_| chrono::Duration::seconds(remaining.as_secs() as i64));
+        Some((Utc::now() + delta).to_rfc3339())
+    } else {
+        None
+    };
+
+    let final_status = AccountGuardStatusDto {
+        enabled: guard_cfg.enabled,
+        running: false,
+        state: overall_state,
+        active_node_id: primary_target.and_then(|t| t.node_id.clone()),
+        active_node_name: primary_target.and_then(|t| t.node_name.clone()),
+        exit_country: primary_target.and_then(|t| t.exit_country.clone()),
+        ip_risk_level: primary_target.and_then(|t| t.ip_risk_level.clone()),
+        checked_services: primary_target
+            .map(|t| t.checked_services.clone())
+            .unwrap_or_default(),
+        failed_services: primary_target
+            .map(|t| t.failed_services.clone())
+            .unwrap_or_default(),
+        reasons: primary_target
+            .map(|t| t.reasons.clone())
+            .unwrap_or_default(),
+        last_checked_at: Some(Utc::now().to_rfc3339()),
+        next_check_at,
+        last_action_summary,
+        last_switched_from,
+        last_switched_to,
+        closed_connections: total_closed_connections,
+        targets: target_statuses,
+        recent_events: prev_status.recent_events,
+    };
+
+    emit_guard_status(app, st, final_status.clone());
+    Ok(GuardCycleOutcome {
+        status: final_status,
+        covered_all_targets,
+    })
+}
