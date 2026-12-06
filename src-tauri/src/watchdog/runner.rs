@@ -3,8 +3,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use catcloud_core::models::{MultiGroup, MultiGroupMode, ProxyMode, RouteTargetMode};
-use catcloud_core::strategy::health_pool::{RuntimeDualHealth, WatchdogDecisionEvent};
+use catcloud_core::models::{
+    MultiGroup, MultiGroupMode, NodeInstabilityEventKind, ProxyMode, RouteTargetMode,
+};
+use catcloud_core::strategy::health_pool::WatchdogDecisionEvent;
 use tauri::{Emitter, Manager};
 
 use crate::commands::{self, AppState};
@@ -16,7 +18,8 @@ use super::policy::{
     collect_enabled_group_member_ids_from_summaries, dual_health_to_runtime,
     evaluate_storm_assisted_tick, evaluate_watchdog_active_health_tick, format_dual_probe_summary,
     format_trigger_reason, format_watchdog_decision_log_line, is_watchdog_high_throughput,
-    prioritize_watchdog_failover_candidates, resolve_effective_watchdog_switch_close_policy,
+    prioritize_watchdog_failover_candidates_with_relays,
+    resolve_effective_watchdog_switch_close_policy,
     resolve_node_compiled_proxy, should_suppress_watchdog_for_high_throughput,
 };
 use super::preaccel_guard::{PreAccelGuardState, maybe_run_preaccel_guard_tick};
@@ -537,6 +540,30 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     };
 
                     if let Some(trigger) = failover_trigger {
+                        let trigger_reason_text = format_trigger_reason(trigger);
+                        // Confirmed RepeatedSessionStorm (already gated against local DIRECT outage
+                        // and verified with >= 1 reachable probe origin so it is not a local
+                        // full-network disconnect): immediately persist 24h SQLite instability
+                        // evidence and engage the 900s monotonic strong cooldown BEFORE attempting
+                        // backup probing or switching so failed/slow failover never loses the record.
+                        if matches!(
+                            trigger,
+                            WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
+                        ) && !matches!(health, DualProbeHealth::TotalFailure)
+                        {
+                            if let Ok(db) = st.storage.lock() {
+                                let _ = db.record_node_instability_event(
+                                    &active_node.id,
+                                    NodeInstabilityEventKind::SessionStorm,
+                                    &trigger_reason_text,
+                                );
+                            }
+                            if let Ok(mut pool) = st.node_health_pool.write() {
+                                pool.record_session_storm_failure(&active_node.id, Instant::now());
+                            }
+                            should_emit_runtime = true;
+                        }
+
                         // Guard #2: combine `NodeHealthPool` exponential backoff with shared
                         // per-group recently-switched-out anti-ping-pong cooldowns.
                         let rank_now = Instant::now();
@@ -566,11 +593,12 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     latest_group.primary_probe_id.as_deref(),
                                 )
                                 .unwrap_or_default();
-                            let preaccel_active = cfg.preaccel.enabled
-                                && db
-                                    .list_preaccel_relays(true)
-                                    .map(|relays| !relays.is_empty())
-                                    .unwrap_or(false);
+                            let enabled_relays = if cfg.preaccel.enabled {
+                                db.list_preaccel_relays(true).unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            let preaccel_active = cfg.preaccel.enabled && !enabled_relays.is_empty();
                             let full_ranked_bucketed =
                                 commands::pick_group_candidates_with_buckets_and_runtime(
                                     &latest_group,
@@ -582,11 +610,12 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     rank_now,
                                     latest_nodes.len().max(WATCHDOG_MAX_FAILOVER_CANDIDATES),
                                 );
-                            let candidate_ids = prioritize_watchdog_failover_candidates(
+                            let candidate_ids = prioritize_watchdog_failover_candidates_with_relays(
                                 full_ranked_bucketed,
                                 &latest_active,
                                 &latest_nodes,
                                 &snaps,
+                                &enabled_relays,
                                 trigger,
                                 preaccel_active,
                                 WATCHDOG_MAX_FAILOVER_CANDIDATES,
@@ -650,8 +679,6 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                             Ok(_) => {
                                                 let current_probe_summary =
                                                     format_dual_probe_summary(health);
-                                                let trigger_reason_text =
-                                                    format_trigger_reason(trigger);
                                                 let decision_event = WatchdogDecisionEvent {
                                                     timestamp: now_utc.to_rfc3339(),
                                                     group_id: gid.clone(),
@@ -726,7 +753,6 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             let gid = latest_group.id.clone();
                             let gname = latest_group.name.clone();
                             let current_probe_summary = format_dual_probe_summary(health);
-                            let trigger_reason_text = format_trigger_reason(trigger);
 
                             // Guard #3: sequentially dual-probe top candidates outside sync locks
                             // with retry-before-penalize (`timeout=3500ms`), and run bounded
@@ -737,6 +763,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             let probed_total = candidates.len();
                             let mut probed_results: Vec<((String, String), DualProbeHealth)> =
                                 Vec::with_capacity(probed_total);
+                            let mut any_backup_dual_probe_passed = false;
                             let pre_verify_total_budget = Duration::from_secs(6);
                             let mut pre_verify_elapsed = Duration::ZERO;
                             let mut pre_verify_live_probes: usize = 0;
@@ -768,6 +795,10 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 let (cand_rt_h, cand_rt_ms) = dual_health_to_runtime(cand_health);
                                 st.record_node_health_probe(&cand_id, cand_rt_h, cand_rt_ms);
                                 should_emit_runtime = true;
+
+                                if matches!(cand_health, DualProbeHealth::FullHealthy(_)) {
+                                    any_backup_dual_probe_passed = true;
+                                }
 
                                 let passes_trigger_health = match cand_health {
                                     DualProbeHealth::FullHealthy(_) => true,
@@ -842,6 +873,24 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 if is_full {
                                     break;
                                 }
+                            }
+
+                            // Persist instability evidence ONLY once at least one backup candidate
+                            // passed dual-origin probing (proving the host's physical internet is
+                            // healthy rather than a local ISP outage). When a live session storm
+                            // accompanied `TotalFailure`, upgrade the evidence to `SessionStorm`
+                            // and immediately engage the 900s strong cooldown.
+                            if persist_confirmed_outage_instability(
+                                &st.storage,
+                                &st.node_health_pool,
+                                &active_node.id,
+                                trigger,
+                                any_backup_dual_probe_passed,
+                                storm_alert.is_some(),
+                                &trigger_reason_text,
+                                Instant::now(),
+                            ) {
+                                should_emit_runtime = true;
                             }
 
                             if let Some(((next_id, next_name), verified_delay_ms, is_full_healthy)) =
@@ -932,16 +981,6 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 failed_group_backoff_until.remove(&gid);
                                                 storm_strikes
                                                     .remove(&(gid.clone(), active_node.id.clone()));
-                                                if matches!(
-                                                    trigger,
-                                                    WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
-                                                ) {
-                                                    st.record_node_health_probe(
-                                                        &active_node.id,
-                                                        RuntimeDualHealth::Degraded,
-                                                        rt_ms,
-                                                    );
-                                                }
                                                 st.set_group_backoff_until(&gid, None);
                                                 last_auto_switch_at.insert(gid.clone(), now_inst);
                                                 st.record_group_auto_switch(&gid);
@@ -1324,4 +1363,217 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             }
         }
     });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConfirmedOutageInstabilityAction {
+    event_kind: NodeInstabilityEventKind,
+    engage_storm_strong_cooldown: bool,
+}
+
+fn resolve_confirmed_outage_instability_action(
+    trigger: WatchdogFailoverTrigger,
+    any_backup_dual_probe_passed: bool,
+    has_storm_alert: bool,
+) -> Option<ConfirmedOutageInstabilityAction> {
+    if !matches!(trigger, WatchdogFailoverTrigger::TotalOutage { .. })
+        || !any_backup_dual_probe_passed
+    {
+        return None;
+    }
+    if has_storm_alert {
+        Some(ConfirmedOutageInstabilityAction {
+            event_kind: NodeInstabilityEventKind::SessionStorm,
+            engage_storm_strong_cooldown: true,
+        })
+    } else {
+        Some(ConfirmedOutageInstabilityAction {
+            event_kind: NodeInstabilityEventKind::TotalOutage,
+            engage_storm_strong_cooldown: false,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_confirmed_outage_instability(
+    storage: &std::sync::Mutex<catcloud_core::storage::Storage>,
+    health_pool: &std::sync::RwLock<catcloud_core::strategy::health_pool::NodeHealthPool>,
+    node_id: &str,
+    trigger: WatchdogFailoverTrigger,
+    any_backup_dual_probe_passed: bool,
+    has_storm_alert: bool,
+    trigger_reason_text: &str,
+    now: Instant,
+) -> bool {
+    let Some(action) = resolve_confirmed_outage_instability_action(
+        trigger,
+        any_backup_dual_probe_passed,
+        has_storm_alert,
+    ) else {
+        return false;
+    };
+    if let Ok(db) = storage.lock() {
+        let _ = db.record_node_instability_event(node_id, action.event_kind, trigger_reason_text);
+    }
+    if action.engage_storm_strong_cooldown {
+        if let Ok(mut pool) = health_pool.write() {
+            pool.record_session_storm_failure(node_id, now);
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::storm::SessionStormAlert;
+    use catcloud_core::models::{ProxyNode, SubscriptionRecord, node_instability_tier};
+    use catcloud_core::storage::Storage;
+    use catcloud_core::strategy::health_pool::{NodeHealthPool, SESSION_STORM_COOLDOWN_SECS};
+
+    #[test]
+    fn storm_accompanied_total_outage_upgrades_to_session_storm_with_900s_cooldown() {
+        let storage = Storage::open_in_memory().expect("open in-memory storage");
+        storage
+            .upsert_subscription(&SubscriptionRecord {
+                id: "sub-1".to_string(),
+                name: "Sub 1".to_string(),
+                ..Default::default()
+            })
+            .expect("insert subscription");
+        for id in ["node-storm", "node-plain"] {
+            storage
+                .upsert_node(&ProxyNode {
+                    id: id.to_string(),
+                    sub_id: "sub-1".to_string(),
+                    name: id.to_string(),
+                    protocol: "anytls".to_string(),
+                    enabled: true,
+                    multiplier: 1.0,
+                    ..Default::default()
+                })
+                .expect("insert node");
+        }
+        let storage_lock = std::sync::Mutex::new(storage);
+        let pool_lock = std::sync::RwLock::new(NodeHealthPool::new());
+
+        let now = Instant::now();
+        let storm_alert = SessionStormAlert {
+            group_name: "AI".to_string(),
+            burst_count: 10,
+            triggered_at: now,
+        };
+        let mut fails = 0u32;
+        let mut degraded = 0u32;
+        let mut strikes = VecDeque::new();
+        let tick = evaluate_storm_assisted_tick(
+            DualProbeHealth::TotalFailure,
+            Some(&storm_alert),
+            &mut fails,
+            &mut degraded,
+            2,
+            true,
+            &mut strikes,
+            now,
+        );
+        let WatchdogTickDecision::Trigger(trigger) = tick else {
+            panic!("expected TotalOutage trigger for storm + TotalFailure, got {tick:?}");
+        };
+        assert!(matches!(trigger, WatchdogFailoverTrigger::TotalOutage { .. }));
+
+        // 1. When no backup passed dual probe (possible local ISP outage), persist nothing and
+        //    do NOT engage 900s strong cooldown.
+        assert!(!persist_confirmed_outage_instability(
+            &storage_lock,
+            &pool_lock,
+            "node-storm",
+            trigger,
+            false,
+            true,
+            "storm + total failure",
+            now,
+        ));
+        assert!(
+            storage_lock
+                .lock()
+                .unwrap()
+                .get_probe_snapshot("node-storm", None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!pool_lock.read().unwrap().is_in_cooldown("node-storm", now));
+
+        // 2. Once at least one backup passes dual probe AND a storm alert accompanied TotalFailure:
+        //    upgrade SQLite evidence to `SessionStorm`, engage 900s strong cooldown, and request
+        //    runtime snapshot emission (`true`).
+        assert!(persist_confirmed_outage_instability(
+            &storage_lock,
+            &pool_lock,
+            "node-storm",
+            trigger,
+            true,
+            true,
+            "storm + total failure",
+            now,
+        ));
+        let storm_snap = storage_lock
+            .lock()
+            .unwrap()
+            .get_probe_snapshot("node-storm", None)
+            .unwrap()
+            .expect("synthetic instability snapshot persisted");
+        assert!(!storm_snap.has_real_probe_data());
+        assert_eq!(storm_snap.recent_instability_count, 1);
+        assert_eq!(storm_snap.recent_storm_count, 1);
+        assert_eq!(storm_snap.recent_6h_storm_count, 1);
+        assert_eq!(node_instability_tier(Some(&storm_snap)), 1);
+        {
+            let mut pool = pool_lock.write().unwrap();
+            assert!(pool.is_in_cooldown("node-storm", now));
+            let entry = pool.get("node-storm").expect("storm entry exists");
+            assert!(entry.is_in_storm_cooldown(now));
+            assert_eq!(entry.cooldown_remaining_sec(now), SESSION_STORM_COOLDOWN_SECS);
+            pool.reset_node_at("node-storm", now);
+            assert!(
+                pool.is_in_cooldown("node-storm", now),
+                "routine reset_node must NOT lift 900s storm strong cooldown"
+            );
+        }
+
+        // 3. Without a storm alert, confirmed TotalOutage stays `TotalOutage` (no 900s storm cooldown).
+        assert!(!persist_confirmed_outage_instability(
+            &storage_lock,
+            &pool_lock,
+            "node-plain",
+            trigger,
+            true,
+            false,
+            "plain total failure",
+            now,
+        ));
+        let plain_snap = storage_lock
+            .lock()
+            .unwrap()
+            .get_probe_snapshot("node-plain", None)
+            .unwrap()
+            .expect("plain outage snapshot persisted");
+        assert_eq!(plain_snap.recent_instability_count, 1);
+        assert_eq!(plain_snap.recent_storm_count, 0);
+        assert_eq!(plain_snap.recent_6h_storm_count, 0);
+        assert!(!pool_lock.read().unwrap().is_in_cooldown("node-plain", now));
+
+        // 4. Non-TotalOutage triggers do not double-record through this path.
+        assert_eq!(
+            resolve_confirmed_outage_instability_action(
+                WatchdogFailoverTrigger::SustainedDegraded {
+                    degraded_rounds: 4,
+                    failed_source: "Google",
+                },
+                true,
+                true,
+            ),
+            None
+        );
+    }
 }

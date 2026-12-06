@@ -61,6 +61,7 @@ import type {
   PreAccelTestResult,
   PreAccelSpeedTestResult,
   PreAccelComparisonResult,
+  RelayAffinityReprobeReport,
   CampusPortalStatus,
   ConnectionsSnapshotDto,
   CoreLogLineDto,
@@ -845,6 +846,33 @@ export const catcloudApi = {
     if (isTauriEnv()) return tauriInvokeOrThrow<string>("select_preaccel_relay", { relayId });
     const { previewApi } = await loadPreviewMock();
     return previewApi.selectPreAccelRelay(relayId);
+  },
+
+  async reorderPreAccelRelays(orderedIds: string[]): Promise<PreAccelRelay[]> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<PreAccelRelay[]>("reorder_preaccel_relays", { orderedIds });
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.reorderPreAccelRelays(orderedIds);
+  },
+
+  async getDirectHostsEligibleForRelayReprobe(): Promise<string[]> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<string[]>("get_direct_hosts_eligible_for_relay_reprobe");
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.getDirectHostsEligibleForRelayReprobe();
+  },
+
+  async reprobeDirectHostsRelayAffinity(force = false): Promise<RelayAffinityReprobeReport> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<RelayAffinityReprobeReport>(
+        "reprobe_direct_hosts_relay_affinity",
+        { force }
+      );
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.reprobeDirectHostsRelayAffinity(force);
   },
 
   async importMmRelayInput(raw: string): Promise<PreAccelRelay[]> {

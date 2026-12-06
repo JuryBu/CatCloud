@@ -5,6 +5,7 @@ import test from "node:test";
 import {
   formatCompactNodeName,
   getNextPreAccelOverrideCycle,
+  isIpv6OnlyNode,
   resolveNodePreAccelDisposition,
 } from "./nodePreAccelDisposition.ts";
 
@@ -162,4 +163,154 @@ test("formatCompactNodeName preserves distinguishing tail suffixes via grapheme-
   const wide = formatCompactNodeName("🇨🇳 台湾高速直连纯净住宅家庭宽带专线节点 | 2x [A]", 26);
   assert.ok(wide.includes("…"));
   assert.ok(wide.endsWith("| 2x [A]"), `wide CJK lost suffix: ${wide}`);
+});
+
+test("per-host relay affinity overrides entry_direct_verified when relay is enabled and falls back cleanly when disabled", () => {
+  const affinityNode = {
+    protocol: "trojan",
+    port: 47203,
+    is_443_native: false,
+    entry_is_cn: true,
+    entry_direct_verified: true,
+    preaccel_eligible: true,
+    preaccel_override: null,
+    affinity_relay_ids: ["relay-cmcc", "relay-ali"],
+  };
+
+  const enabledPool = [
+    { id: "relay-tx", name: "腾讯云广州443", enabled: true, priority: 1 },
+    { id: "relay-cmcc", name: "移动云苏州443专线", enabled: true, priority: 2 },
+    { id: "relay-ali", name: "阿里云杭州443", enabled: false, priority: 3 },
+  ];
+
+  // Active enabled affinity overrides bare direct-verified state
+  const dispAffinity = resolveNodePreAccelDisposition(
+    affinityNode,
+    true,
+    true,
+    true,
+    enabledPool
+  );
+  assert.equal(dispAffinity.kind, "active_relayed");
+  assert.equal(dispAffinity.tone, "green");
+  assert.equal(dispAffinity.affinityRelayId, "relay-cmcc");
+  assert.equal(dispAffinity.affinityRelayName, "移动云苏州443专线");
+  assert.ok(dispAffinity.shortTag.startsWith("专线·"), `got ${dispAffinity.shortTag}`);
+  assert.match(dispAffinity.detailText, /移动云苏州443专线/);
+  assert.equal(dispAffinity.overrideToggleable, true);
+
+  // Override cycle perceives active affinity -> next click disables preaccel (`force_off`)
+  const cycleAffinity = getNextPreAccelOverrideCycle(affinityNode, true, enabledPool);
+  assert.equal(cycleAffinity?.nextMode, "force_off");
+
+  // When all bound affinity relays are disabled, cleanly falls back to bare direct state
+  const disabledAffinityPool = [
+    { id: "relay-tx", name: "腾讯云广州443", enabled: true, priority: 1 },
+    { id: "relay-cmcc", name: "移动云苏州443专线", enabled: false, priority: 2 },
+    { id: "relay-ali", name: "阿里云杭州443", enabled: false, priority: 3 },
+  ];
+  const dispFallback = resolveNodePreAccelDisposition(
+    affinityNode,
+    true,
+    true,
+    true,
+    disabledAffinityPool
+  );
+  assert.equal(dispFallback.kind, "skipped_domestic_entry");
+  assert.equal(dispFallback.affinityRelayId, undefined);
+  assert.equal(dispFallback.affinityRelayName, undefined);
+  assert.equal(dispFallback.shortTag, "国内入口直连");
+
+  const cycleFallback = getNextPreAccelOverrideCycle(affinityNode, true, disabledAffinityPool);
+  assert.equal(cycleFallback?.nextMode, "force_on");
+
+  // Backward compatibility: omitting 5th param behaves identically to pre-Stage-39
+  const dispLegacy = resolveNodePreAccelDisposition(affinityNode, true, true, true);
+  assert.equal(dispLegacy.kind, "skipped_domestic_entry");
+});
+
+test("affinity resolution filters IPv4-only relays for IPv6-only nodes, prefers healthy over degraded relays, and reflects affinity under force_on", () => {
+  // 1. IPv6-only classification aligns with Rust (no false positives on dual-stack HK-01-IPv6)
+  assert.equal(isIpv6OnlyNode({ server: "2001:db8::1", name: "JP-01" }), true);
+  assert.equal(isIpv6OnlyNode({ server: "v6.edge.example.com", name: "JP-01" }), true);
+  assert.equal(isIpv6OnlyNode({ server: "edge.example.com", name: "日本 纯IPv6 专线" }), true);
+  assert.equal(isIpv6OnlyNode({ server: "hk01.example.com", name: "HK-01-IPv6" }), false);
+
+  const ipv6OnlyNode = {
+    name: "JP Pure IPv6",
+    server: "2001:db8:cafe::1",
+    protocol: "vless",
+    port: 8443,
+    is_443_native: false,
+    entry_is_cn: false,
+    entry_direct_verified: true,
+    preaccel_eligible: true,
+    preaccel_override: null,
+    affinity_relay_ids: ["relay-v4", "relay-v6"],
+  };
+  const v4OnlyPool = [
+    { id: "relay-v4", name: "腾讯IPv4中转", enabled: true, priority: 1, supports_ipv6: false },
+    { id: "relay-v6", name: "阿里IPv6中转", enabled: true, priority: 2, supports_ipv6: true },
+  ];
+
+  // IPv6-only node skips `relay-v4` (supports_ipv6=false) and binds `relay-v6`
+  const dispV6 = resolveNodePreAccelDisposition(ipv6OnlyNode, true, true, true, v4OnlyPool);
+  assert.equal(dispV6.kind, "active_relayed");
+  assert.equal(dispV6.affinityRelayId, "relay-v6");
+  assert.equal(dispV6.affinityRelayName, "阿里IPv6中转");
+
+  // If no matching affinity relay supports IPv6, IPv6-only node does not bind IPv4-only relay
+  const dispNoV6 = resolveNodePreAccelDisposition(
+    { ...ipv6OnlyNode, affinity_relay_ids: ["relay-v4"] },
+    true,
+    true,
+    true,
+    v4OnlyPool
+  );
+  assert.equal(dispNoV6.kind, "skipped_domestic_entry");
+  assert.equal(dispNoV6.affinityRelayId, undefined);
+
+  // 2. Healthy (non-degraded) affinity relay takes precedence over degraded higher-priority relay
+  const multiAffinityNode = {
+    name: "TW-01",
+    server: "entry.example.com",
+    protocol: "trojan",
+    port: 8443,
+    is_443_native: false,
+    entry_direct_verified: true,
+    preaccel_eligible: true,
+    preaccel_override: null,
+    affinity_relay_ids: ["relay-dead", "relay-slow", "relay-healthy-2", "relay-healthy-1"],
+  };
+  const mixedHealthPool = [
+    { id: "relay-dead", name: "故障零速中转", enabled: true, priority: 1, last_up_mbps: 0, last_down_mbps: 0 },
+    { id: "relay-slow", name: "限速劣化中转", enabled: true, priority: 2, last_up_mbps: 1.5, last_down_mbps: 1.2 },
+    { id: "relay-healthy-2", name: "移动云备线", enabled: true, priority: 4, last_up_mbps: 25, last_down_mbps: 80 },
+    { id: "relay-healthy-1", name: "联通云优选", enabled: true, priority: 3, last_up_mbps: 20, last_down_mbps: 75 },
+  ];
+  const dispHealthy = resolveNodePreAccelDisposition(
+    multiAffinityNode,
+    true,
+    true,
+    true,
+    mixedHealthPool
+  );
+  assert.equal(dispHealthy.kind, "active_relayed");
+  assert.equal(dispHealthy.affinityRelayId, "relay-healthy-1");
+  assert.equal(dispHealthy.affinityRelayName, "联通云优选");
+
+  // 3. `preaccel_override === true` with active affinity relay reflects the affinity relay truthfully
+  const dispForcedAff = resolveNodePreAccelDisposition(
+    { ...multiAffinityNode, preaccel_override: true },
+    true,
+    true,
+    true,
+    mixedHealthPool
+  );
+  assert.equal(dispForcedAff.kind, "active_relayed");
+  assert.equal(dispForcedAff.affinityRelayId, "relay-healthy-1");
+  assert.equal(dispForcedAff.affinityRelayName, "联通云优选");
+  assert.equal(dispForcedAff.badgeText, "强提速 · 联通云优选");
+  assert.ok(dispForcedAff.shortTag.startsWith("强提速·"), `got ${dispForcedAff.shortTag}`);
+  assert.match(dispForcedAff.detailText, /联通云优选/);
 });

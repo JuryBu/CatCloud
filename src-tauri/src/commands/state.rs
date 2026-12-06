@@ -797,6 +797,15 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    /// Clear residual session-storm logs and enter a short post-switch grace window for
+    /// `group_name` so force-closing a departing node's stale connections never blames the new
+    /// node for a phantom storm 2 seconds later.
+    pub fn reset_session_storm_for_group(&self, group_name: &str) {
+        if let Ok(mut tracker) = self.session_storm_tracker.lock() {
+            tracker.reset_group_after_switch(group_name, Instant::now());
+        }
+    }
+
     /// Signal any in-flight update package download to abort immediately.
     pub fn cancel_in_flight_update_download(&self) {
         if let Ok(guard) = self.update_download_cancel.lock() {
@@ -1172,8 +1181,9 @@ impl AppState {
     }
 
     /// Resolve the freshest latency for `node_id`: prefers live runtime probes in `node_health_pool`
-    /// (while clearing stale DB latency when the latest confirmed runtime check failed), falling back
-    /// to SQLite `ProbeSnapshot.latency_ms` when untracked.
+    /// (while returning `None` whenever the node is inside active backoff/storm cooldown or its
+    /// latest confirmed runtime check failed), falling back to SQLite `ProbeSnapshot.latency_ms`
+    /// when untracked.
     pub fn resolve_node_latency_ms(
         &self,
         node_id: &str,
@@ -1182,14 +1192,7 @@ impl AppState {
         let trimmed = node_id.trim();
         if !trimmed.is_empty() {
             if let Ok(pool) = self.node_health_pool.read() {
-                if let Some(entry) = pool.get(trimmed) {
-                    if entry.last_health == Some(RuntimeDualHealth::Failed) {
-                        return None;
-                    }
-                    if let Some(live_ms) = pool.live_latency_ms(trimmed) {
-                        return Some(live_ms);
-                    }
-                }
+                return resolve_node_latency_ms_with_pool(&pool, trimmed, snap, Instant::now());
             }
         }
         snap.and_then(|s| s.latency_ms)
@@ -2307,7 +2310,94 @@ pub(crate) fn percent_encode_path_segment(raw: &str) -> String {
 }
 
 
+pub(in crate::commands) fn resolve_node_latency_ms_with_pool(
+    pool: &NodeHealthPool,
+    node_id: &str,
+    snap: Option<&ProbeSnapshot>,
+    now: Instant,
+) -> Option<f64> {
+    let trimmed = node_id.trim();
+    if !trimmed.is_empty() {
+        if pool.is_in_cooldown(trimmed, now) {
+            return None;
+        }
+        if let Some(entry) = pool.get(trimmed) {
+            if entry.last_health == Some(RuntimeDualHealth::Failed) {
+                return None;
+            }
+            if let Some(live_ms) = pool.live_latency_ms_at(trimmed, now) {
+                return Some(live_ms);
+            }
+        }
+    }
+    snap.and_then(|s| s.latency_ms)
+}
+
+
 pub(in crate::commands) fn percent_encode_query_value(raw: &str) -> String {
     percent_encode_path_segment(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_node_latency_shields_cooldown_and_storm_strong_cooldown_from_leaking() {
+        let now = Instant::now();
+        let snap = ProbeSnapshot {
+            node_id: "tw-02".to_string(),
+            tested_at: "2026-12-06T12:00:00Z".to_string(),
+            ok: true,
+            latency_ms: Some(120.0),
+            ..Default::default()
+        };
+
+        // 1. Untracked node falls back to DB snapshot latency.
+        let mut pool = NodeHealthPool::new();
+        assert_eq!(
+            resolve_node_latency_ms_with_pool(&pool, "tw-02", Some(&snap), now),
+            Some(120.0)
+        );
+
+        // 2. Healthy runtime probe prefers fresh EWMA latency.
+        pool.record_probe_result("tw-02", RuntimeDualHealth::FullHealthy, Some(84.0), now);
+        assert_eq!(
+            resolve_node_latency_ms_with_pool(&pool, "tw-02", Some(&snap), now),
+            Some(84.0)
+        );
+
+        // 3. Active storm strong cooldown MUST return `None` — even with historical DB latency
+        //    AND even if a light `FullHealthy` probe arrives before the 900s cooldown expires.
+        pool.record_session_storm_failure("tw-02", now);
+        pool.record_probe_result(
+            "tw-02",
+            RuntimeDualHealth::FullHealthy,
+            Some(75.0),
+            now + Duration::from_secs(30),
+        );
+        assert_eq!(
+            resolve_node_latency_ms_with_pool(
+                &pool,
+                "tw-02",
+                Some(&snap),
+                now + Duration::from_secs(30),
+            ),
+            None
+        );
+
+        // 4. Regular failure backoff cooldown also shields stale DB latency.
+        let mut pool_fail = NodeHealthPool::new();
+        pool_fail.record_probe_result("tw-02", RuntimeDualHealth::Failed, None, now);
+        assert_eq!(
+            resolve_node_latency_ms_with_pool(
+                &pool_fail,
+                "tw-02",
+                Some(&snap),
+                now + Duration::from_secs(5),
+            ),
+            None
+        );
+    }
 }
 

@@ -74,6 +74,7 @@ import {
 } from "../utils/regions";
 import { formatGroupDisplayName } from "../utils/releaseUrl";
 import { getNextPreAccelOverrideCycle } from "../utils/preaccelStatus";
+import { hasRealProbeData } from "../utils/probeSnapshotMerge";
 import {
   isBoolPref,
   oneOfPref,
@@ -639,10 +640,11 @@ export function SpeedTestPage({
   const initialized = useAppSelector((s) => s.initialized);
   const inTauri = isTauriEnv();
 
-  const hasEnabledPreAccelRelay = useMemo(
-    () => preAccelRelays.some((r) => r.enabled),
+  const enabledPreAccelRelays = useMemo(
+    () => preAccelRelays.filter((r) => r.enabled),
     [preAccelRelays]
   );
+  const hasEnabledPreAccelRelay = enabledPreAccelRelays.length > 0;
   const defaultUsePreaccel = config.preaccel.enabled && hasEnabledPreAccelRelay;
   const [manualUsePreaccel, setManualUsePreaccel] = useState<boolean | null>(() =>
     readUiPref<boolean | null>("speedtest.usePreaccel", null, isBoolPref)
@@ -1851,7 +1853,11 @@ export function SpeedTestPage({
   const handleToggleNodePreAccelOverride = useCallback(
     async (node: ProxyNode) => {
       if (togglingPreAccelNodeIdRef.current) return;
-      const cycle = getNextPreAccelOverrideCycle(node, config.preaccel.skip_443_native);
+      const cycle = getNextPreAccelOverrideCycle(
+        node,
+        config.preaccel.skip_443_native,
+        enabledPreAccelRelays
+      );
       if (!cycle) return;
       togglingPreAccelNodeIdRef.current = node.id;
       setTogglingPreAccelNodeId(node.id);
@@ -1866,7 +1872,7 @@ export function SpeedTestPage({
         setTogglingPreAccelNodeId(null);
       }
     },
-    [config.preaccel.skip_443_native]
+    [config.preaccel.skip_443_native, enabledPreAccelRelays]
   );
 
   // Always switch directly in single-node mode without mutating multi-group membership
@@ -2042,7 +2048,7 @@ export function SpeedTestPage({
     for (const row of filteredRows) {
       const snap = row.snap;
       const resolved = row.resolvedLatency;
-      if (resolved.state === "untested" && !snap) {
+      if (resolved.state === "untested" && !hasRealProbeData(snap)) {
         untested += 1;
         continue;
       }
@@ -3152,6 +3158,7 @@ export function SpeedTestPage({
                     preaccelEnabled={config.preaccel.enabled}
                     skip443Native={config.preaccel.skip_443_native}
                     hasEnabledRelay={hasEnabledPreAccelRelay}
+                    enabledRelays={enabledPreAccelRelays}
                     isTogglingPreAccel={togglingPreAccelNodeId === node.id}
                     probeTimestampIdSets={probeTimestampIdSets}
                     dict={dict}

@@ -6,7 +6,7 @@ use super::types::{
     DEFAULT_FALLBACK_GROUP_NAME, DEFAULT_LOAD_BALANCE_URL, PREACCEL_FALLBACK_GROUP_NAME,
     PREACCEL_LB_GROUP_NAME, PREACCEL_SELECT_GROUP_NAME, SINGLE_NODE_GROUP_NAME,
     direct_rule_for_host_or_ip, extract_url_host, insert_bool, insert_str, insert_u64,
-    make_unique_name, push_unique, sha256_hex, str_val, string_seq,
+    is_preaccel_dialer_target, make_unique_name, push_unique, sha256_hex, str_val, string_seq,
 };
 use super::rules::{
     collect_valid_rule_target_names, enforce_mandatory_safety_rules_at_top,
@@ -23,9 +23,12 @@ use crate::core_adapter::format_host_port;
 use crate::error::{CatError, CatResult};
 use crate::models::{
     FallbackPolicy, MultiGroupMode, MultiGroupState, OverrideMode, PreAccelRelay, RouteTargetMode,
-    is_ipv6_only_node, pick_smart_default_node_id,
+    pick_smart_default_node_id,
 };
-use crate::preaccel::generator::build_preaccel_proxy_groups;
+use crate::preaccel::generator::{
+    AffinityGroupPoolBuilder, NodePreAccelTarget, build_preaccel_proxy_groups,
+    resolve_node_preaccel_target,
+};
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
@@ -327,13 +330,29 @@ pub fn compile_mihomo_config_with_tun_excludes(
         }
     }
 
+    let enabled_owned: Vec<PreAccelRelay> = enabled_relays.iter().map(|r| (*r).clone()).collect();
     let mut node_id_to_name: HashMap<String, String> = HashMap::new();
     let mut all_enabled_node_names: Vec<String> = Vec::new();
     let mut dialer_wrapped_proxies = 0usize;
     let mut skipped_443_native_proxies = 0usize;
     let mut skipped_ipv6_proxies = 0usize;
-    let relays_support_ipv6 =
-        !enabled_relays.is_empty() && enabled_relays.iter().all(|r| r.supports_ipv6);
+
+    // Pre-reserve all user multi-group names and built-in group names so deduplicated per-host
+    // affinity groups never collide with any proxy or user group name.
+    let mut affinity_reserved_names: HashSet<String> = used_proxy_names.clone();
+    affinity_reserved_names.insert(DEFAULT_FALLBACK_GROUP_NAME.to_string());
+    affinity_reserved_names.insert(SINGLE_NODE_GROUP_NAME.to_string());
+    for group in input.groups {
+        let g_name = if group.name.trim().is_empty() {
+            group.id.trim()
+        } else {
+            group.name.trim()
+        };
+        if !g_name.is_empty() {
+            affinity_reserved_names.insert(g_name.to_string());
+        }
+    }
+    let mut affinity_builder = AffinityGroupPoolBuilder::new();
 
     for &node in &compiled_nodes {
         let base_name = if node.name.trim().is_empty() {
@@ -342,35 +361,61 @@ pub fn compile_mihomo_config_with_tun_excludes(
             node.name.trim().to_string()
         };
         let unique_name = make_unique_name(&base_name, &mut used_proxy_names);
+        affinity_reserved_names.insert(unique_name.clone());
         let mut proxy_map = build_node_proxy_mapping(node, &unique_name)?;
 
         if preaccel_active {
-            let wants_preaccel = node.should_apply_preaccel(cfg.preaccel.skip_443_native);
-            let skip_for_ipv6 = wants_preaccel
-                && !relays_support_ipv6
-                && is_ipv6_only_node(node)
-                && node.preaccel_override != Some(true);
-            if wants_preaccel && !skip_for_ipv6 {
-                insert_str(&mut proxy_map, "dialer-proxy", PREACCEL_SELECT_GROUP_NAME);
-                dialer_wrapped_proxies += 1;
-            } else {
-                if proxy_map.get("dialer-proxy").and_then(Value::as_str)
-                    == Some(PREACCEL_SELECT_GROUP_NAME)
-                {
-                    proxy_map.shift_remove("dialer-proxy");
+            match resolve_node_preaccel_target(
+                node,
+                cfg.preaccel.skip_443_native,
+                &enabled_owned,
+                None,
+            ) {
+                NodePreAccelTarget::AffinityRelays(aff_relays) => {
+                    if let Some(group_name) = affinity_builder.allocate_group_for_relays(
+                        &aff_relays,
+                        &relay_id_to_name,
+                        cfg.preaccel.probe_url.trim(),
+                        cfg.preaccel.probe_interval_sec,
+                        &mut affinity_reserved_names,
+                    ) {
+                        used_proxy_names.insert(group_name.clone());
+                        insert_str(&mut proxy_map, "dialer-proxy", &group_name);
+                        dialer_wrapped_proxies += 1;
+                    } else if proxy_map
+                        .get("dialer-proxy")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_preaccel_dialer_target)
+                    {
+                        proxy_map.shift_remove("dialer-proxy");
+                    }
                 }
-                if skip_for_ipv6 {
-                    skipped_ipv6_proxies += 1;
-                } else if cfg.preaccel.skip_443_native
-                    && node.is_443_native
-                    && (node.entry_is_cn == Some(true) || node.entry_direct_verified)
-                    && node.preaccel_override.is_none()
-                {
-                    skipped_443_native_proxies += 1;
+                NodePreAccelTarget::GlobalSelect => {
+                    insert_str(&mut proxy_map, "dialer-proxy", PREACCEL_SELECT_GROUP_NAME);
+                    dialer_wrapped_proxies += 1;
+                }
+                NodePreAccelTarget::None {
+                    skipped_ipv6,
+                    skipped_443_native,
+                } => {
+                    if proxy_map
+                        .get("dialer-proxy")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_preaccel_dialer_target)
+                    {
+                        proxy_map.shift_remove("dialer-proxy");
+                    }
+                    if skipped_ipv6 {
+                        skipped_ipv6_proxies += 1;
+                    } else if skipped_443_native {
+                        skipped_443_native_proxies += 1;
+                    }
                 }
             }
-        } else if proxy_map.get("dialer-proxy").and_then(Value::as_str)
-            == Some(PREACCEL_SELECT_GROUP_NAME)
+        } else if proxy_map
+            .get("dialer-proxy")
+            .and_then(Value::as_str)
+            .is_some_and(is_preaccel_dialer_target)
         {
             proxy_map.shift_remove("dialer-proxy");
         }
@@ -380,14 +425,12 @@ pub fn compile_mihomo_config_with_tun_excludes(
         all_enabled_node_names.push(unique_name);
     }
 
-    // 7. Compile proxy-groups: pre-acceleration chain + all 4 MultiGroupMode variants.
+    // 7. Compile proxy-groups: pre-acceleration chain + deduplicated affinity groups + MultiGroupMode variants.
     let mut proxy_groups: Vec<Value> = Vec::new();
     let mut group_mappings: Vec<CompiledGroupMapping> = Vec::new();
     let mut active_selections: BTreeMap<String, String> = BTreeMap::new();
 
     if preaccel_active {
-        let enabled_owned: Vec<PreAccelRelay> =
-            enabled_relays.iter().map(|r| (*r).clone()).collect();
         let built = build_preaccel_proxy_groups(
             &cfg.preaccel,
             &enabled_owned,
@@ -401,6 +444,7 @@ pub fn compile_mihomo_config_with_tun_excludes(
             built.default_select_target,
         );
         proxy_groups.extend(built.proxy_groups);
+        proxy_groups.extend(affinity_builder.into_groups());
     }
 
     let mut default_match_target: Option<String> = None;

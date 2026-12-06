@@ -11,6 +11,7 @@ use catcloud_core::models::ProbeSnapshot;
 use catcloud_core::models::ProxyNode;
 use catcloud_core::models::RouteTargetMode;
 use catcloud_core::models::SwitchMode;
+use catcloud_core::models::node_instability_tier;
 use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
 use catcloud_core::strategy::health_pool::NodeHealthPool;
 use catcloud_core::strategy::health_pool::RuntimeDualHealth;
@@ -24,6 +25,7 @@ use crate::commands::state::AppState;
 use crate::commands::state::CoreRuntimeInfoDto;
 use crate::commands::state::EVENT_STRATEGY_SWITCH;
 use crate::commands::state::SwitchResultDto;
+use crate::commands::state::resolve_node_latency_ms_with_pool;
 use crate::commands::strategy_rank::google_purity_tier;
 use crate::commands::strategy_rank::group_uses_all_enabled_nodes_when_members_empty;
 use crate::commands::strategy_rank::is_explicitly_google_or_gemini_restricted;
@@ -97,63 +99,20 @@ pub async fn switch_next_best_internal(
 
         let prev_id = cfg.active_single_node_id.clone();
         let (next_id, next_name, next_region, latency_ms, up_mbps) = {
-            let mut enabled_nodes: Vec<(usize, &ProxyNode)> = nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| n.enabled)
-                .collect();
+            let health_pool = state.snapshot_node_health_pool();
+            let now = Instant::now();
+            let enabled_nodes =
+                rank_switch_next_single_candidates(&nodes, &snaps, &health_pool, now);
             if enabled_nodes.is_empty() {
                 return Err("暂无已启用的可用节点".to_string());
             }
 
-            let health_pool = state.snapshot_node_health_pool();
-            let now = Instant::now();
-            enabled_nodes.sort_by(|(idx_a, a), (idx_b, b)| {
-                let rank = |n: &ProxyNode| -> (u8, u8, u8, f64, f64) {
-                    let snap = snaps.get(&n.id);
-                    let purity_tier = google_purity_tier(snap);
-                    let udp_tier = u8::from(n.is_udp_only_transport());
-                    if let Some(rt) = health_pool.get(&n.id) {
-                        if rt.is_in_cooldown(now) || rt.last_health == Some(RuntimeDualHealth::Failed)
-                        {
-                            return (2, purity_tier, udp_tier, f64::INFINITY, 0.0);
-                        }
-                        if let Some(live_ms) = health_pool.live_latency_ms(&n.id) {
-                            let up = snap
-                                .and_then(|s| s.up_mbps)
-                                .filter(|v| v.is_finite())
-                                .unwrap_or(0.0);
-                            return (0, purity_tier, udp_tier, live_ms + rt.penalty_score, -up);
-                        }
-                    }
-                    match snap {
-                        Some(s) if s.ok => (
-                            0,
-                            purity_tier,
-                            udp_tier,
-                            s.latency_ms.filter(|v| v.is_finite()).unwrap_or(f64::INFINITY),
-                            -s.up_mbps.filter(|v| v.is_finite()).unwrap_or(0.0),
-                        ),
-                        None => (1, purity_tier, udp_tier, f64::INFINITY, 0.0),
-                        Some(_) => (2, purity_tier, udp_tier, f64::INFINITY, 0.0),
-                    }
-                };
-                let ra = rank(a);
-                let rb = rank(b);
-                ra.0.cmp(&rb.0)
-                    .then_with(|| ra.1.cmp(&rb.1))
-                    .then_with(|| ra.2.cmp(&rb.2))
-                    .then_with(|| ra.3.total_cmp(&rb.3))
-                    .then_with(|| ra.4.total_cmp(&rb.4))
-                    .then_with(|| idx_a.cmp(idx_b))
-            });
-
             let next = match prev_id
                 .as_deref()
-                .and_then(|id| enabled_nodes.iter().position(|(_, n)| n.id == id))
+                .and_then(|id| enabled_nodes.iter().position(|n| n.id == id))
             {
-                Some(idx) => enabled_nodes[(idx + 1) % enabled_nodes.len()].1,
-                None => enabled_nodes[0].1,
+                Some(idx) => enabled_nodes[(idx + 1) % enabled_nodes.len()],
+                None => enabled_nodes[0],
             };
             let next_snap = snaps.get(&next.id);
             (
@@ -166,7 +125,7 @@ pub async fn switch_next_best_internal(
         };
 
         let (_dto, closed_connections) =
-            select_single_node_with_closed(app, state, next_id.clone()).await?;
+            select_single_node_with_closed(app, state, next_id.clone(), false).await?;
         return Ok(SwitchResultDto {
             group_id: SINGLE_NODE_GROUP_NAME.to_string(),
             previous_node_id: prev_id,
@@ -252,21 +211,90 @@ pub async fn switch_next_best_internal(
         None => ordered_candidates[0],
     };
 
-    select_group_node_internal(
+    select_group_node_core(
         app,
         state,
         group.id.clone(),
         next.id.clone(),
         Some(matches!(group.switch_mode, SwitchMode::ForceCloseOld)),
         prev_node_name,
+        Some(true),
+        None,
+        false,
     )
     .await
 }
 
+/// Rank enabled nodes for single-node "switch to next best node", distinguishing real probe
+/// snapshots (`has_real_probe_data()`) from pure instability synthetic snapshots while keeping
+/// `node_instability_tier(snap)` in the priority tuple so unprobed clean nodes strictly beat
+/// unprobed storm nodes.
+pub(in crate::commands) fn rank_switch_next_single_candidates<'a>(
+    nodes: &'a [ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    health_pool: &NodeHealthPool,
+    now: Instant,
+) -> Vec<&'a ProxyNode> {
+    let mut enabled_nodes: Vec<(usize, &ProxyNode)> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.enabled)
+        .collect();
+    enabled_nodes.sort_by(|(idx_a, a), (idx_b, b)| {
+        let rank = |n: &ProxyNode| -> (u8, u8, u8, u8, f64, f64) {
+            let snap = snaps.get(&n.id);
+            let real_snap = snap.filter(|s| s.has_real_probe_data());
+            let purity_tier = google_purity_tier(snap);
+            let udp_tier = u8::from(n.is_udp_only_transport());
+            let instability_tier = node_instability_tier(snap);
+            if let Some(rt) = health_pool.get(&n.id) {
+                if rt.is_in_cooldown(now) || rt.last_health == Some(RuntimeDualHealth::Failed) {
+                    return (2, purity_tier, udp_tier, instability_tier, f64::INFINITY, 0.0);
+                }
+                if let Some(live_ms) = health_pool.live_latency_ms_at(&n.id, now) {
+                    let up = real_snap
+                        .and_then(|s| s.up_mbps)
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0);
+                    return (
+                        0,
+                        purity_tier,
+                        udp_tier,
+                        instability_tier,
+                        live_ms + rt.penalty_score,
+                        -up,
+                    );
+                }
+            }
+            match real_snap {
+                Some(s) if s.ok => (
+                    0,
+                    purity_tier,
+                    udp_tier,
+                    instability_tier,
+                    s.latency_ms.filter(|v| v.is_finite()).unwrap_or(f64::INFINITY),
+                    -s.up_mbps.filter(|v| v.is_finite()).unwrap_or(0.0),
+                ),
+                None => (1, purity_tier, udp_tier, instability_tier, f64::INFINITY, 0.0),
+                Some(_) => (2, purity_tier, udp_tier, instability_tier, f64::INFINITY, 0.0),
+            }
+        };
+        let ra = rank(a);
+        let rb = rank(b);
+        ra.0.cmp(&rb.0)
+            .then_with(|| ra.1.cmp(&rb.1))
+            .then_with(|| ra.2.cmp(&rb.2))
+            .then_with(|| ra.3.cmp(&rb.3))
+            .then_with(|| ra.4.total_cmp(&rb.4))
+            .then_with(|| ra.5.total_cmp(&rb.5))
+            .then_with(|| idx_a.cmp(idx_b))
+    });
+    enabled_nodes.into_iter().map(|(_, n)| n).collect()
+}
+
 /// Rank group members for "switch to next best node" with outer-layer Google/AI purity
-/// stratification (`Tier 0 > Tier 1 > Tier 2`) and non-UDP-only transport priority so healthy
-/// gate-passing TCP/acceleratable nodes always precede bare UDP-only nodes (`hysteria2`/`tuic`/
-/// `wireguard`), falling back to UDP-only only after eligible non-UDP-only candidates.
+/// stratification (`Tier 0 > Tier 1 > Tier 2`), non-UDP-only transport priority, and stable
+/// `instability_tier == 0` priority ahead of recent-storm / multi-outage `Tier 1` nodes.
 pub(in crate::commands) fn rank_switch_next_group_candidates<'a>(
     group: &MultiGroup,
     nodes: &'a [ProxyNode],
@@ -292,24 +320,27 @@ pub(in crate::commands) fn rank_switch_next_group_candidates<'a>(
                     let mut out = Vec::new();
                     for target_tier in [0u8, 1u8, 2u8] {
                         for want_udp_only in [false, true] {
-                            for ids in buckets {
-                                for id in ids {
-                                    let snap = snaps.get(id);
-                                    if is_explicitly_google_or_gemini_restricted(group, snap) {
-                                        continue;
-                                    }
-                                    if google_purity_tier(snap) != target_tier
-                                        || is_udp_only(id) != want_udp_only
-                                    {
-                                        continue;
-                                    }
-                                    if target_tier < 2
-                                        && is_softly_google_or_gemini_restricted(snap)
-                                    {
-                                        continue;
-                                    }
-                                    if !out.contains(id) {
-                                        out.push(id.clone());
+                            for target_instability in [0u8, 1u8] {
+                                for ids in buckets {
+                                    for id in ids {
+                                        let snap = snaps.get(id);
+                                        if is_explicitly_google_or_gemini_restricted(group, snap) {
+                                            continue;
+                                        }
+                                        if google_purity_tier(snap) != target_tier
+                                            || is_udp_only(id) != want_udp_only
+                                            || node_instability_tier(snap) != target_instability
+                                        {
+                                            continue;
+                                        }
+                                        if target_tier < 2
+                                            && is_softly_google_or_gemini_restricted(snap)
+                                        {
+                                            continue;
+                                        }
+                                        if !out.contains(id) {
+                                            out.push(id.clone());
+                                        }
                                     }
                                 }
                             }
@@ -378,21 +409,24 @@ pub(in crate::commands) fn rank_switch_next_group_candidates<'a>(
     let mut out: Vec<&ProxyNode> = Vec::with_capacity(base_pool.len());
     for target_tier in [0u8, 1u8, 2u8] {
         for want_udp_only in [false, true] {
-            for n in &base_pool {
-                let snap = snaps.get(&n.id);
-                if is_explicitly_google_or_gemini_restricted(group, snap) {
-                    continue;
-                }
-                if google_purity_tier(snap) != target_tier
-                    || n.is_udp_only_transport() != want_udp_only
-                {
-                    continue;
-                }
-                if target_tier < 2 && is_softly_google_or_gemini_restricted(snap) {
-                    continue;
-                }
-                if !out.iter().any(|existing| existing.id == n.id) {
-                    out.push(*n);
+            for target_instability in [0u8, 1u8] {
+                for n in &base_pool {
+                    let snap = snaps.get(&n.id);
+                    if is_explicitly_google_or_gemini_restricted(group, snap) {
+                        continue;
+                    }
+                    if google_purity_tier(snap) != target_tier
+                        || n.is_udp_only_transport() != want_udp_only
+                        || node_instability_tier(snap) != target_instability
+                    {
+                        continue;
+                    }
+                    if target_tier < 2 && is_softly_google_or_gemini_restricted(snap) {
+                        continue;
+                    }
+                    if !out.iter().any(|existing| existing.id == n.id) {
+                        out.push(*n);
+                    }
                 }
             }
         }
@@ -541,6 +575,7 @@ async fn select_single_node_with_closed(
     app: &AppHandle,
     state: &AppState,
     node_id: String,
+    clear_runtime_cooldown: bool,
 ) -> Result<(CoreRuntimeInfoDto, usize), String> {
     let _switching_guard = SwitchingActiveGuard::enter(app, state);
     let trimmed = node_id.trim();
@@ -639,6 +674,14 @@ async fn select_single_node_with_closed(
         }
     }
 
+    if clear_runtime_cooldown {
+        // Explicit user manual selection lifts in-memory storm/backoff cooldown for immediate
+        // use without erasing persisted 24-hour SQLite instability history.
+        if let Ok(mut pool) = state.node_health_pool.write() {
+            pool.force_clear_node(&node.id);
+        }
+    }
+
     state.log_app_event(
         "info",
         "节点切换",
@@ -658,7 +701,7 @@ pub async fn select_single_node_internal(
     state: &AppState,
     node_id: String,
 ) -> Result<CoreRuntimeInfoDto, String> {
-    let (dto, _) = select_single_node_with_closed(app, state, node_id).await?;
+    let (dto, _) = select_single_node_with_closed(app, state, node_id, true).await?;
     Ok(dto)
 }
 
@@ -683,6 +726,7 @@ fn normalize_endpoint_host(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn select_group_node_core(
     app: &AppHandle,
     state: &AppState,
@@ -692,6 +736,7 @@ async fn select_group_node_core(
     prev_node_name_hint: Option<String>,
     activate_group: Option<bool>,
     expected_active_node_id: Option<Option<&str>>,
+    clear_runtime_cooldown: bool,
 ) -> Result<SwitchResultDto, String> {
     let _switching_guard = SwitchingActiveGuard::enter(app, state);
     let _cfg_guard = state.config_transition_lock.lock().await;
@@ -991,8 +1036,18 @@ async fn select_group_node_core(
         }
     }
 
+    if clear_runtime_cooldown {
+        // Explicit user manual selection lifts in-memory storm/backoff cooldown for immediate
+        // use without erasing persisted 24-hour SQLite instability history.
+        if let Ok(mut pool) = state.node_health_pool.write() {
+            pool.force_clear_node(&target_node.id);
+        }
+    }
+
     let cfg = state.snapshot_config();
     state.set_group_backoff_until(&group.id, None);
+    let compiled_group_name_for_storm = resolve_compiled_group_name(&group);
+    state.reset_session_storm_for_group(&compiled_group_name_for_storm);
     let from_label = prev_node_name.as_deref().unwrap_or("未选");
     if effective_activate_group {
         state.log_app_event(
@@ -1048,6 +1103,7 @@ pub async fn select_group_node_internal(
         prev_node_name_hint,
         Some(true),
         None,
+        true,
     )
     .await
 }
@@ -1072,6 +1128,7 @@ pub async fn select_group_node_in_place_internal(
         prev_node_name_hint,
         Some(false),
         None,
+        false,
     )
     .await
 }
@@ -1098,6 +1155,7 @@ pub async fn select_group_node_in_place_checked_internal(
         prev_node_name_hint,
         Some(false),
         Some(expected_active_node_id),
+        false,
     )
     .await
 }
@@ -1181,6 +1239,7 @@ pub async fn circuit_break_group_to_reject_internal(
         }
     }
 
+    state.reset_session_storm_for_group(&compiled_group_name);
     emit_groups_updated(app);
     crate::commands::emit_runtime_snapshot(app, state);
     crate::commands::refresh_tray(app, state);
@@ -1249,6 +1308,72 @@ fn mark_account_guard_status_switched_clean(
     let _ = app.emit(crate::commands::EVENT_ACCOUNT_GUARD, &guard_status);
 }
 
+
+/// Rank single-node candidates for one-click "switch to clean node", distinguishing real probe
+/// measurements (`has_real_probe_data()`) from pure instability synthetic snapshots while keeping
+/// `node_instability_tier(snap)` in the priority tuple so unprobed clean nodes strictly beat
+/// unprobed storm nodes and real-failed nodes stay last.
+pub(in crate::commands) fn rank_switch_to_clean_single_candidates<'a>(
+    nodes: &'a [ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    prev_id: Option<&str>,
+    health_pool: &NodeHealthPool,
+    now: Instant,
+) -> Vec<&'a ProxyNode> {
+    let mut candidates: Vec<(u8, u8, u8, f64, usize, &ProxyNode)> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.enabled && prev_id != Some(n.id.as_str()))
+        .filter_map(|(idx, n)| {
+            let snap = snaps.get(&n.id);
+            let real_snap = snap.filter(|s| s.has_real_probe_data());
+            if is_softly_google_or_gemini_restricted(snap)
+                || snap.is_some_and(|s| s.unlocked_sites.get("windsurf") == Some(&false))
+            {
+                return None;
+            }
+            if let Some(rt) = health_pool.get(&n.id) {
+                if rt.is_in_cooldown(now) || rt.last_health == Some(RuntimeDualHealth::Failed) {
+                    return None;
+                }
+            }
+            let purity_tier = google_purity_tier(snap);
+            let instability_tier = node_instability_tier(snap);
+            let verified_clean = real_snap.is_some_and(|s| {
+                s.google_clean == Some(true)
+                    && s.unlocked_sites.get("gemini") != Some(&false)
+                    && s.unlocked_sites.get("claude") != Some(&false)
+                    && s.unlocked_sites.get("chatgpt") != Some(&false)
+                    && s.unlocked_sites.get("windsurf") != Some(&false)
+                    && s.ip_risk_level.as_deref() != Some("proxy_risk")
+            });
+            let tier = if verified_clean && real_snap.is_some_and(|s| s.ok) {
+                0u8
+            } else if verified_clean {
+                1u8
+            } else if real_snap.is_some_and(|s| s.ok) {
+                2u8
+            } else if real_snap.is_none() {
+                3u8
+            } else {
+                4u8
+            };
+            let latency = resolve_node_latency_ms_with_pool(health_pool, &n.id, real_snap, now)
+                .filter(|v| v.is_finite())
+                .unwrap_or(f64::INFINITY);
+            Some((purity_tier, tier, instability_tier, latency, idx, n))
+        })
+        .collect();
+
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.total_cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+    candidates.into_iter().map(|(_, _, _, _, _, n)| n).collect()
+}
 
 /// One-click clean-node failover IPC for single-node mode or any multi-group (including
 /// `independent_routing` groups) currently showing an account-guard `risk_alert`:
@@ -1327,13 +1452,16 @@ pub async fn switch_to_clean_node(
             )
             .await?
         } else {
-            select_group_node_internal(
+            select_group_node_core(
                 &app,
                 &state,
                 group.id.clone(),
                 next_id,
                 Some(true),
                 prev_name.clone(),
+                Some(true),
+                None,
+                false,
             )
             .await?
         };
@@ -1369,57 +1497,15 @@ pub async fn switch_to_clean_node(
         .map(|n| n.name.clone());
     let health_pool = state.snapshot_node_health_pool();
     let now = Instant::now();
+    let candidates = rank_switch_to_clean_single_candidates(
+        &nodes,
+        &snaps,
+        prev_id.as_deref(),
+        &health_pool,
+        now,
+    );
 
-    let mut candidates: Vec<(u8, u8, f64, usize, &ProxyNode)> = nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.enabled && prev_id.as_deref() != Some(n.id.as_str()))
-        .filter_map(|(idx, n)| {
-            let snap = snaps.get(&n.id);
-            if is_softly_google_or_gemini_restricted(snap)
-                || snap.is_some_and(|s| s.unlocked_sites.get("windsurf") == Some(&false))
-            {
-                return None;
-            }
-            if let Some(rt) = health_pool.get(&n.id) {
-                if rt.is_in_cooldown(now) || rt.last_health == Some(RuntimeDualHealth::Failed) {
-                    return None;
-                }
-            }
-            let purity_tier = google_purity_tier(snap);
-            let verified_clean = snap.is_some_and(|s| {
-                s.google_clean == Some(true)
-                    && s.unlocked_sites.get("gemini") != Some(&false)
-                    && s.unlocked_sites.get("claude") != Some(&false)
-                    && s.unlocked_sites.get("chatgpt") != Some(&false)
-                    && s.unlocked_sites.get("windsurf") != Some(&false)
-                    && s.ip_risk_level.as_deref() != Some("proxy_risk")
-            });
-            let tier = if verified_clean && snap.is_some_and(|s| s.ok) {
-                0u8
-            } else if verified_clean {
-                1u8
-            } else if snap.is_some_and(|s| s.ok) {
-                2u8
-            } else {
-                3u8
-            };
-            let latency = state
-                .resolve_node_latency_ms(&n.id, snap)
-                .filter(|v| v.is_finite())
-                .unwrap_or(f64::INFINITY);
-            Some((purity_tier, tier, latency, idx, n))
-        })
-        .collect();
-
-    candidates.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.total_cmp(&b.2))
-            .then_with(|| a.3.cmp(&b.3))
-    });
-
-    let Some((_, _, _, _, next)) = candidates.first() else {
+    let Some(next) = candidates.first().copied() else {
         return Err("暂无其他已验证干净的备用节点，请先在「节点与测速」刷新节点状态".to_string());
     };
     let next_snap = snaps.get(&next.id);
@@ -1430,7 +1516,7 @@ pub async fn switch_to_clean_node(
     let up_mbps = next_snap.and_then(|s| s.up_mbps);
 
     let (_dto, closed_connections) =
-        select_single_node_with_closed(&app, &state, next_id.clone()).await?;
+        select_single_node_with_closed(&app, &state, next_id.clone(), false).await?;
     mark_account_guard_status_switched_clean(
         &app,
         &state,
@@ -1600,6 +1686,7 @@ pub async fn reconcile_group_best_node_internal(
             }),
         );
     }
+    state.reset_session_storm_for_group(&group_name);
     emit_groups_updated(app);
 
     let resolved_latency_ms =
@@ -1665,6 +1752,7 @@ pub async fn select_group_node(
         None,
         activate_group,
         None,
+        true,
     )
     .await
 }
@@ -2235,5 +2323,260 @@ pub fn evaluate_multi_group(
     let health_pool = state.snapshot_node_health_pool();
     evaluate_group_candidates_with_runtime(&group, &nodes, &snaps, Some(&health_pool), Instant::now())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catcloud_core::models::{NodeInstabilityEventKind, SubscriptionRecord};
+    use catcloud_core::storage::Storage;
+
+    #[test]
+    fn rank_switch_next_prefers_stable_tier0_over_instability_tier1_and_force_clear_preserves_sqlite_history() {
+        let storage = Storage::open_in_memory().expect("open in-memory storage");
+        storage
+            .upsert_subscription(&SubscriptionRecord {
+                id: "sub-1".to_string(),
+                name: "Sub 1".to_string(),
+                ..Default::default()
+            })
+            .expect("insert subscription");
+
+        let tw02 = ProxyNode {
+            id: "tw02".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW02[A]".to_string(),
+            protocol: "anytls".to_string(),
+            enabled: true,
+            multiplier: 1.0,
+            ..Default::default()
+        };
+        let tw03 = ProxyNode {
+            id: "tw03".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW03".to_string(),
+            protocol: "anytls".to_string(),
+            enabled: true,
+            multiplier: 1.0,
+            ..Default::default()
+        };
+        storage.upsert_node(&tw02).expect("insert tw02");
+        storage.upsert_node(&tw03).expect("insert tw03");
+        storage
+            .record_node_instability_event(
+                "tw02",
+                NodeInstabilityEventKind::SessionStorm,
+                "storm burst",
+            )
+            .expect("record instability event");
+
+        let now = Instant::now();
+        let mut pool = NodeHealthPool::new();
+        pool.record_session_storm_failure("tw02", now);
+        assert!(pool.is_in_cooldown("tw02", now));
+
+        // Explicit manual user selection lifts in-memory storm cooldown without deleting SQLite 24h history.
+        pool.force_clear_node("tw02");
+        assert!(!pool.is_in_cooldown("tw02", now));
+
+        let mut snaps = HashMap::new();
+        snaps.insert(
+            "tw02".to_string(),
+            ProbeSnapshot {
+                node_id: "tw02".to_string(),
+                ok: true,
+                latency_ms: Some(120.0),
+                up_mbps: Some(25.0),
+                down_mbps: Some(180.0),
+                google_clean: Some(true),
+                recent_instability_count: 1,
+                recent_storm_count: 1,
+                recent_6h_storm_count: 1,
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "tw03".to_string(),
+            ProbeSnapshot {
+                node_id: "tw03".to_string(),
+                ok: true,
+                latency_ms: Some(140.0),
+                up_mbps: Some(10.0),
+                down_mbps: Some(90.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+
+        let group = MultiGroup {
+            id: "g-1".to_string(),
+            name: "主力组".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            hard_gates: vec!["google_clean == 1".to_string()],
+            member_node_ids: vec!["tw02".to_string(), "tw03".to_string()],
+            active_node_id: Some("tw02".to_string()),
+            ..Default::default()
+        };
+        let nodes = vec![tw02, tw03];
+        let ordered = rank_switch_next_group_candidates(&group, &nodes, &snaps, Some(&pool), now);
+        let ordered_ids: Vec<&str> = ordered.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ordered_ids, vec!["tw03", "tw02"]);
+
+        // SQLite 24h record remains intact after in-memory `force_clear_node`.
+        let persisted = storage
+            .get_probe_snapshot("tw02", None)
+            .expect("query snapshot")
+            .expect("synthetic instability snapshot exists");
+        assert_eq!(persisted.recent_6h_storm_count, 1);
+        assert_eq!(node_instability_tier(Some(&persisted)), 1);
+    }
+
+    #[test]
+    fn unprobed_clean_strictly_beats_unprobed_synthetic_storm_across_switch_next_and_clean_node() {
+        use catcloud_core::models::ProbeResultRecord;
+
+        let mut storage = Storage::open_in_memory().expect("open in-memory storage");
+        storage
+            .seed_builtin_probes()
+            .expect("seed builtin probe definitions");
+        storage
+            .upsert_subscription(&SubscriptionRecord {
+                id: "sub-1".to_string(),
+                name: "Sub 1".to_string(),
+                ..Default::default()
+            })
+            .expect("insert subscription");
+
+        let mk_node = |id: &str, name: &str| ProxyNode {
+            id: id.to_string(),
+            sub_id: "sub-1".to_string(),
+            name: name.to_string(),
+            protocol: "anytls".to_string(),
+            enabled: true,
+            multiplier: 1.0,
+            ..Default::default()
+        };
+        // Deliberately put `n-storm` FIRST in node/member ordering to verify clean wins on rank,
+        // never by insertion order.
+        let n_storm = mk_node("n-storm", "未测速风暴节点");
+        let n_clean = mk_node("n-clean", "未测速干净节点");
+        let n_fail = mk_node("n-fail", "真实测速失败节点");
+        let n_active = mk_node("n-active", "现役风险节点");
+        let nodes = vec![n_storm, n_clean, n_fail, n_active];
+        for n in &nodes {
+            storage.upsert_node(n).expect("insert node");
+        }
+
+        // Persist a recent `SessionStorm` for `n-storm` WITHOUT any `probe_results` row so SQLite
+        // synthesizes `ProbeSnapshot::synthetic_for_instability`.
+        storage
+            .record_node_instability_event(
+                "n-storm",
+                NodeInstabilityEventKind::SessionStorm,
+                "unprobed storm burst",
+            )
+            .expect("record instability event");
+        // Persist a real failed latency probe for `n-fail`.
+        storage
+            .insert_probe_result(&ProbeResultRecord {
+                node_id: "n-fail".to_string(),
+                probe_id: "builtin_latency".to_string(),
+                tested_at: "2026-12-06T18:00:00Z".to_string(),
+                ok: false,
+                ..Default::default()
+            })
+            .expect("insert failed latency probe");
+
+        let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let snaps = storage
+            .get_probe_snapshots_batch(&ids, None)
+            .expect("load snapshots batch");
+        let storm_snap = snaps.get("n-storm").expect("synthetic storm snapshot exists");
+        assert!(!storm_snap.has_real_probe_data());
+        assert!(!storm_snap.ok);
+        assert_eq!(node_instability_tier(Some(storm_snap)), 1);
+        assert!(snaps.get("n-clean").is_none());
+        let fail_snap = snaps.get("n-fail").expect("real failed snapshot exists");
+        assert!(fail_snap.has_real_probe_data());
+        assert!(!fail_snap.ok);
+
+        let now = Instant::now();
+        let cold_pool = NodeHealthPool::new();
+
+        // 1. Group-mode `rank_switch_next_group_candidates` (both empty & non-empty hard_gates)
+        //    and `pick_strictly_clean_group_candidates_with_runtime` (group `switch_to_clean_node`):
+        //    unprobed clean MUST strictly beat unprobed storm.
+        for hard_gates in [vec![], vec!["google_clean == 1".to_string()]] {
+            let group = MultiGroup {
+                id: "g-clean".to_string(),
+                name: "主力组".to_string(),
+                mode: MultiGroupMode::StickyBest,
+                hard_gates,
+                member_node_ids: vec![
+                    "n-storm".to_string(),
+                    "n-clean".to_string(),
+                    "n-active".to_string(),
+                ],
+                active_node_id: Some("n-active".to_string()),
+                ..Default::default()
+            };
+
+            let next_group_ids: Vec<&str> =
+                rank_switch_next_group_candidates(&group, &nodes, &snaps, Some(&cold_pool), now)
+                    .into_iter()
+                    .map(|n| n.id.as_str())
+                    .collect();
+            let clean_pos = next_group_ids
+                .iter()
+                .position(|&id| id == "n-clean")
+                .expect("n-clean ranked");
+            let storm_pos = next_group_ids
+                .iter()
+                .position(|&id| id == "n-storm")
+                .expect("n-storm ranked");
+            assert!(
+                clean_pos < storm_pos,
+                "rank_switch_next_group_candidates must rank n-clean ahead of n-storm, got {next_group_ids:?}"
+            );
+
+            let group_clean_pick =
+                crate::commands::strategy_rank::pick_strictly_clean_group_candidates_with_runtime(
+                    &group,
+                    &nodes,
+                    &snaps,
+                    Some("n-active"),
+                    &HashSet::new(),
+                    Some(&cold_pool),
+                    now,
+                    3,
+                );
+            assert_eq!(
+                group_clean_pick.first().map(String::as_str),
+                Some("n-clean"),
+                "group switch_to_clean_node must pick unprobed clean ahead of unprobed storm, got {group_clean_pick:?}"
+            );
+        }
+
+        // 2. Single-node `switch_next_best_internal` ranking: unprobed clean > unprobed storm > real failed.
+        let single_next_ids: Vec<&str> =
+            rank_switch_next_single_candidates(&nodes[..3], &snaps, &cold_pool, now)
+                .into_iter()
+                .map(|n| n.id.as_str())
+                .collect();
+        assert_eq!(single_next_ids, vec!["n-clean", "n-storm", "n-fail"]);
+
+        // 3. Single-node `switch_to_clean_node` ranking: unprobed clean > unprobed storm > real failed.
+        let single_clean_ids: Vec<&str> = rank_switch_to_clean_single_candidates(
+            &nodes,
+            &snaps,
+            Some("n-active"),
+            &cold_pool,
+            now,
+        )
+        .into_iter()
+        .map(|n| n.id.as_str())
+        .collect();
+        assert_eq!(single_clean_ids, vec!["n-clean", "n-storm", "n-fail"]);
+    }
 }
 

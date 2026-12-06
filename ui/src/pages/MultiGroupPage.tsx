@@ -129,9 +129,12 @@ export function MultiGroupPage() {
   const runtimeNodeHealthHints = useAppSelector((s) => s.runtime.node_health_hints);
   const configPreaccelEnabled = useAppSelector((s) => s.config.preaccel.enabled);
   const configSkip443Native = useAppSelector((s) => s.config.preaccel.skip_443_native);
-  const hasEnabledPreaccelRelay = useAppSelector((s) =>
-    s.preAccelRelays.some((r) => r.enabled)
+  const preAccelRelays = useAppSelector((s) => s.preAccelRelays);
+  const enabledPreaccelRelays = useMemo(
+    () => preAccelRelays.filter((r) => r.enabled),
+    [preAccelRelays]
   );
+  const hasEnabledPreaccelRelay = enabledPreaccelRelays.length > 0;
   const isGroupMode = runtimeRouteMode !== "single";
   const initialized = useAppSelector((s) => s.initialized);
   const probingNodeIds = useAppSelector((s) => s.bgTasks.groups.probingNodeIds);
@@ -791,8 +794,14 @@ export function MultiGroupPage() {
       enabled: configPreaccelEnabled,
       skip443Native: configSkip443Native,
       hasEnabledRelay: hasEnabledPreaccelRelay,
+      enabledRelays: enabledPreaccelRelays,
     }),
-    [configPreaccelEnabled, configSkip443Native, hasEnabledPreaccelRelay]
+    [
+      configPreaccelEnabled,
+      configSkip443Native,
+      hasEnabledPreaccelRelay,
+      enabledPreaccelRelays,
+    ]
   );
 
   const moreFilterActiveCount =
@@ -1650,7 +1659,11 @@ export function MultiGroupPage() {
   const handleToggleNodePreAccelOverride = useCallback(
     async (node: ProxyNode) => {
       if (togglingPreAccelRef.current) return;
-      const cycle = getNextPreAccelOverrideCycle(node, configSkip443Native);
+      const cycle = getNextPreAccelOverrideCycle(
+        node,
+        configSkip443Native,
+        enabledPreaccelRelays
+      );
       if (!cycle) return;
       togglingPreAccelRef.current = node.id;
       setTogglingPreAccelNodeId(node.id);
@@ -1665,7 +1678,7 @@ export function MultiGroupPage() {
         setTogglingPreAccelNodeId(null);
       }
     },
-    [configSkip443Native]
+    [configSkip443Native, enabledPreaccelRelays]
   );
 
   const activeNodeInSelectedGroup = selectedGroup?.active_node_id
@@ -2138,6 +2151,7 @@ export function MultiGroupPage() {
                       preaccelEnabled={configPreaccelEnabled}
                       skip443Native={configSkip443Native}
                       hasEnabledRelay={hasEnabledPreaccelRelay}
+                      enabledRelays={enabledPreaccelRelays}
                       isTogglingPreAccel={togglingPreAccelNodeId === node.id}
                       isMember={memberIdSet.has(node.id)}
                       isProbing={

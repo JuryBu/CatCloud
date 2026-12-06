@@ -29,6 +29,7 @@ use catcloud_core::models::is_ipv6_only_node;
 use catcloud_core::platform::default_platform;
 use catcloud_core::preaccel::campus::CampusPortalState;
 use catcloud_core::preaccel::global_tunnel::GlobalPreAccelStatus;
+use catcloud_core::preaccel::resolve_effective_affinity_relays_for_fields;
 use tauri::AppHandle;
 use tauri::Emitter;
 use tauri::Manager;
@@ -1122,23 +1123,45 @@ pub(crate) fn is_preaccel_pool_lb_effective(
 
 /// Determine whether any enabled business proxy node will actually be wrapped with domestic
 /// pre-acceleration `dialer-proxy`, mirroring `config_compiler.rs` and `catcloud-cli`
-/// (`should_apply_preaccel` + `relays_support_ipv6` IPv6-only exclusion).
+/// (effective per-host affinity override + `should_apply_preaccel` + `relays_support_ipv6`
+/// IPv6-only exclusion).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::commands) fn has_preaccel_wrappable_nodes(
     cfg: &AppConfig,
     relays: &[PreAccelRelay],
     nodes: &[ProxyNode],
 ) -> bool {
-    let enabled_relays: Vec<&PreAccelRelay> = relays.iter().filter(|r| r.enabled).collect();
+    let enabled_relays: Vec<PreAccelRelay> = relays.iter().filter(|r| r.enabled).cloned().collect();
     if enabled_relays.is_empty() {
         return false;
     }
     let relays_support_ipv6 = enabled_relays.iter().all(|r| r.supports_ipv6);
     nodes.iter().any(|n| {
-        if !n.enabled
-            || is_info_proxy_node(n)
-            || !n.should_apply_preaccel(cfg.preaccel.skip_443_native)
+        if !n.enabled || is_info_proxy_node(n) || n.preaccel_override == Some(false) {
+            return false;
+        }
+        if n.preaccel_override != Some(true)
+            && (!n.preaccel_eligible || n.is_udp_only_transport())
         {
+            return false;
+        }
+        let skip_native_geoip_cn_443 = cfg.preaccel.skip_443_native
+            && n.is_443_native
+            && n.entry_is_cn == Some(true)
+            && !n.entry_direct_verified
+            && n.preaccel_override != Some(true);
+        if !skip_native_geoip_cn_443
+            && !resolve_effective_affinity_relays_for_fields(
+                &n.affinity_relay_ids,
+                is_ipv6_only_node(n),
+                n.preaccel_override,
+                &enabled_relays,
+            )
+            .is_empty()
+        {
+            return true;
+        }
+        if !n.should_apply_preaccel(cfg.preaccel.skip_443_native) {
             return false;
         }
         let skip_for_ipv6 =
@@ -1154,16 +1177,37 @@ pub(in crate::commands) fn has_preaccel_wrappable_node_summaries(
     relays: &[PreAccelRelay],
     summaries: &[NodeSummary],
 ) -> bool {
-    let enabled_relays: Vec<&PreAccelRelay> = relays.iter().filter(|r| r.enabled).collect();
+    let enabled_relays: Vec<PreAccelRelay> = relays.iter().filter(|r| r.enabled).cloned().collect();
     if enabled_relays.is_empty() {
         return false;
     }
     let relays_support_ipv6 = enabled_relays.iter().all(|r| r.supports_ipv6);
     summaries.iter().any(|n| {
-        if !n.enabled
-            || n.is_info_node()
-            || !n.should_apply_preaccel(cfg.preaccel.skip_443_native)
+        if !n.enabled || n.is_info_node() || n.preaccel_override == Some(false) {
+            return false;
+        }
+        if n.preaccel_override != Some(true)
+            && (!n.preaccel_eligible || n.is_udp_only_transport())
         {
+            return false;
+        }
+        let skip_native_geoip_cn_443 = cfg.preaccel.skip_443_native
+            && n.is_443_native
+            && n.entry_is_cn == Some(true)
+            && !n.entry_direct_verified
+            && n.preaccel_override != Some(true);
+        if !skip_native_geoip_cn_443
+            && !resolve_effective_affinity_relays_for_fields(
+                &n.affinity_relay_ids,
+                n.is_ipv6_only(),
+                n.preaccel_override,
+                &enabled_relays,
+            )
+            .is_empty()
+        {
+            return true;
+        }
+        if !n.should_apply_preaccel(cfg.preaccel.skip_443_native) {
             return false;
         }
         let skip_for_ipv6 =

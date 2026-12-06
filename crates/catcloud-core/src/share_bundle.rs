@@ -1113,6 +1113,7 @@ mod tests {
             entry_direct_verified: false,
             preaccel_eligible: true,
             preaccel_override: None,
+            affinity_relay_ids: Vec::new(),
             tags: vec!["ai".to_string()],
             enabled: true,
         }

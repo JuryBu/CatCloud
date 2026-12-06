@@ -14,10 +14,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use catcloud_core::CatError;
+use catcloud_core::core_adapter::ActiveConnection;
 use catcloud_core::models::{AppConfig, PreAccelRelay};
 use catcloud_core::preaccel::generator::{
-    DEFAULT_DOMESTIC_204_PRIMARY, PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP,
-    PREACCEL_SELECT_GROUP, is_relay_throughput_degraded, validate_domestic_probe_url,
+    DEFAULT_DOMESTIC_204_PRIMARY, PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_FALLBACK_GROUP,
+    PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, is_preaccel_dialer_target,
+    is_relay_throughput_degraded, validate_domestic_probe_url,
 };
 
 use crate::commands::{self, AppState};
@@ -542,13 +545,194 @@ fn allocate_numbered_fallback(base: &str, used: &mut HashSet<String>) -> String 
 }
 
 fn is_control_proxy_entry(name: &str) -> bool {
-    name.trim().is_empty()
-        || name.eq_ignore_ascii_case("DIRECT")
-        || name.eq_ignore_ascii_case("REJECT")
-        || name.eq_ignore_ascii_case("PASS")
-        || name == PREACCEL_SELECT_GROUP
-        || name == PREACCEL_FALLBACK_GROUP
-        || name == PREACCEL_LB_GROUP
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("DIRECT")
+        || trimmed.eq_ignore_ascii_case("REJECT")
+        || trimmed.eq_ignore_ascii_case("PASS")
+        || is_preaccel_dialer_target(trimmed)
+}
+
+/// Collect compiled relay names currently backing per-host affinity groups that are live-healthy
+/// (or unprobed this tick and therefore not proven faulty), so global primary-relay switches never
+/// sever healthy per-host affinity connections.
+pub(crate) fn collect_healthy_affinity_relay_names(
+    samples: &[RelayLiveSample],
+    affinity_relay_names: &HashSet<String>,
+) -> HashSet<String> {
+    let mut healthy = HashSet::new();
+    for raw_name in affinity_relay_names {
+        let name = raw_name.trim();
+        if is_control_proxy_entry(name) {
+            continue;
+        }
+        match samples.iter().find(|s| s.proxy_name == name) {
+            Some(sample) => {
+                if sample
+                    .live_delay_ms
+                    .is_some_and(|ms| ms < PREACCEL_GUARD_HIGH_LATENCY_MS)
+                {
+                    healthy.insert(name.to_string());
+                }
+            }
+            // Relay was not sampled in this bounded tick (e.g. beyond `MAX_RELAYS_PROBED_PER_TICK`):
+            // conservatively protect it rather than severing unverified affinity sessions.
+            None => {
+                healthy.insert(name.to_string());
+            }
+        }
+    }
+    healthy
+}
+
+/// Deterministically select active Mihomo connection IDs traversing `faulty_relay_names` while
+/// strictly protecting `DIRECT`, control/affinity group names, `keep_relay_name`, AND any live
+/// connection routed through a per-host affinity group (`PREACCEL_AFFINITY_GROUP_PREFIX`) over a
+/// currently healthy affinity relay.
+pub(crate) fn select_guard_zombie_connection_ids(
+    connections: &[ActiveConnection],
+    faulty_relay_names: &[String],
+    keep_relay_name: Option<&str>,
+    healthy_affinity_relays: &HashSet<String>,
+) -> Vec<String> {
+    let keep = keep_relay_name
+        .map(str::trim)
+        .filter(|s| !is_control_proxy_entry(s));
+    let faulty_set: HashSet<&str> = faulty_relay_names
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|name| !is_control_proxy_entry(name) && Some(*name) != keep)
+        .collect();
+    if faulty_set.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    let mut ids: Vec<String> = Vec::new();
+    for conn in connections {
+        let id = conn.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if let Some(keep_name) = keep
+            && conn.chains.iter().any(|c| c.trim() == keep_name)
+        {
+            continue;
+        }
+        let uses_affinity_group = conn
+            .chains
+            .iter()
+            .any(|c| c.trim().starts_with(PREACCEL_AFFINITY_GROUP_PREFIX));
+        if uses_affinity_group
+            && conn
+                .chains
+                .iter()
+                .any(|c| healthy_affinity_relays.contains(c.trim()))
+        {
+            continue;
+        }
+        if conn
+            .chains
+            .iter()
+            .any(|c| faulty_set.contains(c.trim()))
+            && seen_ids.insert(id)
+        {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+async fn drain_guard_zombie_connections_for_faulty_relays(
+    st: &AppState,
+    faulty_relay_names: &[String],
+    keep_relay_name: Option<&str>,
+    healthy_affinity_relays: &HashSet<String>,
+    context_label: &str,
+) -> usize {
+    if !st.adapter.has_live_controller().await {
+        return 0;
+    }
+    let keep = keep_relay_name
+        .map(str::trim)
+        .filter(|s| !is_control_proxy_entry(s));
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let effective_faulty: Vec<String> = faulty_relay_names
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !is_control_proxy_entry(s) && Some(*s) != keep)
+        .filter(|s| seen_names.insert((*s).to_string()))
+        .map(ToString::to_string)
+        .collect();
+    if effective_faulty.is_empty() {
+        return 0;
+    }
+
+    let snapshot = match tokio::time::timeout(Duration::from_secs(3), st.adapter.list_connections())
+        .await
+    {
+        Ok(Ok(snap)) => snap,
+        Ok(Err(err)) => {
+            tracing::debug!("failed to list Mihomo connections for preaccel guard drain: {err}");
+            return 0;
+        }
+        Err(_) => {
+            tracing::debug!("timed out listing Mihomo connections for preaccel guard drain");
+            return 0;
+        }
+    };
+
+    let target_ids = select_guard_zombie_connection_ids(
+        &snapshot.connections,
+        &effective_faulty,
+        keep,
+        healthy_affinity_relays,
+    );
+    if target_ids.is_empty() {
+        return 0;
+    }
+
+    let mut closed = 0usize;
+    for chunk in target_ids.chunks(8) {
+        let mut join_set = tokio::task::JoinSet::new();
+        for id in chunk {
+            let adapter_owned = st.adapter.clone();
+            let conn_id = id.clone();
+            join_set.spawn(async move {
+                let res = adapter_owned
+                    .close_connection_with_timeout(&conn_id, Duration::from_millis(2500))
+                    .await;
+                (conn_id, res)
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((_, Ok(()))) => closed += 1,
+                Ok((_, Err(CatError::NotFound(_)))) => {}
+                Ok((conn_id, Err(err))) => {
+                    tracing::debug!(
+                        "failed to close zombie preaccel guard connection `{conn_id}`: {err}"
+                    );
+                }
+                Err(join_err) => {
+                    tracing::debug!("zombie preaccel guard connection close task failed: {join_err}");
+                }
+            }
+        }
+    }
+
+    if closed > 0 {
+        st.log_app_event(
+            "warning",
+            "国内提速",
+            &format!(
+                "{context_label}（旧故障中转：{}），已断开旧故障中转残留连接 {closed} 条",
+                effective_faulty.join("、")
+            ),
+        );
+    }
+    closed
 }
 
 /// Return `true` when a relay's live probe sample indicates outage (timeout/0ms), sustained
@@ -570,12 +754,19 @@ pub(crate) fn is_live_sample_faulty(sample: &RelayLiveSample) -> bool {
 /// - Detects BOTH guard-initiated failovers (`SwitchToBackup` / `DegradeToDirect`) AND
 ///   Mihomo-internal `fallback` switches (`last_observed_actual_relay: A -> B` or `A -> DIRECT`)
 ///   while `PREACCEL_SELECT_GROUP` stays on `PREACCEL_FALLBACK_GROUP`.
-pub(crate) fn detect_zombie_relays_to_drain_after_tick(
+/// - During `Hold` sweeps on `PREACCEL_FALLBACK_GROUP`, delegates per-host affinity protection to
+///   connection-chain adjudication (`select_guard_zombie_connection_ids`) so stale global zombie
+///   connections on a degraded affinity relay are drained while healthy affinity chains stay intact.
+/// - During `Hold` in fixed primary / non-fallback mode (`select_target != PREACCEL_FALLBACK_GROUP`),
+///   also sweeps timed-out (`live_delay_ms == None`) relays outside `protected_affinity_relays` so
+///   zombie connections stuck on dead per-host affinity relays are drained promptly.
+pub(crate) fn detect_zombie_relays_to_drain_after_tick_with_affinity(
     prev_observed_actual_relay: Option<&str>,
     drained_degraded_relays: &mut HashSet<String>,
     snapshot: &PreAccelGuardSnapshot,
     decision: &PreAccelGuardDecision,
     lb_members: &[String],
+    protected_affinity_relays: &HashSet<String>,
 ) -> (Vec<String>, Option<String>) {
     // Any relay currently probing cleanly healthy becomes eligible for future zombie cleanup again.
     for sample in &snapshot.samples {
@@ -678,8 +869,14 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick(
                 push_target(prev);
             }
 
-            // 2. First-observation safety net while on `PREACCEL_FALLBACK_GROUP`: if Mihomo already
-            //    fell back off a dead/degraded relay before our previous tick, drain it once.
+            // 2. First-observation safety net:
+            //    - While on `PREACCEL_FALLBACK_GROUP`, include every faulty/degraded non-active
+            //      relay so `select_guard_zombie_connection_ids` can drain stale global zombie
+            //      connections at connection-chain granularity while preserving healthy per-host
+            //      affinity chains on `protected_affinity_relays`.
+            //    - In fixed primary / non-fallback mode (`select_target != PREACCEL_FALLBACK_GROUP`),
+            //      also sweep completely timed-out (`live_delay_ms == None`) relays outside
+            //      `protected_affinity_relays` so zombies stuck on dead affinity relays drain too.
             if snapshot.select_target == PREACCEL_FALLBACK_GROUP {
                 for sample in &snapshot.samples {
                     let name = sample.proxy_name.as_str();
@@ -687,6 +884,20 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick(
                         || curr_actual == Some(name)
                         || lb_members.iter().any(|m| m == name)
                         || !is_live_sample_faulty(sample)
+                        || drained_degraded_relays.contains(name)
+                    {
+                        continue;
+                    }
+                    push_target(name);
+                }
+            } else {
+                for sample in &snapshot.samples {
+                    let name = sample.proxy_name.as_str();
+                    if is_control_proxy_entry(name)
+                        || curr_actual == Some(name)
+                        || lb_members.iter().any(|m| m == name)
+                        || protected_affinity_relays.contains(name)
+                        || sample.live_delay_ms.is_some()
                         || drained_degraded_relays.contains(name)
                     {
                         continue;
@@ -701,6 +912,25 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick(
             (targets, keep)
         }
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn detect_zombie_relays_to_drain_after_tick(
+    prev_observed_actual_relay: Option<&str>,
+    drained_degraded_relays: &mut HashSet<String>,
+    snapshot: &PreAccelGuardSnapshot,
+    decision: &PreAccelGuardDecision,
+    lb_members: &[String],
+) -> (Vec<String>, Option<String>) {
+    let empty_affinity = HashSet::new();
+    detect_zombie_relays_to_drain_after_tick_with_affinity(
+        prev_observed_actual_relay,
+        drained_degraded_relays,
+        snapshot,
+        decision,
+        lb_members,
+        &empty_affinity,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -813,11 +1043,20 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     }
     guard_state.last_check_at = Some(now);
 
-    let mut enabled_relays: Vec<PreAccelRelay> = st
+    let (mut enabled_relays, affinity_relay_ids): (Vec<PreAccelRelay>, HashSet<String>) = st
         .storage
         .lock()
         .ok()
-        .and_then(|db| db.list_preaccel_relays(true).ok())
+        .map(|db| {
+            let relays = db.list_preaccel_relays(true).unwrap_or_default();
+            let aff_ids: HashSet<String> = db
+                .list_host_relay_affinities()
+                .unwrap_or_default()
+                .into_values()
+                .flat_map(|aff| aff.relay_ids.into_iter())
+                .collect();
+            (relays, aff_ids)
+        })
         .unwrap_or_default();
     if enabled_relays.is_empty() {
         return false;
@@ -965,6 +1204,14 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         samples,
     };
 
+    let affinity_relay_names: HashSet<String> = relay_lookup
+        .iter()
+        .filter(|(_, relay)| affinity_relay_ids.contains(relay.id.as_str()))
+        .map(|(compiled_name, _)| compiled_name.clone())
+        .collect();
+    let healthy_affinity_relays =
+        collect_healthy_affinity_relay_names(&snapshot.samples, &affinity_relay_names);
+
     let eval_now = Instant::now();
     let prev_state = guard_state.clone();
     let prev_observed_actual_relay = guard_state.last_observed_actual_relay.clone();
@@ -980,25 +1227,32 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             let fallback_state_known =
                 snapshot.select_target != PREACCEL_FALLBACK_GROUP || fallback_now_raw.is_some();
             if fallback_state_known {
-                let (faulty_relays, keep_relay) = detect_zombie_relays_to_drain_after_tick(
-                    prev_observed_actual_relay.as_deref(),
-                    &mut guard_state.drained_degraded_relays,
-                    &snapshot,
-                    &decision,
-                    &lb_members,
-                );
+                let (faulty_relays, keep_relay) =
+                    detect_zombie_relays_to_drain_after_tick_with_affinity(
+                        prev_observed_actual_relay.as_deref(),
+                        &mut guard_state.drained_degraded_relays,
+                        &snapshot,
+                        &decision,
+                        &lb_members,
+                        &healthy_affinity_relays,
+                    );
                 guard_state.last_observed_actual_relay = snapshot.effective_relay_name.clone();
                 if !faulty_relays.is_empty() {
-                    let context_label = match snapshot.effective_relay_name.as_deref() {
-                        Some(curr) => format!(
-                            "检测到「{PREACCEL_FALLBACK_GROUP}」已切至「{curr}」且旧中转已故障/劣化"
-                        ),
-                        None => format!("检测到「{PREACCEL_FALLBACK_GROUP}」已切离故障/劣化中转"),
+                    let context_label = if snapshot.select_target == PREACCEL_FALLBACK_GROUP {
+                        match snapshot.effective_relay_name.as_deref() {
+                            Some(curr) => format!(
+                                "检测到「{PREACCEL_FALLBACK_GROUP}」已切至「{curr}」且旧中转已故障/劣化"
+                            ),
+                            None => format!("检测到「{PREACCEL_FALLBACK_GROUP}」已切离故障/劣化中转"),
+                        }
+                    } else {
+                        "检测到备用/亲和中转已超时失效".to_string()
                     };
-                    let closed = commands::drain_zombie_connections_for_faulty_relays(
+                    let closed = drain_guard_zombie_connections_for_faulty_relays(
                         st,
                         &faulty_relays,
                         keep_relay.as_deref(),
+                        &healthy_affinity_relays,
                         &context_label,
                     )
                     .await;
@@ -1021,19 +1275,22 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                 .await
             {
                 Ok(()) => {
-                    let (faulty_relays, keep_relay) = detect_zombie_relays_to_drain_after_tick(
-                        prev_observed_actual_relay.as_deref(),
-                        &mut guard_state.drained_degraded_relays,
-                        &snapshot,
-                        &decision,
-                        &lb_members,
-                    );
+                    let (faulty_relays, keep_relay) =
+                        detect_zombie_relays_to_drain_after_tick_with_affinity(
+                            prev_observed_actual_relay.as_deref(),
+                            &mut guard_state.drained_degraded_relays,
+                            &snapshot,
+                            &decision,
+                            &lb_members,
+                            &healthy_affinity_relays,
+                        );
                     guard_state.last_observed_actual_relay = Some(to_relay.clone());
                     if !faulty_relays.is_empty() {
-                        commands::drain_zombie_connections_for_faulty_relays(
+                        drain_guard_zombie_connections_for_faulty_relays(
                             st,
                             &faulty_relays,
                             keep_relay.as_deref(),
+                            &healthy_affinity_relays,
                             &format!("运行时看门狗熔断切备至「{to_relay}」"),
                         )
                         .await;
@@ -1074,19 +1331,22 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                 .await
             {
                 Ok(()) => {
-                    let (faulty_relays, keep_relay) = detect_zombie_relays_to_drain_after_tick(
-                        prev_observed_actual_relay.as_deref(),
-                        &mut guard_state.drained_degraded_relays,
-                        &snapshot,
-                        &decision,
-                        &lb_members,
-                    );
+                    let (faulty_relays, keep_relay) =
+                        detect_zombie_relays_to_drain_after_tick_with_affinity(
+                            prev_observed_actual_relay.as_deref(),
+                            &mut guard_state.drained_degraded_relays,
+                            &snapshot,
+                            &decision,
+                            &lb_members,
+                            &healthy_affinity_relays,
+                        );
                     guard_state.last_observed_actual_relay = None;
                     if !faulty_relays.is_empty() {
-                        commands::drain_zombie_connections_for_faulty_relays(
+                        drain_guard_zombie_connections_for_faulty_relays(
                             st,
                             &faulty_relays,
                             keep_relay.as_deref(),
+                            &healthy_affinity_relays,
                             "国内提速全池中转不可达已降级 DIRECT",
                         )
                         .await;
@@ -1127,12 +1387,13 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             {
                 Ok(()) => {
                     // Smooth recovery back to auto-fallback NEVER severs healthy connections.
-                    let _ = detect_zombie_relays_to_drain_after_tick(
+                    let _ = detect_zombie_relays_to_drain_after_tick_with_affinity(
                         prev_observed_actual_relay.as_deref(),
                         &mut guard_state.drained_degraded_relays,
                         &snapshot,
                         &decision,
                         &lb_members,
+                        &healthy_affinity_relays,
                     );
                     guard_state.last_observed_actual_relay = snapshot
                         .fallback_group_now
@@ -1670,5 +1931,306 @@ mod tests {
         );
         assert_eq!(keep, None);
         assert!(!targets.iter().any(|t| is_control_proxy_entry(t)));
+    }
+
+    #[test]
+    fn guard_control_filter_and_zombie_drain_protect_healthy_affinity_group_connections() {
+        let aff_group_cmcc = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}CMCC-443");
+        let aff_group_hz = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Ali-HZ-AnyTLS");
+
+        // 1. Control proxy filter recognizes per-host affinity groups alongside global preaccel groups.
+        assert!(is_control_proxy_entry(&aff_group_cmcc));
+        assert!(is_control_proxy_entry(PREACCEL_SELECT_GROUP));
+        assert!(is_control_proxy_entry(PREACCEL_FALLBACK_GROUP));
+        assert!(is_control_proxy_entry(PREACCEL_LB_GROUP));
+        assert!(!is_control_proxy_entry("CMCC-443"));
+
+        // 2. During Hold safety-net sweep on `PREACCEL_FALLBACK_GROUP`, faulty/degraded relays
+        //    (even when also serving healthy affinity groups) are passed to connection-level
+        //    adjudication so stale global connections drain while healthy affinity chains stay safe.
+        let samples = vec![
+            sample("Ali-SH-AnyTLS", Some(22), false),
+            sample("Ali-HZ-AnyTLS", Some(24), true),
+            sample("CMCC-443", Some(24), true),
+            sample("Dead-Affinity", None, false),
+        ];
+        let affinity_names: HashSet<String> = [
+            "CMCC-443".to_string(),
+            "Ali-HZ-AnyTLS".to_string(),
+            "Dead-Affinity".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let healthy_aff = collect_healthy_affinity_relay_names(&samples, &affinity_names);
+        assert!(healthy_aff.contains("CMCC-443"));
+        assert!(healthy_aff.contains("Ali-HZ-AnyTLS"));
+        assert!(!healthy_aff.contains("Dead-Affinity"));
+
+        let mut drained = HashSet::new();
+        let hold_snap = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-SH-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-SH-AnyTLS".to_string()),
+            samples,
+        };
+        let (hold_targets, hold_keep) = detect_zombie_relays_to_drain_after_tick_with_affinity(
+            Some("Ali-SH-AnyTLS"),
+            &mut drained,
+            &hold_snap,
+            &PreAccelGuardDecision::Hold,
+            &[],
+            &healthy_aff,
+        );
+        assert_eq!(
+            hold_targets,
+            vec![
+                "Ali-HZ-AnyTLS".to_string(),
+                "CMCC-443".to_string(),
+                "Dead-Affinity".to_string(),
+            ]
+        );
+        assert_eq!(hold_keep.as_deref(), Some("Ali-SH-AnyTLS"));
+
+        // 3. Connection-chain adjudication drains global zombies on `Ali-HZ-AnyTLS` and truly dead
+        //    affinity connections on `Dead-Affinity`, while strictly protecting live connections
+        //    traversing `PREACCEL_AFFINITY_GROUP_PREFIX` over healthy relays (`CMCC-443`, `Ali-HZ-AnyTLS`).
+        let mk_conn = |id: &str, chains: &[&str]| ActiveConnection {
+            id: id.to_string(),
+            conn_type: "TUN".to_string(),
+            chains: chains.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        };
+        let conns = vec![
+            mk_conn(
+                "c-global-hz",
+                &[
+                    "Ali-HZ-AnyTLS",
+                    PREACCEL_FALLBACK_GROUP,
+                    PREACCEL_SELECT_GROUP,
+                    "TW-03",
+                    "AI",
+                ],
+            ),
+            mk_conn(
+                "c-aff-cmcc-healthy",
+                &["CMCC-443", &aff_group_cmcc, "TAG-TW-01", "AI"],
+            ),
+            mk_conn(
+                "c-aff-hz-healthy",
+                &["Ali-HZ-AnyTLS", &aff_group_hz, "TAG-TW-02", "AI"],
+            ),
+            mk_conn(
+                "c-aff-dead",
+                &["Dead-Affinity", &aff_group_cmcc, "TAG-TW-03", "AI"],
+            ),
+            mk_conn(
+                "c-global-sh-keep",
+                &[
+                    "Ali-SH-AnyTLS",
+                    PREACCEL_FALLBACK_GROUP,
+                    PREACCEL_SELECT_GROUP,
+                    "TW-03",
+                    "AI",
+                ],
+            ),
+        ];
+        let selected = select_guard_zombie_connection_ids(
+            &conns,
+            &hold_targets,
+            hold_keep.as_deref(),
+            &healthy_aff,
+        );
+        assert_eq!(selected, vec!["c-global-hz", "c-aff-dead"]);
+    }
+
+    #[test]
+    fn hold_safety_net_drains_degraded_global_while_protecting_affinity_and_sweeps_dead_affinity_in_pinned_mode()
+    {
+        let aff_group_hz = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Ali-HZ-AnyTLS");
+        let aff_group_cmcc = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}CMCC-443");
+        let aff_group_dead = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Dead-Affinity");
+        let mk_conn = |id: &str, chains: &[&str]| ActiveConnection {
+            id: id.to_string(),
+            conn_type: "TUN".to_string(),
+            chains: chains.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        };
+
+        // Part 1: Hold safety net on `PREACCEL_FALLBACK_GROUP` drains global zombies stuck on
+        // throughput-degraded `Ali-HZ-AnyTLS` while keeping healthy affinity chains on the SAME relay.
+        let fallback_samples = vec![
+            sample("Ali-SH-AnyTLS", Some(21), false),
+            sample("Ali-HZ-AnyTLS", Some(25), true),
+            sample("Dead-Affinity", None, false),
+        ];
+        let affinity_names: HashSet<String> = [
+            "Ali-HZ-AnyTLS".to_string(),
+            "CMCC-443".to_string(),
+            "Dead-Affinity".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let healthy_aff_fb =
+            collect_healthy_affinity_relay_names(&fallback_samples, &affinity_names);
+        assert!(healthy_aff_fb.contains("Ali-HZ-AnyTLS"));
+        assert!(!healthy_aff_fb.contains("Dead-Affinity"));
+
+        let mut drained_fb = HashSet::new();
+        let snap_fb = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-SH-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-SH-AnyTLS".to_string()),
+            samples: fallback_samples,
+        };
+        let (targets_fb, keep_fb) = detect_zombie_relays_to_drain_after_tick_with_affinity(
+            Some("Ali-SH-AnyTLS"),
+            &mut drained_fb,
+            &snap_fb,
+            &PreAccelGuardDecision::Hold,
+            &[],
+            &healthy_aff_fb,
+        );
+        assert_eq!(
+            targets_fb,
+            vec!["Ali-HZ-AnyTLS".to_string(), "Dead-Affinity".to_string()]
+        );
+        assert_eq!(keep_fb.as_deref(), Some("Ali-SH-AnyTLS"));
+
+        let conns_fb = vec![
+            mk_conn(
+                "c-global-hz-zombie",
+                &[
+                    "Ali-HZ-AnyTLS",
+                    PREACCEL_FALLBACK_GROUP,
+                    PREACCEL_SELECT_GROUP,
+                    "TW-02",
+                    "AI",
+                ],
+            ),
+            mk_conn(
+                "c-aff-hz-healthy",
+                &["Ali-HZ-AnyTLS", &aff_group_hz, "TAG-TW-02", "AI"],
+            ),
+            mk_conn(
+                "c-aff-dead-zombie",
+                &["Dead-Affinity", &aff_group_dead, "TAG-TW-09", "AI"],
+            ),
+            mk_conn(
+                "c-global-sh-active",
+                &[
+                    "Ali-SH-AnyTLS",
+                    PREACCEL_FALLBACK_GROUP,
+                    PREACCEL_SELECT_GROUP,
+                    "TW-03",
+                    "AI",
+                ],
+            ),
+        ];
+        assert_eq!(
+            select_guard_zombie_connection_ids(
+                &conns_fb,
+                &targets_fb,
+                keep_fb.as_deref(),
+                &healthy_aff_fb,
+            ),
+            vec!["c-global-hz-zombie", "c-aff-dead-zombie"]
+        );
+        // Deduplicated on subsequent Hold tick while state is unchanged.
+        let (targets_fb_repeat, _) = detect_zombie_relays_to_drain_after_tick_with_affinity(
+            Some("Ali-SH-AnyTLS"),
+            &mut drained_fb,
+            &snap_fb,
+            &PreAccelGuardDecision::Hold,
+            &[],
+            &healthy_aff_fb,
+        );
+        assert!(targets_fb_repeat.is_empty());
+
+        // Part 2: Fixed primary mode (`select_target != PREACCEL_FALLBACK_GROUP`) sweeps dead
+        // (`live_delay_ms == None`) affinity relays outside `protected_affinity_relays`, while
+        // leaving healthy affinity relays and merely slow non-dead relays untouched.
+        let pinned_samples = vec![
+            sample("Ali-SH-AnyTLS", Some(22), false),
+            sample("CMCC-443", Some(24), true),
+            sample("Slow-Backup", Some(180), false),
+            sample("Dead-Affinity", None, false),
+        ];
+        let healthy_aff_pinned =
+            collect_healthy_affinity_relay_names(&pinned_samples, &affinity_names);
+        assert!(healthy_aff_pinned.contains("CMCC-443"));
+        assert!(!healthy_aff_pinned.contains("Dead-Affinity"));
+
+        let mut drained_pinned = HashSet::new();
+        let snap_pinned = PreAccelGuardSnapshot {
+            select_target: "Ali-SH-AnyTLS".to_string(),
+            effective_relay_name: Some("Ali-SH-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-SH-AnyTLS".to_string()),
+            samples: pinned_samples,
+        };
+        let (targets_pinned, keep_pinned) = detect_zombie_relays_to_drain_after_tick_with_affinity(
+            Some("Ali-SH-AnyTLS"),
+            &mut drained_pinned,
+            &snap_pinned,
+            &PreAccelGuardDecision::Hold,
+            &[],
+            &healthy_aff_pinned,
+        );
+        assert_eq!(targets_pinned, vec!["Dead-Affinity".to_string()]);
+        assert_eq!(keep_pinned.as_deref(), Some("Ali-SH-AnyTLS"));
+
+        let conns_pinned = vec![
+            mk_conn(
+                "c-aff-dead-pinned",
+                &["Dead-Affinity", &aff_group_dead, "TAG-TW-09", "AI"],
+            ),
+            mk_conn(
+                "c-aff-cmcc-healthy",
+                &["CMCC-443", &aff_group_cmcc, "TAG-TW-01", "AI"],
+            ),
+            mk_conn(
+                "c-global-sh-active",
+                &["Ali-SH-AnyTLS", PREACCEL_SELECT_GROUP, "TW-03", "AI"],
+            ),
+        ];
+        assert_eq!(
+            select_guard_zombie_connection_ids(
+                &conns_pinned,
+                &targets_pinned,
+                keep_pinned.as_deref(),
+                &healthy_aff_pinned,
+            ),
+            vec!["c-aff-dead-pinned"]
+        );
+
+        // Once `Dead-Affinity` recovers cleanly, `drained_pinned` clears so a future death drains again.
+        let snap_pinned_recovered = PreAccelGuardSnapshot {
+            select_target: "Ali-SH-AnyTLS".to_string(),
+            effective_relay_name: Some("Ali-SH-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-SH-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", Some(22), false),
+                sample("Dead-Affinity", Some(23), false),
+            ],
+        };
+        let (targets_rec, _) = detect_zombie_relays_to_drain_after_tick_with_affinity(
+            Some("Ali-SH-AnyTLS"),
+            &mut drained_pinned,
+            &snap_pinned_recovered,
+            &PreAccelGuardDecision::Hold,
+            &[],
+            &healthy_aff_pinned,
+        );
+        assert!(targets_rec.is_empty());
+        assert!(!drained_pinned.contains("Dead-Affinity"));
+
+        let (targets_redead, _) = detect_zombie_relays_to_drain_after_tick_with_affinity(
+            Some("Ali-SH-AnyTLS"),
+            &mut drained_pinned,
+            &snap_pinned,
+            &PreAccelGuardDecision::Hold,
+            &[],
+            &healthy_aff_pinned,
+        );
+        assert_eq!(targets_redead, vec!["Dead-Affinity".to_string()]);
     }
 }

@@ -1054,3 +1054,66 @@ fn session_storm_12s_cooldown_retriggers_promptly_on_sustained_burst() {
     assert_eq!(second.group_name, "测试多选组");
     assert_eq!(second.burst_count, 6);
 }
+
+#[test]
+fn session_storm_reset_after_switch_drops_departing_closed_pipe_burst() {
+    let mut tracker = SessionStormTracker::new();
+    let t0 = Instant::now();
+    let closed_pipe_line = "[TCP] dial 台湾多选组 (match Match/) 198.19.0.1:64059(language_server.exe) --> daily-cloudcode-pa.googleapis.com:443 error: YHTH.SHARKM.XYZ:443 connect error: io: read/write on closed pipe";
+
+    // Old node accumulated 5 errors right before ForceCloseOld failover.
+    for i in 0..5 {
+        assert!(
+            tracker
+                .observe_log("warning", closed_pipe_line, t0 + Duration::from_millis(i * 100))
+                .is_none()
+        );
+    }
+
+    // Failover switches group to a fresh node and resets the tracker for that group.
+    tracker.reset_group_after_switch("台湾多选组", t0 + Duration::from_secs(1));
+
+    // Departing node's drained connections immediately emit 8 `closed pipe` logs within 2s:
+    // none may trigger a phantom storm against the newly selected node.
+    for i in 0..8 {
+        assert!(
+            tracker
+                .observe_log(
+                    "warning",
+                    closed_pipe_line,
+                    t0 + Duration::from_millis(1200 + i * 100),
+                )
+                .is_none(),
+            "departing node closed-pipe burst within 12s grace window must never blame new node"
+        );
+    }
+    assert!(
+        tracker
+            .drain_pending_alerts(t0 + Duration::from_secs(3))
+            .is_empty(),
+        "pending alerts must remain empty during post-switch grace window"
+    );
+
+    // After the 12s grace window expires, a genuine 6-error burst on the new node DOES fire.
+    let new_burst_start = t0 + Duration::from_secs(14);
+    for i in 0..5 {
+        assert!(
+            tracker
+                .observe_log(
+                    "warning",
+                    closed_pipe_line,
+                    new_burst_start + Duration::from_millis(i * 100),
+                )
+                .is_none()
+        );
+    }
+    let genuine = tracker
+        .observe_log(
+            "warning",
+            closed_pipe_line,
+            new_burst_start + Duration::from_millis(600),
+        )
+        .expect("genuine post-grace burst on new node must still trigger storm detection");
+    assert_eq!(genuine.group_name, "台湾多选组");
+    assert_eq!(genuine.burst_count, 6);
+}

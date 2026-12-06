@@ -41,6 +41,7 @@ fn sample_node(id: &str, name: &str, port: u16, is_443: bool) -> ProxyNode {
         entry_direct_verified: false,
         preaccel_eligible: true,
         preaccel_override: None,
+        affinity_relay_ids: Vec::new(),
         tags: Vec::new(),
         enabled: true,
     }

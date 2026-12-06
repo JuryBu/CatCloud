@@ -1069,6 +1069,8 @@ async fn stop_core_for_restart_locked(state: &AppState) -> Result<(), String> {
     if state.global_preaccel.status().mode == "suspended_for_tun" {
         let _ = state.global_preaccel.clear_suspended_for_tun().await;
     }
+    // Clear only the in-memory transient health pool; SQLite `node_instability_events`
+    // (24h session-storm / total-outage history) is intentionally preserved across restarts.
     state.clear_node_health_pool();
     state.clear_group_backoffs();
     state.bump_core_session_generation();
@@ -1158,6 +1160,8 @@ pub(in crate::commands) async fn stop_core_locked(
     if state.global_preaccel.status().mode == "suspended_for_tun" {
         let _ = state.global_preaccel.clear_suspended_for_tun().await;
     }
+    // Clear only the in-memory transient health pool; SQLite `node_instability_events`
+    // (24h session-storm / total-outage history) is intentionally preserved across restarts.
     state.clear_node_health_pool();
     state.clear_group_backoffs();
     state.bump_core_session_generation();

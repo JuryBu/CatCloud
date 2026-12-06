@@ -452,6 +452,7 @@ export interface ProxyNode {
   entry_direct_verified?: boolean;
   preaccel_eligible?: boolean;
   preaccel_override: boolean | null;
+  affinity_relay_ids?: string[];
   tags: string[];
   enabled: boolean;
 }
@@ -484,6 +485,10 @@ export interface ProbeSnapshot {
   google_risk_mismatch: boolean;
   recent_google_dirty_count?: number;
   last_google_dirty_at?: string | null;
+  recent_instability_count?: number;
+  recent_storm_count?: number;
+  recent_6h_storm_count?: number;
+  last_instability_at?: string | null;
   keepalive_60s_ok: boolean | null;
   ip_clean?: boolean | null;
   ip_risk_level?: "clean" | "datacenter" | "proxy_risk" | "unknown" | string | null;
@@ -870,6 +875,14 @@ export interface PreAccelComparisonResult {
   down_boost_ratio: number | null;
   fallback_reason?: string | null;
   tested_at: string;
+}
+
+export interface RelayAffinityReprobeReport {
+  checked_hosts: number;
+  matched_hosts: string[];
+  still_direct_hosts: string[];
+  reloaded: boolean;
+  message: string;
 }
 
 export interface CampusPortalStatus {

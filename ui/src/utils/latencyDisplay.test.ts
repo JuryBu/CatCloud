@@ -363,4 +363,52 @@ describe("latencyDisplay", () => {
       assert.equal(getLatencyTooltipKey(res), "untested");
     }
   });
+
+  it("treats pure runtime-instability synthetic snapshots (ok=false, empty tested_at) as untested rather than failed", () => {
+    const syntheticStormSnap: ProbeSnapshot = {
+      node_id: "node-storm",
+      tested_at: "",
+      ok: false,
+      latency_ms: null,
+      jitter_ms: null,
+      loss_pct: null,
+      up_mbps: null,
+      down_mbps: null,
+      cf_loc: null,
+      yt_gl: null,
+      google_clean: null,
+      google_risk_mismatch: false,
+      keepalive_60s_ok: null,
+      unlocked_sites: {},
+      per_probe_ok: {},
+      per_probe_up_mbps: {},
+      per_probe_down_mbps: {},
+      per_probe_ping_ms: {},
+      recent_instability_count: 1,
+      recent_storm_count: 1,
+      recent_6h_storm_count: 1,
+      last_instability_at: "2026-12-06T12:00:00Z",
+    };
+
+    const withoutHint = resolveNodeDisplayLatency(syntheticStormSnap, null);
+    assert.deepEqual(withoutHint, {
+      latencyMs: null,
+      ok: false,
+      source: "none",
+      state: "untested",
+      isProbation: false,
+      isDegraded: false,
+    });
+    assert.equal(getLatencyTooltipKey(withoutHint), "untested");
+
+    // Must not mask a healthy runtime healthHint without timestamp
+    const withHint = resolveNodeDisplayLatency(
+      syntheticStormSnap,
+      makeHint({ status: "healthy", latency_ms: 88 })
+    );
+    assert.equal(withHint.ok, true);
+    assert.equal(withHint.state, "healthy");
+    assert.equal(withHint.source, "health");
+    assert.equal(withHint.latencyMs, 88);
+  });
 });

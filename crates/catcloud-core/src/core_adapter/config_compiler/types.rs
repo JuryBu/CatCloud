@@ -18,6 +18,9 @@ pub const PREACCEL_FALLBACK_GROUP_NAME: &str = "🔄 预加速自动双活";
 /// Canonical Mihomo inner load-balance group name for multi-cloud physical host aggregation.
 pub use crate::preaccel::schema::PREACCEL_LB_GROUP_NAME;
 
+/// Shared prefix for deduplicated per-host affinity fallback proxy groups.
+pub use crate::preaccel::generator::{PREACCEL_AFFINITY_GROUP_PREFIX, is_preaccel_dialer_target};
+
 /// Default top-level proxy selector group generated when no custom multi-groups exist.
 pub const DEFAULT_FALLBACK_GROUP_NAME: &str = "🐱 猫猫云梯";
 
@@ -291,11 +294,7 @@ pub(super) fn extract_url_host(raw_url: &str) -> Option<String> {
 }
 
 pub(super) fn is_preaccel_group_name(name: &str, dialer_targets: &HashSet<String>) -> bool {
-    if name == PREACCEL_FALLBACK_GROUP_NAME
-        || name == PREACCEL_SELECT_GROUP_NAME
-        || name == PREACCEL_LB_GROUP_NAME
-        || dialer_targets.contains(name)
-    {
+    if is_preaccel_dialer_target(name) || dialer_targets.contains(name) {
         return true;
     }
     let lower = name.to_ascii_lowercase();

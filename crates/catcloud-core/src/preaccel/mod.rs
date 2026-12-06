@@ -21,11 +21,15 @@ pub use entry_geo::{
     is_non_routable_or_fake_ip,
 };
 pub use generator::{
-    BuiltPreAccelGroups, DEFAULT_DOMESTIC_204_FALLBACK, DEFAULT_DOMESTIC_204_PRIMARY,
+    AffinityGroupPoolBuilder, BuiltPreAccelGroups, DEFAULT_DOMESTIC_204_FALLBACK,
+    DEFAULT_DOMESTIC_204_PRIMARY, NodePreAccelTarget, PREACCEL_AFFINITY_GROUP_PREFIX,
     PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, PreAccelCompilePlan,
-    build_preaccel_compile_plan, build_preaccel_proxy_groups, compile_relay_to_mihomo_yaml,
-    expected_probe_status_for_url, host_to_direct_rule, host_to_fake_ip_filter,
-    is_disallowed_domestic_probe_host, validate_domestic_probe_url,
+    build_preaccel_compile_plan, build_preaccel_compile_plan_with_affinity,
+    build_preaccel_proxy_groups, compile_relay_to_mihomo_yaml, expected_probe_status_for_url,
+    host_to_direct_rule, host_to_fake_ip_filter, is_disallowed_domestic_probe_host,
+    is_preaccel_dialer_target, list_direct_hosts_eligible_for_relay_reprobe,
+    resolve_effective_affinity_relays, resolve_effective_affinity_relays_for_fields,
+    resolve_node_preaccel_target, validate_domestic_probe_url,
 };
 pub use global_tunnel::{
     GLOBAL_PREACCEL_RUNTIME_META_FILENAME, GlobalPreAccelManager, GlobalPreAccelMetrics,

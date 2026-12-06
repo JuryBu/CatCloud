@@ -5,7 +5,10 @@ import {
   hasValidUpMbps,
   resolveNodeDisplayLatency,
 } from "../../utils/latencyDisplay.ts";
-import { resolveNodePreAccelDisposition } from "../../utils/nodePreAccelDisposition.ts";
+import {
+  type PreAccelAffinityRelayRef,
+  resolveNodePreAccelDisposition,
+} from "../../utils/nodePreAccelDisposition.ts";
 
 export type AiFilterTier = "any" | "any_ai" | "all4_unlocked" | "all4_clean";
 export type PreAccelNodeFilter = "any" | "relayed_or_443" | "relayed_only" | "exclude_bare_udp";
@@ -65,6 +68,7 @@ export function nodeMatchesMetricCriteria(
     enabled: boolean;
     skip443Native: boolean;
     hasEnabledRelay: boolean;
+    enabledRelays?: readonly PreAccelAffinityRelayRef[];
   }
 ): boolean {
   if (criteria.googleClean && snap?.google_clean !== true) {
@@ -93,7 +97,8 @@ export function nodeMatchesMetricCriteria(
       node,
       preaccelContext.enabled,
       preaccelContext.skip443Native,
-      preaccelContext.hasEnabledRelay
+      preaccelContext.hasEnabledRelay,
+      preaccelContext.enabledRelays
     );
     if (criteria.preaccelFilter === "relayed_only" && disp.kind !== "active_relayed") {
       return false;

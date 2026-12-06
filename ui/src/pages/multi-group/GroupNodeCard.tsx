@@ -1,6 +1,6 @@
 import { Activity, Check, Loader2, Play, Star } from "lucide-react";
 import { type KeyboardEvent, memo, useMemo } from "react";
-import type { NodeHealthHint, ProbeSnapshot, ProxyNode } from "../../api/tauri";
+import type { NodeHealthHint, PreAccelRelay, ProbeSnapshot, ProxyNode } from "../../api/tauri";
 import { type UiLanguage, formatI18nTemplate, type useUiDict } from "../../i18n";
 import {
   type AiBadgeTone,
@@ -24,6 +24,7 @@ import {
 } from "../../utils/probeMetricsDisplay";
 import { getRegionLabel, resolveNodeRegionCode } from "../../utils/regions";
 import { resolveNodePreAccelDisposition } from "../../utils/preaccelStatus";
+import { getNodeInstabilityBadgeInfo } from "../../utils/quickNodeSort";
 
 export function formatLatencyTone(ms: number): string {
   if (ms <= 140) return "var(--green)";
@@ -122,6 +123,7 @@ export interface GroupNodeCardProps {
   preaccelEnabled?: boolean;
   skip443Native?: boolean;
   hasEnabledRelay?: boolean;
+  enabledRelays?: readonly PreAccelRelay[];
   isTogglingPreAccel?: boolean;
   nowMs?: number;
   lang: UiLanguage;
@@ -148,6 +150,7 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   preaccelEnabled = false,
   skip443Native = true,
   hasEnabledRelay = false,
+  enabledRelays,
   isTogglingPreAccel = false,
   nowMs,
   lang,
@@ -173,10 +176,23 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   const preaccelDisp = useMemo(
     () =>
       preaccelEnabled && hasEnabledRelay
-        ? resolveNodePreAccelDisposition(node, true, skip443Native, true)
+        ? resolveNodePreAccelDisposition(node, true, skip443Native, true, enabledRelays)
         : null,
-    [node, preaccelEnabled, skip443Native, hasEnabledRelay]
+    [node, preaccelEnabled, skip443Native, hasEnabledRelay, enabledRelays]
   );
+  const instabilityBadge = getNodeInstabilityBadgeInfo(snap);
+  const instabilityTooltip = instabilityBadge
+    ? formatI18nTemplate(dict.home.instabilityTooltip, {
+        instab: instabilityBadge.instabilityCount,
+        storm: instabilityBadge.stormCount,
+        storm6h: instabilityBadge.storm6hCount,
+        lastAt: instabilityBadge.lastInstabilityAt
+          ? formatI18nTemplate(dict.home.instabilityLastAtSuffix, {
+              time: new Date(instabilityBadge.lastInstabilityAt).toLocaleString(),
+            })
+          : "",
+      })
+    : "";
   const regionCode = resolveNodeRegionCode(node);
   const isHighMult = node.multiplier > 1.05;
   const isLowMult = node.multiplier < 0.95;
@@ -342,7 +358,7 @@ export const GroupNodeCard = memo(function GroupNodeCard({
               }}
               onKeyDown={(ev) => ev.stopPropagation()}
               title={preaccelDisp.detailText}
-              className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium transition-opacity hover:opacity-80 disabled:opacity-50 ${
+              className={`max-w-[96px] truncate whitespace-nowrap rounded-full px-1.5 py-0.5 text-[10px] font-medium transition-opacity hover:opacity-80 disabled:opacity-50 ${
                 preaccelDisp.kind === "active_relayed"
                   ? "bg-[var(--green-soft)] text-[var(--green)]"
                   : preaccelDisp.kind === "skipped_443_native" ||
@@ -358,7 +374,7 @@ export const GroupNodeCard = memo(function GroupNodeCard({
               data-testid="group-card-preaccel-tag"
               data-preaccel-kind={preaccelDisp.kind}
               title={preaccelDisp.detailText}
-              className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+              className={`max-w-[96px] truncate whitespace-nowrap rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
                 preaccelDisp.kind === "active_relayed"
                   ? "bg-[var(--green-soft)] text-[var(--green)]"
                   : preaccelDisp.kind === "skipped_udp_only"
@@ -372,6 +388,21 @@ export const GroupNodeCard = memo(function GroupNodeCard({
               {preaccelDisp.shortTag}
             </span>
           )
+        )}
+
+        {instabilityBadge && (
+          <span
+            data-testid="group-card-instability-badge"
+            title={instabilityTooltip}
+            className="shrink-0 whitespace-nowrap rounded-full bg-[var(--amber-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--amber)]"
+          >
+            {formatI18nTemplate(
+              instabilityBadge.kind === "storm"
+                ? dict.home.instabilityStormShortBadge
+                : dict.home.instabilityShortBadge,
+              { count: instabilityBadge.count }
+            )}
+          </span>
         )}
 
         {aiDots.length > 0 && (

@@ -5,8 +5,9 @@ use catcloud_core::core_adapter::{
     BinaryResolution, DownloadGuidance, ReloadOutcome, resolve_mihomo_binary,
 };
 use catcloud_core::models::{
-    AppConfig, FallbackPolicy, MultiGroup, MultiGroupMode, PreAccelConfig, PreAccelRelay,
-    ProxyNode, RouteTargetMode, SubscriptionKind, SubscriptionRecord, SwitchMode,
+    AppConfig, FallbackPolicy, HostRelayAffinity, MultiGroup, MultiGroupMode, PreAccelConfig,
+    PreAccelDispatchStrategy, PreAccelRelay, ProxyNode, RouteTargetMode, SubscriptionKind,
+    SubscriptionRecord, SwitchMode,
 };
 use catcloud_core::platform::default_platform;
 use catcloud_core::preaccel::global_tunnel::GlobalPreAccelRuntimeMeta;
@@ -15,7 +16,7 @@ use catcloud_core::updater::{MAX_ZIP_BYTES, parse_latest_manifest, resolve_asset
 use catcloud_core::AppPaths;
 use chrono::Utc;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,13 +33,14 @@ use crate::commands::node_sub::{
     execute_sub_update, validate_http_subscription_url,
 };
 use crate::commands::preaccel::{
-    build_global_preaccel_status_payload, resolve_effective_preaccel_carrier,
+    build_global_preaccel_status_payload, merge_host_relay_affinity_for_persist,
+    resolve_effective_preaccel_carrier, select_candidate_relays_for_affinity_reprobe,
     select_preaccel_speed_reference_node,
 };
 use crate::commands::probe_group::{
     build_group_eval_payload, build_probe_run_dry_run_payload,
     build_probe_run_missing_binary_payload, execute_group_create, execute_group_members,
-    execute_group_policy, resolve_probe_run_targets,
+    execute_group_policy, partition_probe_batch_by_affinity, resolve_probe_run_targets,
 };
 use crate::commands::redact_helpers::{
     finalize_output_value, open_storage, read_file_with_limit, redact_preaccel_config_for_output,
@@ -1373,6 +1375,7 @@ async fn stage23_cli_sub_remove_syncs_active_single_node_and_signals_live_reload
                 entry_direct_verified: false,
                 preaccel_eligible: false,
                 preaccel_override: None,
+                affinity_relay_ids: Vec::new(),
                 tags: Vec::new(),
                 enabled: true,
             })
@@ -2238,4 +2241,346 @@ async fn stage34_refresh_traffic_and_batch_locked_refresh_never_touch_nodes_or_r
     err_srv.abort();
     guard.release();
     let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn stage39_cli_preaccel_select_sets_auto_failover_and_avoids_stack_overflow() {
+    let temp_root = std::env::temp_dir().join(format!(
+        "catcloud_cli_s39_select_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_root);
+    let paths = AppPaths::from_data_dir(temp_root.clone(), true).expect("init temp paths");
+
+    let pick_free_port = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("ephemeral port")
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let unused_ctrl_port = pick_free_port();
+    let unused_mixed_port = pick_free_port();
+    let unused_dns_port = pick_free_port();
+
+    let mut cfg = config::load_or_init(&paths).expect("init config");
+    cfg.controller_port = unused_ctrl_port;
+    cfg.mixed_port = unused_mixed_port;
+    cfg.dns_listen_port = unused_dns_port;
+    cfg.tun.enabled = false;
+    cfg.preaccel.enabled = true;
+    cfg.preaccel.auto_failover = false;
+    cfg.preaccel.dispatch_strategy = PreAccelDispatchStrategy::LoadBalance;
+    config::save(&paths, &cfg).expect("save config");
+
+    {
+        let db = open_storage(&paths).expect("open db");
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-s39".to_string(),
+            name: "S39 Sub".to_string(),
+            kind: SubscriptionKind::File,
+            url_or_cmd: "s39.yaml".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        db.upsert_node(&ProxyNode {
+            id: "n-s39-1".to_string(),
+            sub_id: "sub-s39".to_string(),
+            name: "JP-S39-01".to_string(),
+            protocol: "trojan".to_string(),
+            server: "203.0.113.88".to_string(),
+            port: 8443,
+            raw_config: json!({
+                "name": "JP-S39-01",
+                "type": "trojan",
+                "server": "203.0.113.88",
+                "port": 8443,
+                "password": "demo-s39-password"
+            }),
+            region_code: "JP".to_string(),
+            enabled: true,
+            ..ProxyNode::default()
+        })
+        .unwrap();
+        db.upsert_preaccel_relay(&PreAccelRelay {
+            id: "r-1".to_string(),
+            name: "Relay-One".to_string(),
+            provider: "aliyun".to_string(),
+            region: "CN-SH".to_string(),
+            server: "198.51.100.11".to_string(),
+            port: 443,
+            protocol: "anytls".to_string(),
+            password: "demo-pw-1".to_string(),
+            priority: 1,
+            enabled: true,
+            ..PreAccelRelay::default()
+        })
+        .unwrap();
+        db.upsert_preaccel_relay(&PreAccelRelay {
+            id: "r-2".to_string(),
+            name: "Relay-Two".to_string(),
+            provider: "tencent".to_string(),
+            region: "CN-GZ".to_string(),
+            server: "198.51.100.12".to_string(),
+            port: 443,
+            protocol: "anytls".to_string(),
+            password: "demo-pw-2".to_string(),
+            priority: 2,
+            enabled: true,
+            ..PreAccelRelay::default()
+        })
+        .unwrap();
+    }
+
+    // Run `dispatch(PreaccelCommand::Select)` inside a Windows-default 1 MiB stack thread to
+    // prove boxed command futures stay well below the 1 MiB stack overflow ceiling.
+    let paths_for_thread = paths.clone();
+    std::thread::Builder::new()
+        .name("s39-1mib-stack-select".to_string())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build current-thread tokio runtime");
+            rt.block_on(async move {
+                Box::pin(dispatch(
+                    &paths_for_thread,
+                    true,
+                    Commands::Preaccel {
+                        action: PreaccelCommand::Select {
+                            relay_id: "r-2".to_string(),
+                        },
+                    },
+                ))
+                .await
+                .expect("preaccel select must succeed without 1 MiB stack overflow");
+            });
+        })
+        .expect("spawn 1 MiB stack thread")
+        .join()
+        .expect("1 MiB stack thread must not panic or overflow");
+
+    let updated_cfg = config::load_or_init(&paths).expect("reload config");
+    assert_eq!(updated_cfg.preaccel.active_relay_id.as_deref(), Some("r-2"));
+    assert_eq!(
+        updated_cfg.preaccel.dispatch_strategy,
+        PreAccelDispatchStrategy::Fallback
+    );
+    assert!(
+        updated_cfg.preaccel.auto_failover,
+        "preaccel select must enable auto_failover matching desktop ctrl.rs"
+    );
+
+    let db = open_storage(&paths).expect("reopen db");
+    let r2 = db.get_preaccel_relay("r-2").unwrap().unwrap();
+    assert_eq!(r2.priority, 1);
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn stage39_cli_affinity_reprobe_filters_before_cap_and_preserves_disabled_relays() {
+    let make_relay = |id: &str, ip: &str, priority: i32| PreAccelRelay {
+        id: id.to_string(),
+        name: id.to_string(),
+        server: ip.to_string(),
+        port: 443,
+        protocol: "anytls".to_string(),
+        password: "demo".to_string(),
+        priority,
+        enabled: true,
+        ..PreAccelRelay::default()
+    };
+
+    // 5 distinct physical hosts: first 4 were already tested for target host, 5th is new.
+    let enabled_relays = vec![
+        make_relay("r1", "198.51.100.1", 1),
+        make_relay("r2", "198.51.100.2", 2),
+        make_relay("r3", "198.51.100.3", 3),
+        make_relay("r4", "198.51.100.4", 4),
+        make_relay("r5", "198.51.100.5", 5),
+    ];
+    let target_hosts = vec!["entry.example.com".to_string()];
+    let mut affinities = HashMap::new();
+    affinities.insert(
+        "entry.example.com".to_string(),
+        HostRelayAffinity {
+            host_key: "entry.example.com".to_string(),
+            relay_ids: vec!["r-disabled-old".to_string(), "r-deleted-gone".to_string()],
+            tested_relay_hosts: vec![
+                "198.51.100.1".to_string(),
+                "198.51.100.2".to_string(),
+                "198.51.100.3".to_string(),
+                "198.51.100.4".to_string(),
+            ],
+            updated_at: "2026-12-06T00:00:00Z".to_string(),
+        },
+    );
+
+    let candidates = select_candidate_relays_for_affinity_reprobe(
+        &enabled_relays,
+        &target_hosts,
+        &affinities,
+        false,
+    );
+    let candidate_ids: Vec<&str> = candidates.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        candidate_ids,
+        vec!["r5"],
+        "5th physical host must not be starved by earlier 4 already-tested hosts"
+    );
+
+    // Persisting affinity preserves still-existing disabled relay IDs, drops deleted IDs,
+    // appends newly matched IDs, and unions tested_relay_hosts.
+    let all_existing_ids: HashSet<String> = [
+        "r1",
+        "r2",
+        "r3",
+        "r4",
+        "r5",
+        "r-disabled-old",
+    ]
+    .into_iter()
+    .map(ToString::to_string)
+    .collect();
+    let (merged_ids_match, merged_tested_match) = merge_host_relay_affinity_for_persist(
+        affinities.get("entry.example.com"),
+        &["r5".to_string()],
+        vec!["198.51.100.5".to_string()],
+        &all_existing_ids,
+    );
+    assert_eq!(merged_ids_match, vec!["r-disabled-old", "r5"]);
+    assert_eq!(merged_tested_match.len(), 5);
+    assert!(merged_tested_match.contains(&"198.51.100.5".to_string()));
+
+    // Even when no new relay passes, temporarily disabled existing affinity ID stays intact.
+    let (merged_ids_none, _) = merge_host_relay_affinity_for_persist(
+        affinities.get("entry.example.com"),
+        &[],
+        vec!["198.51.100.5".to_string()],
+        &all_existing_ids,
+    );
+    assert_eq!(merged_ids_none, vec!["r-disabled-old"]);
+}
+
+#[test]
+fn stage39_cli_probe_batch_pre_routes_affinity_and_run_matched_nodes() {
+    let relay_default = PreAccelRelay {
+        id: "r-default".to_string(),
+        name: "Default".to_string(),
+        server: "198.51.100.1".to_string(),
+        port: 443,
+        protocol: "anytls".to_string(),
+        password: "demo".to_string(),
+        priority: 1,
+        enabled: true,
+        supports_ipv6: false,
+        ..PreAccelRelay::default()
+    };
+    let relay_aff = PreAccelRelay {
+        id: "r-aff".to_string(),
+        name: "Affinity-Relay".to_string(),
+        server: "198.51.100.2".to_string(),
+        port: 443,
+        protocol: "anytls".to_string(),
+        password: "demo".to_string(),
+        priority: 2,
+        enabled: true,
+        supports_ipv6: false,
+        ..PreAccelRelay::default()
+    };
+    let relays = vec![relay_default, relay_aff.clone()];
+
+    let node_aff = ProxyNode {
+        id: "n-aff".to_string(),
+        sub_id: "sub-1".to_string(),
+        name: "Aff-Node".to_string(),
+        protocol: "trojan".to_string(),
+        server: "aff.example.com".to_string(),
+        port: 8443,
+        entry_direct_verified: true,
+        preaccel_eligible: true,
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let node_run_matched = ProxyNode {
+        id: "n-run".to_string(),
+        sub_id: "sub-1".to_string(),
+        name: "Run-Matched-Node".to_string(),
+        protocol: "trojan".to_string(),
+        server: "run.example.com".to_string(),
+        port: 8443,
+        entry_direct_verified: true,
+        preaccel_eligible: true,
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let node_v6_only = ProxyNode {
+        id: "n-v6".to_string(),
+        sub_id: "sub-1".to_string(),
+        name: "Pure-IPv6".to_string(),
+        protocol: "vless".to_string(),
+        server: "2001:db8::1".to_string(),
+        port: 8443,
+        preaccel_eligible: true,
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let node_plain = ProxyNode {
+        id: "n-plain".to_string(),
+        sub_id: "sub-1".to_string(),
+        name: "Plain-Node".to_string(),
+        protocol: "trojan".to_string(),
+        server: "plain.example.com".to_string(),
+        port: 8443,
+        preaccel_eligible: true,
+        enabled: true,
+        ..ProxyNode::default()
+    };
+
+    let mut host_affinities = HashMap::new();
+    host_affinities.insert(
+        "aff.example.com".to_string(),
+        HostRelayAffinity {
+            host_key: "aff.example.com".to_string(),
+            relay_ids: vec!["r-aff".to_string()],
+            tested_relay_hosts: vec!["198.51.100.1".to_string(), "198.51.100.2".to_string()],
+            updated_at: "2026-12-06T00:00:00Z".to_string(),
+        },
+    );
+    host_affinities.insert(
+        "2001:db8::1".to_string(),
+        HostRelayAffinity {
+            host_key: "2001:db8::1".to_string(),
+            relay_ids: vec!["r-aff".to_string()],
+            tested_relay_hosts: vec![],
+            updated_at: "2026-12-06T00:00:00Z".to_string(),
+        },
+    );
+
+    let mut run_matched = HashMap::new();
+    run_matched.insert("run.example.com".to_string(), relay_aff);
+
+    let (default_batch, affinity_buckets) = partition_probe_batch_by_affinity(
+        &[node_aff, node_run_matched, node_v6_only, node_plain],
+        true,
+        &relays,
+        &host_affinities,
+        &run_matched,
+    );
+
+    let default_ids: Vec<&str> = default_batch.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(default_ids, vec!["n-v6", "n-plain"]);
+
+    assert_eq!(affinity_buckets.len(), 1);
+    assert_eq!(affinity_buckets[0].0.id, "r-aff");
+    let aff_nodes = &affinity_buckets[0].1;
+    let aff_ids: Vec<&str> = aff_nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(aff_ids, vec!["n-aff", "n-run"]);
+    for n in aff_nodes {
+        assert!(!n.entry_direct_verified);
+        assert_eq!(n.preaccel_override, Some(true));
+    }
 }

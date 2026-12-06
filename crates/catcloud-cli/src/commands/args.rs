@@ -665,6 +665,17 @@ pub enum PreaccelCommand {
         #[arg(long)]
         node_id: Option<String>,
     },
+    /// Promote an enabled domestic :443 relay to primary (#1 priority), update active_relay_id, and trigger smooth L2 hot-reload
+    Select {
+        /// Target domestic relay ID to promote as primary
+        relay_id: String,
+    },
+    /// Re-probe direct-fallback node hosts against alternate healthy domestic relays and persist verified per-host affinity
+    ProbeAffinity {
+        /// Re-probe all direct-fallback hosts without active enabled affinity (ignoring tested_relay_hosts cache)
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
     /// Inspect standalone global domestic :443 pre-acceleration config and WinDivert readiness
     GlobalStatus,
 }

@@ -9,7 +9,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { type MouseEvent as ReactMouseEvent, memo } from "react";
-import type { NodeHealthHint, ProbeSnapshot, ProxyNode } from "../../api/tauri";
+import type { NodeHealthHint, PreAccelRelay, ProbeSnapshot, ProxyNode } from "../../api/tauri";
 import { GroupMembershipPopover } from "../../components/GroupMembershipPopover";
 import { formatI18nTemplate, type useUiDict } from "../../i18n";
 import {
@@ -26,6 +26,8 @@ import {
 } from "../../utils/latencyDisplay";
 import { formatGroupDisplayName, getLatencyColor } from "../../utils/releaseUrl";
 import { resolveNodePreAccelDisposition } from "../../utils/preaccelStatus";
+import { hasRealProbeData } from "../../utils/probeSnapshotMerge";
+import { getNodeInstabilityBadgeInfo } from "../../utils/quickNodeSort";
 
 export interface ProbeTimestampIdSets {
   latencyIds: ReadonlySet<string>;
@@ -51,7 +53,10 @@ function resolveProbeTimestamps(
   speedAt: string | null;
   fallbackAt: string | null;
 } {
-  if (!snap) return { latencyAt: null, speedAt: null, fallbackAt: null };
+  if (!snap || !hasRealProbeData(snap)) {
+    return { latencyAt: null, speedAt: null, fallbackAt: null };
+  }
+  const trimmedTestedAt = snap.tested_at?.trim() || null;
   const map = snap.per_probe_tested_at;
   const pickNewestIso = (candidates: Array<string | undefined | null>): string | null => {
     let bestIso: string | null = null;
@@ -89,13 +94,13 @@ function resolveProbeTimestamps(
       latencyAt,
       speedAt,
       fallbackAt:
-        !latencyAt && !speedAt && !hasOnlyNonLatencyProbes ? (snap.tested_at ?? null) : null,
+        !latencyAt && !speedAt && !hasOnlyNonLatencyProbes ? trimmedTestedAt : null,
     };
   }
   return {
     latencyAt: null,
     speedAt: null,
-    fallbackAt: snap.tested_at ?? null,
+    fallbackAt: trimmedTestedAt,
   };
 }
 
@@ -167,6 +172,7 @@ export interface SpeedTestRowProps {
   preaccelEnabled?: boolean;
   skip443Native?: boolean;
   hasEnabledRelay?: boolean;
+  enabledRelays?: readonly PreAccelRelay[];
   isTogglingPreAccel?: boolean;
   probeTimestampIdSets: ProbeTimestampIdSets;
   dict: ReturnType<typeof useUiDict>;
@@ -195,13 +201,31 @@ function areHealthHintsEqual(
   );
 }
 
+function areStringArraysEqual(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return (a?.length ?? 0) === (b?.length ?? 0);
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 function areSpeedTestRowPropsEqual(
   prev: SpeedTestRowProps,
   next: SpeedTestRowProps
 ): boolean {
   return (
     prev.node === next.node &&
+    areStringArraysEqual(prev.node.affinity_relay_ids, next.node.affinity_relay_ids) &&
     prev.snap === next.snap &&
+    prev.snap?.recent_instability_count === next.snap?.recent_instability_count &&
+    prev.snap?.recent_storm_count === next.snap?.recent_storm_count &&
+    prev.snap?.recent_6h_storm_count === next.snap?.recent_6h_storm_count &&
+    prev.snap?.last_instability_at === next.snap?.last_instability_at &&
     areHealthHintsEqual(prev.healthHint, next.healthHint) &&
     prev.sourceName === next.sourceName &&
     prev.regionCode === next.regionCode &&
@@ -217,6 +241,7 @@ function areSpeedTestRowPropsEqual(
     prev.preaccelEnabled === next.preaccelEnabled &&
     prev.skip443Native === next.skip443Native &&
     prev.hasEnabledRelay === next.hasEnabledRelay &&
+    prev.enabledRelays === next.enabledRelays &&
     prev.isTogglingPreAccel === next.isTogglingPreAccel &&
     prev.probeTimestampIdSets === next.probeTimestampIdSets &&
     prev.dict === next.dict &&
@@ -248,6 +273,7 @@ function SpeedTestRowInner({
   preaccelEnabled = false,
   skip443Native = true,
   hasEnabledRelay = false,
+  enabledRelays,
   isTogglingPreAccel = false,
   probeTimestampIdSets,
   dict,
@@ -290,8 +316,21 @@ function SpeedTestRowInner({
   const isSingleActiveNode = isSingleMode && isActiveNode;
   const preaccelDisp =
     preaccelEnabled && hasEnabledRelay
-      ? resolveNodePreAccelDisposition(node, true, skip443Native, true)
+      ? resolveNodePreAccelDisposition(node, true, skip443Native, true, enabledRelays)
       : null;
+  const instabilityBadge = getNodeInstabilityBadgeInfo(snap);
+  const instabilityTooltip = instabilityBadge
+    ? formatI18nTemplate(dict.home.instabilityTooltip, {
+        instab: instabilityBadge.instabilityCount,
+        storm: instabilityBadge.stormCount,
+        storm6h: instabilityBadge.storm6hCount,
+        lastAt: instabilityBadge.lastInstabilityAt
+          ? formatI18nTemplate(dict.home.instabilityLastAtSuffix, {
+              time: new Date(instabilityBadge.lastInstabilityAt).toLocaleString(),
+            })
+          : "",
+      })
+    : "";
   const latTooltip = formatSpeedTestLatencyTooltip(
     resolvedLatency,
     dict,
@@ -386,7 +425,7 @@ function SpeedTestRowInner({
                   onTogglePreAccelOverride(node);
                 }}
                 title={preaccelDisp.detailText}
-                className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.2 text-[9.5px] font-medium transition-opacity hover:opacity-80 disabled:opacity-50 ${
+                className={`max-w-[96px] shrink-0 truncate whitespace-nowrap rounded-full px-1.5 py-0.2 text-[9.5px] font-medium transition-opacity hover:opacity-80 disabled:opacity-50 ${
                   preaccelDisp.kind === "active_relayed"
                     ? "bg-[var(--green-soft)] text-[var(--green)]"
                     : preaccelDisp.kind === "skipped_443_native" ||
@@ -402,7 +441,7 @@ function SpeedTestRowInner({
                 data-testid="speedtest-row-preaccel-tag"
                 data-preaccel-kind={preaccelDisp.kind}
                 title={preaccelDisp.detailText}
-                className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.2 text-[9.5px] font-medium ${
+                className={`max-w-[96px] shrink-0 truncate whitespace-nowrap rounded-full px-1.5 py-0.2 text-[9.5px] font-medium ${
                   preaccelDisp.kind === "active_relayed"
                     ? "bg-[var(--green-soft)] text-[var(--green)]"
                     : preaccelDisp.kind === "skipped_udp_only"
@@ -416,6 +455,20 @@ function SpeedTestRowInner({
                 {preaccelDisp.shortTag}
               </span>
             )
+          )}
+          {instabilityBadge && (
+            <span
+              data-testid="speedtest-row-instability-badge"
+              title={instabilityTooltip}
+              className="shrink-0 whitespace-nowrap rounded-full bg-[var(--amber-soft)] px-1.5 py-0.2 text-[9.5px] font-medium text-[var(--amber)]"
+            >
+              {formatI18nTemplate(
+                instabilityBadge.kind === "storm"
+                  ? dict.home.instabilityStormShortBadge
+                  : dict.home.instabilityShortBadge,
+                { count: instabilityBadge.count }
+              )}
+            </span>
           )}
           {(() => {
             const { latencyAt, speedAt, fallbackAt } =
@@ -491,7 +544,7 @@ function SpeedTestRowInner({
 
       {/* Latency */}
       <td className="w-[84px] px-1.5 py-2 cc-mono cc-tabular text-[11px]">
-        {resolvedLatency.state !== "untested" || snap || isCooldown ? (
+        {resolvedLatency.state !== "untested" || hasRealProbeData(snap) || isCooldown ? (
           <div>
             <span
               className="inline-flex items-center gap-1.5 whitespace-nowrap font-semibold"

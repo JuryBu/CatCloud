@@ -2,8 +2,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use catcloud_core::models::{
-    MultiGroup, MultiGroupMode, NodeSummary, ProbeSnapshot, ProxyNode, SwitchMode,
+    MultiGroup, MultiGroupMode, NodeSummary, PreAccelRelay, ProbeSnapshot, ProxyNode, SwitchMode,
+    node_instability_tier,
 };
+use catcloud_core::preaccel::resolve_effective_affinity_relays;
 use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
 use catcloud_core::strategy::health_pool::{
     NodeHealthPool, RuntimeDualHealth, WatchdogCandidateTrace, WatchdogCooldownNodeEntry,
@@ -367,23 +369,28 @@ pub(super) fn resolve_effective_watchdog_switch_close_policy(
 }
 
 /// Re-order full ranked failover candidates while strictly preserving all outer safety strata:
-/// 1. Health & hard-gate bucket (`0: healthy_ok < 1: gate_passed_ok < 2: gate_passed_other <
-///    3: gate_rejected_ok < 4: gate_rejected_other < 5: enabled_fallback`) — NEVER violated.
+/// 1. Outer health & hard-gate stratum (`0..=1: reachable gate-passed` < `2: gate_passed_other` <
+///    `3: gate_rejected_ok` < `4: gate_rejected_other` < `5: enabled_fallback`) — NEVER violated.
 /// 2. Google/AI purity tier (`Tier 0 > Tier 1 > Tier 2`) — NEVER violated.
 /// 3. Non-UDP-only transport priority (`false > true`) — NEVER violated.
-/// 4. When domestic 443 pre-acceleration is active (`preaccel_active == true`), prefer nodes that
-///    can use pre-acceleration or true domestic IEPL entry (`!entry_direct_verified`) ahead of
-///    forced bare-direct nodes (`entry_direct_verified == true` without explicit force-preaccel
-///    override), keeping bare-direct as fallback when all accelerated candidates fail.
-/// 5. On `TotalOutage` or `RepeatedSessionStorm`, diversify away from the failing node's
+/// 4. Persisted 24-hour runtime instability tier (`Tier 0 stable` > `Tier 1 recent 6h session
+///    storm or >= 2 confirmed instability events in 24h`) — NEVER violated.
+/// 5. Exact rank bucket within the stratum (`0: healthy_ok < 1: gate_passed_ok`).
+/// 6. When domestic 443 pre-acceleration is active (`preaccel_active == true`), prefer nodes that
+///    use global pre-acceleration, per-host effective affinity relays, or true domestic IEPL entry
+///    ahead of forced bare-direct nodes (`entry_direct_verified == true` without explicit
+///    force-preaccel override and without any effective enabled affinity relay), keeping bare-direct
+///    as fallback when all accelerated candidates fail.
+/// 7. On `TotalOutage` or `RepeatedSessionStorm`, diversify away from the failing node's
 ///    subscription and entry host first (`0: different sub & host < 1: same sub, different host <
 ///    2: same sub & same host`) to avoid colliding with a provider-wide outage cluster.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn prioritize_watchdog_failover_candidates(
+pub(super) fn prioritize_watchdog_failover_candidates_with_relays(
     ranked_bucketed_ids: Vec<(String, u8)>,
     active_node: &ProxyNode,
     nodes: &[ProxyNode],
     snaps: &HashMap<String, ProbeSnapshot>,
+    enabled_relays: &[PreAccelRelay],
     trigger: WatchdogFailoverTrigger,
     preaccel_active: bool,
     max_candidates: usize,
@@ -403,9 +410,20 @@ pub(super) fn prioritize_watchdog_failover_candidates(
     let mut ordered = ranked_bucketed_ids;
     ordered.sort_by_key(|(cid, rank_bucket)| {
         let cand = node_by_id.get(cid.as_str()).copied();
-        let purity_tier = commands::google_purity_tier(snaps.get(cid));
+        let snap = snaps.get(cid);
+        let gate_stratum = if *rank_bucket <= 1 { 0u8 } else { *rank_bucket };
+        let purity_tier = commands::google_purity_tier(snap);
         let udp_only = cand.is_some_and(ProxyNode::is_udp_only_transport);
+        let instability_tier = node_instability_tier(snap);
+        let has_effective_affinity = preaccel_active
+            && cand.is_some_and(|n| {
+                n.preaccel_override != Some(false)
+                    && n.preaccel_eligible
+                    && !n.is_udp_only_transport()
+                    && !resolve_effective_affinity_relays(n, enabled_relays, None).is_empty()
+            });
         let forced_bare_direct = preaccel_active
+            && !has_effective_affinity
             && cand.is_some_and(|n| n.entry_direct_verified && n.preaccel_override != Some(true));
         let provider_penalty: u8 = if !diversify_provider {
             0
@@ -424,15 +442,42 @@ pub(super) fn prioritize_watchdog_failover_candidates(
             1
         };
         (
-            *rank_bucket,
+            gate_stratum,
             purity_tier,
             udp_only,
+            instability_tier,
+            *rank_bucket,
             forced_bare_direct,
             provider_penalty,
         )
     });
     ordered.truncate(max_candidates);
     ordered.into_iter().map(|(id, _)| id).collect()
+}
+
+/// Backward-compatible wrapper delegating to [`prioritize_watchdog_failover_candidates_with_relays`]
+/// with an empty relay slice when no per-host affinity relays are active.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prioritize_watchdog_failover_candidates(
+    ranked_bucketed_ids: Vec<(String, u8)>,
+    active_node: &ProxyNode,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    trigger: WatchdogFailoverTrigger,
+    preaccel_active: bool,
+    max_candidates: usize,
+) -> Vec<String> {
+    prioritize_watchdog_failover_candidates_with_relays(
+        ranked_bucketed_ids,
+        active_node,
+        nodes,
+        snaps,
+        &[],
+        trigger,
+        preaccel_active,
+        max_candidates,
+    )
 }
 
 /// Build per-candidate decision traces across every enabled member in `group`, recording why each
@@ -854,4 +899,244 @@ pub(super) fn snapshot_node_in_cooldown(st: &AppState, node_id: &str, now: Insta
         .ok()
         .and_then(|pool| pool.get(node_id).map(|entry| entry.is_in_cooldown(now)))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_node(
+        id: &str,
+        sub: &str,
+        server: &str,
+        entry_direct_verified: bool,
+        affinity_relay_ids: &[&str],
+    ) -> ProxyNode {
+        ProxyNode {
+            id: id.to_string(),
+            sub_id: sub.to_string(),
+            name: id.to_string(),
+            protocol: "anytls".to_string(),
+            server: server.to_string(),
+            port: 443,
+            enabled: true,
+            preaccel_eligible: true,
+            entry_is_cn: if entry_direct_verified {
+                Some(true)
+            } else {
+                Some(false)
+            },
+            entry_direct_verified,
+            affinity_relay_ids: affinity_relay_ids.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn mk_relay(id: &str, name: &str, enabled: bool, supports_ipv6: bool) -> PreAccelRelay {
+        PreAccelRelay {
+            id: id.to_string(),
+            name: name.to_string(),
+            provider: "cmcc".to_string(),
+            region: "CN-JS".to_string(),
+            server: "198.51.100.88".to_string(),
+            port: 443,
+            protocol: "anytls".to_string(),
+            password: "relay-password".to_string(),
+            priority: 10,
+            enabled,
+            supports_ipv6,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn failover_prioritization_ranks_stable_tier0_ahead_of_instability_tier1_while_preserving_purity_first() {
+        let active = mk_node("active-1", "sub-a", "a.example.invalid", false, &[]);
+        let nodes = vec![
+            active.clone(),
+            // Cross-sub, bucket 0, but hit a session storm within the last 6h -> instability Tier 1.
+            mk_node("storm-6h", "sub-b", "b.example.invalid", false, &[]),
+            // Cross-sub, bucket 0, 2 total outages within 24h -> instability Tier 1.
+            mk_node("multi-outage", "sub-c", "c.example.invalid", false, &[]),
+            // Same-sub & bucket 1 (`gate_passed_ok`), but stable Tier 0 -> MUST beat instability Tier 1!
+            mk_node("stable-same-sub", "sub-a", "a2.example.invalid", false, &[]),
+            // Cross-sub, bucket 0, stable Tier 0, but intermittent Google dirty (purity Tier 1) -> MUST stay behind purity Tier 0!
+            mk_node("dirty-stable", "sub-d", "d.example.invalid", false, &[]),
+        ];
+
+        let mut snaps = HashMap::new();
+        snaps.insert(
+            "storm-6h".to_string(),
+            ProbeSnapshot {
+                node_id: "storm-6h".to_string(),
+                ok: true,
+                google_clean: Some(true),
+                recent_instability_count: 1,
+                recent_storm_count: 1,
+                recent_6h_storm_count: 1,
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "multi-outage".to_string(),
+            ProbeSnapshot {
+                node_id: "multi-outage".to_string(),
+                ok: true,
+                google_clean: Some(true),
+                recent_instability_count: 2,
+                recent_storm_count: 0,
+                recent_6h_storm_count: 0,
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "stable-same-sub".to_string(),
+            ProbeSnapshot {
+                node_id: "stable-same-sub".to_string(),
+                ok: true,
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "dirty-stable".to_string(),
+            ProbeSnapshot {
+                node_id: "dirty-stable".to_string(),
+                ok: true,
+                google_clean: Some(true),
+                recent_google_dirty_count: 1,
+                ..Default::default()
+            },
+        );
+
+        let ranked_bucketed = vec![
+            ("storm-6h".to_string(), 0u8),
+            ("multi-outage".to_string(), 0u8),
+            ("stable-same-sub".to_string(), 1u8),
+            ("dirty-stable".to_string(), 0u8),
+        ];
+        let trigger = WatchdogFailoverTrigger::RepeatedSessionStorm {
+            burst_count: 10,
+            strikes_in_window: 2,
+        };
+
+        let ordered = prioritize_watchdog_failover_candidates_with_relays(
+            ranked_bucketed,
+            &active,
+            &nodes,
+            &snaps,
+            &[],
+            trigger,
+            true,
+            6,
+        );
+        assert_eq!(
+            ordered,
+            vec![
+                "stable-same-sub", // purity 0 + instability 0 (beats instability Tier 1 even from bucket 1 / same sub)
+                "storm-6h",        // purity 0 + instability 1 (still ahead of Google dirty purity Tier 1)
+                "multi-outage",    // purity 0 + instability 1
+                "dirty-stable",    // purity 1 strictly behind all purity Tier 0 candidates
+            ]
+        );
+    }
+
+    #[test]
+    fn failover_prioritization_exempts_effective_affinity_revived_nodes_from_bare_direct_demotion() {
+        let active = mk_node("active-1", "sub-a", "a.example.invalid", false, &[]);
+        // TAG node previously marked `entry_direct_verified = true`, now revived by enabled affinity relay `r-cmcc`.
+        let tag_affinity = mk_node(
+            "tag-affinity",
+            "sub-tag",
+            "198.51.100.170",
+            true,
+            &["r-cmcc"],
+        );
+        // True bare-direct node with no enabled affinity relay.
+        let bare_direct = mk_node("bare-direct", "sub-bare", "198.51.100.99", true, &[]);
+        // Same-sub global preaccel node (same sub -> provider_penalty = 1 vs cross-sub = 0).
+        let same_sub_global = mk_node("same-sub-global", "sub-a", "a2.example.invalid", false, &[]);
+        // IPv6-only node pointing to an IPv4-only affinity relay -> affinity intersection is empty -> still bare direct.
+        let mut ipv6_aff_no_v6 = mk_node(
+            "ipv6-no-v6-relay",
+            "sub-v6",
+            "2001:db8::10",
+            true,
+            &["r-cmcc"],
+        );
+        ipv6_aff_no_v6.raw_config = serde_json::json!({ "ip-version": "ipv6" });
+
+        let nodes = vec![
+            active.clone(),
+            tag_affinity,
+            bare_direct,
+            same_sub_global,
+            ipv6_aff_no_v6,
+        ];
+        let mut snaps = HashMap::new();
+        for id in [
+            "tag-affinity",
+            "bare-direct",
+            "same-sub-global",
+            "ipv6-no-v6-relay",
+        ] {
+            snaps.insert(
+                id.to_string(),
+                ProbeSnapshot {
+                    node_id: id.to_string(),
+                    ok: true,
+                    google_clean: Some(true),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let ranked_bucketed = vec![
+            ("same-sub-global".to_string(), 0u8),
+            ("bare-direct".to_string(), 0u8),
+            ("tag-affinity".to_string(), 0u8),
+            ("ipv6-no-v6-relay".to_string(), 0u8),
+        ];
+        let trigger = WatchdogFailoverTrigger::TotalOutage { fail_count: 2 };
+
+        // 1. With `r-cmcc` enabled (IPv4-only): `tag-affinity` MUST NOT be demoted as bare-direct,
+        //    so its cross-subscription advantage beats `same-sub-global`; `ipv6-no-v6-relay` and
+        //    `bare-direct` lack an effective affinity relay and stay demoted behind accelerated nodes.
+        let enabled_relays = vec![mk_relay("r-cmcc", "CMCC-443", true, false)];
+        let ordered_enabled = prioritize_watchdog_failover_candidates_with_relays(
+            ranked_bucketed.clone(),
+            &active,
+            &nodes,
+            &snaps,
+            &enabled_relays,
+            trigger,
+            true,
+            6,
+        );
+        assert_eq!(
+            ordered_enabled,
+            vec![
+                "tag-affinity",
+                "same-sub-global",
+                "bare-direct",
+                "ipv6-no-v6-relay",
+            ]
+        );
+
+        // 2. When `r-cmcc` is disabled, `tag-affinity` safely converges back to bare-direct demotion
+        //    behind `same-sub-global`.
+        let disabled_relays = vec![mk_relay("r-cmcc", "CMCC-443", false, false)];
+        let ordered_disabled = prioritize_watchdog_failover_candidates_with_relays(
+            ranked_bucketed,
+            &active,
+            &nodes,
+            &snaps,
+            &disabled_relays,
+            trigger,
+            true,
+            6,
+        );
+        assert_eq!(ordered_disabled[0], "same-sub-global");
+        assert!(ordered_disabled[1..].contains(&"tag-affinity".to_string()));
+    }
 }

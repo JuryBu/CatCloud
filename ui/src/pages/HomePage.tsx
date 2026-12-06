@@ -99,6 +99,7 @@ import {
   type QuickNodeSortDir,
   type QuickNodeSortKey,
   defaultQuickNodeSortDir,
+  getNodeInstabilityBadgeInfo,
   sortQuickPickerNodes,
 } from "../utils/quickNodeSort";
 import {
@@ -612,7 +613,12 @@ export function HomePage() {
   );
   const dict = useUiDict(uiLang);
   const globalPreAccel = useAppSelector((s) => s.globalPreAccel);
-  const hasEnabledRelay = useAppSelector((s) => s.preAccelRelays.some((r) => r.enabled));
+  const preAccelRelays = useAppSelector((s) => s.preAccelRelays);
+  const enabledPreAccelRelays = useMemo(
+    () => preAccelRelays.filter((r) => r.enabled),
+    [preAccelRelays]
+  );
+  const hasEnabledRelay = enabledPreAccelRelays.length > 0;
   const groups = useAppSelector((s) => s.groups);
   const nodes = useAppSelector((s) => s.nodes);
   const probes = useAppSelector((s) => s.probes);
@@ -1201,13 +1207,15 @@ export function HomePage() {
         activeNodeRecord,
         preaccelSummary.enabled,
         config.preaccel.skip_443_native,
-        hasEnabledRelay
+        hasEnabledRelay,
+        enabledPreAccelRelays
       ),
     [
       activeNodeRecord,
       preaccelSummary.enabled,
       config.preaccel.skip_443_native,
       hasEnabledRelay,
+      enabledPreAccelRelays,
     ]
   );
   const useActiveNodePreAccelPill =
@@ -2405,8 +2413,8 @@ export function HomePage() {
             <div className="flex items-start justify-between gap-2.5">
               <div className="min-w-0 flex-1 space-y-2.5">
                 {/* Row 1: Clear Dual-Mode Badge + Status Pills + Mode Switch Link */}
-                <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-1">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     {isSingleMode ? (
                       <span
                         className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--green)]/45 bg-[var(--green-soft)] px-2 py-0.5 text-[11px] font-semibold"
@@ -2435,7 +2443,7 @@ export function HomePage() {
                       <button
                         type="button"
                         onClick={() => appActions.setNav("preaccel")}
-                        className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[11px] font-semibold transition-opacity hover:opacity-90 ${
+                        className={`inline-flex max-w-[180px] min-w-0 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[11px] font-semibold transition-opacity hover:opacity-90 ${
                           heroPreAccelTone === "green"
                             ? "border-[var(--green)]/50 bg-[var(--green-soft)]"
                             : heroPreAccelTone === "accent"
@@ -2456,7 +2464,7 @@ export function HomePage() {
                         ) : (
                           <Zap className="h-3 w-3 shrink-0" />
                         )}
-                        <span>{heroPreAccelBadgeText}</span>
+                        <span className="min-w-0 truncate">{heroPreAccelBadgeText}</span>
                       </button>
                     )}
 
@@ -2605,6 +2613,34 @@ export function HomePage() {
                               地区有偏差
                             </span>
                           )}
+                          {(() => {
+                            const activeInstab = getNodeInstabilityBadgeInfo(activeNodeProbe);
+                            if (!activeInstab) return null;
+                            const instabTip = formatI18nTemplate(dict.home.instabilityTooltip, {
+                              instab: activeInstab.instabilityCount,
+                              storm: activeInstab.stormCount,
+                              storm6h: activeInstab.storm6hCount,
+                              lastAt: activeInstab.lastInstabilityAt
+                                ? formatI18nTemplate(dict.home.instabilityLastAtSuffix, {
+                                    time: new Date(activeInstab.lastInstabilityAt).toLocaleString(),
+                                  })
+                                : "",
+                            });
+                            return (
+                              <span
+                                data-testid="home-active-instability-badge"
+                                title={instabTip}
+                                className="shrink-0 whitespace-nowrap rounded-full bg-[var(--amber-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--amber)]"
+                              >
+                                {formatI18nTemplate(
+                                  activeInstab.kind === "storm"
+                                    ? dict.home.instabilityStormShortBadge
+                                    : dict.home.instabilityShortBadge,
+                                  { count: activeInstab.count }
+                                )}
+                              </span>
+                            );
+                          })()}
                           {activeAiBadges.display.map((ai) => {
                             const isLegacy = ai.windsurfState === "legacy_retest";
                             const toneCls = isLegacy
@@ -3201,12 +3237,15 @@ export function HomePage() {
                                       node,
                                       true,
                                       config.preaccel.skip_443_native,
-                                      true
+                                      true,
+                                      enabledPreAccelRelays
                                     )
                                   : null;
+                              const nodeInstability = getNodeInstabilityBadgeInfo(snap);
                               const hasSecondRow =
                                 hasRegionTag ||
                                 Boolean(nodePreAccelDisp?.shortTag) ||
+                                Boolean(nodeInstability) ||
                                 googleState === "clean" ||
                                 googleState === "flaky" ||
                                 googleState === "cn" ||
@@ -3279,7 +3318,7 @@ export function HomePage() {
                                           data-testid="home-dropdown-preaccel-tag"
                                           data-preaccel-kind={nodePreAccelDisp.kind}
                                           title={nodePreAccelDisp.detailText}
-                                          className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.5 font-medium ${
+                                          className={`max-w-[96px] shrink-0 truncate whitespace-nowrap rounded-full px-1.5 py-0.5 font-medium ${
                                             nodePreAccelDisp.kind === "active_relayed"
                                               ? "bg-[var(--green-soft)] text-[var(--green)]"
                                               : nodePreAccelDisp.kind === "skipped_udp_only"
@@ -3292,6 +3331,34 @@ export function HomePage() {
                                           }`}
                                         >
                                           {nodePreAccelDisp.shortTag}
+                                        </span>
+                                      )}
+                                      {nodeInstability && (
+                                        <span
+                                          data-testid="home-dropdown-instability-badge"
+                                          title={formatI18nTemplate(dict.home.instabilityTooltip, {
+                                            instab: nodeInstability.instabilityCount,
+                                            storm: nodeInstability.stormCount,
+                                            storm6h: nodeInstability.storm6hCount,
+                                            lastAt: nodeInstability.lastInstabilityAt
+                                              ? formatI18nTemplate(
+                                                  dict.home.instabilityLastAtSuffix,
+                                                  {
+                                                    time: new Date(
+                                                      nodeInstability.lastInstabilityAt
+                                                    ).toLocaleString(),
+                                                  }
+                                                )
+                                              : "",
+                                          })}
+                                          className="shrink-0 whitespace-nowrap rounded-full bg-[var(--amber-soft)] px-1.5 py-0.5 font-medium text-[var(--amber)]"
+                                        >
+                                          {formatI18nTemplate(
+                                            nodeInstability.kind === "storm"
+                                              ? dict.home.instabilityStormShortBadge
+                                              : dict.home.instabilityShortBadge,
+                                            { count: nodeInstability.count }
+                                          )}
                                         </span>
                                       )}
                                       {googleState === "clean" && (

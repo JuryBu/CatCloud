@@ -35,21 +35,33 @@ pub(crate) use redact_helpers::redact_subscription_for_readonly;
 
 pub async fn dispatch(paths: &AppPaths, as_json: bool, cmd: Commands) -> Result<()> {
     match cmd {
-        Commands::Status => status_docs_update::handle_status(paths, as_json).await,
-        Commands::Reload(args) => config_reload::execute_config_reload(paths, as_json, args).await,
-        Commands::Node { action } => node_sub::handle_node(paths, as_json, action).await,
-        Commands::Sub { action } => node_sub::handle_sub(paths, as_json, action).await,
-        Commands::Probe { action } => probe_group::handle_probe(paths, as_json, action).await,
-        Commands::Group { action } => probe_group::handle_group(paths, as_json, action),
-        Commands::Preaccel { action } => preaccel::handle_preaccel(paths, as_json, action).await,
-        Commands::Net { action } => net_logs::handle_net(paths, as_json, action).await,
-        Commands::Logs { action } => net_logs::handle_logs(paths, as_json, action),
-        Commands::Config { action } => config_reload::handle_config(paths, as_json, action).await,
-        Commands::Docs { action } => status_docs_update::handle_docs(as_json, action),
-        Commands::Share { action } => share_sync::handle_share(paths, as_json, action).await,
-        Commands::Update { action } => {
-            status_docs_update::handle_update(paths, as_json, action).await
+        Commands::Status => Box::pin(status_docs_update::handle_status(paths, as_json)).await,
+        Commands::Reload(args) => {
+            Box::pin(config_reload::execute_config_reload(paths, as_json, args)).await
         }
-        Commands::Service { action } => service::handle_service(paths, as_json, action).await,
+        Commands::Node { action } => Box::pin(node_sub::handle_node(paths, as_json, action)).await,
+        Commands::Sub { action } => Box::pin(node_sub::handle_sub(paths, as_json, action)).await,
+        Commands::Probe { action } => {
+            Box::pin(probe_group::handle_probe(paths, as_json, action)).await
+        }
+        Commands::Group { action } => probe_group::handle_group(paths, as_json, action),
+        Commands::Preaccel { action } => {
+            Box::pin(preaccel::handle_preaccel(paths, as_json, action)).await
+        }
+        Commands::Net { action } => Box::pin(net_logs::handle_net(paths, as_json, action)).await,
+        Commands::Logs { action } => net_logs::handle_logs(paths, as_json, action),
+        Commands::Config { action } => {
+            Box::pin(config_reload::handle_config(paths, as_json, action)).await
+        }
+        Commands::Docs { action } => status_docs_update::handle_docs(as_json, action),
+        Commands::Share { action } => {
+            Box::pin(share_sync::handle_share(paths, as_json, action)).await
+        }
+        Commands::Update { action } => {
+            Box::pin(status_docs_update::handle_update(paths, as_json, action)).await
+        }
+        Commands::Service { action } => {
+            Box::pin(service::handle_service(paths, as_json, action)).await
+        }
     }
 }

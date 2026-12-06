@@ -54,7 +54,7 @@ use super::status_docs_update::{
 pub(super) async fn handle_config(paths: &AppPaths, as_json: bool, action: ConfigCommand) -> Result<()> {
     match action {
         ConfigCommand::Validate => {
-            let (ok, out, human) = build_config_validate_payload(paths).await?;
+            let (ok, out, human) = Box::pin(build_config_validate_payload(paths)).await?;
             emit_output(as_json, &out, &human)?;
             if !ok {
                 if as_json {
@@ -124,13 +124,13 @@ pub(super) async fn handle_config(paths: &AppPaths, as_json: bool, action: Confi
         }
 
         ConfigCommand::Reload(args) => {
-            execute_config_reload(paths, as_json, args).await
+            Box::pin(execute_config_reload(paths, as_json, args)).await
         }
 
         ConfigCommand::Compile {
             output,
             reveal_secrets,
-        } => execute_config_compile(paths, as_json, output, reveal_secrets).await,
+        } => Box::pin(execute_config_compile(paths, as_json, output, reveal_secrets)).await,
 
         ConfigCommand::ExportGateway {
             profile,
@@ -140,7 +140,7 @@ pub(super) async fn handle_config(paths: &AppPaths, as_json: bool, action: Confi
             output,
             reveal_secrets,
         } => {
-            execute_config_export_gateway(
+            Box::pin(execute_config_export_gateway(
                 paths,
                 as_json,
                 &profile,
@@ -149,7 +149,7 @@ pub(super) async fn handle_config(paths: &AppPaths, as_json: bool, action: Confi
                 dns_port,
                 output,
                 reveal_secrets,
-            )
+            ))
             .await
         }
 
@@ -167,7 +167,7 @@ pub(super) async fn handle_config(paths: &AppPaths, as_json: bool, action: Confi
         }
 
         ConfigCommand::Diag { reveal_secrets } => {
-            let out = build_diag_payload(paths, reveal_secrets).await?;
+            let out = Box::pin(build_diag_payload(paths, reveal_secrets)).await?;
             emit_output(as_json, &out, &serde_json::to_string_pretty(&out)?)
         }
 
@@ -1948,17 +1948,16 @@ pub(super) async fn run_config_reload_inner_with_options(
         disk_im_cidrs
     };
 
-    let outcome = coordinator
-        .apply_disk_reload(DiskReloadOptions {
-            force: true,
-            verify_with_binary,
-            allow_l3_restart: effective_allow_l3_restart,
-            allow_tun,
-            detach_on_drop,
-            extra_tun_route_exclude_cidrs: reload_im_cidrs,
-            ..DiskReloadOptions::default()
-        })
-        .await;
+    let outcome = Box::pin(coordinator.apply_disk_reload(DiskReloadOptions {
+        force: true,
+        verify_with_binary,
+        allow_l3_restart: effective_allow_l3_restart,
+        allow_tun,
+        detach_on_drop,
+        extra_tun_route_exclude_cidrs: reload_im_cidrs,
+        ..DiskReloadOptions::default()
+    }))
+    .await;
     if outcome.applied
         && outcome.level == ReloadLevel::L2HotReload
         && !prev_force_close_selections.is_empty()
@@ -2174,13 +2173,13 @@ pub(super) async fn run_config_reload_with_desktop_handoff(
         }
     }
 
-    let (ok, mut out, human) = run_config_reload_inner_with_options(
+    let (ok, mut out, human) = Box::pin(run_config_reload_inner_with_options(
         paths,
         args.dry_run,
         caps_override,
         verify_with_binary,
         args.allow_restart,
-    )
+    ))
     .await?;
     if let Some(obj) = out.as_object_mut() {
         obj.insert("live_reload_signaled".to_string(), json!(false));
@@ -2196,7 +2195,8 @@ pub(super) async fn run_config_reload_with_desktop_handoff(
 pub(super) async fn execute_config_reload(paths: &AppPaths, as_json: bool, args: ReloadArgs) -> Result<()> {
     let wait_timeout = desktop_reload_wait_timeout(args.allow_restart);
     let (ok, out, human) =
-        run_config_reload_with_desktop_handoff(paths, &args, wait_timeout, None, true).await?;
+        Box::pin(run_config_reload_with_desktop_handoff(paths, &args, wait_timeout, None, true))
+            .await?;
     if !ok {
         if as_json {
             emit_output(true, &out, "")?;

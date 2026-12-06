@@ -103,9 +103,13 @@ impl Storage {
             WHERE id = ?1
             ",
         )?;
-        stmt.query_row(params![id], row_to_node)
-            .optional()
-            .map_err(Into::into)
+        let mut node_opt = stmt.query_row(params![id], row_to_node).optional()?;
+        if let Some(ref mut node) = node_opt {
+            if let Some(aff) = self.get_host_relay_affinity(&node.server)? {
+                node.affinity_relay_ids = aff.relay_ids;
+            }
+        }
+        Ok(node_opt)
     }
 
     pub fn list_nodes(&self) -> CatResult<Vec<ProxyNode>> {
@@ -143,6 +147,17 @@ impl Storage {
         let mut summaries = Vec::new();
         for row in rows {
             summaries.push(row?);
+        }
+        if !summaries.is_empty() {
+            let affinities = self.list_host_relay_affinities()?;
+            if !affinities.is_empty() {
+                for summary in &mut summaries {
+                    let key = normalize_server_host_key(&summary.server);
+                    if let Some(aff) = affinities.get(&key) {
+                        summary.affinity_relay_ids = aff.relay_ids.clone();
+                    }
+                }
+            }
         }
         Ok(summaries)
     }
@@ -512,6 +527,18 @@ impl Storage {
                             .any(|(k, v)| *v && k.eq_ignore_ascii_case(&target))
                     })
                 });
+            }
+        }
+
+        if !nodes.is_empty() {
+            let affinities = self.list_host_relay_affinities()?;
+            if !affinities.is_empty() {
+                for node in &mut nodes {
+                    let key = normalize_server_host_key(&node.server);
+                    if let Some(aff) = affinities.get(&key) {
+                        node.affinity_relay_ids = aff.relay_ids.clone();
+                    }
+                }
             }
         }
 

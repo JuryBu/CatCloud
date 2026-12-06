@@ -26,7 +26,8 @@ use catcloud_core::models::{PreAccelRelay, ProxyMode, RouteTargetMode};
 use catcloud_core::platform::{
     PortListenerOwner, default_platform, get_process_start_time_unix, list_listening_port_owners,
 };
-use catcloud_core::preaccel::generator::build_preaccel_compile_plan;
+use catcloud_core::preaccel::generator::build_preaccel_compile_plan_with_affinity;
+use catcloud_core::preaccel::PREACCEL_AFFINITY_GROUP_PREFIX;
 use catcloud_core::preaccel::global_tunnel::{
     detect_host_security_products, locate_windivert_files, read_global_preaccel_runtime_meta,
 };
@@ -1617,7 +1618,23 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
         .count();
     let wd_files = locate_windivert_files(paths, cfg.preaccel.windivert_dir.as_deref());
     let security_products = detect_host_security_products();
-    let preaccel_plan = build_preaccel_compile_plan(&cfg.preaccel, &relays, &nodes);
+    let host_affinities = db.list_host_relay_affinities().unwrap_or_default();
+    let preaccel_plan =
+        build_preaccel_compile_plan_with_affinity(&cfg.preaccel, &relays, &nodes, &host_affinities);
+    let affinity_groups: Vec<String> = preaccel_plan
+        .as_ref()
+        .map(|p| {
+            p.affinity_group_names
+                .iter()
+                .filter(|name| name.starts_with(PREACCEL_AFFINITY_GROUP_PREFIX))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let affinity_node_count = preaccel_plan
+        .as_ref()
+        .map(|p| p.affinity_node_ids.len())
+        .unwrap_or(0);
     let transport_snap = collect_cli_preaccel_transport_snapshot(
         paths,
         &cfg,
@@ -1665,11 +1682,13 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
         "name": "Domestic Pre-Acceleration & WinDivert",
         "status": preaccel_status,
         "detail": format!(
-            "enabled={}, global={}, enabled_relays={}, expired={}, windivert_available={}",
+            "enabled={}, global={}, enabled_relays={}, expired={}, affinity_groups={}, affinity_nodes={}, windivert_available={}",
             cfg.preaccel.enabled,
             cfg.preaccel.global_bypass_enabled,
             enabled_relays.len(),
             expired_relays,
+            affinity_groups.len(),
+            affinity_node_count,
             wd_files.is_some()
         ),
         "data": {
@@ -1679,6 +1698,9 @@ pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value,
             "enabled_relay_count": enabled_relays.len(),
             "expired_relay_count": expired_relays,
             "expiring_soon_relay_count": expiring_soon_relays,
+            "affinity_group_count": affinity_groups.len(),
+            "affinity_node_count": affinity_node_count,
+            "affinity_groups": &affinity_groups,
             "windivert_available": wd_files.is_some(),
             "windivert_dll": wd_files.as_ref().map(|(dll, _)| redact_path_for_display(&dll.to_string_lossy())),
             "detected_security_products": security_products,

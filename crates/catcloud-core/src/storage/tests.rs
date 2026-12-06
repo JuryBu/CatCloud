@@ -55,6 +55,7 @@ fn sample_node(
         entry_direct_verified: false,
         preaccel_eligible: !is_443_native,
         preaccel_override: None,
+        affinity_relay_ids: Vec::new(),
         tags: tags.iter().map(|s| (*s).to_string()).collect(),
         enabled: true,
     }
@@ -1066,6 +1067,7 @@ fn sample_vless_node(
         entry_direct_verified: false,
         preaccel_eligible: true,
         preaccel_override: None,
+        affinity_relay_ids: Vec::new(),
         tags: vec!["ai".to_string()],
         enabled: true,
     }
@@ -3326,7 +3328,7 @@ fn repair_misclassified_uk_gb_capacity_nodes_preserves_true_uk_and_manual_tags()
 #[test]
 fn subscription_v9_traffic_only_expected_url_guard_and_settings_lock() {
     let storage = Storage::open_in_memory().unwrap();
-    assert_eq!(storage.schema_version().unwrap(), 9);
+    assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
 
     let sub = SubscriptionRecord {
         id: "sub-t1".into(),
@@ -3486,4 +3488,171 @@ fn subscription_v9_traffic_only_expected_url_guard_and_settings_lock() {
             .member_node_ids
             .is_empty()
     );
+}
+
+#[test]
+fn v9_to_v10_migration_backup_affinities_and_instability_remap_on_merge() {
+    use crate::models::{HostRelayAffinity, NodeInstabilityEventKind};
+
+    let dir = std::env::temp_dir().join(format!("catcloud-v10-test-{}", Uuid::new_v4()));
+    let db_path = dir.join("catcloud.sqlite");
+
+    // 1. Open and downgrade `user_version = 9` after dropping v10 tables to test real v9 -> v10 migration.
+    {
+        let storage = Storage::open(&db_path).expect("open initial");
+        storage
+            .conn
+            .execute_batch(
+                "
+                DROP TABLE IF EXISTS host_relay_affinity;
+                DROP TABLE IF EXISTS node_instability_events;
+                PRAGMA user_version = 9;
+                ",
+            )
+            .unwrap();
+    }
+
+    // 2. Reopen: must migrate cleanly to v10 and support both tables.
+    let mut storage = Storage::open(&db_path).expect("reopen migrate v9->v10");
+    assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+    let sub_a = SubscriptionRecord {
+        id: "sub-a".into(),
+        name: "Sub A".into(),
+        kind: SubscriptionKind::Url,
+        url_or_cmd: "https://a.example.invalid".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let sub_b = SubscriptionRecord {
+        id: "sub-b".into(),
+        name: "Sub B".into(),
+        kind: SubscriptionKind::Url,
+        url_or_cmd: "https://b.example.invalid".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    storage.upsert_subscription(&sub_a).unwrap();
+    storage.upsert_subscription(&sub_b).unwrap();
+
+    // Two duplicate physical nodes across sub_a and sub_b; instability event on source must migrate on merge.
+    let n_tgt = sample_vless_node("n-tgt", "sub-a", "TW-01", "203.0.113.55", 443, "uuid-1", "/ws");
+    let n_src = sample_vless_node("n-src", "sub-b", "TW-01", "203.0.113.55", 443, "uuid-1", "/ws");
+    storage.upsert_node(&n_tgt).unwrap();
+    storage.upsert_node(&n_src).unwrap();
+    storage
+        .record_node_instability_event(
+            "n-src",
+            NodeInstabilityEventKind::SessionStorm,
+            "merge storm preserve",
+        )
+        .unwrap();
+
+    let merge_res = storage
+        .merge_subscriptions("sub-b", "sub-a", None, true, false)
+        .expect("merge subs");
+    assert_eq!(merge_res.deduplicated_count, 1);
+    let migrated_snap = storage
+        .get_probe_snapshot("n-tgt", None)
+        .unwrap()
+        .expect("migrated instability snapshot on target");
+    assert_eq!(migrated_snap.recent_6h_storm_count, 1);
+
+    // 3. Backup restore with `apply_backup_entities_atomic_with_affinities` prunes unkept relay IDs.
+    let r1 = PreAccelRelay {
+        id: "r-keep".into(),
+        name: "Keep".into(),
+        provider: "demo".into(),
+        region: "CN".into(),
+        server: "203.0.113.10".into(),
+        port: 443,
+        protocol: "anytls".into(),
+        password: "pwd".into(),
+        sni: None,
+        skip_cert_verify: true,
+        priority: 1,
+        expires_at: None,
+        enabled: true,
+        last_probe_ms: None,
+        last_mbps: None,
+        last_up_mbps: None,
+        last_down_mbps: None,
+        last_direct_up_mbps: None,
+        last_direct_down_mbps: None,
+        last_speed_ref_node: None,
+        supports_ipv6: false,
+    };
+    let aff = HostRelayAffinity {
+        host_key: "198.51.100.170".into(),
+        relay_ids: vec!["r-keep".into(), "r-gone".into()],
+        tested_relay_hosts: vec!["203.0.113.10".into()],
+        updated_at: "2026-12-07T00:00:00Z".into(),
+    };
+    storage
+        .apply_backup_entities_atomic_with_affinities(
+            &[],
+            &[r1],
+            &[],
+            Some(&[aff]),
+            true,
+        )
+        .expect("apply backup with affinities");
+    let loaded = storage
+        .get_host_relay_affinity("198.51.100.170")
+        .unwrap()
+        .expect("affinity restored");
+    assert_eq!(loaded.relay_ids, vec!["r-keep".to_string()]);
+    assert_eq!(loaded.tested_relay_hosts, vec!["203.0.113.10".to_string()]);
+
+    // 4. Unprobed node with synthetic instability snapshot MUST NOT masquerade as probed/ok
+    //    and MUST rank behind a clean unprobed node in `pick_smart_default_node_id` & `evaluator`.
+    let n_clean_unprobed =
+        sample_vless_node("n-clean-u", "sub-a", "TW-02-Clean", "203.0.113.56", 443, "uuid-2", "/ws");
+    storage.upsert_node(&n_clean_unprobed).unwrap();
+    let snaps = storage
+        .get_probe_snapshots_batch(&["n-tgt".into(), "n-clean-u".into()], None)
+        .unwrap();
+    let storm_synth = snaps.get("n-tgt").expect("synthetic snapshot");
+    assert!(!storm_synth.ok, "synthetic snapshot must have ok=false");
+    assert!(storm_synth.tested_at.is_empty(), "synthetic snapshot must not fake tested_at");
+    assert!(!storm_synth.has_real_probe_data());
+    let picked = crate::models::pick_smart_default_node_id(
+        &[n_tgt.clone(), n_clean_unprobed.clone()],
+        Some(&snaps),
+    );
+    assert_eq!(
+        picked.as_deref(),
+        Some("n-clean-u"),
+        "clean unprobed node must beat unprobed storm node"
+    );
+
+    // 5. Same-subscription ReplaceLatest remap (duplicate fingerprint -> surviving ID) preserves instability.
+    let n_dup_old =
+        sample_vless_node("n-dup-old", "sub-a", "TW-01-Dup", "203.0.113.55", 443, "uuid-1", "/ws");
+    storage.upsert_node(&n_dup_old).unwrap();
+    storage
+        .record_node_instability_event(
+            "n-dup-old",
+            NodeInstabilityEventKind::TotalOutage,
+            "replace_latest remap preserve",
+        )
+        .unwrap();
+    let refresh_res = storage
+        .update_subscription_nodes_with_mode(
+            "sub-a",
+            &[n_tgt.clone(), n_clean_unprobed.clone()],
+            SubscriptionUpdateMode::ReplaceLatest,
+        )
+        .expect("replace latest refresh");
+    assert_eq!(
+        refresh_res.id_remap.get("n-dup-old").map(String::as_str),
+        Some("n-tgt")
+    );
+    let after_refresh_snap = storage
+        .get_probe_snapshot("n-tgt", None)
+        .unwrap()
+        .expect("preserved instability after ReplaceLatest");
+    assert!(after_refresh_snap.recent_instability_count >= 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

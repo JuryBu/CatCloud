@@ -4,6 +4,7 @@ import {
   hasValidUpMbps,
   resolveNodeDisplayLatency,
 } from "./latencyDisplay.ts";
+import { hasRealProbeData } from "./probeSnapshotMerge.ts";
 
 export type QuickNodeSortKey = "recommended" | "latency" | "down" | "up" | "name";
 export type QuickNodeSortDir = "asc" | "desc";
@@ -34,11 +35,64 @@ export function defaultQuickNodeSortDir(key: QuickNodeSortKey): QuickNodeSortDir
 }
 
 function googleCleanTier(snap: ProbeSnapshot | undefined): number {
-  if (!snap) return 1;
+  if (!snap || !hasRealProbeData(snap)) return 1;
   if (snap.google_clean === false) return 0;
   if ((snap.recent_google_dirty_count ?? 0) > 0) return 1;
   if (snap.google_clean === true) return 3;
   return 2;
+}
+
+function instabilityObservationTier(snap: ProbeSnapshot | undefined): number {
+  if (!snap) return 0;
+  if ((snap.recent_6h_storm_count ?? 0) > 0 || (snap.recent_instability_count ?? 0) >= 2) {
+    return 1;
+  }
+  return 0;
+}
+
+export interface NodeInstabilityBadgeInfo {
+  kind: "storm" | "instability";
+  count: number;
+  instabilityCount: number;
+  stormCount: number;
+  storm6hCount: number;
+  lastInstabilityAt: string | null;
+}
+
+/**
+ * Extract compact amber instability/storm badge data from a `ProbeSnapshot`.
+ * Returns `null` when the node has no recorded 24h instability or storm events.
+ */
+export function getNodeInstabilityBadgeInfo(
+  snap: ProbeSnapshot | undefined
+): NodeInstabilityBadgeInfo | null {
+  if (!snap) return null;
+  const instabilityCount = Math.max(0, Math.floor(snap.recent_instability_count ?? 0));
+  const stormCount = Math.max(0, Math.floor(snap.recent_storm_count ?? 0));
+  const storm6hCount = Math.max(0, Math.floor(snap.recent_6h_storm_count ?? 0));
+  if (instabilityCount === 0 && stormCount === 0 && storm6hCount === 0) {
+    return null;
+  }
+  const effectiveStorm = Math.max(stormCount, storm6hCount);
+  const lastInstabilityAt = snap.last_instability_at?.trim() || null;
+  if (effectiveStorm > 0) {
+    return {
+      kind: "storm",
+      count: effectiveStorm,
+      instabilityCount: Math.max(instabilityCount, effectiveStorm),
+      stormCount: effectiveStorm,
+      storm6hCount,
+      lastInstabilityAt,
+    };
+  }
+  return {
+    kind: "instability",
+    count: instabilityCount,
+    instabilityCount,
+    stormCount: 0,
+    storm6hCount: 0,
+    lastInstabilityAt,
+  };
 }
 
 function aiUnlockCount(snap: ProbeSnapshot | undefined): number {
@@ -94,6 +148,7 @@ export function sortQuickPickerNodes({
       down: number | null;
       up: number | null;
       googleTier: number;
+      instabilityTier: number;
       aiCount: number;
     }
   >();
@@ -109,6 +164,7 @@ export function sortQuickPickerNodes({
       down: hasValidDownMbps(snap) ? snap!.down_mbps! : null,
       up: hasValidUpMbps(snap) ? snap!.up_mbps! : null,
       googleTier: googleCleanTier(snap),
+      instabilityTier: instabilityObservationTier(snap),
       aiCount: aiUnlockCount(snap),
     });
   }
@@ -122,6 +178,9 @@ export function sortQuickPickerNodes({
     if (ma.ok !== mb.ok) return ma.ok ? -1 : 1;
     if (ma.failed !== mb.failed) return ma.failed ? 1 : -1;
     if (ma.googleTier !== mb.googleTier) return mb.googleTier - ma.googleTier;
+    if (ma.instabilityTier !== mb.instabilityTier) {
+      return ma.instabilityTier - mb.instabilityTier;
+    }
     if (ma.aiCount !== mb.aiCount) return mb.aiCount - ma.aiCount;
     if (ma.latency !== null && mb.latency !== null && ma.latency !== mb.latency) {
       return ma.latency - mb.latency;

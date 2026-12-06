@@ -1,5 +1,5 @@
 use crate::error::{CatError, CatResult};
-use crate::models::{MultiGroup, PreAccelRelay, ProbeDefinition};
+use crate::models::{HostRelayAffinity, MultiGroup, PreAccelRelay, ProbeDefinition};
 use rusqlite::{Connection, Transaction};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -17,12 +17,12 @@ mod tests;
 
 pub use preaccel_rules::{
     RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS, RELAY_FAILED_SPEED_SENTINEL_MBPS,
-    is_relay_failed_speed_sentinel,
+    is_relay_failed_speed_sentinel, normalize_affinity_host_key,
 };
 pub use probes::is_confirmed_google_dirty_record;
 
 /// Current SQLite schema version tracked via `PRAGMA user_version`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 9;
+pub const CURRENT_SCHEMA_VERSION: u32 = 10;
 
 /// Strategy used by `Storage::update_subscription_nodes_with_mode` when updating an existing
 /// subscription group with newly fetched, captured, or imported nodes.
@@ -94,12 +94,14 @@ pub struct MergeSubscriptionsResult {
 }
 
 /// Consistent snapshot of backup-managed SQLite entities (`multi_groups`, `preaccel_relays`,
-/// `probe_definitions`) used for atomic backup restore and deterministic rollback.
+/// `probe_definitions`, and `host_relay_affinity`) used for atomic backup restore and rollback.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct BackupDbSnapshot {
     pub groups: Vec<MultiGroup>,
     pub relays: Vec<PreAccelRelay>,
     pub probes: Vec<ProbeDefinition>,
+    #[serde(default)]
+    pub host_affinities: Vec<HostRelayAffinity>,
 }
 
 /// SQLite persistence layer backed by bundled `rusqlite` in WAL mode.

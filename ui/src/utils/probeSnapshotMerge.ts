@@ -15,6 +15,29 @@ const UNLOCK_PROBE_SITE_MAP: Record<string, string> = {
   builtin_unlock_gemini: "gemini",
 };
 
+/**
+ * Return `true` when `snap` carries at least one real probe measurement
+ * (mirroring Rust `ProbeSnapshot::has_real_probe_data`), distinguishing real
+ * probed snapshots from pure runtime-instability synthetic snapshots (`ok: false`,
+ * `tested_at: ""`, empty probe maps).
+ */
+export function hasRealProbeData(snap?: ProbeSnapshot | null): boolean {
+  return Boolean(
+    snap &&
+      (snap.tested_at?.trim() ||
+        snap.ok ||
+        snap.latency_ms != null ||
+        snap.up_mbps != null ||
+        snap.down_mbps != null ||
+        snap.google_clean != null ||
+        snap.keepalive_60s_ok != null ||
+        snap.ip_clean != null ||
+        snap.ip_risk_level?.trim() ||
+        Object.keys(snap.per_probe_ok || {}).length > 0 ||
+        Object.keys(snap.unlocked_sites || {}).length > 0)
+  );
+}
+
 function isValidPositive(val: number | null | undefined): val is number {
   return typeof val === "number" && Number.isFinite(val) && val > 0;
 }
@@ -34,6 +57,79 @@ function pickNewerIso(prevTs: string, incomingTs: string): string {
   if (!p) return inc;
   if (!inc) return p;
   return compareIsoTimestamps(inc, p) >= 0 ? inc : p;
+}
+
+function normalizeNonNegativeInt(val: number | null | undefined): number | undefined {
+  if (typeof val === "number" && Number.isFinite(val)) {
+    return Math.max(0, Math.floor(val));
+  }
+  return undefined;
+}
+
+function pickNewerOptionalIso(
+  prevTs: string | null | undefined,
+  incomingTs: string | null | undefined
+): string | null {
+  const p = prevTs?.trim() ?? "";
+  const inc = incomingTs?.trim() ?? "";
+  if (!p && !inc) return null;
+  if (!p) return inc;
+  if (!inc) return p;
+  return compareIsoTimestamps(inc, p) >= 0 ? inc : p;
+}
+
+function resolveInstabilityFields(
+  prev: ProbeSnapshot | undefined,
+  incoming: ProbeSnapshot,
+  isAuthoritativeOrFullDb: boolean
+): Pick<
+  ProbeSnapshot,
+  | "recent_instability_count"
+  | "recent_storm_count"
+  | "recent_6h_storm_count"
+  | "last_instability_at"
+> {
+  const incInstab = normalizeNonNegativeInt(incoming.recent_instability_count);
+  const incStorm = normalizeNonNegativeInt(incoming.recent_storm_count);
+  const inc6hStorm = normalizeNonNegativeInt(incoming.recent_6h_storm_count);
+
+  const prevInstab = normalizeNonNegativeInt(prev?.recent_instability_count) ?? 0;
+  const prevStorm = normalizeNonNegativeInt(prev?.recent_storm_count) ?? 0;
+  const prev6hStorm = normalizeNonNegativeInt(prev?.recent_6h_storm_count) ?? 0;
+
+  if (isAuthoritativeOrFullDb) {
+    const nextInstab = incInstab !== undefined ? incInstab : prevInstab;
+    const nextStorm = incStorm !== undefined ? incStorm : prevStorm;
+    const next6hStorm = inc6hStorm !== undefined ? inc6hStorm : prev6hStorm;
+    const nextLastAt =
+      nextInstab === 0 && incInstab === 0
+        ? null
+        : incoming.last_instability_at !== undefined
+          ? (incoming.last_instability_at ?? prev?.last_instability_at ?? null)
+          : (prev?.last_instability_at ?? null);
+    return {
+      recent_instability_count: nextInstab,
+      recent_storm_count: nextStorm,
+      recent_6h_storm_count: next6hStorm,
+      last_instability_at: nextLastAt,
+    };
+  }
+
+  // Partial L0/lightweight probe snapshots may omit or zero-default 24h instability counters;
+  // never wipe previously known 24h instability history during partial merges.
+  const nextInstab = Math.max(prevInstab, incInstab ?? 0);
+  const nextStorm = Math.max(prevStorm, incStorm ?? 0);
+  const next6hStorm = Math.max(prev6hStorm, inc6hStorm ?? 0);
+  const nextLastAt =
+    nextInstab === 0
+      ? null
+      : pickNewerOptionalIso(prev?.last_instability_at, incoming.last_instability_at);
+  return {
+    recent_instability_count: nextInstab,
+    recent_storm_count: nextStorm,
+    recent_6h_storm_count: next6hStorm,
+    last_instability_at: nextLastAt,
+  };
 }
 
 function isUploadProbeId(
@@ -186,8 +282,9 @@ export function mergeProbeSnapshotSafe(
   options?: MergeProbeSnapshotOptions
 ): ProbeSnapshot {
   if (options?.authoritative === true) {
+    const prevReal = prev && hasRealProbeData(prev) ? prev : undefined;
     const incomingOkMap: Record<string, boolean> = { ...(incoming.per_probe_ok ?? {}) };
-    const refSnap = prev ?? incoming;
+    const refSnap = prevReal ?? incoming;
     const nextUpMap: Record<string, number> = {};
     for (const [pid, val] of Object.entries(incoming.per_probe_up_mbps ?? {})) {
       if (
@@ -206,25 +303,25 @@ export function mergeProbeSnapshotSafe(
         nextDownMap[pid] = val;
       }
     }
-    if (prev) {
-      for (const [pid, val] of Object.entries(prev.per_probe_up_mbps ?? {})) {
+    if (prevReal) {
+      for (const [pid, val] of Object.entries(prevReal.per_probe_up_mbps ?? {})) {
         if (
           isValidPositive(val) &&
           nextUpMap[pid] === undefined &&
           Object.prototype.hasOwnProperty.call(incomingOkMap, pid) &&
           incomingOkMap[pid] === false &&
-          isUploadProbeId(pid, prev, incoming)
+          isUploadProbeId(pid, prevReal, incoming)
         ) {
           nextUpMap[pid] = val;
         }
       }
-      for (const [pid, val] of Object.entries(prev.per_probe_down_mbps ?? {})) {
+      for (const [pid, val] of Object.entries(prevReal.per_probe_down_mbps ?? {})) {
         if (
           isValidPositive(val) &&
           nextDownMap[pid] === undefined &&
           Object.prototype.hasOwnProperty.call(incomingOkMap, pid) &&
           incomingOkMap[pid] === false &&
-          isDownloadProbeId(pid, prev, incoming)
+          isDownloadProbeId(pid, prevReal, incoming)
         ) {
           nextDownMap[pid] = val;
         }
@@ -240,14 +337,14 @@ export function mergeProbeSnapshotSafe(
       ...(incoming.per_probe_tested_at ?? {}),
     };
     const anyFailedUploadInAuth =
-      prev !== undefined &&
+      prevReal !== undefined &&
       Object.entries(incomingOkMap).some(
-        ([pid, ok]) => ok === false && isUploadProbeId(pid, prev, incoming)
+        ([pid, ok]) => ok === false && isUploadProbeId(pid, prevReal, incoming)
       );
     const anyFailedDownloadInAuth =
-      prev !== undefined &&
+      prevReal !== undefined &&
       Object.entries(incomingOkMap).some(
-        ([pid, ok]) => ok === false && isDownloadProbeId(pid, prev, incoming)
+        ([pid, ok]) => ok === false && isDownloadProbeId(pid, prevReal, incoming)
       );
     const nextUpMbps = isValidPositive(incoming.up_mbps)
       ? incoming.up_mbps
@@ -256,7 +353,7 @@ export function mergeProbeSnapshotSafe(
           incomingOkMap,
           incomingTestedAt,
           BUILTIN_UPLOAD_ID
-        ) ?? (anyFailedUploadInAuth && isValidPositive(prev?.up_mbps) ? prev.up_mbps : null));
+        ) ?? (anyFailedUploadInAuth && isValidPositive(prevReal?.up_mbps) ? prevReal.up_mbps : null));
     const nextDownMbps = isValidPositive(incoming.down_mbps)
       ? incoming.down_mbps
       : (pickLatestRateWithHistoricalFallback(
@@ -264,9 +361,11 @@ export function mergeProbeSnapshotSafe(
           incomingOkMap,
           incomingTestedAt,
           BUILTIN_DOWNLOAD_ID
-        ) ?? (anyFailedDownloadInAuth && isValidPositive(prev?.down_mbps) ? prev.down_mbps : null));
+        ) ?? (anyFailedDownloadInAuth && isValidPositive(prevReal?.down_mbps) ? prevReal.down_mbps : null));
+    const authInstability = resolveInstabilityFields(prev, incoming, true);
     return {
       ...incoming,
+      tested_at: incoming.tested_at?.trim() ?? "",
       latency_ms:
         incoming.ok && isValidPositive(incoming.latency_ms)
           ? incoming.latency_ms
@@ -274,6 +373,7 @@ export function mergeProbeSnapshotSafe(
       jitter_ms: incoming.ok ? incoming.jitter_ms : null,
       up_mbps: nextUpMbps,
       down_mbps: nextDownMbps,
+      ...authInstability,
       unlocked_sites: { ...(incoming.unlocked_sites ?? {}) },
       per_probe_ok: incomingOkMap,
       per_probe_up_mbps: nextUpMap,
@@ -284,9 +384,14 @@ export function mergeProbeSnapshotSafe(
     };
   }
 
-  if (!prev) {
+  // Never inherit `prev.ok` or empty `prev.tested_at` from a pure instability synthetic snapshot,
+  // while preserving previously recorded 24h instability counters/timestamps.
+  if (!prev || !hasRealProbeData(prev)) {
+    const preservedInstability = prev ? resolveInstabilityFields(prev, incoming, false) : {};
     return {
       ...incoming,
+      tested_at: incoming.tested_at?.trim() ?? "",
+      ...preservedInstability,
       unlocked_sites: { ...(incoming.unlocked_sites ?? {}) },
       per_probe_ok: { ...(incoming.per_probe_ok ?? {}) },
       per_probe_up_mbps: { ...(incoming.per_probe_up_mbps ?? {}) },
@@ -294,6 +399,23 @@ export function mergeProbeSnapshotSafe(
       per_probe_ping_ms: { ...(incoming.per_probe_ping_ms ?? {}) },
       per_probe_detail: { ...(incoming.per_probe_detail ?? {}) },
       per_probe_tested_at: { ...(incoming.per_probe_tested_at ?? {}) },
+    };
+  }
+
+  // Conversely, a pure instability synthetic incoming snapshot must never overwrite real probe
+  // measurements in `prev`; merge only its 24h instability counters/timestamps.
+  if (!hasRealProbeData(incoming)) {
+    const mergedInstability = resolveInstabilityFields(prev, incoming, false);
+    return {
+      ...prev,
+      ...mergedInstability,
+      unlocked_sites: { ...(prev.unlocked_sites ?? {}) },
+      per_probe_ok: { ...(prev.per_probe_ok ?? {}) },
+      per_probe_up_mbps: { ...(prev.per_probe_up_mbps ?? {}) },
+      per_probe_down_mbps: { ...(prev.per_probe_down_mbps ?? {}) },
+      per_probe_ping_ms: { ...(prev.per_probe_ping_ms ?? {}) },
+      per_probe_detail: { ...(prev.per_probe_detail ?? {}) },
+      per_probe_tested_at: { ...(prev.per_probe_tested_at ?? {}) },
     };
   }
 
@@ -683,6 +805,8 @@ export function mergeProbeSnapshotSafe(
         ? (incoming.last_google_dirty_at ?? prev.last_google_dirty_at ?? null)
         : (prev.last_google_dirty_at ?? null);
 
+  const mergedInstability = resolveInstabilityFields(prev, incoming, isFullDbSnapshot);
+
   return {
     ...prev,
     ...incoming,
@@ -699,6 +823,7 @@ export function mergeProbeSnapshotSafe(
     google_risk_mismatch: nextGoogleRiskMismatch,
     recent_google_dirty_count: nextRecentGoogleDirtyCount,
     last_google_dirty_at: nextLastGoogleDirtyAt,
+    ...mergedInstability,
     keepalive_60s_ok: nextKeepalive60sOk,
     ip_clean: nextIpClean,
     ip_risk_level: nextIpRiskLevel,

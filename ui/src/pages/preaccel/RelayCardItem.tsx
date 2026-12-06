@@ -29,6 +29,7 @@ export interface RelayCardItemProps {
   isProbing: boolean;
   isSpeedTesting: boolean;
   isProbeEngineBusy: boolean;
+  isReordering?: boolean;
   isMultiCloudLbActive: boolean;
   canSetPrimary: boolean;
   validChainMs: number | null;
@@ -56,6 +57,7 @@ export const RelayCardItem = memo(function RelayCardItem({
   isProbing,
   isSpeedTesting,
   isProbeEngineBusy,
+  isReordering = false,
   isMultiCloudLbActive,
   canSetPrimary,
   validChainMs,
@@ -273,7 +275,7 @@ export const RelayCardItem = memo(function RelayCardItem({
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
-              disabled={idx === 0}
+              disabled={idx === 0 || isReordering}
               onClick={() => onMoveRelay(relay.id, -1)}
               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--line-strong)] bg-[var(--card)] px-2 py-1 text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)] disabled:cursor-not-allowed disabled:border-[var(--line)] disabled:bg-[var(--bg-elevated)] disabled:text-[var(--muted)] disabled:opacity-75"
               title="上移一位"
@@ -283,7 +285,7 @@ export const RelayCardItem = memo(function RelayCardItem({
             </button>
             <button
               type="button"
-              disabled={idx === totalCount - 1}
+              disabled={idx === totalCount - 1 || isReordering}
               onClick={() => onMoveRelay(relay.id, 1)}
               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--line-strong)] bg-[var(--card)] px-2 py-1 text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--text)] disabled:cursor-not-allowed disabled:border-[var(--line)] disabled:bg-[var(--bg-elevated)] disabled:text-[var(--muted)] disabled:opacity-75"
               title="下移一位"

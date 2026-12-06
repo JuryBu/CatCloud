@@ -1,11 +1,11 @@
 use crate::config::is_forbidden_domestic_probe_host;
 use crate::error::{CatError, CatResult};
 use crate::models::group::PreAccelRelay;
-use crate::models::node::{ProxyNode, is_ipv6_only_node};
+use crate::models::node::{HostRelayAffinity, ProxyNode, is_ipv6_only_node};
 use crate::models::settings::{PreAccelConfig, PreAccelDispatchStrategy};
 use crate::preaccel::schema::{
-    PREACCEL_LB_GROUP_NAME, RelayProtocol, RelayValidationSeverity, parse_server_ip,
-    relays_support_ipv6, select_physical_host_relays, validate_relay,
+    PREACCEL_LB_GROUP_NAME, RelayProtocol, RelayValidationSeverity, normalize_relay_host_key,
+    parse_server_ip, relays_support_ipv6, select_physical_host_relays, validate_relay,
 };
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Number, Value};
@@ -21,6 +21,324 @@ pub const PREACCEL_FALLBACK_GROUP: &str = "🔄 预加速自动双活";
 
 /// Re-export inner `load-balance` group name for multi-cloud physical host aggregation.
 pub const PREACCEL_LB_GROUP: &str = PREACCEL_LB_GROUP_NAME;
+
+/// Shared prefix for deduplicated per-host affinity fallback proxy groups.
+/// Intentionally contains `"预加速"` so existing prefix/substring classifiers recognize it.
+pub const PREACCEL_AFFINITY_GROUP_PREFIX: &str = "🎯 预加速亲和 · ";
+
+/// Return `true` when `name` refers to any CatCloud-managed pre-acceleration `dialer-proxy`
+/// target group (global entry, fallback, load-balance, or per-host affinity group).
+pub fn is_preaccel_dialer_target(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed == PREACCEL_SELECT_GROUP
+        || trimmed == PREACCEL_FALLBACK_GROUP
+        || trimmed == PREACCEL_LB_GROUP
+        || trimmed.starts_with(PREACCEL_AFFINITY_GROUP_PREFIX)
+}
+
+/// Unified pre-acceleration target decision for a single business proxy node.
+#[derive(Debug, Clone)]
+pub enum NodePreAccelTarget<'a> {
+    /// Do not attach a pre-acceleration `dialer-proxy`.
+    None {
+        skipped_ipv6: bool,
+        skipped_443_native: bool,
+    },
+    /// Attach the global `PREACCEL_SELECT_GROUP`.
+    GlobalSelect,
+    /// Attach a deduplicated per-host affinity fallback group backed by these ordered enabled relays.
+    AffinityRelays(Vec<&'a PreAccelRelay>),
+}
+
+/// Resolve the ordered enabled affinity relays for raw node fields (`affinity_relay_ids`,
+/// `is_ipv6_only`, `preaccel_override`) intersected with `enabled_relays`.
+///
+/// Orders non-degraded relays ahead of degraded ones, preserving `(priority ASC, id ASC)` within
+/// each tier. Respects the IPv6-only node guard unless `preaccel_override == Some(true)`.
+pub fn resolve_effective_affinity_relays_for_fields<'a>(
+    affinity_relay_ids: &[String],
+    is_ipv6_only: bool,
+    preaccel_override: Option<bool>,
+    enabled_relays: &'a [PreAccelRelay],
+) -> Vec<&'a PreAccelRelay> {
+    if affinity_relay_ids.is_empty() || enabled_relays.is_empty() {
+        return Vec::new();
+    }
+    let allowed_ids: HashSet<&str> = affinity_relay_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if allowed_ids.is_empty() {
+        return Vec::new();
+    }
+
+    let require_ipv6 = is_ipv6_only && preaccel_override != Some(true);
+    let mut healthy: Vec<&'a PreAccelRelay> = Vec::new();
+    let mut degraded: Vec<&'a PreAccelRelay> = Vec::new();
+
+    for relay in enabled_relays {
+        if !relay.enabled || !allowed_ids.contains(relay.id.as_str()) {
+            continue;
+        }
+        if require_ipv6 && !relay.supports_ipv6 {
+            continue;
+        }
+        if is_relay_degraded_in_pool(relay, enabled_relays) {
+            degraded.push(relay);
+        } else {
+            healthy.push(relay);
+        }
+    }
+
+    healthy.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    degraded.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    healthy.extend(degraded);
+    healthy
+}
+
+/// Resolve the ordered enabled affinity relays for `node`, checking an optional explicit
+/// `host_affinities` map first and falling back to `node.affinity_relay_ids`.
+pub fn resolve_effective_affinity_relays<'a>(
+    node: &ProxyNode,
+    enabled_relays: &'a [PreAccelRelay],
+    host_affinities: Option<&HashMap<String, HostRelayAffinity>>,
+) -> Vec<&'a PreAccelRelay> {
+    let host_key = normalize_relay_host_key(&node.server);
+    let ids_slice: &[String] = host_affinities
+        .and_then(|map| map.get(&host_key))
+        .map(|aff| aff.relay_ids.as_slice())
+        .unwrap_or(node.affinity_relay_ids.as_slice());
+    resolve_effective_affinity_relays_for_fields(
+        ids_slice,
+        is_ipv6_only_node(node),
+        node.preaccel_override,
+        enabled_relays,
+    )
+}
+
+/// Shared single-source-of-truth decision for whether a node binds an affinity relay group,
+/// the global `PREACCEL_SELECT_GROUP`, or no `dialer-proxy`.
+///
+/// Strictly preserves `entry_is_cn = 2` (`entry_direct_verified == true`) as a safe fallback
+/// when affinity relays are disabled/removed: whenever the enabled affinity intersection is
+/// non-empty, affinity takes precedence over `entry_direct_verified` without ever wiping it.
+pub fn resolve_node_preaccel_target<'a>(
+    node: &ProxyNode,
+    skip_443_native: bool,
+    enabled_relays: &'a [PreAccelRelay],
+    host_affinities: Option<&HashMap<String, HostRelayAffinity>>,
+) -> NodePreAccelTarget<'a> {
+    if !node.enabled || enabled_relays.is_empty() {
+        return NodePreAccelTarget::None {
+            skipped_ipv6: false,
+            skipped_443_native: false,
+        };
+    }
+    if node.preaccel_override == Some(false) {
+        return NodePreAccelTarget::None {
+            skipped_ipv6: false,
+            skipped_443_native: false,
+        };
+    }
+    if node.preaccel_override != Some(true)
+        && (!node.preaccel_eligible || node.is_udp_only_transport())
+    {
+        return NodePreAccelTarget::None {
+            skipped_ipv6: false,
+            skipped_443_native: false,
+        };
+    }
+
+    let skip_native_geoip_cn_443 = skip_443_native
+        && node.is_443_native
+        && node.entry_is_cn == Some(true)
+        && !node.entry_direct_verified
+        && node.preaccel_override != Some(true);
+
+    if !skip_native_geoip_cn_443 {
+        let aff_relays = resolve_effective_affinity_relays(node, enabled_relays, host_affinities);
+        if !aff_relays.is_empty() {
+            return NodePreAccelTarget::AffinityRelays(aff_relays);
+        }
+    }
+
+    let wants_global = node.should_apply_preaccel(skip_443_native);
+    let relays_ipv6 = relays_support_ipv6(enabled_relays);
+    let skip_for_ipv6 =
+        wants_global && !relays_ipv6 && is_ipv6_only_node(node) && node.preaccel_override != Some(true);
+
+    if wants_global && !skip_for_ipv6 {
+        NodePreAccelTarget::GlobalSelect
+    } else {
+        let skipped_443_native = !skip_for_ipv6
+            && skip_443_native
+            && node.is_443_native
+            && (node.entry_is_cn == Some(true) || node.entry_direct_verified)
+            && node.preaccel_override.is_none();
+        NodePreAccelTarget::None {
+            skipped_ipv6: skip_for_ipv6,
+            skipped_443_native,
+        }
+    }
+}
+
+/// Deduplicating builder for per-host affinity Mihomo `fallback` proxy groups.
+///
+/// Callers pre-populate `reserved_names` with all user multi-group names, proxy names, and
+/// reserved Mihomo names so affinity group names never collide with any existing target.
+#[derive(Debug, Default)]
+pub struct AffinityGroupPoolBuilder {
+    key_to_group_name: HashMap<Vec<String>, String>,
+    group_names: Vec<String>,
+    group_yamls: Vec<Value>,
+}
+
+impl AffinityGroupPoolBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Allocate or reuse a deduplicated `fallback` group for the ordered `relays` slice.
+    pub fn allocate_group_for_relays(
+        &mut self,
+        relays: &[&PreAccelRelay],
+        relay_id_to_name: &HashMap<String, String>,
+        probe_url: &str,
+        interval_sec: u64,
+        reserved_names: &mut HashSet<String>,
+    ) -> Option<String> {
+        let mut ordered_ids: Vec<String> = Vec::with_capacity(relays.len());
+        let mut member_names: Vec<String> = Vec::with_capacity(relays.len() + 1);
+        let mut seen_names: HashSet<String> = HashSet::new();
+
+        for relay in relays {
+            if let Some(proxy_name) = relay_id_to_name.get(&relay.id) {
+                if !proxy_name.eq_ignore_ascii_case("DIRECT")
+                    && seen_names.insert(proxy_name.clone())
+                {
+                    ordered_ids.push(relay.id.clone());
+                    member_names.push(proxy_name.clone());
+                }
+            }
+        }
+        if ordered_ids.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self.key_to_group_name.get(&ordered_ids) {
+            return Some(existing.clone());
+        }
+
+        let head_label = member_names
+            .first()
+            .map(String::as_str)
+            .unwrap_or("专线");
+        let base_name = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}{head_label}");
+        let group_name = if reserved_names.insert(base_name.clone()) {
+            base_name
+        } else {
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}{head_label} ({suffix})");
+                if reserved_names.insert(candidate.clone()) {
+                    break candidate;
+                }
+                suffix += 1;
+            }
+        };
+
+        member_names.push("DIRECT".to_string());
+        let clamped_interval = interval_sec.clamp(20, 300);
+        let yaml = build_named_fallback_group_yaml(
+            &group_name,
+            &member_names,
+            probe_url.trim(),
+            clamped_interval,
+        );
+        self.key_to_group_name.insert(ordered_ids, group_name.clone());
+        self.group_names.push(group_name.clone());
+        self.group_yamls.push(yaml);
+        Some(group_name)
+    }
+
+    pub fn group_names(&self) -> &[String] {
+        &self.group_names
+    }
+
+    pub fn into_groups(self) -> Vec<Value> {
+        self.group_yamls
+    }
+}
+
+/// Identify probe-verified direct fallback hosts (`entry_is_cn = 2`) that currently lack an active
+/// enabled affinity relay and have at least one enabled, non-degraded relay physical host that was
+/// not yet tested in `tested_relay_hosts`.
+pub fn list_direct_hosts_eligible_for_relay_reprobe(
+    direct_verified_hosts: &[String],
+    affinities: &HashMap<String, HostRelayAffinity>,
+    enabled_relays: &[PreAccelRelay],
+) -> Vec<String> {
+    let active_healthy_relays: Vec<&PreAccelRelay> = enabled_relays
+        .iter()
+        .filter(|r| r.enabled && !is_relay_degraded_in_pool(r, enabled_relays))
+        .collect();
+    if direct_verified_hosts.is_empty() || active_healthy_relays.is_empty() {
+        return Vec::new();
+    }
+
+    let enabled_relay_ids: HashSet<&str> = enabled_relays
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.id.as_str())
+        .collect();
+    let active_physical_hosts: HashSet<String> = active_healthy_relays
+        .iter()
+        .map(|r| normalize_relay_host_key(&r.server))
+        .filter(|h| !h.is_empty())
+        .collect();
+    if active_physical_hosts.is_empty() {
+        return Vec::new();
+    }
+
+    let mut eligible = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_host in direct_verified_hosts {
+        let host_key = normalize_relay_host_key(raw_host);
+        if host_key.is_empty() || !seen.insert(host_key.clone()) {
+            continue;
+        }
+        if let Some(aff) = affinities.get(&host_key) {
+            // Already has an active enabled affinity relay -> no longer stuck on direct fallback.
+            if aff
+                .relay_ids
+                .iter()
+                .any(|rid| enabled_relay_ids.contains(rid.as_str()))
+            {
+                continue;
+            }
+            let tested_set: HashSet<String> = aff
+                .tested_relay_hosts
+                .iter()
+                .map(|h| normalize_relay_host_key(h))
+                .filter(|h| !h.is_empty())
+                .collect();
+            let has_untested_host = active_physical_hosts
+                .iter()
+                .any(|h| !tested_set.contains(h));
+            if has_untested_host {
+                eligible.push(host_key);
+            }
+        } else {
+            // Legacy `entry_is_cn = 2` host with no recorded `tested_relay_hosts` yet:
+            // eligible once at least 2 distinct physical relay hosts exist in the pool.
+            if active_physical_hosts.len() >= 2 {
+                eligible.push(host_key);
+            }
+        }
+    }
+    eligible.sort();
+    eligible
+}
 
 /// Primary domestic HTTPS 204 health-check URL (Huawei Cloud) for Mihomo proxy groups.
 pub const DEFAULT_DOMESTIC_204_PRIMARY: &str =
@@ -669,9 +987,16 @@ pub struct PreAccelCompilePlan {
     pub relay_proxies: Vec<Value>,
     /// Compiled Mihomo proxy-group YAML entries (`select` + `fallback` [+ inner `load-balance`]).
     pub proxy_groups: Vec<Value>,
-    /// Per-node `dialer-proxy` assignment keyed by `node.id` (`Some(PREACCEL_SELECT_GROUP)` or `None`).
+    /// Per-node `dialer-proxy` assignment keyed by `node.id` (`Some(PREACCEL_SELECT_GROUP)`,
+    /// `Some("🎯 预加速亲和 · ...")`, or `None`).
     pub node_dialer_map: BTreeMap<String, Option<String>>,
-    /// Node IDs that will be routed through `PREACCEL_SELECT_GROUP`.
+    /// Deduplicated per-host affinity fallback group names emitted into `proxy_groups`.
+    #[serde(default)]
+    pub affinity_group_names: Vec<String>,
+    /// Node IDs routed through a dedicated per-host affinity fallback group.
+    #[serde(default)]
+    pub affinity_node_ids: Vec<String>,
+    /// Node IDs that will be routed through pre-acceleration (global or per-host affinity).
     pub dialer_node_ids: Vec<String>,
     /// Node IDs that bypass pre-acceleration (e.g. native 443 nodes, IPv6-only nodes, or overridden off).
     pub skipped_node_ids: Vec<String>,
@@ -827,6 +1152,17 @@ pub fn build_preaccel_compile_plan(
     relays: &[PreAccelRelay],
     nodes: &[ProxyNode],
 ) -> CatResult<PreAccelCompilePlan> {
+    build_preaccel_compile_plan_with_affinity(cfg, relays, nodes, &HashMap::new())
+}
+
+/// Build the complete domestic pre-acceleration compile plan with explicit per-host relay affinity
+/// overrides (also honoring `node.affinity_relay_ids` when `host_affinities` omits a host).
+pub fn build_preaccel_compile_plan_with_affinity(
+    cfg: &PreAccelConfig,
+    relays: &[PreAccelRelay],
+    nodes: &[ProxyNode],
+    host_affinities: &HashMap<String, HostRelayAffinity>,
+) -> CatResult<PreAccelCompilePlan> {
     let primary_probe = validate_domestic_probe_url(&cfg.probe_url)?;
     let fallback_probe = if cfg.fallback_probe_url.trim().is_empty() {
         None
@@ -848,6 +1184,8 @@ pub fn build_preaccel_compile_plan(
         relay_proxies: Vec::new(),
         proxy_groups: Vec::new(),
         node_dialer_map: BTreeMap::new(),
+        affinity_group_names: Vec::new(),
+        affinity_node_ids: Vec::new(),
         dialer_node_ids: Vec::new(),
         skipped_node_ids: Vec::new(),
         skipped_ipv6_node_ids: Vec::new(),
@@ -959,26 +1297,44 @@ pub fn build_preaccel_compile_plan(
         .then(|| PREACCEL_LB_GROUP_NAME.to_string());
     plan.active = true;
 
-    // Determine per-node `dialer-proxy` wrapping via `ProxyNode::should_apply_preaccel` + IPv6 guard.
-    let relays_ipv6 = relays_support_ipv6(&enabled_owned);
+    // Determine per-node `dialer-proxy` wrapping via shared `resolve_node_preaccel_target`
+    // supporting deduplicated per-host affinity fallback groups + global fallback + IPv6 guard.
+    let affinity_override = (!host_affinities.is_empty()).then_some(host_affinities);
+    let mut affinity_builder = AffinityGroupPoolBuilder::new();
     for node in nodes {
-        let wants = node.enabled && node.should_apply_preaccel(cfg.skip_443_native);
-        let skip_for_ipv6 = wants
-            && !relays_ipv6
-            && is_ipv6_only_node(node)
-            && node.preaccel_override != Some(true);
-        if wants && !skip_for_ipv6 {
-            plan.node_dialer_map
-                .insert(node.id.clone(), Some(PREACCEL_SELECT_GROUP.to_string()));
-            plan.dialer_node_ids.push(node.id.clone());
-        } else {
-            plan.node_dialer_map.insert(node.id.clone(), None);
-            plan.skipped_node_ids.push(node.id.clone());
-            if skip_for_ipv6 {
-                plan.skipped_ipv6_node_ids.push(node.id.clone());
+        match resolve_node_preaccel_target(node, cfg.skip_443_native, &enabled_owned, affinity_override) {
+            NodePreAccelTarget::AffinityRelays(aff_relays) => {
+                if let Some(group_name) = affinity_builder.allocate_group_for_relays(
+                    &aff_relays,
+                    &id_to_proxy_name,
+                    &plan.effective_probe_url,
+                    effective_interval,
+                    &mut used_proxy_names,
+                ) {
+                    plan.node_dialer_map.insert(node.id.clone(), Some(group_name));
+                    plan.dialer_node_ids.push(node.id.clone());
+                    plan.affinity_node_ids.push(node.id.clone());
+                } else {
+                    plan.node_dialer_map.insert(node.id.clone(), None);
+                    plan.skipped_node_ids.push(node.id.clone());
+                }
+            }
+            NodePreAccelTarget::GlobalSelect => {
+                plan.node_dialer_map
+                    .insert(node.id.clone(), Some(PREACCEL_SELECT_GROUP.to_string()));
+                plan.dialer_node_ids.push(node.id.clone());
+            }
+            NodePreAccelTarget::None { skipped_ipv6, .. } => {
+                plan.node_dialer_map.insert(node.id.clone(), None);
+                plan.skipped_node_ids.push(node.id.clone());
+                if skipped_ipv6 {
+                    plan.skipped_ipv6_node_ids.push(node.id.clone());
+                }
             }
         }
     }
+    plan.affinity_group_names = affinity_builder.group_names().to_vec();
+    plan.proxy_groups.extend(affinity_builder.into_groups());
 
     // Build top-priority anti-loop DIRECT rules and `dns.fake-ip-filter` entries (deduplicated in order).
     let mut seen_rules: HashSet<String> = HashSet::new();
@@ -1227,10 +1583,19 @@ fn build_fallback_group_yaml(
     probe_url: &str,
     interval_sec: u64,
 ) -> Value {
+    build_named_fallback_group_yaml(PREACCEL_FALLBACK_GROUP, relay_names, probe_url, interval_sec)
+}
+
+fn build_named_fallback_group_yaml(
+    group_name: &str,
+    relay_names: &[String],
+    probe_url: &str,
+    interval_sec: u64,
+) -> Value {
     let mut map = Mapping::new();
     map.insert(
         Value::String("name".to_string()),
-        Value::String(PREACCEL_FALLBACK_GROUP.to_string()),
+        Value::String(group_name.to_string()),
     );
     map.insert(
         Value::String("type".to_string()),
@@ -1775,6 +2140,121 @@ mod degradation_tests {
         assert_eq!(
             pick_best_healthy_relay_id(&[same_p_untested, same_p_fast], None).as_deref(),
             Some("r-eq-b")
+        );
+    }
+
+    #[test]
+    fn per_host_affinity_overrides_direct_verified_deduplicates_groups_and_falls_back_when_disabled() {
+        let mut cfg = PreAccelConfig::default();
+        cfg.enabled = true;
+        cfg.auto_failover = true;
+        cfg.dispatch_strategy = PreAccelDispatchStrategy::Fallback;
+        cfg.active_relay_id = Some("r-ali".to_string());
+
+        let r_ali = PreAccelRelay {
+            id: "r-ali".to_string(),
+            name: "Ali-SH".to_string(),
+            provider: "aliyun".to_string(),
+            region: "CN-SH".to_string(),
+            server: "203.0.113.10".to_string(),
+            port: 443,
+            protocol: "anytls".to_string(),
+            password: "p1".to_string(),
+            sni: None,
+            skip_cert_verify: true,
+            priority: 1,
+            expires_at: None,
+            enabled: true,
+            last_probe_ms: Some(20.0),
+            last_mbps: None,
+            last_up_mbps: None,
+            last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
+            last_speed_ref_node: None,
+            supports_ipv6: false,
+        };
+        let mut r_cm = r_ali.clone();
+        r_cm.id = "r-cm".to_string();
+        r_cm.name = "CMCC-NJ".to_string();
+        r_cm.server = "198.51.100.20".to_string();
+        r_cm.priority = 2;
+
+        // Two TAG nodes sharing the same `entry_direct_verified = true` host + one ordinary node.
+        let tag_1 = ProxyNode {
+            id: "tag-1".to_string(),
+            sub_id: "sub-tag".to_string(),
+            name: "TAG-TW-01".to_string(),
+            protocol: "ss".to_string(),
+            server: "198.51.100.170".to_string(),
+            port: 10086,
+            enabled: true,
+            entry_is_cn: Some(true),
+            entry_direct_verified: true,
+            affinity_relay_ids: vec!["r-cm".to_string()],
+            ..Default::default()
+        };
+        let mut tag_2 = tag_1.clone();
+        tag_2.id = "tag-2".to_string();
+        tag_2.name = "TAG-TW-02".to_string();
+        let shark = ProxyNode {
+            id: "shark-1".to_string(),
+            sub_id: "sub-shark".to_string(),
+            name: "Shark-TW-03".to_string(),
+            protocol: "vless".to_string(),
+            server: "192.0.2.50".to_string(),
+            port: 443,
+            is_443_native: true,
+            entry_is_cn: Some(false),
+            enabled: true,
+            ..Default::default()
+        };
+
+        // 1. With CMCC relay enabled: both TAG nodes share ONE deduplicated affinity group,
+        //    overriding `entry_direct_verified = true` without modifying it; Shark uses global entry.
+        let plan = build_preaccel_compile_plan(
+            &cfg,
+            &[r_ali.clone(), r_cm.clone()],
+            &[tag_1.clone(), tag_2.clone(), shark.clone()],
+        )
+        .expect("compile plan with affinity");
+        assert_eq!(plan.affinity_group_names.len(), 1);
+        let aff_group = &plan.affinity_group_names[0];
+        assert!(aff_group.starts_with(PREACCEL_AFFINITY_GROUP_PREFIX));
+        assert!(is_preaccel_dialer_target(aff_group));
+        assert_eq!(plan.dialer_for_node("tag-1"), Some(aff_group.as_str()));
+        assert_eq!(plan.dialer_for_node("tag-2"), Some(aff_group.as_str()));
+        assert_eq!(plan.dialer_for_node("shark-1"), Some(PREACCEL_SELECT_GROUP));
+
+        let emitted_aff = plan
+            .proxy_groups
+            .iter()
+            .find(|g| g["name"].as_str() == Some(aff_group.as_str()))
+            .expect("affinity proxy group emitted");
+        let members: Vec<&str> = emitted_aff["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(members, vec!["CMCC-NJ", "DIRECT"]);
+
+        // 2. When CMCC relay is disabled: TAG nodes safely fall back to bare direct (because
+        //    `entry_direct_verified = true` was never wiped!) and zero empty affinity groups exist.
+        let mut r_cm_disabled = r_cm.clone();
+        r_cm_disabled.enabled = false;
+        let plan_fallback = build_preaccel_compile_plan(
+            &cfg,
+            &[r_ali, r_cm_disabled],
+            &[tag_1, tag_2, shark],
+        )
+        .expect("compile plan after disabling affinity relay");
+        assert!(plan_fallback.affinity_group_names.is_empty());
+        assert_eq!(plan_fallback.dialer_for_node("tag-1"), None);
+        assert_eq!(plan_fallback.dialer_for_node("tag-2"), None);
+        assert_eq!(
+            plan_fallback.dialer_for_node("shark-1"),
+            Some(PREACCEL_SELECT_GROUP)
         );
     }
 }

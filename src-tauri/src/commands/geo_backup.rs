@@ -12,6 +12,7 @@ use catcloud_core::core_adapter::port_guard::AllocatedPorts;
 use catcloud_core::core_adapter::CoreAdapter;
 use catcloud_core::core_adapter::ReloadOutcome;
 use catcloud_core::models::AppConfig;
+use catcloud_core::models::HostRelayAffinity;
 use catcloud_core::models::MultiGroup;
 use catcloud_core::models::PreAccelRelay;
 use catcloud_core::models::ProbeDefinition;
@@ -37,6 +38,7 @@ use crate::commands::system_proxy::sync_running_global_preaccel_if_active;
 use crate::commands::tray_runtime::effective_config_for_runtime;
 use crate::commands::tray_runtime::emit_config_updated;
 use crate::commands::tray_runtime::emit_groups_updated;
+use crate::commands::tray_runtime::emit_nodes_updated;
 use crate::commands::tray_runtime::emit_relays_updated;
 use crate::commands::tray_runtime::format_mihomo_error_for_user;
 use crate::commands::tray_runtime::is_live_tun_active;
@@ -472,12 +474,19 @@ pub fn export_backup_bundle(
     {
         cfg.controller_secret = Some("<REDACTED>".to_string());
     }
-    let (groups, mut relays, probes) = {
+    let (groups, mut relays, probes, mut host_affinities) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
+        let mut affinities: Vec<HostRelayAffinity> = db
+            .list_host_relay_affinities()
+            .map_err(|e| e.to_string())?
+            .into_values()
+            .collect();
+        affinities.sort_by(|a, b| a.host_key.cmp(&b.host_key));
         (
             db.list_multi_groups().map_err(|e| e.to_string())?,
             db.list_preaccel_relays(false).map_err(|e| e.to_string())?,
             db.list_probe_definitions().map_err(|e| e.to_string())?,
+            affinities,
         )
     };
     for relay in &mut relays {
@@ -488,6 +497,11 @@ pub fn export_backup_bundle(
             relay.password = "<REDACTED>".to_string();
         }
     }
+    // Strip raw domestic relay IPs from `tested_relay_hosts` so sanitized backups never leak
+    // redacted relay server addresses while still preserving `host_key -> relay_ids` affinity.
+    for aff in &mut host_affinities {
+        aff.tested_relay_hosts.clear();
+    }
     let exported_at = Utc::now().to_rfc3339();
     let bundle = serde_json::json!({
         "schema": "catcloud-backup/v1",
@@ -497,7 +511,8 @@ pub fn export_backup_bundle(
         "config": cfg,
         "multi_groups": groups,
         "preaccel_relays": relays,
-        "probe_definitions": probes
+        "probe_definitions": probes,
+        "host_affinities": host_affinities
     });
     let bytes = serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?;
     let out_path = match target_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
@@ -588,6 +603,7 @@ pub(in crate::commands) struct BackupRestoreApplied {
     pub(in crate::commands) restored_groups: usize,
     pub(in crate::commands) restored_relays: usize,
     pub(in crate::commands) restored_probes: usize,
+    pub(in crate::commands) restored_affinities: usize,
     pub(in crate::commands) skipped_redacted_relays: usize,
 }
 
@@ -643,6 +659,20 @@ pub(in crate::commands) fn prepare_and_apply_backup_bundle_core(
         }
     }
 
+    let mut parsed_affinities: Option<Vec<HostRelayAffinity>> = None;
+    if let Some(val) = parsed.get("host_affinities").filter(|v| !v.is_null()) {
+        let arr = val
+            .as_array()
+            .ok_or_else(|| "备份中的 host_affinities 格式无效：应为数组".to_string())?;
+        let mut items = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let aff: HostRelayAffinity = serde_json::from_value(item.clone())
+                .map_err(|e| format!("备份中的第 {} 条主机中转亲和数据损坏：{e}", idx + 1))?;
+            items.push(aff);
+        }
+        parsed_affinities = Some(items);
+    }
+
     let (existing_nodes, db_snapshot) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         (
@@ -686,12 +716,84 @@ pub(in crate::commands) fn prepare_and_apply_backup_bundle_core(
     for r in &validated_relays {
         projected_relays_map.insert(r.id.clone(), r.clone());
     }
+    let projected_relay_ids: HashSet<String> = projected_relays_map.keys().cloned().collect();
     let projected_relays: Vec<PreAccelRelay> = projected_relays_map.into_values().collect();
     let projected_enabled_relay_ids: HashSet<String> = projected_relays
         .iter()
         .filter(|r| r.enabled)
         .map(|r| r.id.clone())
         .collect();
+
+    let validated_affinities: Option<Vec<HostRelayAffinity>> = {
+        let existing_affinity_by_host: HashMap<String, &HostRelayAffinity> = db_snapshot
+            .host_affinities
+            .iter()
+            .map(|a| {
+                (
+                    catcloud_core::storage::normalize_affinity_host_key(&a.host_key),
+                    a,
+                )
+            })
+            .collect();
+        parsed_affinities.map(|items| {
+            items
+                .into_iter()
+                .filter_map(|mut aff| {
+                    let norm_host =
+                        catcloud_core::storage::normalize_affinity_host_key(&aff.host_key);
+                    if norm_host.is_empty() {
+                        return None;
+                    }
+                    aff.host_key = norm_host.clone();
+                    let mut seen_ids = HashSet::new();
+                    aff.relay_ids = aff
+                        .relay_ids
+                        .into_iter()
+                        .map(|id| id.trim().to_string())
+                        .filter(|id| {
+                            !id.is_empty()
+                                && projected_relay_ids.contains(id)
+                                && seen_ids.insert(id.clone())
+                        })
+                        .collect();
+                    if aff.tested_relay_hosts.is_empty() {
+                        if let Some(local) = existing_affinity_by_host.get(&norm_host) {
+                            aff.tested_relay_hosts = local.tested_relay_hosts.clone();
+                        }
+                    }
+                    Some(aff)
+                })
+                .collect()
+        })
+    };
+
+    let projected_nodes = if let Some(ref affs) = validated_affinities {
+        let mut aff_map: HashMap<String, Vec<String>> = db_snapshot
+            .host_affinities
+            .iter()
+            .map(|a| {
+                (
+                    catcloud_core::storage::normalize_affinity_host_key(&a.host_key),
+                    a.relay_ids.clone(),
+                )
+            })
+            .collect();
+        for aff in affs {
+            aff_map.insert(aff.host_key.clone(), aff.relay_ids.clone());
+        }
+        existing_nodes
+            .into_iter()
+            .map(|mut n| {
+                let host_key = catcloud_core::storage::normalize_affinity_host_key(&n.server);
+                if let Some(rids) = aff_map.get(&host_key) {
+                    n.affinity_relay_ids = rids.clone();
+                }
+                n
+            })
+            .collect()
+    } else {
+        existing_nodes
+    };
 
     let mut projected_groups_map: HashMap<String, MultiGroup> = existing_groups
         .into_iter()
@@ -753,7 +855,7 @@ pub(in crate::commands) fn prepare_and_apply_backup_bundle_core(
     let empty_filter = HashMap::new();
     let compile_input = CompileInput {
         config: &eff_candidate,
-        nodes: &existing_nodes,
+        nodes: &projected_nodes,
         groups: &projected_groups,
         relays: &projected_relays,
         controller_secret: "backup-preflight-secret",
@@ -799,29 +901,33 @@ pub(in crate::commands) fn prepare_and_apply_backup_bundle_core(
     let restored_groups = parsed_groups.len();
     let restored_relays = validated_relays.len();
     let restored_probes = parsed_probes.len();
-    let has_db_mutations = restored_groups > 0 || restored_relays > 0 || restored_probes > 0;
+    let restored_affinities = validated_affinities.as_ref().map_or(0, Vec::len);
+    let has_db_mutations =
+        restored_groups > 0 || restored_relays > 0 || restored_probes > 0 || restored_affinities > 0;
     if has_db_mutations {
         let mut db = state.storage.lock().map_err(|e| e.to_string())?;
-        db.apply_backup_entities_atomic(
+        db.apply_backup_entities_atomic_with_affinities(
             &parsed_groups,
             &validated_relays,
             &parsed_probes,
+            validated_affinities.as_deref(),
             false,
         )
         .map_err(|e| format!("原子写入备份数据库实体失败，已回滚：{e}"))?;
     }
 
     //    Step 2b: Persist `config.json` & update in-memory `state.config`. If `config::save` fails,
-    //    atomically restore all three SQLite tables back to `db_snapshot` (removing newly inserted IDs).
+    //    atomically restore all SQLite tables (including `host_relay_affinity`) back to `db_snapshot`.
     let mut config_written = false;
     if let Some(next_cfg) = next_cfg_opt {
         if let Err(save_err) = config::save(&state.paths, &next_cfg) {
             if has_db_mutations {
                 if let Ok(mut db) = state.storage.lock() {
-                    if let Err(rb_err) = db.apply_backup_entities_atomic(
+                    if let Err(rb_err) = db.apply_backup_entities_atomic_with_affinities(
                         &db_snapshot.groups,
                         &db_snapshot.relays,
                         &db_snapshot.probes,
+                        Some(&db_snapshot.host_affinities),
                         true,
                     ) {
                         tracing::error!("写入恢复配置失败后回滚数据库快照异常：{rb_err}");
@@ -845,13 +951,15 @@ pub(in crate::commands) fn prepare_and_apply_backup_bundle_core(
         restored_groups,
         restored_relays,
         restored_probes,
+        restored_affinities,
         skipped_redacted_relays,
     })
 }
 
 
-/// Atomically restore SQLite (`multi_groups`, `preaccel_relays`, `probe_definitions` via
-/// `replace_all = true`) AND `config.json` / `state.config` back to the pre-restore snapshot.
+/// Atomically restore SQLite (`multi_groups`, `preaccel_relays`, `probe_definitions`,
+/// `host_relay_affinity` via `replace_all = true`) AND `config.json` / `state.config` back to the
+/// pre-restore snapshot.
 fn rollback_backup_restore_core(
     state: &AppState,
     applied: &BackupRestoreApplied,
@@ -860,10 +968,11 @@ fn rollback_backup_restore_core(
     if applied.has_db_mutations {
         match state.storage.lock() {
             Ok(mut db) => {
-                if let Err(err) = db.apply_backup_entities_atomic(
+                if let Err(err) = db.apply_backup_entities_atomic_with_affinities(
                     &applied.db_snapshot.groups,
                     &applied.db_snapshot.relays,
                     &applied.db_snapshot.probes,
+                    Some(&applied.db_snapshot.host_affinities),
                     true,
                 ) {
                     errs.push(format!("数据库回滚失败：{err}"));
@@ -950,6 +1059,9 @@ pub async fn import_backup_bundle(
             if applied.restored_relays > 0 {
                 emit_relays_updated(&app);
             }
+            if applied.restored_affinities > 0 || applied.restored_relays > 0 {
+                emit_nodes_updated(&app);
+            }
             sync_app_side_effects(&app, &state, &latest_cfg);
             crate::commands::emit_runtime_snapshot(&app, &state);
             return Err(format!("恢复备份取消（已自动回滚）：{msg}"));
@@ -967,6 +1079,9 @@ pub async fn import_backup_bundle(
         if applied.restored_relays > 0 {
             emit_relays_updated(&app);
         }
+        if applied.restored_affinities > 0 || applied.restored_relays > 0 {
+            emit_nodes_updated(&app);
+        }
         sync_app_side_effects(&app, &state, &latest_cfg);
         return Err(err);
     }
@@ -978,6 +1093,9 @@ pub async fn import_backup_bundle(
     }
     if applied.restored_relays > 0 {
         emit_relays_updated(&app);
+    }
+    if applied.restored_affinities > 0 || applied.restored_relays > 0 {
+        emit_nodes_updated(&app);
     }
     sync_app_side_effects(&app, &state, &cfg);
 
@@ -995,6 +1113,7 @@ pub async fn import_backup_bundle(
         "restored_groups": applied.restored_groups,
         "restored_relays": applied.restored_relays,
         "restored_probes": applied.restored_probes,
+        "restored_affinities": applied.restored_affinities,
         "skipped_redacted_relays": applied.skipped_redacted_relays,
         "message": message
     }))

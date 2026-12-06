@@ -291,4 +291,57 @@ describe("formulaEvaluator - hard gates & neutral untested semantics", () => {
       allMeasuredAndPassed: true,
     });
   });
+
+  it("treats pure runtime-instability synthetic snapshots as untested in assessNodeAgainstGates and buildEvalContextForNode", () => {
+    const node = makeNode();
+    const syntheticStormSnap: ProbeSnapshot = {
+      node_id: "node-1",
+      tested_at: "",
+      ok: false,
+      latency_ms: null,
+      jitter_ms: null,
+      loss_pct: null,
+      up_mbps: null,
+      down_mbps: null,
+      cf_loc: null,
+      yt_gl: null,
+      google_clean: null,
+      google_risk_mismatch: false,
+      keepalive_60s_ok: null,
+      ip_clean: null,
+      ip_risk_level: null,
+      ip_asn: null,
+      ip_risk_flags: null,
+      unlocked_sites: {},
+      per_probe_ok: {},
+      per_probe_up_mbps: {},
+      per_probe_down_mbps: {},
+      per_probe_ping_ms: {},
+      per_probe_detail: {},
+      per_probe_tested_at: {},
+      recent_instability_count: 1,
+      recent_storm_count: 1,
+      recent_6h_storm_count: 1,
+      last_instability_at: "2026-12-06T12:00:00Z",
+    };
+
+    // Even strict custom/compound gates (ping_ms < 150, up_mbps >= 5) must NOT falsely flag red.
+    const gateRes = assessNodeAgainstGates(node, syntheticStormSnap, [
+      "google_clean == 1",
+      "ping_ms < 150",
+      "up_mbps >= 5",
+      'site_unlocked("gemini") == 1',
+    ]);
+    assert.deepEqual(gateRes, {
+      hasMeasuredFailure: false,
+      failedReasons: [],
+      allMeasuredAndPassed: false,
+    });
+
+    // Eval context matches `undefined` snapshot identically.
+    assert.deepEqual(
+      buildEvalContextForNode(node, syntheticStormSnap),
+      buildEvalContextForNode(node, undefined)
+    );
+  });
 });

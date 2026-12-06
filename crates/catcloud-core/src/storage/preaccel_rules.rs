@@ -1,8 +1,16 @@
 use super::Storage;
-use super::helpers::{row_to_preaccel_relay, upsert_preaccel_relay_with_conn};
-use crate::error::CatResult;
-use crate::models::PreAccelRelay;
+use super::helpers::{
+    normalize_server_host_key, row_to_preaccel_relay, upsert_preaccel_relay_with_conn,
+};
+use crate::error::{CatError, CatResult};
+use crate::models::{HostRelayAffinity, PreAccelRelay};
 use rusqlite::{OptionalExtension, params};
+use std::collections::{HashMap, HashSet};
+
+/// Normalize a proxy node or relay server host string for per-host relay affinity lookups.
+pub fn normalize_affinity_host_key(raw: &str) -> String {
+    normalize_server_host_key(raw)
+}
 
 /// Explicit zero-throughput sentinel (`0.0` Mbps) persisted when a domestic pre-acceleration relay
 /// explicitly fails a live probe or speed test (`ok == false`).
@@ -380,6 +388,344 @@ impl Storage {
         )?;
         Ok(changed > 0)
     }
+
+    /// Snapshot current `(id, priority)` pairs for every relay so callers can atomically roll back
+    /// priority changes if a subsequent L2 hot reload is rejected.
+    pub fn list_preaccel_relay_priorities(&self) -> CatResult<Vec<(String, i32)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, priority FROM preaccel_relays ORDER BY priority ASC, id ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically restore a previously captured `(id, priority)` snapshot inside a transaction.
+    pub fn restore_preaccel_relay_priorities_atomic(&self, snapshot: &[(String, i32)]) -> CatResult<()> {
+        if snapshot.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE preaccel_relays SET priority = ?2 WHERE id = ?1")?;
+            for (id, prio) in snapshot {
+                stmt.execute(params![id, prio])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically rewrite `priority = 1..=N` in a single SQLite transaction according to `ordered_ids`.
+    ///
+    /// Existing relays present in `ordered_ids` are assigned `1..=k` in deduplicated order; any
+    /// remaining relays not listed in `ordered_ids` follow in their previous `(priority ASC, id ASC)`
+    /// order so callers can pass either a full or partial ordering safely.
+    pub fn reorder_preaccel_relays_atomic(
+        &self,
+        ordered_ids: &[String],
+    ) -> CatResult<Vec<PreAccelRelay>> {
+        let existing = self.list_preaccel_relays(false)?;
+        if existing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let existing_set: HashSet<&str> = existing.iter().map(|r| r.id.as_str()).collect();
+        let mut final_order: Vec<String> = Vec::with_capacity(existing.len());
+        let mut seen: HashSet<String> = HashSet::with_capacity(existing.len());
+
+        for raw in ordered_ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && existing_set.contains(trimmed)
+                && seen.insert(trimmed.to_string())
+            {
+                final_order.push(trimmed.to_string());
+            }
+        }
+        for relay in &existing {
+            if seen.insert(relay.id.clone()) {
+                final_order.push(relay.id.clone());
+            }
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE preaccel_relays SET priority = ?2 WHERE id = ?1")?;
+            for (idx, id) in final_order.iter().enumerate() {
+                let prio = (idx as i32).saturating_add(1);
+                stmt.execute(params![id, prio])?;
+            }
+        }
+        tx.commit()?;
+        self.list_preaccel_relays(false)
+    }
+
+    /// Atomically promote `relay_id` to `priority = 1`, shifting all other relays down to `2..=N`.
+    pub fn promote_preaccel_relay_to_top_atomic(
+        &self,
+        relay_id: &str,
+    ) -> CatResult<Vec<PreAccelRelay>> {
+        let trimmed = relay_id.trim();
+        if trimmed.is_empty() {
+            return Err(CatError::Validation("relay_id cannot be empty".into()));
+        }
+        let ordered = [trimmed.to_string()];
+        self.reorder_preaccel_relays_atomic(&ordered)
+    }
+
+    // -------------------------------------------------------------------------
+    // 6b. Per-Host Pre-Acceleration Relay Affinity CRUD
+    // -------------------------------------------------------------------------
+
+    /// Load all persisted per-host relay affinity records keyed by normalized `host_key`.
+    pub fn list_host_relay_affinities(&self) -> CatResult<HashMap<String, HostRelayAffinity>> {
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT host_key, relay_ids_json, tested_relay_hosts_json, updated_at
+            FROM host_relay_affinity
+            ORDER BY host_key ASC
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let host_key: String = row.get(0)?;
+            let relay_ids_json: String = row.get(1)?;
+            let tested_hosts_json: String = row.get(2)?;
+            let updated_at: String = row.get(3)?;
+            let relay_ids: Vec<String> = serde_json::from_str(&relay_ids_json).unwrap_or_default();
+            let tested_relay_hosts: Vec<String> =
+                serde_json::from_str(&tested_hosts_json).unwrap_or_default();
+            Ok(HostRelayAffinity {
+                host_key,
+                relay_ids,
+                tested_relay_hosts,
+                updated_at,
+            })
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let rec = row?;
+            if !rec.host_key.is_empty() {
+                map.insert(rec.host_key.clone(), rec);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Fetch the persisted per-host relay affinity record for a single server host.
+    pub fn get_host_relay_affinity(&self, host: &str) -> CatResult<Option<HostRelayAffinity>> {
+        let key = normalize_affinity_host_key(host);
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT host_key, relay_ids_json, tested_relay_hosts_json, updated_at
+            FROM host_relay_affinity
+            WHERE host_key = ?1
+            ",
+        )?;
+        stmt.query_row(params![key], |row| {
+            let host_key: String = row.get(0)?;
+            let relay_ids_json: String = row.get(1)?;
+            let tested_hosts_json: String = row.get(2)?;
+            let updated_at: String = row.get(3)?;
+            let relay_ids: Vec<String> = serde_json::from_str(&relay_ids_json).unwrap_or_default();
+            let tested_relay_hosts: Vec<String> =
+                serde_json::from_str(&tested_hosts_json).unwrap_or_default();
+            Ok(HostRelayAffinity {
+                host_key,
+                relay_ids,
+                tested_relay_hosts,
+                updated_at,
+            })
+        })
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Insert or update the persisted relay affinity record for `host`.
+    pub fn upsert_host_relay_affinity(
+        &self,
+        host: &str,
+        relay_ids: &[String],
+        tested_relay_hosts: &[String],
+    ) -> CatResult<HostRelayAffinity> {
+        let key = normalize_affinity_host_key(host);
+        if key.is_empty() {
+            return Err(CatError::Validation("host_key cannot be empty".into()));
+        }
+
+        let mut clean_relays: Vec<String> = Vec::with_capacity(relay_ids.len());
+        let mut seen_relays: HashSet<String> = HashSet::new();
+        for id in relay_ids {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && seen_relays.insert(trimmed.to_string()) {
+                clean_relays.push(trimmed.to_string());
+            }
+        }
+
+        let mut clean_tested: Vec<String> = Vec::with_capacity(tested_relay_hosts.len());
+        let mut seen_tested: HashSet<String> = HashSet::new();
+        for h in tested_relay_hosts {
+            let norm = normalize_affinity_host_key(h);
+            if !norm.is_empty() && seen_tested.insert(norm.clone()) {
+                clean_tested.push(norm);
+            }
+        }
+
+        let updated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let relay_ids_json = serde_json::to_string(&clean_relays)?;
+        let tested_hosts_json = serde_json::to_string(&clean_tested)?;
+        self.conn.execute(
+            "
+            INSERT INTO host_relay_affinity (
+                host_key, relay_ids_json, tested_relay_hosts_json, updated_at
+            ) VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(host_key) DO UPDATE SET
+                relay_ids_json = excluded.relay_ids_json,
+                tested_relay_hosts_json = excluded.tested_relay_hosts_json,
+                updated_at = excluded.updated_at
+            ",
+            params![key, relay_ids_json, tested_hosts_json, updated_at],
+        )?;
+        Ok(HostRelayAffinity {
+            host_key: key,
+            relay_ids: clean_relays,
+            tested_relay_hosts: clean_tested,
+            updated_at,
+        })
+    }
+
+    /// Delete the persisted affinity record for `host`.
+    pub fn delete_host_relay_affinity(&self, host: &str) -> CatResult<bool> {
+        let key = normalize_affinity_host_key(host);
+        if key.is_empty() {
+            return Ok(false);
+        }
+        let changed = self.conn.execute(
+            "DELETE FROM host_relay_affinity WHERE host_key = ?1",
+            params![key],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Remove `relay_id` from every `host_relay_affinity` row (called when a relay is deleted or
+    /// its server/port/protocol endpoint changes). Preserves `tested_relay_hosts` history.
+    pub fn prune_relay_id_from_affinities(&self, relay_id: &str) -> CatResult<usize> {
+        self.prune_relay_endpoint_from_affinities(relay_id, None)
+    }
+
+    /// Remove `relay_id` from every `host_relay_affinity` row and optionally drop `drop_tested_host`
+    /// from `tested_relay_hosts` on rows whose remaining `relay_ids` no longer cover that physical
+    /// host (e.g. after editing a relay's port/protocol on the same IP so the UI can re-offer probe).
+    pub fn prune_relay_endpoint_from_affinities(
+        &self,
+        relay_id: &str,
+        drop_tested_host: Option<&str>,
+    ) -> CatResult<usize> {
+        let target = relay_id.trim();
+        let drop_host_norm = drop_tested_host
+            .map(normalize_affinity_host_key)
+            .filter(|h| !h.is_empty());
+        if target.is_empty() && drop_host_norm.is_none() {
+            return Ok(0);
+        }
+        let existing = self.list_host_relay_affinities()?;
+        if existing.is_empty() {
+            return Ok(0);
+        }
+        let mut updates: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+        for (host_key, rec) in existing {
+            let had_relay = !target.is_empty() && rec.relay_ids.iter().any(|id| id == target);
+            let remaining_relays: Vec<String> = if had_relay {
+                rec.relay_ids
+                    .into_iter()
+                    .filter(|id| id != target)
+                    .collect()
+            } else {
+                rec.relay_ids
+            };
+            let had_tested_host = drop_host_norm.as_deref().is_some_and(|dh| {
+                remaining_relays.is_empty()
+                    && rec
+                        .tested_relay_hosts
+                        .iter()
+                        .any(|h| normalize_affinity_host_key(h) == dh)
+            });
+            let remaining_tested: Vec<String> = if had_tested_host {
+                let dh = drop_host_norm.as_deref().unwrap_or("");
+                rec.tested_relay_hosts
+                    .into_iter()
+                    .filter(|h| normalize_affinity_host_key(h) != dh)
+                    .collect()
+            } else {
+                rec.tested_relay_hosts
+            };
+            if had_relay || had_tested_host {
+                updates.push((host_key, remaining_relays, remaining_tested));
+            }
+        }
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "
+                UPDATE host_relay_affinity
+                SET relay_ids_json = ?2,
+                    tested_relay_hosts_json = ?3,
+                    updated_at = ?4
+                WHERE host_key = ?1
+                ",
+            )?;
+            for (host_key, remaining_relays, remaining_tested) in &updates {
+                let r_json = serde_json::to_string(remaining_relays)?;
+                let t_json = serde_json::to_string(remaining_tested)?;
+                stmt.execute(params![host_key, r_json, t_json, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updates.len())
+    }
+
+    /// List deduplicated normalized server host keys for all enabled non-UDP nodes currently marked
+    /// as probe-verified direct fallback (`entry_is_cn = 2`).
+    pub fn list_direct_verified_node_hosts(&self) -> CatResult<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT DISTINCT server, protocol
+            FROM nodes
+            WHERE enabled != 0
+              AND entry_is_cn = 2
+              AND TRIM(server) != ''
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut seen = HashSet::new();
+        let mut hosts = Vec::new();
+        for row in rows {
+            let (server, proto) = row?;
+            if matches!(
+                proto.trim().to_ascii_lowercase().as_str(),
+                "hysteria2" | "hy2" | "hysteria" | "tuic" | "wireguard"
+            ) {
+                continue;
+            }
+            let norm = normalize_affinity_host_key(&server);
+            if !norm.is_empty() && seen.insert(norm.clone()) {
+                hosts.push(norm);
+            }
+        }
+        hosts.sort();
+        Ok(hosts)
+    }
 }
 
 #[cfg(test)]
@@ -605,5 +951,113 @@ mod tests {
         );
         assert_eq!(after_dual.last_speed_ref_node, None);
         assert!(is_relay_throughput_degraded(&after_dual));
+    }
+
+    #[test]
+    fn host_relay_affinity_crud_prune_and_atomic_relay_reorder_roundtrip() {
+        use crate::models::{ProxyNode, SubscriptionKind, SubscriptionRecord};
+        use crate::preaccel::generator::list_direct_hosts_eligible_for_relay_reprobe;
+
+        let storage = Storage::open_in_memory().expect("in-memory storage");
+        storage
+            .upsert_subscription(&SubscriptionRecord {
+                id: "sub-aff".to_string(),
+                name: "Aff Sub".to_string(),
+                kind: SubscriptionKind::Url,
+                url_or_cmd: "https://example.invalid/sub".to_string(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut node = ProxyNode {
+            id: "n-tag-1".to_string(),
+            sub_id: "sub-aff".to_string(),
+            name: "TAG-TW-01".to_string(),
+            protocol: "ss".to_string(),
+            server: "198.51.100.170".to_string(),
+            port: 10086,
+            enabled: true,
+            entry_is_cn: Some(true),
+            entry_direct_verified: true,
+            ..Default::default()
+        };
+        storage.upsert_node(&node).unwrap();
+
+        let r_ali = sample_relay("r-ali", "Ali-SH", "203.0.113.10", 10);
+        let r_cm = sample_relay("r-cm", "CMCC-NJ", "198.51.100.20", 20);
+        let r_cu = sample_relay("r-cu", "CU-SH", "192.0.2.30", 30);
+        storage.upsert_preaccel_relay(&r_ali).unwrap();
+        storage.upsert_preaccel_relay(&r_cm).unwrap();
+        storage.upsert_preaccel_relay(&r_cu).unwrap();
+
+        // Atomic reorder + promote + restore rollback.
+        let snap = storage.list_preaccel_relay_priorities().unwrap();
+        let reordered = storage
+            .reorder_preaccel_relays_atomic(&["r-cm".to_string(), "r-ali".to_string()])
+            .unwrap();
+        let ids_reordered: Vec<&str> = reordered.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids_reordered, vec!["r-cm", "r-ali", "r-cu"]);
+        assert_eq!(reordered[0].priority, 1);
+        assert_eq!(reordered[1].priority, 2);
+        assert_eq!(reordered[2].priority, 3);
+
+        let promoted = storage.promote_preaccel_relay_to_top_atomic("r-cu").unwrap();
+        assert_eq!(promoted[0].id, "r-cu");
+        assert_eq!(promoted[0].priority, 1);
+
+        storage.restore_preaccel_relay_priorities_atomic(&snap).unwrap();
+        let restored = storage.list_preaccel_relays(false).unwrap();
+        assert_eq!(restored[0].id, "r-ali");
+        assert_eq!(restored[0].priority, 10);
+
+        // Host affinity upsert, auto-hydration onto `list_nodes`/`list_node_summaries`/`get_node`,
+        // eligibility check before & after adding a new physical host relay, and prune.
+        storage
+            .upsert_host_relay_affinity(
+                "198.51.100.170.",
+                &[],
+                &["203.0.113.10".to_string()],
+            )
+            .unwrap();
+        let direct_hosts = storage.list_direct_verified_node_hosts().unwrap();
+        assert_eq!(direct_hosts, vec!["198.51.100.170"]);
+        let affs = storage.list_host_relay_affinities().unwrap();
+        let eligible = list_direct_hosts_eligible_for_relay_reprobe(
+            &direct_hosts,
+            &affs,
+            &[r_ali.clone(), r_cm.clone()],
+        );
+        assert_eq!(eligible, vec!["198.51.100.170"]);
+
+        // Once CMCC relay succeeds, affinity attaches and eligibility clears.
+        storage
+            .upsert_host_relay_affinity(
+                "198.51.100.170",
+                &["r-cm".to_string()],
+                &["203.0.113.10".to_string(), "198.51.100.20".to_string()],
+            )
+            .unwrap();
+        node = storage.get_node("n-tag-1").unwrap().unwrap();
+        assert_eq!(node.affinity_relay_ids, vec!["r-cm"]);
+        let summaries = storage.list_node_summaries().unwrap();
+        assert_eq!(summaries[0].affinity_relay_ids, vec!["r-cm"]);
+        let affs2 = storage.list_host_relay_affinities().unwrap();
+        assert!(
+            list_direct_hosts_eligible_for_relay_reprobe(
+                &direct_hosts,
+                &affs2,
+                &[r_ali.clone(), r_cm.clone()],
+            )
+            .is_empty()
+        );
+
+        // Pruning `r-cm` clears relay_ids while keeping tested_relay_hosts intact.
+        assert_eq!(storage.prune_relay_id_from_affinities("r-cm").unwrap(), 1);
+        let after_prune = storage
+            .get_host_relay_affinity("198.51.100.170")
+            .unwrap()
+            .unwrap();
+        assert!(after_prune.relay_ids.is_empty());
+        assert_eq!(after_prune.tested_relay_hosts.len(), 2);
     }
 }

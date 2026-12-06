@@ -6,6 +6,7 @@ use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary;
 use catcloud_core::models::{
     MultiGroup, PreAccelDispatchStrategy, PreAccelRelay, ProbeDefinition, ProbeSnapshot, ProxyNode,
 };
+use catcloud_core::preaccel::{NodePreAccelTarget, resolve_node_preaccel_target};
 use catcloud_core::probe::account_guard::{
     AccountGuardNodeCheckReport, AccountGuardProbeConfig, AccountGuardService,
     AccountGuardVerdict, run_account_guard_probe_for_node_with_config,
@@ -117,84 +118,150 @@ pub(super) async fn probe_nodes_batch_locked(
     std::fs::create_dir_all(&temp_root).map_err(|e| format!("创建隔离验净目录失败：{e}"))?;
 
     let (preaccel_relays, dispatch_strategy) = load_preaccel_probe_plan(st, cfg);
-    let nodes_vec: Vec<ProxyNode> = nodes_and_services.iter().map(|(n, _, _)| n.clone()).collect();
-
-    let probe_core = tokio::select! {
-        biased;
-        _ = cancel_rx.wait_for(|&c| c) => {
-            return Err("cancelled".to_string());
-        }
-        res = IsolatedProbeCore::spawn_with_options_and_preaccel_pool(
-            &mihomo_bin,
-            &temp_root,
-            &st.job_guard,
-            &nodes_vec,
-            &[],
-            DEFAULT_READY_TIMEOUT,
-            &preaccel_relays,
-            dispatch_strategy,
-            cfg.preaccel.lb_strategy,
-            cfg.preaccel.skip_443_native,
-        ) => {
-            res.map_err(|e| format!("启动保号隔离探针核失败：{e}"))?
-        }
+    let host_affinities = if !preaccel_relays.is_empty() {
+        st.storage
+            .lock()
+            .ok()
+            .and_then(|db| db.list_host_relay_affinities().ok())
+    } else {
+        None
     };
 
-    let mut join_set = tokio::task::JoinSet::new();
+    // Partition batch nodes by effective pre-acceleration relay plan:
+    // nodes with active enabled per-host affinity relays are probed through their affinity relays
+    // instead of blindly wrapping through the default global primary relay pool.
+    let mut buckets: Vec<(
+        Option<Vec<String>>,
+        Vec<PreAccelRelay>,
+        PreAccelDispatchStrategy,
+        Vec<(ProxyNode, Vec<AccountGuardService>, usize)>,
+    )> = Vec::new();
     for (node, services, google_home_passes) in nodes_and_services {
-        let Some(port) = probe_core.port_for_node(&node.id) else {
-            continue;
-        };
-        let nid = node.id.clone();
-        let defs = probe_defs.to_vec();
-        let svcs = services.clone();
-        let probe_cfg = AccountGuardProbeConfig {
-            google_home_passes: (*google_home_passes).max(1),
-        };
-        join_set.spawn(async move {
-            let res = run_account_guard_probe_for_node_with_config(
-                port,
-                &nid,
-                &defs,
-                &svcs,
-                per_request_timeout,
-                probe_cfg,
+        if !preaccel_relays.is_empty()
+            && let NodePreAccelTarget::AffinityRelays(aff_relays) = resolve_node_preaccel_target(
+                node,
+                cfg.preaccel.skip_443_native,
+                &preaccel_relays,
+                host_affinities.as_ref(),
             )
-            .await;
-            (nid, res)
-        });
+        {
+            let key: Option<Vec<String>> =
+                Some(aff_relays.iter().map(|r| r.id.clone()).collect());
+            // Clone with `entry_direct_verified = false` and `preaccel_override = Some(true)` so
+            // `IsolatedProbeCore` binds this node to its verified affinity relay pool even when
+            // `entry_is_cn = 2` is retained in SQLite as the fallback safety net.
+            let mut probe_node = node.clone();
+            probe_node.entry_direct_verified = false;
+            probe_node.preaccel_override = Some(true);
+            if let Some(bucket) = buckets.iter_mut().find(|b| b.0 == key) {
+                bucket.3.push((probe_node, services.clone(), *google_home_passes));
+            } else {
+                let relays_owned: Vec<PreAccelRelay> =
+                    aff_relays.into_iter().cloned().collect();
+                buckets.push((
+                    key,
+                    relays_owned,
+                    PreAccelDispatchStrategy::Fallback,
+                    vec![(probe_node, services.clone(), *google_home_passes)],
+                ));
+            }
+        } else if let Some(bucket) = buckets.iter_mut().find(|b| b.0.is_none()) {
+            bucket.3.push((node.clone(), services.clone(), *google_home_passes));
+        } else {
+            buckets.push((
+                None,
+                preaccel_relays.clone(),
+                dispatch_strategy,
+                vec![(node.clone(), services.clone(), *google_home_passes)],
+            ));
+        }
     }
 
     let mut out: HashMap<String, AccountGuardNodeCheckReport> =
         HashMap::with_capacity(nodes_and_services.len());
-    let mut cancelled = false;
-    loop {
-        tokio::select! {
+
+    for (_, bucket_relays, bucket_strategy, bucket_items) in buckets {
+        if *cancel_rx.borrow() || st.shutting_down.load(Ordering::SeqCst) {
+            return Err("cancelled".to_string());
+        }
+        let nodes_vec: Vec<ProxyNode> = bucket_items.iter().map(|(n, _, _)| n.clone()).collect();
+
+        let probe_core = tokio::select! {
             biased;
             _ = cancel_rx.wait_for(|&c| c) => {
-                cancelled = true;
-                join_set.abort_all();
-                break;
+                return Err("cancelled".to_string());
             }
-            next = join_set.join_next() => {
-                match next {
-                    Some(Ok((nid, Ok(report)))) => {
-                        out.insert(nid, report);
+            res = IsolatedProbeCore::spawn_with_options_and_preaccel_pool(
+                &mihomo_bin,
+                &temp_root,
+                &st.job_guard,
+                &nodes_vec,
+                &[],
+                DEFAULT_READY_TIMEOUT,
+                &bucket_relays,
+                bucket_strategy,
+                cfg.preaccel.lb_strategy,
+                cfg.preaccel.skip_443_native,
+            ) => {
+                res.map_err(|e| format!("启动保号隔离探针核失败：{e}"))?
+            }
+        };
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (node, services, google_home_passes) in &bucket_items {
+            let Some(port) = probe_core.port_for_node(&node.id) else {
+                continue;
+            };
+            let nid = node.id.clone();
+            let defs = probe_defs.to_vec();
+            let svcs = services.clone();
+            let probe_cfg = AccountGuardProbeConfig {
+                google_home_passes: (*google_home_passes).max(1),
+            };
+            join_set.spawn(async move {
+                let res = run_account_guard_probe_for_node_with_config(
+                    port,
+                    &nid,
+                    &defs,
+                    &svcs,
+                    per_request_timeout,
+                    probe_cfg,
+                )
+                .await;
+                (nid, res)
+            });
+        }
+
+        let mut cancelled = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|&c| c) => {
+                    cancelled = true;
+                    join_set.abort_all();
+                    break;
+                }
+                next = join_set.join_next() => {
+                    match next {
+                        Some(Ok((nid, Ok(report)))) => {
+                            out.insert(nid, report);
+                        }
+                        Some(Ok((nid, Err(err)))) => {
+                            tracing::debug!(node_id = %nid, "account guard probe error: {err}");
+                        }
+                        Some(Err(_)) => {}
+                        None => break,
                     }
-                    Some(Ok((nid, Err(err)))) => {
-                        tracing::debug!(node_id = %nid, "account guard probe error: {err}");
-                    }
-                    Some(Err(_)) => {}
-                    None => break,
                 }
             }
         }
+
+        let _ = probe_core.shutdown().await;
+        if cancelled || st.shutting_down.load(Ordering::SeqCst) {
+            return Err("cancelled".to_string());
+        }
     }
 
-    let _ = probe_core.shutdown().await;
-    if cancelled || st.shutting_down.load(Ordering::SeqCst) {
-        return Err("cancelled".to_string());
-    }
     Ok(out)
 }
 

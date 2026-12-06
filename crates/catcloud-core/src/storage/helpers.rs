@@ -602,6 +602,7 @@ pub(super) fn row_to_node(row: &Row<'_>) -> rusqlite::Result<ProxyNode> {
         entry_direct_verified: entry_is_cn == Some(2),
         preaccel_eligible: preaccel_eligible != 0,
         preaccel_override: preaccel_override.map(|v| v != 0),
+        affinity_relay_ids: Vec::new(),
         tags,
         enabled: enabled != 0,
     })
@@ -629,6 +630,7 @@ pub(super) fn row_to_node_summary(row: &Row<'_>) -> rusqlite::Result<NodeSummary
         entry_direct_verified: entry_is_cn == Some(2),
         preaccel_eligible: preaccel_eligible != 0,
         preaccel_override: preaccel_override.map(|v| v != 0),
+        affinity_relay_ids: Vec::new(),
         enabled: enabled != 0,
         raw_ip_version: row.get(12)?,
     })
@@ -923,6 +925,22 @@ pub(super) fn migrate_newer_probe_results_in_tx(
                 params![to_node_id, from_row_id],
             )?;
         }
+    }
+
+    // Preserve 24-hour runtime instability records across node ID remapping (subscription refresh /
+    // deduplication / merge) before `DELETE FROM nodes` triggers `ON DELETE CASCADE`.
+    let target_exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ?1)",
+            params![to_node_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)?;
+    if target_exists {
+        tx.execute(
+            "UPDATE node_instability_events SET node_id = ?2 WHERE node_id = ?1",
+            params![from_node_id, to_node_id],
+        )?;
     }
 
     Ok(())

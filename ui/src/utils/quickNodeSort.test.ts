@@ -5,6 +5,7 @@ import test from "node:test";
 import type { ProbeSnapshot, ProxyNode } from "../api/tauri";
 import {
   defaultQuickNodeSortDir,
+  getNodeInstabilityBadgeInfo,
   sortQuickPickerNodes,
 } from "./quickNodeSort.ts";
 
@@ -156,4 +157,153 @@ test("sortQuickPickerNodes supports recommended, latency, download, upload, and 
     sortDir: "desc",
   }).map((n) => n.id);
   assert.deepEqual(nameDesc, [...nameAsc].reverse());
+});
+
+test("sortQuickPickerNodes gently demotes unstable observation-tier nodes behind stable nodes while preserving Google purity redline", () => {
+  const nodes = [
+    makeNode("stable", "稳态节点"),
+    makeNode("storm6h", "近期风暴节点"),
+    makeNode("flaky2", "多次失稳节点"),
+    makeNode("once", "单次失稳节点"),
+    makeNode("dirty", "送中节点"),
+  ];
+
+  const probes: Record<string, ProbeSnapshot> = {
+    stable: makeSnap({
+      node_id: "stable",
+      latency_ms: 140,
+      google_clean: true,
+      unlocked_sites: { gemini: true },
+    }),
+    storm6h: makeSnap({
+      node_id: "storm6h",
+      latency_ms: 60,
+      google_clean: true,
+      unlocked_sites: { gemini: true, claude: true, chatgpt: true, windsurf: true },
+      recent_instability_count: 1,
+      recent_storm_count: 1,
+      recent_6h_storm_count: 1,
+      last_instability_at: "2026-12-06T12:00:00Z",
+    }),
+    flaky2: makeSnap({
+      node_id: "flaky2",
+      latency_ms: 80,
+      google_clean: true,
+      unlocked_sites: { gemini: true, claude: true, chatgpt: true },
+      recent_instability_count: 2,
+      recent_storm_count: 0,
+      recent_6h_storm_count: 0,
+    }),
+    once: makeSnap({
+      node_id: "once",
+      latency_ms: 90,
+      google_clean: true,
+      unlocked_sites: { gemini: true, claude: true },
+      recent_instability_count: 1,
+      recent_storm_count: 0,
+      recent_6h_storm_count: 0,
+    }),
+    dirty: makeSnap({
+      node_id: "dirty",
+      latency_ms: 50,
+      google_clean: false,
+      unlocked_sites: { gemini: true, claude: true, chatgpt: true, windsurf: true },
+    }),
+  };
+
+  const ordered = sortQuickPickerNodes({
+    nodes,
+    probes,
+    currentNodeId: "",
+    sortKey: "recommended",
+    sortDir: "desc",
+  }).map((n) => n.id);
+
+  // Stable tier (once + stable) MUST come before unstable observation tier (storm6h + flaky2),
+  // and clean unstable nodes STILL stay ahead of Google-dirty node.
+  assert.deepEqual(ordered, ["once", "stable", "storm6h", "flaky2", "dirty"]);
+
+  // Badge helper formatting semantics
+  assert.equal(getNodeInstabilityBadgeInfo(probes.stable), null);
+  assert.deepEqual(getNodeInstabilityBadgeInfo(probes.storm6h), {
+    kind: "storm",
+    count: 1,
+    instabilityCount: 1,
+    stormCount: 1,
+    storm6hCount: 1,
+    lastInstabilityAt: "2026-12-06T12:00:00Z",
+  });
+  assert.deepEqual(getNodeInstabilityBadgeInfo(probes.flaky2), {
+    kind: "instability",
+    count: 2,
+    instabilityCount: 2,
+    stormCount: 0,
+    storm6hCount: 0,
+    lastInstabilityAt: null,
+  });
+});
+
+test("untested synthetic instability snapshot ranks behind untested clean node and ahead of real failed probe", () => {
+  const nodes = [
+    makeNode("real-failed", "A-实测失败节点"),
+    makeNode("untested-storm", "B-未测风暴节点"),
+    makeNode("untested-clean", "C-未测干净节点"),
+    makeNode("real-ok", "D-实测健康节点"),
+  ];
+
+  const probes: Record<string, ProbeSnapshot | undefined> = {
+    "real-ok": makeSnap({
+      node_id: "real-ok",
+      tested_at: "2026-12-06T12:00:00Z",
+      ok: true,
+      latency_ms: 95,
+      google_clean: true,
+    }),
+    // Pure runtime-instability synthetic snapshot from backend (`ok: false, tested_at: ""`, empty probe maps)
+    "untested-storm": {
+      node_id: "untested-storm",
+      tested_at: "",
+      ok: false,
+      latency_ms: null,
+      jitter_ms: null,
+      loss_pct: null,
+      up_mbps: null,
+      down_mbps: null,
+      cf_loc: null,
+      yt_gl: null,
+      google_clean: null,
+      google_risk_mismatch: false,
+      keepalive_60s_ok: null,
+      unlocked_sites: {},
+      per_probe_ok: {},
+      per_probe_up_mbps: {},
+      per_probe_down_mbps: {},
+      per_probe_ping_ms: {},
+      recent_instability_count: 1,
+      recent_storm_count: 1,
+      recent_6h_storm_count: 1,
+      last_instability_at: "2026-12-06T12:30:00Z",
+    },
+    "untested-clean": undefined,
+    "real-failed": makeSnap({
+      node_id: "real-failed",
+      tested_at: "2026-12-06T12:00:00Z",
+      ok: false,
+      latency_ms: null,
+      per_probe_ok: { builtin_latency: false },
+    }),
+  };
+
+  const ordered = sortQuickPickerNodes({
+    nodes,
+    probes,
+    currentNodeId: "",
+    sortKey: "recommended",
+    sortDir: "desc",
+  }).map((n) => n.id);
+
+  // Clean untested node MUST rank ahead of synthetic-instability untested storm node
+  // (previously broken because googleCleanTier gave synthetic snap 2 > undefined's 1),
+  // while synthetic untested storm node stays ahead of a genuinely probe-failed node.
+  assert.deepEqual(ordered, ["real-ok", "untested-clean", "untested-storm", "real-failed"]);
 });

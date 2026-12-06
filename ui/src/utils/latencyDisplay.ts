@@ -1,4 +1,5 @@
 import type { NodeHealthHint, ProbeSnapshot } from "../api/tauri";
+import { hasRealProbeData } from "./probeSnapshotMerge.ts";
 
 export type LatencySourceKind = "probe" | "health" | "none";
 export type LatencyHealthState =
@@ -75,13 +76,15 @@ export function resolveNodeDisplayLatency(
     parseTsMs(snap?.per_probe_tested_at?.builtin_latency) ??
     parseTsMs(snap?.tested_at);
 
+  const hasRealProbe = hasRealProbeData(snap);
   const hasExplicitProbeFail = Boolean(
-    snap &&
+    hasRealProbe &&
+      snap &&
       (snap.ok === false ||
         (snap.per_probe_ok?.builtin_latency === false && snapLatencyMs === null))
   );
   const hasValidWarmProbe = Boolean(
-    snap && snap.ok === true && snapLatencyMs !== null
+    hasRealProbe && snap && snap.ok === true && snapLatencyMs !== null
   );
 
   const hintStatus = healthHint?.status;

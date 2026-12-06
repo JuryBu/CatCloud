@@ -67,6 +67,7 @@ import type {
   PreAccelTestResult,
   PreAccelSpeedTestResult,
   PreAccelComparisonResult,
+  RelayAffinityReprobeReport,
   CampusPortalStatus,
   ConnectionsSnapshotDto,
   CoreLogLineDto,
@@ -2608,16 +2609,72 @@ export const previewApi = {
   },
 
   async selectPreAccelRelay(relayId: string): Promise<string> {
-    const found = mockRelays.find((r) => r.id === relayId);
+    const idx = mockRelays.findIndex((r) => r.id === relayId);
+    if (idx >= 0) {
+      const [chosen] = mockRelays.splice(idx, 1);
+      mockRelays.unshift(chosen);
+      mockRelays.forEach((r, i) => {
+        r.priority = i + 1;
+      });
+      mockRuntime.preaccel_relay_name = chosen.name;
+    }
     mockConfig = {
-          ...mockConfig,
-          preaccel: {
-            ...mockConfig.preaccel,
-            active_relay_id: relayId,
-          },
-        };
-    if (found) mockRuntime.preaccel_relay_name = found.name;
+      ...mockConfig,
+      preaccel: {
+        ...mockConfig.preaccel,
+        active_relay_id: relayId,
+        dispatch_strategy: "fallback",
+      },
+    };
     return relayId;
+  },
+
+  async reorderPreAccelRelays(orderedIds: string[]): Promise<PreAccelRelay[]> {
+    const byId = new Map(mockRelays.map((r) => [r.id, r]));
+    const reordered: PreAccelRelay[] = [];
+    const seen = new Set<string>();
+    for (const id of orderedIds) {
+      const hit = byId.get(id);
+      if (hit && !seen.has(id)) {
+        seen.add(id);
+        reordered.push(hit);
+      }
+    }
+    for (const r of mockRelays) {
+      if (!seen.has(r.id)) {
+        reordered.push(r);
+      }
+    }
+    mockRelays.splice(0, mockRelays.length, ...reordered);
+    mockRelays.forEach((r, i) => {
+      r.priority = i + 1;
+    });
+    const topEnabled = mockRelays.find((r) => r.enabled);
+    if (topEnabled) {
+      mockConfig = {
+        ...mockConfig,
+        preaccel: {
+          ...mockConfig.preaccel,
+          active_relay_id: topEnabled.id,
+        },
+      };
+      mockRuntime.preaccel_relay_name = topEnabled.name;
+    }
+    return structuredClone(mockRelays);
+  },
+
+  async getDirectHostsEligibleForRelayReprobe(): Promise<string[]> {
+    return [];
+  },
+
+  async reprobeDirectHostsRelayAffinity(_force = false): Promise<RelayAffinityReprobeReport> {
+    return {
+      checked_hosts: 0,
+      matched_hosts: [],
+      still_direct_hosts: [],
+      reloaded: false,
+      message: "演示模式：当前没有待重新匹配的直连降级主机。",
+    };
   },
 
   async importMmRelayInput(_raw: string): Promise<PreAccelRelay[]> {

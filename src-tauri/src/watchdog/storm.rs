@@ -242,4 +242,17 @@ impl SessionStormTracker {
         });
         drained
     }
+
+    /// Clear buffered dial errors, pending alerts, and start a post-switch cooldown for
+    /// `group_name` so residual `io: read/write on closed pipe` / timeout logs from a departing
+    /// node's force-closed connections are never falsely attributed to the newly selected node.
+    pub fn reset_group_after_switch(&mut self, group_name: &str, now: Instant) {
+        let key = group_name.trim();
+        if key.is_empty() {
+            return;
+        }
+        self.group_errors.remove(key);
+        self.pending_alerts.remove(key);
+        self.last_triggered_at.insert(key.to_string(), now);
+    }
 }

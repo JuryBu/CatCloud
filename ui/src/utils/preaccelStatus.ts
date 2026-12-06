@@ -460,10 +460,12 @@ export function resolvePreAccelSummary(
 }
 
 export {
+  formatCompactRelayShortName,
   getNextPreAccelOverrideCycle,
   isUdpOnlyProtocol,
   resolveNodePreAccelDisposition,
   type NodePreAccelDisposition,
   type NodePreAccelDispositionKind,
   type NodePreAccelInput,
+  type PreAccelAffinityRelayRef,
 } from "./nodePreAccelDisposition";

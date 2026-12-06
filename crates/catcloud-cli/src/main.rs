@@ -154,8 +154,36 @@ fn standard_fallback_root() -> PathBuf {
     std::env::temp_dir().join("CatCloud")
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Windows defaults the primary thread stack to 1 MiB, which can still be tight for deep
+    // debug-mode CLI async/YAML call chains even after boxing heavy command futures. Spawn the
+    // CLI runtime on a 4 MiB stack thread with 4 MiB worker stacks so all subcommands have ample
+    // headroom across both debug and release builds.
+    let builder = std::thread::Builder::new()
+        .name("catcloud-cli-main".to_string())
+        .stack_size(4 * 1024 * 1024);
+    match builder.spawn(run_cli_runtime) {
+        Ok(handle) => {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+        Err(_) => {
+            run_cli_runtime();
+        }
+    }
+}
+
+fn run_cli_runtime() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(4 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("failed to initialize tokio runtime");
+    rt.block_on(async_main());
+}
+
+async fn async_main() {
     catcloud_core::init_crypto_provider();
     let cli = match Cli::try_parse() {
         Ok(parsed) => parsed,
@@ -182,7 +210,7 @@ async fn main() {
         }
     };
 
-    if let Err(err) = commands::dispatch(&paths, cli.json, cli.command).await {
+    if let Err(err) = Box::pin(commands::dispatch(&paths, cli.json, cli.command)).await {
         emit_fatal_error(cli.json, &err);
         std::process::exit(1);
     }

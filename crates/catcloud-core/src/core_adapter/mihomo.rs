@@ -455,11 +455,13 @@ pub fn is_internal_or_preaccel_connection(
         trimmed == crate::core_adapter::PREACCEL_SELECT_GROUP_NAME
             || trimmed == crate::core_adapter::PREACCEL_FALLBACK_GROUP_NAME
             || trimmed == PREACCEL_LB_POOL_GROUP_NAME
+            || trimmed.starts_with(crate::preaccel::PREACCEL_AFFINITY_GROUP_PREFIX)
             || trimmed == "catcloud-probe-relay-pool"
             || trimmed == "catcloud-probe-relay-lb"
             || trimmed.contains("国内预加速入口")
             || trimmed.contains("预加速自动双活")
             || trimmed.contains("预加速多云均衡")
+            || trimmed.contains("预加速亲和")
     });
     if has_preaccel_group {
         return true;

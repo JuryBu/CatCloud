@@ -136,6 +136,9 @@ pub struct ProxyNode {
     pub entry_direct_verified: bool,
     pub preaccel_eligible: bool,
     pub preaccel_override: Option<bool>,
+    /// Optional per-host reachable relay IDs resolved from `host_relay_affinity` at query/compile time.
+    #[serde(default)]
+    pub affinity_relay_ids: Vec<String>,
     pub tags: Vec<String>,
     pub enabled: bool,
 }
@@ -157,10 +160,60 @@ impl Default for ProxyNode {
             entry_direct_verified: false,
             preaccel_eligible: true,
             preaccel_override: None,
+            affinity_relay_ids: Vec::new(),
             tags: Vec::new(),
             enabled: true,
         }
     }
+}
+
+/// Persisted per-host domestic pre-acceleration relay reachability affinity.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct HostRelayAffinity {
+    /// Normalized lowercase host/IP key (trimmed, no trailing dot, no IPv6 brackets).
+    pub host_key: String,
+    /// Relay IDs verified by isolated probe to reach `host_key`.
+    pub relay_ids: Vec<String>,
+    /// Distinct relay physical host keys tested during the last affinity/direct probe.
+    pub tested_relay_hosts: Vec<String>,
+    /// UTC RFC3339 timestamp of the last update.
+    pub updated_at: String,
+}
+
+/// Live runtime instability event category persisted in `node_instability_events`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeInstabilityEventKind {
+    SessionStorm,
+    TotalOutage,
+}
+
+impl NodeInstabilityEventKind {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::SessionStorm => "session_storm",
+            Self::TotalOutage => "total_outage",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "session_storm" => Some(Self::SessionStorm),
+            "total_outage" => Some(Self::TotalOutage),
+            _ => None,
+        }
+    }
+}
+
+/// Aggregated 24-hour runtime instability counters for a single node.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NodeInstabilityStats {
+    pub total_24h: u32,
+    pub storm_24h: u32,
+    pub storm_6h: u32,
+    pub last_at: Option<String>,
 }
 
 /// Lightweight projection of a stored proxy node without deserializing `raw_json` or `tags_json`.
@@ -185,6 +238,8 @@ pub struct NodeSummary {
     pub entry_direct_verified: bool,
     pub preaccel_eligible: bool,
     pub preaccel_override: Option<bool>,
+    #[serde(default)]
+    pub affinity_relay_ids: Vec<String>,
     pub raw_ip_version: Option<String>,
 }
 
@@ -205,6 +260,7 @@ impl Default for NodeSummary {
             entry_direct_verified: false,
             preaccel_eligible: true,
             preaccel_override: None,
+            affinity_relay_ids: Vec::new(),
             raw_ip_version: None,
         }
     }
@@ -444,7 +500,7 @@ pub fn pick_smart_default_node_id(
         }
     }
 
-    let mut best: Option<((u8, u8, u8, u8, u8, u32, u64, String, String), &str)> = None;
+    let mut best: Option<((u8, u8, u8, u8, u8, u8, u32, u64, String, String), &str)> = None;
 
     for node in nodes {
         if !node.enabled || node.id.trim().is_empty() || is_info_proxy_node(node) {
@@ -462,7 +518,9 @@ pub fn pick_smart_default_node_id(
         };
 
         let snap = snapshots.and_then(|map| map.get(&node.id));
-        let (dead_rank, probe_rank, latency_rank) = match snap {
+        let real_snap = snap.filter(|s| s.has_real_probe_data());
+        let instab_tier = node_instability_tier(snap);
+        let (dead_rank, probe_rank, latency_rank) = match real_snap {
             Some(s) if s.ok => {
                 let lat = s
                     .latency_ms
@@ -477,6 +535,7 @@ pub fn pick_smart_default_node_id(
 
         let key = (
             dead_rank,
+            instab_tier,
             r_tier,
             m_tier,
             probe_rank,
@@ -938,6 +997,66 @@ pub struct ProbeSnapshot {
     pub recent_google_dirty_count: u32,
     #[serde(default)]
     pub last_google_dirty_at: Option<String>,
+    #[serde(default)]
+    pub recent_instability_count: u32,
+    #[serde(default)]
+    pub recent_storm_count: u32,
+    #[serde(default)]
+    pub recent_6h_storm_count: u32,
+    #[serde(default)]
+    pub last_instability_at: Option<String>,
+}
+
+/// Shared instability ranking tier derived from persisted 24-hour runtime watchdog events:
+/// - `0`: stable (no recent 6h session storm and < 2 instability events in 24h)
+/// - `1`: unstable observation tier (at least 1 `session_storm` in the last 6h, OR >= 2 total
+///   confirmed `session_storm` / `total_outage` events in the last 24h)
+pub fn node_instability_tier(snap: Option<&ProbeSnapshot>) -> u8 {
+    let Some(s) = snap else {
+        return 0;
+    };
+    if s.recent_6h_storm_count > 0 || s.recent_instability_count >= 2 {
+        1
+    } else {
+        0
+    }
+}
+
+impl ProbeSnapshot {
+    /// Return `true` when this snapshot carries at least one real probe measurement
+    /// (distinguishing probed snapshots from pure runtime-instability synthetic snapshots).
+    pub fn has_real_probe_data(&self) -> bool {
+        !self.tested_at.trim().is_empty()
+            || self.ok
+            || self.latency_ms.is_some()
+            || self.up_mbps.is_some()
+            || self.down_mbps.is_some()
+            || self.google_clean.is_some()
+            || self.keepalive_60s_ok.is_some()
+            || self.ip_clean.is_some()
+            || self
+                .ip_risk_level
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+            || !self.per_probe_ok.is_empty()
+            || !self.unlocked_sites.is_empty()
+    }
+
+    /// Synthesize a minimal snapshot for a node that has persisted 24-hour instability events
+    /// even when it has never been speed-tested (`probe_results` empty), so unprobed storm nodes
+    /// cannot bypass 24-hour anti-reselection guards without ever masquerading as probed/ok.
+    pub fn synthetic_for_instability(node_id: &str, stats: &NodeInstabilityStats) -> Self {
+        Self {
+            node_id: node_id.to_string(),
+            tested_at: String::new(),
+            ok: false,
+            recent_instability_count: stats.total_24h,
+            recent_storm_count: stats.storm_24h,
+            recent_6h_storm_count: stats.storm_6h,
+            last_instability_at: stats.last_at.clone(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Infer the canonical [`ProbeKind`] for well-known built-in probe IDs.
@@ -1913,6 +2032,7 @@ mod tests {
             entry_direct_verified: false,
             preaccel_eligible: true,
             preaccel_override: None,
+            affinity_relay_ids: Vec::new(),
             raw_ip_version: None,
         };
         assert!(summary_v6_name.is_ipv6_only());

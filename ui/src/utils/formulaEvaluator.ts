@@ -10,6 +10,7 @@
 import type { ProbeSnapshot, ProxyNode } from "../api/types.ts";
 import { resolveWindsurfUnlockDisplay } from "./aiUnlockDisplay.ts";
 import { MISSING_LATENCY_PENALTY_MS } from "./latencyDisplay.ts";
+import { hasRealProbeData } from "./probeSnapshotMerge.ts";
 
 export const FORMULA_COST_EFFECTIVE =
   "(up_mbps * 35 + min(down_mbps, 200) * 0.25 - ping_ms * 0.08 - jitter_ms * 0.15) / max(multiplier, 0.25)";
@@ -540,38 +541,39 @@ export function buildEvalContextForNode(
   node: ProxyNode,
   snap: ProbeSnapshot | undefined
 ): EvalContext {
-  const unlockedEntries = snap ? Object.values(snap.unlocked_sites) : [];
+  const realSnap = snap && hasRealProbeData(snap) ? snap : undefined;
+  const unlockedEntries = realSnap ? Object.values(realSnap.unlocked_sites) : [];
   const allUnlocked = unlockedEntries.length > 0 && unlockedEntries.every(Boolean);
-  const ok = snap?.ok ?? false;
+  const ok = realSnap?.ok ?? false;
   const validLatencyMs =
-    typeof snap?.latency_ms === "number" &&
-    Number.isFinite(snap.latency_ms) &&
-    snap.latency_ms > 0
-      ? snap.latency_ms
+    typeof realSnap?.latency_ms === "number" &&
+    Number.isFinite(realSnap.latency_ms) &&
+    realSnap.latency_ms > 0
+      ? realSnap.latency_ms
       : null;
   const effectivePingMs = validLatencyMs ?? MISSING_LATENCY_PENALTY_MS;
 
   return {
     vars: {
-      up_mbps: snap?.up_mbps ?? 0,
-      down_mbps: snap?.down_mbps ?? 0,
+      up_mbps: realSnap?.up_mbps ?? 0,
+      down_mbps: realSnap?.down_mbps ?? 0,
       ping_ms: effectivePingMs,
       latency_ms: effectivePingMs,
-      jitter_ms: snap?.jitter_ms ?? 0,
-      loss_pct: snap?.loss_pct ?? (ok ? 0 : 100),
+      jitter_ms: realSnap?.jitter_ms ?? 0,
+      loss_pct: realSnap?.loss_pct ?? (ok ? 0 : 100),
       multiplier: Number.isFinite(node.multiplier) && node.multiplier >= 0 ? node.multiplier : 1,
-      keepalive_ok: snap?.keepalive_60s_ok === true ? 1 : 0,
-      google_clean: snap?.google_clean === true ? 1 : 0,
-      ip_clean: snap?.ip_clean === true ? 1 : 0,
+      keepalive_ok: realSnap?.keepalive_60s_ok === true ? 1 : 0,
+      google_clean: realSnap?.google_clean === true ? 1 : 0,
+      ip_clean: realSnap?.ip_clean === true ? 1 : 0,
       unlocked: allUnlocked ? 1 : 0,
       is_443_native: node.is_443_native ? 1 : 0,
       ok: ok ? 1 : 0,
     },
-    probeUp: snap?.per_probe_up_mbps ?? {},
-    probeDown: snap?.per_probe_down_mbps ?? {},
-    probePing: snap?.per_probe_ping_ms ?? {},
-    probeOk: snap?.per_probe_ok ?? {},
-    unlockedSites: snap?.unlocked_sites ?? {},
+    probeUp: realSnap?.per_probe_up_mbps ?? {},
+    probeDown: realSnap?.per_probe_down_mbps ?? {},
+    probePing: realSnap?.per_probe_ping_ms ?? {},
+    probeOk: realSnap?.per_probe_ok ?? {},
+    unlockedSites: realSnap?.unlocked_sites ?? {},
   };
 }
 
@@ -590,7 +592,7 @@ export function assessNodeAgainstGates(
   snap: ProbeSnapshot | undefined,
   hardGates: string[]
 ): NodeGateAssessment {
-  if (hardGates.length === 0 || !snap) {
+  if (hardGates.length === 0 || !snap || !hasRealProbeData(snap)) {
     return { hasMeasuredFailure: false, failedReasons: [], allMeasuredAndPassed: false };
   }
 

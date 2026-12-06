@@ -4,7 +4,8 @@
 use super::types::{
     CompileInput, GatewayExportOptions, GatewayExportOutput, GatewayExportProfile,
     PREACCEL_FALLBACK_GROUP_NAME, PREACCEL_LB_GROUP_NAME, PREACCEL_SELECT_GROUP_NAME, insert_bool,
-    insert_str, insert_u64, make_unique_name, push_unique, str_val, string_seq,
+    insert_str, insert_u64, is_preaccel_dialer_target, make_unique_name, push_unique, str_val,
+    string_seq,
 };
 use super::rules::resolve_default_fallback_group_name;
 use super::proxies_net::{build_node_proxy_mapping, strip_dangling_dialer_proxies};
@@ -16,9 +17,11 @@ use crate::core_adapter::port_guard::AllocatedPorts;
 use crate::error::{CatError, CatResult};
 use crate::models::{
     AppConfig, MultiGroup, MultiGroupState, PreAccelRelay, ProxyNode, is_info_proxy_node,
-    is_ipv6_only_node,
 };
-use crate::preaccel::generator::{build_preaccel_compile_plan, host_to_fake_ip_filter};
+use crate::preaccel::generator::{
+    AffinityGroupPoolBuilder, NodePreAccelTarget, build_preaccel_compile_plan,
+    host_to_fake_ip_filter, resolve_node_preaccel_target,
+};
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -438,10 +441,8 @@ fn export_gateway_preferred_nodes(
     .map(ToString::to_string)
     .collect();
 
-    let enabled_relays: Vec<&PreAccelRelay> = relays.iter().filter(|r| r.enabled).collect();
-    let has_enabled_relays = !enabled_relays.is_empty();
-    let relays_support_ipv6 =
-        has_enabled_relays && enabled_relays.iter().all(|r| r.supports_ipv6);
+    let enabled_owned: Vec<PreAccelRelay> = relays.iter().filter(|r| r.enabled).cloned().collect();
+    let has_enabled_relays = !enabled_owned.is_empty();
     let mut effective_preaccel_cfg = cfg.preaccel.clone();
     if !effective_preaccel_cfg.enabled && has_enabled_relays {
         effective_preaccel_cfg.enabled = true;
@@ -485,6 +486,16 @@ fn export_gateway_preferred_nodes(
         );
     }
 
+    let mut relay_id_to_name: HashMap<String, String> = HashMap::new();
+    for (rid, rname) in preaccel_plan
+        .ordered_relay_ids
+        .iter()
+        .zip(preaccel_plan.ordered_relay_names.iter())
+    {
+        relay_id_to_name.insert(rid.clone(), rname.clone());
+    }
+    let mut affinity_reserved_names: HashSet<String> = used_names.clone();
+    let mut affinity_builder = AffinityGroupPoolBuilder::new();
     let mut preferred_proxy_names: Vec<String> = Vec::with_capacity(preferred_nodes.len());
     for node in &preferred_nodes {
         let base_name = if node.name.trim().is_empty() {
@@ -493,6 +504,7 @@ fn export_gateway_preferred_nodes(
             node.name.trim().to_string()
         };
         let unique_name = make_unique_name(&base_name, &mut used_names);
+        affinity_reserved_names.insert(unique_name.clone());
         let mut proxy_map = build_node_proxy_mapping(node, &unique_name)?;
 
         let server_candidate = {
@@ -514,26 +526,57 @@ fn export_gateway_preferred_nodes(
         }
 
         if preaccel_plan.active {
-            let wants_preaccel = node.should_apply_preaccel(effective_preaccel_cfg.skip_443_native);
-            let skip_for_ipv6 = wants_preaccel
-                && !relays_support_ipv6
-                && is_ipv6_only_node(node)
-                && node.preaccel_override != Some(true);
-            if wants_preaccel && !skip_for_ipv6 {
-                insert_str(&mut proxy_map, "dialer-proxy", PREACCEL_SELECT_GROUP_NAME);
-            } else if proxy_map.get("dialer-proxy").and_then(Value::as_str)
-                == Some(PREACCEL_SELECT_GROUP_NAME)
-            {
-                proxy_map.shift_remove("dialer-proxy");
+            match resolve_node_preaccel_target(
+                node,
+                effective_preaccel_cfg.skip_443_native,
+                &enabled_owned,
+                None,
+            ) {
+                NodePreAccelTarget::AffinityRelays(aff_relays) => {
+                    if let Some(group_name) = affinity_builder.allocate_group_for_relays(
+                        &aff_relays,
+                        &relay_id_to_name,
+                        &preaccel_plan.effective_probe_url,
+                        preaccel_plan.effective_probe_interval_sec,
+                        &mut affinity_reserved_names,
+                    ) {
+                        used_names.insert(group_name.clone());
+                        insert_str(&mut proxy_map, "dialer-proxy", &group_name);
+                    } else if proxy_map
+                        .get("dialer-proxy")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_preaccel_dialer_target)
+                    {
+                        proxy_map.shift_remove("dialer-proxy");
+                    }
+                }
+                NodePreAccelTarget::GlobalSelect => {
+                    insert_str(&mut proxy_map, "dialer-proxy", PREACCEL_SELECT_GROUP_NAME);
+                }
+                NodePreAccelTarget::None { .. } => {
+                    if proxy_map
+                        .get("dialer-proxy")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_preaccel_dialer_target)
+                    {
+                        proxy_map.shift_remove("dialer-proxy");
+                    }
+                }
             }
-        } else if proxy_map.get("dialer-proxy").and_then(Value::as_str)
-            == Some(PREACCEL_SELECT_GROUP_NAME)
+        } else if proxy_map
+            .get("dialer-proxy")
+            .and_then(Value::as_str)
+            .is_some_and(is_preaccel_dialer_target)
         {
             proxy_map.shift_remove("dialer-proxy");
         }
 
         compiled_proxies.push(Value::Mapping(proxy_map));
         preferred_proxy_names.push(unique_name);
+    }
+
+    if preaccel_plan.active {
+        proxy_groups.extend(affinity_builder.into_groups());
     }
 
     if preferred_proxy_names.is_empty() {

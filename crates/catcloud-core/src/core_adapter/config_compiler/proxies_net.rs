@@ -2,7 +2,7 @@
 //! pruning, Sniffer/DNS/TUN builders, and proxy YAML mapping helpers.
 
 use super::types::{
-    CompileInput, PREACCEL_SELECT_GROUP_NAME, insert_bool, insert_str, insert_u64, push_unique,
+    CompileInput, insert_bool, insert_str, insert_u64, is_preaccel_dialer_target, push_unique,
     str_val, string_seq,
 };
 use super::rules::{expand_group_match_rule, extract_mihomo_rule_target};
@@ -75,8 +75,7 @@ pub(super) fn strip_dangling_dialer_proxies(
                 let is_preaccel = map
                     .get("dialer-proxy")
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    == Some(PREACCEL_SELECT_GROUP_NAME);
+                    .is_some_and(is_preaccel_dialer_target);
                 map.shift_remove("dialer-proxy");
                 if is_preaccel {
                     removed_preaccel += 1;
@@ -370,7 +369,7 @@ fn expand_chained_dialer_nodes<'a>(
                 .get("dialer-proxy")
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != PREACCEL_SELECT_GROUP_NAME)
+                .filter(|s| !s.is_empty() && !is_preaccel_dialer_target(s))
             else {
                 continue;
             };

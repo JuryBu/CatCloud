@@ -121,7 +121,11 @@ export function PreAccelPage() {
   const [savingCampusGuard, setSavingCampusGuard] = useState(false);
   const [probeUrl, setProbeUrl] = useState<string>(config.preaccel.probe_url);
   const [relays, setRelays] = useState<PreAccelRelay[]>(storeRelays);
+  const [reorderingRelay, setReorderingRelay] = useState(false);
+  const reorderingRelayRef = useRef(false);
   const [failoverBusy, setFailoverBusy] = useState(false);
+  const [eligibleReprobeHosts, setEligibleReprobeHosts] = useState<string[]>([]);
+  const [reprobingAffinity, setReprobingAffinity] = useState(false);
 
   // Add Relay Modal & import warnings banner
   const [showAddModal, setShowAddModal] = useState(false);
@@ -229,9 +233,22 @@ export function PreAccelPage() {
     }
   }, [config.preaccel, initialized, showProbeModal]);
 
+  const refreshEligibleReprobeHosts = useCallback(async () => {
+    try {
+      const hosts = await catcloudApi.getDirectHostsEligibleForRelayReprobe();
+      setEligibleReprobeHosts(Array.isArray(hosts) ? hosts : []);
+    } catch {
+      // Non-fatal: keep previous hint state without interrupting relay operations.
+    }
+  }, []);
+
   useEffect(() => {
     void appActions.refreshGlobalPreAccelStatus();
   }, []);
+
+  useEffect(() => {
+    void refreshEligibleReprobeHosts();
+  }, [refreshEligibleReprobeHosts, relays, nodes]);
 
   const installBusy =
     installingDriver ||
@@ -862,39 +879,40 @@ export function PreAccelPage() {
   };
 
   const handleMoveRelay = async (id: string, direction: -1 | 1) => {
+    if (reorderingRelayRef.current) return;
     const idx = sortedRelays.findIndex((r) => r.id === id);
     const swapIdx = idx + direction;
     if (idx < 0 || swapIdx < 0 || swapIdx >= sortedRelays.length) return;
 
+    reorderingRelayRef.current = true;
+    setReorderingRelay(true);
     const reordered = [...sortedRelays];
     const [moved] = reordered.splice(idx, 1);
     reordered.splice(swapIdx, 0, moved);
 
+    const newOrderedIds = reordered.map((r) => r.id);
     const normalized = reordered.map((r, i) => ({ ...r, priority: i + 1 }));
-    const changed = normalized.filter((r) => {
-      const old = relays.find((item) => item.id === r.id);
-      return !old || old.priority !== r.priority;
-    });
-
     const prevRelays = relays;
     setRelays(normalized);
     try {
-      for (const item of changed) {
-        await catcloudApi.upsertPreAccelRelay(item);
-      }
-      appActions.syncPreAccelRelays(normalized);
-      const isMultiCloudLbMode = isMultiCloudLbActive || isMultiCloudLbStrategy;
-      if (!isMultiCloudLbMode && (idx === 0 || swapIdx === 0) && normalized[0]?.enabled) {
-        await catcloudApi.selectPreAccelRelay(normalized[0].id);
-        const freshCfg = await catcloudApi.getConfig();
-        appActions.syncConfig(freshCfg);
-      }
-      const rt = await catcloudApi.getRuntimeInfo();
+      // Single atomic backend call: updates priorities transactionally, syncs top active_relay_id
+      // when applicable, and executes at most one smooth L2 hot reload with automatic rollback.
+      const updatedRelays = await catcloudApi.reorderPreAccelRelays(newOrderedIds);
+      setRelays(updatedRelays);
+      appActions.syncPreAccelRelays(updatedRelays);
+      const [freshCfg, rt] = await Promise.all([
+        catcloudApi.getConfig(),
+        catcloudApi.getRuntimeInfo(),
+      ]);
+      appActions.syncConfig(freshCfg);
       appActions.syncRuntime(rt);
       await appActions.refreshGlobalPreAccelStatus();
     } catch (err) {
       setRelays(prevRelays);
       appActions.showToast(`调整线路顺序失败：${formatErrorMessage(err)}`, "warn");
+    } finally {
+      reorderingRelayRef.current = false;
+      setReorderingRelay(false);
     }
   };
 
@@ -965,13 +983,16 @@ export function PreAccelPage() {
     const switchingFromMultiCloudLb = isMultiCloudLbActive;
 
     try {
-      // Single atomic backend call: updates dispatch_strategy=fallback + active_relay_id
-      // and triggers at most one hot reload instead of cascading saveConfig + per-relay upserts.
+      // Single atomic backend call: promotes target relay to #1 priority, sets
+      // dispatch_strategy=fallback + active_relay_id, and triggers at most one smooth L2 hot reload.
       await catcloudApi.selectPreAccelRelay(relay.id);
-      const [freshCfg, rt] = await Promise.all([
+      const [freshRelays, freshCfg, rt] = await Promise.all([
+        catcloudApi.listPreAccelRelays(),
         catcloudApi.getConfig(),
         catcloudApi.getRuntimeInfo(),
       ]);
+      setRelays(freshRelays);
+      appActions.syncPreAccelRelays(freshRelays);
       appActions.syncConfig(freshCfg);
       appActions.syncRuntime(rt);
       await appActions.refreshGlobalPreAccelStatus();
@@ -984,6 +1005,38 @@ export function PreAccelPage() {
       );
     } catch (err) {
       appActions.showToast(`设置主力线路失败：${formatErrorMessage(err)}`, "warn");
+    }
+  };
+
+  const handleReprobeDirectHostsAffinity = async () => {
+    if (reprobingAffinity || isProbeEngineBusy) return;
+    setReprobingAffinity(true);
+    try {
+      const report = await catcloudApi.reprobeDirectHostsRelayAffinity(false);
+      const [freshNodes, freshRelays, rt] = await Promise.all([
+        catcloudApi.listNodes(),
+        catcloudApi.listPreAccelRelays(),
+        catcloudApi.getRuntimeInfo(),
+      ]);
+      appActions.syncNodes(freshNodes);
+      setRelays(freshRelays);
+      appActions.syncPreAccelRelays(freshRelays);
+      appActions.syncRuntime(rt);
+      await refreshEligibleReprobeHosts();
+      appActions.showToast(
+        report.message,
+        report.matched_hosts.length > 0 ? "ok" : "info",
+        5000
+      );
+    } catch (err) {
+      appActions.showToast(
+        formatI18nTemplate(dict.preaccel.affinityReprobeFailToast, {
+          err: formatErrorMessage(err),
+        }),
+        "warn"
+      );
+    } finally {
+      setReprobingAffinity(false);
     }
   };
 
@@ -1449,6 +1502,41 @@ export function PreAccelPage() {
               </div>
             )}
 
+            {eligibleReprobeHosts.length > 0 && (
+              <div
+                data-testid="preaccel-affinity-reprobe-banner"
+                className="mb-4 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/55 px-3.5 py-2.5 text-xs"
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-2 text-[var(--text-secondary)]">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                  <span className="min-w-0 break-words">
+                    {formatI18nTemplate(dict.preaccel.affinityReprobeBanner, {
+                      count: eligibleReprobeHosts.length,
+                    })}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="preaccel-affinity-reprobe-btn"
+                  disabled={reprobingAffinity || isProbeEngineBusy}
+                  onClick={() => void handleReprobeDirectHostsAffinity()}
+                  title={dict.preaccel.affinityReprobeBtnTooltip}
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--accent)]/50 bg-[var(--card)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--accent-ink)] disabled:cursor-not-allowed disabled:opacity-55"
+                >
+                  {reprobingAffinity ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3 w-3" />
+                  )}
+                  <span>
+                    {reprobingAffinity
+                      ? dict.preaccel.affinityReprobeRunningBtn
+                      : dict.preaccel.affinityReprobeBtn}
+                  </span>
+                </button>
+              </div>
+            )}
+
             {/* 中转机卡片列表 */}
             <div className="grid grid-cols-1 gap-3.5 min-[1160px]:grid-cols-2">
               {sortedRelays.map((relay, idx) => {
@@ -1494,6 +1582,7 @@ export function PreAccelPage() {
                     isProbing={isProbing}
                     isSpeedTesting={isSpeedTesting}
                     isProbeEngineBusy={isProbeEngineBusy}
+                    isReordering={reorderingRelay}
                     isMultiCloudLbActive={isMultiCloudLbActive}
                     canSetPrimary={canSetPrimary}
                     validChainMs={validChainMs}

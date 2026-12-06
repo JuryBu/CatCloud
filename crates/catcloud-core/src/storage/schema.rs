@@ -5,7 +5,7 @@ use super::helpers::{
 };
 use super::{BackupDbSnapshot, CURRENT_SCHEMA_VERSION, Storage};
 use crate::error::CatResult;
-use crate::models::{MultiGroup, PreAccelRelay, ProbeDefinition};
+use crate::models::{HostRelayAffinity, MultiGroup, PreAccelRelay, ProbeDefinition};
 use std::collections::HashSet;
 
 impl Storage {
@@ -195,6 +195,28 @@ impl Storage {
                     "INTEGER NOT NULL DEFAULT 0",
                 )?;
             }
+            if current < 10 {
+                tx.execute_batch(
+                    "
+                    CREATE TABLE IF NOT EXISTS host_relay_affinity (
+                        host_key TEXT PRIMARY KEY NOT NULL,
+                        relay_ids_json TEXT NOT NULL DEFAULT '[]',
+                        tested_relay_hosts_json TEXT NOT NULL DEFAULT '[]',
+                        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                    );
+                    CREATE TABLE IF NOT EXISTS node_instability_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        node_id TEXT NOT NULL,
+                        event_kind TEXT NOT NULL,
+                        detail TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_node_instability_node_time
+                        ON node_instability_events(node_id, created_at);
+                    ",
+                )?;
+            }
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION as i64)?;
             Ok(())
         })
@@ -207,27 +229,41 @@ impl Storage {
     /// Capture a consistent snapshot of `multi_groups`, `preaccel_relays`, and
     /// `probe_definitions` before mutating SQLite during backup restore.
     pub fn capture_backup_db_snapshot(&self) -> CatResult<BackupDbSnapshot> {
+        let mut host_affinities: Vec<HostRelayAffinity> = self
+            .list_host_relay_affinities()?
+            .into_values()
+            .collect();
+        host_affinities.sort_by(|a, b| a.host_key.cmp(&b.host_key));
         Ok(BackupDbSnapshot {
             groups: self.list_multi_groups()?,
             relays: self.list_preaccel_relays(false)?,
             probes: self.list_probe_definitions()?,
+            host_affinities,
         })
     }
 
-    /// Atomically apply `groups`, `relays`, and `probes` inside a single SQLite transaction.
-    ///
-    /// - Any validation or SQL failure rolls back the entire transaction cleanly.
-    /// - When `replace_all == true` (e.g. rolling back to a prior [`BackupDbSnapshot`]), all
-    ///   target rows are upserted in place and only extra rows whose IDs are absent from the
-    ///   snapshot are deleted, preserving `probe_results` foreign-key references for surviving
-    ///   `probe_definitions` (never cascading a full wipe).
-    /// - When `replace_all == false` and `!probes.is_empty()`, legacy built-in probe migrations
-    ///   run inside the same transaction so old backups never leave broken built-in rows.
     pub fn apply_backup_entities_atomic(
         &mut self,
         groups: &[MultiGroup],
         relays: &[PreAccelRelay],
         probes: &[ProbeDefinition],
+        replace_all: bool,
+    ) -> CatResult<()> {
+        self.apply_backup_entities_atomic_with_affinities(
+            groups,
+            relays,
+            probes,
+            None,
+            replace_all,
+        )
+    }
+
+    pub fn apply_backup_entities_atomic_with_affinities(
+        &mut self,
+        groups: &[MultiGroup],
+        relays: &[PreAccelRelay],
+        probes: &[ProbeDefinition],
+        host_affinities: Option<&[HostRelayAffinity]>,
         replace_all: bool,
     ) -> CatResult<()> {
         self.in_transaction(|tx| {
@@ -241,9 +277,9 @@ impl Storage {
                 upsert_probe_definition_with_conn(tx, probe)?;
             }
 
+            let keep_relays: HashSet<&str> = relays.iter().map(|r| r.id.as_str()).collect();
             if replace_all {
                 let keep_groups: HashSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
-                let keep_relays: HashSet<&str> = relays.iter().map(|r| r.id.as_str()).collect();
                 let keep_probes: HashSet<&str> = probes.iter().map(|p| p.id.as_str()).collect();
 
                 delete_ids_not_in_tx(tx, "multi_groups", &keep_groups)?;
@@ -251,6 +287,73 @@ impl Storage {
                 delete_ids_not_in_tx(tx, "probe_definitions", &keep_probes)?;
             } else if !probes.is_empty() {
                 seed_builtin_probes_in_tx(tx)?;
+            }
+
+            if let Some(affinities) = host_affinities {
+                if replace_all {
+                    tx.execute("DELETE FROM host_relay_affinity", [])?;
+                }
+                for aff in affinities {
+                    let norm_host =
+                        crate::storage::preaccel_rules::normalize_affinity_host_key(&aff.host_key);
+                    if norm_host.is_empty() {
+                        continue;
+                    }
+                    let filtered_ids: Vec<String> = aff
+                        .relay_ids
+                        .iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|id| {
+                            !id.is_empty() && (!replace_all || keep_relays.contains(id.as_str()))
+                        })
+                        .collect();
+                    let relay_ids_json = serde_json::to_string(&filtered_ids)?;
+                    let tested_json = serde_json::to_string(&aff.tested_relay_hosts)?;
+                    let updated_at = if aff.updated_at.trim().is_empty() {
+                        chrono::Utc::now().to_rfc3339()
+                    } else {
+                        aff.updated_at.clone()
+                    };
+                    tx.execute(
+                        "
+                        INSERT INTO host_relay_affinity (host_key, relay_ids_json, tested_relay_hosts_json, updated_at)
+                        VALUES (?1, ?2, ?3, ?4)
+                        ON CONFLICT(host_key) DO UPDATE SET
+                            relay_ids_json = excluded.relay_ids_json,
+                            tested_relay_hosts_json = excluded.tested_relay_hosts_json,
+                            updated_at = excluded.updated_at
+                        ",
+                        rusqlite::params![norm_host, relay_ids_json, tested_json, updated_at],
+                    )?;
+                }
+            } else if replace_all {
+                // Prune dangling relay IDs from existing host_relay_affinity rows when restoring
+                // a legacy snapshot that predates `host_affinities`.
+                let mut stmt = tx.prepare(
+                    "SELECT host_key, relay_ids_json, tested_relay_hosts_json, updated_at FROM host_relay_affinity",
+                )?;
+                let existing: Vec<(String, String, String, String)> = stmt
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                for (host_key, relay_ids_json, _tested_json, _updated_at) in existing {
+                    let old_ids: Vec<String> =
+                        serde_json::from_str(&relay_ids_json).unwrap_or_default();
+                    let next_ids: Vec<String> = old_ids
+                        .iter()
+                        .filter(|id| keep_relays.contains(id.as_str()))
+                        .cloned()
+                        .collect();
+                    if next_ids.len() != old_ids.len() {
+                        let next_json = serde_json::to_string(&next_ids)?;
+                        tx.execute(
+                            "UPDATE host_relay_affinity SET relay_ids_json = ?2 WHERE host_key = ?1",
+                            rusqlite::params![host_key, next_json],
+                        )?;
+                    }
+                }
             }
 
             Ok(())

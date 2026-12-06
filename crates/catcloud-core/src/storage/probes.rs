@@ -5,7 +5,8 @@ use super::helpers::{
 };
 use crate::error::{CatError, CatResult};
 use crate::models::{
-    ProbeDefinition, ProbeKind, ProbeResultRecord, ProbeSnapshot, infer_builtin_probe_kind,
+    NodeInstabilityEventKind, NodeInstabilityStats, ProbeDefinition, ProbeKind, ProbeResultRecord,
+    ProbeSnapshot, infer_builtin_probe_kind,
 };
 use rusqlite::{OptionalExtension, params, params_from_iter};
 use std::collections::{HashMap, HashSet};
@@ -206,6 +207,155 @@ impl Storage {
         Ok(stats
             .into_iter()
             .map(|(nid, (count, latest))| (nid, (count, latest.map(|(_, raw)| raw))))
+            .collect())
+    }
+
+    /// Persist a runtime instability event (`session_storm` or `total_outage`) for `node_id`
+    /// at the current UTC timestamp, automatically pruning rows older than 72 hours.
+    pub fn record_node_instability_event(
+        &self,
+        node_id: &str,
+        kind: NodeInstabilityEventKind,
+        detail: &str,
+    ) -> CatResult<i64> {
+        self.record_node_instability_event_at(node_id, kind, detail, chrono::Utc::now())
+    }
+
+    /// Persist a runtime instability event at an explicit UTC timestamp `created_at_utc`
+    /// (deterministic for unit tests) and prune stale rows older than 72 hours.
+    pub fn record_node_instability_event_at(
+        &self,
+        node_id: &str,
+        kind: NodeInstabilityEventKind,
+        detail: &str,
+        created_at_utc: chrono::DateTime<chrono::Utc>,
+    ) -> CatResult<i64> {
+        let trimmed_id = node_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(CatError::Validation("node_id cannot be empty".into()));
+        }
+        let ts = created_at_utc.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let prune_cutoff = (created_at_utc - chrono::Duration::hours(72))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        self.conn.execute(
+            "
+            INSERT INTO node_instability_events (node_id, event_kind, detail, created_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ",
+            params![trimmed_id, kind.as_db_str(), detail.trim(), ts],
+        )?;
+        let row_id = self.conn.last_insert_rowid();
+        let _ = self.conn.execute(
+            "DELETE FROM node_instability_events WHERE created_at < ?1",
+            params![prune_cutoff],
+        );
+        Ok(row_id)
+    }
+
+    /// Delete all persisted instability events for `node_id` (e.g. explicit user reset).
+    pub fn clear_node_instability_events(&self, node_id: &str) -> CatResult<usize> {
+        let trimmed = node_id.trim();
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        let changed = self.conn.execute(
+            "DELETE FROM node_instability_events WHERE node_id = ?1",
+            params![trimmed],
+        )?;
+        Ok(changed)
+    }
+
+    /// Batch-aggregate 24-hour and 6-hour runtime instability stats for `node_ids`.
+    ///
+    /// Uses a 25-hour RFC3339 SQL lower bound against `idx_node_instability_node_time` to avoid
+    /// `+00:00` vs `Z` boundary drift, then applies exact 24h and 6h UTC cutoffs in Rust.
+    pub fn load_recent_instability_stats_for_nodes(
+        &self,
+        node_ids: &[String],
+        now_utc: chrono::DateTime<chrono::Utc>,
+    ) -> CatResult<HashMap<String, NodeInstabilityStats>> {
+        if node_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let cutoff_25h = (now_utc - chrono::Duration::hours(25))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        let cutoff_24h = now_utc - chrono::Duration::hours(24);
+        let cutoff_6h = now_utc - chrono::Duration::hours(6);
+
+        let mut acc: HashMap<
+            String,
+            (u32, u32, u32, Option<(chrono::DateTime<chrono::Utc>, String)>),
+        > = HashMap::new();
+
+        for chunk in node_ids.chunks(500) {
+            let placeholders = make_placeholders(chunk.len());
+            let sql = format!(
+                "
+                SELECT node_id, event_kind, created_at
+                FROM node_instability_events
+                WHERE node_id IN ({placeholders})
+                  AND created_at >= ?
+                "
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut query_params: Vec<&str> = Vec::with_capacity(chunk.len() + 1);
+            for nid in chunk {
+                query_params.push(nid.as_str());
+            }
+            query_params.push(cutoff_25h.as_str());
+
+            let rows = stmt.query_map(params_from_iter(query_params), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+
+            for row in rows {
+                let (nid, kind_raw, created_at) = row?;
+                let Some(kind) = NodeInstabilityEventKind::from_db_str(&kind_raw) else {
+                    continue;
+                };
+                let Ok(parsed_dt) = chrono::DateTime::parse_from_rfc3339(created_at.trim()) else {
+                    continue;
+                };
+                let dt_utc = parsed_dt.with_timezone(&chrono::Utc);
+                if dt_utc < cutoff_24h {
+                    continue;
+                }
+                let entry = acc.entry(nid).or_insert((0, 0, 0, None));
+                entry.0 = entry.0.saturating_add(1);
+                if kind == NodeInstabilityEventKind::SessionStorm {
+                    entry.1 = entry.1.saturating_add(1);
+                    if dt_utc >= cutoff_6h {
+                        entry.2 = entry.2.saturating_add(1);
+                    }
+                }
+                let replace_latest = match &entry.3 {
+                    None => true,
+                    Some((cur_dt, _)) => dt_utc > *cur_dt,
+                };
+                if replace_latest {
+                    entry.3 = Some((dt_utc, created_at));
+                }
+            }
+        }
+
+        Ok(acc
+            .into_iter()
+            .map(|(nid, (total_24h, storm_24h, storm_6h, latest))| {
+                (
+                    nid,
+                    NodeInstabilityStats {
+                        total_24h,
+                        storm_24h,
+                        storm_6h,
+                        last_at: latest.map(|(_, raw)| raw),
+                    },
+                )
+            })
             .collect())
     }
 
@@ -438,8 +588,18 @@ impl Storage {
         node_id: &str,
         primary_probe_id: Option<&str>,
     ) -> CatResult<Option<ProbeSnapshot>> {
+        let now_utc = chrono::Utc::now();
+        let ids = [node_id.to_string()];
+        let instability_stats = self.load_recent_instability_stats_for_nodes(&ids, now_utc)?;
         let latest = self.latest_probe_results_for_node(node_id)?;
         if latest.is_empty() {
+            if let Some(stats) = instability_stats.get(node_id) {
+                if stats.total_24h > 0 {
+                    return Ok(Some(ProbeSnapshot::synthetic_for_instability(
+                        node_id, stats,
+                    )));
+                }
+            }
             return Ok(None);
         }
         let probe_kinds = self.load_probe_kind_map()?;
@@ -454,19 +614,24 @@ impl Storage {
             &probe_kinds,
             primary_probe_id,
         )?;
-        let ids = [node_id.to_string()];
-        let dirty_stats =
-            self.load_recent_google_dirty_stats_for_nodes(&ids, chrono::Utc::now())?;
+        let dirty_stats = self.load_recent_google_dirty_stats_for_nodes(&ids, now_utc)?;
         if let Some((count, last_at)) = dirty_stats.get(node_id) {
             snap.recent_google_dirty_count = *count;
             snap.last_google_dirty_at = last_at.clone();
+        }
+        if let Some(stats) = instability_stats.get(node_id) {
+            snap.recent_instability_count = stats.total_24h;
+            snap.recent_storm_count = stats.storm_24h;
+            snap.recent_6h_storm_count = stats.storm_6h;
+            snap.last_instability_at = stats.last_at.clone();
         }
         Ok(Some(snap))
     }
 
     /// Batch-fetch aggregated snapshots for multiple nodes in a single SQL query,
-    /// enriched with historical valid throughput backfill (when latest upload/download failed)
-    /// and exact 24-hour confirmed Google dirty counts and latest timestamps.
+    /// enriched with historical valid throughput backfill (when latest upload/download failed),
+    /// exact 24-hour confirmed Google dirty counts, and 24-hour runtime instability records
+    /// (synthesizing a minimal snapshot when an unprobed node already carries recent instability).
     pub fn get_probe_snapshots_batch(
         &self,
         node_ids: &[String],
@@ -476,33 +641,36 @@ impl Storage {
         if node_ids.is_empty() {
             return Ok(out);
         }
+        let now_utc = chrono::Utc::now();
         let probe_kinds = self.load_probe_kind_map()?;
-        let placeholders = make_placeholders(node_ids.len());
-        let sql = format!(
-            "
-            SELECT node_id, probe_id, tested_at, ok, latency_ms, jitter_ms, loss_pct,
-                   up_mbps, down_mbps, cf_loc, yt_gl, google_clean, keepalive_60s_ok,
-                   unlocked_map_json, detail, ip_clean, ip_risk_level, ip_asn, ip_risk_flags
-            FROM (
-                SELECT *,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY node_id, probe_id
-                           ORDER BY tested_at DESC, id DESC
-                       ) AS rn
-                FROM probe_results
-                WHERE node_id IN ({placeholders})
-            )
-            WHERE rn = 1
-            ORDER BY node_id ASC, tested_at DESC, probe_id ASC
-            "
-        );
-
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(node_ids.iter()), row_to_probe_result)?;
         let mut grouped: HashMap<String, Vec<ProbeResultRecord>> = HashMap::new();
-        for row in rows {
-            let rec = row?;
-            grouped.entry(rec.node_id.clone()).or_default().push(rec);
+        for chunk in node_ids.chunks(500) {
+            let placeholders = make_placeholders(chunk.len());
+            let sql = format!(
+                "
+                SELECT node_id, probe_id, tested_at, ok, latency_ms, jitter_ms, loss_pct,
+                       up_mbps, down_mbps, cf_loc, yt_gl, google_clean, keepalive_60s_ok,
+                       unlocked_map_json, detail, ip_clean, ip_risk_level, ip_asn, ip_risk_flags
+                FROM (
+                    SELECT *,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY node_id, probe_id
+                               ORDER BY tested_at DESC, id DESC
+                           ) AS rn
+                    FROM probe_results
+                    WHERE node_id IN ({placeholders})
+                )
+                WHERE rn = 1
+                ORDER BY node_id ASC, tested_at DESC, probe_id ASC
+                "
+            );
+
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), row_to_probe_result)?;
+            for row in rows {
+                let rec = row?;
+                grouped.entry(rec.node_id.clone()).or_default().push(rec);
+            }
         }
 
         for (nid, recs) in grouped {
@@ -523,12 +691,27 @@ impl Storage {
             }
             let present_ids: Vec<String> = out.keys().cloned().collect();
             let dirty_stats =
-                self.load_recent_google_dirty_stats_for_nodes(&present_ids, chrono::Utc::now())?;
+                self.load_recent_google_dirty_stats_for_nodes(&present_ids, now_utc)?;
             for (nid, (count, last_at)) in dirty_stats {
                 if let Some(snap) = out.get_mut(&nid) {
                     snap.recent_google_dirty_count = count;
                     snap.last_google_dirty_at = last_at;
                 }
+            }
+        }
+
+        let instability_stats = self.load_recent_instability_stats_for_nodes(node_ids, now_utc)?;
+        for (nid, stats) in instability_stats {
+            if stats.total_24h == 0 {
+                continue;
+            }
+            if let Some(snap) = out.get_mut(&nid) {
+                snap.recent_instability_count = stats.total_24h;
+                snap.recent_storm_count = stats.storm_24h;
+                snap.recent_6h_storm_count = stats.storm_6h;
+                snap.last_instability_at = stats.last_at;
+            } else {
+                out.insert(nid.clone(), ProbeSnapshot::synthetic_for_instability(&nid, &stats));
             }
         }
 
@@ -916,6 +1099,89 @@ mod historical_throughput_tests {
         assert_eq!(
             b_custom.per_probe_detail.get("custom_dl_cf").map(String::as_str),
             Some("custom_dl_timeout")
+        );
+    }
+
+    #[test]
+    fn instability_events_aggregate_synthesize_cascade_and_migrate_on_remap() {
+        use crate::models::{NodeInstabilityEventKind, node_instability_tier};
+
+        let storage = setup_storage_with_nodes(&["n-storm", "n-old-storm", "n-unprobed"]);
+        let now = chrono::Utc::now();
+
+        // Recent 1h session storm on `n-storm` -> Tier 1.
+        storage
+            .record_node_instability_event_at(
+                "n-storm",
+                NodeInstabilityEventKind::SessionStorm,
+                "10 session failures in 44s",
+                now - chrono::Duration::minutes(30),
+            )
+            .expect("record recent storm");
+
+        // Older 10h session storm on `n-old-storm` -> Tier 0 (with 24h count=1, storm_6h=0).
+        storage
+            .record_node_instability_event_at(
+                "n-old-storm",
+                NodeInstabilityEventKind::SessionStorm,
+                "earlier evening storm",
+                now - chrono::Duration::hours(10),
+            )
+            .expect("record old storm");
+
+        // Two total outages within 24h on unprobed node `n-unprobed` -> synthetic snapshot + Tier 1.
+        storage
+            .record_node_instability_event_at(
+                "n-unprobed",
+                NodeInstabilityEventKind::TotalOutage,
+                "outage #1",
+                now - chrono::Duration::hours(3),
+            )
+            .expect("record outage 1");
+        storage
+            .record_node_instability_event_at(
+                "n-unprobed",
+                NodeInstabilityEventKind::TotalOutage,
+                "outage #2",
+                now - chrono::Duration::hours(1),
+            )
+            .expect("record outage 2");
+
+        // Single-node fetch on unprobed node returns a synthetic snapshot instead of None.
+        let unprobed_snap = storage
+            .get_probe_snapshot("n-unprobed", None)
+            .expect("get synthetic snapshot")
+            .expect("synthetic snapshot must exist");
+        assert_eq!(unprobed_snap.recent_instability_count, 2);
+        assert_eq!(unprobed_snap.recent_storm_count, 0);
+        assert_eq!(unprobed_snap.recent_6h_storm_count, 0);
+        assert_eq!(node_instability_tier(Some(&unprobed_snap)), 1);
+
+        // Batch fetch returns all 3 nodes with accurate 6h/24h counts.
+        let batch = storage
+            .get_probe_snapshots_batch(
+                &[
+                    "n-storm".to_string(),
+                    "n-old-storm".to_string(),
+                    "n-unprobed".to_string(),
+                ],
+                None,
+            )
+            .expect("batch snapshots");
+        assert_eq!(batch["n-storm"].recent_6h_storm_count, 1);
+        assert_eq!(node_instability_tier(batch.get("n-storm")), 1);
+        assert_eq!(batch["n-old-storm"].recent_storm_count, 1);
+        assert_eq!(batch["n-old-storm"].recent_6h_storm_count, 0);
+        assert_eq!(node_instability_tier(batch.get("n-old-storm")), 0);
+        assert_eq!(node_instability_tier(batch.get("n-unprobed")), 1);
+
+        // Deleting a node cascades its instability events automatically via FK.
+        assert!(storage.delete_node("n-unprobed").expect("delete node"));
+        assert!(
+            storage
+                .get_probe_snapshot("n-unprobed", None)
+                .expect("after delete")
+                .is_none()
         );
     }
 }

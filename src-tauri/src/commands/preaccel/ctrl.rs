@@ -7,13 +7,15 @@ use catcloud_core::config;
 use catcloud_core::core_adapter::{ActiveConnection, MihomoAdapter};
 use catcloud_core::models::AppConfig;
 use catcloud_core::models::GlobalPreAccelScope;
+use catcloud_core::models::HostRelayAffinity;
 use catcloud_core::models::PreAccelDispatchStrategy;
 use catcloud_core::models::PreAccelRelay;
 use catcloud_core::platform::default_platform;
 use catcloud_core::preaccel::classify_443_hosts_is_cn;
 use catcloud_core::preaccel::generator::{
-    PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP,
-    describe_relay_degradation_reason, is_relay_degraded_in_pool, pick_best_healthy_relay_id,
+    PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP,
+    PREACCEL_SELECT_GROUP, describe_relay_degradation_reason, is_preaccel_dialer_target,
+    is_relay_degraded_in_pool, pick_best_healthy_relay_id,
 };
 use catcloud_core::preaccel::global_tunnel::GlobalPreAccelStatus;
 use catcloud_core::preaccel::schema::select_physical_host_relays;
@@ -29,6 +31,7 @@ use tauri::Manager;
 use tauri::State;
 
 use crate::commands::core_lifecycle::trigger_reload_if_running;
+use crate::commands::core_lifecycle::trigger_reload_if_running_with_options;
 use crate::commands::state::AppState;
 use crate::commands::state::AtomicFlagResetGuard;
 use crate::commands::state::EVENT_CONFIG_UPDATED;
@@ -282,26 +285,95 @@ pub async fn upsert_preaccel_relay(
     catcloud_core::preaccel::schema::validate_relay_strict(&relay).map_err(|e| e.to_string())?;
     let _cfg_guard = state.config_transition_lock.lock().await;
     let prev_cfg = state.snapshot_config();
-    let (prev_relay, enabled_relay_ids) = {
+    let (prev_relay, prev_affinities, enabled_relay_ids) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let prev = db
             .get_preaccel_relay(&relay.id)
             .map_err(|e| e.to_string())?;
+        let endpoint_changed = prev.as_ref().is_some_and(|old| {
+            !old.server.trim().eq_ignore_ascii_case(relay.server.trim())
+                || old.port != relay.port
+                || !old
+                    .protocol
+                    .trim()
+                    .eq_ignore_ascii_case(relay.protocol.trim())
+        });
         preserve_relay_speed_ref_on_edit(&mut relay, prev.as_ref());
         db.upsert_preaccel_relay(&relay).map_err(|e| e.to_string())?;
+        let prev_affinities: Vec<HostRelayAffinity> = if endpoint_changed
+            && let Some(ref old_relay) = prev
+        {
+            let old_server_norm =
+                catcloud_core::storage::normalize_affinity_host_key(&old_relay.server);
+            let affected: Vec<HostRelayAffinity> = db
+                .list_host_relay_affinities()
+                .map_err(|e| e.to_string())?
+                .into_values()
+                .filter(|aff| {
+                    let has_relay = aff.relay_ids.iter().any(|id| id == &relay.id);
+                    let remaining_empty = if has_relay {
+                        aff.relay_ids.iter().all(|id| id == &relay.id)
+                    } else {
+                        aff.relay_ids.is_empty()
+                    };
+                    let has_old_tested_host = !old_server_norm.is_empty()
+                        && remaining_empty
+                        && aff.tested_relay_hosts.iter().any(|h| {
+                            catcloud_core::storage::normalize_affinity_host_key(h)
+                                == old_server_norm
+                        });
+                    has_relay || has_old_tested_host
+                })
+                .collect();
+            if !affected.is_empty() {
+                db.prune_relay_endpoint_from_affinities(&relay.id, Some(&old_relay.server))
+                    .map_err(|e| e.to_string())?;
+            }
+            affected
+        } else {
+            Vec::new()
+        };
         let enabled_ids: HashSet<String> = db
             .list_preaccel_relays(true)
             .map_err(|e| e.to_string())?
             .into_iter()
             .map(|r| r.id)
             .collect();
-        (prev, enabled_ids)
+        (prev, prev_affinities, enabled_ids)
     };
     let mut cfg = (*prev_cfg).clone();
     let (cfg_changed, auto_disabled_preaccel) =
         converge_preaccel_after_relay_mutation(&mut cfg, &enabled_relay_ids);
     if cfg_changed {
-        config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
+        if let Err(err) = config::save(&state.paths, &cfg) {
+            if let Ok(db) = state.storage.lock() {
+                match prev_relay {
+                    Some(ref old_relay) => {
+                        let _ = db.upsert_preaccel_relay(old_relay);
+                        if old_relay.last_speed_ref_node.is_none() {
+                            let _ = db.update_preaccel_speed_metrics_with_ref(
+                                &old_relay.id,
+                                None,
+                                None,
+                                None,
+                                Some(None),
+                            );
+                        }
+                    }
+                    None => {
+                        let _ = db.delete_preaccel_relay(&relay.id);
+                    }
+                }
+                for aff in &prev_affinities {
+                    let _ = db.upsert_host_relay_affinity(
+                        &aff.host_key,
+                        &aff.relay_ids,
+                        &aff.tested_relay_hosts,
+                    );
+                }
+            }
+            return Err(err.to_string());
+        }
         if let Ok(mut guard) = state.config.write() {
             *guard = Arc::new(cfg.clone());
         }
@@ -325,6 +397,13 @@ pub async fn upsert_preaccel_relay(
                     None => {
                         let _ = db.delete_preaccel_relay(&relay.id);
                     }
+                }
+                for aff in &prev_affinities {
+                    let _ = db.upsert_host_relay_affinity(
+                        &aff.host_key,
+                        &aff.relay_ids,
+                        &aff.tested_relay_hosts,
+                    );
                 }
             }
             if cfg_changed {
@@ -363,6 +442,9 @@ pub async fn upsert_preaccel_relay(
     sync_tray_and_window_side_effects(&app, &state, &cfg);
     emit_config_updated(&app, &cfg);
     emit_relays_updated(&app);
+    if !prev_affinities.is_empty() {
+        emit_nodes_updated(&app);
+    }
     Ok(relay)
 }
 
@@ -375,7 +457,7 @@ pub async fn delete_preaccel_relay(
 ) -> Result<bool, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
     let prev_cfg = state.snapshot_config();
-    let (prev_relay, deleted, enabled_relay_ids) = {
+    let (prev_relay, prev_affinities, deleted, enabled_relay_ids) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let prev = db
             .get_preaccel_relay(&relay_id)
@@ -383,29 +465,65 @@ pub async fn delete_preaccel_relay(
         let deleted = db
             .delete_preaccel_relay(&relay_id)
             .map_err(|e| e.to_string())?;
+        let prev_affinities: Vec<HostRelayAffinity> = if deleted {
+            let affected: Vec<HostRelayAffinity> = db
+                .list_host_relay_affinities()
+                .map_err(|e| e.to_string())?
+                .into_values()
+                .filter(|aff| aff.relay_ids.iter().any(|id| id == &relay_id))
+                .collect();
+            if !affected.is_empty() {
+                db.prune_relay_id_from_affinities(&relay_id)
+                    .map_err(|e| e.to_string())?;
+            }
+            affected
+        } else {
+            Vec::new()
+        };
         let enabled_ids: HashSet<String> = db
             .list_preaccel_relays(true)
             .map_err(|e| e.to_string())?
             .into_iter()
             .map(|r| r.id)
             .collect();
-        (prev, deleted, enabled_ids)
+        (prev, prev_affinities, deleted, enabled_ids)
     };
     if deleted {
         let mut cfg = (*prev_cfg).clone();
         let (cfg_changed, auto_disabled_preaccel) =
             converge_preaccel_after_relay_mutation(&mut cfg, &enabled_relay_ids);
         if cfg_changed {
-            config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
+            if let Err(err) = config::save(&state.paths, &cfg) {
+                if let Ok(db) = state.storage.lock() {
+                    if let Some(ref old_relay) = prev_relay {
+                        let _ = db.upsert_preaccel_relay(old_relay);
+                    }
+                    for aff in &prev_affinities {
+                        let _ = db.upsert_host_relay_affinity(
+                            &aff.host_key,
+                            &aff.relay_ids,
+                            &aff.tested_relay_hosts,
+                        );
+                    }
+                }
+                return Err(err.to_string());
+            }
             if let Ok(mut guard) = state.config.write() {
                 *guard = Arc::new(cfg.clone());
             }
         }
         if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
             if outcome.rejected {
-                if let Some(ref old_relay) = prev_relay {
-                    if let Ok(db) = state.storage.lock() {
+                if let Ok(db) = state.storage.lock() {
+                    if let Some(ref old_relay) = prev_relay {
                         let _ = db.upsert_preaccel_relay(old_relay);
+                    }
+                    for aff in &prev_affinities {
+                        let _ = db.upsert_host_relay_affinity(
+                            &aff.host_key,
+                            &aff.relay_ids,
+                            &aff.tested_relay_hosts,
+                        );
                     }
                 }
                 if cfg_changed {
@@ -441,6 +559,9 @@ pub async fn delete_preaccel_relay(
         sync_tray_and_window_side_effects(&app, &state, &cfg);
         emit_config_updated(&app, &cfg);
         emit_relays_updated(&app);
+        if !prev_affinities.is_empty() {
+            emit_nodes_updated(&app);
+        }
     }
     Ok(deleted)
 }
@@ -1116,9 +1237,7 @@ pub(crate) fn is_preaccel_control_proxy_name(name: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("DIRECT")
         || trimmed.eq_ignore_ascii_case("REJECT")
         || trimmed.eq_ignore_ascii_case("PASS")
-        || trimmed == PREACCEL_SELECT_GROUP
-        || trimmed == PREACCEL_FALLBACK_GROUP
-        || trimmed == PREACCEL_LB_GROUP
+        || is_preaccel_dialer_target(trimmed)
 }
 
 fn allocate_numbered_relay_name(base: &str, used: &mut HashSet<String>) -> String {
@@ -1175,9 +1294,44 @@ pub(crate) fn build_compiled_preaccel_relay_id_to_name(
     out
 }
 
+/// Collect compiled Mihomo proxy names of enabled per-host affinity relays that are NOT degraded
+/// in SQLite and NOT flagged faulty in `live_faulty_proxy_names`, so global relay switches and
+/// priority reorders never sever healthy per-host affinity connections.
+pub(crate) fn collect_healthy_affinity_relay_names_for_ctrl(
+    enabled_relays_sorted: &[PreAccelRelay],
+    affinity_relay_ids: &HashSet<String>,
+    live_faulty_proxy_names: &HashSet<String>,
+) -> HashSet<String> {
+    if enabled_relays_sorted.is_empty() || affinity_relay_ids.is_empty() {
+        return HashSet::new();
+    }
+    let id_to_name = build_compiled_preaccel_relay_id_to_name(enabled_relays_sorted);
+    let mut healthy = HashSet::new();
+    for relay in enabled_relays_sorted {
+        if !relay.enabled || !affinity_relay_ids.contains(relay.id.as_str()) {
+            continue;
+        }
+        let Some(compiled_name) = id_to_name.get(&relay.id) else {
+            continue;
+        };
+        if is_preaccel_control_proxy_name(compiled_name) {
+            continue;
+        }
+        if is_relay_degraded_in_pool(relay, enabled_relays_sorted)
+            || live_faulty_proxy_names.contains(compiled_name)
+        {
+            continue;
+        }
+        healthy.insert(compiled_name.clone());
+    }
+    healthy
+}
+
 /// Deterministically select active Mihomo connection IDs whose `chains` still traverse one of
-/// `faulty_relay_names` while strictly protecting `DIRECT`, control groups, unrelated nodes,
-/// and connections already running on `keep_relay_name`.
+/// `faulty_relay_names` while strictly protecting `DIRECT`, control/affinity group names,
+/// unrelated nodes, connections already running on `keep_relay_name`, AND any live connection
+/// routed through a per-host affinity group (`PREACCEL_AFFINITY_GROUP_PREFIX`) over a currently
+/// healthy affinity relay (mirroring `watchdog/preaccel_guard.rs`).
 ///
 /// Includes both application connections and `Inner` dialer-proxy tunnel connections carrying
 /// multiplexed HTTP/2 / AnyTLS sessions over the faulty domestic relay.
@@ -1185,6 +1339,7 @@ pub(crate) fn select_zombie_connection_ids_for_faulty_relays(
     connections: &[ActiveConnection],
     faulty_relay_names: &[String],
     keep_relay_name: Option<&str>,
+    healthy_affinity_relays: &HashSet<String>,
 ) -> Vec<String> {
     let keep = keep_relay_name
         .map(str::trim)
@@ -1211,6 +1366,18 @@ pub(crate) fn select_zombie_connection_ids_for_faulty_relays(
         {
             continue;
         }
+        let uses_affinity_group = conn
+            .chains
+            .iter()
+            .any(|c| c.trim().starts_with(PREACCEL_AFFINITY_GROUP_PREFIX));
+        if uses_affinity_group
+            && conn
+                .chains
+                .iter()
+                .any(|c| healthy_affinity_relays.contains(c.trim()))
+        {
+            continue;
+        }
         if conn
             .chains
             .iter()
@@ -1229,6 +1396,7 @@ pub(crate) async fn drain_zombie_connections_with_adapter(
     adapter: &MihomoAdapter,
     faulty_relay_names: &[String],
     keep_relay_name: Option<&str>,
+    healthy_affinity_relays: &HashSet<String>,
 ) -> (Vec<String>, usize) {
     let keep = keep_relay_name
         .map(str::trim)
@@ -1263,6 +1431,7 @@ pub(crate) async fn drain_zombie_connections_with_adapter(
         &snapshot.connections,
         &effective_faulty,
         keep,
+        healthy_affinity_relays,
     );
     if target_ids.is_empty() {
         return (effective_faulty, 0);
@@ -1301,7 +1470,8 @@ pub(crate) async fn drain_zombie_connections_with_adapter(
 }
 
 /// Precisely drain lingering Mihomo connections pinned to departed faulty/degraded domestic
-/// pre-acceleration relays and record a `[国内提速]` event when any zombie connections were closed.
+/// pre-acceleration relays while strictly protecting live connections carried by healthy
+/// per-host affinity relays, and record a `[国内提速]` event when any zombie connections were closed.
 pub(crate) async fn drain_zombie_connections_for_faulty_relays(
     state: &AppState,
     faulty_relay_names: &[String],
@@ -1311,9 +1481,46 @@ pub(crate) async fn drain_zombie_connections_for_faulty_relays(
     if !state.adapter.has_live_controller().await {
         return 0;
     }
-    let (effective_faulty, closed) =
-        drain_zombie_connections_with_adapter(&state.adapter, faulty_relay_names, keep_relay_name)
-            .await;
+    let (mut enabled_relays, affinity_relay_ids): (Vec<PreAccelRelay>, HashSet<String>) = state
+        .storage
+        .lock()
+        .ok()
+        .map(|db| {
+            let relays = db.list_preaccel_relays(true).unwrap_or_default();
+            let aff_ids: HashSet<String> = db
+                .list_host_relay_affinities()
+                .unwrap_or_default()
+                .into_values()
+                .flat_map(|aff| aff.relay_ids.into_iter())
+                .collect();
+            (relays, aff_ids)
+        })
+        .unwrap_or_default();
+    let healthy_affinity_relays = if !enabled_relays.is_empty() && !affinity_relay_ids.is_empty() {
+        enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+        let id_to_name = build_compiled_preaccel_relay_id_to_name(&enabled_relays);
+        let aff_proxy_names: Vec<String> = enabled_relays
+            .iter()
+            .filter(|r| affinity_relay_ids.contains(r.id.as_str()))
+            .filter_map(|r| id_to_name.get(&r.id).cloned())
+            .collect();
+        let live_faulty_affinity =
+            query_live_faulty_relay_names_from_history(state, &aff_proxy_names).await;
+        collect_healthy_affinity_relay_names_for_ctrl(
+            &enabled_relays,
+            &affinity_relay_ids,
+            &live_faulty_affinity,
+        )
+    } else {
+        HashSet::new()
+    };
+    let (effective_faulty, closed) = drain_zombie_connections_with_adapter(
+        &state.adapter,
+        faulty_relay_names,
+        keep_relay_name,
+        &healthy_affinity_relays,
+    )
+    .await;
     if closed > 0 {
         state.log_app_event(
             "warning",
@@ -1394,6 +1601,40 @@ pub(crate) fn collect_degraded_departed_relays(
             degraded_in_db || live_faulty_proxy_names.contains(cand)
         })
         .collect()
+}
+
+/// Collect degraded/faulty departed relays when reordering pre-acceleration priorities.
+/// Reuses [`collect_degraded_departed_relays`] so reordering healthy relays NEVER treats a healthy
+/// former primary as faulty or severs healthy long-lived connections.
+pub(crate) fn collect_degraded_departed_relays_for_reorder(
+    prev_enabled_relays_sorted: &[PreAccelRelay],
+    prev_primary_id: Option<&str>,
+    prev_live_relays: &[String],
+    next_primary_id: Option<&str>,
+    live_faulty_proxy_names: &HashSet<String>,
+) -> Vec<String> {
+    let prev_live_first = prev_live_relays.first().map(String::as_str);
+    let mut faulty_departed = collect_degraded_departed_relays(
+        prev_enabled_relays_sorted,
+        prev_primary_id,
+        prev_live_first,
+        next_primary_id,
+        live_faulty_proxy_names,
+    );
+    for extra_live in prev_live_relays.iter().skip(1) {
+        for name in collect_degraded_departed_relays(
+            prev_enabled_relays_sorted,
+            None,
+            Some(extra_live.as_str()),
+            next_primary_id,
+            live_faulty_proxy_names,
+        ) {
+            if !faulty_departed.contains(&name) {
+                faulty_departed.push(name);
+            }
+        }
+    }
+    faulty_departed
 }
 
 async fn resolve_live_active_preaccel_relays(
@@ -1572,12 +1813,56 @@ pub(in crate::commands) fn apply_preaccel_relay_selection_to_config(
 }
 
 
+/// Converge `cfg.preaccel.active_relay_id` after an atomic relay priority reorder so DB priority
+/// order and `config.json` never split:
+/// - `LoadBalance`: converges `active_relay_id` to `None`.
+/// - `Auto` with `active_relay_id == None`: preserves `None` (keeps multi-cloud auto mode).
+/// - `Fallback`, or `Auto` with `active_relay_id == Some(_)`: synchronizes `active_relay_id`
+///   to the first enabled relay in `reordered` (or `None` when all relays are disabled).
+pub(in crate::commands) fn converge_active_relay_after_reorder(
+    cfg: &mut AppConfig,
+    reordered: &[PreAccelRelay],
+) -> bool {
+    let first_enabled_id = reordered.iter().find(|r| r.enabled).map(|r| r.id.clone());
+    let has_active_relay = cfg
+        .preaccel
+        .active_relay_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let next_active = match cfg.preaccel.dispatch_strategy {
+        PreAccelDispatchStrategy::LoadBalance => None,
+        PreAccelDispatchStrategy::Auto => {
+            if has_active_relay {
+                first_enabled_id
+            } else {
+                None
+            }
+        }
+        PreAccelDispatchStrategy::Fallback => first_enabled_id,
+    };
+    if cfg.preaccel.active_relay_id != next_active {
+        cfg.preaccel.active_relay_id = next_active;
+        true
+    } else {
+        false
+    }
+}
+
+
 /// Switch active pre-acceleration relay while strictly preserving automatic failover fallback.
 /// Caller MUST already hold outer `state.config_transition_lock`.
+///
+/// `promote_priority`:
+/// - `true` for explicit user `select_preaccel_relay` (atomically promotes relay to `priority = 1`
+///   with full rollback on L2 rejection);
+/// - `false` for internal `failover` rotation so automated failover never mutates user priority
+///   ordering or causes 3+ relay oscillation loops.
 async fn select_preaccel_relay_locked(
     app: &AppHandle,
     state: &AppState,
     relay_id: String,
+    promote_priority: bool,
 ) -> Result<String, String> {
     let trimmed_id = relay_id.trim();
     let restore_auto_mode = trimmed_id.is_empty()
@@ -1649,7 +1934,9 @@ async fn select_preaccel_relay_locked(
             *guard = Arc::new(cfg.clone());
         }
         if state.adapter.has_live_controller().await {
-            if let Some(outcome) = trigger_reload_if_running(app, state, true).await {
+            if let Some(outcome) =
+                trigger_reload_if_running_with_options(app, state, true, false).await
+            {
                 if outcome.rejected {
                     let _ = config::save(&state.paths, &prev_cfg);
                     if let Ok(mut guard) = state.config.write() {
@@ -1707,6 +1994,12 @@ async fn select_preaccel_relay_locked(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("未找到指定国内中转（{trimmed_id}）"))?
     };
+    if !relay.enabled {
+        return Err(format!(
+            "国内中转「{}」已禁用，请先启用后再设为首选",
+            relay.name
+        ));
+    }
     let prev_cfg = state.snapshot_config();
     let new_proxy_name = id_to_proxy_name
         .get(&relay.id)
@@ -1751,18 +2044,44 @@ async fn select_preaccel_relay_locked(
         }
     }
 
+    let prev_priorities: Option<Vec<(String, i32)>> = if promote_priority {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        let snap = db
+            .list_preaccel_relay_priorities()
+            .map_err(|e| e.to_string())?;
+        db.promote_preaccel_relay_to_top_atomic(&relay.id)
+            .map_err(|e| e.to_string())?;
+        Some(snap)
+    } else {
+        None
+    };
+
     let mut cfg = (*prev_cfg).clone();
     let switched_from_lb = apply_preaccel_relay_selection_to_config(&mut cfg, Some(&relay), None);
-    config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
+    if let Err(err) = config::save(&state.paths, &cfg) {
+        if let Some(ref snap) = prev_priorities {
+            if let Ok(db) = state.storage.lock() {
+                let _ = db.restore_preaccel_relay_priorities_atomic(snap);
+            }
+        }
+        return Err(err.to_string());
+    }
     if let Ok(mut guard) = state.config.write() {
         *guard = Arc::new(cfg.clone());
     }
     if state.adapter.has_live_controller().await {
-        // Trigger L2 hot reload so `PREACCEL_FALLBACK_GROUP` promotes this relay to index 0
-        // while `PREACCEL_SELECT_GROUP` continues pointing to `PREACCEL_FALLBACK_GROUP` for
-        // automatic failover + DIRECT safety net (never locking a single relay bare).
-        if let Some(outcome) = trigger_reload_if_running(app, state, true).await {
+        // Trigger L2 hot reload (`allow_l3_restart = false`) so `PREACCEL_FALLBACK_GROUP` promotes
+        // this relay to index 0 while `PREACCEL_SELECT_GROUP` continues pointing to
+        // `PREACCEL_FALLBACK_GROUP` for automatic failover + DIRECT safety net.
+        if let Some(outcome) =
+            trigger_reload_if_running_with_options(app, state, true, false).await
+        {
             if outcome.rejected {
+                if let Some(ref snap) = prev_priorities {
+                    if let Ok(db) = state.storage.lock() {
+                        let _ = db.restore_preaccel_relay_priorities_atomic(snap);
+                    }
+                }
                 let _ = config::save(&state.paths, &prev_cfg);
                 if let Ok(mut guard) = state.config.write() {
                     *guard = Arc::clone(&prev_cfg);
@@ -2001,7 +2320,9 @@ pub(in crate::commands) async fn maybe_auto_failover_degraded_preaccel_relay(
     }
 
     if state.adapter.has_live_controller().await {
-        if let Some(outcome) = trigger_reload_if_running(app, state, true).await {
+        if let Some(outcome) =
+            trigger_reload_if_running_with_options(app, state, true, false).await
+        {
             if outcome.rejected {
                 let _ = config::save(&state.paths, &prev_cfg);
                 if let Ok(mut guard) = state.config.write() {
@@ -2080,7 +2401,186 @@ pub async fn select_preaccel_relay(
     relay_id: String,
 ) -> Result<String, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
-    select_preaccel_relay_locked(&app, &state, relay_id).await
+    select_preaccel_relay_locked(&app, &state, relay_id, true).await
+}
+
+
+#[tauri::command]
+pub async fn reorder_preaccel_relays(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ordered_ids: Vec<String>,
+) -> Result<Vec<PreAccelRelay>, String> {
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    let prev_cfg = state.snapshot_config();
+
+    let mut prev_enabled_relays: Vec<PreAccelRelay> = state
+        .storage
+        .lock()
+        .ok()
+        .and_then(|db| db.list_preaccel_relays(true).ok())
+        .unwrap_or_default();
+    prev_enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    let prev_id_to_proxy_name = build_compiled_preaccel_relay_id_to_name(&prev_enabled_relays);
+    let prev_live_relays =
+        resolve_live_active_preaccel_relays(&state, &prev_enabled_relays, &prev_id_to_proxy_name)
+            .await;
+    let prev_host_selection = select_physical_host_relays(&prev_enabled_relays);
+    let prev_was_lb = crate::commands::tray_runtime::is_preaccel_pool_lb_effective(
+        prev_cfg.preaccel.dispatch_strategy,
+        prev_cfg.preaccel.active_relay_id.as_deref(),
+        &prev_enabled_relays,
+        prev_host_selection.distinct_host_count,
+    );
+    let prev_primary_id: Option<String> = prev_cfg
+        .preaccel
+        .active_relay_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && prev_enabled_relays.iter().any(|r| r.id == *s))
+        .map(ToString::to_string)
+        .or_else(|| prev_enabled_relays.first().map(|r| r.id.clone()));
+
+    let mut prev_history_probe_candidates: Vec<String> = Vec::new();
+    if let Some(prev_id) = prev_primary_id.as_deref()
+        && let Some(prev_name) = prev_id_to_proxy_name.get(prev_id)
+    {
+        prev_history_probe_candidates.push(prev_name.clone());
+    }
+    for live_name in &prev_live_relays {
+        if !prev_history_probe_candidates.contains(live_name) {
+            prev_history_probe_candidates.push(live_name.clone());
+        }
+    }
+    let prev_live_faulty_names =
+        query_live_faulty_relay_names_from_history(&state, &prev_history_probe_candidates).await;
+
+    let (prev_priorities, reordered) = {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        let snap = db
+            .list_preaccel_relay_priorities()
+            .map_err(|e| e.to_string())?;
+        let next_list = db
+            .reorder_preaccel_relays_atomic(&ordered_ids)
+            .map_err(|e| e.to_string())?;
+        (snap, next_list)
+    };
+
+    let mut next_cfg = (*prev_cfg).clone();
+    let cfg_changed = converge_active_relay_after_reorder(&mut next_cfg, &reordered);
+    if cfg_changed {
+        if let Err(err) = config::save(&state.paths, &next_cfg) {
+            if let Ok(db) = state.storage.lock() {
+                let _ = db.restore_preaccel_relay_priorities_atomic(&prev_priorities);
+            }
+            return Err(err.to_string());
+        }
+        if let Ok(mut guard) = state.config.write() {
+            *guard = Arc::new(next_cfg.clone());
+        }
+    }
+
+    if let Some(outcome) =
+        trigger_reload_if_running_with_options(&app, &state, true, false).await
+    {
+        if outcome.rejected {
+            if let Ok(db) = state.storage.lock() {
+                let _ = db.restore_preaccel_relay_priorities_atomic(&prev_priorities);
+            }
+            if cfg_changed {
+                let _ = config::save(&state.paths, &prev_cfg);
+                if let Ok(mut guard) = state.config.write() {
+                    *guard = Arc::clone(&prev_cfg);
+                }
+            }
+            sync_tray_and_window_side_effects(&app, &state, &prev_cfg);
+            let detail = outcome
+                .error
+                .as_deref()
+                .map(format_mihomo_error_for_user)
+                .unwrap_or_else(|| "未知原因".to_string());
+            return Err(format!(
+                "调整国内中转顺位失败，核心配置重载未通过：{detail}"
+            ));
+        }
+    }
+
+    let next_enabled_relays: Vec<PreAccelRelay> =
+        reordered.iter().filter(|r| r.enabled).cloned().collect();
+    let next_id_to_proxy_name = build_compiled_preaccel_relay_id_to_name(&next_enabled_relays);
+    let next_host_selection = select_physical_host_relays(&next_enabled_relays);
+    let next_is_lb = crate::commands::tray_runtime::is_preaccel_pool_lb_effective(
+        next_cfg.preaccel.dispatch_strategy,
+        next_cfg.preaccel.active_relay_id.as_deref(),
+        &next_enabled_relays,
+        next_host_selection.distinct_host_count,
+    );
+    let next_primary_id: Option<String> = next_cfg
+        .preaccel
+        .active_relay_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && next_enabled_relays.iter().any(|r| r.id == *s))
+        .map(ToString::to_string)
+        .or_else(|| next_enabled_relays.first().map(|r| r.id.clone()));
+
+    if state.adapter.has_live_controller().await {
+        if next_cfg.preaccel.auto_failover || next_cfg.preaccel.active_relay_id.is_none() {
+            let _ = state
+                .adapter
+                .select_group_proxy(
+                    catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
+                    catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME,
+                )
+                .await;
+        }
+        let primary_changed = !prev_was_lb && !next_is_lb && prev_primary_id != next_primary_id;
+        if primary_changed {
+            let next_primary_proxy_name = next_primary_id
+                .as_deref()
+                .and_then(|id| next_id_to_proxy_name.get(id))
+                .cloned();
+            // Reordering healthy relays MUST NOT sever healthy long-lived connections (or healthy
+            // affinity-group connections); only drain departed primaries confirmed degraded/faulty.
+            let faulty_departed = collect_degraded_departed_relays_for_reorder(
+                &prev_enabled_relays,
+                prev_primary_id.as_deref(),
+                &prev_live_relays,
+                next_primary_id.as_deref(),
+                &prev_live_faulty_names,
+            );
+            if !faulty_departed.is_empty() {
+                drain_zombie_connections_for_faulty_relays(
+                    &state,
+                    &faulty_departed,
+                    next_primary_proxy_name.as_deref(),
+                    "调整国内中转顺位并切离故障中转",
+                )
+                .await;
+            }
+        }
+    }
+
+    let latest_cfg = state.snapshot_config();
+    sync_running_global_preaccel_if_active(&state, &latest_cfg).await;
+    sync_tray_and_window_side_effects(&app, &state, &latest_cfg);
+    emit_config_updated(&app, &latest_cfg);
+    emit_relays_updated(&app);
+
+    let top_name = next_enabled_relays
+        .first()
+        .map(|r| r.name.as_str())
+        .unwrap_or("无启用中转");
+    state.log_app_event(
+        "info",
+        "国内提速",
+        &format!(
+            "已原子更新国内中转顺位（共 {} 条，当前首位启用中转：{}）",
+            reordered.len(),
+            top_name
+        ),
+    );
+    Ok(reordered)
 }
 
 
@@ -2105,7 +2605,7 @@ pub async fn failover_preaccel(
         .and_then(|id| relays.iter().position(|r| r.id == id))
         .unwrap_or(relays.len() - 1);
     let next = &relays[(cur_idx + 1) % relays.len()];
-    let selected = select_preaccel_relay_locked(&app, &state, next.id.clone()).await?;
+    let selected = select_preaccel_relay_locked(&app, &state, next.id.clone(), false).await?;
     Ok(Some(selected))
 }
 
@@ -2252,6 +2752,7 @@ mod zombie_drain_tests {
 
         // Even if control entries (`DIRECT` / fallback group) are accidentally passed alongside the
         // faulty relay name, ONLY connections traversing `Ali-HZ-AnyTLS` may be selected.
+        let no_healthy_affinity = HashSet::new();
         let selected = select_zombie_connection_ids_for_faulty_relays(
             &conns,
             &[
@@ -2261,6 +2762,7 @@ mod zombie_drain_tests {
                 PREACCEL_SELECT_GROUP.to_string(),
             ],
             Some("Ali-SH-AnyTLS"),
+            &no_healthy_affinity,
         );
         assert_eq!(selected, vec!["c-app-hz", "c-inner-hz"]);
 
@@ -2273,6 +2775,7 @@ mod zombie_drain_tests {
                 "Ali-SH-AnyTLS".to_string(),
             ],
             Some("Ali-SH-AnyTLS"),
+            &no_healthy_affinity,
         );
         assert!(empty.is_empty());
     }
@@ -2471,10 +2974,12 @@ mod zombie_drain_tests {
         let adapter =
             MihomoAdapter::with_controller_endpoint(job_guard, "127.0.0.1", port, secret).unwrap();
 
+        let no_healthy_affinity = HashSet::new();
         let (effective, closed) = drain_zombie_connections_with_adapter(
             &adapter,
             &["Ali-HZ-AnyTLS".to_string(), "DIRECT".to_string()],
             Some("Ali-SH-AnyTLS"),
+            &no_healthy_affinity,
         )
         .await;
         server.abort();

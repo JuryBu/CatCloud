@@ -10,20 +10,24 @@ use catcloud_core::core_adapter::{
     ResolvedControllerEndpoint, compute_file_sha256, format_host_port, resolve_mihomo_binary,
 };
 use catcloud_core::models::{
-    AppConfig, MultiGroup, PreAccelDispatchStrategy, PreAccelRelay, ProbeDefinition, ProbeKind,
-    ProxyMode, ProxyNode, RouteTargetMode, is_ipv6_only_node,
+    AppConfig, HostRelayAffinity, MultiGroup, PreAccelDispatchStrategy, PreAccelRelay,
+    ProbeDefinition, ProbeKind, ProxyMode, ProxyNode, RouteTargetMode, is_ipv6_only_node,
 };
 use catcloud_core::platform::{
     PortListenerOwner, default_platform, get_process_start_time_unix, list_listening_port_owners,
 };
 use catcloud_core::preaccel::campus::{CampusBypassTracker, probe_campus_portal};
 use catcloud_core::preaccel::generator::{
-    build_preaccel_compile_plan, pick_best_healthy_relay_id, validate_domestic_probe_url,
+    NodePreAccelTarget, build_preaccel_compile_plan_with_affinity, is_relay_degraded_in_pool,
+    list_direct_hosts_eligible_for_relay_reprobe, pick_best_healthy_relay_id,
+    resolve_node_preaccel_target, validate_domestic_probe_url,
 };
 use catcloud_core::preaccel::global_tunnel::{
     GlobalPreAccelRuntimeMeta, locate_windivert_files, read_global_preaccel_runtime_meta,
 };
-use catcloud_core::preaccel::schema::{evaluate_expiry, parse_mmrelay_clipboard};
+use catcloud_core::preaccel::schema::{
+    evaluate_expiry, normalize_relay_host_key, parse_mmrelay_clipboard, select_physical_host_relays,
+};
 use catcloud_core::probe::{
     DEFAULT_READY_TIMEOUT, IsolatedProbeCore, ThroughputProbeConfig, build_isolated_http_client,
     run_download_probe_with_config, run_latency_probe, run_upload_probe_with_config,
@@ -33,17 +37,19 @@ use catcloud_core::sanitize::{
     redact_ip_or_host, redact_path_for_display, redact_relay_for_readonly, sanitize_json_value,
     sanitize_log_line,
 };
+use catcloud_core::storage::normalize_affinity_host_key;
 use catcloud_core::AppPaths;
 use chrono::Utc;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
-use super::args::{AlreadyEmittedJsonError, PreaccelCommand};
+use std::time::{Duration, Instant};
+use super::args::{AlreadyEmittedJsonError, PreaccelCommand, ReloadArgs};
 use super::config_reload::{
-    ActiveCorePortState, inspect_active_core_ports, is_valid_managed_pid,
-    pid_start_time_matches_fail_closed,
+    ActiveCorePortState, DESKTOP_RELOAD_DEFAULT_TIMEOUT, inspect_active_core_ports,
+    is_valid_managed_pid, pid_start_time_matches_fail_closed,
+    run_config_reload_with_desktop_handoff,
 };
 use super::net_logs::{is_mihomo_like_process_name, probe_live_tun_connections};
 use super::redact_helpers::{
@@ -55,120 +61,11 @@ use super::redact_helpers::{
 pub(super) async fn handle_preaccel(paths: &AppPaths, as_json: bool, action: PreaccelCommand) -> Result<()> {
     match action {
         PreaccelCommand::Add { file, uri } => {
-            let raw = if let Some(path) = file {
-                std::fs::read_to_string(&path).with_context(|| {
-                    format!(
-                        "failed to read {}",
-                        redact_path_for_display(&path.to_string_lossy())
-                    )
-                })?
-            } else if let Some(u) = uri {
-                u
-            } else {
-                anyhow::bail!("either --file or --uri must be provided");
-            };
-            let bundle = parse_mmrelay_clipboard(&raw)?;
-            let db = open_storage(paths)?;
-            let (imported_count, warnings) =
-                catcloud_core::preaccel::import_relays_dedup_into_storage(&db, bundle.relays)?;
-            if imported_count == 0 && !warnings.is_empty() {
-                anyhow::bail!("{}", warnings.join("; "));
-            }
-            let persisted_relays = db.list_preaccel_relays(false)?;
-            drop(db);
-            let live_reload_signaled = if imported_count > 0 {
-                signal_config_reload_for_data_dir(&paths.root_data_dir)
-            } else {
-                false
-            };
-            let redacted_relays: Vec<PreAccelRelay> = persisted_relays
-                .iter()
-                .map(redact_relay_for_readonly)
-                .collect();
-            let out = json!({
-                "ok": true,
-                "sanitized": true,
-                "imported_relays": imported_count,
-                "warnings": warnings,
-                "relays": redacted_relays,
-                "live_reload_signaled": live_reload_signaled,
-            });
-            emit_output(
-                as_json,
-                &out,
-                &format!(
-                    "Imported {} verified domestic :443 relay(s).",
-                    imported_count
-                ),
-            )
+            Box::pin(async move { execute_preaccel_add(paths, as_json, file, uri) }).await
         }
-
         PreaccelCommand::Pool { reveal_secrets } => {
-            let db = open_storage(paths)?;
-            let relays = db.list_preaccel_relays(false)?;
-            let now = Utc::now();
-            let items: Vec<Value> = relays
-                .iter()
-                .map(|r| {
-                    let shown = if reveal_secrets {
-                        r.clone()
-                    } else {
-                        redact_relay_for_readonly(r)
-                    };
-                    json!({
-                        "relay": shown,
-                        "expiry": evaluate_expiry(r.expires_at.as_deref(), now),
-                    })
-                })
-                .collect();
-            let out = json!({
-                "ok": true,
-                "sanitized": !reveal_secrets,
-                "speed_unit": "Mbps",
-                "count": items.len(),
-                "relays": items
-            });
-            let mut lines = vec![format!(
-                "Domestic pre-acceleration pool has {} relay(s) (sanitized={}, speed unit: Mbps).",
-                items.len(),
-                !reveal_secrets
-            )];
-            for r in &relays {
-                let valid_up = r.last_up_mbps.filter(|v| v.is_finite() && *v > 0.0);
-                let valid_down = r
-                    .last_down_mbps
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .or_else(|| r.last_mbps.filter(|v| v.is_finite() && *v > 0.0));
-                if valid_up.is_some() || valid_down.is_some() {
-                    let up = valid_up
-                        .map(|v| format!("{v:.2} Mbps"))
-                        .unwrap_or_else(|| "--".to_string());
-                    let down = valid_down
-                        .map(|v| format!("{v:.2} Mbps"))
-                        .unwrap_or_else(|| "--".to_string());
-                    let via_suffix = r
-                        .last_speed_ref_node
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|name| {
-                            let shown_name = if reveal_secrets {
-                                name.to_string()
-                            } else {
-                                sanitize_log_line(name)
-                            };
-                            format!(" (via {shown_name})")
-                        })
-                        .unwrap_or_default();
-                    lines.push(format!(
-                        "- {} ({}): up={up} | down={down}{via_suffix}",
-                        r.name, r.id
-                    ));
-                }
-            }
-            emit_output(as_json, &out, &lines.join("\n"))
+            execute_preaccel_pool(paths, as_json, reveal_secrets)
         }
-
         PreaccelCommand::Bind {
             enabled,
             skip_443_native,
@@ -176,426 +73,1280 @@ pub(super) async fn handle_preaccel(paths: &AppPaths, as_json: bool, action: Pre
             dispatch_strategy,
             lb_strategy,
         } => {
-            let mut cfg = config::load_or_init(paths)?;
-            let db = open_storage(paths)?;
-            let enabled_relays = db.list_preaccel_relays(true)?;
-            if enabled == Some(true) && enabled_relays.is_empty() {
-                anyhow::bail!(
-                    "NO_ENABLED_RELAY: 尚未添加或启用任何国内提速线路（当前已启用中转数为 0），请先通过 `catcloud preaccel add` 添加并启用至少一条中转后再开启提速"
-                );
-            }
-            if let Some(en) = enabled {
-                cfg.preaccel.enabled = en;
-                cfg.preaccel.global_bypass_enabled = en;
-            }
-            if let Some(skip) = skip_443_native {
-                cfg.preaccel.skip_443_native = skip;
-            }
-            if let Some(url) = probe_url {
-                validate_domestic_probe_url(&url)?;
-                cfg.preaccel.probe_url = url;
-            }
-            if let Some(ds) = dispatch_strategy {
-                cfg.preaccel.dispatch_strategy = parse_preaccel_dispatch_strategy(&ds)?;
-                if matches!(
-                    cfg.preaccel.dispatch_strategy,
-                    PreAccelDispatchStrategy::Auto | PreAccelDispatchStrategy::LoadBalance
-                ) {
-                    cfg.preaccel.active_relay_id = None;
-                }
-            }
-            let enabled_ids: HashSet<String> =
-                enabled_relays.into_iter().map(|r| r.id).collect();
-            let _ = config::reconcile_dangling_active_relay(&mut cfg, &enabled_ids);
-            if let Some(lb) = lb_strategy {
-                cfg.preaccel.lb_strategy = parse_preaccel_lb_strategy(&lb)?;
-            }
-            drop(db);
-            config::save(paths, &cfg)?;
-            let live_reload_signaled =
-                signal_config_reload_for_data_dir(&paths.root_data_dir);
-            let sanitized_preaccel = redact_preaccel_config_for_output(&cfg.preaccel);
-            let out = json!({
-                "ok": true,
-                "sanitized": true,
-                "preaccel": sanitized_preaccel,
-                "live_reload_signaled": live_reload_signaled,
-            });
-            emit_output(
-                as_json,
-                &out,
-                &format!(
-                    "Updated preaccel binding: enabled={}, skip_443_native={}, dispatch_strategy={}, lb_strategy={}.",
-                    cfg.preaccel.enabled,
-                    cfg.preaccel.skip_443_native,
-                    cfg.preaccel.dispatch_strategy.as_str(),
-                    cfg.preaccel.lb_strategy.as_config_str()
-                ),
-            )
+            Box::pin(async move {
+                execute_preaccel_bind(
+                    paths,
+                    as_json,
+                    enabled,
+                    skip_443_native,
+                    probe_url,
+                    dispatch_strategy,
+                    lb_strategy,
+                )
+            })
+            .await
         }
-
         PreaccelCommand::Test {
             campus,
             speed,
             node_id,
         } => {
-            let mut cfg = config::load_or_init(paths)?;
-            let db = open_storage(paths)?;
-            let relays = db.list_preaccel_relays(false)?;
-            let nodes = db.list_nodes()?;
-            let plan = build_preaccel_compile_plan(&cfg.preaccel, &relays, &nodes)?;
-            let campus_state = if campus {
-                let state =
-                    probe_campus_portal(&cfg.preaccel.probe_url, Duration::from_secs(5)).await;
-                let mut tracker = CampusBypassTracker::new();
-                let transition = tracker.apply_state(state);
-                Some(json!({
-                    "state": transition.state,
-                    "temporary_rules": transition.active_direct_rules,
-                    "fake_ip_filter": transition.active_fake_ip_filter,
-                }))
-            } else {
-                None
-            };
-            let warnings: Vec<String> =
-                plan.warnings.iter().map(|w| sanitize_log_line(w)).collect();
-
-            if !speed {
-                let out = json!({
-                    "ok": true,
-                    "sanitized": true,
-                    "active": plan.active,
-                    "relay_count": plan.ordered_relay_ids.len(),
-                    "dialer_wrapped_nodes": plan.dialer_node_ids.len(),
-                    "skipped_nodes": plan.skipped_node_ids.len(),
-                    "anti_loop_rule_count": plan.anti_loop_rules.len(),
-                    "probe_url": plan.effective_probe_url,
-                    "warnings": warnings,
-                    "campus": campus_state,
-                });
-                return emit_output(
-                    as_json,
-                    &out,
-                    &format!(
-                        "Pre-acceleration check ok: active={}, relays={}, wrapped={}, skipped={}, anti_loop_rules={}.",
-                        plan.active,
-                        plan.ordered_relay_ids.len(),
-                        plan.dialer_node_ids.len(),
-                        plan.skipped_node_ids.len(),
-                        plan.anti_loop_rules.len()
-                    ),
-                );
-            }
-
-            let groups = db.list_multi_groups()?;
-            let target_relays: Vec<PreAccelRelay> = relays
-                .iter()
-                .filter(|r| r.enabled && !r.server.trim().is_empty() && r.port > 0)
-                .cloned()
-                .collect();
-            let relays_support_ipv6 =
-                !target_relays.is_empty() && target_relays.iter().all(|r| r.supports_ipv6);
-            let (reference_node, ref_note) = select_preaccel_speed_reference_node(
-                &cfg,
-                &groups,
-                &nodes,
-                node_id.as_deref(),
-                relays_support_ipv6,
-            )?;
-
-            if target_relays.is_empty() {
-                let speed_test = json!({
-                    "executed": false,
-                    "reason": "no enabled domestic relays available for speed test",
-                    "mode": if reference_node.is_some() { "dual_hop" } else { "single_hop" },
-                    "reference_node": reference_node.as_ref().map(|n| json!({
-                        "id": n.id,
-                        "name": n.name,
-                        "protocol": n.protocol,
-                        "region_code": n.region_code,
-                    })),
-                    "reference_note": ref_note,
-                    "tested_count": 0usize,
-                    "passed_count": 0usize,
-                    "results": [],
-                });
-                let out = json!({
-                    "ok": true,
-                    "sanitized": true,
-                    "active": plan.active,
-                    "relay_count": plan.ordered_relay_ids.len(),
-                    "dialer_wrapped_nodes": plan.dialer_node_ids.len(),
-                    "skipped_nodes": plan.skipped_node_ids.len(),
-                    "anti_loop_rule_count": plan.anti_loop_rules.len(),
-                    "probe_url": plan.effective_probe_url,
-                    "warnings": warnings,
-                    "campus": campus_state,
-                    "speed_test": speed_test,
-                });
-                return emit_output(
-                    as_json,
-                    &out,
-                    "Pre-acceleration speed test skipped: no enabled domestic relays available.",
-                );
-            }
-
-            let bin_res = resolve_mihomo_binary(&cfg, paths, &[], false)?;
-            let Some(mihomo_bin) = bin_res.path else {
-                let checked_candidates =
-                    format_paths_with_reveal(&bin_res.checked_candidates, false);
-                let download_guidance = bin_res
-                    .download_guidance
-                    .as_ref()
-                    .map(redact_download_guidance);
-                let human = match &download_guidance {
-                    Some(g) => format!(
-                        "Pre-acceleration speed test failed: Mihomo binary not found. {}",
-                        g.instructions
-                    ),
-                    None => {
-                        "Pre-acceleration speed test failed: Mihomo binary not found."
-                            .to_string()
-                    }
-                };
-                let out = json!({
-                    "ok": false,
-                    "sanitized": true,
-                    "reason": "mihomo binary not found",
-                    "checked_candidates": checked_candidates,
-                    "download_guidance": download_guidance,
-                    "error": &human,
-                });
-                if as_json {
-                    emit_output(true, &out, "")?;
-                    return Err(AlreadyEmittedJsonError(human).into());
-                }
-                anyhow::bail!("{human}");
-            };
-
-            let job_guard = JobGuard::new()?;
-            let probe_temp_dir = paths.runtime_dir.join("probe-tmp");
-            std::fs::create_dir_all(&probe_temp_dir)?;
-            let empty_dns: &[String] = &[];
-            let (probe_core, relay_ports) =
-                IsolatedProbeCore::spawn_for_preaccel_relay_speeds(
-                    &mihomo_bin,
-                    &probe_temp_dir,
-                    &job_guard,
-                    &target_relays,
-                    reference_node.as_ref(),
-                    empty_dns,
-                    DEFAULT_READY_TIMEOUT,
-                )
-                .await?;
-
-            let relay_by_id: HashMap<&str, &PreAccelRelay> = target_relays
-                .iter()
-                .map(|r| (r.id.as_str(), r))
-                .collect();
-            let mut speed_results: Vec<Value> = Vec::with_capacity(relay_ports.len());
-            let mut human_lines: Vec<String> = Vec::with_capacity(relay_ports.len() + 2);
-            let mut passed_count = 0usize;
-            let mut persisted_speed_updates = 0usize;
-            let mut failed_relay_ids: HashSet<String> = HashSet::new();
-            let mut persist_err: Option<anyhow::Error> = None;
-
-            // Measure relays strictly one-by-one to prevent bandwidth contention.
-            for (relay_id, proxy_port) in relay_ports {
-                let sample = measure_single_preaccel_relay_speed(proxy_port, &relay_id).await;
-                let rounded_chain_lat = sample
-                    .chain_latency_ms
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .map(|ms| ((ms * 10.0).round() / 10.0).max(0.1));
-                let rounded_up = sample
-                    .up_mbps
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .map(|v| (v * 100.0).round() / 100.0);
-                let rounded_down = sample
-                    .down_mbps
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .map(|v| (v * 100.0).round() / 100.0);
-                let sample_passed = sample.ok && (rounded_up.is_some() || rounded_down.is_some());
-                // Never overwrite domestic direct `last_probe_ms` with dual-hop overseas latency on
-                // pass; on explicit failure, purge stale positive metrics and mark degraded so dead
-                // relays can never bounce back to rank #1 on reload.
-                if sample_passed {
-                    if let Err(err) = db.replace_preaccel_e2e_speed_metrics(
-                        &relay_id,
-                        None,
-                        rounded_up,
-                        rounded_down,
-                        Some(reference_node.as_ref().map(|n| n.name.as_str())),
-                    ) {
-                        persist_err = Some(err.into());
-                        break;
-                    }
-                    persisted_speed_updates += 1;
-                    passed_count += 1;
-                } else {
-                    if let Err(err) = db.mark_preaccel_relay_probe_failed(&relay_id, None) {
-                        persist_err = Some(err.into());
-                        break;
-                    }
-                    persisted_speed_updates += 1;
-                    failed_relay_ids.insert(relay_id.clone());
-                }
-
-                let relay_opt = relay_by_id.get(relay_id.as_str()).copied();
-                let relay_name = relay_opt
-                    .map(|r| r.name.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(relay_id.as_str());
-                let clean_err = sample.error.as_deref().map(sanitize_multiline_text);
-
-                speed_results.push(json!({
-                    "relay_id": &relay_id,
-                    "name": relay_name,
-                    "provider": relay_opt.map(|r| r.provider.as_str()).unwrap_or(""),
-                    "region": relay_opt.map(|r| r.region.as_str()).unwrap_or(""),
-                    "protocol": relay_opt.map(|r| r.protocol.as_str()).unwrap_or(""),
-                    "server": relay_opt.map(|r| redact_ip_or_host(&r.server)).unwrap_or_default(),
-                    "port": relay_opt.map(|r| r.port).unwrap_or(0),
-                    "ok": sample_passed,
-                    "last_probe_ms": if sample_passed {
-                        relay_opt.and_then(|r| r.last_probe_ms)
-                    } else {
-                        None
-                    },
-                    "chain_latency_ms": rounded_chain_lat,
-                    "up_mbps": rounded_up,
-                    "down_mbps": rounded_down,
-                    "error": &clean_err,
-                }));
-
-                let lat_str = rounded_chain_lat
-                    .map(|v| format!("{v:.1}ms"))
-                    .unwrap_or_else(|| "--".to_string());
-                let up_str = rounded_up
-                    .map(|v| format!("{v:.2} Mbps"))
-                    .unwrap_or_else(|| "--".to_string());
-                let down_str = rounded_down
-                    .map(|v| format!("{v:.2} Mbps"))
-                    .unwrap_or_else(|| "--".to_string());
-                if let Some(err_text) = clean_err {
-                    human_lines.push(format!(
-                        "- {relay_name} ({relay_id}): ok={sample_passed} | chain_latency={lat_str} | up={up_str} | down={down_str} | note={err_text}",
-                    ));
-                } else {
-                    human_lines.push(format!(
-                        "- {relay_name} ({relay_id}): ok={sample_passed} | chain_latency={lat_str} | up={up_str} | down={down_str}",
-                    ));
-                }
-            }
-
-            let refreshed_relays = if persist_err.is_none() {
-                match db.list_preaccel_relays(false) {
-                    Ok(list) => Some(list),
-                    Err(err) => {
-                        persist_err = Some(err.into());
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
-            let _ = probe_core.shutdown().await;
-            let _ = std::fs::remove_dir(&probe_temp_dir);
-            drop(db);
-            if let Some(err) = persist_err {
-                return Err(err);
-            }
-
-            let active_relay_failover = refreshed_relays.as_deref().and_then(|list| {
-                reconcile_active_relay_after_cli_speed_test(
-                    &mut cfg,
-                    list,
-                    &failed_relay_ids,
-                    passed_count,
-                )
-            });
-            if active_relay_failover.is_some() {
-                config::save(paths, &cfg)?;
-            }
-
-            let live_reload_signaled =
-                if persisted_speed_updates > 0 || active_relay_failover.is_some() {
-                    signal_config_reload_for_data_dir(&paths.root_data_dir)
-                } else {
-                    false
-                };
-
-            let mode_label = if reference_node.is_some() {
-                "dual_hop"
-            } else {
-                "single_hop"
-            };
-            let speed_test = json!({
-                "executed": true,
-                "mode": mode_label,
-                "speed_unit": "Mbps",
-                "binary_path": redact_path_for_display(&mihomo_bin.to_string_lossy()),
-                "reference_node": reference_node.as_ref().map(|n| json!({
-                    "id": n.id,
-                    "name": n.name,
-                    "protocol": n.protocol,
-                    "region_code": n.region_code,
-                })),
-                "reference_note": &ref_note,
-                "tested_count": speed_results.len(),
-                "passed_count": passed_count,
-                "active_relay_failover": active_relay_failover.as_ref().map(|fo| json!({
-                    "from_relay_id": fo.from_relay_id,
-                    "to_relay_id": fo.to_relay_id,
-                    "to_relay_name": fo.to_relay_name,
-                })),
-                "results": &speed_results,
-            });
-            let out = json!({
-                "ok": true,
-                "sanitized": true,
-                "speed_unit": "Mbps",
-                "active": plan.active,
-                "relay_count": plan.ordered_relay_ids.len(),
-                "dialer_wrapped_nodes": plan.dialer_node_ids.len(),
-                "skipped_nodes": plan.skipped_node_ids.len(),
-                "anti_loop_rule_count": plan.anti_loop_rules.len(),
-                "probe_url": plan.effective_probe_url,
-                "warnings": warnings,
-                "campus": campus_state,
-                "speed_test": speed_test,
-                "live_reload_signaled": live_reload_signaled,
-            });
-            let header = match &reference_node {
-                Some(n) => format!(
-                    "Pre-acceleration speed test ({mode_label} via `{}`, unit: Mbps): {passed_count}/{} relay(s) passed.",
-                    n.name,
-                    speed_results.len()
-                ),
-                None => format!(
-                    "Pre-acceleration speed test ({mode_label}, unit: Mbps): {passed_count}/{} relay(s) passed.",
-                    speed_results.len()
-                ),
-            };
-            let mut summary_lines = vec![header];
-            if let Some(note) = ref_note {
-                summary_lines.push(format!("Note: {}", sanitize_log_line(&note)));
-            }
-            if let Some(ref fo) = active_relay_failover {
-                summary_lines.push(format!(
-                    "Failover: active relay `{}` failed speed test; switched active_relay_id to `{}` ({}).",
-                    fo.from_relay_id, fo.to_relay_id, fo.to_relay_name
-                ));
-            }
-            summary_lines.extend(human_lines);
-            emit_output(as_json, &out, &summary_lines.join("\n"))
+            Box::pin(execute_preaccel_test(paths, as_json, campus, speed, node_id)).await
         }
-
+        PreaccelCommand::Select { relay_id } => {
+            Box::pin(execute_preaccel_select(paths, as_json, &relay_id)).await
+        }
+        PreaccelCommand::ProbeAffinity { force } => {
+            Box::pin(execute_preaccel_probe_affinity(paths, as_json, force)).await
+        }
         PreaccelCommand::GlobalStatus => {
-            let (out, human) = build_global_preaccel_status_payload(paths).await?;
+            let (out, human) = Box::pin(build_global_preaccel_status_payload(paths)).await?;
             emit_output(as_json, &out, &human)
         }
     }
+}
+
+fn execute_preaccel_add(
+    paths: &AppPaths,
+    as_json: bool,
+    file: Option<PathBuf>,
+    uri: Option<String>,
+) -> Result<()> {
+    let raw = if let Some(path) = file {
+        std::fs::read_to_string(&path).with_context(|| {
+            format!(
+                "failed to read {}",
+                redact_path_for_display(&path.to_string_lossy())
+            )
+        })?
+    } else if let Some(u) = uri {
+        u
+    } else {
+        anyhow::bail!("either --file or --uri must be provided");
+    };
+    let bundle = parse_mmrelay_clipboard(&raw)?;
+    let db = open_storage(paths)?;
+    let (imported_count, warnings) =
+        catcloud_core::preaccel::import_relays_dedup_into_storage(&db, bundle.relays)?;
+    if imported_count == 0 && !warnings.is_empty() {
+        anyhow::bail!("{}", warnings.join("; "));
+    }
+    let persisted_relays = db.list_preaccel_relays(false)?;
+    drop(db);
+    let live_reload_signaled = if imported_count > 0 {
+        signal_config_reload_for_data_dir(&paths.root_data_dir)
+    } else {
+        false
+    };
+    let redacted_relays: Vec<PreAccelRelay> = persisted_relays
+        .iter()
+        .map(redact_relay_for_readonly)
+        .collect();
+    let out = json!({
+        "ok": true,
+        "sanitized": true,
+        "imported_relays": imported_count,
+        "warnings": warnings,
+        "relays": redacted_relays,
+        "live_reload_signaled": live_reload_signaled,
+    });
+    emit_output(
+        as_json,
+        &out,
+        &format!(
+            "Imported {} verified domestic :443 relay(s).",
+            imported_count
+        ),
+    )
+}
+
+fn execute_preaccel_pool(paths: &AppPaths, as_json: bool, reveal_secrets: bool) -> Result<()> {
+    let db = open_storage(paths)?;
+    let relays = db.list_preaccel_relays(false)?;
+    let now = Utc::now();
+    let items: Vec<Value> = relays
+        .iter()
+        .map(|r| {
+            let shown = if reveal_secrets {
+                r.clone()
+            } else {
+                redact_relay_for_readonly(r)
+            };
+            json!({
+                "relay": shown,
+                "expiry": evaluate_expiry(r.expires_at.as_deref(), now),
+            })
+        })
+        .collect();
+    let out = json!({
+        "ok": true,
+        "sanitized": !reveal_secrets,
+        "speed_unit": "Mbps",
+        "count": items.len(),
+        "relays": items
+    });
+    let mut lines = vec![format!(
+        "Domestic pre-acceleration pool has {} relay(s) (sanitized={}, speed unit: Mbps).",
+        items.len(),
+        !reveal_secrets
+    )];
+    for r in &relays {
+        let valid_up = r.last_up_mbps.filter(|v| v.is_finite() && *v > 0.0);
+        let valid_down = r
+            .last_down_mbps
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| r.last_mbps.filter(|v| v.is_finite() && *v > 0.0));
+        if valid_up.is_some() || valid_down.is_some() {
+            let up = valid_up
+                .map(|v| format!("{v:.2} Mbps"))
+                .unwrap_or_else(|| "--".to_string());
+            let down = valid_down
+                .map(|v| format!("{v:.2} Mbps"))
+                .unwrap_or_else(|| "--".to_string());
+            let via_suffix = r
+                .last_speed_ref_node
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|name| {
+                    let shown_name = if reveal_secrets {
+                        name.to_string()
+                    } else {
+                        sanitize_log_line(name)
+                    };
+                    format!(" (via {shown_name})")
+                })
+                .unwrap_or_default();
+            lines.push(format!(
+                "- {} ({}): up={up} | down={down}{via_suffix}",
+                r.name, r.id
+            ));
+        }
+    }
+    emit_output(as_json, &out, &lines.join("\n"))
+}
+
+fn execute_preaccel_bind(
+    paths: &AppPaths,
+    as_json: bool,
+    enabled: Option<bool>,
+    skip_443_native: Option<bool>,
+    probe_url: Option<String>,
+    dispatch_strategy: Option<String>,
+    lb_strategy: Option<String>,
+) -> Result<()> {
+    let mut cfg = config::load_or_init(paths)?;
+    let db = open_storage(paths)?;
+    let enabled_relays = db.list_preaccel_relays(true)?;
+    if enabled == Some(true) && enabled_relays.is_empty() {
+        anyhow::bail!(
+            "NO_ENABLED_RELAY: 尚未添加或启用任何国内提速线路（当前已启用中转数为 0），请先通过 `catcloud preaccel add` 添加并启用至少一条中转后再开启提速"
+        );
+    }
+    if let Some(en) = enabled {
+        cfg.preaccel.enabled = en;
+        cfg.preaccel.global_bypass_enabled = en;
+    }
+    if let Some(skip) = skip_443_native {
+        cfg.preaccel.skip_443_native = skip;
+    }
+    if let Some(url) = probe_url {
+        validate_domestic_probe_url(&url)?;
+        cfg.preaccel.probe_url = url;
+    }
+    if let Some(ds) = dispatch_strategy {
+        cfg.preaccel.dispatch_strategy = parse_preaccel_dispatch_strategy(&ds)?;
+        if matches!(
+            cfg.preaccel.dispatch_strategy,
+            PreAccelDispatchStrategy::Auto | PreAccelDispatchStrategy::LoadBalance
+        ) {
+            cfg.preaccel.active_relay_id = None;
+        }
+    }
+    let enabled_ids: HashSet<String> = enabled_relays.into_iter().map(|r| r.id).collect();
+    let _ = config::reconcile_dangling_active_relay(&mut cfg, &enabled_ids);
+    if let Some(lb) = lb_strategy {
+        cfg.preaccel.lb_strategy = parse_preaccel_lb_strategy(&lb)?;
+    }
+    drop(db);
+    config::save(paths, &cfg)?;
+    let live_reload_signaled = signal_config_reload_for_data_dir(&paths.root_data_dir);
+    let sanitized_preaccel = redact_preaccel_config_for_output(&cfg.preaccel);
+    let out = json!({
+        "ok": true,
+        "sanitized": true,
+        "preaccel": sanitized_preaccel,
+        "live_reload_signaled": live_reload_signaled,
+    });
+    emit_output(
+        as_json,
+        &out,
+        &format!(
+            "Updated preaccel binding: enabled={}, skip_443_native={}, dispatch_strategy={}, lb_strategy={}.",
+            cfg.preaccel.enabled,
+            cfg.preaccel.skip_443_native,
+            cfg.preaccel.dispatch_strategy.as_str(),
+            cfg.preaccel.lb_strategy.as_config_str()
+        ),
+    )
+}
+
+async fn execute_preaccel_test(
+    paths: &AppPaths,
+    as_json: bool,
+    campus: bool,
+    speed: bool,
+    node_id: Option<String>,
+) -> Result<()> {
+    let mut cfg = config::load_or_init(paths)?;
+    let db = open_storage(paths)?;
+    let relays = db.list_preaccel_relays(false)?;
+    let nodes = db.list_nodes()?;
+    let host_affinities = db.list_host_relay_affinities().unwrap_or_default();
+    let plan = build_preaccel_compile_plan_with_affinity(
+        &cfg.preaccel,
+        &relays,
+        &nodes,
+        &host_affinities,
+    )?;
+    let campus_state = if campus {
+        let state = probe_campus_portal(&cfg.preaccel.probe_url, Duration::from_secs(5)).await;
+        let mut tracker = CampusBypassTracker::new();
+        let transition = tracker.apply_state(state);
+        Some(json!({
+            "state": transition.state,
+            "temporary_rules": transition.active_direct_rules,
+            "fake_ip_filter": transition.active_fake_ip_filter,
+        }))
+    } else {
+        None
+    };
+    let warnings: Vec<String> = plan.warnings.iter().map(|w| sanitize_log_line(w)).collect();
+
+    if !speed {
+        let out = json!({
+            "ok": true,
+            "sanitized": true,
+            "active": plan.active,
+            "relay_count": plan.ordered_relay_ids.len(),
+            "dialer_wrapped_nodes": plan.dialer_node_ids.len(),
+            "skipped_nodes": plan.skipped_node_ids.len(),
+            "anti_loop_rule_count": plan.anti_loop_rules.len(),
+            "probe_url": plan.effective_probe_url,
+            "warnings": warnings,
+            "campus": campus_state,
+        });
+        return emit_output(
+            as_json,
+            &out,
+            &format!(
+                "Pre-acceleration check ok: active={}, relays={}, wrapped={}, skipped={}, anti_loop_rules={}.",
+                plan.active,
+                plan.ordered_relay_ids.len(),
+                plan.dialer_node_ids.len(),
+                plan.skipped_node_ids.len(),
+                plan.anti_loop_rules.len()
+            ),
+        );
+    }
+
+    let groups = db.list_multi_groups()?;
+    let target_relays: Vec<PreAccelRelay> = relays
+        .iter()
+        .filter(|r| r.enabled && !r.server.trim().is_empty() && r.port > 0)
+        .cloned()
+        .collect();
+    let relays_support_ipv6 =
+        !target_relays.is_empty() && target_relays.iter().all(|r| r.supports_ipv6);
+    let (reference_node, ref_note) = select_preaccel_speed_reference_node(
+        &cfg,
+        &groups,
+        &nodes,
+        node_id.as_deref(),
+        relays_support_ipv6,
+    )?;
+
+    if target_relays.is_empty() {
+        let speed_test = json!({
+            "executed": false,
+            "reason": "no enabled domestic relays available for speed test",
+            "mode": if reference_node.is_some() { "dual_hop" } else { "single_hop" },
+            "reference_node": reference_node.as_ref().map(|n| json!({
+                "id": n.id,
+                "name": n.name,
+                "protocol": n.protocol,
+                "region_code": n.region_code,
+            })),
+            "reference_note": ref_note,
+            "tested_count": 0usize,
+            "passed_count": 0usize,
+            "results": [],
+        });
+        let out = json!({
+            "ok": true,
+            "sanitized": true,
+            "active": plan.active,
+            "relay_count": plan.ordered_relay_ids.len(),
+            "dialer_wrapped_nodes": plan.dialer_node_ids.len(),
+            "skipped_nodes": plan.skipped_node_ids.len(),
+            "anti_loop_rule_count": plan.anti_loop_rules.len(),
+            "probe_url": plan.effective_probe_url,
+            "warnings": warnings,
+            "campus": campus_state,
+            "speed_test": speed_test,
+        });
+        return emit_output(
+            as_json,
+            &out,
+            "Pre-acceleration speed test skipped: no enabled domestic relays available.",
+        );
+    }
+
+    let bin_res = resolve_mihomo_binary(&cfg, paths, &[], false)?;
+    let Some(mihomo_bin) = bin_res.path else {
+        let checked_candidates = format_paths_with_reveal(&bin_res.checked_candidates, false);
+        let download_guidance = bin_res
+            .download_guidance
+            .as_ref()
+            .map(redact_download_guidance);
+        let human = match &download_guidance {
+            Some(g) => format!(
+                "Pre-acceleration speed test failed: Mihomo binary not found. {}",
+                g.instructions
+            ),
+            None => "Pre-acceleration speed test failed: Mihomo binary not found.".to_string(),
+        };
+        let out = json!({
+            "ok": false,
+            "sanitized": true,
+            "reason": "mihomo binary not found",
+            "checked_candidates": checked_candidates,
+            "download_guidance": download_guidance,
+            "error": &human,
+        });
+        if as_json {
+            emit_output(true, &out, "")?;
+            return Err(AlreadyEmittedJsonError(human).into());
+        }
+        anyhow::bail!("{human}");
+    };
+
+    let job_guard = JobGuard::new()?;
+    let probe_temp_dir = paths.runtime_dir.join("probe-tmp");
+    std::fs::create_dir_all(&probe_temp_dir)?;
+    let empty_dns: &[String] = &[];
+    let (probe_core, relay_ports) = IsolatedProbeCore::spawn_for_preaccel_relay_speeds(
+        &mihomo_bin,
+        &probe_temp_dir,
+        &job_guard,
+        &target_relays,
+        reference_node.as_ref(),
+        empty_dns,
+        DEFAULT_READY_TIMEOUT,
+    )
+    .await?;
+
+    let relay_by_id: HashMap<&str, &PreAccelRelay> = target_relays
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+    let mut speed_results: Vec<Value> = Vec::with_capacity(relay_ports.len());
+    let mut human_lines: Vec<String> = Vec::with_capacity(relay_ports.len() + 2);
+    let mut passed_count = 0usize;
+    let mut persisted_speed_updates = 0usize;
+    let mut failed_relay_ids: HashSet<String> = HashSet::new();
+    let mut persist_err: Option<anyhow::Error> = None;
+
+    // Measure relays strictly one-by-one to prevent bandwidth contention.
+    for (relay_id, proxy_port) in relay_ports {
+        let sample = Box::pin(measure_single_preaccel_relay_speed(proxy_port, &relay_id)).await;
+        let rounded_chain_lat = sample
+            .chain_latency_ms
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|ms| ((ms * 10.0).round() / 10.0).max(0.1));
+        let rounded_up = sample
+            .up_mbps
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 100.0).round() / 100.0);
+        let rounded_down = sample
+            .down_mbps
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 100.0).round() / 100.0);
+        let sample_passed = sample.ok && (rounded_up.is_some() || rounded_down.is_some());
+        // Never overwrite domestic direct `last_probe_ms` with dual-hop overseas latency on
+        // pass; on explicit failure, purge stale positive metrics and mark degraded so dead
+        // relays can never bounce back to rank #1 on reload.
+        if sample_passed {
+            if let Err(err) = db.replace_preaccel_e2e_speed_metrics(
+                &relay_id,
+                None,
+                rounded_up,
+                rounded_down,
+                Some(reference_node.as_ref().map(|n| n.name.as_str())),
+            ) {
+                persist_err = Some(err.into());
+                break;
+            }
+            persisted_speed_updates += 1;
+            passed_count += 1;
+        } else {
+            if let Err(err) = db.mark_preaccel_relay_probe_failed(&relay_id, None) {
+                persist_err = Some(err.into());
+                break;
+            }
+            persisted_speed_updates += 1;
+            failed_relay_ids.insert(relay_id.clone());
+        }
+
+        let relay_opt = relay_by_id.get(relay_id.as_str()).copied();
+        let relay_name = relay_opt
+            .map(|r| r.name.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(relay_id.as_str());
+        let clean_err = sample.error.as_deref().map(sanitize_multiline_text);
+
+        speed_results.push(json!({
+            "relay_id": &relay_id,
+            "name": relay_name,
+            "provider": relay_opt.map(|r| r.provider.as_str()).unwrap_or(""),
+            "region": relay_opt.map(|r| r.region.as_str()).unwrap_or(""),
+            "protocol": relay_opt.map(|r| r.protocol.as_str()).unwrap_or(""),
+            "server": relay_opt.map(|r| redact_ip_or_host(&r.server)).unwrap_or_default(),
+            "port": relay_opt.map(|r| r.port).unwrap_or(0),
+            "ok": sample_passed,
+            "last_probe_ms": if sample_passed {
+                relay_opt.and_then(|r| r.last_probe_ms)
+            } else {
+                None
+            },
+            "chain_latency_ms": rounded_chain_lat,
+            "up_mbps": rounded_up,
+            "down_mbps": rounded_down,
+            "error": &clean_err,
+        }));
+
+        let lat_str = rounded_chain_lat
+            .map(|v| format!("{v:.1}ms"))
+            .unwrap_or_else(|| "--".to_string());
+        let up_str = rounded_up
+            .map(|v| format!("{v:.2} Mbps"))
+            .unwrap_or_else(|| "--".to_string());
+        let down_str = rounded_down
+            .map(|v| format!("{v:.2} Mbps"))
+            .unwrap_or_else(|| "--".to_string());
+        if let Some(err_text) = clean_err {
+            human_lines.push(format!(
+                "- {relay_name} ({relay_id}): ok={sample_passed} | chain_latency={lat_str} | up={up_str} | down={down_str} | note={err_text}",
+            ));
+        } else {
+            human_lines.push(format!(
+                "- {relay_name} ({relay_id}): ok={sample_passed} | chain_latency={lat_str} | up={up_str} | down={down_str}",
+            ));
+        }
+    }
+
+    let refreshed_relays = if persist_err.is_none() {
+        match db.list_preaccel_relays(false) {
+            Ok(list) => Some(list),
+            Err(err) => {
+                persist_err = Some(err.into());
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let _ = probe_core.shutdown().await;
+    let _ = std::fs::remove_dir(&probe_temp_dir);
+    drop(db);
+    if let Some(err) = persist_err {
+        return Err(err);
+    }
+
+    let active_relay_failover = refreshed_relays.as_deref().and_then(|list| {
+        reconcile_active_relay_after_cli_speed_test(&mut cfg, list, &failed_relay_ids, passed_count)
+    });
+    if active_relay_failover.is_some() {
+        config::save(paths, &cfg)?;
+    }
+
+    let live_reload_signaled = if persisted_speed_updates > 0 || active_relay_failover.is_some() {
+        signal_config_reload_for_data_dir(&paths.root_data_dir)
+    } else {
+        false
+    };
+
+    let mode_label = if reference_node.is_some() {
+        "dual_hop"
+    } else {
+        "single_hop"
+    };
+    let speed_test = json!({
+        "executed": true,
+        "mode": mode_label,
+        "speed_unit": "Mbps",
+        "binary_path": redact_path_for_display(&mihomo_bin.to_string_lossy()),
+        "reference_node": reference_node.as_ref().map(|n| json!({
+            "id": n.id,
+            "name": n.name,
+            "protocol": n.protocol,
+            "region_code": n.region_code,
+        })),
+        "reference_note": &ref_note,
+        "tested_count": speed_results.len(),
+        "passed_count": passed_count,
+        "active_relay_failover": active_relay_failover.as_ref().map(|fo| json!({
+            "from_relay_id": fo.from_relay_id,
+            "to_relay_id": fo.to_relay_id,
+            "to_relay_name": fo.to_relay_name,
+        })),
+        "results": &speed_results,
+    });
+    let out = json!({
+        "ok": true,
+        "sanitized": true,
+        "speed_unit": "Mbps",
+        "active": plan.active,
+        "relay_count": plan.ordered_relay_ids.len(),
+        "dialer_wrapped_nodes": plan.dialer_node_ids.len(),
+        "skipped_nodes": plan.skipped_node_ids.len(),
+        "anti_loop_rule_count": plan.anti_loop_rules.len(),
+        "probe_url": plan.effective_probe_url,
+        "warnings": warnings,
+        "campus": campus_state,
+        "speed_test": speed_test,
+        "live_reload_signaled": live_reload_signaled,
+    });
+    let header = match &reference_node {
+        Some(n) => format!(
+            "Pre-acceleration speed test ({mode_label} via `{}`, unit: Mbps): {passed_count}/{} relay(s) passed.",
+            n.name,
+            speed_results.len()
+        ),
+        None => format!(
+            "Pre-acceleration speed test ({mode_label}, unit: Mbps): {passed_count}/{} relay(s) passed.",
+            speed_results.len()
+        ),
+    };
+    let mut summary_lines = vec![header];
+    if let Some(note) = ref_note {
+        summary_lines.push(format!("Note: {}", sanitize_log_line(&note)));
+    }
+    if let Some(ref fo) = active_relay_failover {
+        summary_lines.push(format!(
+            "Failover: active relay `{}` failed speed test; switched active_relay_id to `{}` ({}).",
+            fo.from_relay_id, fo.to_relay_id, fo.to_relay_name
+        ));
+    }
+    summary_lines.extend(human_lines);
+    emit_output(as_json, &out, &summary_lines.join("\n"))
+}
+
+const CLI_AFFINITY_MAX_CANDIDATE_RELAYS: usize = 4;
+pub(super) const CLI_AFFINITY_BATCH_SIZE: usize = 12;
+const CLI_AFFINITY_L0_TIMEOUT: Duration = Duration::from_secs(3);
+const CLI_AFFINITY_L0_MAX_LATENCY_MS: f64 = 2500.0;
+const CLI_AFFINITY_L0_URL: &str = "https://cp.cloudflare.com/generate_204";
+
+async fn execute_preaccel_select(
+    paths: &AppPaths,
+    as_json: bool,
+    raw_relay_id: &str,
+) -> Result<()> {
+    let target_id = raw_relay_id.trim().to_string();
+    if target_id.is_empty() {
+        anyhow::bail!("RELAY_ID_EMPTY: 中转 ID 不能为空");
+    }
+
+    let db = open_storage(paths)?;
+    let target_relay = db
+        .get_preaccel_relay(&target_id)?
+        .with_context(|| format!("RELAY_NOT_FOUND: 未找到国内提速中转 `{target_id}`"))?;
+    if !target_relay.enabled {
+        anyhow::bail!(
+            "RELAY_DISABLED: 国内提速中转「{}」(`{target_id}`) 当前处于停用状态，请先启用后再设为首选主力",
+            target_relay.name
+        );
+    }
+
+    let old_cfg = config::load_or_init(paths)?;
+    let mut cfg = old_cfg.clone();
+    let old_priorities = db.list_preaccel_relay_priorities()?;
+
+    let updated_relays = db.promote_preaccel_relay_to_top_atomic(&target_id)?;
+    cfg.preaccel.active_relay_id = Some(target_id.clone());
+    cfg.preaccel.dispatch_strategy = PreAccelDispatchStrategy::Fallback;
+    cfg.preaccel.auto_failover = true;
+    if let Err(err) = config::save(paths, &cfg) {
+        let _ = db.restore_preaccel_relay_priorities_atomic(&old_priorities);
+        return Err(err.into());
+    }
+    drop(db);
+
+    let reload_args = ReloadArgs {
+        dry_run: false,
+        force: true,
+        allow_restart: false,
+    };
+    let reload_outcome = Box::pin(run_config_reload_with_desktop_handoff(
+        paths,
+        &reload_args,
+        DESKTOP_RELOAD_DEFAULT_TIMEOUT,
+        None,
+        true,
+    ))
+    .await;
+
+    let (reload_ok, reload_detail, reload_human) = match reload_outcome {
+        Ok(triple) => triple,
+        Err(err) => {
+            if let Ok(rollback_db) = open_storage(paths) {
+                let _ = rollback_db.restore_preaccel_relay_priorities_atomic(&old_priorities);
+            }
+            let _ = config::save(paths, &old_cfg);
+            let msg = format!(
+                "平滑 L2 热重载失败，已自动回滚中转优先级与 config.json：{}",
+                sanitize_log_line(&err.to_string())
+            );
+            if as_json {
+                let mut err_out = json!({
+                    "ok": false,
+                    "sanitized": true,
+                    "rolled_back": true,
+                    "relay_id": &target_id,
+                    "relay_name": &target_relay.name,
+                    "error": &msg,
+                });
+                sanitize_json_value(&mut err_out);
+                emit_output(true, &err_out, "")?;
+                return Err(AlreadyEmittedJsonError(msg).into());
+            }
+            anyhow::bail!("{msg}");
+        }
+    };
+
+    if !reload_ok {
+        if let Ok(rollback_db) = open_storage(paths) {
+            let _ = rollback_db.restore_preaccel_relay_priorities_atomic(&old_priorities);
+        }
+        let _ = config::save(paths, &old_cfg);
+        let msg = format!(
+            "主核拒绝了平滑 L2 热重载，已自动回滚中转优先级与 config.json：{}",
+            sanitize_log_line(&reload_human)
+        );
+        if as_json {
+            let mut err_out = json!({
+                "ok": false,
+                "sanitized": true,
+                "rolled_back": true,
+                "relay_id": &target_id,
+                "relay_name": &target_relay.name,
+                "error": &msg,
+                "reload_detail": &reload_detail,
+            });
+            sanitize_json_value(&mut err_out);
+            emit_output(true, &err_out, "")?;
+            return Err(AlreadyEmittedJsonError(msg).into());
+        }
+        anyhow::bail!("{msg}");
+    }
+
+    let reloaded = reload_detail
+        .get("applied")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || reload_detail
+            .get("hot_reloaded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let redacted_relays: Vec<PreAccelRelay> = updated_relays
+        .iter()
+        .map(redact_relay_for_readonly)
+        .collect();
+    let promoted_priority = updated_relays
+        .iter()
+        .find(|r| r.id == target_id)
+        .map(|r| r.priority)
+        .unwrap_or(1);
+
+    let mut out = json!({
+        "ok": true,
+        "sanitized": true,
+        "relay_id": &target_id,
+        "relay_name": &target_relay.name,
+        "priority": promoted_priority,
+        "dispatch_strategy": cfg.preaccel.dispatch_strategy.as_str(),
+        "reloaded": reloaded,
+        "reload_detail": &reload_detail,
+        "relays": redacted_relays,
+    });
+    sanitize_json_value(&mut out);
+
+    let reload_note = if reloaded {
+        "已通过平滑 L2 热重载立即生效。"
+    } else {
+        "主核当前未运行，已更新配置与 runtime.yaml（下次启动自动生效）。"
+    };
+    let human = format!(
+        "已将国内提速中转「{}」(`{}`) 置顶为首选主力（优先级 #{}，策略=fallback）；{}",
+        target_relay.name, target_id, promoted_priority, reload_note
+    );
+    emit_output(as_json, &out, &human)
+}
+
+pub(super) async fn probe_nodes_l0_via_relay(
+    mihomo_bin: &Path,
+    probe_temp_dir: &Path,
+    job_guard: &JobGuard,
+    rep_nodes: &[ProxyNode],
+    relay: &PreAccelRelay,
+    skip_443_native: bool,
+) -> Result<HashSet<String>> {
+    if rep_nodes.is_empty() {
+        return Ok(HashSet::new());
+    }
+    // Clone nodes in memory with `preaccel_override = Some(true)` so `IsolatedProbeCore`
+    // genuinely wraps `entry_direct_verified` (`entry_is_cn = 2`) representatives through `relay`
+    // without ever mutating SQLite or clearing `entry_is_cn = 2`.
+    let forced_nodes: Vec<ProxyNode> = rep_nodes
+        .iter()
+        .map(|n| {
+            let mut cloned = n.clone();
+            cloned.entry_direct_verified = false;
+            cloned.preaccel_override = Some(true);
+            cloned
+        })
+        .collect();
+
+    let core = IsolatedProbeCore::spawn_with_preaccel(
+        mihomo_bin,
+        probe_temp_dir,
+        job_guard,
+        &forced_nodes,
+        Some(relay),
+        skip_443_native,
+    )
+    .await?;
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(8));
+    let mut join_set = tokio::task::JoinSet::new();
+    for binding in core.bindings().to_vec() {
+        let sem_clone = Arc::clone(&sem);
+        join_set.spawn(async move {
+            let Ok(_permit) = sem_clone.acquire_owned().await else {
+                return (binding.node_id, false);
+            };
+            let started = Instant::now();
+            let passed = match build_isolated_http_client(binding.listen_port, CLI_AFFINITY_L0_TIMEOUT)
+            {
+                Ok(client) => match client.get(CLI_AFFINITY_L0_URL).send().await {
+                    Ok(resp) => {
+                        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                        resp.status().as_u16() == 204
+                            && elapsed_ms.is_finite()
+                            && elapsed_ms <= CLI_AFFINITY_L0_MAX_LATENCY_MS
+                    }
+                    Err(_) => false,
+                },
+                Err(_) => false,
+            };
+            (binding.node_id, passed)
+        });
+    }
+
+    let mut passed_node_ids: HashSet<String> = HashSet::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((node_id, true)) = joined {
+            passed_node_ids.insert(node_id);
+        }
+    }
+    let _ = core.shutdown().await;
+    Ok(passed_node_ids)
+}
+
+pub(super) fn select_all_healthy_physical_host_relays_for_affinity(
+    enabled_relays: &[PreAccelRelay],
+    exclude_physical_host: Option<&str>,
+) -> Vec<PreAccelRelay> {
+    let excluded = exclude_physical_host
+        .map(normalize_relay_host_key)
+        .filter(|h| !h.is_empty());
+    let healthy: Vec<PreAccelRelay> = enabled_relays
+        .iter()
+        .filter(|r| {
+            if !r.enabled || r.server.trim().is_empty() || r.port == 0 {
+                return false;
+            }
+            if is_relay_degraded_in_pool(r, enabled_relays) {
+                return false;
+            }
+            if let Some(ref ex) = excluded {
+                let host = normalize_relay_host_key(&r.server);
+                if !host.is_empty() && host == *ex {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    select_physical_host_relays(&healthy).primary_host_relays
+}
+
+pub(super) fn select_healthy_candidate_relays_for_affinity(
+    enabled_relays: &[PreAccelRelay],
+    exclude_physical_host: Option<&str>,
+) -> Vec<PreAccelRelay> {
+    select_all_healthy_physical_host_relays_for_affinity(enabled_relays, exclude_physical_host)
+        .into_iter()
+        .take(CLI_AFFINITY_MAX_CANDIDATE_RELAYS)
+        .collect()
+}
+
+/// Filter healthy physical-host representative relays BEFORE applying the 4-relay cap so newly
+/// added 5th+ physical hosts are never starved when earlier 4 hosts were already tested.
+pub(super) fn select_candidate_relays_for_affinity_reprobe(
+    enabled_relays: &[PreAccelRelay],
+    target_hosts: &[String],
+    affinities: &HashMap<String, HostRelayAffinity>,
+    force: bool,
+) -> Vec<PreAccelRelay> {
+    let all_healthy_reps = select_all_healthy_physical_host_relays_for_affinity(enabled_relays, None);
+    if force {
+        return all_healthy_reps
+            .into_iter()
+            .take(CLI_AFFINITY_MAX_CANDIDATE_RELAYS)
+            .collect();
+    }
+    all_healthy_reps
+        .into_iter()
+        .filter(|relay| {
+            let relay_host_key = normalize_relay_host_key(&relay.server);
+            !relay_host_key.is_empty()
+                && target_hosts.iter().any(|host_key| {
+                    !affinities.get(host_key).is_some_and(|aff| {
+                        aff.tested_relay_hosts
+                            .iter()
+                            .any(|h| normalize_relay_host_key(h) == relay_host_key)
+                    })
+                })
+        })
+        .take(CLI_AFFINITY_MAX_CANDIDATE_RELAYS)
+        .collect()
+}
+
+/// Merge new affinity probe results with an existing DB row before calling
+/// `upsert_host_relay_affinity`:
+/// - Preserves any previously verified `relay_ids` that still exist in `preaccel_relays`
+///   (including temporarily disabled relays so re-enabling them restores affinity cleanly);
+/// - Takes the normalized union of existing and newly tested `tested_relay_hosts`.
+pub(super) fn merge_host_relay_affinity_for_persist(
+    existing: Option<&HostRelayAffinity>,
+    new_relay_ids: &[String],
+    new_tested_relay_hosts: impl IntoIterator<Item = String>,
+    all_existing_relay_ids: &HashSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    let mut merged_relay_ids: Vec<String> = Vec::new();
+    let mut seen_relays: HashSet<String> = HashSet::new();
+    if let Some(prev) = existing {
+        for rid in &prev.relay_ids {
+            let trimmed = rid.trim();
+            if !trimmed.is_empty()
+                && all_existing_relay_ids.contains(trimmed)
+                && seen_relays.insert(trimmed.to_string())
+            {
+                merged_relay_ids.push(trimmed.to_string());
+            }
+        }
+    }
+    for rid in new_relay_ids {
+        let trimmed = rid.trim();
+        if !trimmed.is_empty() && seen_relays.insert(trimmed.to_string()) {
+            merged_relay_ids.push(trimmed.to_string());
+        }
+    }
+
+    let mut tested_set: BTreeSet<String> = BTreeSet::new();
+    if let Some(prev) = existing {
+        for h in &prev.tested_relay_hosts {
+            let norm = normalize_relay_host_key(h);
+            if !norm.is_empty() {
+                tested_set.insert(norm);
+            }
+        }
+    }
+    for h in new_tested_relay_hosts {
+        let norm = normalize_relay_host_key(&h);
+        if !norm.is_empty() {
+            tested_set.insert(norm);
+        }
+    }
+    (merged_relay_ids, tested_set.into_iter().collect())
+}
+
+fn pick_representative_node_for_host<'a>(
+    all_nodes: &'a [ProxyNode],
+    host_key: &str,
+) -> Option<&'a ProxyNode> {
+    let mut best: Option<&'a ProxyNode> = None;
+    let mut best_rank: (u8, u8, u8) = (u8::MAX, u8::MAX, u8::MAX);
+    for node in all_nodes {
+        if !node.enabled || node.is_udp_only_transport() || node.preaccel_override == Some(false) {
+            continue;
+        }
+        if normalize_affinity_host_key(&node.server) != host_key {
+            continue;
+        }
+        let rank = (
+            u8::from(!node.entry_direct_verified),
+            u8::from(is_ipv6_only_node(node)),
+            u8::from(is_info_placeholder_node(node)),
+        );
+        if rank < best_rank {
+            best_rank = rank;
+            best = Some(node);
+        }
+    }
+    best
+}
+
+async fn execute_preaccel_probe_affinity(
+    paths: &AppPaths,
+    as_json: bool,
+    force: bool,
+) -> Result<()> {
+    let cfg = config::load_or_init(paths)?;
+    let db = open_storage(paths)?;
+    let direct_hosts = db.list_direct_verified_node_hosts()?;
+    let affinities: HashMap<String, HostRelayAffinity> = db.list_host_relay_affinities()?;
+    let all_relays = db.list_preaccel_relays(false)?;
+    let all_existing_relay_ids: HashSet<String> =
+        all_relays.iter().map(|r| r.id.clone()).collect();
+    let enabled_relays: Vec<PreAccelRelay> =
+        all_relays.into_iter().filter(|r| r.enabled).collect();
+    let all_nodes = db.list_nodes()?;
+
+    let enabled_relay_ids: HashSet<&str> = enabled_relays
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.id.as_str())
+        .collect();
+
+    let target_hosts: Vec<String> = if force {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for raw_host in &direct_hosts {
+            let host_key = normalize_affinity_host_key(raw_host);
+            if host_key.is_empty() || !seen.insert(host_key.clone()) {
+                continue;
+            }
+            let has_active_affinity = affinities.get(&host_key).is_some_and(|aff| {
+                aff.relay_ids
+                    .iter()
+                    .any(|rid| enabled_relay_ids.contains(rid.as_str()))
+            });
+            if !has_active_affinity {
+                out.push(host_key);
+            }
+        }
+        out
+    } else {
+        list_direct_hosts_eligible_for_relay_reprobe(&direct_hosts, &affinities, &enabled_relays)
+    };
+
+    let candidate_relays = select_candidate_relays_for_affinity_reprobe(
+        &enabled_relays,
+        &target_hosts,
+        &affinities,
+        force,
+    );
+
+    if target_hosts.is_empty() || candidate_relays.is_empty() {
+        let message = if target_hosts.is_empty() {
+            if force {
+                "当前没有需要重新匹配的直连降级主机（均已有生效亲和中转或无直连降级节点）。"
+                    .to_string()
+            } else {
+                "当前没有待按新中转重判的直连主机（全部直连主机均已测试过现有健康中转物理机）。"
+                    .to_string()
+            }
+        } else {
+            "当前没有可用的健康国内提速中转，无法执行亲和探测。".to_string()
+        };
+        let mut out = json!({
+            "ok": true,
+            "sanitized": true,
+            "force": force,
+            "checked_hosts": 0usize,
+            "matched_hosts": [],
+            "still_direct_hosts": [],
+            "bindings": [],
+            "reloaded": false,
+            "message": &message,
+        });
+        sanitize_json_value(&mut out);
+        return emit_output(as_json, &out, &message);
+    }
+
+    let bin_res = resolve_mihomo_binary(&cfg, paths, &[], false)?;
+    let Some(mihomo_bin) = bin_res.path else {
+        let checked_candidates = format_paths_with_reveal(&bin_res.checked_candidates, false);
+        let download_guidance = bin_res
+            .download_guidance
+            .as_ref()
+            .map(redact_download_guidance);
+        let human = match &download_guidance {
+            Some(g) => format!("亲和探测失败：未找到 Mihomo 核心。{}", g.instructions),
+            None => "亲和探测失败：未找到 Mihomo 核心。".to_string(),
+        };
+        let out = json!({
+            "ok": false,
+            "sanitized": true,
+            "reason": "mihomo binary not found",
+            "checked_candidates": checked_candidates,
+            "download_guidance": download_guidance,
+            "error": &human,
+        });
+        if as_json {
+            emit_output(true, &out, "")?;
+            return Err(AlreadyEmittedJsonError(human).into());
+        }
+        anyhow::bail!("{human}");
+    };
+
+    let mut rep_by_host: HashMap<String, ProxyNode> = HashMap::new();
+    let mut ordered_check_hosts: Vec<String> = Vec::new();
+    for host_key in target_hosts {
+        if let Some(rep) = pick_representative_node_for_host(&all_nodes, &host_key) {
+            rep_by_host.insert(host_key.clone(), rep.clone());
+            ordered_check_hosts.push(host_key);
+        }
+    }
+
+    if ordered_check_hosts.is_empty() {
+        let message = "待检测直连主机均无可用代表节点（已跳过停用/纯 UDP/强制直连节点）。".to_string();
+        let mut out = json!({
+            "ok": true,
+            "sanitized": true,
+            "force": force,
+            "checked_hosts": 0usize,
+            "matched_hosts": [],
+            "still_direct_hosts": [],
+            "bindings": [],
+            "reloaded": false,
+            "message": &message,
+        });
+        sanitize_json_value(&mut out);
+        return emit_output(as_json, &out, &message);
+    }
+
+    let job_guard = JobGuard::new()?;
+    let probe_temp_dir = paths.runtime_dir.join("probe-tmp");
+    std::fs::create_dir_all(&probe_temp_dir)?;
+
+    let mut matched_relay_by_host: HashMap<String, PreAccelRelay> = HashMap::new();
+    let mut newly_tested_relay_hosts: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut actually_checked_hosts: HashSet<String> = HashSet::new();
+
+    for relay in &candidate_relays {
+        let relay_host_key = normalize_relay_host_key(&relay.server);
+        if relay_host_key.is_empty() {
+            continue;
+        }
+        let hosts_for_relay: Vec<String> = ordered_check_hosts
+            .iter()
+            .filter(|host_key| {
+                if matched_relay_by_host.contains_key(*host_key) {
+                    return false;
+                }
+                let Some(rep) = rep_by_host.get(*host_key) else {
+                    return false;
+                };
+                if is_ipv6_only_node(rep) && !relay.supports_ipv6 {
+                    return false;
+                }
+                if !force {
+                    let already_tested = affinities.get(*host_key).is_some_and(|aff| {
+                        aff.tested_relay_hosts
+                            .iter()
+                            .any(|h| normalize_relay_host_key(h) == relay_host_key)
+                    });
+                    if already_tested {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+
+        if hosts_for_relay.is_empty() {
+            continue;
+        }
+
+        for chunk in hosts_for_relay.chunks(CLI_AFFINITY_BATCH_SIZE) {
+            let mut batch_reps: Vec<ProxyNode> = Vec::with_capacity(chunk.len());
+            let mut host_by_node_id: HashMap<String, String> = HashMap::with_capacity(chunk.len());
+            for host_key in chunk {
+                if let Some(rep) = rep_by_host.get(host_key) {
+                    batch_reps.push(rep.clone());
+                    host_by_node_id.insert(rep.id.clone(), host_key.clone());
+                    actually_checked_hosts.insert(host_key.clone());
+                    newly_tested_relay_hosts
+                        .entry(host_key.clone())
+                        .or_default()
+                        .insert(relay_host_key.clone());
+                }
+            }
+
+            let passed_ids = Box::pin(probe_nodes_l0_via_relay(
+                &mihomo_bin,
+                &probe_temp_dir,
+                &job_guard,
+                &batch_reps,
+                relay,
+                cfg.preaccel.skip_443_native,
+            ))
+            .await?;
+
+            for node_id in passed_ids {
+                if let Some(host_key) = host_by_node_id.get(&node_id) {
+                    matched_relay_by_host
+                        .entry(host_key.clone())
+                        .or_insert_with(|| relay.clone());
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir(&probe_temp_dir);
+
+    let mut matched_hosts: Vec<String> = Vec::new();
+    let mut still_direct_hosts: Vec<String> = Vec::new();
+    let mut bindings: Vec<Value> = Vec::new();
+
+    for host_key in &ordered_check_hosts {
+        if !actually_checked_hosts.contains(host_key) {
+            continue;
+        }
+        let new_tested_hosts = newly_tested_relay_hosts.remove(host_key).unwrap_or_default();
+        let new_relays: Vec<String> = matched_relay_by_host
+            .get(host_key)
+            .map(|r| vec![r.id.clone()])
+            .unwrap_or_default();
+        // Retain previously verified affinity relay IDs still present in `preaccel_relays`
+        // (including temporarily disabled relays) plus newly verified passing IDs, and NEVER
+        // wipe `entry_is_cn = 2` so disabling relays cleanly falls back to direct.
+        let (merged_relay_ids, merged_tested) = merge_host_relay_affinity_for_persist(
+            affinities.get(host_key),
+            &new_relays,
+            new_tested_hosts,
+            &all_existing_relay_ids,
+        );
+        db.upsert_host_relay_affinity(host_key, &merged_relay_ids, &merged_tested)?;
+
+        if let Some(matched_relay) = matched_relay_by_host.get(host_key) {
+            matched_hosts.push(host_key.clone());
+            bindings.push(json!({
+                "host": redact_ip_or_host(host_key),
+                "relay_id": &matched_relay.id,
+                "relay_name": &matched_relay.name,
+            }));
+        } else {
+            still_direct_hosts.push(host_key.clone());
+        }
+    }
+    drop(db);
+
+    let mut reloaded = false;
+    let mut reload_warning: Option<String> = None;
+    if !matched_hosts.is_empty() {
+        let reload_args = ReloadArgs {
+            dry_run: false,
+            force: true,
+            allow_restart: false,
+        };
+        match Box::pin(run_config_reload_with_desktop_handoff(
+            paths,
+            &reload_args,
+            DESKTOP_RELOAD_DEFAULT_TIMEOUT,
+            None,
+            true,
+        ))
+        .await
+        {
+            Ok((true, reload_detail, _)) => {
+                reloaded = reload_detail
+                    .get("applied")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || reload_detail
+                        .get("hot_reloaded")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+            }
+            Ok((false, _, human)) => {
+                reload_warning = Some(sanitize_log_line(&human));
+            }
+            Err(err) => {
+                reload_warning = Some(sanitize_log_line(&err.to_string()));
+            }
+        }
+    }
+
+    let checked_hosts = matched_hosts.len() + still_direct_hosts.len();
+    let redacted_matched: Vec<String> = matched_hosts.iter().map(|h| redact_ip_or_host(h)).collect();
+    let redacted_still_direct: Vec<String> = still_direct_hosts
+        .iter()
+        .map(|h| redact_ip_or_host(h))
+        .collect();
+
+    let message = if matched_hosts.is_empty() {
+        format!(
+            "已探测 {checked_hosts} 台直连降级主机（覆盖 {} 台候选物理主机中转），暂未找到新可达提速中转，继续保持自动直连。",
+            candidate_relays.len()
+        )
+    } else if reloaded {
+        format!(
+            "已探测 {checked_hosts} 台直连降级主机：{} 台成功绑定亲和提速中转并完成平滑 L2 热重载，{} 台保持直连。",
+            matched_hosts.len(),
+            still_direct_hosts.len()
+        )
+    } else {
+        format!(
+            "已探测 {checked_hosts} 台直连降级主机：{} 台成功绑定亲和提速中转（已写入数据库，待主核运行或重载生效），{} 台保持直连。",
+            matched_hosts.len(),
+            still_direct_hosts.len()
+        )
+    };
+
+    let mut out = json!({
+        "ok": true,
+        "sanitized": true,
+        "force": force,
+        "checked_hosts": checked_hosts,
+        "matched_hosts": redacted_matched,
+        "still_direct_hosts": redacted_still_direct,
+        "bindings": bindings,
+        "reloaded": reloaded,
+        "reload_warning": reload_warning,
+        "message": &message,
+    });
+    sanitize_json_value(&mut out);
+
+    let mut lines = vec![message];
+    for host_key in &matched_hosts {
+        if let Some(relay) = matched_relay_by_host.get(host_key) {
+            lines.push(format!(
+                "- {} -> {} ({})",
+                redact_ip_or_host(host_key),
+                relay.name,
+                relay.id
+            ));
+        }
+    }
+    emit_output(as_json, &out, &lines.join("\n"))
 }
 
 pub(super) fn select_preaccel_speed_reference_node(
@@ -1151,18 +1902,16 @@ fn estimate_effective_tun_mtu(
     relays: &[PreAccelRelay],
     nodes: &[ProxyNode],
 ) -> u16 {
-    let enabled_relays: Vec<&PreAccelRelay> = relays.iter().filter(|r| r.enabled).collect();
+    let enabled_relays: Vec<PreAccelRelay> =
+        relays.iter().filter(|r| r.enabled).cloned().collect();
     if !cfg.preaccel.enabled || enabled_relays.is_empty() {
         return cfg.tun.mtu;
     }
-    let relays_support_ipv6 = enabled_relays.iter().all(|r| r.supports_ipv6);
     let has_dialer_wrapped = nodes.iter().any(|node| {
-        if !node.enabled || !node.should_apply_preaccel(cfg.preaccel.skip_443_native) {
-            return false;
-        }
-        let skip_for_ipv6 =
-            !relays_support_ipv6 && is_ipv6_only_node(node) && node.preaccel_override != Some(true);
-        !skip_for_ipv6
+        !matches!(
+            resolve_node_preaccel_target(node, cfg.preaccel.skip_443_native, &enabled_relays, None),
+            NodePreAccelTarget::None { .. }
+        )
     });
     if has_dialer_wrapped {
         cfg.tun.mtu.min(1400)
@@ -1643,6 +2392,7 @@ pub(super) fn reconcile_active_relay_after_cli_speed_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use catcloud_core::preaccel::generator::build_preaccel_compile_plan;
     use catcloud_core::storage::{RELAY_FAILED_SPEED_SENTINEL_MBPS, Storage};
 
     fn mk_relay(id: &str, name: &str, server: &str, priority: i32) -> PreAccelRelay {

@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import type { ProbeSnapshot } from "../api/tauri";
-import { mergeProbeSnapshotSafe } from "./probeSnapshotMerge.ts";
+import { hasRealProbeData, mergeProbeSnapshotSafe } from "./probeSnapshotMerge.ts";
 
 function makeSnap(overrides: Partial<ProbeSnapshot> = {}): ProbeSnapshot {
   return {
@@ -570,5 +570,166 @@ describe("mergeProbeSnapshotSafe", () => {
     assert.equal(mergedMulti.per_probe_up_mbps.custom_upload, 45.0);
     assert.equal(mergedMulti.per_probe_ok?.builtin_upload, false);
     assert.equal(mergedMulti.per_probe_ok?.custom_upload, true);
+  });
+
+  it("preserves all 4 instability fields across partial L0 lightweight probes while allowing authoritative SQLite rolloff", () => {
+    const prev = makeSnap({
+      recent_instability_count: 3,
+      recent_storm_count: 2,
+      recent_6h_storm_count: 1,
+      last_instability_at: "2026-12-06T12:30:00Z",
+    });
+
+    // 1. Partial L0 latency probe omitting instability fields must NOT erase 24h counters/timestamp
+    const partialL0Omitted: ProbeSnapshot = {
+      node_id: "node-jp-01",
+      tested_at: "2026-12-06T12:40:00Z",
+      ok: true,
+      latency_ms: 48,
+      jitter_ms: 1.2,
+      loss_pct: 0,
+      up_mbps: null,
+      down_mbps: null,
+      cf_loc: null,
+      yt_gl: null,
+      google_clean: null,
+      google_risk_mismatch: false,
+      keepalive_60s_ok: null,
+      unlocked_sites: {},
+      per_probe_ok: { builtin_latency: true },
+      per_probe_up_mbps: {},
+      per_probe_down_mbps: {},
+      per_probe_ping_ms: { builtin_latency: 48 },
+      per_probe_tested_at: { builtin_latency: "2026-12-06T12:40:00Z" },
+    };
+    const mergedOmitted = mergeProbeSnapshotSafe(prev, partialL0Omitted);
+    assert.equal(mergedOmitted.latency_ms, 48);
+    assert.equal(mergedOmitted.recent_instability_count, 3);
+    assert.equal(mergedOmitted.recent_storm_count, 2);
+    assert.equal(mergedOmitted.recent_6h_storm_count, 1);
+    assert.equal(mergedOmitted.last_instability_at, "2026-12-06T12:30:00Z");
+
+    // 2. Partial L0 latency probe with zero-defaulted counters must STILL preserve prior 24h instability history
+    const partialL0Zeroed: ProbeSnapshot = {
+      ...partialL0Omitted,
+      tested_at: "2026-12-06T12:45:00Z",
+      recent_instability_count: 0,
+      recent_storm_count: 0,
+      recent_6h_storm_count: 0,
+      last_instability_at: null,
+    };
+    const mergedZeroed = mergeProbeSnapshotSafe(prev, partialL0Zeroed);
+    assert.equal(mergedZeroed.recent_instability_count, 3);
+    assert.equal(mergedZeroed.recent_storm_count, 2);
+    assert.equal(mergedZeroed.recent_6h_storm_count, 1);
+    assert.equal(mergedZeroed.last_instability_at, "2026-12-06T12:30:00Z");
+
+    // 3. Authoritative SQLite snapshot preserves incoming values and allows 24h window rolloff to 0
+    const authUpdated = makeSnap({
+      tested_at: "2026-12-06T13:00:00Z",
+      recent_instability_count: 4,
+      recent_storm_count: 3,
+      recent_6h_storm_count: 2,
+      last_instability_at: "2026-12-06T12:55:00Z",
+    });
+    const mergedAuthUp = mergeProbeSnapshotSafe(prev, authUpdated, { authoritative: true });
+    assert.equal(mergedAuthUp.recent_instability_count, 4);
+    assert.equal(mergedAuthUp.recent_storm_count, 3);
+    assert.equal(mergedAuthUp.recent_6h_storm_count, 2);
+    assert.equal(mergedAuthUp.last_instability_at, "2026-12-06T12:55:00Z");
+
+    const authExpired = makeSnap({
+      tested_at: "2026-12-07T14:00:00Z",
+      recent_instability_count: 0,
+      recent_storm_count: 0,
+      recent_6h_storm_count: 0,
+      last_instability_at: null,
+    });
+    const mergedAuthCleared = mergeProbeSnapshotSafe(mergedAuthUp, authExpired, {
+      authoritative: true,
+    });
+    assert.equal(mergedAuthCleared.recent_instability_count, 0);
+    assert.equal(mergedAuthCleared.recent_storm_count, 0);
+    assert.equal(mergedAuthCleared.recent_6h_storm_count, 0);
+    assert.equal(mergedAuthCleared.last_instability_at, null);
+  });
+
+  it("distinguishes pure runtime-instability synthetic snapshots via hasRealProbeData and never inherits synthetic ok/tested_at", () => {
+    const syntheticStormSnap: ProbeSnapshot = {
+      node_id: "node-jp-01",
+      tested_at: "",
+      ok: false,
+      latency_ms: null,
+      jitter_ms: null,
+      loss_pct: null,
+      up_mbps: null,
+      down_mbps: null,
+      cf_loc: null,
+      yt_gl: null,
+      google_clean: null,
+      google_risk_mismatch: false,
+      keepalive_60s_ok: null,
+      unlocked_sites: {},
+      per_probe_ok: {},
+      per_probe_up_mbps: {},
+      per_probe_down_mbps: {},
+      per_probe_ping_ms: {},
+      recent_instability_count: 2,
+      recent_storm_count: 1,
+      recent_6h_storm_count: 1,
+      last_instability_at: "2026-12-06T12:00:00Z",
+    };
+
+    assert.equal(hasRealProbeData(undefined), false);
+    assert.equal(hasRealProbeData(null), false);
+    assert.equal(hasRealProbeData(syntheticStormSnap), false);
+    assert.equal(hasRealProbeData({ ...syntheticStormSnap, tested_at: "   " }), false);
+    assert.equal(hasRealProbeData(makeSnap()), true);
+    assert.equal(
+      hasRealProbeData({
+        ...syntheticStormSnap,
+        tested_at: "2026-12-06T12:05:00Z",
+        per_probe_ok: { builtin_latency: false },
+      }),
+      true
+    );
+
+    // 1. Merging a partial non-latency probe onto a synthetic instability prev MUST NOT inherit
+    //    synthetic `ok: false` or empty `tested_at`, while retaining 24h instability counters.
+    const partialUnlockOk: ProbeSnapshot = {
+      ...syntheticStormSnap,
+      tested_at: "2026-12-06T12:10:00Z",
+      ok: true,
+      unlocked_sites: { chatgpt: true },
+      per_probe_ok: { builtin_unlock_chatgpt: true },
+      recent_instability_count: 0,
+      recent_storm_count: 0,
+      recent_6h_storm_count: 0,
+      last_instability_at: null,
+    };
+    const mergedOntoSynthetic = mergeProbeSnapshotSafe(syntheticStormSnap, partialUnlockOk);
+    assert.equal(mergedOntoSynthetic.ok, true);
+    assert.equal(mergedOntoSynthetic.tested_at, "2026-12-06T12:10:00Z");
+    assert.equal(mergedOntoSynthetic.unlocked_sites.chatgpt, true);
+    assert.equal(mergedOntoSynthetic.recent_instability_count, 2);
+    assert.equal(mergedOntoSynthetic.recent_storm_count, 1);
+    assert.equal(mergedOntoSynthetic.recent_6h_storm_count, 1);
+    assert.equal(mergedOntoSynthetic.last_instability_at, "2026-12-06T12:00:00Z");
+
+    // 2. Merging a synthetic instability snapshot onto a real probed prev MUST NOT wipe real
+    //    latency/ok, while absorbing the incoming 24h instability counters.
+    const realHealthyPrev = makeSnap({
+      ok: true,
+      latency_ms: 52,
+      recent_instability_count: 0,
+      recent_storm_count: 0,
+      recent_6h_storm_count: 0,
+    });
+    const mergedSyntheticIncoming = mergeProbeSnapshotSafe(realHealthyPrev, syntheticStormSnap);
+    assert.equal(mergedSyntheticIncoming.ok, true);
+    assert.equal(mergedSyntheticIncoming.latency_ms, 52);
+    assert.equal(mergedSyntheticIncoming.tested_at, "2026-11-27T04:00:00Z");
+    assert.equal(mergedSyntheticIncoming.recent_instability_count, 2);
+    assert.equal(mergedSyntheticIncoming.recent_6h_storm_count, 1);
   });
 });

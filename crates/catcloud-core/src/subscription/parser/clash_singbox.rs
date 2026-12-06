@@ -924,6 +924,7 @@ pub(crate) fn build_proxy_node(
         entry_direct_verified: false,
         preaccel_eligible: true,
         preaccel_override: None,
+        affinity_relay_ids: Vec::new(),
         tags,
         enabled: true,
     }

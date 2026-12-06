@@ -29,10 +29,10 @@ pub use types::{
     BulkRulesParseResult, CompileInput, CompileStats, CompiledCoreConfig, CompiledGroupMapping,
     DEFAULT_FALLBACK_GROUP_NAME, DanglingRuleGroupSummary, DanglingRuleRepairAction,
     DanglingRuleRepairReport, DanglingRulesAudit, GatewayExportOptions, GatewayExportOutput,
-    GatewayExportProfile, MAX_YAML_BYTES, PREACCEL_FALLBACK_GROUP_NAME, PREACCEL_LB_GROUP_NAME,
-    PREACCEL_SELECT_GROUP_NAME, PreAccelTransportDiagnostics, SINGLE_NODE_GROUP_NAME,
-    StaticCheckIssue, StaticCheckSeverity, StaticValidationReport,
-    build_preaccel_transport_diagnostics,
+    GatewayExportProfile, MAX_YAML_BYTES, PREACCEL_AFFINITY_GROUP_PREFIX,
+    PREACCEL_FALLBACK_GROUP_NAME, PREACCEL_LB_GROUP_NAME, PREACCEL_SELECT_GROUP_NAME,
+    PreAccelTransportDiagnostics, SINGLE_NODE_GROUP_NAME, StaticCheckIssue, StaticCheckSeverity,
+    StaticValidationReport, build_preaccel_transport_diagnostics, is_preaccel_dialer_target,
 };
 pub use rules::{
     audit_dangling_global_rules, build_default_ai_routing_rules,

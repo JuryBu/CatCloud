@@ -7,6 +7,7 @@ use catcloud_core::models::MultiGroupMode;
 use catcloud_core::models::NodeSummary;
 use catcloud_core::models::ProbeSnapshot;
 use catcloud_core::models::ProxyNode;
+use catcloud_core::models::node_instability_tier;
 use catcloud_core::strategy::evaluator::TriggerRuleHit;
 use catcloud_core::strategy::evaluator::build_eval_context_for_probe;
 use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
@@ -550,53 +551,70 @@ pub fn pick_best_group_candidate_with_runtime(
 
     if let Ok(report) = evaluate_group_candidates_with_runtime(group, nodes, snaps, health_pool, now)
     {
-        // Outer-layer purity stratification (`Tier 0 > Tier 1 > Tier 2`) combined with transport
-        // preference (non-UDP-only before UDP-only) across reachable gate-passing candidates:
-        // 1. A whitewashed Tier 1 node can NEVER displace a reachable gate-passing Tier 0 node;
+        // Outer-layer stratification across reachable gate-passing candidates:
+        // `(google_purity_tier, is_udp_only, node_instability_tier, bucket_0_to_1, score DESC)`:
+        // 1. A whitewashed Tier 1 purity node can NEVER displace a reachable gate-passing Tier 0 node;
         // 2. Within the same purity tier, a UDP-only (unaccelerated) node can NEVER jump ahead of
-        //    any reachable gate-passing non-UDP-only node.
+        //    any reachable gate-passing non-UDP-only node;
+        // 3. Within the same purity + transport stratum, stable `instability_tier == 0` nodes
+        //    STRICTLY precede `instability_tier == 1` nodes (recent 6h storm or >= 2 24h events).
         for target_tier in [0u8, 1u8, 2u8] {
             for want_udp_only in [false, true] {
-                if let Some(best) = report.healthy_candidates.iter().find(|c| {
-                    c.ok && fallback_allowed(&c.node_id)
-                        && google_purity_tier(snaps.get(&c.node_id)) == target_tier
-                        && is_udp_only(&c.node_id) == want_udp_only
-                }) {
-                    return Some(best.node_id.clone());
-                }
-                if let Some(best) = report.gate_passed.iter().find(|c| {
-                    c.ok && fallback_allowed(&c.node_id)
-                        && google_purity_tier(snaps.get(&c.node_id)) == target_tier
-                        && is_udp_only(&c.node_id) == want_udp_only
-                }) {
-                    return Some(best.node_id.clone());
-                }
-            }
-        }
-        if !group.hard_gates.is_empty() || health_pool.is_some() {
-            for target_tier in [0u8, 1u8, 2u8] {
-                for want_udp_only in [false, true] {
-                    if let Some(best) = report.gate_passed.iter().find(|c| {
-                        fallback_allowed(&c.node_id)
-                            && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                for target_instability in [0u8, 1u8] {
+                    if let Some(best) = report.healthy_candidates.iter().find(|c| {
+                        let snap = snaps.get(&c.node_id);
+                        c.ok && fallback_allowed(&c.node_id)
+                            && google_purity_tier(snap) == target_tier
                             && is_udp_only(&c.node_id) == want_udp_only
+                            && node_instability_tier(snap) == target_instability
+                    }) {
+                        return Some(best.node_id.clone());
+                    }
+                    if let Some(best) = report.gate_passed.iter().find(|c| {
+                        let snap = snaps.get(&c.node_id);
+                        c.ok && fallback_allowed(&c.node_id)
+                            && google_purity_tier(snap) == target_tier
+                            && is_udp_only(&c.node_id) == want_udp_only
+                            && node_instability_tier(snap) == target_instability
                     }) {
                         return Some(best.node_id.clone());
                     }
                 }
             }
         }
+        if !group.hard_gates.is_empty() || health_pool.is_some() {
+            for target_tier in [0u8, 1u8, 2u8] {
+                for want_udp_only in [false, true] {
+                    for target_instability in [0u8, 1u8] {
+                        if let Some(best) = report.gate_passed.iter().find(|c| {
+                            let snap = snaps.get(&c.node_id);
+                            fallback_allowed(&c.node_id)
+                                && google_purity_tier(snap) == target_tier
+                                && is_udp_only(&c.node_id) == want_udp_only
+                                && node_instability_tier(snap) == target_instability
+                        }) {
+                            return Some(best.node_id.clone());
+                        }
+                    }
+                }
+            }
+        }
         // Fallback when all candidates failed hard gates (e.g. unprobed `keepalive_ok == 1`):
         // never re-admit nodes explicitly proven Google-dirty or Gemini-restricted against the
-        // group's gates/circuit-break policy, and prefer Tier 0 > Tier 1 > Tier 2 (non-UDP-only first).
+        // group's gates/circuit-break policy, and prefer Tier 0 > Tier 1 > Tier 2 (non-UDP-only
+        // first, then stable `instability_tier == 0` before `1`).
         for target_tier in [0u8, 1u8, 2u8] {
             for want_udp_only in [false, true] {
-                if let Some(best) = report.gate_rejected.iter().find(|c| {
-                    c.ok && fallback_allowed(&c.node_id)
-                        && google_purity_tier(snaps.get(&c.node_id)) == target_tier
-                        && is_udp_only(&c.node_id) == want_udp_only
-                }) {
-                    return Some(best.node_id.clone());
+                for target_instability in [0u8, 1u8] {
+                    if let Some(best) = report.gate_rejected.iter().find(|c| {
+                        let snap = snaps.get(&c.node_id);
+                        c.ok && fallback_allowed(&c.node_id)
+                            && google_purity_tier(snap) == target_tier
+                            && is_udp_only(&c.node_id) == want_udp_only
+                            && node_instability_tier(snap) == target_instability
+                    }) {
+                        return Some(best.node_id.clone());
+                    }
                 }
             }
         }
@@ -607,13 +625,17 @@ pub fn pick_best_group_candidate_with_runtime(
             .collect();
         for target_tier in [0u8, 1u8, 2u8] {
             for want_udp_only in [false, true] {
-                if let Some(best) = allowed_rejected.iter().find(|c| {
-                    snaps.contains_key(&c.node_id)
-                        && c.score.is_finite()
-                        && google_purity_tier(snaps.get(&c.node_id)) == target_tier
-                        && is_udp_only(&c.node_id) == want_udp_only
-                }) {
-                    return Some(best.node_id.clone());
+                for target_instability in [0u8, 1u8] {
+                    if let Some(best) = allowed_rejected.iter().find(|c| {
+                        let snap = snaps.get(&c.node_id);
+                        snap.is_some_and(ProbeSnapshot::has_real_probe_data)
+                            && c.score.is_finite()
+                            && google_purity_tier(snap) == target_tier
+                            && is_udp_only(&c.node_id) == want_udp_only
+                            && node_instability_tier(snap) == target_instability
+                    }) {
+                        return Some(best.node_id.clone());
+                    }
                 }
             }
         }
@@ -623,12 +645,16 @@ pub fn pick_best_group_candidate_with_runtime(
             {
                 for target_tier in [0u8, 1u8, 2u8] {
                     for want_udp_only in [false, true] {
-                        if let Some(best) = allowed_rejected.iter().find(|c| {
-                            c.score.is_finite()
-                                && google_purity_tier(snaps.get(&c.node_id)) == target_tier
-                                && is_udp_only(&c.node_id) == want_udp_only
-                        }) {
-                            return Some(best.node_id.clone());
+                        for target_instability in [0u8, 1u8] {
+                            if let Some(best) = allowed_rejected.iter().find(|c| {
+                                let snap = snaps.get(&c.node_id);
+                                c.score.is_finite()
+                                    && google_purity_tier(snap) == target_tier
+                                    && is_udp_only(&c.node_id) == want_udp_only
+                                    && node_instability_tier(snap) == target_instability
+                            }) {
+                                return Some(best.node_id.clone());
+                            }
                         }
                     }
                 }
@@ -664,17 +690,21 @@ pub fn pick_best_group_candidate_with_runtime(
         .unwrap_or(0);
     for target_tier in [0u8, 1u8, 2u8] {
         for want_udp_only in [false, true] {
-            for offset in 0..enabled_members.len() {
-                let id = enabled_members[(start_idx + offset) % enabled_members.len()];
-                if !fallback_allowed(id) {
-                    continue;
+            for target_instability in [0u8, 1u8] {
+                for offset in 0..enabled_members.len() {
+                    let id = enabled_members[(start_idx + offset) % enabled_members.len()];
+                    if !fallback_allowed(id) {
+                        continue;
+                    }
+                    let snap = snaps.get(id);
+                    if google_purity_tier(snap) != target_tier
+                        || is_udp_only(id) != want_udp_only
+                        || node_instability_tier(snap) != target_instability
+                    {
+                        continue;
+                    }
+                    return Some(id.to_string());
                 }
-                if google_purity_tier(snaps.get(id)) != target_tier
-                    || is_udp_only(id) != want_udp_only
-                {
-                    continue;
-                }
-                return Some(id.to_string());
             }
         }
     }
@@ -766,29 +796,35 @@ fn collect_ranked_group_candidates_with_buckets(
 
     if let Ok(report) = evaluate_group_candidates_with_runtime(group, nodes, snaps, health_pool, now)
     {
-        // Outer-layer purity stratification (`Tier 0 > Tier 1 > Tier 2`) with non-UDP-only
-        // transport priority (`false > true`) across reachable gate-passing candidates
-        // (`healthy_candidates` bucket 0 -> `gate_passed` with `c.ok` bucket 1).
+        // Outer-layer stratification `(google_purity_tier, is_udp_only, node_instability_tier)`
+        // across reachable gate-passing candidates (`healthy_candidates` bucket 0 ->
+        // `gate_passed` with `c.ok` bucket 1).
         for target_tier in [0u8, 1u8, 2u8] {
             for want_udp_only in [false, true] {
-                for c in report.healthy_candidates.iter().filter(|c| c.ok) {
-                    if google_purity_tier(snaps.get(&c.node_id)) != target_tier
-                        || is_udp_only(&c.node_id) != want_udp_only
-                    {
-                        continue;
+                for target_instability in [0u8, 1u8] {
+                    for c in report.healthy_candidates.iter().filter(|c| c.ok) {
+                        let snap = snaps.get(&c.node_id);
+                        if google_purity_tier(snap) != target_tier
+                            || is_udp_only(&c.node_id) != want_udp_only
+                            || node_instability_tier(snap) != target_instability
+                        {
+                            continue;
+                        }
+                        if push_candidate(&c.node_id, true, 0) {
+                            return out;
+                        }
                     }
-                    if push_candidate(&c.node_id, true, 0) {
-                        return out;
-                    }
-                }
-                for c in report.gate_passed.iter().filter(|c| c.ok) {
-                    if google_purity_tier(snaps.get(&c.node_id)) != target_tier
-                        || is_udp_only(&c.node_id) != want_udp_only
-                    {
-                        continue;
-                    }
-                    if push_candidate(&c.node_id, true, 1) {
-                        return out;
+                    for c in report.gate_passed.iter().filter(|c| c.ok) {
+                        let snap = snaps.get(&c.node_id);
+                        if google_purity_tier(snap) != target_tier
+                            || is_udp_only(&c.node_id) != want_udp_only
+                            || node_instability_tier(snap) != target_instability
+                        {
+                            continue;
+                        }
+                        if push_candidate(&c.node_id, true, 1) {
+                            return out;
+                        }
                     }
                 }
             }
@@ -798,32 +834,40 @@ fn collect_ranked_group_candidates_with_buckets(
         if !group.hard_gates.is_empty() || health_pool.is_some() {
             for target_tier in [0u8, 1u8, 2u8] {
                 for want_udp_only in [false, true] {
-                    for c in &report.gate_passed {
-                        if google_purity_tier(snaps.get(&c.node_id)) != target_tier
-                            || is_udp_only(&c.node_id) != want_udp_only
-                        {
-                            continue;
-                        }
-                        if push_candidate(&c.node_id, true, 2) {
-                            return out;
+                    for target_instability in [0u8, 1u8] {
+                        for c in &report.gate_passed {
+                            let snap = snaps.get(&c.node_id);
+                            if google_purity_tier(snap) != target_tier
+                                || is_udp_only(&c.node_id) != want_udp_only
+                                || node_instability_tier(snap) != target_instability
+                            {
+                                continue;
+                            }
+                            if push_candidate(&c.node_id, true, 2) {
+                                return out;
+                            }
                         }
                     }
                 }
             }
         }
         // Gate-rejected candidates (buckets 3-4) preserving ok -> probed finite score -> distinct
-        // score order, strictly stratified by `Tier 0 > Tier 1 > Tier 2` and non-UDP-only first
+        // score order, strictly stratified by `(purity_tier, is_udp_only, instability_tier)`
         // while excluding explicit gate violations.
         for target_tier in [0u8, 1u8, 2u8] {
             for want_udp_only in [false, true] {
-                for c in report.gate_rejected.iter().filter(|c| c.ok) {
-                    if google_purity_tier(snaps.get(&c.node_id)) != target_tier
-                        || is_udp_only(&c.node_id) != want_udp_only
-                    {
-                        continue;
-                    }
-                    if push_candidate(&c.node_id, true, 3) {
-                        return out;
+                for target_instability in [0u8, 1u8] {
+                    for c in report.gate_rejected.iter().filter(|c| c.ok) {
+                        let snap = snaps.get(&c.node_id);
+                        if google_purity_tier(snap) != target_tier
+                            || is_udp_only(&c.node_id) != want_udp_only
+                            || node_instability_tier(snap) != target_instability
+                        {
+                            continue;
+                        }
+                        if push_candidate(&c.node_id, true, 3) {
+                            return out;
+                        }
                     }
                 }
             }
@@ -835,17 +879,23 @@ fn collect_ranked_group_candidates_with_buckets(
             .collect();
         for target_tier in [0u8, 1u8, 2u8] {
             for want_udp_only in [false, true] {
-                for c in allowed_rejected
-                    .iter()
-                    .filter(|c| snaps.contains_key(&c.node_id) && c.score.is_finite())
-                {
-                    if google_purity_tier(snaps.get(&c.node_id)) != target_tier
-                        || is_udp_only(&c.node_id) != want_udp_only
-                    {
-                        continue;
-                    }
-                    if push_candidate(&c.node_id, true, 4) {
-                        return out;
+                for target_instability in [0u8, 1u8] {
+                    for c in allowed_rejected.iter().filter(|c| {
+                        snaps
+                            .get(&c.node_id)
+                            .is_some_and(ProbeSnapshot::has_real_probe_data)
+                            && c.score.is_finite()
+                    }) {
+                        let snap = snaps.get(&c.node_id);
+                        if google_purity_tier(snap) != target_tier
+                            || is_udp_only(&c.node_id) != want_udp_only
+                            || node_instability_tier(snap) != target_instability
+                        {
+                            continue;
+                        }
+                        if push_candidate(&c.node_id, true, 4) {
+                            return out;
+                        }
                     }
                 }
             }
@@ -856,17 +906,21 @@ fn collect_ranked_group_candidates_with_buckets(
             {
                 for target_tier in [0u8, 1u8, 2u8] {
                     for want_udp_only in [false, true] {
-                        for c in &allowed_rejected {
-                            if !c.score.is_finite() {
-                                continue;
-                            }
-                            if google_purity_tier(snaps.get(&c.node_id)) != target_tier
-                                || is_udp_only(&c.node_id) != want_udp_only
-                            {
-                                continue;
-                            }
-                            if push_candidate(&c.node_id, true, 4) {
-                                return out;
+                        for target_instability in [0u8, 1u8] {
+                            for c in &allowed_rejected {
+                                if !c.score.is_finite() {
+                                    continue;
+                                }
+                                let snap = snaps.get(&c.node_id);
+                                if google_purity_tier(snap) != target_tier
+                                    || is_udp_only(&c.node_id) != want_udp_only
+                                    || node_instability_tier(snap) != target_instability
+                                {
+                                    continue;
+                                }
+                                if push_candidate(&c.node_id, true, 4) {
+                                    return out;
+                                }
                             }
                         }
                     }
@@ -876,7 +930,7 @@ fn collect_ranked_group_candidates_with_buckets(
     }
 
     // Fallback to enabled member order (bucket 5) starting right after `active_node_id`, respecting
-    // explicit Google/Gemini gate restrictions and stratifying by `Tier 0 > Tier 1 > Tier 2` + non-UDP-only first.
+    // explicit Google/Gemini gate restrictions and stratifying by `(purity_tier, is_udp_only, instability_tier)`.
     let mut enabled_members: Vec<&str> = Vec::new();
     let mut member_seen: HashSet<&str> = HashSet::new();
     if !group.member_node_ids.is_empty() {
@@ -905,15 +959,19 @@ fn collect_ranked_group_candidates_with_buckets(
         .unwrap_or(0);
     for target_tier in [0u8, 1u8, 2u8] {
         for want_udp_only in [false, true] {
-            for offset in 0..enabled_members.len() {
-                let id = enabled_members[(start_idx + offset) % enabled_members.len()];
-                if google_purity_tier(snaps.get(id)) != target_tier
-                    || is_udp_only(id) != want_udp_only
-                {
-                    continue;
-                }
-                if push_candidate(id, true, 5) {
-                    return out;
+            for target_instability in [0u8, 1u8] {
+                for offset in 0..enabled_members.len() {
+                    let id = enabled_members[(start_idx + offset) % enabled_members.len()];
+                    let snap = snaps.get(id);
+                    if google_purity_tier(snap) != target_tier
+                        || is_udp_only(id) != want_udp_only
+                        || node_instability_tier(snap) != target_instability
+                    {
+                        continue;
+                    }
+                    if push_candidate(id, true, 5) {
+                        return out;
+                    }
                 }
             }
         }
@@ -1179,42 +1237,43 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
         .into_iter()
         .find_map(|target_tier| {
             [false, true].into_iter().find_map(|want_udp_only| {
-                report
-                    .healthy_candidates
-                    .iter()
-                    .find(|c| {
-                        c.ok && is_valid_group_member(group, &c.node_id, nodes)
-                            && !is_explicitly_google_or_gemini_restricted(
-                                group,
-                                snaps.get(&c.node_id),
-                            )
-                            && google_purity_tier(snaps.get(&c.node_id)) == target_tier
-                            && is_udp_only(&c.node_id) == want_udp_only
-                    })
-                    .or_else(|| {
-                        report.gate_passed.iter().find(|c| {
+                [0u8, 1u8].into_iter().find_map(|target_instability| {
+                    report
+                        .healthy_candidates
+                        .iter()
+                        .find(|c| {
+                            let snap = snaps.get(&c.node_id);
                             c.ok && is_valid_group_member(group, &c.node_id, nodes)
-                                && !is_explicitly_google_or_gemini_restricted(
-                                    group,
-                                    snaps.get(&c.node_id),
-                                )
-                                && google_purity_tier(snaps.get(&c.node_id)) == target_tier
+                                && !is_explicitly_google_or_gemini_restricted(group, snap)
+                                && google_purity_tier(snap) == target_tier
                                 && is_udp_only(&c.node_id) == want_udp_only
+                                && node_instability_tier(snap) == target_instability
                         })
-                    })
+                        .or_else(|| {
+                            report.gate_passed.iter().find(|c| {
+                                let snap = snaps.get(&c.node_id);
+                                c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                                    && !is_explicitly_google_or_gemini_restricted(group, snap)
+                                    && google_purity_tier(snap) == target_tier
+                                    && is_udp_only(&c.node_id) == want_udp_only
+                                    && node_instability_tier(snap) == target_instability
+                            })
+                        })
+                })
             })
         })
         .or_else(|| {
             [0u8, 1u8, 2u8].into_iter().find_map(|target_tier| {
                 [false, true].into_iter().find_map(|want_udp_only| {
-                    report.gate_rejected.iter().find(|c| {
-                        c.ok && is_valid_group_member(group, &c.node_id, nodes)
-                            && !is_explicitly_google_or_gemini_restricted(
-                                group,
-                                snaps.get(&c.node_id),
-                            )
-                            && google_purity_tier(snaps.get(&c.node_id)) == target_tier
-                            && is_udp_only(&c.node_id) == want_udp_only
+                    [0u8, 1u8].into_iter().find_map(|target_instability| {
+                        report.gate_rejected.iter().find(|c| {
+                            let snap = snaps.get(&c.node_id);
+                            c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                                && !is_explicitly_google_or_gemini_restricted(group, snap)
+                                && google_purity_tier(snap) == target_tier
+                                && is_udp_only(&c.node_id) == want_udp_only
+                                && node_instability_tier(snap) == target_instability
+                        })
                     })
                 })
             })
@@ -1238,22 +1297,40 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
     let assessment = report.active_assessment.as_ref();
     let cur_tier = google_purity_tier(cur_snap);
     let best_tier = google_purity_tier(snaps.get(&best.node_id));
+    let cur_instability_tier = node_instability_tier(cur_snap);
+    let best_instability_tier = node_instability_tier(snaps.get(&best.node_id));
     let cur_is_explicitly_restricted = is_explicitly_google_or_gemini_restricted(group, cur_snap);
-    // Core-start / reconcile protection: when the active node is a valid enabled member that is
-    // not failed and not explicitly Google/AI/proxy-risk restricted at Tier 0, NEVER downgrade
-    // it to a Tier 1 (intermittent dirty history) or Tier 2 node merely due to triggered rules
-    // (such as stale upload throughput) or non-purity hard-gate/score gaps.
+    // Core-start / reconcile protection:
+    // 1. When the active node is a valid enabled member that is not failed and not explicitly
+    //    Google/AI/proxy-risk restricted at purity Tier 0, NEVER downgrade it to a Tier 1/2
+    //    purity node merely due to triggered rules or non-purity hard-gate/score gaps.
+    // 2. Similarly, NEVER downgrade a stable `instability_tier == 0` active node onto an
+    //    unstable `instability_tier == 1` node (recent 6h session storm or >= 2 24h events)
+    //    unless the active node is disconnected or explicitly restricted.
+    // 3. Symmetrically, allow core-start/reconcile to evict an `instability_tier == 1` active
+    //    node onto a healthy `instability_tier == 0` peer of equal or better purity tier.
     let block_tier0_downgrade = cur_tier == 0 && !cur_is_explicitly_restricted && best_tier > 0;
-    let cur_is_disconnected = cur_runtime_failed
-        || cur_snap.is_some_and(|s| !s.ok)
-        || (cur_snap.is_none() && assessment.is_some_and(|a| a.is_disconnected));
+    let block_instability_downgrade =
+        cur_instability_tier == 0 && !cur_is_explicitly_restricted && best_instability_tier > 0;
+    let block_quality_downgrade = block_tier0_downgrade || block_instability_downgrade;
+    let cur_passed_hard_gates = assessment.is_some_and(|a| a.passed_hard_gates);
+    let best_matches_gate_level = best.passed_hard_gates || !cur_passed_hard_gates;
+    let cur_needs_instability_eviction = cur_instability_tier > 0
+        && best_instability_tier == 0
+        && best_tier <= cur_tier
+        && best.ok
+        && best_matches_gate_level;
+    let cur_has_real_probe = cur_snap.is_some_and(ProbeSnapshot::has_real_probe_data);
+    let cur_real_snap = cur_snap.filter(|s| s.has_real_probe_data());
+    let cur_is_disconnected =
+        cur_runtime_failed || (cur_has_real_probe && cur_snap.is_some_and(|s| !s.ok));
 
     // When the current active node has a reachable snapshot (`cur_snap.ok`), never hijack it on
     // core-start/reconcile merely because throughput is missing (`up_mbps == None` / `0.0`) or
     // optional probes (`keepalive_60s_ok`, `ip_clean`, etc.) are unmeasured (`None`). Only switch
-    // when the node is truly disconnected, explicitly restricted, or violates a gate/trigger rule
-    // backed by real measured metrics (e.g., positive measured `up_mbps < threshold`).
-    let has_measured_gate_failure = match (cur_node, cur_snap, assessment) {
+    // when the node is truly disconnected, explicitly restricted, stuck in `instability_tier == 1`
+    // with a stable peer available, or violates a gate/trigger rule backed by real measured metrics.
+    let has_measured_gate_failure = match (cur_node, cur_real_snap, assessment) {
         (Some(node), Some(snap), Some(a)) if !a.passed_hard_gates => {
             cur_is_explicitly_restricted
                 || active_has_measured_hard_gate_failure(group, node, snap, &a.failed_hard_gates)
@@ -1261,7 +1338,7 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
         (_, _, Some(a)) => !a.passed_hard_gates,
         _ => false,
     };
-    let has_measured_rule_trigger = match (cur_node, cur_snap, assessment) {
+    let has_measured_rule_trigger = match (cur_node, cur_real_snap, assessment) {
         (Some(node), Some(snap), Some(a)) if a.any_rule_triggered => {
             active_has_measured_trigger_rule_hit(group, node, snap, &a.triggered_rules)
         }
@@ -1269,18 +1346,20 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
         _ => false,
     };
 
-    let reason = if cur_snap.is_none() && !cur_runtime_healthy {
+    let reason = if !cur_has_real_probe && !cur_runtime_healthy && !block_quality_downgrade {
         "当前节点尚未测速，已自动选用组内最优合格节点"
     } else if cur_is_disconnected {
         "当前节点测速未通过，已自动切换至组内最优健康节点"
-    } else if best.passed_hard_gates && has_measured_gate_failure && !block_tier0_downgrade {
+    } else if cur_needs_instability_eviction {
+        "当前节点近期发生高并发断流风暴或多次失稳，已自动切换至同纯净度稳态健康节点"
+    } else if best.passed_hard_gates && has_measured_gate_failure && !block_quality_downgrade {
         "当前节点未满足本组硬性门禁条件，已自动切换至达标最优节点"
-    } else if best.meets_thresholds && has_measured_rule_trigger && !block_tier0_downgrade {
+    } else if best.meets_thresholds && has_measured_rule_trigger && !block_quality_downgrade {
         "当前节点已触发本组自动切换条件，已切换至达标最优节点"
     } else {
-        // Current active node is in-group, probed, healthy, passes all measured hard gates (or is
-        // a clean Tier 0 node protected from downgrading onto Tier 1/2), and triggers no
-        // measured switch rules: preserve sticky selection to avoid IP drift.
+        // Current active node is in-group, probed, healthy, stable, passes all measured hard gates
+        // (or is protected from downgrading onto Tier 1/2 purity or instability Tier 1), and
+        // triggers no measured switch rules: preserve sticky selection to avoid IP drift.
         return None;
     };
 
@@ -1874,6 +1953,429 @@ mod tests {
             reconcile_group_best_node_in_memory(&mut g_fallback, &nodes, &snaps_non_udp_failed)
                 .expect("must fall back to healthy UDP-only when all non-UDP fail gates/health");
         assert_eq!(dec_fb.to_node_id, "hy2-fast");
+    }
+
+    #[test]
+    fn counterexample2_recent_session_storm_persists_across_cold_restart_and_l0_probe_whitewash() {
+        use catcloud_core::models::{
+            NodeInstabilityEventKind, ProbeResultRecord, SubscriptionRecord,
+        };
+        use catcloud_core::storage::Storage;
+        use chrono::{Duration as ChronoDuration, Utc};
+
+        // End-to-end SQLite persistence proof (Counterexample 2 — 00:16 TW02[A] storm incident):
+        // High-scoring `TW02[A]` (up=21 Mbps, 120ms) suffered a `session_storm` 1h ago, then the
+        // app cold-restarts (wiping in-memory `NodeHealthPool`) and runs a single-stream L0 latency
+        // probe that succeeds on `TW02[A]`. Both candidate ranking AND `reconcile` MUST still pick
+        // stable Tier-0 `TW03` and NEVER revert to Tier-1 `TW02[A]`.
+        let mut storage = Storage::open_in_memory().expect("open in-memory sqlite storage");
+        storage
+            .seed_builtin_probes()
+            .expect("seed builtin probe definitions");
+        storage
+            .upsert_subscription(&SubscriptionRecord {
+                id: "sub-tw".to_string(),
+                name: "TW Sub".to_string(),
+                ..Default::default()
+            })
+            .expect("insert subscription");
+
+        let mut tw02a = mk_node("tw02a", "TW02[A]");
+        tw02a.sub_id = "sub-tw".to_string();
+        tw02a.protocol = "anytls".to_string();
+        tw02a.server = "198.51.100.2".to_string();
+        let mut tw03 = mk_node("tw03", "TW03");
+        tw03.sub_id = "sub-tw".to_string();
+        tw03.protocol = "anytls".to_string();
+        tw03.server = "198.51.100.3".to_string();
+        storage.upsert_node(&tw02a).expect("insert tw02a");
+        storage.upsert_node(&tw03).expect("insert tw03");
+        let nodes = vec![tw02a, tw03];
+
+        let now_utc = Utc::now();
+        let baseline_ts = (now_utc - ChronoDuration::hours(2)).to_rfc3339();
+        let mut gemini_ok = HashMap::new();
+        gemini_ok.insert("gemini".to_string(), true);
+
+        // Seed baseline metrics: `TW02[A]` clearly outscores `TW03` (21M / 120ms vs 8.5M / 145ms).
+        for (nid, lat, up, down) in [
+            ("tw02a", 120.0, 21.0, 160.0),
+            ("tw03", 145.0, 8.5, 90.0),
+        ] {
+            storage
+                .insert_probe_result(&ProbeResultRecord {
+                    node_id: nid.to_string(),
+                    probe_id: "builtin_latency".to_string(),
+                    tested_at: baseline_ts.clone(),
+                    ok: true,
+                    latency_ms: Some(lat),
+                    ..Default::default()
+                })
+                .expect("insert latency");
+            storage
+                .insert_probe_result(&ProbeResultRecord {
+                    node_id: nid.to_string(),
+                    probe_id: "builtin_upload".to_string(),
+                    tested_at: baseline_ts.clone(),
+                    ok: true,
+                    up_mbps: Some(up),
+                    ..Default::default()
+                })
+                .expect("insert upload");
+            storage
+                .insert_probe_result(&ProbeResultRecord {
+                    node_id: nid.to_string(),
+                    probe_id: "builtin_download".to_string(),
+                    tested_at: baseline_ts.clone(),
+                    ok: true,
+                    down_mbps: Some(down),
+                    ..Default::default()
+                })
+                .expect("insert download");
+            storage
+                .insert_probe_result(&ProbeResultRecord {
+                    node_id: nid.to_string(),
+                    probe_id: "builtin_google_cn".to_string(),
+                    tested_at: baseline_ts.clone(),
+                    ok: true,
+                    google_clean: Some(true),
+                    unlocked_map: gemini_ok.clone(),
+                    ..Default::default()
+                })
+                .expect("insert google_cn");
+        }
+
+        let base_group = MultiGroup {
+            id: "g-ai-tw".to_string(),
+            name: "AI主力组".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            hard_gates: vec![
+                "google_clean == 1".to_string(),
+                "site_unlocked(\"gemini\") == 1".to_string(),
+            ],
+            member_node_ids: vec!["tw02a".to_string(), "tw03".to_string()],
+            active_node_id: Some("tw02a".to_string()),
+            ..Default::default()
+        };
+
+        let node_ids = vec!["tw02a".to_string(), "tw03".to_string()];
+        // Control baseline BEFORE any storm event: higher-scoring `TW02[A]` wins cleanly.
+        let baseline_snaps = storage
+            .get_probe_snapshots_batch(&node_ids, None)
+            .expect("load baseline snaps");
+        assert_eq!(
+            pick_best_group_candidate(&base_group, &nodes, &baseline_snaps, None).as_deref(),
+            Some("tw02a")
+        );
+
+        // 1. Record a confirmed `session_storm` on `TW02[A]` 1 hour ago in SQLite, plus engage
+        //    in-memory 900s strong cooldown (which single-stream `reset_node` cannot whitewash).
+        storage
+            .record_node_instability_event_at(
+                "tw02a",
+                NodeInstabilityEventKind::SessionStorm,
+                "44s 10x failed to create session",
+                now_utc - ChronoDuration::hours(1),
+            )
+            .expect("persist session_storm event");
+        let now_inst = Instant::now();
+        let mut pre_restart_pool = NodeHealthPool::new();
+        pre_restart_pool.record_session_storm_failure("tw02a", now_inst);
+        pre_restart_pool.reset_node_at("tw02a", now_inst);
+        assert!(
+            pre_restart_pool.is_in_cooldown("tw02a", now_inst),
+            "routine L0 reset_node must NOT whitewash unexpired storm strong cooldown"
+        );
+
+        // 2. Simulate full cold restart (empty in-memory `NodeHealthPool`) + a fresh single-stream
+        //    L0 latency probe succeeding on `TW02[A]` (`115ms`, `ok = true`).
+        let cold_restart_pool = NodeHealthPool::new();
+        storage
+            .insert_probe_result(&ProbeResultRecord {
+                node_id: "tw02a".to_string(),
+                probe_id: "builtin_latency".to_string(),
+                tested_at: now_utc.to_rfc3339(),
+                ok: true,
+                latency_ms: Some(115.0),
+                ..Default::default()
+            })
+            .expect("insert post-restart L0 success probe");
+
+        let snaps = storage
+            .get_probe_snapshots_batch(&node_ids, None)
+            .expect("load post-restart snaps");
+        let snap_tw02a = snaps.get("tw02a").expect("tw02a snap exists");
+        assert!(snap_tw02a.ok);
+        assert_eq!(snap_tw02a.recent_6h_storm_count, 1);
+        assert_eq!(node_instability_tier(Some(snap_tw02a)), 1);
+        assert_eq!(node_instability_tier(snaps.get("tw03")), 0);
+
+        // 3. Candidate selection (`pick_best` and ranked backup list) MUST firmly select stable
+        //    Tier-0 `TW03` ahead of storm-tainted Tier-1 `TW02[A]`.
+        assert_eq!(
+            pick_best_group_candidate_with_runtime(
+                &base_group,
+                &nodes,
+                &snaps,
+                None,
+                Some(&cold_restart_pool),
+                now_inst,
+            )
+            .as_deref(),
+            Some("tw03")
+        );
+        let ranked = pick_group_candidates_with_cooldown_and_runtime(
+            &base_group,
+            &nodes,
+            &snaps,
+            None,
+            &HashSet::new(),
+            Some(&cold_restart_pool),
+            now_inst,
+            4,
+        );
+        assert_eq!(ranked, vec!["tw03".to_string(), "tw02a".to_string()]);
+
+        // 4. Symmetric `reconcile` eviction: when starting/reloading on Tier-1 `TW02[A]`,
+        //    automatically evict to equal-purity stable Tier-0 `TW03`.
+        let mut g_evict = base_group.clone();
+        g_evict.active_node_id = Some("tw02a".to_string());
+        let evict_dec = reconcile_group_best_node_in_memory_with_runtime(
+            &mut g_evict,
+            &nodes,
+            &snaps,
+            Some(&cold_restart_pool),
+            now_inst,
+        )
+        .expect("reconcile MUST evict Tier-1 storm active node TW02[A] to stable Tier-0 TW03");
+        assert_eq!(evict_dec.to_node_id, "tw03");
+        assert_eq!(g_evict.active_node_id.as_deref(), Some("tw03"));
+
+        // 5. Anti-downgrade guard (`0 -> 1` strictly forbidden): when active is stable Tier-0
+        //    `TW03`, even an upload trigger rule (`up_mbps < 10.0`) or upload hard gate
+        //    (`up_mbps >= 10.0`) MUST NEVER downgrade `TW03` back onto Tier-1 `TW02[A]`.
+        let mut g_hold_trigger = base_group.clone();
+        g_hold_trigger.active_node_id = Some("tw03".to_string());
+        g_hold_trigger.trigger_rules = vec![TriggerRule {
+            expr: "up_mbps < 10.0".to_string(),
+            consecutive_failures: 2,
+            bypass_cooldown_on_disconnect: true,
+        }];
+        assert!(
+            reconcile_group_best_node_in_memory_with_runtime(
+                &mut g_hold_trigger,
+                &nodes,
+                &snaps,
+                Some(&cold_restart_pool),
+                now_inst,
+            )
+            .is_none(),
+            "reconcile must NEVER downgrade stable Tier-0 TW03 onto Tier-1 TW02[A] on trigger rule"
+        );
+        assert_eq!(g_hold_trigger.active_node_id.as_deref(), Some("tw03"));
+
+        let mut g_hold_gate = base_group.clone();
+        g_hold_gate.active_node_id = Some("tw03".to_string());
+        g_hold_gate.hard_gates.push("up_mbps >= 10.0".to_string());
+        assert!(
+            reconcile_group_best_node_in_memory_with_runtime(
+                &mut g_hold_gate,
+                &nodes,
+                &snaps,
+                Some(&cold_restart_pool),
+                now_inst,
+            )
+            .is_none(),
+            "reconcile must NEVER downgrade stable Tier-0 TW03 onto Tier-1 TW02[A] on non-purity gate"
+        );
+        assert_eq!(g_hold_gate.active_node_id.as_deref(), Some("tw03"));
+
+        // 6. Purity redline still dominates: if `TW03` had intermittent Google dirty history
+        //    (purity Tier 1), `reconcile` must NOT evict clean purity Tier-0 `TW02[A]` onto it.
+        let mut snaps_dirty_tw03 = snaps;
+        snaps_dirty_tw03
+            .get_mut("tw03")
+            .unwrap()
+            .recent_google_dirty_count = 1;
+        let mut g_purity_guard = base_group;
+        g_purity_guard.active_node_id = Some("tw02a".to_string());
+        assert!(
+            reconcile_group_best_node_in_memory_with_runtime(
+                &mut g_purity_guard,
+                &nodes,
+                &snaps_dirty_tw03,
+                Some(&cold_restart_pool),
+                now_inst,
+            )
+            .is_none(),
+            "reconcile must NOT sacrifice Google purity Tier 0 when evicting instability Tier 1"
+        );
+        assert_eq!(g_purity_guard.active_node_id.as_deref(), Some("tw02a"));
+    }
+
+    #[test]
+    fn unprobed_clean_strictly_beats_unprobed_storm_and_reconcile_blocks_downgrade() {
+        use catcloud_core::models::NodeInstabilityStats;
+
+        let storm_unprobed = mk_node("n-storm", "未测速风暴节点");
+        let clean_unprobed = mk_node("n-clean", "未测速干净节点");
+        let nodes = vec![storm_unprobed, clean_unprobed];
+
+        let mut snaps = HashMap::new();
+        let synth_storm = ProbeSnapshot::synthetic_for_instability(
+            "n-storm",
+            &NodeInstabilityStats {
+                total_24h: 1,
+                storm_24h: 1,
+                storm_6h: 1,
+                last_at: Some("2026-12-06T18:00:00Z".to_string()),
+            },
+        );
+        assert!(!synth_storm.has_real_probe_data());
+        assert!(!synth_storm.ok);
+        assert_eq!(node_instability_tier(Some(&synth_storm)), 1);
+        snaps.insert("n-storm".to_string(), synth_storm);
+
+        let now = Instant::now();
+        // Deliberately place `n-storm` ahead of `n-clean` in member order, testing both with and
+        // without hard gates so synthetic instability snapshots never masquerade as probed data.
+        for hard_gates in [vec![], vec!["google_clean == 1".to_string()]] {
+            let mut group = MultiGroup {
+                id: "g-unprobed".to_string(),
+                name: "冷启未测速组".to_string(),
+                mode: MultiGroupMode::StickyBest,
+                hard_gates,
+                member_node_ids: vec!["n-storm".to_string(), "n-clean".to_string()],
+                active_node_id: None,
+                ..Default::default()
+            };
+
+            assert_eq!(
+                pick_best_group_candidate(&group, &nodes, &snaps, None).as_deref(),
+                Some("n-clean")
+            );
+            assert_eq!(
+                pick_group_candidates_with_cooldown(&group, &nodes, &snaps, None, &HashSet::new(), 4),
+                vec!["n-clean".to_string(), "n-storm".to_string()]
+            );
+            assert_eq!(
+                pick_strictly_clean_group_candidates_with_runtime(
+                    &group,
+                    &nodes,
+                    &snaps,
+                    None,
+                    &HashSet::new(),
+                    None,
+                    now,
+                    4,
+                ),
+                vec!["n-clean".to_string(), "n-storm".to_string()]
+            );
+
+            assert!(sanitize_group_active_node(&mut group, &nodes, &snaps));
+            assert_eq!(group.active_node_id.as_deref(), Some("n-clean"));
+
+            // Reconcile must keep unprobed clean active when peer is an unprobed storm node.
+            assert!(
+                reconcile_group_best_node_in_memory(&mut group, &nodes, &snaps).is_none(),
+                "reconcile must never switch unprobed clean node onto unprobed storm node"
+            );
+            assert_eq!(group.active_node_id.as_deref(), Some("n-clean"));
+        }
+
+        // Reconcile cold-start anti-downgrade: an unprobed clean active node (`None`) MUST NOT be
+        // downgraded onto a probed Tier-1 instability storm peer OR a probed Tier-1 Google-dirty peer.
+        let base_reconcile_group = MultiGroup {
+            id: "g-reconcile-guard".to_string(),
+            name: "冷启防降级组".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            hard_gates: vec!["google_clean == 1".to_string()],
+            member_node_ids: vec!["n-storm".to_string(), "n-clean".to_string()],
+            active_node_id: Some("n-clean".to_string()),
+            ..Default::default()
+        };
+
+        let mut snaps_probed_storm = HashMap::new();
+        snaps_probed_storm.insert(
+            "n-storm".to_string(),
+            ProbeSnapshot {
+                node_id: "n-storm".to_string(),
+                tested_at: "2026-12-06T18:30:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(40.0),
+                up_mbps: Some(50.0),
+                down_mbps: Some(200.0),
+                google_clean: Some(true),
+                recent_instability_count: 1,
+                recent_storm_count: 1,
+                recent_6h_storm_count: 1,
+                ..Default::default()
+            },
+        );
+        let mut g_block_storm = base_reconcile_group.clone();
+        assert!(
+            reconcile_group_best_node_in_memory(&mut g_block_storm, &nodes, &snaps_probed_storm)
+                .is_none(),
+            "reconcile must NOT downgrade unprobed clean active node onto Tier-1 storm node"
+        );
+        assert_eq!(g_block_storm.active_node_id.as_deref(), Some("n-clean"));
+
+        let mut snaps_probed_dirty = HashMap::new();
+        snaps_probed_dirty.insert(
+            "n-storm".to_string(),
+            ProbeSnapshot {
+                node_id: "n-storm".to_string(),
+                tested_at: "2026-12-06T18:30:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(40.0),
+                up_mbps: Some(50.0),
+                google_clean: Some(true),
+                recent_google_dirty_count: 2,
+                ..Default::default()
+            },
+        );
+        let mut g_block_dirty = base_reconcile_group.clone();
+        assert!(
+            reconcile_group_best_node_in_memory(&mut g_block_dirty, &nodes, &snaps_probed_dirty)
+                .is_none(),
+            "reconcile must NOT downgrade unprobed clean active node onto Tier-1 Google-dirty node"
+        );
+        assert_eq!(g_block_dirty.active_node_id.as_deref(), Some("n-clean"));
+
+        // Control: when the probed peer is clean Tier-0 + stable Tier-0, reconcile DOES promote it.
+        let mut snaps_probed_clean = HashMap::new();
+        snaps_probed_clean.insert(
+            "n-storm".to_string(),
+            ProbeSnapshot {
+                node_id: "n-storm".to_string(),
+                tested_at: "2026-12-06T18:30:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(40.0),
+                up_mbps: Some(50.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut g_promote = base_reconcile_group.clone();
+        let promote_dec =
+            reconcile_group_best_node_in_memory(&mut g_promote, &nodes, &snaps_probed_clean)
+                .expect("clean stable Tier-0 probed peer should be promoted over unprobed node");
+        assert_eq!(promote_dec.to_node_id, "n-storm");
+        assert_eq!(g_promote.active_node_id.as_deref(), Some("n-storm"));
+
+        // Escape hatch: if the unprobed active node actually failed at runtime, reconcile MUST fail over.
+        let mut failed_pool = NodeHealthPool::new();
+        failed_pool.record_probe_result("n-clean", RuntimeDualHealth::Failed, None, now);
+        let mut g_runtime_fail = base_reconcile_group;
+        let fail_dec = reconcile_group_best_node_in_memory_with_runtime(
+            &mut g_runtime_fail,
+            &nodes,
+            &snaps_probed_storm,
+            Some(&failed_pool),
+            now,
+        )
+        .expect("runtime-failed unprobed active node must fail over to reachable backup");
+        assert_eq!(fail_dec.to_node_id, "n-storm");
     }
 }
 

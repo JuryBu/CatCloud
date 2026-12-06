@@ -3,7 +3,7 @@
 use crate::error::CatResult;
 use crate::models::{
     DEFAULT_COST_EFFECTIVE_FORMULA, DynamicFilterSpec, MultiGroup, MultiGroupMode, ProbeKind,
-    ProbeSnapshot, ProxyNode, TriggerRule, infer_builtin_probe_kind,
+    ProbeSnapshot, ProxyNode, TriggerRule, infer_builtin_probe_kind, node_instability_tier,
 };
 use crate::strategy::formula::{DEFAULT_MISSING_PING_MS, EvalContext, FormulaExpr};
 use crate::strategy::health_pool::{NodeHealthPool, RuntimeDualHealth, RuntimeNodeHealth};
@@ -29,7 +29,7 @@ pub fn build_eval_context_for_probe(
         1.0
     };
 
-    let Some(snap) = snapshot else {
+    let Some(snap) = snapshot.filter(|s| s.has_real_probe_data()) else {
         return EvalContext {
             up_mbps: 0.0,
             down_mbps: 0.0,
@@ -512,7 +512,7 @@ pub fn evaluate_group_candidates_with_runtime(
         let failed_gates = evaluate_hard_gates(&hard_gates, &ctx, snap)?;
         let passed_hard_gates = failed_gates.is_empty();
         let raw_score = score_formula.eval_f64(&ctx)?;
-        let score = apply_runtime_penalty(raw_score, runtime_health);
+        let score = apply_runtime_penalty(raw_score, runtime_health, snap);
 
         let mut triggered_indices = Vec::new();
         for trig in &compiled_triggers {
@@ -620,17 +620,42 @@ fn apply_runtime_health_to_context(
     }
 }
 
-fn apply_runtime_penalty(raw_score: f64, runtime_health: Option<&RuntimeNodeHealth>) -> f64 {
-    match runtime_health {
-        Some(rt)
-            if raw_score.is_finite()
-                && rt.penalty_score.is_finite()
-                && rt.penalty_score > 0.0 =>
-        {
-            raw_score - rt.penalty_score
-        }
-        _ => raw_score,
+/// Mild historical score deduction applied when a node suffered a session storm within the
+/// last 24 hours (including older 6h..24h storms that have graduated back to `Tier 0`).
+pub const INSTABILITY_STORM_SCORE_PENALTY: f64 = 80.0;
+
+/// Mild historical score deduction applied when a node suffered a single `total_outage`
+/// within the last 24 hours without any session storm.
+pub const INSTABILITY_OUTAGE_SCORE_PENALTY: f64 = 40.0;
+
+/// Compute the gentle 24-hour historical instability score deduction for `snap`.
+pub fn instability_score_penalty(snap: Option<&ProbeSnapshot>) -> f64 {
+    let Some(s) = snap else {
+        return 0.0;
+    };
+    if s.recent_storm_count > 0 {
+        INSTABILITY_STORM_SCORE_PENALTY
+    } else if s.recent_instability_count > 0 {
+        INSTABILITY_OUTAGE_SCORE_PENALTY
+    } else {
+        0.0
     }
+}
+
+fn apply_runtime_penalty(
+    raw_score: f64,
+    runtime_health: Option<&RuntimeNodeHealth>,
+    snap: Option<&ProbeSnapshot>,
+) -> f64 {
+    if !raw_score.is_finite() {
+        return raw_score;
+    }
+    let rt_penalty = match runtime_health {
+        Some(rt) if rt.penalty_score.is_finite() && rt.penalty_score > 0.0 => rt.penalty_score,
+        _ => 0.0,
+    };
+    let hist_penalty = instability_score_penalty(snap);
+    raw_score - rt_penalty - hist_penalty
 }
 
 /// Evaluate a single node's score under a group's scoring formula (using the group's `primary_probe_id`).
@@ -726,7 +751,7 @@ fn assess_active_node(
     let failed_hard_gates = evaluate_hard_gates(hard_gates, &ctx, snap)?;
     let passed_hard_gates = failed_hard_gates.is_empty();
     let raw_score = score_formula.eval_f64(&ctx)?;
-    let score = apply_runtime_penalty(raw_score, runtime_health);
+    let score = apply_runtime_penalty(raw_score, runtime_health, snap);
     let is_disconnected = !ctx.ok;
 
     let mut triggered_rules = Vec::with_capacity(compiled_triggers.len());
@@ -778,22 +803,7 @@ fn assess_active_node(
 }
 
 fn has_probe_data(snap: Option<&ProbeSnapshot>) -> bool {
-    let Some(s) = snap else {
-        return false;
-    };
-    !s.tested_at.trim().is_empty()
-        || s.ok
-        || s.latency_ms.is_some()
-        || s.up_mbps.is_some()
-        || s.down_mbps.is_some()
-        || s.google_clean.is_some()
-        || s.keepalive_60s_ok.is_some()
-        || s.ip_clean.is_some()
-        || s.ip_risk_level
-            .as_deref()
-            .is_some_and(|v| !v.trim().is_empty())
-        || !s.per_probe_ok.is_empty()
-        || !s.unlocked_sites.is_empty()
+    snap.is_some_and(ProbeSnapshot::has_real_probe_data)
 }
 
 fn runtime_ranking_tier(rt: Option<&RuntimeNodeHealth>, now: Instant) -> u8 {
@@ -834,6 +844,12 @@ fn compare_candidates_with_runtime_desc(
         if rem_ord != Ordering::Equal {
             return rem_ord;
         }
+    }
+
+    let a_instab = node_instability_tier(snapshots.get(&a.node_id));
+    let b_instab = node_instability_tier(snapshots.get(&b.node_id));
+    if a_instab != b_instab {
+        return a_instab.cmp(&b_instab);
     }
 
     let a_probed = has_probe_data(snapshots.get(&a.node_id))

@@ -609,6 +609,8 @@ export function formatConnectionRuleLabel(
   return payload ? `${rawType}：${payload}` : rawType;
 }
 
+export const PREACCEL_AFFINITY_GROUP_PREFIX = "🎯 预加速亲和 · ";
+
 export function matchesPreAccelChain(chains: string[], relays: PreAccelRelay[]): boolean {
   const relayNames = new Set(
     relays.map((r) => r.name.trim().toLowerCase()).filter((name) => name.length > 0)
@@ -619,6 +621,8 @@ export function matchesPreAccelChain(chains: string[], relays: PreAccelRelay[]):
     const lower = trimmed.toLowerCase();
     return (
       lower.includes("preaccel") ||
+      trimmed.startsWith(PREACCEL_AFFINITY_GROUP_PREFIX) ||
+      trimmed.includes("预加速亲和") ||
       trimmed.includes("预加速") ||
       trimmed.includes("国内预加速入口") ||
       relayNames.has(lower)

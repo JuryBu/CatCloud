@@ -1506,3 +1506,792 @@ fn stage22_override_precheck_triggers_for_merge_patch_mode_even_without_inline_y
     drop(state);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn stage39_reorder_preaccel_relays_convergence_and_rollback_invariants() {
+    use catcloud_core::preaccel::{PREACCEL_FALLBACK_GROUP, build_preaccel_compile_plan};
+
+    let storage = Storage::open_in_memory().expect("open memory storage");
+    let make_relay = |id: &str, name: &str, server: &str, priority: i32, enabled: bool| {
+        PreAccelRelay {
+            id: id.to_string(),
+            name: name.to_string(),
+            provider: "aliyun".to_string(),
+            region: "CN".to_string(),
+            server: server.to_string(),
+            port: 443,
+            protocol: "anytls".to_string(),
+            password: "demo-password-39".to_string(),
+            skip_cert_verify: true,
+            priority,
+            enabled,
+            ..PreAccelRelay::default()
+        }
+    };
+
+    let r_hz = make_relay("r-hz", "Ali-HZ-AnyTLS", "203.0.113.10", 1, true);
+    let r_sh = make_relay("r-sh", "Ali-SH-AnyTLS", "198.51.100.20", 2, true);
+    let r_gz = make_relay("r-gz", "TX-GZ-AnyTLS", "192.0.2.30", 3, true);
+    let r_off = make_relay("r-off", "Disabled-Relay", "198.51.100.99", 4, false);
+
+    storage.upsert_preaccel_relay(&r_hz).unwrap();
+    storage.upsert_preaccel_relay(&r_sh).unwrap();
+    storage.upsert_preaccel_relay(&r_gz).unwrap();
+    storage.upsert_preaccel_relay(&r_off).unwrap();
+
+    // Capture priority snapshot before reorder for rollback verification.
+    let prev_priorities = storage.list_preaccel_relay_priorities().unwrap();
+    assert_eq!(
+        prev_priorities,
+        vec![
+            ("r-hz".to_string(), 1),
+            ("r-sh".to_string(), 2),
+            ("r-gz".to_string(), 3),
+            ("r-off".to_string(), 4),
+        ]
+    );
+
+    // 1. Reorder `[r-sh, r-hz, r-gz]` atomically; `Fallback` mode with stale `active_relay_id = r-hz`
+    //    MUST converge `active_relay_id` to `Some("r-sh")` and place `Ali-SH-AnyTLS` first in compiled fallback.
+    let reordered = storage
+        .reorder_preaccel_relays_atomic(&[
+            "r-sh".to_string(),
+            "r-hz".to_string(),
+            "r-gz".to_string(),
+        ])
+        .unwrap();
+    let ordered_ids: Vec<&str> = reordered.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ordered_ids, vec!["r-sh", "r-hz", "r-gz", "r-off"]);
+    assert_eq!(reordered[0].priority, 1);
+    assert_eq!(reordered[1].priority, 2);
+    assert_eq!(reordered[2].priority, 3);
+    assert_eq!(reordered[3].priority, 4);
+
+    let mut cfg_fb = AppConfig::default();
+    cfg_fb.preaccel.enabled = true;
+    cfg_fb.preaccel.dispatch_strategy = PreAccelDispatchStrategy::Fallback;
+    cfg_fb.preaccel.active_relay_id = Some("r-hz".to_string());
+    assert!(converge_active_relay_after_reorder(&mut cfg_fb, &reordered));
+    assert_eq!(cfg_fb.preaccel.active_relay_id.as_deref(), Some("r-sh"));
+
+    let sample_node = ProxyNode {
+        id: "n-1".to_string(),
+        sub_id: "sub-1".to_string(),
+        name: "TW-03".to_string(),
+        protocol: "trojan".to_string(),
+        server: "198.51.100.77".to_string(),
+        port: 8443,
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let plan = build_preaccel_compile_plan(&cfg_fb.preaccel, &reordered, &[sample_node])
+        .expect("compile plan after reorder");
+    assert_eq!(plan.ordered_relay_ids.first().map(String::as_str), Some("r-sh"));
+    let groups_json = serde_json::to_value(&plan.proxy_groups).expect("serialize proxy_groups");
+    let fb_group = groups_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g.get("name").and_then(|v| v.as_str()) == Some(PREACCEL_FALLBACK_GROUP))
+        .expect("fallback group exists");
+    let first_fb_member = fb_group
+        .get("proxies")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str());
+    assert_eq!(
+        first_fb_member,
+        Some("Ali-SH-AnyTLS"),
+        "compiled fallback group head must reflect reordered primary relay"
+    );
+
+    // 2. When the top-ordered relay is disabled, `Fallback` skips it and converges to the first
+    //    ENABLED relay; when ALL relays are disabled, converges cleanly to `None`.
+    let reordered_disabled_top = storage
+        .reorder_preaccel_relays_atomic(&[
+            "r-off".to_string(),
+            "r-gz".to_string(),
+            "r-sh".to_string(),
+        ])
+        .unwrap();
+    let mut cfg_skip_disabled = AppConfig::default();
+    cfg_skip_disabled.preaccel.dispatch_strategy = PreAccelDispatchStrategy::Fallback;
+    cfg_skip_disabled.preaccel.active_relay_id = Some("r-sh".to_string());
+    assert!(converge_active_relay_after_reorder(
+        &mut cfg_skip_disabled,
+        &reordered_disabled_top
+    ));
+    assert_eq!(
+        cfg_skip_disabled.preaccel.active_relay_id.as_deref(),
+        Some("r-gz")
+    );
+
+    let all_disabled: Vec<PreAccelRelay> = reordered_disabled_top
+        .iter()
+        .cloned()
+        .map(|mut r| {
+            r.enabled = false;
+            r
+        })
+        .collect();
+    assert!(converge_active_relay_after_reorder(
+        &mut cfg_skip_disabled,
+        &all_disabled
+    ));
+    assert_eq!(cfg_skip_disabled.preaccel.active_relay_id, None);
+
+    // 3. `LoadBalance` strategy always clears `active_relay_id` to `None`.
+    let mut cfg_lb = AppConfig::default();
+    cfg_lb.preaccel.dispatch_strategy = PreAccelDispatchStrategy::LoadBalance;
+    cfg_lb.preaccel.active_relay_id = Some("r-hz".to_string());
+    assert!(converge_active_relay_after_reorder(&mut cfg_lb, &reordered));
+    assert_eq!(cfg_lb.preaccel.active_relay_id, None);
+
+    // 4. `Auto` + `None` preserves `None` (does NOT break multi-cloud auto LB).
+    let mut cfg_auto_none = AppConfig::default();
+    cfg_auto_none.preaccel.dispatch_strategy = PreAccelDispatchStrategy::Auto;
+    cfg_auto_none.preaccel.active_relay_id = None;
+    assert!(!converge_active_relay_after_reorder(
+        &mut cfg_auto_none,
+        &reordered
+    ));
+    assert_eq!(cfg_auto_none.preaccel.active_relay_id, None);
+
+    // 5. `Auto` + `Some(old)` converges to the new first enabled relay ID.
+    let mut cfg_auto_pinned = AppConfig::default();
+    cfg_auto_pinned.preaccel.dispatch_strategy = PreAccelDispatchStrategy::Auto;
+    cfg_auto_pinned.preaccel.active_relay_id = Some("r-hz".to_string());
+    assert!(converge_active_relay_after_reorder(
+        &mut cfg_auto_pinned,
+        &reordered
+    ));
+    assert_eq!(
+        cfg_auto_pinned.preaccel.active_relay_id.as_deref(),
+        Some("r-sh")
+    );
+
+    // 6. Simulated L2 reload rejection restores the exact pre-reorder DB priority snapshot.
+    storage
+        .restore_preaccel_relay_priorities_atomic(&prev_priorities)
+        .unwrap();
+    assert_eq!(
+        storage.list_preaccel_relay_priorities().unwrap(),
+        prev_priorities
+    );
+}
+
+#[test]
+fn stage39_manual_select_promotes_priority_while_failover_preserves_3_relay_rotation() {
+    let storage = Storage::open_in_memory().expect("open memory storage");
+    for (id, name, server, prio) in [
+        ("r-a", "Relay-A", "203.0.113.1", 1),
+        ("r-b", "Relay-B", "198.51.100.2", 2),
+        ("r-c", "Relay-C", "192.0.2.3", 3),
+    ] {
+        storage
+            .upsert_preaccel_relay(&PreAccelRelay {
+                id: id.to_string(),
+                name: name.to_string(),
+                server: server.to_string(),
+                port: 443,
+                protocol: "anytls".to_string(),
+                password: "demo-password-39".to_string(),
+                skip_cert_verify: true,
+                priority: prio,
+                enabled: true,
+                ..PreAccelRelay::default()
+            })
+            .unwrap();
+    }
+
+    let initial_priorities = storage.list_preaccel_relay_priorities().unwrap();
+
+    // 1. Manual select (`promote_priority = true`) promotes target to `priority = 1` and updates config.
+    let promoted = storage.promote_preaccel_relay_to_top_atomic("r-c").unwrap();
+    assert_eq!(promoted[0].id, "r-c");
+    assert_eq!(promoted[0].priority, 1);
+    assert_eq!(promoted[1].id, "r-a");
+    assert_eq!(promoted[1].priority, 2);
+    assert_eq!(promoted[2].id, "r-b");
+    assert_eq!(promoted[2].priority, 3);
+
+    // Rollback on L2 rejection restores original priorities cleanly.
+    storage
+        .restore_preaccel_relay_priorities_atomic(&initial_priorities)
+        .unwrap();
+    assert_eq!(
+        storage.list_preaccel_relay_priorities().unwrap(),
+        initial_priorities
+    );
+
+    // 2. Failover rotation (`promote_priority = false`) cycles through all 3 relays cleanly
+    //    (`r-a -> r-b -> r-c -> r-a`) WITHOUT mutating DB priorities or oscillating `r-a <-> r-b`.
+    let mut cfg = AppConfig::default();
+    cfg.preaccel.dispatch_strategy = PreAccelDispatchStrategy::Fallback;
+    cfg.preaccel.active_relay_id = Some("r-a".to_string());
+
+    let mut visited: Vec<String> = Vec::new();
+    for _ in 0..4 {
+        let relays = storage.list_preaccel_relays(true).unwrap();
+        let cur_idx = cfg
+            .preaccel
+            .active_relay_id
+            .as_deref()
+            .and_then(|id| relays.iter().position(|r| r.id == id))
+            .unwrap_or(relays.len() - 1);
+        let next = &relays[(cur_idx + 1) % relays.len()];
+        // `promote_priority == false`: update config selection only, never mutate DB priority.
+        apply_preaccel_relay_selection_to_config(&mut cfg, Some(next), None);
+        visited.push(next.id.clone());
+    }
+    assert_eq!(visited, vec!["r-b", "r-c", "r-a", "r-b"]);
+    assert_eq!(
+        storage.list_preaccel_relay_priorities().unwrap(),
+        initial_priorities,
+        "failover rotation must never pollute user DB relay priorities"
+    );
+}
+
+#[test]
+fn stage39_affinity_control_group_filter_and_wrappable_mtu_override() {
+    use catcloud_core::preaccel::PREACCEL_AFFINITY_GROUP_PREFIX;
+
+    let affinity_group_name = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}移动云443");
+    assert!(is_preaccel_control_proxy_name(&affinity_group_name));
+    assert!(is_preaccel_control_proxy_name("DIRECT"));
+    assert!(!is_preaccel_control_proxy_name("CMCC-443"));
+
+    let mut cfg = AppConfig::default();
+    cfg.tun.mtu = 1500;
+    cfg.preaccel.enabled = true;
+    cfg.preaccel.skip_443_native = true;
+
+    let relay_ali = PreAccelRelay {
+        id: "r-ali".to_string(),
+        name: "Ali-SH".to_string(),
+        server: "203.0.113.10".to_string(),
+        port: 443,
+        protocol: "anytls".to_string(),
+        password: "demo".to_string(),
+        enabled: true,
+        supports_ipv6: false,
+        ..PreAccelRelay::default()
+    };
+    let relay_cmcc = PreAccelRelay {
+        id: "r-cmcc".to_string(),
+        name: "CMCC-443".to_string(),
+        server: "198.51.100.88".to_string(),
+        port: 443,
+        protocol: "anytls".to_string(),
+        password: "demo".to_string(),
+        enabled: true,
+        supports_ipv6: false,
+        ..PreAccelRelay::default()
+    };
+
+    // Node marked `entry_is_cn = 2` (`entry_direct_verified = true`) with NO affinity -> NOT wrapped -> MTU 1500.
+    let direct_only_node = ProxyNode {
+        id: "n-tag".to_string(),
+        sub_id: "sub-1".to_string(),
+        name: "TAG-JP-01".to_string(),
+        protocol: "ss".to_string(),
+        server: "198.51.100.171".to_string(),
+        port: 20443,
+        entry_is_cn: Some(true),
+        entry_direct_verified: true,
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let direct_only_summary = NodeSummary {
+        id: direct_only_node.id.clone(),
+        sub_id: direct_only_node.sub_id.clone(),
+        name: direct_only_node.name.clone(),
+        protocol: direct_only_node.protocol.clone(),
+        server: direct_only_node.server.clone(),
+        port: direct_only_node.port,
+        entry_is_cn: Some(true),
+        entry_direct_verified: true,
+        enabled: true,
+        ..NodeSummary::default()
+    };
+    let relays_both_enabled = vec![relay_ali.clone(), relay_cmcc.clone()];
+    assert!(!has_preaccel_wrappable_nodes(
+        &cfg,
+        &relays_both_enabled,
+        std::slice::from_ref(&direct_only_node)
+    ));
+    assert!(!has_preaccel_wrappable_node_summaries(
+        &cfg,
+        &relays_both_enabled,
+        std::slice::from_ref(&direct_only_summary)
+    ));
+    assert_eq!(infer_effective_tun_mtu(&cfg, true, false), 1500);
+
+    // Same `entry_direct_verified = true` node WITH enabled affinity relay `r-cmcc` -> wrapped -> MTU 1400!
+    let mut affinity_node = direct_only_node.clone();
+    affinity_node.affinity_relay_ids = vec!["r-cmcc".to_string()];
+    let mut affinity_summary = direct_only_summary.clone();
+    affinity_summary.affinity_relay_ids = vec!["r-cmcc".to_string()];
+    assert!(has_preaccel_wrappable_nodes(
+        &cfg,
+        &relays_both_enabled,
+        std::slice::from_ref(&affinity_node)
+    ));
+    assert!(has_preaccel_wrappable_node_summaries(
+        &cfg,
+        &relays_both_enabled,
+        std::slice::from_ref(&affinity_summary)
+    ));
+    assert_eq!(infer_effective_tun_mtu(&cfg, true, true), 1400);
+
+    // Disabling `r-cmcc` safely falls back to direct (`entry_direct_verified = true` preserved) -> MTU 1500.
+    let mut relay_cmcc_disabled = relay_cmcc.clone();
+    relay_cmcc_disabled.enabled = false;
+    let relays_cmcc_off = vec![relay_ali.clone(), relay_cmcc_disabled];
+    assert!(!has_preaccel_wrappable_nodes(
+        &cfg,
+        &relays_cmcc_off,
+        std::slice::from_ref(&affinity_node)
+    ));
+    assert!(!has_preaccel_wrappable_node_summaries(
+        &cfg,
+        &relays_cmcc_off,
+        std::slice::from_ref(&affinity_summary)
+    ));
+
+    // IPv6-only node with IPv4-only affinity relay stays unwrapped; IPv6-capable affinity relay wraps it.
+    let mut ipv6_aff_summary = NodeSummary {
+        id: "n-v6-aff".to_string(),
+        sub_id: "sub-1".to_string(),
+        name: "US-V6".to_string(),
+        protocol: "vless".to_string(),
+        server: "2001:db8::99".to_string(),
+        port: 8443,
+        entry_is_cn: Some(true),
+        entry_direct_verified: true,
+        affinity_relay_ids: vec!["r-cmcc".to_string()],
+        enabled: true,
+        ..NodeSummary::default()
+    };
+    assert!(!has_preaccel_wrappable_node_summaries(
+        &cfg,
+        &relays_both_enabled,
+        std::slice::from_ref(&ipv6_aff_summary)
+    ));
+    let mut relay_cmcc_v6 = relay_cmcc.clone();
+    relay_cmcc_v6.supports_ipv6 = true;
+    let relays_mixed_v6 = vec![relay_ali, relay_cmcc_v6];
+    assert!(has_preaccel_wrappable_node_summaries(
+        &cfg,
+        &relays_mixed_v6,
+        std::slice::from_ref(&ipv6_aff_summary)
+    ));
+    // Explicit override = Some(false) always suppresses wrapping even with enabled affinity.
+    ipv6_aff_summary.preaccel_override = Some(false);
+    assert!(!has_preaccel_wrappable_node_summaries(
+        &cfg,
+        &relays_mixed_v6,
+        std::slice::from_ref(&ipv6_aff_summary)
+    ));
+}
+
+#[test]
+fn stage39_backup_restore_and_rollback_preserves_host_affinities() {
+    use catcloud_core::models::HostRelayAffinity;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "catcloud_s39_backup_affinity_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let paths = AppPaths::from_data_dir(tmp.clone(), true).unwrap();
+    let mut storage = Storage::open(&paths.db_path).unwrap();
+    storage.seed_builtin_probes().unwrap();
+
+    let relay_orig = PreAccelRelay {
+        id: "r-orig".to_string(),
+        name: "Orig-Relay".to_string(),
+        provider: "aliyun".to_string(),
+        region: "CN-SH".to_string(),
+        server: "198.51.100.11".to_string(),
+        port: 443,
+        protocol: "anytls".to_string(),
+        password: "demo-orig-password".to_string(),
+        skip_cert_verify: true,
+        enabled: true,
+        ..Default::default()
+    };
+    storage.upsert_preaccel_relay(&relay_orig).unwrap();
+    storage
+        .upsert_host_relay_affinity(
+            "198.51.100.171",
+            &["r-orig".to_string()],
+            &["198.51.100.11".to_string()],
+        )
+        .unwrap();
+
+    let snap_before = storage.capture_backup_db_snapshot().unwrap();
+    let orig_cfg = AppConfig::default();
+    config::save(&paths, &orig_cfg).unwrap();
+    let state = AppState::new(
+        paths.clone(),
+        orig_cfg,
+        storage,
+        Arc::new(JobGuard::new().unwrap()),
+    );
+
+    let added_relay = PreAccelRelay {
+        id: "r-cmcc".to_string(),
+        name: "CMCC-Relay".to_string(),
+        provider: "cmcc".to_string(),
+        region: "CN-JS".to_string(),
+        server: "203.0.113.88".to_string(),
+        port: 443,
+        protocol: "anytls".to_string(),
+        password: "demo-cmcc-password".to_string(),
+        skip_cert_verify: true,
+        enabled: true,
+        ..Default::default()
+    };
+    let incoming_affinity = HostRelayAffinity {
+        host_key: "198.51.100.171".to_string(),
+        relay_ids: vec!["r-cmcc".to_string(), "r-dangling-missing".to_string()],
+        tested_relay_hosts: Vec::new(),
+        updated_at: "2026-12-07T02:00:00Z".to_string(),
+    };
+    let bundle = serde_json::json!({
+        "preaccel_relays": [added_relay],
+        "host_affinities": [incoming_affinity]
+    })
+    .to_string();
+
+    let applied = prepare_and_apply_backup_bundle_core(&state, &bundle)
+        .expect("backup bundle with host_affinities must apply cleanly");
+    assert_eq!(applied.restored_affinities, 1);
+    {
+        let db = state.storage.lock().unwrap();
+        let restored = db
+            .get_host_relay_affinity("198.51.100.171")
+            .unwrap()
+            .expect("restored affinity exists");
+        assert_eq!(
+            restored.relay_ids,
+            vec!["r-cmcc".to_string()],
+            "dangling relay ID must be stripped during restore"
+        );
+        assert_eq!(
+            restored.tested_relay_hosts,
+            vec!["198.51.100.11".to_string()],
+            "sanitized empty tested_relay_hosts must preserve existing local tested host history"
+        );
+    }
+
+    let rejected = ReloadOutcome {
+        applied: false,
+        level: ReloadLevel::L2HotReload,
+        skipped_unchanged: false,
+        rejected: true,
+        config_hash: None,
+        replayed_groups: 0,
+        shifted_ports: Vec::new(),
+        warnings: Vec::new(),
+        error: Some("simulated reload rejection".to_string()),
+        applied_at: "2026-12-07T02:05:00Z".to_string(),
+    };
+    finalize_backup_restore_reload_outcome(&state, &applied, Some(&rejected))
+        .expect_err("rejected reload must roll back host_affinities atomically");
+
+    let snap_after = state
+        .storage
+        .lock()
+        .unwrap()
+        .capture_backup_db_snapshot()
+        .unwrap();
+    assert_eq!(
+        snap_after, snap_before,
+        "rollback must restore host_affinities and all backup tables byte-for-byte"
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn stage39_zombie_selector_protects_healthy_affinity_and_healthy_reorder_skips_drain() {
+    use catcloud_core::core_adapter::ActiveConnection;
+    use catcloud_core::preaccel::{
+        PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP,
+    };
+
+    let mk_conn = |id: &str, conn_type: &str, chains: &[&str]| ActiveConnection {
+        id: id.to_string(),
+        conn_type: conn_type.to_string(),
+        chains: chains.iter().map(|s| (*s).to_string()).collect(),
+        ..Default::default()
+    };
+    let mk_relay = |id: &str, name: &str, server: &str, priority: i32| PreAccelRelay {
+        id: id.to_string(),
+        name: name.to_string(),
+        provider: "aliyun".to_string(),
+        region: "CN".to_string(),
+        server: server.to_string(),
+        port: 443,
+        protocol: "anytls".to_string(),
+        password: "demo-password-39".to_string(),
+        skip_cert_verify: true,
+        priority,
+        enabled: true,
+        last_probe_ms: Some(20.0),
+        last_up_mbps: Some(40.0),
+        last_down_mbps: Some(70.0),
+        ..PreAccelRelay::default()
+    };
+
+    let aff_group_cmcc = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}CMCC-443");
+    let aff_group_hz = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}Ali-HZ-AnyTLS");
+
+    let conns = vec![
+        mk_conn(
+            "c-global-hz",
+            "TUN",
+            &[
+                "Ali-HZ-AnyTLS",
+                PREACCEL_FALLBACK_GROUP,
+                PREACCEL_SELECT_GROUP,
+                "JP-01",
+                "AI",
+            ],
+        ),
+        mk_conn(
+            "c-inner-hz",
+            "Inner",
+            &[
+                "Ali-HZ-AnyTLS",
+                PREACCEL_FALLBACK_GROUP,
+                PREACCEL_SELECT_GROUP,
+            ],
+        ),
+        mk_conn(
+            "c-affinity-cmcc-healthy",
+            "TUN",
+            &["CMCC-443", aff_group_cmcc.as_str(), "TAG-JP-01", "AI"],
+        ),
+        mk_conn(
+            "c-affinity-hz-faulty",
+            "TUN",
+            &["Ali-HZ-AnyTLS", aff_group_hz.as_str(), "TAG-US-01", "AI"],
+        ),
+        mk_conn(
+            "c-global-sh-keep",
+            "TUN",
+            &[
+                "Ali-SH-AnyTLS",
+                PREACCEL_FALLBACK_GROUP,
+                PREACCEL_SELECT_GROUP,
+                "JP-02",
+                "AI",
+            ],
+        ),
+        mk_conn("c-direct", "TUN", &["DIRECT"]),
+    ];
+
+    // 1. Healthy affinity relay (`CMCC-443`) MUST be protected even if erroneously included in
+    //    `faulty_relay_names`, while faulty affinity relay (`Ali-HZ-AnyTLS`) is still drained.
+    let mut healthy_affinity_relays = HashSet::new();
+    healthy_affinity_relays.insert("CMCC-443".to_string());
+    let selected = select_zombie_connection_ids_for_faulty_relays(
+        &conns,
+        &["Ali-HZ-AnyTLS".to_string(), "CMCC-443".to_string()],
+        Some("Ali-SH-AnyTLS"),
+        &healthy_affinity_relays,
+    );
+    assert_eq!(
+        selected,
+        vec![
+            "c-global-hz".to_string(),
+            "c-inner-hz".to_string(),
+            "c-affinity-hz-faulty".to_string(),
+        ],
+        "healthy per-host affinity connections must never be severed during global relay drain"
+    );
+
+    // 2. `collect_healthy_affinity_relay_names_for_ctrl` includes healthy affinity relays and
+    //    excludes DB-degraded or live-faulty affinity relays.
+    let r_hz = mk_relay("r-hz", "Ali-HZ-AnyTLS", "203.0.113.10", 1);
+    let r_sh = mk_relay("r-sh", "Ali-SH-AnyTLS", "198.51.100.20", 2);
+    let r_cmcc = mk_relay("r-cmcc", "CMCC-443", "192.0.2.88", 3);
+    let mut r_bad = mk_relay("r-bad", "Bad-Relay", "198.51.100.99", 4);
+    r_bad.last_up_mbps = Some(catcloud_core::storage::RELAY_FAILED_SPEED_SENTINEL_MBPS);
+    r_bad.last_down_mbps = Some(catcloud_core::storage::RELAY_FAILED_SPEED_SENTINEL_MBPS);
+
+    let pool = vec![r_hz.clone(), r_sh.clone(), r_cmcc.clone(), r_bad.clone()];
+    let aff_ids: HashSet<String> = ["r-hz", "r-cmcc", "r-bad"]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    let live_faulty: HashSet<String> = ["Ali-HZ-AnyTLS".to_string()].into_iter().collect();
+    let healthy_aff = collect_healthy_affinity_relay_names_for_ctrl(&pool, &aff_ids, &live_faulty);
+    assert_eq!(
+        healthy_aff,
+        ["CMCC-443".to_string()].into_iter().collect::<HashSet<_>>()
+    );
+
+    // 3. Reordering healthy relays MUST NOT treat the departed healthy primary as faulty
+    //    or sever healthy long-lived connections.
+    let healthy_pool = vec![r_hz.clone(), r_sh.clone(), r_cmcc];
+    let no_live_faults = HashSet::new();
+    let healthy_reorder_drain = collect_degraded_departed_relays_for_reorder(
+        &healthy_pool,
+        Some("r-hz"),
+        &["Ali-HZ-AnyTLS".to_string()],
+        Some("r-sh"),
+        &no_live_faults,
+    );
+    assert!(
+        healthy_reorder_drain.is_empty(),
+        "reordering healthy relays must never sever healthy long-lived connections"
+    );
+
+    // 4. Reordering away from a DB-degraded or live-faulty primary DOES return that faulty relay.
+    let mut hz_degraded = r_hz.clone();
+    hz_degraded.last_up_mbps = Some(catcloud_core::storage::RELAY_FAILED_SPEED_SENTINEL_MBPS);
+    hz_degraded.last_down_mbps = Some(catcloud_core::storage::RELAY_FAILED_SPEED_SENTINEL_MBPS);
+    let degraded_pool = vec![hz_degraded, r_sh];
+    assert_eq!(
+        collect_degraded_departed_relays_for_reorder(
+            &degraded_pool,
+            Some("r-hz"),
+            &["Ali-HZ-AnyTLS".to_string()],
+            Some("r-sh"),
+            &no_live_faults,
+        ),
+        vec!["Ali-HZ-AnyTLS".to_string()]
+    );
+    assert_eq!(
+        collect_degraded_departed_relays_for_reorder(
+            &healthy_pool,
+            Some("r-hz"),
+            &["Ali-HZ-AnyTLS".to_string()],
+            Some("r-sh"),
+            &live_faulty,
+        ),
+        vec!["Ali-HZ-AnyTLS".to_string()]
+    );
+}
+
+#[test]
+fn stage39_probe_affinity_merge_force_semantics_and_ipv6_domain_guard() {
+    use catcloud_core::models::HostRelayAffinity;
+
+    // 1. Merging affinity updates preserves still-existing disabled / 5th+ relays and unions
+    //    `tested_relay_hosts`, while dropping truly deleted orphan relay IDs.
+    let db = Storage::open_in_memory().expect("open memory storage");
+    db.upsert_host_relay_affinity(
+        "198.51.100.171",
+        &[
+            "r-disabled".to_string(),
+            "r-fifth".to_string(),
+            "r-deleted".to_string(),
+        ],
+        &["203.0.113.10".to_string()],
+    )
+    .unwrap();
+    let all_known: HashSet<String> = ["r-disabled", "r-fifth", "r-new"]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    let merged = merge_and_upsert_host_relay_affinity(
+        &db,
+        "198.51.100.171",
+        &["r-new".to_string()],
+        &["192.0.2.88".to_string()],
+        &all_known,
+    )
+    .expect("merge and upsert affinity");
+    assert_eq!(
+        merged.relay_ids,
+        vec![
+            "r-disabled".to_string(),
+            "r-fifth".to_string(),
+            "r-new".to_string(),
+        ]
+    );
+    assert_eq!(
+        merged.tested_relay_hosts,
+        vec!["203.0.113.10".to_string(), "192.0.2.88".to_string()]
+    );
+
+    // 2. `force == true` skips hosts that already have an active enabled affinity relay
+    //    (matching CLI `probe-affinity --force`), targeting only hosts without active affinity.
+    let relay_active = PreAccelRelay {
+        id: "r-new".to_string(),
+        name: "CMCC-443".to_string(),
+        server: "192.0.2.88".to_string(),
+        port: 443,
+        protocol: "anytls".to_string(),
+        enabled: true,
+        ..PreAccelRelay::default()
+    };
+    let mut affinities = HashMap::new();
+    affinities.insert(
+        "198.51.100.171".to_string(),
+        HostRelayAffinity {
+            host_key: "198.51.100.171".to_string(),
+            relay_ids: vec!["r-new".to_string()],
+            tested_relay_hosts: vec!["192.0.2.88".to_string()],
+            updated_at: String::new(),
+        },
+    );
+    affinities.insert(
+        "198.51.100.172".to_string(),
+        HostRelayAffinity {
+            host_key: "198.51.100.172".to_string(),
+            relay_ids: vec!["r-disabled".to_string()],
+            tested_relay_hosts: vec!["192.0.2.88".to_string()],
+            updated_at: String::new(),
+        },
+    );
+    let direct_hosts = vec!["198.51.100.171".to_string(), "198.51.100.172".to_string()];
+    let forced_targets = select_direct_hosts_for_affinity_reprobe(
+        &direct_hosts,
+        &affinities,
+        std::slice::from_ref(&relay_active),
+        true,
+    );
+    assert_eq!(forced_targets, vec!["198.51.100.172".to_string()]);
+
+    // 3. Domain-based / ip-version / name-marked IPv6-only nodes are excluded from auto-direct
+    //    retry while dual-stack nodes remain eligible.
+    let domain_v6 = ProxyNode {
+        id: "n-v6-domain".to_string(),
+        name: "JP-01".to_string(),
+        protocol: "vless".to_string(),
+        server: "v6.jp.example.com".to_string(),
+        port: 8443,
+        preaccel_eligible: true,
+        ..ProxyNode::default()
+    };
+    assert!(!is_node_eligible_for_auto_direct_retry(&domain_v6, true));
+
+    let ip_ver_v6 = ProxyNode {
+        id: "n-v6-raw".to_string(),
+        name: "US-01".to_string(),
+        protocol: "vless".to_string(),
+        server: "us01.example.com".to_string(),
+        port: 8443,
+        raw_config: serde_json::json!({ "ip-version": "ipv6" }),
+        preaccel_eligible: true,
+        ..ProxyNode::default()
+    };
+    assert!(!is_node_eligible_for_auto_direct_retry(&ip_ver_v6, true));
+
+    let dual_stack = ProxyNode {
+        id: "n-hk-dual".to_string(),
+        name: "HK-01-IPv6".to_string(),
+        protocol: "trojan".to_string(),
+        server: "hk01.example.com".to_string(),
+        port: 8443,
+        preaccel_eligible: true,
+        ..ProxyNode::default()
+    };
+    assert!(is_node_eligible_for_auto_direct_retry(&dual_stack, true));
+}

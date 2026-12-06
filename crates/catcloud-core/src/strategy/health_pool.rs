@@ -33,6 +33,12 @@ pub const MAX_BACKOFF_STAGE: u8 = 3;
 /// Exponential cooldown ladder in seconds for backoff stages `1`, `2`, and `3`.
 pub const BACKOFF_COOLDOWN_SECS: [u64; 3] = [60, 180, 600];
 
+/// Strong cooldown duration (15 minutes) applied after a confirmed high-concurrency session storm.
+pub const SESSION_STORM_COOLDOWN_SECS: u64 = 900;
+
+/// Base score penalty applied after a confirmed high-concurrency session storm.
+pub const SESSION_STORM_PENALTY_BASE: f64 = 240.0;
+
 /// Consecutive 2/2 `FullHealthy` probes required to lift cooldown / backoff.
 pub const RECOVERY_STREAK_REQUIRED: u32 = 2;
 
@@ -82,6 +88,9 @@ pub struct RuntimeNodeHealth {
     pub penalty_score: f64,
     pub backoff_stage: u8,
     pub cooldown_until: Option<Instant>,
+    /// Dedicated cooldown deadline for confirmed session storms (`>= 900s`), monotonic `max`
+    /// and immune to routine L0 probe resets (`reset_node`).
+    pub storm_cooldown_until: Option<Instant>,
     pub recovery_streak: u32,
     pub probation_remaining: u8,
     pub last_probed_at: Option<Instant>,
@@ -90,14 +99,30 @@ pub struct RuntimeNodeHealth {
 }
 
 impl RuntimeNodeHealth {
-    /// Returns `true` while the node is actively inside its backoff cooldown window.
+    /// Return the later of `cooldown_until` and `storm_cooldown_until`.
+    pub fn effective_cooldown_until(&self) -> Option<Instant> {
+        match (self.cooldown_until, self.storm_cooldown_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Returns `true` while the node is actively inside its storm strong-cooldown window.
+    pub fn is_in_storm_cooldown(&self, now: Instant) -> bool {
+        self.storm_cooldown_until.is_some_and(|until| until > now)
+    }
+
+    /// Returns `true` while the node is actively inside its backoff or storm cooldown window.
     pub fn is_in_cooldown(&self, now: Instant) -> bool {
-        self.cooldown_until.is_some_and(|until| until > now)
+        self.effective_cooldown_until()
+            .is_some_and(|until| until > now)
     }
 
     /// Remaining cooldown duration in whole seconds (rounded up to at least 1s while active).
     pub fn cooldown_remaining_sec(&self, now: Instant) -> u64 {
-        let Some(until) = self.cooldown_until else {
+        let Some(until) = self.effective_cooldown_until() else {
             return 0;
         };
         let Some(rem) = until.checked_duration_since(now) else {
@@ -117,6 +142,7 @@ impl RuntimeNodeHealth {
     /// Returns `true` if this node still carries any active cooldown, backoff, penalty, or probation.
     pub fn needs_recovery_attention(&self) -> bool {
         self.cooldown_until.is_some()
+            || self.storm_cooldown_until.is_some()
             || self.backoff_stage > 0
             || self.penalty_score > 1e-6
             || self.probation_remaining > 0
@@ -143,11 +169,16 @@ impl RuntimeNodeHealth {
 
     /// Return a structured stage identifier for observability & diagnostics.
     pub fn stage_label(&self, now: Instant) -> String {
-        if self.is_in_cooldown(now) {
+        if self.is_in_storm_cooldown(now) {
+            "storm_cooldown".to_string()
+        } else if self.is_in_cooldown(now) {
             format!("cooldown_s{}", self.backoff_stage.max(1))
         } else if self.probation_remaining > 0 {
             "probation".to_string()
-        } else if self.backoff_stage > 0 || self.cooldown_until.is_some() {
+        } else if self.backoff_stage > 0
+            || self.cooldown_until.is_some()
+            || self.storm_cooldown_until.is_some()
+        {
             "recovery_pending".to_string()
         } else if self.penalty_score > 1e-6
             || matches!(
@@ -163,13 +194,19 @@ impl RuntimeNodeHealth {
 
     /// Return a concise, user-facing Chinese explanation of the current health state.
     pub fn reason_zh(&self, now: Instant) -> String {
-        if self.is_in_cooldown(now) {
+        if self.is_in_storm_cooldown(now) {
+            let rem = self.cooldown_remaining_sec(now);
+            format!("近期高并发断流风暴，强冷却保护中（剩余 {rem}s）")
+        } else if self.is_in_cooldown(now) {
             let rem = self.cooldown_remaining_sec(now);
             let stage = self.backoff_stage.max(1);
             format!("连续探测超时，冷却退避中（第 {stage} 阶，剩余 {rem}s）")
         } else if self.probation_remaining > 0 {
             "恢复观察中（半罚分保护，避免抖动回切）".to_string()
-        } else if self.backoff_stage > 0 || self.cooldown_until.is_some() {
+        } else if self.backoff_stage > 0
+            || self.cooldown_until.is_some()
+            || self.storm_cooldown_until.is_some()
+        {
             if self.recovery_streak > 0 {
                 format!(
                     "恢复观察中（已连续通过 {}/{} 次双源检测）",
@@ -265,6 +302,19 @@ impl NodeHealthPool {
         let entry = self.nodes.entry(trimmed.to_string()).or_default();
         let was_needing_recovery = entry.needs_recovery_attention();
 
+        // While a node is inside an unexpired session-storm strong cooldown, ignore light
+        // `FullHealthy` probes BEFORE updating EWMA latency or overwriting `last_health` so
+        // `live_latency_ms` and UI diagnostics never leak a falsely healthy latency.
+        if health == RuntimeDualHealth::FullHealthy && entry.is_in_storm_cooldown(now) {
+            entry.last_probed_at = Some(now);
+            entry.last_probed_at_utc_ms = Some(probed_at_ms);
+            if was_needing_recovery {
+                entry.last_recovery_check_at = Some(now);
+            }
+            entry.recovery_streak = 0;
+            return;
+        }
+
         entry.last_probed_at = Some(now);
         entry.last_probed_at_utc_ms = Some(probed_at_ms);
         if was_needing_recovery {
@@ -285,7 +335,14 @@ impl NodeHealthPool {
             RuntimeDualHealth::FullHealthy => {
                 entry.last_health = Some(RuntimeDualHealth::FullHealthy);
 
+                // Never lift an unexpired session-storm strong cooldown early on light probes.
+                if entry.is_in_storm_cooldown(now) {
+                    entry.recovery_streak = 0;
+                    return;
+                }
+
                 let in_cooldown_or_unrecovered = entry.cooldown_until.is_some()
+                    || entry.storm_cooldown_until.is_some()
                     || entry.backoff_stage > 0
                     || (entry.penalty_score > 1e-6 && entry.probation_remaining == 0);
 
@@ -293,6 +350,7 @@ impl NodeHealthPool {
                     entry.recovery_streak = entry.recovery_streak.saturating_add(1);
                     if entry.recovery_streak >= RECOVERY_STREAK_REQUIRED {
                         entry.cooldown_until = None;
+                        entry.storm_cooldown_until = None;
                         entry.backoff_stage = 0;
                         entry.recovery_streak = 0;
                         let halved = (entry.penalty_score * 0.5).max(0.0);
@@ -314,6 +372,7 @@ impl NodeHealthPool {
                     entry.penalty_score = 0.0;
                     entry.backoff_stage = 0;
                     entry.cooldown_until = None;
+                    entry.storm_cooldown_until = None;
                     entry.recovery_streak = 0;
                     entry.probation_remaining = 0;
                 }
@@ -322,12 +381,17 @@ impl NodeHealthPool {
                 entry.last_health = Some(RuntimeDualHealth::Degraded);
                 entry.recovery_streak = 0;
 
-                if entry.backoff_stage > 0 || entry.cooldown_until.is_some() {
+                if entry.backoff_stage > 0
+                    || entry.cooldown_until.is_some()
+                    || entry.storm_cooldown_until.is_some()
+                {
                     // Still recovering from a hard failure: do not clear backoff and do not
-                    // reduce existing heavy penalty below what it already carries.
+                    // reduce existing heavy penalty or shorten an active storm cooldown.
                     if !entry.is_in_cooldown(now) && entry.backoff_stage > 0 {
                         let secs = backoff_cooldown_secs(entry.backoff_stage);
-                        entry.cooldown_until = Some(now + Duration::from_secs(secs));
+                        let next_until = now + Duration::from_secs(secs);
+                        entry.cooldown_until =
+                            Some(entry.cooldown_until.map_or(next_until, |p| p.max(next_until)));
                     }
                 } else {
                     entry.probation_remaining = 0;
@@ -346,13 +410,63 @@ impl NodeHealthPool {
                         .min(MAX_BACKOFF_STAGE);
                 }
                 let cooldown_sec = backoff_cooldown_secs(entry.backoff_stage);
-                entry.cooldown_until = Some(now + Duration::from_secs(cooldown_sec));
-                entry.penalty_score =
+                let next_until = now + Duration::from_secs(cooldown_sec);
+                // Monotonic max so a routine 60s failure never shortens an active 900s storm cooldown.
+                entry.cooldown_until = Some(
+                    entry
+                        .effective_cooldown_until()
+                        .map_or(next_until, |prev| prev.max(next_until)),
+                );
+                let next_penalty =
                     FAILED_PENALTY_BASE + (entry.backoff_stage as f64) * FAILED_PENALTY_STAGE_STEP;
+                entry.penalty_score = entry.penalty_score.max(next_penalty);
                 entry.recovery_streak = 0;
                 entry.probation_remaining = 0;
             }
         }
+    }
+
+    /// Record a confirmed high-concurrency session-storm outage for `node_id`, placing it into
+    /// a dedicated 15-minute strong cooldown (`storm_cooldown_until`, monotonic `max`) that
+    /// cannot be shortened by routine 60s failures or wiped by single-stream L0 probe passes.
+    pub fn record_session_storm_failure(&mut self, node_id: &str, now: Instant) {
+        self.record_session_storm_failure_at_utc(
+            node_id,
+            now,
+            chrono::Utc::now().timestamp_millis(),
+        );
+    }
+
+    /// Deterministic UTC-stamped variant of [`Self::record_session_storm_failure`].
+    pub fn record_session_storm_failure_at_utc(
+        &mut self,
+        node_id: &str,
+        now: Instant,
+        probed_at_ms: i64,
+    ) {
+        let trimmed = node_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let entry = self.nodes.entry(trimmed.to_string()).or_default();
+        let storm_until = now + Duration::from_secs(SESSION_STORM_COOLDOWN_SECS);
+        entry.last_probed_at = Some(now);
+        entry.last_probed_at_utc_ms = Some(probed_at_ms);
+        entry.last_health = Some(RuntimeDualHealth::Failed);
+        entry.backoff_stage = MAX_BACKOFF_STAGE;
+        entry.storm_cooldown_until = Some(
+            entry
+                .storm_cooldown_until
+                .map_or(storm_until, |prev| prev.max(storm_until)),
+        );
+        entry.cooldown_until = Some(
+            entry
+                .cooldown_until
+                .map_or(storm_until, |prev| prev.max(storm_until)),
+        );
+        entry.penalty_score = entry.penalty_score.max(SESSION_STORM_PENALTY_BASE);
+        entry.recovery_streak = 0;
+        entry.probation_remaining = 0;
     }
 
     /// Round-robin selector for lightweight background 204 sweeps of non-cooling group members.
@@ -483,10 +597,15 @@ impl NodeHealthPool {
 
     /// Return the smoothed live latency (EWMA preferred, raw RTT fallback) for a healthy/degraded node,
     /// aligned with `evaluator.rs::apply_runtime_health_to_context` so UI and scoring see the same value.
-    /// Returns `None` if the node is unprobed or its latest confirmed probe was `Failed`.
+    /// Returns `None` if the node is unprobed, actively in cooldown, or its latest confirmed probe was `Failed`.
     pub fn live_latency_ms(&self, node_id: &str) -> Option<f64> {
+        self.live_latency_ms_at(node_id, Instant::now())
+    }
+
+    /// Deterministic timestamp variant of [`Self::live_latency_ms`].
+    pub fn live_latency_ms_at(&self, node_id: &str, now: Instant) -> Option<f64> {
         let entry = self.nodes.get(node_id)?;
-        if entry.last_health == Some(RuntimeDualHealth::Failed) {
+        if entry.is_in_cooldown(now) || entry.last_health == Some(RuntimeDualHealth::Failed) {
             return None;
         }
         entry
@@ -527,8 +646,33 @@ impl NodeHealthPool {
             .retain(|group_id, _| valid_group_ids.contains(group_id));
     }
 
-    /// Clear runtime penalty/cooldown for a node (e.g. after an explicit manual full-green probe).
+    /// Clear transient runtime penalty/cooldown for a node (e.g. after an isolated L0/L2 probe
+    /// succeeds), while strictly preserving any unexpired `storm_cooldown_until` so single-stream
+    /// probes never whitewash a recent high-concurrency session storm.
     pub fn reset_node(&mut self, node_id: &str) {
+        self.reset_node_at(node_id, Instant::now());
+    }
+
+    /// Deterministic timestamp variant of [`Self::reset_node`].
+    pub fn reset_node_at(&mut self, node_id: &str, now: Instant) {
+        let Some(entry) = self.nodes.get_mut(node_id) else {
+            return;
+        };
+        if let Some(storm_until) = entry.storm_cooldown_until.filter(|&u| u > now) {
+            entry.cooldown_until = Some(storm_until);
+            entry.backoff_stage = entry.backoff_stage.max(MAX_BACKOFF_STAGE);
+            entry.penalty_score = entry.penalty_score.max(SESSION_STORM_PENALTY_BASE);
+            entry.recovery_streak = 0;
+            entry.probation_remaining = 0;
+            entry.last_health = Some(RuntimeDualHealth::Failed);
+        } else {
+            self.nodes.remove(node_id);
+        }
+    }
+
+    /// Unconditionally remove all runtime cooldown/storm state for `node_id` (e.g. explicit user
+    /// manual override or node deletion).
+    pub fn force_clear_node(&mut self, node_id: &str) {
         self.nodes.remove(node_id);
     }
 }
@@ -1099,5 +1243,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.probed_at_ms, None);
+    }
+
+    #[test]
+    fn session_storm_cooldown_is_monotonic_and_immune_to_routine_reset_and_short_failures() {
+        let mut pool = NodeHealthPool::new();
+        let t0 = Instant::now();
+
+        pool.record_session_storm_failure("tw02", t0);
+        assert!(pool.is_in_cooldown("tw02", t0));
+        let rem0 = pool.get("tw02").unwrap().cooldown_remaining_sec(t0);
+        assert!(rem0 >= SESSION_STORM_COOLDOWN_SECS);
+        assert_eq!(pool.get("tw02").unwrap().stage_label(t0), "storm_cooldown");
+
+        // Routine 60s Failed probe at t0 + 10s must NEVER shorten the 900s storm cooldown.
+        let t1 = t0 + Duration::from_secs(10);
+        pool.record_probe_result("tw02", RuntimeDualHealth::Failed, None, t1);
+        let rem1 = pool.get("tw02").unwrap().cooldown_remaining_sec(t1);
+        assert!(rem1 >= SESSION_STORM_COOLDOWN_SECS - 10);
+
+        // Routine L0 probe reset (`reset_node_at`) must NOT whitewash unexpired storm cooldown.
+        pool.reset_node_at("tw02", t1);
+        assert!(pool.is_in_cooldown("tw02", t1));
+        assert!(pool.get("tw02").unwrap().is_in_storm_cooldown(t1));
+
+        // Two light 2/2 probes before storm cooldown expires must NOT prematurely lift cooldown.
+        pool.record_probe_result("tw02", RuntimeDualHealth::FullHealthy, Some(95.0), t1);
+        pool.record_probe_result(
+            "tw02",
+            RuntimeDualHealth::FullHealthy,
+            Some(92.0),
+            t1 + Duration::from_secs(5),
+        );
+        assert!(pool.is_in_cooldown("tw02", t1 + Duration::from_secs(5)));
+
+        // After 900s storm cooldown expires, two consecutive 2/2 probes lift cooldown cleanly.
+        let t_after = t0 + Duration::from_secs(SESSION_STORM_COOLDOWN_SECS + 5);
+        assert!(!pool.is_in_cooldown("tw02", t_after));
+        pool.record_probe_result("tw02", RuntimeDualHealth::FullHealthy, Some(90.0), t_after);
+        pool.record_probe_result(
+            "tw02",
+            RuntimeDualHealth::FullHealthy,
+            Some(88.0),
+            t_after + Duration::from_secs(60),
+        );
+        assert!(pool.get("tw02").unwrap().storm_cooldown_until.is_none());
+        assert_eq!(pool.get("tw02").unwrap().backoff_stage, 0);
+
+        // Explicit `force_clear_node` removes even an active storm cooldown.
+        pool.record_session_storm_failure("tw02", t_after);
+        assert!(pool.is_in_cooldown("tw02", t_after));
+        pool.force_clear_node("tw02");
+        assert!(pool.get("tw02").is_none());
     }
 }

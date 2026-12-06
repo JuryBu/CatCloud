@@ -6,8 +6,10 @@ import assert from "node:assert/strict";
 import {
   AI_PRESETS_TEMPLATE,
   IM_DIRECT_PROCESS_RULES,
+  PREACCEL_AFFINITY_GROUP_PREFIX,
   buildRulesOverridePayload,
   hydrateRulesFromConfig,
+  matchesPreAccelChain,
   parseRuleString,
 } from "./rulesCodec.ts";
 
@@ -223,5 +225,16 @@ describe("rulesCodec - IM_DIRECT_PROCESS_RULES includes QQEX.exe", () => {
       assert.equal(parsed.value, entry.process);
       assert.equal(parsed.target, "DIRECT");
     }
+  });
+});
+
+describe("rulesCodec - matchesPreAccelChain recognizes per-host affinity groups", () => {
+  it("recognizes PREACCEL_AFFINITY_GROUP_PREFIX and 预加速亲和 chains without matching regular proxy chains", () => {
+    assert.equal(
+      matchesPreAccelChain([`${PREACCEL_AFFINITY_GROUP_PREFIX}移动云苏州443`, "TW-01"], []),
+      true
+    );
+    assert.equal(matchesPreAccelChain(["预加速亲和组", "JP-02"], []), true);
+    assert.equal(matchesPreAccelChain(["日常主力", "JP-02"], []), false);
   });
 });
