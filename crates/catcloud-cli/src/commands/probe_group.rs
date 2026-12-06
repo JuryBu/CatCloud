@@ -24,6 +24,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 use super::args::{GroupCommand, GroupCreateArgs, GroupMembersArgs, GroupPolicyArgs, ProbeCommand};
 use super::redact_helpers::{
     emit_output, format_path_with_reveal, format_paths_with_reveal, open_storage, parse_csv_ids,
@@ -226,10 +227,21 @@ pub(super) async fn handle_probe(paths: &AppPaths, as_json: bool, action: ProbeC
                 ..FunnelOptions::default()
             });
             let active_relay = if cfg.preaccel.enabled {
-                let enabled_relays = db.list_preaccel_relays(true).unwrap_or_default();
-                cfg.preaccel
+                let mut enabled_relays = db.list_preaccel_relays(true).unwrap_or_default();
+                enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+                let preferred_id = cfg
+                    .preaccel
                     .active_relay_id
                     .as_deref()
+                    .filter(|aid| enabled_relays.iter().any(|r| r.id == *aid))
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        catcloud_core::preaccel::generator::pick_best_healthy_relay_id(
+                            &enabled_relays,
+                            None,
+                        )
+                    });
+                preferred_id
                     .and_then(|aid| enabled_relays.iter().find(|r| r.id == aid).cloned())
                     .or_else(|| enabled_relays.into_iter().next())
                     .filter(|r| !r.server.trim().is_empty() && r.port > 0)
@@ -239,8 +251,12 @@ pub(super) async fn handle_probe(paths: &AppPaths, as_json: bool, action: ProbeC
             let probe_temp_dir = paths.runtime_dir.join("probe-tmp");
             let mut reports: Vec<FunnelRunReport> = Vec::with_capacity(nodes.len());
             let mut persisted_records = 0usize;
+            let mut auto_direct_hosts: HashSet<String> = HashSet::new();
+            const CLI_AUTO_DIRECT_ENTRY_MAX_LATENCY_MS: f64 = 2500.0;
 
             for batch in nodes.chunks(32) {
+                let batch_nodes_by_id: HashMap<&str, &ProxyNode> =
+                    batch.iter().map(|n| (n.id.as_str(), n)).collect();
                 let core = IsolatedProbeCore::spawn_with_preaccel(
                     &mihomo_bin,
                     &probe_temp_dir,
@@ -296,10 +312,195 @@ pub(super) async fn handle_probe(paths: &AppPaths, as_json: bool, action: ProbeC
                     }
                 }
 
+                let mut failed_wrapped_auto_ids: HashSet<String> = HashSet::new();
+                let mut wrapped_ok_hosts: HashSet<String> = HashSet::new();
+                let mut wrapped_fail_host_counts: HashMap<String, usize> = HashMap::new();
+                let mut chunk_wrapped_l0_ok = false;
+                if active_relay.is_some() && first_err.is_none() {
+                    for report in &batch_reports {
+                        let Some(node) = batch_nodes_by_id.get(report.node_id.as_str()) else {
+                            continue;
+                        };
+                        let norm_host = node
+                            .server
+                            .trim()
+                            .trim_start_matches('[')
+                            .trim_end_matches(']')
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase();
+                        let is_ipv6_lit = norm_host.parse::<std::net::Ipv6Addr>().is_ok();
+                        let eligible = node.preaccel_override.is_none()
+                            && node.should_apply_preaccel(cfg.preaccel.skip_443_native)
+                            && !node.is_udp_only_transport()
+                            && !is_ipv6_lit;
+                        if !eligible {
+                            continue;
+                        }
+                        let l0_ok = report
+                            .snapshot
+                            .latency_ms
+                            .is_some_and(|v| v.is_finite() && v > 0.0)
+                            && report.snapshot.ok;
+                        if l0_ok {
+                            chunk_wrapped_l0_ok = true;
+                            if !norm_host.is_empty() {
+                                wrapped_ok_hosts.insert(norm_host);
+                            }
+                        } else if !report.records.is_empty() {
+                            if !norm_host.is_empty() {
+                                *wrapped_fail_host_counts.entry(norm_host).or_insert(0) += 1;
+                            }
+                            failed_wrapped_auto_ids.insert(node.id.clone());
+                        }
+                    }
+                }
+                let chunk_relay_confirmed_alive = if !failed_wrapped_auto_ids.is_empty() {
+                    if chunk_wrapped_l0_ok {
+                        true
+                    } else {
+                        core.probe_relay_e2e_alive(1, Duration::from_secs(2)).await
+                    }
+                } else {
+                    false
+                };
+                let mut confirmed_wrapped_fail_hosts: HashSet<String> = HashSet::new();
+                if chunk_relay_confirmed_alive && !failed_wrapped_auto_ids.is_empty() {
+                    let mut single_host_recheck: HashMap<String, u16> = HashMap::new();
+                    for node in batch {
+                        if !failed_wrapped_auto_ids.contains(&node.id) {
+                            continue;
+                        }
+                        let norm = node
+                            .server
+                            .trim()
+                            .trim_start_matches('[')
+                            .trim_end_matches(']')
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase();
+                        if norm.is_empty() || wrapped_ok_hosts.contains(&norm) {
+                            continue;
+                        }
+                        if wrapped_fail_host_counts.get(&norm).copied().unwrap_or(0) >= 2 {
+                            confirmed_wrapped_fail_hosts.insert(norm);
+                        } else if !single_host_recheck.contains_key(&norm)
+                            && let Some(port) = core.port_for_node(&node.id)
+                        {
+                            single_host_recheck.insert(norm, port);
+                        }
+                    }
+                    for (norm, port) in single_host_recheck {
+                        let still_failed = match catcloud_core::probe::build_isolated_http_client(
+                            port,
+                            Duration::from_secs(2),
+                        ) {
+                            Ok(client) => !matches!(
+                                client.get("https://cp.cloudflare.com/generate_204").send().await,
+                                Ok(resp) if resp.status().as_u16() == 204
+                            ),
+                            Err(_) => false,
+                        };
+                        if still_failed {
+                            confirmed_wrapped_fail_hosts.insert(norm);
+                        }
+                    }
+                }
+
                 let _ = core.shutdown().await;
                 if let Some(err) = first_err {
                     let _ = std::fs::remove_dir(&probe_temp_dir);
                     return Err(err);
+                }
+
+                // Direct contrast re-probe for relay-incompatible domestic/BGP entries:
+                // mirrors Desktop `run_isolated_probes` so CLI probing also penetrates TUN via
+                // physical exit NIC and persists `entry_is_cn = 2` when direct succeeds.
+                if !failed_wrapped_auto_ids.is_empty() {
+                    let retry_nodes: Vec<ProxyNode> = batch
+                        .iter()
+                        .filter(|n| failed_wrapped_auto_ids.contains(&n.id))
+                        .cloned()
+                        .collect();
+                    if !retry_nodes.is_empty() {
+                        if let Ok(direct_core) = IsolatedProbeCore::spawn_with_preaccel(
+                            &mihomo_bin,
+                            &probe_temp_dir,
+                            job_guard.as_ref(),
+                            &retry_nodes,
+                            None,
+                            cfg.preaccel.skip_443_native,
+                        )
+                        .await
+                        {
+                            let d_sem = Arc::new(tokio::sync::Semaphore::new(8));
+                            let mut d_set = tokio::task::JoinSet::new();
+                            for binding in direct_core.bindings().to_vec() {
+                                let sem_clone = Arc::clone(&d_sem);
+                                let reg_clone = Arc::clone(&registry);
+                                let opts_clone = Arc::clone(&options);
+                                let guard_clone = Arc::clone(&job_guard);
+                                d_set.spawn(async move {
+                                    let _permit = sem_clone
+                                        .acquire_owned()
+                                        .await
+                                        .map_err(|e| anyhow::anyhow!("probe semaphore closed: {e}"))?;
+                                    run_funnel_for_node(
+                                        reg_clone.as_ref(),
+                                        &binding.node_id,
+                                        binding.listen_port,
+                                        opts_clone.as_ref(),
+                                        Some(guard_clone.as_ref()),
+                                        None,
+                                    )
+                                    .await
+                                    .map_err(anyhow::Error::from)
+                                });
+                            }
+                            let mut direct_by_id: HashMap<String, FunnelRunReport> = HashMap::new();
+                            while let Some(joined) = d_set.join_next().await {
+                                if let Ok(Ok(report)) = joined {
+                                    let direct_l0_ok = report.snapshot.ok
+                                        && report
+                                            .snapshot
+                                            .latency_ms
+                                            .is_some_and(|v| v.is_finite() && v > 0.0);
+                                    if direct_l0_ok {
+                                        if chunk_relay_confirmed_alive
+                                            && report.snapshot.latency_ms.is_some_and(|ms| {
+                                                ms.is_finite()
+                                                    && ms > 0.0
+                                                    && ms <= CLI_AUTO_DIRECT_ENTRY_MAX_LATENCY_MS
+                                            })
+                                        {
+                                            if let Some(node) =
+                                                batch_nodes_by_id.get(report.node_id.as_str())
+                                            {
+                                                let norm = node
+                                                    .server
+                                                    .trim()
+                                                    .trim_start_matches('[')
+                                                    .trim_end_matches(']')
+                                                    .trim_end_matches('.')
+                                                    .to_ascii_lowercase();
+                                                if !norm.is_empty()
+                                                    && !wrapped_ok_hosts.contains(&norm)
+                                                    && confirmed_wrapped_fail_hosts.contains(&norm)
+                                                {
+                                                    auto_direct_hosts.insert(node.server.clone());
+                                                }
+                                            }
+                                        }
+                                        direct_by_id.insert(report.node_id.clone(), report);
+                                    }
+                                }
+                            }
+                            let _ = direct_core.shutdown().await;
+                            for report in &mut batch_reports {
+                                if let Some(direct_rep) = direct_by_id.remove(&report.node_id) {
+                                    *report = direct_rep;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 for report in &batch_reports {
@@ -310,10 +511,17 @@ pub(super) async fn handle_probe(paths: &AppPaths, as_json: bool, action: ProbeC
                 reports.extend(batch_reports);
             }
 
+            let auto_direct_marked_rows = if !auto_direct_hosts.is_empty() {
+                let host_list: Vec<String> = auto_direct_hosts.into_iter().collect();
+                db.mark_nodes_entry_direct_by_server(&host_list).unwrap_or(0)
+            } else {
+                0
+            };
+
             let _ = std::fs::remove_dir(&probe_temp_dir);
             let _ = db.prune_old_probe_results(20);
             drop(db);
-            let live_reload_signaled = if persisted_records > 0 {
+            let live_reload_signaled = if persisted_records > 0 || auto_direct_marked_rows > 0 {
                 signal_config_reload_for_data_dir(&paths.root_data_dir)
             } else {
                 false
@@ -366,6 +574,7 @@ pub(super) async fn handle_probe(paths: &AppPaths, as_json: bool, action: ProbeC
                 "probe_count": selected_probes.len(),
                 "probes": &probe_ids,
                 "persisted_records": persisted_records,
+                "auto_direct_marked_rows": auto_direct_marked_rows,
                 "snapshots": &snapshots,
                 "reports": &display_reports,
                 "live_reload_signaled": live_reload_signaled,

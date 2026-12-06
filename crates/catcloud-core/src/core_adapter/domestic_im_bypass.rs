@@ -46,6 +46,8 @@ pub const DOMESTIC_IM_BYPASS_REFRESH_INTERVAL_SECS: i64 = 6 * 3600;
 pub const DOMESTIC_IM_BYPASS_DOMAINS: &[&str] = &[
     "msfwifi.3g.qq.com",
     "configsvr.msf.3g.qq.com",
+    "downv6.hwy.tcdnos.com",
+    "oth.eve.mdt.qq.com",
     "short.weixin.qq.com",
     "long.weixin.qq.com",
     "szshort.weixin.qq.com",

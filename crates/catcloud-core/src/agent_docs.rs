@@ -322,7 +322,7 @@ const ZH_DOC_02_PREACCEL: &str = r###"> 【语言锁定】请全程使用简体�
 ### 2. 云厂商控制台防火墙 / 安全组（最常见踩坑点！）
 - 登录云厂商控制台 → 找到实例的**防火墙 / 安全组** → 添加入站放行规则：**协议 TCP，端口 `443`，来源 `0.0.0.0/0`**（未放行 TCP 443 时服务端跑起来客户端也连不上）。
 - 如需在同一台服务器上并行部署 **Hysteria2（UDP 443）** 与 `AnyTLS（TCP 443）` 双协议共存（互不冲突、共享同一份纯 IP 自签证书），请同步放行入站 **协议 UDP，端口 `443`，来源 `0.0.0.0/0`**。
-- `mmrelay/v1` 的 `protocol` 支持 `anytls` / `hysteria2`（别名 `hy2`）/ `trojan` / `vless`；选择 `hysteria2` 时同样须遵守纯 IP `:443` + 空 `sni` + `skip_cert_verify: true`，客户端编译会自动附带保守带宽提示（`up: 100 Mbps` / `down: 200 Mbps`）防止校园网拥塞抖动。
+- `mmrelay/v1` 的 `protocol` 支持 `anytls` / `hysteria2`（别名 `hy2`）/ `trojan` / `vless`；选择 `hysteria2` 时同样须遵守纯 IP `:443` + 空 `sni` + `skip_cert_verify: true`，客户端编译默认省略 `up`/`down` 启用拥塞感知 BBR，避免固定速率 Brutal 在家用宽带大上传时触发单 IP UDP 443 限速黑洞。
 
 ### 3. 三条硬红线（绝不能违背）
 1. **SNI 必须严格留空（`sni: ""` / VLESS `servername: ""`）**：国内云机房网关会直接阻断 TCP 443 上未备案的第三方域名 SNI！必须使用**纯 IP 自签 ECDSA 证书 + 空 SNI + `skip_cert_verify: true`**（只跳过到自己中转机的证书校验，不影响访问海外 HTTPS 网站的端到端加密）。
@@ -875,7 +875,7 @@ const EN_DOC_02_PREACCEL: &str = r###"> [LANGUAGE LOCK] Reply strictly in Englis
 
 ## 3. Route B — Self-Hosting a Domestic Pure-IP :443 Relay
 1. **Pick a nearby domestic lightweight cloud server** with `>= 30 Mbps` peak bandwidth and sufficient monthly traffic (optionally 2 instances with `priority: 10` and `20` for active-standby failover).
-2. **Open TCP `443` inbound** in the cloud provider's Firewall / Security Group; to co-host **AnyTLS (TCP 443) + Hysteria2 (UDP 443)** on the same relay (sharing the same pure-IP self-signed cert with zero port conflict), also allow **UDP `443`** inbound. `mmrelay/v1` `protocol` supports `anytls`, `hysteria2` (alias `hy2`), `trojan`, and `vless` (pure-IP `:443`, empty `sni`, `skip_cert_verify: true`; CatCloud compiles `hysteria2` with conservative `up: "100 Mbps"` / `down: "200 Mbps"` limits to prevent campus Brutal congestion jitter).
+2. **Open TCP `443` inbound** in the cloud provider's Firewall / Security Group; to co-host **AnyTLS (TCP 443) + Hysteria2 (UDP 443)** on the same relay (sharing the same pure-IP self-signed cert with zero port conflict), also allow **UDP `443`** inbound. `mmrelay/v1` `protocol` supports `anytls`, `hysteria2` (alias `hy2`), `trojan`, and `vless` (pure-IP `:443`, empty `sni`, `skip_cert_verify: true`; CatCloud omits `up`/`down` on `hysteria2` by default so Mihomo uses congestion-aware BBR rather than fixed-rate Brutal).
 3. **Hard Compliance & Stability Rules**:
    - Keep `sni` (and VLESS `servername`) **strictly empty (`""`)** with a self-signed IP-SAN ECDSA certificate and `skip_cert_verify: true`; unfiled third-party SNIs on domestic `:443` are blocked by cloud gateways.
    - Keep health probes domestic (`https://connectivitycheck.platform.hicloud.com/generate_204` or `https://connect.rom.miui.com/generate_204`); overseas `gstatic` URLs are rejected.

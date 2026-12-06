@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "catcloud-cli"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "catcloud-core",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "catcloud-core"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "catcloud-desktop"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "catcloud-service"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "catcloud-windivert",
  "chrono",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "catcloud-windivert"
-version = "0.2.14"
+version = "0.2.15"
 dependencies = [
  "serde",
  "tokio",

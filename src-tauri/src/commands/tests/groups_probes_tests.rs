@@ -1703,11 +1703,13 @@ fn v027_auto_direct_retry_eligibility_and_persistence_gates() {
     domestic_443.is_443_native = true;
     assert!(!is_node_eligible_for_auto_direct_retry(&domestic_443, true));
 
-    // Persistence gates: requires relay confirmed alive + direct L0 ok + latency <= 80ms.
+    // Persistence gates: requires relay confirmed alive + direct L0 ok + end-to-end latency <= 2500ms.
     assert!(should_persist_auto_direct_entry(true, true, Some(18.5)));
-    assert!(should_persist_auto_direct_entry(true, true, Some(80.0)));
+    assert!(should_persist_auto_direct_entry(true, true, Some(355.0)));
+    assert!(should_persist_auto_direct_entry(true, true, Some(906.0)));
+    assert!(should_persist_auto_direct_entry(true, true, Some(2500.0)));
     assert!(!should_persist_auto_direct_entry(false, true, Some(18.5)));
-    assert!(!should_persist_auto_direct_entry(true, true, Some(81.0)));
+    assert!(!should_persist_auto_direct_entry(true, true, Some(2501.0)));
     assert!(!should_persist_auto_direct_entry(true, false, Some(18.5)));
     assert!(!should_persist_auto_direct_entry(true, true, None));
 }

@@ -2747,7 +2747,7 @@ export function HomePage() {
                       {/* Bottom Half: Current Active Exit Node inside Group + Quick Switch Popover */}
                       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)]/70 px-3.5 py-2 text-xs">
                         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-[var(--muted)]">
-                          <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[var(--text-secondary)]">
+                          <span className="inline-flex w-full min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[var(--text-secondary)]">
                             <span className="shrink-0 whitespace-nowrap text-[var(--muted)]">
                               当前出口：
                             </span>

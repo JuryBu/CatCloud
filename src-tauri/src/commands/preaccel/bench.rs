@@ -16,6 +16,7 @@ use catcloud_core::models::is_ipv6_only_node;
 use catcloud_core::models::pick_smart_default_node_id;
 use catcloud_core::preaccel::campus::CampusPortalState;
 use catcloud_core::preaccel::campus::probe_campus_portal_with_fallback;
+use catcloud_core::preaccel::generator::RELAY_HIGH_LATENCY_DEGRADED_MS;
 use catcloud_core::probe::DEFAULT_READY_TIMEOUT;
 use catcloud_core::probe::IsolatedProbeCore;
 use catcloud_core::probe::RelayDualSpeedPorts;
@@ -24,6 +25,7 @@ use catcloud_core::probe::build_isolated_http_client;
 use catcloud_core::probe::run_download_probe_with_config;
 use catcloud_core::probe::run_latency_probe;
 use catcloud_core::probe::run_upload_probe_with_config;
+use catcloud_core::storage::{RELAY_FAILED_SPEED_SENTINEL_MBPS, is_relay_failed_speed_sentinel};
 use chrono::Utc;
 use serde::Deserialize;
 use serde::Serialize;
@@ -726,18 +728,14 @@ pub async fn test_preaccel_relays(
 
     let mut results = Vec::with_capacity(total_count);
     let mut ok_count = 0usize;
-    let mut metrics_updates: Vec<(String, f64, Option<f64>, Option<f64>)> = Vec::new();
+    let mut ok_updates: Vec<(String, f64)> = Vec::new();
+    let mut failed_relay_ids: Vec<String> = Vec::new();
     for (_idx, relay, probe_res) in ordered_outcomes {
         match probe_res {
             Ok(ms) if ms.is_finite() && ms > 0.0 => {
                 ok_count += 1;
                 let rounded = ((ms * 10.0).round() / 10.0).max(0.1);
-                metrics_updates.push((
-                    relay.id.clone(),
-                    rounded,
-                    relay.last_up_mbps.or(relay.last_mbps),
-                    relay.last_down_mbps,
-                ));
+                ok_updates.push((relay.id.clone(), rounded));
                 results.push(serde_json::json!({
                     "relay_id": relay.id,
                     "ok": true,
@@ -746,6 +744,7 @@ pub async fn test_preaccel_relays(
                 }));
             }
             Ok(_) => {
+                failed_relay_ids.push(relay.id.clone());
                 results.push(serde_json::json!({
                     "relay_id": relay.id,
                     "ok": false,
@@ -754,6 +753,7 @@ pub async fn test_preaccel_relays(
                 }));
             }
             Err(err) => {
+                failed_relay_ids.push(relay.id.clone());
                 results.push(serde_json::json!({
                     "relay_id": relay.id,
                     "ok": false,
@@ -763,16 +763,14 @@ pub async fn test_preaccel_relays(
             }
         }
     }
-    let updated_any_rtt = !metrics_updates.is_empty();
-    if updated_any_rtt {
+    let any_probe_persisted = !ok_updates.is_empty() || !failed_relay_ids.is_empty();
+    if any_probe_persisted {
         if let Ok(db) = state.storage.lock() {
-            for (relay_id, rounded, last_up_mbps, last_down_mbps) in metrics_updates {
-                let _ = db.update_preaccel_speed_metrics(
-                    &relay_id,
-                    Some(rounded),
-                    last_up_mbps,
-                    last_down_mbps,
-                );
+            for (relay_id, rounded) in ok_updates {
+                let _ = db.update_preaccel_probe_rtt_recovered(&relay_id, rounded);
+            }
+            for relay_id in failed_relay_ids {
+                let _ = db.mark_preaccel_relay_probe_failed(&relay_id, None);
             }
         }
         emit_relays_updated(&app);
@@ -782,7 +780,7 @@ pub async fn test_preaccel_relays(
         "国内提速",
         &format!("国内中转真实 RTT 测速完成：可用 {ok_count}/{total_count}"),
     );
-    if updated_any_rtt {
+    if any_probe_persisted {
         let _ = maybe_auto_failover_degraded_preaccel_relay(&app, &state, "延迟测速").await;
     }
     Ok(serde_json::Value::Array(results))
@@ -1373,6 +1371,18 @@ async fn run_preaccel_comparison_side(
 }
 
 
+/// Return `true` when an A/B comparison benchmark proves the domestic relay itself failed
+/// (either the direct control path to the overseas node succeeded while the relayed path failed,
+/// or the direct RTT handshake to the domestic relay itself failed alongside the relayed path).
+pub(in crate::commands) fn should_mark_comparison_relay_failed(
+    accelerated_ok: bool,
+    direct_ok: bool,
+    relay_real_rtt_ms: Option<f64>,
+) -> bool {
+    !accelerated_ok && (direct_ok || relay_real_rtt_ms.is_none())
+}
+
+
 #[tauri::command]
 pub async fn benchmark_preaccel_comparison(
     app: AppHandle,
@@ -1480,8 +1490,8 @@ pub async fn benchmark_preaccel_comparison(
     let _ = probe_core.shutdown().await;
 
     // Never pollute domestic relay `last_probe_ms` with two-hop overseas latency; only update
-    // from direct `measure_relay_real_rtt_ms` (SQLite COALESCE retains existing valid direct RTT).
-    // Only record `last_speed_ref_node` when this run actually produced a fresh positive speed.
+    // from direct `measure_relay_real_rtt_ms`. When the accelerated path proves the relay failed,
+    // purge stale positive cached metrics immediately instead of preserving old healthy speeds.
     let recorded_relay_ms = relay_real_rtt_ms
         .filter(|&v| v.is_finite() && v > 0.0)
         .map(|ms| ((ms * 10.0).round() / 10.0).max(0.1));
@@ -1492,26 +1502,26 @@ pub async fn benchmark_preaccel_comparison(
         .down_mbps
         .filter(|&v| v.is_finite() && v > 0.0);
     let has_fresh_speed = fresh_up_mbps.is_some() || fresh_down_mbps.is_some();
-    let recorded_up_mbps = fresh_up_mbps
-        .or(relay.last_up_mbps)
-        .or(relay.last_mbps);
-    let recorded_down_mbps = fresh_down_mbps.or(relay.last_down_mbps);
-    let speed_ref_update = if has_fresh_speed {
-        Some(Some(target_node.name.as_str()))
-    } else {
-        None
-    };
-    let updated_cmp_metrics =
-        recorded_relay_ms.is_some() || recorded_up_mbps.is_some() || recorded_down_mbps.is_some();
+    let relay_proven_failed =
+        should_mark_comparison_relay_failed(accelerated.ok, direct.ok, recorded_relay_ms);
+    let updated_cmp_metrics = relay_proven_failed || has_fresh_speed || recorded_relay_ms.is_some();
     if updated_cmp_metrics {
         if let Ok(db) = state.storage.lock() {
-            let _ = db.update_preaccel_speed_metrics_with_ref(
-                &relay.id,
-                recorded_relay_ms,
-                recorded_up_mbps,
-                recorded_down_mbps,
-                speed_ref_update,
-            );
+            if relay_proven_failed {
+                let failed_probe_ms =
+                    recorded_relay_ms.filter(|&ms| ms >= RELAY_HIGH_LATENCY_DEGRADED_MS);
+                let _ = db.mark_preaccel_relay_probe_failed(&relay.id, failed_probe_ms);
+            } else if has_fresh_speed {
+                let _ = db.replace_preaccel_e2e_speed_metrics(
+                    &relay.id,
+                    recorded_relay_ms,
+                    fresh_up_mbps,
+                    fresh_down_mbps,
+                    Some(Some(target_node.name.as_str())),
+                );
+            } else if let Some(rtt_ms) = recorded_relay_ms {
+                let _ = db.update_preaccel_probe_rtt_recovered(&relay.id, rtt_ms);
+            }
         }
         emit_relays_updated(&app);
     }
@@ -2048,35 +2058,79 @@ pub async fn test_preaccel_relay_speeds(
             .as_ref()
             .and_then(|s| s.down_mbps)
             .filter(|v| v.is_finite() && *v > 0.0);
-        let ok = direct_side.ok || chain_side.as_ref().is_some_and(|s| s.ok);
+        let has_chain_probe = chain_side.is_some();
+        let chain_ok = chain_side.as_ref().is_some_and(|s| s.ok);
+        let ok = direct_side.ok || chain_ok;
         if ok {
             ok_count += 1;
         }
 
-        if recorded_direct_ms.is_some()
-            || recorded_direct_up.is_some()
-            || recorded_direct_down.is_some()
-            || recorded_up.is_some()
-            || recorded_down.is_some()
-        {
-            let speed_ref_update = if recorded_up.is_some() || recorded_down.is_some() {
-                Some(reference_node_name.as_deref())
-            } else {
-                None
-            };
-            if let Ok(db) = state.storage.lock() {
-                let _ = db.update_preaccel_dual_speed_metrics(
+        if let Ok(db) = state.storage.lock() {
+            if !ok {
+                let failed_probe_ms =
+                    recorded_direct_ms.filter(|&ms| ms >= RELAY_HIGH_LATENCY_DEGRADED_MS);
+                let _ = db.mark_preaccel_relay_probe_failed(&relay.id, failed_probe_ms);
+                any_metrics_updated = true;
+            } else if has_chain_probe && !chain_ok {
+                // Domestic single-hop mirror succeeded, yet two-hop egress via overseas reference
+                // node completely failed: record fresh direct speeds while marking e2e degraded so
+                // stale positive e2e speeds can never keep a broken-egress relay pinned first.
+                let _ = db.replace_preaccel_dual_speed_metrics(
                     &relay.id,
+                    recorded_direct_ms.is_some(),
                     recorded_direct_ms,
+                    true,
                     recorded_direct_up,
                     recorded_direct_down,
+                    true,
+                    Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+                    Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+                    Some(None),
+                );
+                any_metrics_updated = true;
+            } else if has_chain_probe {
+                let _ = db.replace_preaccel_dual_speed_metrics(
+                    &relay.id,
+                    recorded_direct_ms.is_some(),
+                    recorded_direct_ms,
+                    true,
+                    recorded_direct_up,
+                    recorded_direct_down,
+                    true,
                     recorded_up,
                     recorded_down,
-                    speed_ref_update,
+                    Some(reference_node_name.as_deref()),
+                );
+                any_metrics_updated = true;
+            } else {
+                let clear_stale_sentinel = is_relay_failed_speed_sentinel(relay.last_up_mbps)
+                    || is_relay_failed_speed_sentinel(relay.last_down_mbps)
+                    || is_relay_failed_speed_sentinel(relay.last_mbps);
+                let _ = db.replace_preaccel_dual_speed_metrics(
+                    &relay.id,
+                    recorded_direct_ms.is_some(),
+                    recorded_direct_ms,
+                    true,
+                    recorded_direct_up,
+                    recorded_direct_down,
+                    clear_stale_sentinel,
+                    None,
+                    None,
+                    if clear_stale_sentinel {
+                        Some(None)
+                    } else {
+                        None
+                    },
                 );
                 any_metrics_updated = true;
             }
         }
+
+        let dto_direct_ms = if ok {
+            display_direct_ms
+        } else {
+            recorded_direct_ms.filter(|&ms| ms >= RELAY_HIGH_LATENCY_DEGRADED_MS)
+        };
 
         let combined_error = if ok {
             None
@@ -2090,7 +2144,7 @@ pub async fn test_preaccel_relay_speeds(
             relay_id: relay.id.clone(),
             relay_name: relay.name.clone(),
             ok,
-            latency_ms: display_direct_ms,
+            latency_ms: dto_direct_ms,
             chain_latency_ms,
             up_mbps: recorded_up,
             down_mbps: recorded_down,
@@ -2178,5 +2232,24 @@ pub async fn check_campus_portal(
         "direct_rules": transition.active_direct_rules,
         "checked_at": Utc::now().to_rfc3339()
     }))
+}
+
+#[cfg(test)]
+mod bench_failure_tests {
+    use super::*;
+
+    #[test]
+    fn comparison_failure_classification_avoids_false_blame_when_overseas_node_is_down() {
+        // Direct control path worked while accelerated path failed -> relay is proven faulty.
+        assert!(should_mark_comparison_relay_failed(false, true, Some(19.0)));
+        // Direct relay RTT itself failed alongside accelerated path -> relay is proven faulty.
+        assert!(should_mark_comparison_relay_failed(false, false, None));
+        // Both accelerated and direct failed while domestic relay RTT stayed healthy -> likely
+        // overseas reference node outage, do NOT falsely condemn the relay.
+        assert!(!should_mark_comparison_relay_failed(false, false, Some(19.5)));
+        // Accelerated path succeeded -> never failed.
+        assert!(!should_mark_comparison_relay_failed(true, false, Some(19.5)));
+        assert!(!should_mark_comparison_relay_failed(true, true, None));
+    }
 }
 

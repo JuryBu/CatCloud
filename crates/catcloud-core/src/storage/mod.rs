@@ -15,6 +15,10 @@ mod subscriptions;
 #[cfg(test)]
 mod tests;
 
+pub use preaccel_rules::{
+    RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS, RELAY_FAILED_SPEED_SENTINEL_MBPS,
+    is_relay_failed_speed_sentinel,
+};
 pub use probes::is_confirmed_google_dirty_record;
 
 /// Current SQLite schema version tracked via `PRAGMA user_version`.

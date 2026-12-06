@@ -1,7 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
+use catcloud_core::CatError;
 use catcloud_core::config;
+use catcloud_core::core_adapter::{ActiveConnection, MihomoAdapter};
 use catcloud_core::models::AppConfig;
 use catcloud_core::models::GlobalPreAccelScope;
 use catcloud_core::models::PreAccelDispatchStrategy;
@@ -9,6 +12,7 @@ use catcloud_core::models::PreAccelRelay;
 use catcloud_core::platform::default_platform;
 use catcloud_core::preaccel::classify_443_hosts_is_cn;
 use catcloud_core::preaccel::generator::{
+    PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP,
     describe_relay_degradation_reason, is_relay_degraded_in_pool, pick_best_healthy_relay_id,
 };
 use catcloud_core::preaccel::global_tunnel::GlobalPreAccelStatus;
@@ -30,6 +34,7 @@ use crate::commands::state::AtomicFlagResetGuard;
 use crate::commands::state::EVENT_CONFIG_UPDATED;
 use crate::commands::state::NO_ENABLED_RELAY_ERROR;
 use crate::commands::state::UiAppConfigDto;
+use crate::commands::state::percent_encode_path_segment;
 use crate::commands::system_proxy::collect_excluded_pids_for_global_preaccel;
 use crate::commands::system_proxy::load_enabled_preaccel_relays;
 use crate::commands::system_proxy::log_global_preaccel_verify_status;
@@ -1099,6 +1104,436 @@ pub async fn relaunch_as_admin_for_global_preaccel(
 }
 
 
+/// Live delay threshold (ms) matching `preaccel_guard::PREACCEL_GUARD_HIGH_LATENCY_MS`
+/// used when inspecting Mihomo controller proxy `history` during manual/failover switches.
+pub(crate) const PREACCEL_LIVE_FAULTY_DELAY_THRESHOLD_MS: u64 = 120;
+
+/// Return `true` for control/meta proxy group entries that must NEVER be used as a zombie-connection
+/// match filter (preventing accidental teardown of `DIRECT` connections or healthy relay traffic).
+pub(crate) fn is_preaccel_control_proxy_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("DIRECT")
+        || trimmed.eq_ignore_ascii_case("REJECT")
+        || trimmed.eq_ignore_ascii_case("PASS")
+        || trimmed == PREACCEL_SELECT_GROUP
+        || trimmed == PREACCEL_FALLBACK_GROUP
+        || trimmed == PREACCEL_LB_GROUP
+}
+
+fn allocate_numbered_relay_name(base: &str, used: &mut HashSet<String>) -> String {
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base} #{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+/// Mirror `catcloud_core::preaccel::generator::allocate_unique_relay_name` so persisted
+/// `PreAccelRelay` IDs map 1-to-1 to their exact compiled Mihomo proxy names.
+pub(crate) fn build_compiled_preaccel_relay_id_to_name(
+    enabled_relays_sorted: &[PreAccelRelay],
+) -> HashMap<String, String> {
+    let mut used: HashSet<String> = [
+        "DIRECT",
+        "REJECT",
+        "PASS",
+        PREACCEL_SELECT_GROUP,
+        PREACCEL_FALLBACK_GROUP,
+        PREACCEL_LB_GROUP,
+    ]
+    .into_iter()
+    .map(ToString::to_string)
+    .collect();
+
+    let mut out: HashMap<String, String> = HashMap::with_capacity(enabled_relays_sorted.len());
+    for (idx, relay) in enabled_relays_sorted.iter().enumerate() {
+        let base = if !relay.name.trim().is_empty() {
+            relay.name.trim().to_string()
+        } else if !relay.id.trim().is_empty() {
+            relay.id.trim().to_string()
+        } else {
+            format!("preaccel-relay-{}", idx + 1)
+        };
+        let allocated = if used.insert(base.clone()) {
+            base
+        } else if !relay.id.trim().is_empty() {
+            let with_id = format!("{base} ({})", relay.id.trim());
+            if used.insert(with_id.clone()) {
+                with_id
+            } else {
+                allocate_numbered_relay_name(&base, &mut used)
+            }
+        } else {
+            allocate_numbered_relay_name(&base, &mut used)
+        };
+        out.insert(relay.id.clone(), allocated);
+    }
+    out
+}
+
+/// Deterministically select active Mihomo connection IDs whose `chains` still traverse one of
+/// `faulty_relay_names` while strictly protecting `DIRECT`, control groups, unrelated nodes,
+/// and connections already running on `keep_relay_name`.
+///
+/// Includes both application connections and `Inner` dialer-proxy tunnel connections carrying
+/// multiplexed HTTP/2 / AnyTLS sessions over the faulty domestic relay.
+pub(crate) fn select_zombie_connection_ids_for_faulty_relays(
+    connections: &[ActiveConnection],
+    faulty_relay_names: &[String],
+    keep_relay_name: Option<&str>,
+) -> Vec<String> {
+    let keep = keep_relay_name
+        .map(str::trim)
+        .filter(|s| !is_preaccel_control_proxy_name(s));
+    let faulty_set: HashSet<&str> = faulty_relay_names
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|name| !is_preaccel_control_proxy_name(name) && Some(*name) != keep)
+        .collect();
+    if faulty_set.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    let mut ids: Vec<String> = Vec::new();
+    for conn in connections {
+        let id = conn.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if let Some(keep_name) = keep
+            && conn.chains.iter().any(|c| c.trim() == keep_name)
+        {
+            continue;
+        }
+        if conn
+            .chains
+            .iter()
+            .any(|c| faulty_set.contains(c.trim()))
+            && seen_ids.insert(id)
+        {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// Core adapter-level zombie connection drainer shared by runtime guard and control commands.
+/// Returns `(effective_faulty_relay_names, closed_connection_count)`.
+pub(crate) async fn drain_zombie_connections_with_adapter(
+    adapter: &MihomoAdapter,
+    faulty_relay_names: &[String],
+    keep_relay_name: Option<&str>,
+) -> (Vec<String>, usize) {
+    let keep = keep_relay_name
+        .map(str::trim)
+        .filter(|s| !is_preaccel_control_proxy_name(s));
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let effective_faulty: Vec<String> = faulty_relay_names
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !is_preaccel_control_proxy_name(s) && Some(*s) != keep)
+        .filter(|s| seen_names.insert((*s).to_string()))
+        .map(ToString::to_string)
+        .collect();
+    if effective_faulty.is_empty() {
+        return (Vec::new(), 0);
+    }
+
+    let snapshot = match tokio::time::timeout(Duration::from_secs(3), adapter.list_connections())
+        .await
+    {
+        Ok(Ok(snap)) => snap,
+        Ok(Err(err)) => {
+            tracing::debug!("failed to list Mihomo connections for preaccel zombie drain: {err}");
+            return (effective_faulty, 0);
+        }
+        Err(_) => {
+            tracing::debug!("timed out listing Mihomo connections for preaccel zombie drain");
+            return (effective_faulty, 0);
+        }
+    };
+
+    let target_ids = select_zombie_connection_ids_for_faulty_relays(
+        &snapshot.connections,
+        &effective_faulty,
+        keep,
+    );
+    if target_ids.is_empty() {
+        return (effective_faulty, 0);
+    }
+
+    let mut closed = 0usize;
+    for chunk in target_ids.chunks(8) {
+        let mut join_set = tokio::task::JoinSet::new();
+        for id in chunk {
+            let adapter_owned = adapter.clone();
+            let conn_id = id.clone();
+            join_set.spawn(async move {
+                let res = adapter_owned
+                    .close_connection_with_timeout(&conn_id, Duration::from_millis(2500))
+                    .await;
+                (conn_id, res)
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((_, Ok(()))) => closed += 1,
+                Ok((_, Err(CatError::NotFound(_)))) => {}
+                Ok((conn_id, Err(err))) => {
+                    tracing::debug!(
+                        "failed to close zombie preaccel connection `{conn_id}`: {err}"
+                    );
+                }
+                Err(join_err) => {
+                    tracing::debug!("zombie preaccel connection close task failed: {join_err}");
+                }
+            }
+        }
+    }
+
+    (effective_faulty, closed)
+}
+
+/// Precisely drain lingering Mihomo connections pinned to departed faulty/degraded domestic
+/// pre-acceleration relays and record a `[国内提速]` event when any zombie connections were closed.
+pub(crate) async fn drain_zombie_connections_for_faulty_relays(
+    state: &AppState,
+    faulty_relay_names: &[String],
+    keep_relay_name: Option<&str>,
+    context_label: &str,
+) -> usize {
+    if !state.adapter.has_live_controller().await {
+        return 0;
+    }
+    let (effective_faulty, closed) =
+        drain_zombie_connections_with_adapter(&state.adapter, faulty_relay_names, keep_relay_name)
+            .await;
+    if closed > 0 {
+        state.log_app_event(
+            "warning",
+            "国内提速",
+            &format!(
+                "{context_label}（旧故障中转：{}），已断开旧故障中转残留连接 {closed} 条",
+                effective_faulty.join("、")
+            ),
+        );
+    }
+    closed
+}
+
+/// Inspect a Mihomo `/proxies/{name}` JSON payload and return `true` when its latest recorded
+/// health-check history entry indicates timeout (`delay == 0`) or severe high latency (`>= 120ms`).
+pub(crate) fn is_controller_proxy_history_faulty(proxy_json: &serde_json::Value) -> bool {
+    let Some(last_delay) = proxy_json
+        .get("history")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.last())
+        .and_then(|entry| entry.get("delay"))
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return false;
+    };
+    last_delay == 0 || last_delay >= PREACCEL_LIVE_FAULTY_DELAY_THRESHOLD_MS
+}
+
+/// Collect compiled proxy names of departed domestic relays that are confirmed faulty/degraded
+/// (either via persisted pool metrics or live Mihomo controller history). Healthy departed relays
+/// are intentionally excluded so smooth recovery switches never sever healthy sessions.
+pub(crate) fn collect_degraded_departed_relays(
+    enabled_relays_sorted: &[PreAccelRelay],
+    prev_active_id: Option<&str>,
+    prev_live_proxy_name: Option<&str>,
+    next_active_id: Option<&str>,
+    live_faulty_proxy_names: &HashSet<String>,
+) -> Vec<String> {
+    let id_to_name = build_compiled_preaccel_relay_id_to_name(enabled_relays_sorted);
+    let name_to_relay: HashMap<&str, &PreAccelRelay> = enabled_relays_sorted
+        .iter()
+        .filter_map(|r| id_to_name.get(&r.id).map(|name| (name.as_str(), r)))
+        .collect();
+
+    let next_id_clean = next_active_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let next_proxy_name = next_id_clean.and_then(|id| id_to_name.get(id).map(String::as_str));
+
+    let mut candidates: Vec<String> = Vec::new();
+    let mut seen_candidates: HashSet<String> = HashSet::new();
+
+    if let Some(prev_id) = prev_active_id.map(str::trim).filter(|s| !s.is_empty())
+        && Some(prev_id) != next_id_clean
+        && let Some(prev_name) = id_to_name.get(prev_id)
+        && !is_preaccel_control_proxy_name(prev_name)
+        && Some(prev_name.as_str()) != next_proxy_name
+        && seen_candidates.insert(prev_name.clone())
+    {
+        candidates.push(prev_name.clone());
+    }
+
+    if let Some(live_name) = prev_live_proxy_name
+        .map(str::trim)
+        .filter(|s| !is_preaccel_control_proxy_name(s))
+        && Some(live_name) != next_proxy_name
+        && seen_candidates.insert(live_name.to_string())
+    {
+        candidates.push(live_name.to_string());
+    }
+
+    candidates
+        .into_iter()
+        .filter(|cand| {
+            let degraded_in_db = name_to_relay
+                .get(cand.as_str())
+                .is_some_and(|r| is_relay_degraded_in_pool(r, enabled_relays_sorted));
+            degraded_in_db || live_faulty_proxy_names.contains(cand)
+        })
+        .collect()
+}
+
+async fn resolve_live_active_preaccel_relays(
+    state: &AppState,
+    enabled_relays_sorted: &[PreAccelRelay],
+    id_to_proxy_name: &HashMap<String, String>,
+) -> Vec<String> {
+    if !state.adapter.has_live_controller().await {
+        return Vec::new();
+    }
+    let Some(select_now) = state
+        .adapter
+        .get_group_selected_proxy(PREACCEL_SELECT_GROUP)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return Vec::new();
+    };
+    if select_now == PREACCEL_FALLBACK_GROUP {
+        let Some(fb_now) = state
+            .adapter
+            .get_group_selected_proxy(PREACCEL_FALLBACK_GROUP)
+            .await
+            .ok()
+            .flatten()
+        else {
+            return Vec::new();
+        };
+        if fb_now == PREACCEL_LB_GROUP {
+            let selection = select_physical_host_relays(enabled_relays_sorted);
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for r in &selection.primary_host_relays {
+                let name = id_to_proxy_name
+                    .get(&r.id)
+                    .cloned()
+                    .unwrap_or_else(|| r.name.trim().to_string());
+                if !is_preaccel_control_proxy_name(&name) && seen.insert(name.clone()) {
+                    out.push(name);
+                }
+            }
+            out
+        } else if !is_preaccel_control_proxy_name(&fb_now) {
+            vec![fb_now]
+        } else {
+            Vec::new()
+        }
+    } else if !is_preaccel_control_proxy_name(&select_now) {
+        vec![select_now]
+    } else {
+        Vec::new()
+    }
+}
+
+async fn resolve_live_actual_preaccel_relay(state: &AppState) -> Option<String> {
+    if !state.adapter.has_live_controller().await {
+        return None;
+    }
+    let select_now = state
+        .adapter
+        .get_group_selected_proxy(PREACCEL_SELECT_GROUP)
+        .await
+        .ok()
+        .flatten()?;
+    if select_now == PREACCEL_FALLBACK_GROUP {
+        let fb_now = state
+            .adapter
+            .get_group_selected_proxy(PREACCEL_FALLBACK_GROUP)
+            .await
+            .ok()
+            .flatten()?;
+        if !is_preaccel_control_proxy_name(&fb_now) {
+            Some(fb_now)
+        } else {
+            None
+        }
+    } else if !is_preaccel_control_proxy_name(&select_now) {
+        Some(select_now)
+    } else {
+        None
+    }
+}
+
+async fn query_live_faulty_relay_names_from_history(
+    state: &AppState,
+    candidate_proxy_names: &[String],
+) -> HashSet<String> {
+    let mut faulty: HashSet<String> = HashSet::new();
+    let unique_candidates: Vec<String> = {
+        let mut seen = HashSet::new();
+        candidate_proxy_names
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !is_preaccel_control_proxy_name(s))
+            .filter(|s| seen.insert((*s).to_string()))
+            .map(ToString::to_string)
+            .collect()
+    };
+    if unique_candidates.is_empty() || !state.adapter.has_live_controller().await {
+        return faulty;
+    }
+    let rt = state.adapter.runtime_status().await;
+    if !rt.running || rt.controller_port == 0 {
+        return faulty;
+    }
+    let secret = state.adapter.controller_secret().await;
+    let ctrl_host = match rt.controller_host.trim() {
+        "" | "0.0.0.0" | "*" => "127.0.0.1".to_string(),
+        "::" | "[::]" => "[::1]".to_string(),
+        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+        h => h.to_string(),
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_millis(800))
+        .build()
+    else {
+        return faulty;
+    };
+
+    for proxy_name in unique_candidates {
+        let encoded = percent_encode_path_segment(&proxy_name);
+        let url = format!("http://{ctrl_host}:{}/proxies/{encoded}", rt.controller_port);
+        let mut req = client.get(&url);
+        if !secret.trim().is_empty() {
+            req = req.bearer_auth(secret.trim());
+        }
+        if let Ok(resp) = req.send().await
+            && resp.status().is_success()
+            && let Ok(body) = resp.json::<serde_json::Value>().await
+            && is_controller_proxy_history_faulty(&body)
+        {
+            faulty.insert(proxy_name);
+        }
+    }
+    faulty
+}
+
 /// Apply a manual domestic pre-acceleration relay selection without bypassing the automatic
 /// failover pool:
 /// - Selecting `""` / `"auto"` / `"load_balance"` clears `active_relay_id` and restores multi-cloud
@@ -1149,6 +1584,18 @@ async fn select_preaccel_relay_locked(
         || trimmed_id.eq_ignore_ascii_case("auto")
         || trimmed_id.eq_ignore_ascii_case("load_balance");
 
+    let mut enabled_relays: Vec<PreAccelRelay> = state
+        .storage
+        .lock()
+        .ok()
+        .and_then(|db| db.list_preaccel_relays(true).ok())
+        .unwrap_or_default();
+    enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    let id_to_proxy_name = build_compiled_preaccel_relay_id_to_name(&enabled_relays);
+    let prev_live_relays =
+        resolve_live_active_preaccel_relays(state, &enabled_relays, &id_to_proxy_name).await;
+    let prev_live_relay = prev_live_relays.first().cloned();
+
     if restore_auto_mode {
         let target_strategy = if trimmed_id.eq_ignore_ascii_case("load_balance") {
             PreAccelDispatchStrategy::LoadBalance
@@ -1156,6 +1603,45 @@ async fn select_preaccel_relay_locked(
             PreAccelDispatchStrategy::Auto
         };
         let prev_cfg = state.snapshot_config();
+        let mut history_probe_candidates: Vec<String> = Vec::new();
+        if let Some(prev_id) = prev_cfg
+            .preaccel
+            .active_relay_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(prev_name) = id_to_proxy_name.get(prev_id)
+        {
+            history_probe_candidates.push(prev_name.clone());
+        }
+        for live_name in &prev_live_relays {
+            if !history_probe_candidates.contains(live_name) {
+                history_probe_candidates.push(live_name.clone());
+            }
+        }
+        let live_faulty_names =
+            query_live_faulty_relay_names_from_history(state, &history_probe_candidates).await;
+        let mut faulty_departed = collect_degraded_departed_relays(
+            &enabled_relays,
+            prev_cfg.preaccel.active_relay_id.as_deref(),
+            prev_live_relay.as_deref(),
+            None,
+            &live_faulty_names,
+        );
+        for extra_live in prev_live_relays.iter().skip(1) {
+            for name in collect_degraded_departed_relays(
+                &enabled_relays,
+                None,
+                Some(extra_live.as_str()),
+                None,
+                &live_faulty_names,
+            ) {
+                if !faulty_departed.contains(&name) {
+                    faulty_departed.push(name);
+                }
+            }
+        }
+
         let mut cfg = (*prev_cfg).clone();
         apply_preaccel_relay_selection_to_config(&mut cfg, None, Some(target_strategy));
         config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
@@ -1187,6 +1673,18 @@ async fn select_preaccel_relay_locked(
                     catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME,
                 )
                 .await;
+            // Smooth recovery from a healthy relay to auto-fallback MUST NOT tear down healthy
+            // connections; only drain zombies if we departed a confirmed faulty/degraded relay.
+            if !faulty_departed.is_empty() {
+                let post_live_relay = resolve_live_actual_preaccel_relay(state).await;
+                drain_zombie_connections_for_faulty_relays(
+                    state,
+                    &faulty_departed,
+                    post_live_relay.as_deref(),
+                    "恢复国内提速自动多云调度并切离故障中转",
+                )
+                .await;
+            }
         }
         sync_running_global_preaccel_if_active(state, &cfg).await;
         state.log_app_event(
@@ -1210,6 +1708,49 @@ async fn select_preaccel_relay_locked(
             .ok_or_else(|| format!("未找到指定国内中转（{trimmed_id}）"))?
     };
     let prev_cfg = state.snapshot_config();
+    let new_proxy_name = id_to_proxy_name
+        .get(&relay.id)
+        .cloned()
+        .unwrap_or_else(|| relay.name.trim().to_string());
+    let mut history_probe_candidates: Vec<String> = Vec::new();
+    if let Some(prev_id) = prev_cfg
+        .preaccel
+        .active_relay_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != relay.id)
+        && let Some(prev_name) = id_to_proxy_name.get(prev_id)
+    {
+        history_probe_candidates.push(prev_name.clone());
+    }
+    for live_name in &prev_live_relays {
+        if live_name != &new_proxy_name && !history_probe_candidates.contains(live_name) {
+            history_probe_candidates.push(live_name.clone());
+        }
+    }
+    let live_faulty_names =
+        query_live_faulty_relay_names_from_history(state, &history_probe_candidates).await;
+    let mut faulty_departed = collect_degraded_departed_relays(
+        &enabled_relays,
+        prev_cfg.preaccel.active_relay_id.as_deref(),
+        prev_live_relay.as_deref(),
+        Some(&relay.id),
+        &live_faulty_names,
+    );
+    for extra_live in prev_live_relays.iter().skip(1) {
+        for name in collect_degraded_departed_relays(
+            &enabled_relays,
+            None,
+            Some(extra_live.as_str()),
+            Some(&relay.id),
+            &live_faulty_names,
+        ) {
+            if !faulty_departed.contains(&name) {
+                faulty_departed.push(name);
+            }
+        }
+    }
+
     let mut cfg = (*prev_cfg).clone();
     let switched_from_lb = apply_preaccel_relay_selection_to_config(&mut cfg, Some(&relay), None);
     config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
@@ -1245,6 +1786,15 @@ async fn select_preaccel_relay_locked(
                 catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME,
             )
             .await;
+        if !faulty_departed.is_empty() {
+            drain_zombie_connections_for_faulty_relays(
+                state,
+                &faulty_departed,
+                Some(&new_proxy_name),
+                &format!("切换国内提速优先中转至「{}」", relay.name),
+            )
+            .await;
+        }
     }
     sync_running_global_preaccel_if_active(state, &cfg).await;
     let mode_note = if switched_from_lb {
@@ -1367,23 +1917,36 @@ pub(in crate::commands) async fn maybe_auto_failover_degraded_preaccel_relay(
 
     let current_primary = current_primary?;
 
+    let id_to_proxy_name = build_compiled_preaccel_relay_id_to_name(&enabled_relays);
+
     if !is_relay_degraded_in_pool(current_primary, &enabled_relays) {
         // In auto multi-cloud LB mode, if another primary host representative is degraded,
         // silently hot-reload so `build_preaccel_proxy_groups` demotes the degraded member
         // out of the inner LB group without overriding the user's multi-cloud auto mode.
         if in_two_layer_lb {
-            let degraded_lb_members: Vec<String> = host_selection
-                .primary_host_relays
-                .iter()
-                .filter(|r| is_relay_degraded_in_pool(r, &enabled_relays))
-                .map(|r| {
+            let mut degraded_lb_members: Vec<String> = Vec::new();
+            let mut degraded_lb_proxy_names: Vec<String> = Vec::new();
+            for r in &host_selection.primary_host_relays {
+                if is_relay_degraded_in_pool(r, &enabled_relays) {
                     let reason = describe_relay_degradation_reason(r, &enabled_relays)
                         .unwrap_or_else(|| "性能劣化".to_string());
-                    format!("「{}」({reason})", r.name)
-                })
-                .collect();
+                    degraded_lb_members.push(format!("「{}」({reason})", r.name));
+                    let compiled_name = id_to_proxy_name
+                        .get(&r.id)
+                        .cloned()
+                        .unwrap_or_else(|| r.name.trim().to_string());
+                    degraded_lb_proxy_names.push(compiled_name);
+                }
+            }
             if !degraded_lb_members.is_empty() {
                 let _ = trigger_reload_if_running(app, state, false).await;
+                drain_zombie_connections_for_faulty_relays(
+                    state,
+                    &degraded_lb_proxy_names,
+                    None,
+                    &format!("{trigger_source}将劣化中转移出多云均衡主池"),
+                )
+                .await;
                 sync_running_global_preaccel_if_active(state, &prev_cfg).await;
                 state.log_app_event(
                     "warning",
@@ -1406,6 +1969,15 @@ pub(in crate::commands) async fn maybe_auto_failover_degraded_preaccel_relay(
         return None;
     }
     let best_relay = enabled_relays.iter().find(|r| r.id == best_id)?;
+
+    let old_proxy_name = id_to_proxy_name
+        .get(&current_primary.id)
+        .cloned()
+        .unwrap_or_else(|| current_primary.name.trim().to_string());
+    let new_proxy_name = id_to_proxy_name
+        .get(&best_relay.id)
+        .cloned()
+        .unwrap_or_else(|| best_relay.name.trim().to_string());
 
     let degradation_reason = describe_relay_degradation_reason(current_primary, &enabled_relays)
         .unwrap_or_else(|| "吞吐或延迟劣化".to_string());
@@ -1459,6 +2031,29 @@ pub(in crate::commands) async fn maybe_auto_failover_degraded_preaccel_relay(
                 catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME,
             )
             .await;
+        let mut faulty_to_drain: Vec<String> = vec![old_proxy_name];
+        if in_two_layer_lb {
+            for r in &host_selection.primary_host_relays {
+                if is_relay_degraded_in_pool(r, &enabled_relays) {
+                    let compiled_name = id_to_proxy_name
+                        .get(&r.id)
+                        .cloned()
+                        .unwrap_or_else(|| r.name.trim().to_string());
+                    if compiled_name != new_proxy_name
+                        && !faulty_to_drain.contains(&compiled_name)
+                    {
+                        faulty_to_drain.push(compiled_name);
+                    }
+                }
+            }
+        }
+        drain_zombie_connections_for_faulty_relays(
+            state,
+            &faulty_to_drain,
+            Some(&new_proxy_name),
+            &format!("{trigger_source}自动熔断切备至「{}」", best_relay.name),
+        )
+        .await;
     }
 
     sync_running_global_preaccel_if_active(state, &cfg).await;
@@ -1581,5 +2176,320 @@ pub async fn import_mmrelay_input(
     emit_config_updated(&app, &latest_cfg);
     emit_relays_updated(&app);
     Ok(persisted)
+}
+
+#[cfg(test)]
+mod zombie_drain_tests {
+    use super::*;
+    use catcloud_core::core_adapter::mihomo::generate_controller_secret;
+    use catcloud_core::process_guard::JobGuard;
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn mk_conn(id: &str, conn_type: &str, chains: &[&str]) -> ActiveConnection {
+        ActiveConnection {
+            id: id.to_string(),
+            conn_type: conn_type.to_string(),
+            chains: chains.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn mk_relay(id: &str, name: &str, server: &str, priority: i32) -> PreAccelRelay {
+        PreAccelRelay {
+            id: id.to_string(),
+            name: name.to_string(),
+            provider: "aliyun".to_string(),
+            region: "CN-HZ".to_string(),
+            server: server.to_string(),
+            port: 443,
+            protocol: "anytls".to_string(),
+            password: "relay-password".to_string(),
+            priority,
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn zombie_connection_selector_matches_only_faulty_relays_and_never_kills_direct_or_new_relay() {
+        let conns = vec![
+            mk_conn(
+                "c-app-hz",
+                "TUN",
+                &[
+                    "Ali-HZ-AnyTLS",
+                    PREACCEL_FALLBACK_GROUP,
+                    PREACCEL_SELECT_GROUP,
+                    "JP-01",
+                    "AI-Group",
+                ],
+            ),
+            mk_conn(
+                "c-inner-hz",
+                "Inner",
+                &[
+                    "Ali-HZ-AnyTLS",
+                    PREACCEL_FALLBACK_GROUP,
+                    PREACCEL_SELECT_GROUP,
+                ],
+            ),
+            mk_conn(
+                "c-new-sh",
+                "TUN",
+                &[
+                    "Ali-SH-AnyTLS",
+                    PREACCEL_FALLBACK_GROUP,
+                    PREACCEL_SELECT_GROUP,
+                    "JP-01",
+                    "AI-Group",
+                ],
+            ),
+            mk_conn("c-direct", "TUN", &["DIRECT"]),
+            mk_conn("c-overseas-native", "TUN", &["US-443-Native", "AI-Group"]),
+        ];
+
+        // Even if control entries (`DIRECT` / fallback group) are accidentally passed alongside the
+        // faulty relay name, ONLY connections traversing `Ali-HZ-AnyTLS` may be selected.
+        let selected = select_zombie_connection_ids_for_faulty_relays(
+            &conns,
+            &[
+                "Ali-HZ-AnyTLS".to_string(),
+                "DIRECT".to_string(),
+                PREACCEL_FALLBACK_GROUP.to_string(),
+                PREACCEL_SELECT_GROUP.to_string(),
+            ],
+            Some("Ali-SH-AnyTLS"),
+        );
+        assert_eq!(selected, vec!["c-app-hz", "c-inner-hz"]);
+
+        // Passing only control entries or the keep relay must select zero connections.
+        let empty = select_zombie_connection_ids_for_faulty_relays(
+            &conns,
+            &[
+                "DIRECT".to_string(),
+                PREACCEL_FALLBACK_GROUP.to_string(),
+                "Ali-SH-AnyTLS".to_string(),
+            ],
+            Some("Ali-SH-AnyTLS"),
+        );
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn departed_relay_collector_skips_healthy_switch_and_catches_db_or_live_degraded_relays() {
+        let mut hz = mk_relay("r-hz", "Ali-HZ-AnyTLS", "203.0.113.10", 10);
+        hz.last_probe_ms = Some(19.0);
+        hz.last_up_mbps = Some(35.0);
+        hz.last_down_mbps = Some(60.0);
+
+        let mut sh = mk_relay("r-sh", "Ali-SH-AnyTLS", "198.51.100.20", 20);
+        sh.last_probe_ms = Some(22.0);
+        sh.last_up_mbps = Some(32.0);
+        sh.last_down_mbps = Some(55.0);
+
+        let healthy_pool = vec![hz.clone(), sh.clone()];
+        let no_live_faults = HashSet::new();
+
+        // Smooth healthy switch or recovery back to auto-fallback -> must NOT drain connections.
+        assert!(
+            collect_degraded_departed_relays(
+                &healthy_pool,
+                Some("r-sh"),
+                Some("Ali-SH-AnyTLS"),
+                None,
+                &no_live_faults,
+            )
+            .is_empty()
+        );
+        assert!(
+            collect_degraded_departed_relays(
+                &healthy_pool,
+                Some("r-hz"),
+                Some("Ali-HZ-AnyTLS"),
+                Some("r-sh"),
+                &no_live_faults,
+            )
+            .is_empty()
+        );
+
+        // DB-degraded relay (throughput collapsed / failed sentinel) departed -> MUST be drained.
+        let mut hz_bad = hz.clone();
+        hz_bad.last_up_mbps = Some(catcloud_core::storage::RELAY_FAILED_SPEED_SENTINEL_MBPS);
+        hz_bad.last_down_mbps = Some(catcloud_core::storage::RELAY_FAILED_SPEED_SENTINEL_MBPS);
+        let degraded_pool = vec![hz_bad, sh.clone()];
+        assert_eq!(
+            collect_degraded_departed_relays(
+                &degraded_pool,
+                Some("r-hz"),
+                Some("Ali-HZ-AnyTLS"),
+                Some("r-sh"),
+                &no_live_faults,
+            ),
+            vec!["Ali-HZ-AnyTLS".to_string()]
+        );
+
+        // Live controller history shows timeout (0ms) or severe high latency (1030ms) even before DB update.
+        assert!(is_controller_proxy_history_faulty(&serde_json::json!({
+            "history": [{ "delay": 20 }, { "delay": 0 }]
+        })));
+        assert!(is_controller_proxy_history_faulty(&serde_json::json!({
+            "history": [{ "delay": 1030 }]
+        })));
+        assert!(!is_controller_proxy_history_faulty(&serde_json::json!({
+            "history": [{ "delay": 22 }]
+        })));
+        assert!(!is_controller_proxy_history_faulty(&serde_json::json!({
+            "history": []
+        })));
+
+        let live_faults: HashSet<String> = ["Ali-HZ-AnyTLS".to_string()].into_iter().collect();
+        assert_eq!(
+            collect_degraded_departed_relays(
+                &healthy_pool,
+                Some("r-hz"),
+                Some("Ali-HZ-AnyTLS"),
+                Some("r-sh"),
+                &live_faults,
+            ),
+            vec!["Ali-HZ-AnyTLS".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_zombie_connections_with_adapter_deletes_only_old_faulty_relay_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let secret = generate_controller_secret();
+        let expected_auth = format!("Bearer {secret}");
+        let deleted_paths: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let deleted_clone = Arc::clone(&deleted_paths);
+
+        let connections_body = serde_json::json!({
+            "downloadTotal": 1024,
+            "uploadTotal": 2048,
+            "memory": 4096,
+            "connections": [
+                {
+                    "id": "c-ls-hz-1",
+                    "upload": 748000000,
+                    "download": 1024,
+                    "start": "",
+                    "chains": ["Ali-HZ-AnyTLS", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP, "JP-01", "AI"],
+                    "rule": "DOMAIN-SUFFIX",
+                    "rulePayload": "googleapis.com",
+                    "metadata": {"network":"tcp","type":"TUN","sourceIP":"198.18.0.1","sourcePort":"51000","destinationIP":"198.51.100.1","destinationPort":"443","host":"daily-cloudcode-pa.googleapis.com","process":"language_server.exe","processPath":""}
+                },
+                {
+                    "id": "c-inner-hz-2",
+                    "upload": 512000,
+                    "download": 4096,
+                    "start": "",
+                    "chains": ["Ali-HZ-AnyTLS", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP],
+                    "rule": "",
+                    "rulePayload": "",
+                    "metadata": {"network":"tcp","type":"Inner","sourceIP":"127.0.0.1","sourcePort":"51001","destinationIP":"203.0.113.9","destinationPort":"20443","host":"jp01.example.invalid","process":"","processPath":""}
+                },
+                {
+                    "id": "c-new-sh-3",
+                    "upload": 2048,
+                    "download": 8192,
+                    "start": "",
+                    "chains": ["Ali-SH-AnyTLS", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP, "JP-01", "AI"],
+                    "rule": "DOMAIN-SUFFIX",
+                    "rulePayload": "googleapis.com",
+                    "metadata": {"network":"tcp","type":"TUN","sourceIP":"198.18.0.1","sourcePort":"51002","destinationIP":"198.51.100.1","destinationPort":"443","host":"daily-cloudcode-pa.googleapis.com","process":"language_server.exe","processPath":""}
+                },
+                {
+                    "id": "c-direct-4",
+                    "upload": 100,
+                    "download": 200,
+                    "start": "",
+                    "chains": ["DIRECT"],
+                    "rule": "GEOIP",
+                    "rulePayload": "CN",
+                    "metadata": {"network":"tcp","type":"TUN","sourceIP":"198.18.0.1","sourcePort":"51003","destinationIP":"119.29.29.29","destinationPort":"443","host":"qq.com","process":"QQ.exe","processPath":""}
+                }
+            ]
+        })
+        .to_string();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let auth_check = expected_auth.clone();
+                let deleted_ref = Arc::clone(&deleted_clone);
+                let body_json = connections_body.clone();
+                tokio::spawn(async move {
+                    let mut raw_bytes = Vec::with_capacity(1024);
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw_bytes.extend_from_slice(&chunk[..n]);
+                        if raw_bytes.windows(4).any(|w| w == b"\r\n\r\n") || raw_bytes.len() >= 8192
+                        {
+                            break;
+                        }
+                    }
+                    let raw = String::from_utf8_lossy(&raw_bytes);
+                    let first_line = raw.lines().next().unwrap_or_default().to_string();
+                    if !raw.contains(&auth_check) {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let (status_line, body) = if first_line.starts_with("GET /connections") {
+                        ("HTTP/1.1 200 OK", body_json.as_str())
+                    } else if first_line.starts_with("DELETE /connections/") {
+                        let req_path = first_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_string();
+                        deleted_ref.lock().unwrap().push(req_path);
+                        ("HTTP/1.1 204 No Content", "")
+                    } else {
+                        ("HTTP/1.1 404 Not Found", "")
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let job_guard = Arc::new(JobGuard::new().unwrap());
+        let adapter =
+            MihomoAdapter::with_controller_endpoint(job_guard, "127.0.0.1", port, secret).unwrap();
+
+        let (effective, closed) = drain_zombie_connections_with_adapter(
+            &adapter,
+            &["Ali-HZ-AnyTLS".to_string(), "DIRECT".to_string()],
+            Some("Ali-SH-AnyTLS"),
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(effective, vec!["Ali-HZ-AnyTLS".to_string()]);
+        assert_eq!(closed, 2);
+        let mut paths = deleted_paths.lock().unwrap().clone();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                "/connections/c-inner-hz-2".to_string(),
+                "/connections/c-ls-hz-1".to_string(),
+            ]
+        );
+    }
 }
 

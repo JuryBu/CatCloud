@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.2.15] - 2026-12-06
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.2.15-windows-x64-setup.exe`（安装版）或 `CatCloud-0.2.15-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.2.15-windows-arm64-setup.exe` 或 `CatCloud-0.2.15-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.2.15-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.2.15-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 切中转精准清僵尸长连接、Hysteria2 改用拥塞感知 BBR、中转顺位对齐与失败清伪绿、沙箱测速穿透虚拟网卡与国内优化入口自动直连根修
+- **切离故障国内中转精准排空僵尸长连接**：
+  - 新增国内中转僵尸连接精准排空机制，在看门狗自动熔断切备、全池失效降级直连、Mihomo 内部自动 `fallback` 切换、控制面手动切备及多云均衡移出劣化成员后，精准断开死粘在旧故障中转上的应用长连接与底层多路复用 `Inner` 隧道；
+  - 严格豁免 `DIRECT`、控制组与新健康中转，且在健康切换与平滑回切时绝不断开现有连接，彻底解决旧故障中转上的重传长连接持续堵死家用宽带上行队列的问题。
+- **国内提速 Hysteria2 取消固定速率 Brutal 改用拥塞感知 BBR、严格顺位对齐与失败清伪绿**：
+  - Hysteria2 国内中转编译默认省略硬编码的 `up: "100 Mbps"` / `down: "200 Mbps"` 带宽上限，改为启用 Mihomo 原生拥塞感知 BBR，避免多并发连续大上传场景下固定速率 Brutal 发包灌爆宽带队列或触发单 IP UDP 443 限速黑洞；
+  - `🔄 预加速自动双活`、二层负载均衡备线与隔离探针池统一严格按 `priority ASC` 优先排序（同优先级按实测质量择优），将劣化或测速失效中转统一下沉兜底，不再因历史旧测速记录抢占高优先级健康中转；
+  - 中转延迟测活、对比测速、双向带宽测速及 CLI `preaccel test --speed` 在失败时清理过期伪绿健康记录并写入显式失败状态（托盘菜单、桌面卡片与 CLI 统一过滤假 `0 Mbps` 展示），中转恢复健康测活后自动解除失败标记；CLI 测速检出主中转失败时同步自动切至最佳健康备线。
+- **沙箱测速穿透虚拟网卡直连物理出口与国内优化入口自动直连自愈根修**：
+  - 全部隔离测速/提速测速沙箱配置统一开启 `tcp-concurrent: true`（多解析 IP 并发择优绕过单节点抽风），并在 Windows 运行期自动探测并绑定默认物理出口网卡 `interface-name`（异构网卡启动异常时自动回退无绑定重试），确保沙箱直连测速彻底穿透本机及第三方虚拟网卡；
+  - 校正挂中转失败自动直连复测的端到端延迟门槛（由 `80ms` 修正为符合端到端 HTTPS 204 实况的 `2500ms`），并增加跨时间窗挂中转二次确认与同主机成功豁免双护栏防止单次抖动误判普通海外节点；同步在 CLI `catcloud probe run` 补齐挂中转失败自动直连对比复测与国内直连入口自动持久化；
+- **QQ 虚拟网卡 L3 物理绕过补盲与总览页排布精修**：
+  - QQ / 微信虚拟网卡 L3 动态绕过域名池补齐 QQ 辅助下载与上报通道域名（`downv6.hwy.tcdnos.com`、`oth.eve.mdt.qq.com`）；
+  - 修复总览页展示完整当前出口节点名后地区徽章偶发孤单换行的问题。
+
 ## [0.2.14] - 2026-12-06
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

@@ -68,10 +68,20 @@ fn valid_positive_metric(val: Option<f64>) -> Option<f64> {
     val.filter(|&v| v.is_finite() && v > 0.0)
 }
 
+/// Accept non-negative finite throughput values so explicit `Some(0.0)` written by a failed
+/// speed benchmark is recognized as zero-throughput collapse (degraded), while untested `None`
+/// (or NaN / negative invalid values) stays ignored and is NEVER falsely flagged degraded.
+#[inline]
+fn valid_measured_throughput(val: Option<f64>) -> Option<f64> {
+    val.filter(|&v| v.is_finite() && v >= 0.0)
+}
+
 /// Determine whether a domestic pre-acceleration relay exhibits severe throughput degradation.
 ///
 /// Design safeguards against false positives:
-/// - Untested relays (all throughput metrics `None` or non-positive) are NEVER marked degraded.
+/// - Untested relays (all throughput metrics `None` or invalid negative/NaN) are NEVER marked degraded.
+/// - Explicit `Some(0.0)` throughput (written when a speed test explicitly fails / collapses to zero)
+///   IS recognized as degraded so dead relays are immediately demoted without altering DB schemas.
 /// - Actual two-hop end-to-end bandwidth (`last_up_mbps` / legacy `last_mbps`, `last_down_mbps`)
 ///   takes strict precedence over single-hop theoretical throughput (`last_direct_up_mbps`,
 ///   `last_direct_down_mbps`). When end-to-end speeds are healthy (e.g. `31/57 Mbps`), cross-border
@@ -79,17 +89,17 @@ fn valid_positive_metric(val: Option<f64>) -> Option<f64> {
 /// - End-to-end `last_up_mbps < 3.0` or `last_down_mbps < 3.0` => degraded.
 /// - Without end-to-end records, `last_direct_up_mbps < 3.0` or `last_direct_down_mbps < 2.0` => degraded.
 pub fn is_relay_throughput_degraded(relay: &PreAccelRelay) -> bool {
-    let e2e_up = valid_positive_metric(relay.last_up_mbps)
-        .or_else(|| valid_positive_metric(relay.last_mbps));
-    let e2e_down = valid_positive_metric(relay.last_down_mbps);
+    let e2e_up = valid_measured_throughput(relay.last_up_mbps)
+        .or_else(|| valid_measured_throughput(relay.last_mbps));
+    let e2e_down = valid_measured_throughput(relay.last_down_mbps);
 
     if e2e_up.is_some() || e2e_down.is_some() {
         return e2e_up.is_some_and(|v| v < RELAY_E2E_MIN_MBPS)
             || e2e_down.is_some_and(|v| v < RELAY_E2E_MIN_MBPS);
     }
 
-    let direct_up = valid_positive_metric(relay.last_direct_up_mbps);
-    let direct_down = valid_positive_metric(relay.last_direct_down_mbps);
+    let direct_up = valid_measured_throughput(relay.last_direct_up_mbps);
+    let direct_down = valid_measured_throughput(relay.last_direct_down_mbps);
     direct_up.is_some_and(|v| v < RELAY_DIRECT_MIN_UP_MBPS)
         || direct_down.is_some_and(|v| v < RELAY_DIRECT_MIN_DOWN_MBPS)
 }
@@ -123,31 +133,51 @@ pub fn describe_relay_degradation_reason(
     relays: &[PreAccelRelay],
 ) -> Option<String> {
     let mut reasons: Vec<String> = Vec::new();
-    let e2e_up = valid_positive_metric(relay.last_up_mbps)
-        .or_else(|| valid_positive_metric(relay.last_mbps));
-    let e2e_down = valid_positive_metric(relay.last_down_mbps);
+    let e2e_up = valid_measured_throughput(relay.last_up_mbps)
+        .or_else(|| valid_measured_throughput(relay.last_mbps));
+    let e2e_down = valid_measured_throughput(relay.last_down_mbps);
 
     if e2e_up.is_some() || e2e_down.is_some() {
         if let Some(u) = e2e_up.filter(|&v| v < RELAY_E2E_MIN_MBPS) {
-            reasons.push(format!("端到端上行 {u:.2} Mbps (< {RELAY_E2E_MIN_MBPS:.1} Mbps)"));
+            if u == 0.0 {
+                reasons.push("端到端上行实测失败 (0.00 Mbps)".to_string());
+            } else {
+                reasons.push(format!(
+                    "端到端上行 {u:.2} Mbps (< {RELAY_E2E_MIN_MBPS:.1} Mbps)"
+                ));
+            }
         }
         if let Some(d) = e2e_down.filter(|&v| v < RELAY_E2E_MIN_MBPS) {
-            reasons.push(format!("端到端下行 {d:.2} Mbps (< {RELAY_E2E_MIN_MBPS:.1} Mbps)"));
+            if d == 0.0 {
+                reasons.push("端到端下行实测失败 (0.00 Mbps)".to_string());
+            } else {
+                reasons.push(format!(
+                    "端到端下行 {d:.2} Mbps (< {RELAY_E2E_MIN_MBPS:.1} Mbps)"
+                ));
+            }
         }
     } else {
-        if let Some(u) = valid_positive_metric(relay.last_direct_up_mbps)
+        if let Some(u) = valid_measured_throughput(relay.last_direct_up_mbps)
             .filter(|&v| v < RELAY_DIRECT_MIN_UP_MBPS)
         {
-            reasons.push(format!(
-                "单跳直连上行 {u:.2} Mbps (< {RELAY_DIRECT_MIN_UP_MBPS:.1} Mbps)"
-            ));
+            if u == 0.0 {
+                reasons.push("单跳直连上行实测失败 (0.00 Mbps)".to_string());
+            } else {
+                reasons.push(format!(
+                    "单跳直连上行 {u:.2} Mbps (< {RELAY_DIRECT_MIN_UP_MBPS:.1} Mbps)"
+                ));
+            }
         }
-        if let Some(d) = valid_positive_metric(relay.last_direct_down_mbps)
+        if let Some(d) = valid_measured_throughput(relay.last_direct_down_mbps)
             .filter(|&v| v < RELAY_DIRECT_MIN_DOWN_MBPS)
         {
-            reasons.push(format!(
-                "单跳直连下行 {d:.2} Mbps (< {RELAY_DIRECT_MIN_DOWN_MBPS:.1} Mbps)"
-            ));
+            if d == 0.0 {
+                reasons.push("单跳直连下行实测失败 (0.00 Mbps)".to_string());
+            } else {
+                reasons.push(format!(
+                    "单跳直连下行 {d:.2} Mbps (< {RELAY_DIRECT_MIN_DOWN_MBPS:.1} Mbps)"
+                ));
+            }
         }
     }
 
@@ -166,7 +196,15 @@ pub fn describe_relay_degradation_reason(
     }
 }
 
+/// Rank healthy relays strictly by user-configured `priority ASC` first so stale historical speed
+/// metrics on lower-priority relays never hijack higher-priority healthy relays. Equal priorities
+/// tie-break by measured throughput/latency quality, then `id ASC`.
 fn cmp_healthy_relays(a: &PreAccelRelay, b: &PreAccelRelay) -> std::cmp::Ordering {
+    match a.priority.cmp(&b.priority) {
+        std::cmp::Ordering::Equal => {}
+        ord => return ord,
+    }
+
     fn classify(r: &PreAccelRelay) -> (u8, f64, f64) {
         let e2e_up = valid_positive_metric(r.last_up_mbps)
             .or_else(|| valid_positive_metric(r.last_mbps));
@@ -211,7 +249,6 @@ fn cmp_healthy_relays(a: &PreAccelRelay, b: &PreAccelRelay) -> std::cmp::Orderin
         .cmp(&tier_b)
         .then_with(|| score_b.total_cmp(&score_a))
         .then_with(|| rtt_a.total_cmp(&rtt_b))
-        .then_with(|| a.priority.cmp(&b.priority))
         .then_with(|| a.id.cmp(&b.id))
 }
 
@@ -219,9 +256,9 @@ fn cmp_healthy_relays(a: &PreAccelRelay, b: &PreAccelRelay) -> std::cmp::Orderin
 ///
 /// - If `current_active_id` refers to an enabled relay that is NOT degraded in the pool,
 ///   preserves stickiness and returns that ID to prevent needless flapping.
-/// - Otherwise ranks all enabled non-degraded relays by measured throughput/latency quality
-///   (tie-broken by `priority ASC, id ASC`) and returns the best candidate, or `None` if no
-///   healthy enabled relay exists.
+/// - Otherwise ranks all enabled non-degraded relays strictly by `priority ASC` first
+///   (tie-breaking equal priorities by measured throughput/latency quality, then `id ASC`)
+///   and returns the best candidate, or `None` if no healthy enabled relay exists.
 pub fn pick_best_healthy_relay_id(
     relays: &[PreAccelRelay],
     current_active_id: Option<&str>,
@@ -489,14 +526,34 @@ pub fn build_preaccel_proxy_groups(
             }
 
             // Outer `fallback` group: [PREACCEL_LB_GROUP_NAME, secondary_protocol_relays..., "DIRECT"].
+            // When `auto_failover` is enabled, place healthy secondary protocols ahead of degraded
+            // ones (strictly respecting `priority ASC`) so degraded backups never jump ahead.
             push_unique_exact(
                 &mut fallback_members,
                 &mut fb_seen,
                 PREACCEL_LB_GROUP_NAME.to_string(),
             );
-            for relay in &selection.secondary_protocol_relays {
-                if let Some(name) = relay_id_to_name.get(&relay.id) {
-                    push_unique_exact(&mut fallback_members, &mut fb_seen, name.clone());
+            if cfg.auto_failover {
+                let mut healthy_sec: Vec<&PreAccelRelay> = Vec::new();
+                let mut degraded_sec: Vec<&PreAccelRelay> = Vec::new();
+                for relay in &selection.secondary_protocol_relays {
+                    if is_relay_degraded_in_pool(relay, enabled_relays) {
+                        degraded_sec.push(relay);
+                    } else {
+                        healthy_sec.push(relay);
+                    }
+                }
+                healthy_sec.sort_by(|a, b| cmp_healthy_relays(a, b));
+                for relay in healthy_sec.into_iter().chain(degraded_sec) {
+                    if let Some(name) = relay_id_to_name.get(&relay.id) {
+                        push_unique_exact(&mut fallback_members, &mut fb_seen, name.clone());
+                    }
+                }
+            } else {
+                for relay in &selection.secondary_protocol_relays {
+                    if let Some(name) = relay_id_to_name.get(&relay.id) {
+                        push_unique_exact(&mut fallback_members, &mut fb_seen, name.clone());
+                    }
                 }
             }
             push_unique_exact(&mut fallback_members, &mut fb_seen, "DIRECT".to_string());
@@ -517,7 +574,9 @@ pub fn build_preaccel_proxy_groups(
         ));
     } else {
         // Single physical host or Fallback mode (or pinned active relay in Auto mode):
-        // single-layer `fallback` with `active_relay_id` promoted to index 0 + `"DIRECT"` safety net.
+        // single-layer `fallback` strictly aligned with user-configured `priority ASC` among
+        // healthy relays (keeping a healthy pinned `active_relay_id` at index 0), demoting any
+        // degraded relays behind all healthy relays, and always ending with `"DIRECT"`.
         let mut ordered: Vec<String> = relay_names_ordered.to_vec();
         if let Some(ref chosen) = active_relay_name {
             if let Some(pos) = ordered.iter().position(|n| n == chosen) {
@@ -525,41 +584,41 @@ pub fn build_preaccel_proxy_groups(
                 ordered.insert(0, item);
             }
         }
-        // Only reorder when `auto_failover == true`, the pinned head relay is genuinely degraded,
-        // and at least one healthy enabled relay exists — preserving untested priority ordering.
         if cfg.auto_failover && !ordered.is_empty() {
-            let head_is_degraded = name_to_relay
-                .get(ordered[0].as_str())
-                .is_some_and(|r| is_relay_degraded_in_pool(r, enabled_relays));
-            let has_healthy_backup = ordered.iter().any(|name| {
-                name_to_relay
+            let mut healthy: Vec<String> = Vec::with_capacity(ordered.len());
+            let mut degraded: Vec<String> = Vec::new();
+            for name in ordered {
+                let is_deg = name_to_relay
                     .get(name.as_str())
-                    .is_some_and(|r| !is_relay_degraded_in_pool(r, enabled_relays))
-            });
-            if head_is_degraded && has_healthy_backup {
-                let best_healthy_name = pick_best_healthy_relay_id(enabled_relays, None)
-                    .and_then(|id| relay_id_to_name.get(&id).cloned());
-                let mut healthy: Vec<String> = Vec::with_capacity(ordered.len());
-                let mut degraded: Vec<String> = Vec::new();
-                for name in ordered {
-                    let is_deg = name_to_relay
-                        .get(name.as_str())
-                        .is_some_and(|r| is_relay_degraded_in_pool(r, enabled_relays));
-                    if is_deg {
-                        degraded.push(name);
-                    } else {
-                        healthy.push(name);
-                    }
+                    .is_some_and(|r| is_relay_degraded_in_pool(r, enabled_relays));
+                if is_deg {
+                    degraded.push(name);
+                } else {
+                    healthy.push(name);
                 }
-                if let Some(ref best) = best_healthy_name
-                    && let Some(pos) = healthy.iter().position(|n| n == best)
-                {
-                    let item = healthy.remove(pos);
-                    healthy.insert(0, item);
-                }
-                healthy.extend(degraded);
-                ordered = healthy;
             }
+            // Keep a healthy user-pinned `active_relay_name` at index 0; sort all remaining
+            // healthy relays strictly by `(priority ASC, id ASC)` so stale speed records on a
+            // lower-priority relay never hijack higher-priority healthy relays.
+            let sort_start = usize::from(
+                active_relay_name
+                    .as_deref()
+                    .is_some_and(|chosen| healthy.first().map(String::as_str) == Some(chosen)),
+            );
+            if healthy.len() > sort_start + 1 {
+                healthy[sort_start..].sort_by(|a, b| {
+                    let ra = name_to_relay.get(a.as_str());
+                    let rb = name_to_relay.get(b.as_str());
+                    match (ra, rb) {
+                        (Some(ra), Some(rb)) => cmp_healthy_relays(ra, rb),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => a.cmp(b),
+                    }
+                });
+            }
+            healthy.extend(degraded);
+            ordered = healthy;
         }
         let mut fallback_members: Vec<String> = Vec::with_capacity(ordered.len() + 1);
         let mut fb_seen: HashSet<String> = HashSet::new();
@@ -1103,14 +1162,12 @@ pub fn compile_relay_to_mihomo_yaml(relay: &PreAccelRelay, proxy_name: &str) -> 
                 Value::String("password".to_string()),
                 Value::String(relay.password.clone()),
             );
-            map.insert(
-                Value::String("up".to_string()),
-                Value::String("100 Mbps".to_string()),
-            );
-            map.insert(
-                Value::String("down".to_string()),
-                Value::String("200 Mbps".to_string()),
-            );
+            // 严禁硬编码固定速率 `up` / `down`（如 `"100 Mbps"` / `"200 Mbps"`）：
+            // 在 Mihomo / Hysteria2 中一旦显式指定 `up`/`down`，就会关闭拥塞感知的 BBR 而强启固定速率 Brutal。
+            // 家用/校园宽带真实上行通常仅 20-50 Mbps，大上下文持续上传遇丢包时 100 Mbps Brutal 会暴力喷包灌爆
+            // 光猫发送队列，并在 3 秒内触发运营商/云端单 IP UDP 443 限速黑洞。
+            // Intentionally omit `up` and `down` so Mihomo / Hysteria2 enables congestion-aware BBR
+            // by default, saturating real available bandwidth without fixed-rate Brutal UDP flooding.
             map.insert(
                 Value::String("skip-cert-verify".to_string()),
                 Value::Bool(relay.skip_cert_verify),
@@ -1527,5 +1584,197 @@ mod degradation_tests {
             .collect();
         assert_eq!(manual_fb[0], "Ali-HZ-AnyTLS");
         assert_eq!(*manual_fb.last().unwrap(), "DIRECT");
+    }
+
+    #[test]
+    fn hysteria2_relay_omits_up_down_to_enable_bbr_congestion_control() {
+        let hy2 = mk_relay("r-hy2", "Ali-SH-HY2", "198.51.100.20", "hysteria2", 30);
+        let hy2_alias = mk_relay("r-hy2-alias", "Ali-HZ-HY2", "203.0.113.10", "hy2", 40);
+
+        for (relay, name) in [(&hy2, "Ali-SH-HY2"), (&hy2_alias, "Ali-HZ-HY2")] {
+            let compiled = compile_relay_to_mihomo_yaml(relay, name).expect("compile hy2");
+            assert_eq!(
+                compiled.get("type").and_then(Value::as_str),
+                Some("hysteria2")
+            );
+            assert!(
+                compiled.get("up").is_none(),
+                "Hysteria2 must omit `up` so Mihomo uses congestion-aware BBR instead of Brutal"
+            );
+            assert!(
+                compiled.get("down").is_none(),
+                "Hysteria2 must omit `down` so Mihomo uses congestion-aware BBR instead of Brutal"
+            );
+            assert_eq!(
+                compiled.get("skip-cert-verify").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert!(compiled.get("sni").is_none());
+        }
+    }
+
+    #[test]
+    fn explicit_zero_throughput_marks_degraded_while_untested_none_stays_healthy() {
+        // 1. Untested relay (`None` across all throughput fields) must NEVER be marked degraded.
+        let untested = mk_relay("r-none", "Untested", "203.0.113.10", "anytls", 10);
+        assert!(!is_relay_throughput_degraded(&untested));
+        assert!(describe_relay_degradation_reason(&untested, &[untested.clone()]).is_none());
+
+        // 2. Explicit `Some(0.0)` written on speed-test failure marks relay degraded with reason.
+        let mut zero_e2e_up = untested.clone();
+        zero_e2e_up.last_up_mbps = Some(0.0);
+        assert!(is_relay_throughput_degraded(&zero_e2e_up));
+        let reason_up = describe_relay_degradation_reason(&zero_e2e_up, &[zero_e2e_up.clone()])
+            .expect("zero e2e up reason");
+        assert!(reason_up.contains("0.00 Mbps"));
+
+        let mut zero_e2e_down = untested.clone();
+        zero_e2e_down.last_down_mbps = Some(0.0);
+        assert!(is_relay_throughput_degraded(&zero_e2e_down));
+        assert!(
+            describe_relay_degradation_reason(&zero_e2e_down, &[zero_e2e_down.clone()]).is_some()
+        );
+
+        let mut zero_legacy = untested.clone();
+        zero_legacy.last_mbps = Some(0.0);
+        assert!(is_relay_throughput_degraded(&zero_legacy));
+
+        let mut zero_direct_up = untested.clone();
+        zero_direct_up.last_direct_up_mbps = Some(0.0);
+        assert!(is_relay_throughput_degraded(&zero_direct_up));
+        let reason_dir =
+            describe_relay_degradation_reason(&zero_direct_up, &[zero_direct_up.clone()])
+                .expect("zero direct up reason");
+        assert!(reason_dir.contains("0.00 Mbps"));
+
+        let mut zero_direct_down = untested.clone();
+        zero_direct_down.last_direct_down_mbps = Some(0.0);
+        assert!(is_relay_throughput_degraded(&zero_direct_down));
+
+        // 3. Healthy end-to-end throughput still overrides single-hop CF failure/zeroing.
+        let mut healthy_e2e_zero_direct = untested.clone();
+        healthy_e2e_zero_direct.last_up_mbps = Some(31.0);
+        healthy_e2e_zero_direct.last_down_mbps = Some(57.0);
+        healthy_e2e_zero_direct.last_direct_down_mbps = Some(0.0);
+        assert!(!is_relay_throughput_degraded(&healthy_e2e_zero_direct));
+
+        // 4. Invalid negative/NaN values are ignored (never falsely degraded), and `last_probe_ms = Some(0.0)`
+        //    must NOT act as a `< 60ms` healthy reference to falsely flag peers as high-latency.
+        let mut invalid_vals = untested.clone();
+        invalid_vals.last_up_mbps = Some(f64::NAN);
+        invalid_vals.last_down_mbps = Some(-5.0);
+        invalid_vals.last_probe_ms = Some(0.0);
+        assert!(!is_relay_throughput_degraded(&invalid_vals));
+
+        let mut peer_120ms = mk_relay("r-120", "Peer-120", "198.51.100.20", "anytls", 20);
+        peer_120ms.last_probe_ms = Some(120.0);
+        assert!(!is_relay_high_latency_degraded(
+            &peer_120ms,
+            &[invalid_vals, peer_120ms.clone()]
+        ));
+    }
+
+    #[test]
+    fn healthy_fallback_order_strictly_follows_priority_over_stale_speed_and_demotes_degraded() {
+        let mut hz_any = mk_relay("r-hz-any", "杭州 AnyTLS", "203.0.113.10", "anytls", 1);
+        hz_any.last_probe_ms = Some(19.0); // healthy, no historical speed test yet
+
+        let mut sh_any = mk_relay("r-sh-any", "上海 AnyTLS", "198.51.100.20", "anytls", 2);
+        sh_any.last_probe_ms = Some(25.0); // healthy, no historical speed test yet
+
+        let mut sh_hy2 = mk_relay("r-sh-hy2", "上海 Hy2", "198.51.100.20", "hysteria2", 3);
+        sh_hy2.last_probe_ms = Some(24.0);
+        sh_hy2.last_up_mbps = Some(45.0); // stale e2e speed on lower priority
+        sh_hy2.last_down_mbps = Some(60.0);
+
+        let mut hz_hy2 = mk_relay("r-hz-hy2", "杭州 Hy2", "203.0.113.10", "hysteria2", 4);
+        hz_hy2.last_probe_ms = Some(18.5);
+        hz_hy2.last_up_mbps = Some(35.0);
+        hz_hy2.last_down_mbps = Some(40.0);
+
+        let all_healthy = vec![hz_any.clone(), sh_any.clone(), sh_hy2.clone(), hz_hy2.clone()];
+
+        let mut cfg = PreAccelConfig::default();
+        cfg.enabled = true;
+        cfg.auto_failover = true;
+        cfg.active_relay_id = None;
+        cfg.dispatch_strategy = PreAccelDispatchStrategy::Fallback;
+
+        // 1. All relays healthy: fallback order 100% aligns with `priority` (1, 2, 3, 4),
+        //    and `pick_best_healthy_relay_id` picks priority 1 despite stale e2e speeds on priority 3/4.
+        assert_eq!(
+            pick_best_healthy_relay_id(&all_healthy, None).as_deref(),
+            Some("r-hz-any")
+        );
+        let plan_all_ok =
+            build_preaccel_compile_plan(&cfg, &all_healthy, &[]).expect("compile healthy plan");
+        let fb_all_ok: Vec<&str> = plan_all_ok.proxy_groups[1]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            fb_all_ok,
+            vec!["杭州 AnyTLS", "上海 AnyTLS", "上海 Hy2", "杭州 Hy2", "DIRECT"]
+        );
+
+        // 2. Priority 1 explicitly fails speed test (`Some(0.0)`):
+        //    priority 2 (`上海 AnyTLS`, untested speed) MUST take slot 0 ahead of priority 3 (`上海 Hy2`
+        //    with stale e2e speed), while failed priority 1 is demoted ahead of DIRECT.
+        let mut hz_any_dead = hz_any.clone();
+        hz_any_dead.last_up_mbps = Some(0.0);
+        let p1_dead_pool = vec![
+            hz_any_dead,
+            sh_any.clone(),
+            sh_hy2.clone(),
+            hz_hy2.clone(),
+        ];
+        assert_eq!(
+            pick_best_healthy_relay_id(&p1_dead_pool, Some("r-hz-any")).as_deref(),
+            Some("r-sh-any")
+        );
+        let plan_p1_dead =
+            build_preaccel_compile_plan(&cfg, &p1_dead_pool, &[]).expect("compile p1 dead plan");
+        let fb_p1_dead: Vec<&str> = plan_p1_dead.proxy_groups[1]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            fb_p1_dead,
+            vec!["上海 AnyTLS", "上海 Hy2", "杭州 Hy2", "杭州 AnyTLS", "DIRECT"]
+        );
+
+        // 3. Priority 1 is healthy, middle priority 2 explicitly fails (`Some(0.0)`):
+        //    priority 2 is still demoted behind all healthy relays (`[p1, p3, p4, p2, DIRECT]`).
+        let mut sh_any_dead = sh_any.clone();
+        sh_any_dead.last_down_mbps = Some(0.0);
+        let p2_dead_pool = vec![hz_any.clone(), sh_any_dead, sh_hy2.clone(), hz_hy2.clone()];
+        let plan_p2_dead =
+            build_preaccel_compile_plan(&cfg, &p2_dead_pool, &[]).expect("compile p2 dead plan");
+        let fb_p2_dead: Vec<&str> = plan_p2_dead.proxy_groups[1]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            fb_p2_dead,
+            vec!["杭州 AnyTLS", "上海 Hy2", "杭州 Hy2", "上海 AnyTLS", "DIRECT"]
+        );
+
+        // 4. Equal priority tie-breaker still prefers better measured quality.
+        let mut same_p_untested = mk_relay("r-eq-a", "Eq-A", "203.0.113.10", "anytls", 10);
+        same_p_untested.last_probe_ms = Some(22.0);
+        let mut same_p_fast = mk_relay("r-eq-b", "Eq-B", "198.51.100.20", "anytls", 10);
+        same_p_fast.last_probe_ms = Some(19.0);
+        same_p_fast.last_up_mbps = Some(40.0);
+        same_p_fast.last_down_mbps = Some(55.0);
+        assert_eq!(
+            pick_best_healthy_relay_id(&[same_p_untested, same_p_fast], None).as_deref(),
+            Some("r-eq-b")
+        );
     }
 }

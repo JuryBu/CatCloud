@@ -34,9 +34,16 @@ use crate::commands::tray_runtime::has_existing_enabled_active_relay;
 use crate::commands::tray_runtime::is_preaccel_pool_lb_effective;
 use crate::commands::tray_runtime::sync_tray_and_window_side_effects;
 
-/// Hard maximum direct latency (ms) to auto-classify a server host as a domestic/low-RTT direct
-/// entry (`entry_is_cn = 2`) when pre-accelerated L0 failed while the relay itself is verified alive.
-pub(in crate::commands) const AUTO_DIRECT_ENTRY_MAX_LATENCY_MS: f64 = 80.0;
+/// Maximum end-to-end L0 direct latency (ms) to auto-classify a server host as a domestic /
+/// relay-incompatible direct entry (`entry_is_cn = 2`) when pre-accelerated L0 failed while the
+/// domestic relay itself is verified alive end-to-end.
+///
+/// NOTE: `latency_ms` here is full end-to-end HTTPS 204 RTT through the overseas exit (e.g.
+/// `cp.cloudflare.com`), NOT raw TCP handshake RTT to the domestic entry IP. Domestic BGP/IEPL
+/// airport entries measure ~230-355ms (residential ~500-900ms) end-to-end
+/// while failing 100% through cloud-datacenter relays; `relay_confirmed_alive` already guards
+/// against dead relays misclassifying ordinary overseas nodes.
+pub(in crate::commands) const AUTO_DIRECT_ENTRY_MAX_LATENCY_MS: f64 = 2500.0;
 
 fn normalize_probe_server_host(server: &str) -> String {
     server
@@ -705,6 +712,57 @@ pub async fn run_isolated_probes(
         } else {
             false
         };
+        // Guard against transient single-node jitter locking a normal overseas host into
+        // `entry_is_cn = 2`: confirm each failed host either failed across >=2 wrapped nodes in
+        // this chunk OR failed an extra cross-window 2s wrapped 204 re-check while `probe_core`
+        // is still alive, and NEVER mark any host that succeeded wrapped in this batch.
+        let mut confirmed_wrapped_fail_hosts: HashSet<String> = HashSet::new();
+        if !cancelled && chunk_relay_confirmed_alive && !failed_wrapped_auto_ids.is_empty() {
+            let ok_hosts_snapshot: HashSet<String> = host_wrapped_ok_hosts
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let fail_counts_snapshot: HashMap<String, usize> = host_wrapped_fail_counts
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let mut single_node_host_recheck: HashMap<String, u16> = HashMap::new();
+            for node in chunk {
+                if !failed_wrapped_auto_ids.contains(&node.id) {
+                    continue;
+                }
+                let norm = normalize_probe_server_host(&node.server);
+                if norm.is_empty() || ok_hosts_snapshot.contains(&norm) {
+                    continue;
+                }
+                if fail_counts_snapshot.get(&norm).copied().unwrap_or(0) >= 2 {
+                    confirmed_wrapped_fail_hosts.insert(norm);
+                } else if !single_node_host_recheck.contains_key(&norm)
+                    && let Some(port) = probe_core.port_for_node(&node.id)
+                {
+                    single_node_host_recheck.insert(norm, port);
+                }
+            }
+            for (norm_host, port) in single_node_host_recheck {
+                if *cancel_rx.borrow() {
+                    cancelled = true;
+                    break;
+                }
+                let still_failed = match catcloud_core::probe::build_isolated_http_client(
+                    port,
+                    Duration::from_secs(2),
+                ) {
+                    Ok(client) => !matches!(
+                        client.get("https://cp.cloudflare.com/generate_204").send().await,
+                        Ok(resp) if resp.status().as_u16() == 204
+                    ),
+                    Err(_) => false,
+                };
+                if still_failed {
+                    confirmed_wrapped_fail_hosts.insert(norm_host);
+                }
+            }
+        }
         let _ = probe_core.shutdown().await;
 
         // Auto-direct fallback contrast re-probe for domestic/optimized non-443 entries that
@@ -918,13 +976,23 @@ pub async fn run_isolated_probes(
                         let _ = direct_core.shutdown().await;
 
                         if !cancelled {
+                            let ok_hosts_final: HashSet<String> = host_wrapped_ok_hosts
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
                             for (srv, lat) in candidate_direct_persist {
-                                if should_persist_auto_direct_entry(
-                                    chunk_relay_confirmed_alive,
-                                    true,
-                                    lat,
-                                ) {
-                                    confirmed_direct_hosts.insert(normalize_probe_server_host(&srv));
+                                let norm = normalize_probe_server_host(&srv);
+                                let host_confirmed_incompatible = !norm.is_empty()
+                                    && !ok_hosts_final.contains(&norm)
+                                    && confirmed_wrapped_fail_hosts.contains(&norm);
+                                if host_confirmed_incompatible
+                                    && should_persist_auto_direct_entry(
+                                        chunk_relay_confirmed_alive,
+                                        true,
+                                        lat,
+                                    )
+                                {
+                                    confirmed_direct_hosts.insert(norm);
                                     auto_direct_hosts.insert(srv);
                                 }
                             }

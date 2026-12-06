@@ -3,9 +3,11 @@ use crate::error::{CatError, CatResult};
 use crate::models::{
     PreAccelDispatchStrategy, PreAccelLbStrategy, PreAccelRelay, ProxyNode, is_ipv6_only_node,
 };
+use crate::preaccel::generator::is_relay_degraded_in_pool;
 use crate::preaccel::{
     DEFAULT_DOMESTIC_204_PRIMARY, compile_relay_to_mihomo_yaml, expected_probe_status_for_url,
-    host_to_direct_rule, relays_support_ipv6, select_physical_host_relays,
+    host_to_direct_rule, normalize_relay_host_key, relays_support_ipv6,
+    select_physical_host_relays,
 };
 use crate::process_guard::JobGuard;
 use serde::{Deserialize, Serialize};
@@ -411,6 +413,7 @@ pub fn build_isolated_probe_yaml_with_preaccel(
     root.insert(YamlValue::from("mode"), YamlValue::from("rule"));
     root.insert(YamlValue::from("log-level"), YamlValue::from("warning"));
     root.insert(YamlValue::from("ipv6"), YamlValue::from(false));
+    root.insert(YamlValue::from("tcp-concurrent"), YamlValue::from(true));
     root.insert(YamlValue::from("geodata-mode"), YamlValue::from(false));
     root.insert(
         YamlValue::from("external-controller"),
@@ -660,6 +663,7 @@ pub fn build_isolated_probe_yaml_with_preaccel_pool(
     root.insert(YamlValue::from("mode"), YamlValue::from("rule"));
     root.insert(YamlValue::from("log-level"), YamlValue::from("warning"));
     root.insert(YamlValue::from("ipv6"), YamlValue::from(false));
+    root.insert(YamlValue::from("tcp-concurrent"), YamlValue::from(true));
     root.insert(YamlValue::from("geodata-mode"), YamlValue::from(false));
     root.insert(
         YamlValue::from("external-controller"),
@@ -764,27 +768,169 @@ pub fn build_isolated_probe_yaml_with_preaccel_pool(
         listeners_seq.push(YamlValue::Mapping(listener));
     }
 
-    // Build pre-acceleration pool proxy-groups (two-layer nested LB or single-layer fallback).
+    // Build pre-acceleration pool proxy-groups (two-layer nested LB or single-layer fallback),
+    // skipping/demoting degraded relays (`is_relay_degraded_in_pool`) behind healthy ones while
+    // preserving user-configured `priority ASC` among healthy relays.
     let mut proxy_groups: Vec<YamlValue> = Vec::with_capacity(if use_two_layer_lb { 2 } else { 1 });
     if use_two_layer_lb {
-        let lb_members: Vec<YamlValue> = selection
+        let any_primary_degraded = selection
             .primary_host_relays
             .iter()
-            .filter_map(|r| relay_id_to_proxy_name.get(&r.id))
-            .filter(|name| !name.eq_ignore_ascii_case("DIRECT"))
-            .map(|name| YamlValue::from(name.as_str()))
-            .collect();
+            .any(|r| is_relay_degraded_in_pool(r, &enabled_relays));
 
-        let mut fb_members: Vec<YamlValue> = Vec::with_capacity(
-            selection.secondary_protocol_relays.len() + 2,
-        );
-        fb_members.push(YamlValue::from(PROBE_RELAY_LB_GROUP_NAME));
-        for relay in &selection.secondary_protocol_relays {
-            if let Some(name) = relay_id_to_proxy_name.get(&relay.id) {
-                fb_members.push(YamlValue::from(name.as_str()));
+        let mut lb_members: Vec<YamlValue> = Vec::with_capacity(selection.primary_host_relays.len());
+        let mut lb_seen: HashSet<String> = HashSet::new();
+        let mut fb_members: Vec<YamlValue> =
+            Vec::with_capacity(selection.secondary_protocol_relays.len() + 4);
+        let mut fb_seen: HashSet<String> = HashSet::new();
+
+        if any_primary_degraded {
+            let mut promoted_secondary_ids: HashSet<String> = HashSet::new();
+            let mut demoted_primary_names: Vec<String> = Vec::new();
+            for relay in &selection.primary_host_relays {
+                if !is_relay_degraded_in_pool(relay, &enabled_relays) {
+                    if let Some(name) = relay_id_to_proxy_name.get(&relay.id)
+                        && !name.eq_ignore_ascii_case("DIRECT")
+                        && lb_seen.insert(name.clone())
+                    {
+                        lb_members.push(YamlValue::from(name.as_str()));
+                    }
+                    continue;
+                }
+
+                let host_key = normalize_relay_host_key(&relay.server);
+                let mut same_host_healthy: Vec<&PreAccelRelay> = selection
+                    .secondary_protocol_relays
+                    .iter()
+                    .filter(|sec| {
+                        !promoted_secondary_ids.contains(&sec.id)
+                            && normalize_relay_host_key(&sec.server) == host_key
+                            && !is_relay_degraded_in_pool(sec, &enabled_relays)
+                    })
+                    .collect();
+                same_host_healthy
+                    .sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+                if let Some(alt) = same_host_healthy.first()
+                    && let Some(alt_name) = relay_id_to_proxy_name.get(&alt.id)
+                    && !alt_name.eq_ignore_ascii_case("DIRECT")
+                    && lb_seen.insert(alt_name.clone())
+                {
+                    promoted_secondary_ids.insert(alt.id.clone());
+                    lb_members.push(YamlValue::from(alt_name.as_str()));
+                }
+                if let Some(deg_name) = relay_id_to_proxy_name.get(&relay.id) {
+                    demoted_primary_names.push(deg_name.clone());
+                }
+            }
+
+            let mut remaining_healthy_sec: Vec<&PreAccelRelay> = selection
+                .secondary_protocol_relays
+                .iter()
+                .filter(|sec| {
+                    !promoted_secondary_ids.contains(&sec.id)
+                        && !is_relay_degraded_in_pool(sec, &enabled_relays)
+                })
+                .collect();
+            remaining_healthy_sec
+                .sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+
+            let remaining_degraded_sec: Vec<&PreAccelRelay> = selection
+                .secondary_protocol_relays
+                .iter()
+                .filter(|sec| {
+                    !promoted_secondary_ids.contains(&sec.id)
+                        && is_relay_degraded_in_pool(sec, &enabled_relays)
+                })
+                .collect();
+
+            if lb_members.is_empty() {
+                // Every primary + same-host secondary is degraded; keep original LB members valid
+                // (never empty) and promote any remaining healthy secondary ahead of LB in fallback.
+                for relay in &selection.primary_host_relays {
+                    if let Some(name) = relay_id_to_proxy_name.get(&relay.id)
+                        && !name.eq_ignore_ascii_case("DIRECT")
+                        && lb_seen.insert(name.clone())
+                    {
+                        lb_members.push(YamlValue::from(name.as_str()));
+                    }
+                }
+                for relay in &remaining_healthy_sec {
+                    if let Some(name) = relay_id_to_proxy_name.get(&relay.id)
+                        && fb_seen.insert(name.clone())
+                    {
+                        fb_members.push(YamlValue::from(name.as_str()));
+                    }
+                }
+                if fb_seen.insert(PROBE_RELAY_LB_GROUP_NAME.to_string()) {
+                    fb_members.push(YamlValue::from(PROBE_RELAY_LB_GROUP_NAME));
+                }
+                for relay in &remaining_degraded_sec {
+                    if let Some(name) = relay_id_to_proxy_name.get(&relay.id)
+                        && fb_seen.insert(name.clone())
+                    {
+                        fb_members.push(YamlValue::from(name.as_str()));
+                    }
+                }
+            } else {
+                if fb_seen.insert(PROBE_RELAY_LB_GROUP_NAME.to_string()) {
+                    fb_members.push(YamlValue::from(PROBE_RELAY_LB_GROUP_NAME));
+                }
+                for relay in &remaining_healthy_sec {
+                    if let Some(name) = relay_id_to_proxy_name.get(&relay.id)
+                        && fb_seen.insert(name.clone())
+                    {
+                        fb_members.push(YamlValue::from(name.as_str()));
+                    }
+                }
+                for name in demoted_primary_names {
+                    if fb_seen.insert(name.clone()) {
+                        fb_members.push(YamlValue::from(name));
+                    }
+                }
+                for relay in &remaining_degraded_sec {
+                    if let Some(name) = relay_id_to_proxy_name.get(&relay.id)
+                        && fb_seen.insert(name.clone())
+                    {
+                        fb_members.push(YamlValue::from(name.as_str()));
+                    }
+                }
+            }
+            if fb_seen.insert("DIRECT".to_string()) {
+                fb_members.push(YamlValue::from("DIRECT"));
+            }
+        } else {
+            for relay in &selection.primary_host_relays {
+                if let Some(name) = relay_id_to_proxy_name.get(&relay.id)
+                    && !name.eq_ignore_ascii_case("DIRECT")
+                    && lb_seen.insert(name.clone())
+                {
+                    lb_members.push(YamlValue::from(name.as_str()));
+                }
+            }
+            if fb_seen.insert(PROBE_RELAY_LB_GROUP_NAME.to_string()) {
+                fb_members.push(YamlValue::from(PROBE_RELAY_LB_GROUP_NAME));
+            }
+            let mut healthy_sec: Vec<&PreAccelRelay> = Vec::new();
+            let mut degraded_sec: Vec<&PreAccelRelay> = Vec::new();
+            for relay in &selection.secondary_protocol_relays {
+                if is_relay_degraded_in_pool(relay, &enabled_relays) {
+                    degraded_sec.push(relay);
+                } else {
+                    healthy_sec.push(relay);
+                }
+            }
+            healthy_sec.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+            for relay in healthy_sec.into_iter().chain(degraded_sec) {
+                if let Some(name) = relay_id_to_proxy_name.get(&relay.id)
+                    && fb_seen.insert(name.clone())
+                {
+                    fb_members.push(YamlValue::from(name.as_str()));
+                }
+            }
+            if fb_seen.insert("DIRECT".to_string()) {
+                fb_members.push(YamlValue::from("DIRECT"));
             }
         }
-        fb_members.push(YamlValue::from("DIRECT"));
 
         let mut fb_group = Mapping::new();
         fb_group.insert(
@@ -829,10 +975,20 @@ pub fn build_isolated_probe_yaml_with_preaccel_pool(
         proxy_groups.push(YamlValue::Mapping(fb_group));
         proxy_groups.push(YamlValue::Mapping(lb_group));
     } else {
-        let mut fb_members: Vec<YamlValue> = relay_proxy_names_ordered
-            .iter()
-            .map(|name| YamlValue::from(name.as_str()))
-            .collect();
+        // Place healthy relays strictly in `(priority ASC, id ASC)` order ahead of any degraded
+        // relays so isolated probing never stalls on a dead/degraded head relay.
+        let mut healthy_members: Vec<YamlValue> = Vec::with_capacity(enabled_relays.len());
+        let mut degraded_members: Vec<YamlValue> = Vec::new();
+        for (relay, name) in enabled_relays.iter().zip(relay_proxy_names_ordered.iter()) {
+            if is_relay_degraded_in_pool(relay, &enabled_relays) {
+                degraded_members.push(YamlValue::from(name.as_str()));
+            } else {
+                healthy_members.push(YamlValue::from(name.as_str()));
+            }
+        }
+        let mut fb_members: Vec<YamlValue> = Vec::with_capacity(enabled_relays.len() + 1);
+        fb_members.extend(healthy_members);
+        fb_members.extend(degraded_members);
         fb_members.push(YamlValue::from("DIRECT"));
 
         let mut fb_group = Mapping::new();
@@ -943,6 +1099,7 @@ pub fn generate_preaccel_comparison_yaml(
     root.insert(YamlValue::from("mode"), YamlValue::from("rule"));
     root.insert(YamlValue::from("log-level"), YamlValue::from("warning"));
     root.insert(YamlValue::from("ipv6"), YamlValue::from(false));
+    root.insert(YamlValue::from("tcp-concurrent"), YamlValue::from(true));
     root.insert(YamlValue::from("geodata-mode"), YamlValue::from(false));
     root.insert(
         YamlValue::from("external-controller"),
@@ -1183,6 +1340,7 @@ pub fn generate_preaccel_relay_speed_yaml(
     root.insert(YamlValue::from("mode"), YamlValue::from("rule"));
     root.insert(YamlValue::from("log-level"), YamlValue::from("warning"));
     root.insert(YamlValue::from("ipv6"), YamlValue::from(false));
+    root.insert(YamlValue::from("tcp-concurrent"), YamlValue::from(true));
     root.insert(YamlValue::from("geodata-mode"), YamlValue::from(false));
     root.insert(
         YamlValue::from("external-controller"),
@@ -1415,6 +1573,7 @@ pub fn generate_preaccel_relay_dual_speed_yaml(
     root.insert(YamlValue::from("mode"), YamlValue::from("rule"));
     root.insert(YamlValue::from("log-level"), YamlValue::from("warning"));
     root.insert(YamlValue::from("ipv6"), YamlValue::from(false));
+    root.insert(YamlValue::from("tcp-concurrent"), YamlValue::from(true));
     root.insert(YamlValue::from("geodata-mode"), YamlValue::from(false));
     root.insert(
         YamlValue::from("external-controller"),
@@ -1792,6 +1951,217 @@ impl std::fmt::Debug for IsolatedProbeCore {
     }
 }
 
+/// Inject a top-level `interface-name` into a compiled isolated probe YAML so the ephemeral
+/// sandbox Mihomo process always dials directly out of the detected physical exit NIC,
+/// bypassing both CatCloud's own TUN and any third-party TUN/VPN adapter.
+///
+/// When `physical_interface` is `None` or blank, returns the input YAML unchanged.
+pub fn inject_isolated_physical_interface(
+    yaml: &str,
+    physical_interface: Option<&str>,
+) -> String {
+    let Some(iface) = physical_interface.map(str::trim).filter(|s| !s.is_empty()) else {
+        return yaml.to_string();
+    };
+    let Ok(mut doc) = serde_yaml_ng::from_str::<YamlValue>(yaml) else {
+        return yaml.to_string();
+    };
+    if let YamlValue::Mapping(ref mut map) = doc {
+        map.insert(
+            YamlValue::from("interface-name"),
+            YamlValue::from(iface),
+        );
+        if let Ok(rendered) = serde_yaml_ng::to_string(&doc) {
+            return rendered;
+        }
+    }
+    yaml.to_string()
+}
+
+async fn detect_isolated_probe_physical_interface() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        tokio::task::spawn_blocking(|| {
+            catcloud_windivert::detect_primary_physical_interface()
+                .map(|info| info.friendly_name)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+struct LaunchedIsolatedProcess {
+    child: Option<Child>,
+    child_pid: Option<u32>,
+    config_path: PathBuf,
+    work_dir: PathBuf,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn launch_isolated_mihomo_once(
+    mihomo_bin: &Path,
+    temp_dir: &Path,
+    job_guard: &JobGuard,
+    work_dir_prefix: &str,
+    config_filename: &str,
+    yaml: &str,
+    controller_port: u16,
+    secret: &str,
+    ready_timeout: Duration,
+    spawn_label: &str,
+) -> CatResult<LaunchedIsolatedProcess> {
+    let work_dir = temp_dir.join(format!("{work_dir_prefix}-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir)?;
+    let config_path = work_dir.join(config_filename);
+    let log_path = work_dir.join("probe-core.log");
+
+    let mut cleanup_guard = SpawnCleanupGuard {
+        config_path: config_path.clone(),
+        work_dir: work_dir.clone(),
+        child: None,
+        armed: true,
+    };
+
+    std::fs::write(&config_path, yaml.as_bytes())?;
+
+    let stderr_stdio = match std::fs::File::create(&log_path) {
+        Ok(file) => Stdio::from(file),
+        Err(_) => Stdio::null(),
+    };
+
+    let probe_bin = prepare_probe_core_binary(mihomo_bin, temp_dir)?;
+    let norm_bin = crate::paths::normalize_os_path(&probe_bin);
+    let norm_work = crate::paths::normalize_os_path(&work_dir);
+    let norm_cfg = crate::paths::normalize_os_path(&config_path);
+
+    let mut cmd = Command::new(&norm_bin);
+    cmd.arg("-d")
+        .arg(&norm_work)
+        .arg("-f")
+        .arg(&norm_cfg)
+        .env("GOMEMLIMIT", ISOLATED_CORE_GOMEMLIMIT)
+        .env("GOGC", ISOLATED_CORE_GOGC)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr_stdio)
+        .kill_on_drop(true);
+    JobGuard::configure_tokio_command(&mut cmd);
+
+    let child = cmd.spawn().map_err(|err| {
+        CatError::Process(format!(
+            "failed to spawn {spawn_label} `{}`: {err}",
+            probe_bin.display()
+        ))
+    })?;
+    cleanup_guard.child = Some(child);
+
+    if let Err(err) = job_guard.assign_tokio_child(
+        cleanup_guard
+            .child
+            .as_mut()
+            .expect("child assigned to spawn cleanup guard"),
+    ) {
+        if let Some(mut c) = cleanup_guard.child.take() {
+            let _ = c.kill().await;
+            let _ = c.wait().await;
+        }
+        remove_work_dir_async(&config_path, &work_dir).await;
+        cleanup_guard.armed = false;
+        return Err(err);
+    }
+
+    let child_pid = cleanup_guard.child.as_ref().and_then(Child::id);
+
+    if let Err(err) = wait_for_controller_ready(
+        controller_port,
+        secret,
+        cleanup_guard
+            .child
+            .as_mut()
+            .expect("child held by spawn cleanup guard"),
+        &log_path,
+        ready_timeout,
+    )
+    .await
+    {
+        if let Some(mut c) = cleanup_guard.child.take() {
+            let _ = c.kill().await;
+            let _ = c.wait().await;
+        }
+        remove_work_dir_async(&config_path, &work_dir).await;
+        cleanup_guard.armed = false;
+        return Err(err);
+    }
+
+    let child = cleanup_guard.child.take();
+    cleanup_guard.armed = false;
+
+    Ok(LaunchedIsolatedProcess {
+        child,
+        child_pid,
+        config_path,
+        work_dir,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn launch_isolated_mihomo_with_interface_fallback(
+    mihomo_bin: &Path,
+    temp_dir: &Path,
+    job_guard: &JobGuard,
+    work_dir_prefix: &str,
+    config_filename: &str,
+    base_yaml: &str,
+    controller_port: u16,
+    secret: &str,
+    ready_timeout: Duration,
+    spawn_label: &str,
+) -> CatResult<LaunchedIsolatedProcess> {
+    if let Some(iface) = detect_isolated_probe_physical_interface().await {
+        let pinned_yaml = inject_isolated_physical_interface(base_yaml, Some(&iface));
+        match launch_isolated_mihomo_once(
+            mihomo_bin,
+            temp_dir,
+            job_guard,
+            work_dir_prefix,
+            config_filename,
+            &pinned_yaml,
+            controller_port,
+            secret,
+            ready_timeout,
+            spawn_label,
+        )
+        .await
+        {
+            Ok(launched) => return Ok(launched),
+            Err(err) => {
+                tracing::warn!(
+                    "{spawn_label} failed with physical interface-name `{iface}` ({err}); retrying without explicit interface binding"
+                );
+            }
+        }
+    }
+
+    launch_isolated_mihomo_once(
+        mihomo_bin,
+        temp_dir,
+        job_guard,
+        work_dir_prefix,
+        config_filename,
+        base_yaml,
+        controller_port,
+        secret,
+        ready_timeout,
+        spawn_label,
+    )
+    .await
+}
+
 impl IsolatedProbeCore {
     /// Spawn an isolated temporary Mihomo probe core with `GOMEMLIMIT=32MiB`, `GOGC=25`,
     /// `JobGuard` containment, and controller readiness verification.
@@ -1898,88 +2268,19 @@ impl IsolatedProbeCore {
             skip_443_native,
         )?;
 
-        let work_dir = temp_dir.join(format!("catcloud-probe-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&work_dir)?;
-        let config_path = work_dir.join("isolated-probe.yaml");
-        let log_path = work_dir.join("probe-core.log");
-
-        let mut cleanup_guard = SpawnCleanupGuard {
-            config_path: config_path.clone(),
-            work_dir: work_dir.clone(),
-            child: None,
-            armed: true,
-        };
-
-        std::fs::write(&config_path, yaml.as_bytes())?;
-
-        let stderr_stdio = match std::fs::File::create(&log_path) {
-            Ok(file) => Stdio::from(file),
-            Err(_) => Stdio::null(),
-        };
-
-        let probe_bin = prepare_probe_core_binary(mihomo_bin, temp_dir)?;
-        let norm_bin = crate::paths::normalize_os_path(&probe_bin);
-        let norm_work = crate::paths::normalize_os_path(&work_dir);
-        let norm_cfg = crate::paths::normalize_os_path(&config_path);
-
-        let mut cmd = Command::new(&norm_bin);
-        cmd.arg("-d")
-            .arg(&norm_work)
-            .arg("-f")
-            .arg(&norm_cfg)
-            .env("GOMEMLIMIT", ISOLATED_CORE_GOMEMLIMIT)
-            .env("GOGC", ISOLATED_CORE_GOGC)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(stderr_stdio)
-            .kill_on_drop(true);
-        JobGuard::configure_tokio_command(&mut cmd);
-
-        let child = cmd.spawn().map_err(|err| {
-            CatError::Process(format!(
-                "failed to spawn isolated probe core `{}`: {err}",
-                probe_bin.display()
-            ))
-        })?;
-        cleanup_guard.child = Some(child);
-
-        if let Err(err) = job_guard.assign_tokio_child(
-            cleanup_guard
-                .child
-                .as_mut()
-                .expect("child assigned to spawn cleanup guard"),
-        ) {
-            if let Some(mut c) = cleanup_guard.child.take() {
-                let _ = c.kill().await;
-                let _ = c.wait().await;
-            }
-            remove_work_dir_async(&config_path, &work_dir).await;
-            cleanup_guard.armed = false;
-            return Err(err);
-        }
-
-        let child_pid = cleanup_guard.child.as_ref().and_then(Child::id);
-
-        if let Err(err) = wait_for_controller_ready(
+        let launched = launch_isolated_mihomo_with_interface_fallback(
+            mihomo_bin,
+            temp_dir,
+            job_guard,
+            "catcloud-probe",
+            "isolated-probe.yaml",
+            &yaml,
             controller_port,
             &secret,
-            cleanup_guard
-                .child
-                .as_mut()
-                .expect("child held by spawn cleanup guard"),
-            &log_path,
             ready_timeout,
+            "isolated probe core",
         )
-        .await
-        {
-            if let Some(mut c) = cleanup_guard.child.take() {
-                let _ = c.kill().await;
-                let _ = c.wait().await;
-            }
-            remove_work_dir_async(&config_path, &work_dir).await;
-            cleanup_guard.armed = false;
-            return Err(err);
-        }
+        .await?;
 
         let mut ordered_bindings = Vec::with_capacity(nodes.len());
         let mut bindings_by_node = HashMap::with_capacity(nodes.len());
@@ -1993,16 +2294,13 @@ impl IsolatedProbeCore {
             ordered_bindings.push(binding);
         }
 
-        let child = cleanup_guard.child.take();
-        cleanup_guard.armed = false;
-
         Ok(Self {
-            child,
-            child_pid,
+            child: launched.child,
+            child_pid: launched.child_pid,
             controller_port,
             secret,
-            config_path,
-            work_dir,
+            config_path: launched.config_path,
+            work_dir: launched.work_dir,
             bindings_by_node,
             ordered_bindings,
             cleaned_up: false,
@@ -2082,88 +2380,19 @@ impl IsolatedProbeCore {
             skip_443_native,
         )?;
 
-        let work_dir = temp_dir.join(format!("catcloud-probe-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&work_dir)?;
-        let config_path = work_dir.join("isolated-probe.yaml");
-        let log_path = work_dir.join("probe-core.log");
-
-        let mut cleanup_guard = SpawnCleanupGuard {
-            config_path: config_path.clone(),
-            work_dir: work_dir.clone(),
-            child: None,
-            armed: true,
-        };
-
-        std::fs::write(&config_path, yaml.as_bytes())?;
-
-        let stderr_stdio = match std::fs::File::create(&log_path) {
-            Ok(file) => Stdio::from(file),
-            Err(_) => Stdio::null(),
-        };
-
-        let probe_bin = prepare_probe_core_binary(mihomo_bin, temp_dir)?;
-        let norm_bin = crate::paths::normalize_os_path(&probe_bin);
-        let norm_work = crate::paths::normalize_os_path(&work_dir);
-        let norm_cfg = crate::paths::normalize_os_path(&config_path);
-
-        let mut cmd = Command::new(&norm_bin);
-        cmd.arg("-d")
-            .arg(&norm_work)
-            .arg("-f")
-            .arg(&norm_cfg)
-            .env("GOMEMLIMIT", ISOLATED_CORE_GOMEMLIMIT)
-            .env("GOGC", ISOLATED_CORE_GOGC)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(stderr_stdio)
-            .kill_on_drop(true);
-        JobGuard::configure_tokio_command(&mut cmd);
-
-        let child = cmd.spawn().map_err(|err| {
-            CatError::Process(format!(
-                "failed to spawn isolated probe core `{}`: {err}",
-                probe_bin.display()
-            ))
-        })?;
-        cleanup_guard.child = Some(child);
-
-        if let Err(err) = job_guard.assign_tokio_child(
-            cleanup_guard
-                .child
-                .as_mut()
-                .expect("child assigned to spawn cleanup guard"),
-        ) {
-            if let Some(mut c) = cleanup_guard.child.take() {
-                let _ = c.kill().await;
-                let _ = c.wait().await;
-            }
-            remove_work_dir_async(&config_path, &work_dir).await;
-            cleanup_guard.armed = false;
-            return Err(err);
-        }
-
-        let child_pid = cleanup_guard.child.as_ref().and_then(Child::id);
-
-        if let Err(err) = wait_for_controller_ready(
+        let launched = launch_isolated_mihomo_with_interface_fallback(
+            mihomo_bin,
+            temp_dir,
+            job_guard,
+            "catcloud-probe",
+            "isolated-probe.yaml",
+            &yaml,
             controller_port,
             &secret,
-            cleanup_guard
-                .child
-                .as_mut()
-                .expect("child held by spawn cleanup guard"),
-            &log_path,
             ready_timeout,
+            "isolated probe core",
         )
-        .await
-        {
-            if let Some(mut c) = cleanup_guard.child.take() {
-                let _ = c.kill().await;
-                let _ = c.wait().await;
-            }
-            remove_work_dir_async(&config_path, &work_dir).await;
-            cleanup_guard.armed = false;
-            return Err(err);
-        }
+        .await?;
 
         let mut ordered_bindings = Vec::with_capacity(nodes.len());
         let mut bindings_by_node = HashMap::with_capacity(nodes.len());
@@ -2177,16 +2406,13 @@ impl IsolatedProbeCore {
             ordered_bindings.push(binding);
         }
 
-        let child = cleanup_guard.child.take();
-        cleanup_guard.armed = false;
-
         Ok(Self {
-            child,
-            child_pid,
+            child: launched.child,
+            child_pid: launched.child_pid,
             controller_port,
             secret,
-            config_path,
-            work_dir,
+            config_path: launched.config_path,
+            work_dir: launched.work_dir,
             bindings_by_node,
             ordered_bindings,
             cleaned_up: false,
@@ -2228,88 +2454,19 @@ impl IsolatedProbeCore {
             dns_servers,
         )?;
 
-        let work_dir = temp_dir.join(format!("catcloud-preaccel-cmp-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&work_dir)?;
-        let config_path = work_dir.join("isolated-preaccel-cmp.yaml");
-        let log_path = work_dir.join("probe-core.log");
-
-        let mut cleanup_guard = SpawnCleanupGuard {
-            config_path: config_path.clone(),
-            work_dir: work_dir.clone(),
-            child: None,
-            armed: true,
-        };
-
-        std::fs::write(&config_path, yaml.as_bytes())?;
-
-        let stderr_stdio = match std::fs::File::create(&log_path) {
-            Ok(file) => Stdio::from(file),
-            Err(_) => Stdio::null(),
-        };
-
-        let probe_bin = prepare_probe_core_binary(mihomo_bin, temp_dir)?;
-        let norm_bin = crate::paths::normalize_os_path(&probe_bin);
-        let norm_work = crate::paths::normalize_os_path(&work_dir);
-        let norm_cfg = crate::paths::normalize_os_path(&config_path);
-
-        let mut cmd = Command::new(&norm_bin);
-        cmd.arg("-d")
-            .arg(&norm_work)
-            .arg("-f")
-            .arg(&norm_cfg)
-            .env("GOMEMLIMIT", ISOLATED_CORE_GOMEMLIMIT)
-            .env("GOGC", ISOLATED_CORE_GOGC)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(stderr_stdio)
-            .kill_on_drop(true);
-        JobGuard::configure_tokio_command(&mut cmd);
-
-        let child = cmd.spawn().map_err(|err| {
-            CatError::Process(format!(
-                "failed to spawn isolated comparison core `{}`: {err}",
-                probe_bin.display()
-            ))
-        })?;
-        cleanup_guard.child = Some(child);
-
-        if let Err(err) = job_guard.assign_tokio_child(
-            cleanup_guard
-                .child
-                .as_mut()
-                .expect("child assigned to spawn cleanup guard"),
-        ) {
-            if let Some(mut c) = cleanup_guard.child.take() {
-                let _ = c.kill().await;
-                let _ = c.wait().await;
-            }
-            remove_work_dir_async(&config_path, &work_dir).await;
-            cleanup_guard.armed = false;
-            return Err(err);
-        }
-
-        let child_pid = cleanup_guard.child.as_ref().and_then(Child::id);
-
-        if let Err(err) = wait_for_controller_ready(
+        let launched = launch_isolated_mihomo_with_interface_fallback(
+            mihomo_bin,
+            temp_dir,
+            job_guard,
+            "catcloud-preaccel-cmp",
+            "isolated-preaccel-cmp.yaml",
+            &yaml,
             controller_port,
             &secret,
-            cleanup_guard
-                .child
-                .as_mut()
-                .expect("child held by spawn cleanup guard"),
-            &log_path,
             ready_timeout,
+            "isolated comparison core",
         )
-        .await
-        {
-            if let Some(mut c) = cleanup_guard.child.take() {
-                let _ = c.kill().await;
-                let _ = c.wait().await;
-            }
-            remove_work_dir_async(&config_path, &work_dir).await;
-            cleanup_guard.armed = false;
-            return Err(err);
-        }
+        .await?;
 
         let accel_binding = NodeProbeBinding {
             node_id: CMP_ACCEL_PROXY_NAME.to_string(),
@@ -2326,16 +2483,13 @@ impl IsolatedProbeCore {
         bindings_by_node.insert(CMP_DIRECT_PROXY_NAME.to_string(), direct_binding.clone());
         let ordered_bindings = vec![accel_binding, direct_binding];
 
-        let child = cleanup_guard.child.take();
-        cleanup_guard.armed = false;
-
         let core = Self {
-            child,
-            child_pid,
+            child: launched.child,
+            child_pid: launched.child_pid,
             controller_port,
             secret,
-            config_path,
-            work_dir,
+            config_path: launched.config_path,
+            work_dir: launched.work_dir,
             bindings_by_node,
             ordered_bindings,
             cleaned_up: false,
@@ -2388,88 +2542,19 @@ impl IsolatedProbeCore {
             dns_servers,
         )?;
 
-        let work_dir = temp_dir.join(format!("catcloud-relay-speed-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&work_dir)?;
-        let config_path = work_dir.join("isolated-relay-speed.yaml");
-        let log_path = work_dir.join("probe-core.log");
-
-        let mut cleanup_guard = SpawnCleanupGuard {
-            config_path: config_path.clone(),
-            work_dir: work_dir.clone(),
-            child: None,
-            armed: true,
-        };
-
-        std::fs::write(&config_path, yaml.as_bytes())?;
-
-        let stderr_stdio = match std::fs::File::create(&log_path) {
-            Ok(file) => Stdio::from(file),
-            Err(_) => Stdio::null(),
-        };
-
-        let probe_bin = prepare_probe_core_binary(mihomo_bin, temp_dir)?;
-        let norm_bin = crate::paths::normalize_os_path(&probe_bin);
-        let norm_work = crate::paths::normalize_os_path(&work_dir);
-        let norm_cfg = crate::paths::normalize_os_path(&config_path);
-
-        let mut cmd = Command::new(&norm_bin);
-        cmd.arg("-d")
-            .arg(&norm_work)
-            .arg("-f")
-            .arg(&norm_cfg)
-            .env("GOMEMLIMIT", ISOLATED_CORE_GOMEMLIMIT)
-            .env("GOGC", ISOLATED_CORE_GOGC)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(stderr_stdio)
-            .kill_on_drop(true);
-        JobGuard::configure_tokio_command(&mut cmd);
-
-        let child = cmd.spawn().map_err(|err| {
-            CatError::Process(format!(
-                "failed to spawn isolated relay speed core `{}`: {err}",
-                probe_bin.display()
-            ))
-        })?;
-        cleanup_guard.child = Some(child);
-
-        if let Err(err) = job_guard.assign_tokio_child(
-            cleanup_guard
-                .child
-                .as_mut()
-                .expect("child assigned to spawn cleanup guard"),
-        ) {
-            if let Some(mut c) = cleanup_guard.child.take() {
-                let _ = c.kill().await;
-                let _ = c.wait().await;
-            }
-            remove_work_dir_async(&config_path, &work_dir).await;
-            cleanup_guard.armed = false;
-            return Err(err);
-        }
-
-        let child_pid = cleanup_guard.child.as_ref().and_then(Child::id);
-
-        if let Err(err) = wait_for_controller_ready(
+        let launched = launch_isolated_mihomo_with_interface_fallback(
+            mihomo_bin,
+            temp_dir,
+            job_guard,
+            "catcloud-relay-speed",
+            "isolated-relay-speed.yaml",
+            &yaml,
             controller_port,
             &secret,
-            cleanup_guard
-                .child
-                .as_mut()
-                .expect("child held by spawn cleanup guard"),
-            &log_path,
             ready_timeout,
+            "isolated relay speed core",
         )
-        .await
-        {
-            if let Some(mut c) = cleanup_guard.child.take() {
-                let _ = c.kill().await;
-                let _ = c.wait().await;
-            }
-            remove_work_dir_async(&config_path, &work_dir).await;
-            cleanup_guard.armed = false;
-            return Err(err);
-        }
+        .await?;
 
         let mut ordered_bindings = Vec::with_capacity(relay_ports.len());
         let mut bindings_by_node = HashMap::with_capacity(relay_ports.len());
@@ -2491,16 +2576,13 @@ impl IsolatedProbeCore {
             ordered_bindings.push(binding);
         }
 
-        let child = cleanup_guard.child.take();
-        cleanup_guard.armed = false;
-
         let core = Self {
-            child,
-            child_pid,
+            child: launched.child,
+            child_pid: launched.child_pid,
             controller_port,
             secret,
-            config_path,
-            work_dir,
+            config_path: launched.config_path,
+            work_dir: launched.work_dir,
             bindings_by_node,
             ordered_bindings,
             cleaned_up: false,
@@ -2569,88 +2651,19 @@ impl IsolatedProbeCore {
             dns_servers,
         )?;
 
-        let work_dir = temp_dir.join(format!("catcloud-relay-dual-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&work_dir)?;
-        let config_path = work_dir.join("isolated-relay-dual-speed.yaml");
-        let log_path = work_dir.join("probe-core.log");
-
-        let mut cleanup_guard = SpawnCleanupGuard {
-            config_path: config_path.clone(),
-            work_dir: work_dir.clone(),
-            child: None,
-            armed: true,
-        };
-
-        std::fs::write(&config_path, yaml.as_bytes())?;
-
-        let stderr_stdio = match std::fs::File::create(&log_path) {
-            Ok(file) => Stdio::from(file),
-            Err(_) => Stdio::null(),
-        };
-
-        let probe_bin = prepare_probe_core_binary(mihomo_bin, temp_dir)?;
-        let norm_bin = crate::paths::normalize_os_path(&probe_bin);
-        let norm_work = crate::paths::normalize_os_path(&work_dir);
-        let norm_cfg = crate::paths::normalize_os_path(&config_path);
-
-        let mut cmd = Command::new(&norm_bin);
-        cmd.arg("-d")
-            .arg(&norm_work)
-            .arg("-f")
-            .arg(&norm_cfg)
-            .env("GOMEMLIMIT", ISOLATED_CORE_GOMEMLIMIT)
-            .env("GOGC", ISOLATED_CORE_GOGC)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(stderr_stdio)
-            .kill_on_drop(true);
-        JobGuard::configure_tokio_command(&mut cmd);
-
-        let child = cmd.spawn().map_err(|err| {
-            CatError::Process(format!(
-                "failed to spawn isolated relay dual speed core `{}`: {err}",
-                probe_bin.display()
-            ))
-        })?;
-        cleanup_guard.child = Some(child);
-
-        if let Err(err) = job_guard.assign_tokio_child(
-            cleanup_guard
-                .child
-                .as_mut()
-                .expect("child assigned to spawn cleanup guard"),
-        ) {
-            if let Some(mut c) = cleanup_guard.child.take() {
-                let _ = c.kill().await;
-                let _ = c.wait().await;
-            }
-            remove_work_dir_async(&config_path, &work_dir).await;
-            cleanup_guard.armed = false;
-            return Err(err);
-        }
-
-        let child_pid = cleanup_guard.child.as_ref().and_then(Child::id);
-
-        if let Err(err) = wait_for_controller_ready(
+        let launched = launch_isolated_mihomo_with_interface_fallback(
+            mihomo_bin,
+            temp_dir,
+            job_guard,
+            "catcloud-relay-dual",
+            "isolated-relay-dual-speed.yaml",
+            &yaml,
             controller_port,
             &secret,
-            cleanup_guard
-                .child
-                .as_mut()
-                .expect("child held by spawn cleanup guard"),
-            &log_path,
             ready_timeout,
+            "isolated relay dual speed core",
         )
-        .await
-        {
-            if let Some(mut c) = cleanup_guard.child.take() {
-                let _ = c.kill().await;
-                let _ = c.wait().await;
-            }
-            remove_work_dir_async(&config_path, &work_dir).await;
-            cleanup_guard.armed = false;
-            return Err(err);
-        }
+        .await?;
 
         let mut ordered_bindings = Vec::with_capacity(dual_ports.len());
         let mut bindings_by_node = HashMap::with_capacity(dual_ports.len());
@@ -2664,16 +2677,13 @@ impl IsolatedProbeCore {
             ordered_bindings.push(binding);
         }
 
-        let child = cleanup_guard.child.take();
-        cleanup_guard.armed = false;
-
         let core = Self {
-            child,
-            child_pid,
+            child: launched.child,
+            child_pid: launched.child_pid,
             controller_port,
             secret,
-            config_path,
-            work_dir,
+            config_path: launched.config_path,
+            work_dir: launched.work_dir,
             bindings_by_node,
             ordered_bindings,
             cleaned_up: false,
@@ -3573,7 +3583,7 @@ mod tests {
         let ports = allocate_ephemeral_ports(3).unwrap();
         let bindings = vec![(ports[1], &tcp_node)];
 
-        // 1. Isolated node probe YAML with Hysteria2 preaccel relay
+        // 1. Isolated node probe YAML with Hysteria2 preaccel relay (omits up/down for BBR)
         let probe_yaml = build_isolated_probe_yaml_with_preaccel(
             ports[0],
             "hy2-probe-secret-0123456789",
@@ -3588,8 +3598,8 @@ mod tests {
         let probe_relay = &parsed_probe["proxies"][0];
         assert_eq!(probe_relay["name"].as_str(), Some(PROBE_RELAY_PROXY_NAME));
         assert_eq!(probe_relay["type"].as_str(), Some("hysteria2"));
-        assert_eq!(probe_relay["up"].as_str(), Some("100 Mbps"));
-        assert_eq!(probe_relay["down"].as_str(), Some("200 Mbps"));
+        assert!(probe_relay.get("up").is_none());
+        assert!(probe_relay.get("down").is_none());
         assert_eq!(probe_relay["skip-cert-verify"].as_bool(), Some(true));
         assert!(probe_relay.get("sni").is_none());
         assert_eq!(
@@ -3607,7 +3617,7 @@ mod tests {
         assert_eq!(bootstrap[1].as_str(), Some("https://1.12.12.12/dns-query"));
         assert!(!probe_yaml.contains("system"));
 
-        // 2. Relay speed YAML with Hysteria2 relay chained to reference TCP node
+        // 2. Relay speed YAML with Hysteria2 relay chained to reference TCP node (omits up/down for BBR)
         let speed_yaml = generate_preaccel_relay_speed_yaml(
             &[hy2_relay],
             Some(&tcp_node),
@@ -3621,8 +3631,8 @@ mod tests {
             serde_yaml_ng::from_str(&speed_yaml).expect("valid speed yaml");
         let speed_relay = &parsed_speed["proxies"][0];
         assert_eq!(speed_relay["type"].as_str(), Some("hysteria2"));
-        assert_eq!(speed_relay["up"].as_str(), Some("100 Mbps"));
-        assert_eq!(speed_relay["down"].as_str(), Some("200 Mbps"));
+        assert!(speed_relay.get("up").is_none());
+        assert!(speed_relay.get("down").is_none());
         assert!(speed_relay.get("sni").is_none());
         let speed_bootstrap = parsed_speed["dns"]["default-nameserver"]
             .as_sequence()
@@ -3843,6 +3853,189 @@ mod tests {
             .filter_map(YamlValue::as_str)
             .collect();
         assert_eq!(single_members, vec!["catcloud-probe-relay-0", "DIRECT"]);
+    }
+
+    #[test]
+    fn isolated_probe_pool_skips_degraded_relays_in_fallback_and_lb_while_respecting_priority() {
+        let mut r1_dead = PreAccelRelay {
+            id: "r-deg-1".to_string(),
+            name: "HZ-AnyTLS-Dead".to_string(),
+            provider: "aliyun".to_string(),
+            region: "CN-HZ".to_string(),
+            server: "203.0.113.10".to_string(),
+            port: 443,
+            protocol: "anytls".to_string(),
+            password: "pass-1".to_string(),
+            sni: None,
+            skip_cert_verify: true,
+            priority: 1,
+            expires_at: None,
+            enabled: true,
+            supports_ipv6: false,
+            last_probe_ms: Some(19.0),
+            last_mbps: None,
+            last_up_mbps: Some(0.0), // explicit speed-test failure -> degraded
+            last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
+            last_speed_ref_node: None,
+        };
+        let mut r2_healthy_untested = r1_dead.clone();
+        r2_healthy_untested.id = "r-ok-2".to_string();
+        r2_healthy_untested.name = "HZ-HY2-Healthy".to_string();
+        r2_healthy_untested.protocol = "hysteria2".to_string();
+        r2_healthy_untested.priority = 2;
+        r2_healthy_untested.last_up_mbps = None;
+
+        let mut r3_healthy_stale_speed = r1_dead.clone();
+        r3_healthy_stale_speed.id = "r-ok-3".to_string();
+        r3_healthy_stale_speed.name = "SH-AnyTLS-Healthy".to_string();
+        r3_healthy_stale_speed.server = "198.51.100.20".to_string();
+        r3_healthy_stale_speed.priority = 3;
+        r3_healthy_stale_speed.last_probe_ms = Some(24.0);
+        r3_healthy_stale_speed.last_up_mbps = Some(45.0);
+        r3_healthy_stale_speed.last_down_mbps = Some(60.0);
+
+        let mut r4_high_rtt = r3_healthy_stale_speed.clone();
+        r4_high_rtt.id = "r-deg-4".to_string();
+        r4_high_rtt.name = "SH-HY2-HighRtt".to_string();
+        r4_high_rtt.protocol = "hysteria2".to_string();
+        r4_high_rtt.priority = 4;
+        r4_high_rtt.last_probe_ms = Some(130.0); // >= 100ms vs 19ms/24ms peers -> degraded
+        r4_high_rtt.last_up_mbps = None;
+        r4_high_rtt.last_down_mbps = None;
+
+        let mut node_tcp = sample_node("n-deg-pool", "JP-8443");
+        node_tcp.port = 8443;
+        node_tcp.is_443_native = false;
+        node_tcp.preaccel_eligible = true;
+        node_tcp.raw_config["port"] = serde_json::json!(8443);
+
+        let ports = allocate_ephemeral_ports(2).unwrap();
+        let bindings = vec![(ports[1], &node_tcp)];
+        let relays = vec![
+            r1_dead.clone(),
+            r2_healthy_untested.clone(),
+            r3_healthy_stale_speed.clone(),
+            r4_high_rtt.clone(),
+        ];
+
+        // 1. Single-layer Fallback pool skips degraded r1 (0.0 Mbps) & r4 (130ms), keeping healthy
+        //    relays in strict `priority` order (r2 before r3 despite stale speed on r3).
+        let yaml_fb = build_isolated_probe_yaml_with_preaccel_pool(
+            ports[0],
+            "deg-fb-secret-0123456789",
+            &bindings,
+            &[],
+            &relays,
+            PreAccelDispatchStrategy::Fallback,
+            PreAccelLbStrategy::ConsistentHashing,
+            true,
+        )
+        .expect("build degraded fallback probe pool yaml");
+        let parsed_fb: YamlValue = serde_yaml_ng::from_str(&yaml_fb).expect("valid fb yaml");
+        let fb_members: Vec<&str> = parsed_fb["proxy-groups"][0]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(
+            fb_members,
+            vec![
+                "catcloud-probe-relay-1",
+                "catcloud-probe-relay-2",
+                "catcloud-probe-relay-0",
+                "catcloud-probe-relay-3",
+                "DIRECT",
+            ]
+        );
+        // Verify Hysteria2 relay in probe pool also omits `up`/`down` (enables BBR).
+        let hy2_probe = &parsed_fb["proxies"][1];
+        assert_eq!(hy2_probe["type"].as_str(), Some("hysteria2"));
+        assert!(hy2_probe.get("up").is_none());
+        assert!(hy2_probe.get("down").is_none());
+
+        // 2. Two-layer Auto multi-cloud LB substitutes degraded Host-A TCP (r1) with healthy
+        //    same-host HY2 (r2) inside LB, keeping Host-B TCP (r3) and demoting r1 + r4 to fallback tail.
+        let yaml_lb = build_isolated_probe_yaml_with_preaccel_pool(
+            ports[0],
+            "deg-lb-secret-0123456789",
+            &bindings,
+            &[],
+            &relays,
+            PreAccelDispatchStrategy::Auto,
+            PreAccelLbStrategy::ConsistentHashing,
+            true,
+        )
+        .expect("build degraded lb probe pool yaml");
+        let parsed_lb: YamlValue = serde_yaml_ng::from_str(&yaml_lb).expect("valid lb yaml");
+        let groups = parsed_lb["proxy-groups"].as_sequence().unwrap();
+        let lb_group = groups
+            .iter()
+            .find(|g| g["name"].as_str() == Some(PROBE_RELAY_LB_GROUP_NAME))
+            .expect("lb group");
+        let outer_fb = groups
+            .iter()
+            .find(|g| g["name"].as_str() == Some(PROBE_RELAY_POOL_GROUP_NAME))
+            .expect("outer fallback group");
+        let lb_members: Vec<&str> = lb_group["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(
+            lb_members,
+            vec!["catcloud-probe-relay-1", "catcloud-probe-relay-2"]
+        );
+        assert!(!lb_members.contains(&"DIRECT"));
+        let outer_fb_members: Vec<&str> = outer_fb["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(
+            outer_fb_members,
+            vec![
+                PROBE_RELAY_LB_GROUP_NAME,
+                "catcloud-probe-relay-0",
+                "catcloud-probe-relay-3",
+                "DIRECT",
+            ]
+        );
+
+        // Ensure unused mut warning cannot happen by testing healthy r1 recovery path too.
+        r1_dead.last_up_mbps = None;
+        let yaml_recovered = build_isolated_probe_yaml_with_preaccel_pool(
+            ports[0],
+            "deg-rec-secret-0123456789",
+            &bindings,
+            &[],
+            &[r1_dead, r2_healthy_untested, r3_healthy_stale_speed, r4_high_rtt],
+            PreAccelDispatchStrategy::Fallback,
+            PreAccelLbStrategy::ConsistentHashing,
+            true,
+        )
+        .expect("build recovered fallback probe pool yaml");
+        let parsed_rec: YamlValue = serde_yaml_ng::from_str(&yaml_recovered).expect("valid rec yaml");
+        let rec_members: Vec<&str> = parsed_rec["proxy-groups"][0]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(
+            rec_members,
+            vec![
+                "catcloud-probe-relay-0",
+                "catcloud-probe-relay-1",
+                "catcloud-probe-relay-2",
+                "catcloud-probe-relay-3",
+                "DIRECT",
+            ]
+        );
     }
 
     #[test]
@@ -4244,5 +4437,33 @@ mod tests {
             2,
             "throughput client with pool_max_idle_per_host(0) must open a fresh TCP connection per request"
         );
+    }
+
+    #[test]
+    fn isolated_probe_yaml_enables_tcp_concurrent_and_injects_physical_interface() {
+        let ports = allocate_ephemeral_ports(2).expect("ephemeral ports");
+        let mut node = sample_node("n-bgp-tw01", "TW 01");
+        node.protocol = "ss".to_string();
+        node.server = "203.0.113.10".to_string();
+        node.port = 12304;
+        let yaml = build_isolated_probe_yaml(ports[0], "secret-token-32bytes", &[(ports[1], &node)], &[])
+            .expect("isolated probe yaml");
+        let doc: YamlValue = serde_yaml_ng::from_str(&yaml).expect("valid yaml");
+        assert_eq!(
+            doc["tcp-concurrent"].as_bool(),
+            Some(true),
+            "isolated probe YAML must enable tcp-concurrent for multi-A-record entries"
+        );
+        assert!(doc.get("interface-name").is_none());
+
+        let pinned = inject_isolated_physical_interface(&yaml, Some("WLAN"));
+        let pinned_doc: YamlValue = serde_yaml_ng::from_str(&pinned).expect("valid pinned yaml");
+        assert_eq!(pinned_doc["interface-name"].as_str(), Some("WLAN"));
+        assert_eq!(pinned_doc["tcp-concurrent"].as_bool(), Some(true));
+        assert_eq!(pinned_doc["mode"].as_str(), Some("rule"));
+
+        // Blank or None interface leaves YAML untouched.
+        assert_eq!(inject_isolated_physical_interface(&yaml, None), yaml);
+        assert_eq!(inject_isolated_physical_interface(&yaml, Some("   ")), yaml);
     }
 }

@@ -975,7 +975,8 @@ mod tests {
                 && i.severity == RelayValidationSeverity::Error
         }));
 
-        // Compile both `hysteria2` and `hy2` alias to Mihomo YAML with conservative Brutal limits.
+        // Compile both `hysteria2` and `hy2` alias to Mihomo YAML omitting `up`/`down` so
+        // Mihomo / Hysteria2 enables congestion-aware BBR instead of fixed-rate Brutal pacing.
         for (relay, name) in [
             (&hy2_canonical, "CN-East-HY2-443"),
             (&hy2_alias, "CN-South-HY2-443"),
@@ -987,8 +988,8 @@ mod tests {
                 yaml.get("password").and_then(Value::as_str),
                 Some(relay.password.as_str())
             );
-            assert_eq!(yaml.get("up").and_then(Value::as_str), Some("100 Mbps"));
-            assert_eq!(yaml.get("down").and_then(Value::as_str), Some("200 Mbps"));
+            assert!(yaml.get("up").is_none());
+            assert!(yaml.get("down").is_none());
             assert_eq!(yaml.get("skip-cert-verify").and_then(Value::as_bool), Some(true));
             assert!(yaml.get("sni").is_none());
         }
@@ -999,7 +1000,7 @@ mod tests {
         let decoded = decode_mmrelay_uri(&uri).expect("decode hy2 mmrelay URI");
         assert_eq!(decoded, bundle);
 
-        // Full compile plan wires fallback + pure-IP anti-loop rules cleanly.
+        // Full compile plan wires fallback + pure-IP anti-loop rules cleanly without Brutal limits.
         let mut cfg = PreAccelConfig::default();
         cfg.enabled = true;
         let nodes = vec![sample_node("n-hy2-chain", "edge.example.invalid", 8443, false, None)];
@@ -1008,9 +1009,11 @@ mod tests {
         assert!(plan.active);
         assert_eq!(plan.relay_proxies.len(), 2);
         assert_eq!(plan.relay_proxies[0]["type"].as_str(), Some("hysteria2"));
-        assert_eq!(plan.relay_proxies[0]["up"].as_str(), Some("100 Mbps"));
-        assert_eq!(plan.relay_proxies[0]["down"].as_str(), Some("200 Mbps"));
+        assert!(plan.relay_proxies[0].get("up").is_none());
+        assert!(plan.relay_proxies[0].get("down").is_none());
         assert_eq!(plan.relay_proxies[1]["type"].as_str(), Some("hysteria2"));
+        assert!(plan.relay_proxies[1].get("up").is_none());
+        assert!(plan.relay_proxies[1].get("down").is_none());
         assert!(plan
             .anti_loop_rules
             .contains(&"IP-CIDR,203.0.113.44/32,DIRECT,no-resolve".to_string()));

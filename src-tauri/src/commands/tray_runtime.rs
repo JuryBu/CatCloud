@@ -596,8 +596,15 @@ fn build_tray_menu_state_with_verify_override(
         .map(|r| TrayPreAccelRelayItem {
             relay_id: r.id.clone(),
             label: format!("{} ({})", r.name, r.region),
-            mbps: r.last_up_mbps.or(r.last_mbps).map(|v| v.max(0.0).round() as u32),
-            ping_ms: r.last_probe_ms.map(|v| v.max(0.0).round() as u32),
+            mbps: r
+                .last_up_mbps
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .or_else(|| r.last_mbps.filter(|v| v.is_finite() && *v > 0.0))
+                .map(|v| v.round() as u32),
+            ping_ms: r
+                .last_probe_ms
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.round() as u32),
             selected: cfg.preaccel.active_relay_id.as_deref() == Some(r.id.as_str()),
         })
         .collect();

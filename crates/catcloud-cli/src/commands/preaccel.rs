@@ -17,7 +17,9 @@ use catcloud_core::platform::{
     PortListenerOwner, default_platform, get_process_start_time_unix, list_listening_port_owners,
 };
 use catcloud_core::preaccel::campus::{CampusBypassTracker, probe_campus_portal};
-use catcloud_core::preaccel::generator::{build_preaccel_compile_plan, validate_domestic_probe_url};
+use catcloud_core::preaccel::generator::{
+    build_preaccel_compile_plan, pick_best_healthy_relay_id, validate_domestic_probe_url,
+};
 use catcloud_core::preaccel::global_tunnel::{
     GlobalPreAccelRuntimeMeta, locate_windivert_files, read_global_preaccel_runtime_meta,
 };
@@ -132,14 +134,16 @@ pub(super) async fn handle_preaccel(paths: &AppPaths, as_json: bool, action: Pre
                 !reveal_secrets
             )];
             for r in &relays {
-                if r.last_up_mbps.is_some() || r.last_down_mbps.is_some() || r.last_mbps.is_some() {
-                    let up = r
-                        .last_up_mbps
+                let valid_up = r.last_up_mbps.filter(|v| v.is_finite() && *v > 0.0);
+                let valid_down = r
+                    .last_down_mbps
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or_else(|| r.last_mbps.filter(|v| v.is_finite() && *v > 0.0));
+                if valid_up.is_some() || valid_down.is_some() {
+                    let up = valid_up
                         .map(|v| format!("{v:.2} Mbps"))
                         .unwrap_or_else(|| "--".to_string());
-                    let down = r
-                        .last_down_mbps
-                        .or(r.last_mbps)
+                    let down = valid_down
                         .map(|v| format!("{v:.2} Mbps"))
                         .unwrap_or_else(|| "--".to_string());
                     let via_suffix = r
@@ -235,7 +239,7 @@ pub(super) async fn handle_preaccel(paths: &AppPaths, as_json: bool, action: Pre
             speed,
             node_id,
         } => {
-            let cfg = config::load_or_init(paths)?;
+            let mut cfg = config::load_or_init(paths)?;
             let db = open_storage(paths)?;
             let relays = db.list_preaccel_relays(false)?;
             let nodes = db.list_nodes()?;
@@ -392,6 +396,7 @@ pub(super) async fn handle_preaccel(paths: &AppPaths, as_json: bool, action: Pre
             let mut human_lines: Vec<String> = Vec::with_capacity(relay_ports.len() + 2);
             let mut passed_count = 0usize;
             let mut persisted_speed_updates = 0usize;
+            let mut failed_relay_ids: HashSet<String> = HashSet::new();
             let mut persist_err: Option<anyhow::Error> = None;
 
             // Measure relays strictly one-by-one to prevent bandwidth contention.
@@ -409,9 +414,12 @@ pub(super) async fn handle_preaccel(paths: &AppPaths, as_json: bool, action: Pre
                     .down_mbps
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .map(|v| (v * 100.0).round() / 100.0);
-                // Never overwrite domestic direct `last_probe_ms` with dual-hop overseas `cp.cloudflare.com` latency.
-                if rounded_up.is_some() || rounded_down.is_some() {
-                    if let Err(err) = db.update_preaccel_speed_metrics_with_ref(
+                let sample_passed = sample.ok && (rounded_up.is_some() || rounded_down.is_some());
+                // Never overwrite domestic direct `last_probe_ms` with dual-hop overseas latency on
+                // pass; on explicit failure, purge stale positive metrics and mark degraded so dead
+                // relays can never bounce back to rank #1 on reload.
+                if sample_passed {
+                    if let Err(err) = db.replace_preaccel_e2e_speed_metrics(
                         &relay_id,
                         None,
                         rounded_up,
@@ -422,9 +430,14 @@ pub(super) async fn handle_preaccel(paths: &AppPaths, as_json: bool, action: Pre
                         break;
                     }
                     persisted_speed_updates += 1;
-                }
-                if sample.ok {
                     passed_count += 1;
+                } else {
+                    if let Err(err) = db.mark_preaccel_relay_probe_failed(&relay_id, None) {
+                        persist_err = Some(err.into());
+                        break;
+                    }
+                    persisted_speed_updates += 1;
+                    failed_relay_ids.insert(relay_id.clone());
                 }
 
                 let relay_opt = relay_by_id.get(relay_id.as_str()).copied();
@@ -442,8 +455,12 @@ pub(super) async fn handle_preaccel(paths: &AppPaths, as_json: bool, action: Pre
                     "protocol": relay_opt.map(|r| r.protocol.as_str()).unwrap_or(""),
                     "server": relay_opt.map(|r| redact_ip_or_host(&r.server)).unwrap_or_default(),
                     "port": relay_opt.map(|r| r.port).unwrap_or(0),
-                    "ok": sample.ok,
-                    "last_probe_ms": relay_opt.and_then(|r| r.last_probe_ms),
+                    "ok": sample_passed,
+                    "last_probe_ms": if sample_passed {
+                        relay_opt.and_then(|r| r.last_probe_ms)
+                    } else {
+                        None
+                    },
                     "chain_latency_ms": rounded_chain_lat,
                     "up_mbps": rounded_up,
                     "down_mbps": rounded_down,
@@ -461,16 +478,26 @@ pub(super) async fn handle_preaccel(paths: &AppPaths, as_json: bool, action: Pre
                     .unwrap_or_else(|| "--".to_string());
                 if let Some(err_text) = clean_err {
                     human_lines.push(format!(
-                        "- {relay_name} ({relay_id}): ok={} | chain_latency={lat_str} | up={up_str} | down={down_str} | note={err_text}",
-                        sample.ok
+                        "- {relay_name} ({relay_id}): ok={sample_passed} | chain_latency={lat_str} | up={up_str} | down={down_str} | note={err_text}",
                     ));
                 } else {
                     human_lines.push(format!(
-                        "- {relay_name} ({relay_id}): ok={} | chain_latency={lat_str} | up={up_str} | down={down_str}",
-                        sample.ok
+                        "- {relay_name} ({relay_id}): ok={sample_passed} | chain_latency={lat_str} | up={up_str} | down={down_str}",
                     ));
                 }
             }
+
+            let refreshed_relays = if persist_err.is_none() {
+                match db.list_preaccel_relays(false) {
+                    Ok(list) => Some(list),
+                    Err(err) => {
+                        persist_err = Some(err.into());
+                        None
+                    }
+                }
+            } else {
+                None
+            };
 
             let _ = probe_core.shutdown().await;
             let _ = std::fs::remove_dir(&probe_temp_dir);
@@ -478,11 +505,25 @@ pub(super) async fn handle_preaccel(paths: &AppPaths, as_json: bool, action: Pre
             if let Some(err) = persist_err {
                 return Err(err);
             }
-            let live_reload_signaled = if persisted_speed_updates > 0 {
-                signal_config_reload_for_data_dir(&paths.root_data_dir)
-            } else {
-                false
-            };
+
+            let active_relay_failover = refreshed_relays.as_deref().and_then(|list| {
+                reconcile_active_relay_after_cli_speed_test(
+                    &mut cfg,
+                    list,
+                    &failed_relay_ids,
+                    passed_count,
+                )
+            });
+            if active_relay_failover.is_some() {
+                config::save(paths, &cfg)?;
+            }
+
+            let live_reload_signaled =
+                if persisted_speed_updates > 0 || active_relay_failover.is_some() {
+                    signal_config_reload_for_data_dir(&paths.root_data_dir)
+                } else {
+                    false
+                };
 
             let mode_label = if reference_node.is_some() {
                 "dual_hop"
@@ -503,6 +544,11 @@ pub(super) async fn handle_preaccel(paths: &AppPaths, as_json: bool, action: Pre
                 "reference_note": &ref_note,
                 "tested_count": speed_results.len(),
                 "passed_count": passed_count,
+                "active_relay_failover": active_relay_failover.as_ref().map(|fo| json!({
+                    "from_relay_id": fo.from_relay_id,
+                    "to_relay_id": fo.to_relay_id,
+                    "to_relay_name": fo.to_relay_name,
+                })),
                 "results": &speed_results,
             });
             let out = json!({
@@ -534,6 +580,12 @@ pub(super) async fn handle_preaccel(paths: &AppPaths, as_json: bool, action: Pre
             let mut summary_lines = vec![header];
             if let Some(note) = ref_note {
                 summary_lines.push(format!("Note: {}", sanitize_log_line(&note)));
+            }
+            if let Some(ref fo) = active_relay_failover {
+                summary_lines.push(format!(
+                    "Failover: active relay `{}` failed speed test; switched active_relay_id to `{}` ({}).",
+                    fo.from_relay_id, fo.to_relay_id, fo.to_relay_name
+                ));
             }
             summary_lines.extend(human_lines);
             emit_output(as_json, &out, &summary_lines.join("\n"))
@@ -1528,4 +1580,188 @@ pub(super) async fn build_global_preaccel_status_payload(paths: &AppPaths) -> Re
     );
 
     Ok((out, human))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CliSpeedFailoverOutcome {
+    pub(super) from_relay_id: String,
+    pub(super) to_relay_id: String,
+    pub(super) to_relay_name: String,
+}
+
+/// After `catcloud preaccel test --speed` persists fresh pass/fail results, automatically switch
+/// `cfg.preaccel.active_relay_id` to the best healthy measured relay whenever `passed_count > 0`
+/// and the currently pinned `active_relay_id` explicitly failed in this speed test run.
+pub(super) fn reconcile_active_relay_after_cli_speed_test(
+    cfg: &mut AppConfig,
+    refreshed_relays: &[PreAccelRelay],
+    failed_relay_ids: &HashSet<String>,
+    passed_count: usize,
+) -> Option<CliSpeedFailoverOutcome> {
+    if passed_count == 0 {
+        return None;
+    }
+    let current_active_id = cfg
+        .preaccel
+        .active_relay_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    if !failed_relay_ids.contains(&current_active_id) {
+        return None;
+    }
+    let candidates: Vec<PreAccelRelay> = refreshed_relays
+        .iter()
+        .filter(|r| !failed_relay_ids.contains(&r.id))
+        .cloned()
+        .collect();
+    let best_id = pick_best_healthy_relay_id(&candidates, None)?;
+    if best_id == current_active_id {
+        return None;
+    }
+    let best_name = candidates
+        .iter()
+        .find(|r| r.id == best_id)
+        .map(|r| {
+            if r.name.trim().is_empty() {
+                r.id.clone()
+            } else {
+                r.name.trim().to_string()
+            }
+        })
+        .unwrap_or_else(|| best_id.clone());
+    cfg.preaccel.active_relay_id = Some(best_id.clone());
+    cfg.preaccel.dispatch_strategy = PreAccelDispatchStrategy::Fallback;
+    Some(CliSpeedFailoverOutcome {
+        from_relay_id: current_active_id,
+        to_relay_id: best_id,
+        to_relay_name: best_name,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catcloud_core::storage::{RELAY_FAILED_SPEED_SENTINEL_MBPS, Storage};
+
+    fn mk_relay(id: &str, name: &str, server: &str, priority: i32) -> PreAccelRelay {
+        PreAccelRelay {
+            id: id.to_string(),
+            name: name.to_string(),
+            provider: "aliyun".to_string(),
+            region: "CN-HZ".to_string(),
+            server: server.to_string(),
+            port: 443,
+            protocol: "anytls".to_string(),
+            password: "relay-password".to_string(),
+            priority,
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cli_speed_test_failure_clears_stale_health_and_switches_active_relay_to_best_healthy() {
+        let storage = Storage::open_in_memory().expect("open in-memory storage");
+
+        let mut hz_stale = mk_relay("r-hz", "Ali-HZ-AnyTLS", "203.0.113.10", 10);
+        hz_stale.last_probe_ms = Some(19.1);
+        hz_stale.last_mbps = Some(31.73);
+        hz_stale.last_up_mbps = Some(31.73);
+        hz_stale.last_down_mbps = Some(57.23);
+
+        let mut sh_healthy = mk_relay("r-sh", "Ali-SH-AnyTLS", "198.51.100.20", 20);
+        sh_healthy.last_probe_ms = Some(24.0);
+
+        let mut gz_slower = mk_relay("r-gz", "Tencent-GZ-AnyTLS", "198.51.100.30", 30);
+        gz_slower.last_probe_ms = Some(35.0);
+
+        storage.upsert_preaccel_relay(&hz_stale).unwrap();
+        storage.upsert_preaccel_relay(&sh_healthy).unwrap();
+        storage.upsert_preaccel_relay(&gz_slower).unwrap();
+
+        // Simulate CLI `preaccel test --speed`: HZ fails (`ok == false`), SH measures 42/68 Mbps,
+        // GZ measures 18/25 Mbps.
+        storage
+            .mark_preaccel_relay_probe_failed("r-hz", None)
+            .unwrap();
+        storage
+            .replace_preaccel_e2e_speed_metrics(
+                "r-sh",
+                None,
+                Some(42.0),
+                Some(68.0),
+                Some(Some("JP-01")),
+            )
+            .unwrap();
+        storage
+            .replace_preaccel_e2e_speed_metrics(
+                "r-gz",
+                None,
+                Some(18.0),
+                Some(25.0),
+                Some(Some("JP-01")),
+            )
+            .unwrap();
+
+        let refreshed = storage.list_preaccel_relays(false).unwrap();
+        let hz_after = refreshed.iter().find(|r| r.id == "r-hz").unwrap();
+        assert_eq!(hz_after.last_probe_ms, None);
+        assert_eq!(hz_after.last_up_mbps, Some(RELAY_FAILED_SPEED_SENTINEL_MBPS));
+        assert_eq!(
+            hz_after.last_down_mbps,
+            Some(RELAY_FAILED_SPEED_SENTINEL_MBPS)
+        );
+
+        let failed_ids: HashSet<String> = ["r-hz".to_string()].into_iter().collect();
+        let mut cfg = AppConfig::default();
+        cfg.preaccel.enabled = true;
+        cfg.preaccel.auto_failover = true;
+        cfg.preaccel.active_relay_id = Some("r-hz".to_string());
+        cfg.preaccel.dispatch_strategy = PreAccelDispatchStrategy::Fallback;
+
+        let failover =
+            reconcile_active_relay_after_cli_speed_test(&mut cfg, &refreshed, &failed_ids, 2)
+                .expect("failed active relay must failover to best healthy relay");
+        assert_eq!(failover.from_relay_id, "r-hz");
+        assert_eq!(failover.to_relay_id, "r-sh");
+        assert_eq!(failover.to_relay_name, "Ali-SH-AnyTLS");
+        assert_eq!(cfg.preaccel.active_relay_id.as_deref(), Some("r-sh"));
+        assert_eq!(
+            cfg.preaccel.dispatch_strategy,
+            PreAccelDispatchStrategy::Fallback
+        );
+
+        // Reloading config must place SH first and demote dead HZ behind healthy relays.
+        let plan = build_preaccel_compile_plan(&cfg.preaccel, &refreshed, &[])
+            .expect("compile plan after cli failover");
+        let fb_json = serde_json::to_value(&plan.proxy_groups[1]).expect("serialize fallback");
+        let fb_proxies: Vec<&str> = fb_json["proxies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(fb_proxies[0], "Ali-SH-AnyTLS");
+        assert_eq!(*fb_proxies.last().unwrap(), "DIRECT");
+
+        // When `passed_count == 0` (total outage), active_relay_id stays untouched.
+        let mut outage_cfg = AppConfig::default();
+        outage_cfg.preaccel.active_relay_id = Some("r-hz".to_string());
+        assert_eq!(
+            reconcile_active_relay_after_cli_speed_test(&mut outage_cfg, &refreshed, &failed_ids, 0),
+            None
+        );
+        assert_eq!(outage_cfg.preaccel.active_relay_id.as_deref(), Some("r-hz"));
+
+        // When current active relay passed, preserve stickiness (no needless switch).
+        let mut sticky_cfg = AppConfig::default();
+        sticky_cfg.preaccel.active_relay_id = Some("r-gz".to_string());
+        assert_eq!(
+            reconcile_active_relay_after_cli_speed_test(&mut sticky_cfg, &refreshed, &failed_ids, 2),
+            None
+        );
+        assert_eq!(sticky_cfg.preaccel.active_relay_id.as_deref(), Some("r-gz"));
+    }
 }
