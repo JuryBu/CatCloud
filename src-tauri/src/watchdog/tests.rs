@@ -11,6 +11,7 @@ use catcloud_core::strategy::health_pool::{
 
 use crate::commands;
 
+use super::WATCHDOG_STORM_WAKE_COOLDOWN;
 use super::policy::{
     DualProbeHealth, WatchdogFailoverTrigger, WatchdogTickDecision,
     build_watchdog_candidate_traces, build_watchdog_cooldown_entries,
@@ -1202,4 +1203,103 @@ fn session_storm_sustained_180s_window_catches_periodic_dripping_failures() {
             "post-reset sustained errors must start from zero"
         );
     }
+}
+
+#[test]
+fn session_storm_tracker_global_relay_failover_reset_suppresses_residual_errors_for_12s_then_recovers()
+{
+    let mut tracker = SessionStormTracker::new();
+    let t0 = Instant::now();
+    let tw_line = "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:54430(app.exe) --> chatgpt.com:443 error: 2xp.fireduocc.com:22508 connect error: use of closed network connection";
+    let jp_line = "[TCP] dial 日本独立组 (match Match/) 127.0.0.1:54431(app.exe) --> api.github.com:443 error: io: read/write on closed pipe";
+
+    // Accumulate a pending storm alert on 台湾多选组 and partial errors on 日本独立组 caused by
+    // a failing domestic pre-acceleration relay.
+    for i in 0..6u64 {
+        let _ = tracker.observe_log("warning", tw_line, t0 + Duration::from_millis(i * 200));
+    }
+    for i in 0..4u64 {
+        let _ = tracker.observe_log("warning", jp_line, t0 + Duration::from_millis(i * 200));
+    }
+
+    // Domestic relay guard fails over / drains faulty relay at t0 + 2s: all buffered errors and
+    // pending alerts across every group must clear and enter a 12s grace window.
+    let reset_at = t0 + Duration::from_secs(2);
+    tracker.reset_all_groups_after_relay_failover(reset_at);
+    assert!(tracker.is_in_relay_failover_grace(reset_at + Duration::from_secs(1)));
+    assert!(
+        tracker
+            .drain_pending_alerts(reset_at + Duration::from_millis(100))
+            .is_empty(),
+        "pending storm alerts emitted by a broken domestic relay must be cleared"
+    );
+
+    // 10 residual errors within the 12s post-failover grace window must NOT blame any exit group.
+    for i in 0..10u64 {
+        assert!(
+            tracker
+                .observe_log(
+                    "warning",
+                    tw_line,
+                    reset_at + Duration::from_secs(1) + Duration::from_millis(i * 500),
+                )
+                .is_none(),
+            "residual relay-teardown errors within 12s must never trigger exit-node storm"
+        );
+        assert!(
+            tracker
+                .observe_log(
+                    "warning",
+                    jp_line,
+                    reset_at + Duration::from_secs(1) + Duration::from_millis(i * 500),
+                )
+                .is_none(),
+        );
+    }
+
+    // Once the 12s grace window expires, genuine overseas exit-node storms must trigger normally.
+    let after_grace = reset_at + WATCHDOG_STORM_WAKE_COOLDOWN + Duration::from_secs(1);
+    assert!(!tracker.is_in_relay_failover_grace(after_grace));
+    for i in 0..5u64 {
+        assert!(
+            tracker
+                .observe_log(
+                    "warning",
+                    tw_line,
+                    after_grace + Duration::from_millis(i * 300),
+                )
+                .is_none()
+        );
+    }
+    let genuine = tracker
+        .observe_log("warning", tw_line, after_grace + Duration::from_secs(2))
+        .expect("genuine exit-node burst after 12s grace window must still alert");
+    assert_eq!(genuine.group_name, "台湾多选组");
+    assert_eq!(genuine.burst_count, 6);
+    assert_eq!(genuine.window_secs, 10);
+
+    // Runner helper clears same-tick storms whenever the domestic relay guard mitigated/observed a
+    // faulty relay OR a concurrent control-plane relay failover grace window is active.
+    use super::preaccel_guard::PreAccelGuardTickOutcome;
+    use super::runner::should_clear_pending_storms_after_relay_guard;
+    assert!(should_clear_pending_storms_after_relay_guard(
+        PreAccelGuardTickOutcome::MitigatedFaultyRelay,
+        false
+    ));
+    assert!(should_clear_pending_storms_after_relay_guard(
+        PreAccelGuardTickOutcome::FaultyRelayObserved,
+        false
+    ));
+    assert!(should_clear_pending_storms_after_relay_guard(
+        PreAccelGuardTickOutcome::Noop,
+        true
+    ));
+    assert!(!should_clear_pending_storms_after_relay_guard(
+        PreAccelGuardTickOutcome::Noop,
+        false
+    ));
+    assert!(!should_clear_pending_storms_after_relay_guard(
+        PreAccelGuardTickOutcome::SmoothRestored,
+        false
+    ));
 }

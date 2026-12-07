@@ -124,6 +124,7 @@ pub struct SessionStormTracker {
     sustained_group_errors: HashMap<String, VecDeque<Instant>>,
     last_triggered_at: HashMap<String, Instant>,
     pending_alerts: HashMap<String, SessionStormAlert>,
+    relay_failover_suppress_until: Option<Instant>,
 }
 
 impl SessionStormTracker {
@@ -173,6 +174,12 @@ impl SessionStormTracker {
             }
             DialLogClassification::ProxyGroupSessionError { group_name } => {
                 if self.direct_errors.len() >= WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD {
+                    return None;
+                }
+                if self
+                    .relay_failover_suppress_until
+                    .is_some_and(|until| now < until)
+                {
                     return None;
                 }
                 // Drop residual tail errors during the 12-second post-trigger cooldown before
@@ -325,5 +332,23 @@ impl SessionStormTracker {
         self.sustained_group_errors.remove(key);
         self.pending_alerts.remove(key);
         self.last_triggered_at.insert(key.to_string(), now);
+    }
+
+    /// Clear all buffered per-group dial errors and pending storm alerts, and enter a short
+    /// global post-failover grace window (`WATCHDOG_STORM_WAKE_COOLDOWN`, 12s) after a domestic
+    /// pre-acceleration relay failover or faulty-relay zombie drain, so residual `closed pipe` /
+    /// timeout errors emitted by the departing relay are never misattributed to innocent overseas
+    /// exit nodes.
+    pub fn reset_all_groups_after_relay_failover(&mut self, now: Instant) {
+        self.group_errors.clear();
+        self.sustained_group_errors.clear();
+        self.pending_alerts.clear();
+        self.relay_failover_suppress_until = Some(now + WATCHDOG_STORM_WAKE_COOLDOWN);
+    }
+
+    /// Return `true` while the post-relay-failover global storm grace window is still active.
+    pub fn is_in_relay_failover_grace(&self, now: Instant) -> bool {
+        self.relay_failover_suppress_until
+            .is_some_and(|until| now < until)
     }
 }

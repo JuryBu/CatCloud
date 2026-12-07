@@ -806,6 +806,24 @@ impl AppState {
         }
     }
 
+    /// Clear buffered storm logs across all proxy groups and enter a short global grace window
+    /// after domestic pre-acceleration relay failover / faulty-relay zombie drain so relay
+    /// teardown errors are never falsely blamed on innocent overseas exit nodes.
+    pub fn reset_all_session_storms_after_relay_failover(&self) {
+        if let Ok(mut tracker) = self.session_storm_tracker.lock() {
+            tracker.reset_all_groups_after_relay_failover(Instant::now());
+        }
+    }
+
+    /// Return `true` while the global post-relay-failover storm grace window is still active
+    /// (covering concurrent control-plane drains triggered from `commands/preaccel/ctrl.rs`).
+    pub fn is_in_relay_failover_storm_grace(&self) -> bool {
+        self.session_storm_tracker
+            .lock()
+            .ok()
+            .is_some_and(|tracker| tracker.is_in_relay_failover_grace(Instant::now()))
+    }
+
     /// Signal any in-flight update package download to abort immediately.
     pub fn cancel_in_flight_update_download(&self) {
         if let Ok(guard) = self.update_download_cancel.lock() {

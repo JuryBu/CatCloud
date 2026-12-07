@@ -22,7 +22,9 @@ use super::policy::{
     resolve_effective_watchdog_switch_close_policy,
     resolve_node_compiled_proxy, should_suppress_watchdog_for_high_throughput,
 };
-use super::preaccel_guard::{PreAccelGuardState, maybe_run_preaccel_guard_tick};
+use super::preaccel_guard::{
+    PreAccelGuardState, PreAccelGuardTickOutcome, maybe_run_preaccel_guard_tick,
+};
 use super::probes::{
     maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput,
     probe_compiled_proxy_dual_health_with_retry, probe_node_batch_bounded,
@@ -32,6 +34,20 @@ use super::{
     WATCHDOG_MAX_FAILOVER_CANDIDATES, WATCHDOG_RECOVERY_LIMIT, WATCHDOG_STORM_STRIKE_WINDOW,
     WATCHDOG_STORM_WAKE_DEBOUNCE_MS, WATCHDOG_SWEEP_BATCH_SIZE, WATCHDOG_SWEEP_TIMEOUT_MS,
 };
+
+/// Decide whether same-tick drained proxy-group storm alerts must be cleared after the domestic
+/// pre-acceleration guard runs (or while a concurrent control-plane relay failover grace window is
+/// active), preventing broken domestic relays from falsely blaming innocent overseas exit nodes.
+pub(super) fn should_clear_pending_storms_after_relay_guard(
+    outcome: PreAccelGuardTickOutcome,
+    in_relay_failover_grace: bool,
+) -> bool {
+    matches!(
+        outcome,
+        PreAccelGuardTickOutcome::MitigatedFaultyRelay
+            | PreAccelGuardTickOutcome::FaultyRelayObserved
+    ) || in_relay_failover_grace
+}
 
 pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
     let app_h = app.clone();
@@ -116,7 +132,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
 
             let mut pending_storms = st.drain_session_storm_alerts();
             let high_throughput = is_watchdog_high_throughput(&st);
-            let has_pending_storms = !pending_storms.is_empty();
+            let mut has_pending_storms = !pending_storms.is_empty();
 
             let secret = st.adapter.controller_secret().await;
             let ctrl_host = match rt.controller_host.trim() {
@@ -128,8 +144,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             // Domestic pre-acceleration runtime health guard: runs at most once every 45s (or
             // promptly during confirmed session storms) when `preaccel.enabled && auto_failover`,
             // failing over broken/high-latency/degraded relays before overseas node checks run.
+            let mut relay_guard_outcome = PreAccelGuardTickOutcome::Noop;
             if !(woken_by_storm && !has_pending_storms) {
-                maybe_run_preaccel_guard_tick(
+                relay_guard_outcome = maybe_run_preaccel_guard_tick(
                     &app_h,
                     &st,
                     &cfg,
@@ -142,11 +159,33 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     &mut preaccel_guard_state,
                 )
                 .await;
+                if should_clear_pending_storms_after_relay_guard(
+                    relay_guard_outcome,
+                    st.is_in_relay_failover_storm_grace(),
+                ) && !pending_storms.is_empty()
+                {
+                    tracing::debug!(
+                        suppressed_groups = pending_storms.len(),
+                        outcome = ?relay_guard_outcome,
+                        "cleared same-tick proxy-group storm alerts after domestic relay failover/observation"
+                    );
+                    pending_storms.clear();
+                    has_pending_storms = false;
+                }
                 if st.shutting_down.load(Ordering::SeqCst)
                     || st.probe_running.load(Ordering::SeqCst)
                 {
                     continue;
                 }
+            }
+
+            // Skip overseas probing on this tick if we were only woken by a storm that has now
+            // been attributed to a domestic relay, or if the domestic relay just switched/degraded
+            // (give the newly selected relay / DIRECT path one tick to settle before judging exits).
+            if (woken_by_storm && !has_pending_storms)
+                || relay_guard_outcome == PreAccelGuardTickOutcome::MitigatedFaultyRelay
+            {
+                continue;
             }
 
             // Guard #1: suppress routine probing & reset failure counters whenever sustained
@@ -171,10 +210,6 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 tracing::debug!(
                     "group strategy watchdog skipped routine round: active high-throughput transfer detected"
                 );
-                continue;
-            }
-
-            if woken_by_storm && !has_pending_storms {
                 continue;
             }
 

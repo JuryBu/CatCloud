@@ -772,9 +772,7 @@ async fn fetch_youtube_gl(
             return Some(code);
         }
 
-        let bytes = drain_capped_body(resp, MAX_INSPECT_BODY_BYTES)
-            .await
-            .unwrap_or_default();
+        let bytes = drain_capped_body_best_effort(resp, MAX_INSPECT_BODY_BYTES).await;
         let body = String::from_utf8_lossy(&bytes);
         return parse_youtube_gl(header_gl.as_deref(), &body);
     }
@@ -1060,11 +1058,19 @@ async fn collect_google_clean_signals_with_home_passes(
                 None
             }
         });
-        let bytes = drain_capped_body(resp, 64 * 1024)
-            .await
-            .unwrap_or_default();
-        let body = String::from_utf8_lossy(&bytes).into_owned();
-        (Some(status), redirect_loc, Some(body))
+        let redirect_restricted = redirect_loc
+            .as_deref()
+            .is_some_and(is_ai_studio_restricted_location);
+        if matches!(status, 403 | 451) || redirect_restricted {
+            return (Some(status), redirect_loc, Some(String::new()));
+        }
+        match drain_capped_body(resp, 64 * 1024).await {
+            Ok(bytes) => {
+                let body = String::from_utf8_lossy(&bytes).into_owned();
+                (Some(status), redirect_loc, Some(body))
+            }
+            Err(_) => (None, None, None),
+        }
     };
 
     let cf_fut = async {
@@ -2449,9 +2455,16 @@ async fn run_builtin_ai_semantic_unlock_probe(
                     Ok(resp) => {
                         let status = resp.status().as_u16();
                         let elapsed_ms = round2(started.elapsed().as_secs_f64() * 1000.0);
-                        let bytes = drain_capped_body(resp, 32 * 1024).await.unwrap_or_default();
-                        let body = String::from_utf8_lossy(&bytes).into_owned();
-                        (Some(status), Some(body), Some(elapsed_ms))
+                        match drain_capped_body(resp, 32 * 1024).await {
+                            Ok(bytes) => {
+                                let body = String::from_utf8_lossy(&bytes).into_owned();
+                                (Some(status), Some(body), Some(elapsed_ms))
+                            }
+                            Err(_) if matches!(status, 403 | 429 | 451) => {
+                                (Some(status), Some(String::new()), Some(elapsed_ms))
+                            }
+                            Err(_) => (None, None, None),
+                        }
                     }
                     Err(_) => (None, None, None),
                 }
@@ -2466,9 +2479,16 @@ async fn run_builtin_ai_semantic_unlock_probe(
                 {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
-                        let bytes = drain_capped_body(resp, 16 * 1024).await.unwrap_or_default();
-                        let body = String::from_utf8_lossy(&bytes).into_owned();
-                        (Some(status), Some(body))
+                        match drain_capped_body(resp, 16 * 1024).await {
+                            Ok(bytes) => {
+                                let body = String::from_utf8_lossy(&bytes).into_owned();
+                                (Some(status), Some(body))
+                            }
+                            Err(_) if matches!(status, 403 | 429 | 451) => {
+                                (Some(status), Some(String::new()))
+                            }
+                            Err(_) => (None, None),
+                        }
                     }
                     Err(_) => (None, None),
                 }
@@ -2507,9 +2527,16 @@ async fn run_builtin_ai_semantic_unlock_probe(
                     Ok(resp) => {
                         let status = resp.status().as_u16();
                         let elapsed_ms = round2(started.elapsed().as_secs_f64() * 1000.0);
-                        let bytes = drain_capped_body(resp, 32 * 1024).await.unwrap_or_default();
-                        let body = String::from_utf8_lossy(&bytes).into_owned();
-                        (Some(status), Some(body), Some(elapsed_ms))
+                        match drain_capped_body(resp, 32 * 1024).await {
+                            Ok(bytes) => {
+                                let body = String::from_utf8_lossy(&bytes).into_owned();
+                                (Some(status), Some(body), Some(elapsed_ms))
+                            }
+                            Err(_) if matches!(status, 403 | 429 | 451) => {
+                                (Some(status), Some(String::new()), Some(elapsed_ms))
+                            }
+                            Err(_) => (None, None, None),
+                        }
                     }
                     Err(_) => (None, None, None),
                 }
@@ -2524,9 +2551,16 @@ async fn run_builtin_ai_semantic_unlock_probe(
                 {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
-                        let bytes = drain_capped_body(resp, 16 * 1024).await.unwrap_or_default();
-                        let body = String::from_utf8_lossy(&bytes).into_owned();
-                        (Some(status), Some(body))
+                        match drain_capped_body(resp, 16 * 1024).await {
+                            Ok(bytes) => {
+                                let body = String::from_utf8_lossy(&bytes).into_owned();
+                                (Some(status), Some(body))
+                            }
+                            Err(_) if matches!(status, 403 | 429 | 451) => {
+                                (Some(status), Some(String::new()))
+                            }
+                            Err(_) => (None, None),
+                        }
                     }
                     Err(_) => (None, None),
                 }
@@ -2546,122 +2580,7 @@ async fn run_builtin_ai_semantic_unlock_probe(
             (ok, api_ms, detail, Some(ip_sig))
         }
         "builtin_unlock_gemini" => {
-            let app_fut = async {
-                let started = Instant::now();
-                let mut current_url = GEMINI_APP_URL.to_string();
-                let mut final_res: (Option<u16>, Option<String>, Option<String>, Option<f64>) =
-                    (None, None, None, None);
-
-                // Explicit up-to-3-hop manual redirect walk under a single shared timeout budget
-                // so both `Policy::none()` and auto-redirecting clients capture `/sorry/`,
-                // `google.com.hk`, `available_regions`, or `/faq` immediately without false-killing
-                // benign 302 locale redirects or exceeding the overall timeout budget.
-                for hop in 0..=3 {
-                    let remaining = timeout.saturating_sub(started.elapsed());
-                    if remaining < Duration::from_millis(250) {
-                        final_res = (None, None, Some("timeout".to_string()), None);
-                        break;
-                    }
-                    match client
-                        .get(&current_url)
-                        .header(reqwest::header::USER_AGENT, PROBE_BROWSER_UA)
-                        .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-                        .header(COOKIE, "SOCS=CAI")
-                        .timeout(remaining)
-                        .send()
-                        .await
-                    {
-                        Ok(resp) => {
-                            let status = resp.status().as_u16();
-                            let elapsed_ms = round2(started.elapsed().as_secs_f64() * 1000.0);
-                            let loc_header = resp
-                                .headers()
-                                .get(LOCATION)
-                                .and_then(|v| v.to_str().ok())
-                                .map(ToString::to_string);
-                            let final_url = resp.url().to_string();
-
-                            if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                                let _ = drain_capped_body(resp, 4 * 1024).await;
-                                if let Some(ref loc_str) = loc_header {
-                                    let loc_lower = loc_str.to_ascii_lowercase();
-                                    let loc_restricted = is_ai_studio_restricted_location(loc_str)
-                                        || is_google_sorry_or_cn_location(loc_str)
-                                        || loc_lower.contains("/faq");
-                                    let loc_auth_wall = !loc_restricted
-                                        && (loc_lower.contains("://accounts.google.com")
-                                            || loc_lower.contains("://consent.google.com")
-                                            || loc_lower.contains("/servicelogin"));
-                                    if loc_restricted || loc_auth_wall || hop == 3 {
-                                        final_res = (
-                                            Some(status),
-                                            Some(loc_str.clone()),
-                                            None,
-                                            Some(elapsed_ms),
-                                        );
-                                        break;
-                                    }
-                                    let joined = Url::parse(&current_url)
-                                        .ok()
-                                        .and_then(|base| base.join(loc_str.trim()).ok())
-                                        .map(|u| u.to_string());
-                                    let next_url = joined.unwrap_or_else(|| loc_str.clone());
-                                    if next_url.starts_with("http://")
-                                        || next_url.starts_with("https://")
-                                    {
-                                        current_url = next_url;
-                                        continue;
-                                    }
-                                }
-                                final_res = (
-                                    Some(status),
-                                    loc_header.or(Some(final_url)),
-                                    None,
-                                    Some(elapsed_ms),
-                                );
-                                break;
-                            }
-
-                            let effective_url = loc_header
-                                .filter(|loc| {
-                                    is_ai_studio_restricted_location(loc)
-                                        || is_google_sorry_or_cn_location(loc)
-                                        || loc.to_ascii_lowercase().contains("/faq")
-                                })
-                                .unwrap_or(final_url);
-                            let bytes = drain_capped_body(resp, 192 * 1024)
-                                .await
-                                .unwrap_or_default();
-                            let body = String::from_utf8_lossy(&bytes).into_owned();
-                            final_res = (
-                                Some(status),
-                                Some(effective_url),
-                                Some(body),
-                                Some(elapsed_ms),
-                            );
-                            break;
-                        }
-                        Err(err) => {
-                            let tag = if err.is_timeout() {
-                                "timeout"
-                            } else if err.is_connect() {
-                                "connect"
-                            } else if err.is_redirect() {
-                                "redirect"
-                            } else if err.is_decode() {
-                                "decode"
-                            } else if err.is_body() {
-                                "body"
-                            } else {
-                                "http"
-                            };
-                            final_res = (None, None, Some(tag.to_string()), None);
-                            break;
-                        }
-                    }
-                }
-                final_res
-            };
+            let app_fut = fetch_gemini_app_status(client, GEMINI_APP_URL, timeout);
             let cloudcode_fut = async {
                 match client
                     .post(ANTIGRAVITY_CLOUDCODE_URL)
@@ -2673,9 +2592,16 @@ async fn run_builtin_ai_semantic_unlock_probe(
                 {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
-                        let bytes = drain_capped_body(resp, 16 * 1024).await.unwrap_or_default();
-                        let body = String::from_utf8_lossy(&bytes).into_owned();
-                        (Some(status), Some(body))
+                        match drain_capped_body(resp, 16 * 1024).await {
+                            Ok(bytes) => {
+                                let body = String::from_utf8_lossy(&bytes).into_owned();
+                                (Some(status), Some(body))
+                            }
+                            Err(_) if matches!(status, 403 | 451) => {
+                                (Some(status), Some(String::new()))
+                            }
+                            Err(_) => (None, None),
+                        }
                     }
                     Err(_) => (None, None),
                 }
@@ -2725,18 +2651,32 @@ async fn run_builtin_ai_semantic_unlock_probe(
                             .get(CONTENT_TYPE)
                             .and_then(|v| v.to_str().ok())
                             .map(ToString::to_string);
-                        let bytes = drain_capped_body(resp, 32 * 1024).await.unwrap_or_default();
-                        let body = String::from_utf8_lossy(&bytes).into_owned();
-                        (
-                            WindsurfApiResponseSignals {
-                                status: Some(status),
-                                via_header,
-                                has_accept_post,
-                                content_type,
-                                body: Some(body),
-                            },
-                            Some(elapsed_ms),
-                        )
+                        match drain_capped_body(resp, 32 * 1024).await {
+                            Ok(bytes) => {
+                                let body = String::from_utf8_lossy(&bytes).into_owned();
+                                (
+                                    WindsurfApiResponseSignals {
+                                        status: Some(status),
+                                        via_header,
+                                        has_accept_post,
+                                        content_type,
+                                        body: Some(body),
+                                    },
+                                    Some(elapsed_ms),
+                                )
+                            }
+                            Err(_) if matches!(status, 403 | 429 | 451) => (
+                                WindsurfApiResponseSignals {
+                                    status: Some(status),
+                                    via_header,
+                                    has_accept_post,
+                                    content_type,
+                                    body: Some(String::new()),
+                                },
+                                Some(elapsed_ms),
+                            ),
+                            Err(_) => (WindsurfApiResponseSignals::default(), None),
+                        }
                     }
                     Err(_) => (WindsurfApiResponseSignals::default(), None),
                 }
@@ -2751,10 +2691,14 @@ async fn run_builtin_ai_semantic_unlock_probe(
                 {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
-                        let bytes = drain_capped_body(resp, 8 * 1024).await.unwrap_or_default();
+                        if matches!(status, 403 | 451) {
+                            return Some(false);
+                        }
+                        let Ok(bytes) = drain_capped_body(resp, 8 * 1024).await else {
+                            return None;
+                        };
                         let body = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-                        let blocked = matches!(status, 403 | 451)
-                            || WINDSURF_BLOCK_MARKERS.iter().any(|m| body.contains(m));
+                        let blocked = WINDSURF_BLOCK_MARKERS.iter().any(|m| body.contains(m));
                         Some(!blocked && status < 500)
                     }
                     Err(_) => None,
@@ -3684,6 +3628,221 @@ fn parse_http_method(raw: &str) -> CatResult<Method> {
     }
     Method::from_bytes(trimmed.as_bytes())
         .map_err(|e| CatError::Validation(format!("invalid HTTP method `{raw}`: {e}")))
+}
+
+fn body_read_error_tag(err: &CatError) -> &'static str {
+    match err {
+        CatError::Http(http_err) if http_err.is_timeout() => return "body_timeout",
+        CatError::Io(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut => {
+            return "body_timeout";
+        }
+        _ => {}
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let lower = e.to_string().to_ascii_lowercase();
+        if lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("deadline")
+            || lower.contains("elapsed")
+        {
+            return "body_timeout";
+        }
+        cur = e.source();
+    }
+    "body_read_error"
+}
+
+/// Fetch `gemini.google.com/app` (up to 3 redirect hops within `timeout`) without swallowing
+/// response-body read timeouts into an empty 200 body.
+///
+/// Key invariants:
+/// - Authoritative denials (`403`/`429`/`451`, restricted redirect/URL, auth/consent wall)
+///   preserve `Some(status)` even if draining the body times out, so real geo/risk blocks are
+///   never whitewashed.
+/// - On an unrestricted HTTP `200`, a body read timeout/reset or silent 0-byte truncation maps
+///   to `(None, Some(effective_url), Some("body_timeout" | "body_read_error" | "empty_body"), None)`
+///   so `evaluate_gemini_antigravity_semantic_unlock` reports `app=request_failed(...)` and
+///   `account_guard` classifies it as `Inconclusive` instead of false-killing healthy nodes with
+///   `missing_gemini_eligibility_marker`.
+async fn fetch_gemini_app_status(
+    client: &reqwest::Client,
+    start_url: &str,
+    timeout: Duration,
+) -> (Option<u16>, Option<String>, Option<String>, Option<f64>) {
+    let started = Instant::now();
+    let mut current_url = start_url.to_string();
+    let mut final_res: (Option<u16>, Option<String>, Option<String>, Option<f64>) =
+        (None, None, None, None);
+
+    for hop in 0..=3 {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining < Duration::from_millis(250) {
+            final_res = (None, None, Some("timeout".to_string()), None);
+            break;
+        }
+        match client
+            .get(&current_url)
+            .header(reqwest::header::USER_AGENT, PROBE_BROWSER_UA)
+            .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(COOKIE, "SOCS=CAI")
+            .timeout(remaining)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let elapsed_ms = round2(started.elapsed().as_secs_f64() * 1000.0);
+                let loc_header = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                let final_url = resp.url().to_string();
+
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    if let Some(ref loc_str) = loc_header {
+                        let loc_lower = loc_str.to_ascii_lowercase();
+                        let loc_restricted = is_ai_studio_restricted_location(loc_str)
+                            || is_google_sorry_or_cn_location(loc_str)
+                            || loc_lower.contains("/faq");
+                        let loc_auth_wall = !loc_restricted
+                            && (loc_lower.contains("://accounts.google.com")
+                                || loc_lower.contains("://consent.google.com")
+                                || loc_lower.contains("/servicelogin"));
+                        if loc_restricted || loc_auth_wall || hop == 3 {
+                            final_res = (
+                                Some(status),
+                                Some(loc_str.clone()),
+                                None,
+                                Some(elapsed_ms),
+                            );
+                            break;
+                        }
+                        let joined = Url::parse(&current_url)
+                            .ok()
+                            .and_then(|base| base.join(loc_str.trim()).ok())
+                            .map(|u| u.to_string());
+                        let next_url = joined.unwrap_or_else(|| loc_str.clone());
+                        if next_url.starts_with("http://") || next_url.starts_with("https://") {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(150),
+                                drain_capped_body(resp, 4 * 1024),
+                            )
+                            .await;
+                            current_url = next_url;
+                            continue;
+                        }
+                    }
+                    final_res = (
+                        Some(status),
+                        loc_header.or(Some(final_url)),
+                        None,
+                        Some(elapsed_ms),
+                    );
+                    break;
+                }
+
+                let effective_url = loc_header
+                    .filter(|loc| {
+                        is_ai_studio_restricted_location(loc)
+                            || is_google_sorry_or_cn_location(loc)
+                            || loc.to_ascii_lowercase().contains("/faq")
+                    })
+                    .unwrap_or(final_url);
+                let effective_lower = effective_url.to_ascii_lowercase();
+                let url_restricted = is_ai_studio_restricted_location(&effective_url)
+                    || is_google_sorry_or_cn_location(&effective_url)
+                    || effective_lower.contains("/faq");
+                let is_auth_wall = !url_restricted
+                    && (effective_lower.contains("://accounts.google.com")
+                        || effective_lower.contains("://consent.google.com")
+                        || effective_lower.contains("/servicelogin"));
+                let authoritative_header_denial =
+                    matches!(status, 403 | 429 | 451) || url_restricted || is_auth_wall;
+
+                if authoritative_header_denial {
+                    final_res = (
+                        Some(status),
+                        Some(effective_url),
+                        Some(String::new()),
+                        Some(elapsed_ms),
+                    );
+                    break;
+                }
+
+                match drain_capped_body(resp, 192 * 1024).await {
+                    Ok(bytes) => {
+                        if status == 200 && bytes.is_empty() {
+                            final_res = (
+                                None,
+                                Some(effective_url),
+                                Some("empty_body".to_string()),
+                                None,
+                            );
+                        } else {
+                            let body = String::from_utf8_lossy(&bytes).into_owned();
+                            final_res = (
+                                Some(status),
+                                Some(effective_url),
+                                Some(body),
+                                Some(elapsed_ms),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        final_res = (
+                            None,
+                            Some(effective_url),
+                            Some(body_read_error_tag(&err).to_string()),
+                            None,
+                        );
+                    }
+                }
+                break;
+            }
+            Err(err) => {
+                let tag = if err.is_timeout() {
+                    "timeout"
+                } else if err.is_connect() {
+                    "connect"
+                } else if err.is_redirect() {
+                    "redirect"
+                } else if err.is_decode() {
+                    "decode"
+                } else if err.is_body() {
+                    "body"
+                } else {
+                    "http"
+                };
+                final_res = (None, None, Some(tag.to_string()), None);
+                break;
+            }
+        }
+    }
+    final_res
+}
+
+async fn drain_capped_body_best_effort(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    if max_bytes == 0 {
+        return out;
+    }
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    out
 }
 
 async fn drain_capped_body(mut resp: reqwest::Response, max_bytes: usize) -> CatResult<Vec<u8>> {
@@ -5621,6 +5780,361 @@ mod tests {
             "detail={:?}",
             tiny_rec.detail
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_app_body_timeout_and_empty_body_are_inconclusive_while_real_denials_stay_blocked() {
+        use crate::probe::account_guard::{
+            AccountGuardService, AccountGuardVerdict, classify_account_guard_records,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.contains("/stall-200") {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n<html><head>",
+                            )
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    } else if first_line.contains("/empty-200") {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else if first_line.contains("/stall-403") {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    } else if first_line.contains("/missing-marker-200") {
+                        let body = b"<html><body>Gemini landing shell without eligibility token</body></html>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                        let _ = socket.write_all(body).await;
+                    } else if first_line.contains("/eligible-200") {
+                        let body = b"<html><script>window.WIZ_global_data={'45631641':true};</script></html>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                        let _ = socket.write_all(body).await;
+                    } else if first_line.contains("/redir-sorry") {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 302 Found\r\nLocation: https://www.google.com/sorry/index\r\nContent-Length: 512\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    } else if first_line.contains("/redir-to-stall") {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 302 Found\r\nLocation: /stall-200\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else if first_line.contains("/trunc-eof") {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n<html>partial",
+                            )
+                            .await;
+                        let _ = socket.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let clean_ip = IpPuritySignals {
+            country_code: Some("TW".to_string()),
+            ip_clean: Some(true),
+            ip_risk_level: "clean".to_string(),
+            ip_asn: Some("AS3462".to_string()),
+            ..Default::default()
+        };
+        let make_records = |gemini_ok: bool, gemini_detail: String| {
+            vec![
+                ProbeResultRecord {
+                    probe_id: "builtin_google_cn".to_string(),
+                    ok: true,
+                    google_clean: Some(true),
+                    yt_gl: Some("TW".to_string()),
+                    cf_loc: Some("TW".to_string()),
+                    detail: Some("google_clean=true".to_string()),
+                    ..Default::default()
+                },
+                ProbeResultRecord {
+                    probe_id: "builtin_unlock_gemini".to_string(),
+                    ok: gemini_ok,
+                    ip_clean: Some(true),
+                    ip_risk_level: Some("clean".to_string()),
+                    detail: Some(gemini_detail),
+                    ..Default::default()
+                },
+            ]
+        };
+
+        // 1. Evening slow-body timeout on HTTP 200 MUST report request_failed(body_timeout) -> Inconclusive
+        let (st, url, body, ms) = fetch_gemini_app_status(
+            &client,
+            &format!("http://127.0.0.1:{port}/stall-200"),
+            Duration::from_millis(500),
+        )
+        .await;
+        assert_eq!(st, None, "body timeout must not emit fake HTTP 200");
+        assert_eq!(ms, None);
+        assert_eq!(body.as_deref(), Some("body_timeout"));
+        let (ok1, detail1) = evaluate_gemini_antigravity_semantic_unlock(
+            st,
+            url.as_deref(),
+            body.as_deref(),
+            Some(401),
+            Some("{\"error\":{\"status\":\"UNAUTHENTICATED\"}}"),
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &clean_ip,
+        );
+        assert!(!ok1);
+        assert!(detail1.contains("app=request_failed(body_timeout)"), "detail={detail1}");
+        assert!(!detail1.contains("missing_gemini_eligibility_marker"), "detail={detail1}");
+        let v1 = classify_account_guard_records(
+            &make_records(ok1, detail1),
+            &[AccountGuardService::GoogleClean, AccountGuardService::Gemini],
+            Some("TW"),
+            Some("clean"),
+        );
+        assert!(matches!(v1, AccountGuardVerdict::Inconclusive { .. }), "v1={v1:?}");
+
+        // 2. Silent 0-byte HTTP 200 truncation -> request_failed(empty_body) -> Inconclusive
+        let (st2, url2, body2, _) = fetch_gemini_app_status(
+            &client,
+            &format!("http://127.0.0.1:{port}/empty-200"),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(st2, None);
+        assert_eq!(body2.as_deref(), Some("empty_body"));
+        let (ok2, detail2) = evaluate_gemini_antigravity_semantic_unlock(
+            st2,
+            url2.as_deref(),
+            body2.as_deref(),
+            Some(401),
+            Some("{\"error\":{\"status\":\"UNAUTHENTICATED\"}}"),
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &clean_ip,
+        );
+        assert!(!ok2);
+        assert!(detail2.contains("app=request_failed(empty_body)"), "detail={detail2}");
+        let v2 = classify_account_guard_records(
+            &make_records(ok2, detail2),
+            &[AccountGuardService::GoogleClean, AccountGuardService::Gemini],
+            Some("TW"),
+            Some("clean"),
+        );
+        assert!(matches!(v2, AccountGuardVerdict::Inconclusive { .. }), "v2={v2:?}");
+
+        // 3. Authoritative HTTP 403 whose body stalls MUST STILL produce RiskDetected (never whitewashed!)
+        let (st3, url3, body3, _) = fetch_gemini_app_status(
+            &client,
+            &format!("http://127.0.0.1:{port}/stall-403"),
+            Duration::from_millis(500),
+        )
+        .await;
+        assert_eq!(st3, Some(403));
+        let (ok3, detail3) = evaluate_gemini_antigravity_semantic_unlock(
+            st3,
+            url3.as_deref(),
+            body3.as_deref(),
+            Some(401),
+            Some("{\"error\":{\"status\":\"UNAUTHENTICATED\"}}"),
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &clean_ip,
+        );
+        assert!(!ok3);
+        assert!(detail3.contains("app=blocked(status=403"), "detail={detail3}");
+        let v3 = classify_account_guard_records(
+            &make_records(ok3, detail3),
+            &[AccountGuardService::GoogleClean, AccountGuardService::Gemini],
+            Some("TW"),
+            Some("clean"),
+        );
+        assert!(matches!(v3, AccountGuardVerdict::RiskDetected { .. }), "v3={v3:?}");
+
+        // 4. Genuine complete non-empty HTTP 200 missing eligibility markers STILL produces RiskDetected
+        let (st4, url4, body4, _) = fetch_gemini_app_status(
+            &client,
+            &format!("http://127.0.0.1:{port}/missing-marker-200"),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(st4, Some(200));
+        let (ok4, detail4) = evaluate_gemini_antigravity_semantic_unlock(
+            st4,
+            url4.as_deref(),
+            body4.as_deref(),
+            Some(401),
+            Some("{\"error\":{\"status\":\"UNAUTHENTICATED\"}}"),
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &clean_ip,
+        );
+        assert!(!ok4);
+        assert!(detail4.contains("missing_gemini_eligibility_marker"), "detail={detail4}");
+        let v4 = classify_account_guard_records(
+            &make_records(ok4, detail4),
+            &[AccountGuardService::GoogleClean, AccountGuardService::Gemini],
+            Some("TW"),
+            Some("clean"),
+        );
+        assert!(matches!(v4, AccountGuardVerdict::RiskDetected { .. }), "v4={v4:?}");
+
+        // 5. Healthy complete HTTP 200 with eligibility marker -> Clean
+        let (st5, url5, body5, _) = fetch_gemini_app_status(
+            &client,
+            &format!("http://127.0.0.1:{port}/eligible-200"),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(st5, Some(200));
+        let (ok5, detail5) = evaluate_gemini_antigravity_semantic_unlock(
+            st5,
+            url5.as_deref(),
+            body5.as_deref(),
+            Some(401),
+            Some("{\"error\":{\"status\":\"UNAUTHENTICATED\"}}"),
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &clean_ip,
+        );
+        assert!(ok5, "detail={detail5}");
+        let v5 = classify_account_guard_records(
+            &make_records(ok5, detail5),
+            &[AccountGuardService::GoogleClean, AccountGuardService::Gemini],
+            Some("TW"),
+            Some("clean"),
+        );
+        assert!(matches!(v5, AccountGuardVerdict::Clean { .. }), "v5={v5:?}");
+
+        // 6. 302 redirect to /sorry/ with stalled body MUST short-circuit fast and stay RiskDetected
+        let t_sorry = Instant::now();
+        let (st6, url6, body6, _) = fetch_gemini_app_status(
+            &client,
+            &format!("http://127.0.0.1:{port}/redir-sorry"),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(t_sorry.elapsed() < Duration::from_secs(1), "restricted 302 must not block draining body");
+        assert_eq!(st6, Some(302));
+        let (ok6, detail6) = evaluate_gemini_antigravity_semantic_unlock(
+            st6,
+            url6.as_deref(),
+            body6.as_deref(),
+            Some(401),
+            Some("{\"error\":{\"status\":\"UNAUTHENTICATED\"}}"),
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &clean_ip,
+        );
+        assert!(!ok6);
+        assert!(detail6.contains("app=blocked(status=302,url=true"), "detail={detail6}");
+        let v6 = classify_account_guard_records(
+            &make_records(ok6, detail6),
+            &[AccountGuardService::GoogleClean, AccountGuardService::Gemini],
+            Some("TW"),
+            Some("clean"),
+        );
+        assert!(matches!(v6, AccountGuardVerdict::RiskDetected { .. }), "v6={v6:?}");
+
+        // 7. Benign 302 redirect whose hop-2 body times out -> request_failed(body_timeout) -> Inconclusive
+        let (st7, url7, body7, _) = fetch_gemini_app_status(
+            &client,
+            &format!("http://127.0.0.1:{port}/redir-to-stall"),
+            Duration::from_millis(500),
+        )
+        .await;
+        assert_eq!(st7, None);
+        assert_eq!(body7.as_deref(), Some("body_timeout"));
+        let (ok7, detail7) = evaluate_gemini_antigravity_semantic_unlock(
+            st7,
+            url7.as_deref(),
+            body7.as_deref(),
+            Some(401),
+            Some("{\"error\":{\"status\":\"UNAUTHENTICATED\"}}"),
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &clean_ip,
+        );
+        assert!(!ok7);
+        assert!(detail7.contains("app=request_failed(body_timeout)"), "detail={detail7}");
+        let v7 = classify_account_guard_records(
+            &make_records(ok7, detail7),
+            &[AccountGuardService::GoogleClean, AccountGuardService::Gemini],
+            Some("TW"),
+            Some("clean"),
+        );
+        assert!(matches!(v7, AccountGuardVerdict::Inconclusive { .. }), "v7={v7:?}");
+
+        // 8. Non-timeout mid-body EOF truncation -> request_failed(body_read_error) -> Inconclusive
+        let (st8, url8, body8, _) = fetch_gemini_app_status(
+            &client,
+            &format!("http://127.0.0.1:{port}/trunc-eof"),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(st8, None);
+        assert_eq!(body8.as_deref(), Some("body_read_error"));
+        let (ok8, detail8) = evaluate_gemini_antigravity_semantic_unlock(
+            st8,
+            url8.as_deref(),
+            body8.as_deref(),
+            Some(401),
+            Some("{\"error\":{\"status\":\"UNAUTHENTICATED\"}}"),
+            Some(true),
+            Some("TW"),
+            Some("TW"),
+            &clean_ip,
+        );
+        assert!(!ok8);
+        assert!(detail8.contains("app=request_failed(body_read_error)"), "detail={detail8}");
+        let v8 = classify_account_guard_records(
+            &make_records(ok8, detail8),
+            &[AccountGuardService::GoogleClean, AccountGuardService::Gemini],
+            Some("TW"),
+            Some("clean"),
+        );
+        assert!(matches!(v8, AccountGuardVerdict::Inconclusive { .. }), "v8={v8:?}");
 
         server.abort();
     }

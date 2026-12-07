@@ -1390,51 +1390,38 @@ pub(crate) fn select_zombie_connection_ids_for_faulty_relays(
     ids
 }
 
-/// Core adapter-level zombie connection drainer shared by runtime guard and control commands.
-/// Returns `(effective_faulty_relay_names, closed_connection_count)`.
-pub(crate) async fn drain_zombie_connections_with_adapter(
+async fn close_matching_zombie_connections_once_with_adapter(
     adapter: &MihomoAdapter,
-    faulty_relay_names: &[String],
-    keep_relay_name: Option<&str>,
+    effective_faulty: &[String],
+    keep: Option<&str>,
     healthy_affinity_relays: &HashSet<String>,
-) -> (Vec<String>, usize) {
-    let keep = keep_relay_name
-        .map(str::trim)
-        .filter(|s| !is_preaccel_control_proxy_name(s));
-    let mut seen_names: HashSet<String> = HashSet::new();
-    let effective_faulty: Vec<String> = faulty_relay_names
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !is_preaccel_control_proxy_name(s) && Some(*s) != keep)
-        .filter(|s| seen_names.insert((*s).to_string()))
-        .map(ToString::to_string)
-        .collect();
-    if effective_faulty.is_empty() {
-        return (Vec::new(), 0);
-    }
-
+    already_closed: &mut HashSet<String>,
+) -> usize {
     let snapshot = match tokio::time::timeout(Duration::from_secs(3), adapter.list_connections())
         .await
     {
         Ok(Ok(snap)) => snap,
         Ok(Err(err)) => {
             tracing::debug!("failed to list Mihomo connections for preaccel zombie drain: {err}");
-            return (effective_faulty, 0);
+            return 0;
         }
         Err(_) => {
             tracing::debug!("timed out listing Mihomo connections for preaccel zombie drain");
-            return (effective_faulty, 0);
+            return 0;
         }
     };
 
-    let target_ids = select_zombie_connection_ids_for_faulty_relays(
+    let target_ids: Vec<String> = select_zombie_connection_ids_for_faulty_relays(
         &snapshot.connections,
-        &effective_faulty,
+        effective_faulty,
         keep,
         healthy_affinity_relays,
-    );
+    )
+    .into_iter()
+    .filter(|id| !already_closed.contains(id))
+    .collect();
     if target_ids.is_empty() {
-        return (effective_faulty, 0);
+        return 0;
     }
 
     let mut closed = 0usize;
@@ -1452,8 +1439,14 @@ pub(crate) async fn drain_zombie_connections_with_adapter(
         }
         while let Some(joined) = join_set.join_next().await {
             match joined {
-                Ok((_, Ok(()))) => closed += 1,
-                Ok((_, Err(CatError::NotFound(_)))) => {}
+                Ok((conn_id, Ok(()))) => {
+                    if already_closed.insert(conn_id) {
+                        closed += 1;
+                    }
+                }
+                Ok((conn_id, Err(CatError::NotFound(_)))) => {
+                    already_closed.insert(conn_id);
+                }
                 Ok((conn_id, Err(err))) => {
                     tracing::debug!(
                         "failed to close zombie preaccel connection `{conn_id}`: {err}"
@@ -1466,7 +1459,85 @@ pub(crate) async fn drain_zombie_connections_with_adapter(
         }
     }
 
-    (effective_faulty, closed)
+    closed
+}
+
+/// Core adapter-level zombie connection drainer shared by runtime guard and control commands.
+/// Performs a lightweight 80ms follow-up sweep whenever the first pass closed connections so
+/// concurrent in-flight dials over the departed faulty relay cannot linger behind, strictly
+/// deduplicating by connection ID so slow-closing connections are never deleted or counted twice.
+/// Returns `(effective_faulty_relay_names, closed_connection_count)`.
+pub(crate) async fn drain_zombie_connections_with_adapter_and_shutdown(
+    adapter: &MihomoAdapter,
+    faulty_relay_names: &[String],
+    keep_relay_name: Option<&str>,
+    healthy_affinity_relays: &HashSet<String>,
+    shutting_down: Option<&std::sync::atomic::AtomicBool>,
+) -> (Vec<String>, usize) {
+    let keep = keep_relay_name
+        .map(str::trim)
+        .filter(|s| !is_preaccel_control_proxy_name(s));
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let effective_faulty: Vec<String> = faulty_relay_names
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !is_preaccel_control_proxy_name(s) && Some(*s) != keep)
+        .filter(|s| seen_names.insert((*s).to_string()))
+        .map(ToString::to_string)
+        .collect();
+    if effective_faulty.is_empty()
+        || shutting_down.is_some_and(|flag| flag.load(Ordering::SeqCst))
+    {
+        return (Vec::new(), 0);
+    }
+
+    let mut already_closed: HashSet<String> = HashSet::new();
+    let first_pass = close_matching_zombie_connections_once_with_adapter(
+        adapter,
+        &effective_faulty,
+        keep,
+        healthy_affinity_relays,
+        &mut already_closed,
+    )
+    .await;
+    let second_pass = if first_pass > 0
+        && !shutting_down.is_some_and(|flag| flag.load(Ordering::SeqCst))
+    {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if shutting_down.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            0
+        } else {
+            close_matching_zombie_connections_once_with_adapter(
+                adapter,
+                &effective_faulty,
+                keep,
+                healthy_affinity_relays,
+                &mut already_closed,
+            )
+            .await
+        }
+    } else {
+        0
+    };
+
+    (effective_faulty, first_pass + second_pass)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn drain_zombie_connections_with_adapter(
+    adapter: &MihomoAdapter,
+    faulty_relay_names: &[String],
+    keep_relay_name: Option<&str>,
+    healthy_affinity_relays: &HashSet<String>,
+) -> (Vec<String>, usize) {
+    drain_zombie_connections_with_adapter_and_shutdown(
+        adapter,
+        faulty_relay_names,
+        keep_relay_name,
+        healthy_affinity_relays,
+        None,
+    )
+    .await
 }
 
 /// Precisely drain lingering Mihomo connections pinned to departed faulty/degraded domestic
@@ -1514,14 +1585,30 @@ pub(crate) async fn drain_zombie_connections_for_faulty_relays(
     } else {
         HashSet::new()
     };
-    let (effective_faulty, closed) = drain_zombie_connections_with_adapter(
+    // Enter the global post-relay-failover storm grace window BEFORE the first DELETE so Mihomo's
+    // teardown logs (and any already-accumulated relay outage errors even when `closed == 0`) can
+    // never race with the watchdog runner and blame innocent overseas exit nodes.
+    let keep_trimmed = keep_relay_name
+        .map(str::trim)
+        .filter(|s| !is_preaccel_control_proxy_name(s));
+    let has_effective_faulty = faulty_relay_names.iter().any(|s| {
+        let trimmed = s.trim();
+        !is_preaccel_control_proxy_name(trimmed) && Some(trimmed) != keep_trimmed
+    });
+    if has_effective_faulty {
+        state.reset_all_session_storms_after_relay_failover();
+    }
+
+    let (effective_faulty, closed) = drain_zombie_connections_with_adapter_and_shutdown(
         &state.adapter,
         faulty_relay_names,
         keep_relay_name,
         &healthy_affinity_relays,
+        Some(&state.shutting_down),
     )
     .await;
     if closed > 0 {
+        state.reset_all_session_storms_after_relay_failover();
         state.log_app_event(
             "warning",
             "国内提速",
@@ -2868,55 +2955,51 @@ mod zombie_drain_tests {
         let expected_auth = format!("Bearer {secret}");
         let deleted_paths: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
         let deleted_clone = Arc::clone(&deleted_paths);
+        let deleted_ids: Arc<StdMutex<HashSet<String>>> = Arc::new(StdMutex::new(HashSet::new()));
+        let deleted_ids_clone = Arc::clone(&deleted_ids);
 
-        let connections_body = serde_json::json!({
-            "downloadTotal": 1024,
-            "uploadTotal": 2048,
-            "memory": 4096,
-            "connections": [
-                {
-                    "id": "c-ls-hz-1",
-                    "upload": 748000000,
-                    "download": 1024,
-                    "start": "",
-                    "chains": ["Ali-HZ-AnyTLS", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP, "JP-01", "AI"],
-                    "rule": "DOMAIN-SUFFIX",
-                    "rulePayload": "googleapis.com",
-                    "metadata": {"network":"tcp","type":"TUN","sourceIP":"198.18.0.1","sourcePort":"51000","destinationIP":"198.51.100.1","destinationPort":"443","host":"daily-cloudcode-pa.googleapis.com","process":"language_server.exe","processPath":""}
-                },
-                {
-                    "id": "c-inner-hz-2",
-                    "upload": 512000,
-                    "download": 4096,
-                    "start": "",
-                    "chains": ["Ali-HZ-AnyTLS", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP],
-                    "rule": "",
-                    "rulePayload": "",
-                    "metadata": {"network":"tcp","type":"Inner","sourceIP":"127.0.0.1","sourcePort":"51001","destinationIP":"203.0.113.9","destinationPort":"20443","host":"jp01.example.invalid","process":"","processPath":""}
-                },
-                {
-                    "id": "c-new-sh-3",
-                    "upload": 2048,
-                    "download": 8192,
-                    "start": "",
-                    "chains": ["Ali-SH-AnyTLS", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP, "JP-01", "AI"],
-                    "rule": "DOMAIN-SUFFIX",
-                    "rulePayload": "googleapis.com",
-                    "metadata": {"network":"tcp","type":"TUN","sourceIP":"198.18.0.1","sourcePort":"51002","destinationIP":"198.51.100.1","destinationPort":"443","host":"daily-cloudcode-pa.googleapis.com","process":"language_server.exe","processPath":""}
-                },
-                {
-                    "id": "c-direct-4",
-                    "upload": 100,
-                    "download": 200,
-                    "start": "",
-                    "chains": ["DIRECT"],
-                    "rule": "GEOIP",
-                    "rulePayload": "CN",
-                    "metadata": {"network":"tcp","type":"TUN","sourceIP":"198.18.0.1","sourcePort":"51003","destinationIP":"119.29.29.29","destinationPort":"443","host":"qq.com","process":"QQ.exe","processPath":""}
-                }
-            ]
-        })
-        .to_string();
+        let initial_connections = vec![
+            serde_json::json!({
+                "id": "c-ls-hz-1",
+                "upload": 748000000,
+                "download": 1024,
+                "start": "",
+                "chains": ["Ali-HZ-AnyTLS", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP, "JP-01", "AI"],
+                "rule": "DOMAIN-SUFFIX",
+                "rulePayload": "googleapis.com",
+                "metadata": {"network":"tcp","type":"TUN","sourceIP":"198.18.0.1","sourcePort":"51000","destinationIP":"198.51.100.1","destinationPort":"443","host":"daily-cloudcode-pa.googleapis.com","process":"language_server.exe","processPath":""}
+            }),
+            serde_json::json!({
+                "id": "c-inner-hz-2",
+                "upload": 512000,
+                "download": 4096,
+                "start": "",
+                "chains": ["Ali-HZ-AnyTLS", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP],
+                "rule": "",
+                "rulePayload": "",
+                "metadata": {"network":"tcp","type":"Inner","sourceIP":"127.0.0.1","sourcePort":"51001","destinationIP":"203.0.113.9","destinationPort":"20443","host":"jp01.example.invalid","process":"","processPath":""}
+            }),
+            serde_json::json!({
+                "id": "c-new-sh-3",
+                "upload": 2048,
+                "download": 8192,
+                "start": "",
+                "chains": ["Ali-SH-AnyTLS", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP, "JP-01", "AI"],
+                "rule": "DOMAIN-SUFFIX",
+                "rulePayload": "googleapis.com",
+                "metadata": {"network":"tcp","type":"TUN","sourceIP":"198.18.0.1","sourcePort":"51002","destinationIP":"198.51.100.1","destinationPort":"443","host":"daily-cloudcode-pa.googleapis.com","process":"language_server.exe","processPath":""}
+            }),
+            serde_json::json!({
+                "id": "c-direct-4",
+                "upload": 100,
+                "download": 200,
+                "start": "",
+                "chains": ["DIRECT"],
+                "rule": "GEOIP",
+                "rulePayload": "CN",
+                "metadata": {"network":"tcp","type":"TUN","sourceIP":"198.18.0.1","sourcePort":"51003","destinationIP":"119.29.29.29","destinationPort":"443","host":"qq.com","process":"QQ.exe","processPath":""}
+            }),
+        ];
 
         let server = tokio::spawn(async move {
             loop {
@@ -2925,7 +3008,8 @@ mod zombie_drain_tests {
                 };
                 let auth_check = expected_auth.clone();
                 let deleted_ref = Arc::clone(&deleted_clone);
-                let body_json = connections_body.clone();
+                let deleted_ids_ref = Arc::clone(&deleted_ids_clone);
+                let conns_template = initial_connections.clone();
                 tokio::spawn(async move {
                     let mut raw_bytes = Vec::with_capacity(1024);
                     let mut chunk = [0u8; 1024];
@@ -2949,17 +3033,36 @@ mod zombie_drain_tests {
                         return;
                     }
                     let (status_line, body) = if first_line.starts_with("GET /connections") {
-                        ("HTTP/1.1 200 OK", body_json.as_str())
+                        let gone = deleted_ids_ref.lock().unwrap().clone();
+                        let remaining: Vec<_> = conns_template
+                            .into_iter()
+                            .filter(|c| {
+                                c.get("id")
+                                    .and_then(|v| v.as_str())
+                                    .is_none_or(|id| !gone.contains(id))
+                            })
+                            .collect();
+                        let snap = serde_json::json!({
+                            "downloadTotal": 1024,
+                            "uploadTotal": 2048,
+                            "memory": 4096,
+                            "connections": remaining,
+                        })
+                        .to_string();
+                        ("HTTP/1.1 200 OK", snap)
                     } else if first_line.starts_with("DELETE /connections/") {
                         let req_path = first_line
                             .split_whitespace()
                             .nth(1)
                             .unwrap_or_default()
                             .to_string();
+                        if let Some(id) = req_path.strip_prefix("/connections/") {
+                            deleted_ids_ref.lock().unwrap().insert(id.to_string());
+                        }
                         deleted_ref.lock().unwrap().push(req_path);
-                        ("HTTP/1.1 204 No Content", "")
+                        ("HTTP/1.1 204 No Content", String::new())
                     } else {
-                        ("HTTP/1.1 404 Not Found", "")
+                        ("HTTP/1.1 404 Not Found", String::new())
                     };
                     let resp = format!(
                         "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2993,6 +3096,145 @@ mod zombie_drain_tests {
             vec![
                 "/connections/c-inner-hz-2".to_string(),
                 "/connections/c-ls-hz-1".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_zombie_connections_with_adapter_second_pass_catches_late_inflight_and_deduplicates_slow_close()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let secret = generate_controller_secret();
+        let expected_auth = format!("Bearer {secret}");
+        let deleted_paths: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let deleted_clone = Arc::clone(&deleted_paths);
+        let get_count: Arc<std::sync::atomic::AtomicUsize> =
+            Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let get_count_clone = Arc::clone(&get_count);
+        let aff_group_cmcc = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}CMCC-443");
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let auth_check = expected_auth.clone();
+                let deleted_ref = Arc::clone(&deleted_clone);
+                let count_ref = Arc::clone(&get_count_clone);
+                let aff_group = aff_group_cmcc.clone();
+                tokio::spawn(async move {
+                    let mut raw_bytes = Vec::with_capacity(1024);
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw_bytes.extend_from_slice(&chunk[..n]);
+                        if raw_bytes.windows(4).any(|w| w == b"\r\n\r\n") || raw_bytes.len() >= 8192
+                        {
+                            break;
+                        }
+                    }
+                    let raw = String::from_utf8_lossy(&raw_bytes);
+                    let first_line = raw.lines().next().unwrap_or_default().to_string();
+                    if !raw.contains(&auth_check) {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let (status_line, body) = if first_line.starts_with("GET /connections") {
+                        let pass = count_ref.fetch_add(1, Ordering::SeqCst);
+                        // Pass 1 returns `c-hz-slow-1` (still present in pass 2 to simulate a
+                        // slow-closing socket); pass 2 adds a late in-flight faulty socket
+                        // `c-hz-late-2` plus a healthy affinity socket `c-aff-healthy-3`.
+                        let mut conns = vec![serde_json::json!({
+                            "id": "c-hz-slow-1",
+                            "upload": 1024,
+                            "download": 1024,
+                            "start": "",
+                            "chains": ["Ali-HZ-AnyTLS", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP, "TW-06"],
+                            "rule": "MATCH",
+                            "rulePayload": "",
+                            "metadata": {"network":"tcp","type":"TUN","sourceIP":"198.19.0.1","sourcePort":"52001","destinationIP":"198.51.100.1","destinationPort":"443","host":"daily-cloudcode-pa.googleapis.com","process":"language_server.exe","processPath":""}
+                        })];
+                        if pass >= 1 {
+                            conns.push(serde_json::json!({
+                                "id": "c-hz-late-2",
+                                "upload": 512,
+                                "download": 512,
+                                "start": "",
+                                "chains": ["Ali-HZ-AnyTLS", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP, "TW-06"],
+                                "rule": "MATCH",
+                                "rulePayload": "",
+                                "metadata": {"network":"tcp","type":"TUN","sourceIP":"198.19.0.1","sourcePort":"52002","destinationIP":"198.51.100.1","destinationPort":"443","host":"chatgpt.com","process":"codex.exe","processPath":""}
+                            }));
+                            conns.push(serde_json::json!({
+                                "id": "c-aff-healthy-3",
+                                "upload": 512,
+                                "download": 512,
+                                "start": "",
+                                "chains": ["Ali-HZ-AnyTLS", "CMCC-443", &aff_group, "TAG-TW-01"],
+                                "rule": "MATCH",
+                                "rulePayload": "",
+                                "metadata": {"network":"tcp","type":"TUN","sourceIP":"198.19.0.1","sourcePort":"52003","destinationIP":"198.51.100.2","destinationPort":"443","host":"example.com","process":"app.exe","processPath":""}
+                            }));
+                        }
+                        let snap = serde_json::json!({
+                            "downloadTotal": 1024,
+                            "uploadTotal": 2048,
+                            "memory": 4096,
+                            "connections": conns,
+                        })
+                        .to_string();
+                        ("HTTP/1.1 200 OK", snap)
+                    } else if first_line.starts_with("DELETE /connections/") {
+                        let req_path = first_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_string();
+                        deleted_ref.lock().unwrap().push(req_path);
+                        ("HTTP/1.1 204 No Content", String::new())
+                    } else {
+                        ("HTTP/1.1 404 Not Found", String::new())
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let job_guard = Arc::new(JobGuard::new().unwrap());
+        let adapter =
+            MihomoAdapter::with_controller_endpoint(job_guard, "127.0.0.1", port, secret).unwrap();
+
+        let healthy_affinity: HashSet<String> = ["CMCC-443".to_string()].into_iter().collect();
+        let (_, closed) = drain_zombie_connections_with_adapter(
+            &adapter,
+            &["Ali-HZ-AnyTLS".to_string()],
+            Some("Ali-SH-AnyTLS"),
+            &healthy_affinity,
+        )
+        .await;
+        server.abort();
+
+        // Pass 1 closed `c-hz-slow-1`; pass 2 deduplicated `c-hz-slow-1`, caught `c-hz-late-2`,
+        // and protected `c-aff-healthy-3`.
+        assert_eq!(get_count.load(Ordering::SeqCst), 2);
+        assert_eq!(closed, 2);
+        let mut paths = deleted_paths.lock().unwrap().clone();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                "/connections/c-hz-late-2".to_string(),
+                "/connections/c-hz-slow-1".to_string(),
             ]
         );
     }

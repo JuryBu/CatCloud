@@ -53,6 +53,33 @@ pub(crate) const PREACCEL_GUARD_RECOVERY_ROUNDS: u32 = 2;
 /// Upper bound on relays probed in a single watchdog tick to keep overhead strictly bounded.
 const MAX_RELAYS_PROBED_PER_TICK: usize = 8;
 
+/// Brief delay before the second-pass zombie sweep to catch concurrent in-flight dials that
+/// completed while `PUT /proxies/⚡ 国内预加速入口` or the first drain pass was running.
+const PREACCEL_GUARD_DRAIN_SECOND_PASS_DELAY: Duration = Duration::from_millis(80);
+
+/// Retry-before-penalize spacing when the currently active relay times out on a single 204 probe,
+/// preventing one-off late-evening packet jitter from force-closing 15+ live AI streams.
+const PREACCEL_GUARD_ACTIVE_RETRY_DELAY: Duration = Duration::from_millis(800);
+
+/// Quick confirmation delay when Mihomo fallback just demoted a higher-priority relay during an
+/// active session storm yet its single-shot 204 probe briefly flashed green.
+const PREACCEL_GUARD_DEMOTED_REPROBE_DELAY: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreAccelGuardTickOutcome {
+    /// No failover switch, faulty-relay drain, or active relay fault occurred.
+    Noop,
+    /// A domestic relay fault/outage was confirmed (e.g. during anti-ping-pong cooldown,
+    /// `closed == 0` short-lived connect errors, or transient Controller PUT failure) without
+    /// changing outer selector; callers should clear same-tick storm alerts to avoid blaming exits.
+    FaultyRelayObserved,
+    /// A faulty relay was switched away from, degraded to `DIRECT`, or had zombie connections
+    /// drained; callers should clear same-tick storm alerts and yield overseas probing for 1 tick.
+    MitigatedFaultyRelay,
+    /// Smooth healthy recovery back to `PREACCEL_FALLBACK_GROUP` (or clean backup from `DIRECT`).
+    SmoothRestored,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RelayLiveSample {
     /// Exact Mihomo proxy name registered under `PREACCEL_SELECT_GROUP`.
@@ -98,8 +125,19 @@ pub(crate) enum PreAccelGuardDecision {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PreAccelGuardState {
+    /// Timestamp of the last completed routine (45s) guard probe.
     pub last_check_at: Option<Instant>,
+    /// Timestamp of the last completed storm-triggered (10s min-interval) guard probe, kept
+    /// separate from `last_check_at` so a storm arriving < 10s after a routine probe is never blind.
+    pub last_storm_check_at: Option<Instant>,
     pub last_switch_at: Option<Instant>,
+    /// Concrete relay name most recently departed due to a fault/degradation failover, used so the
+    /// 120s anti-ping-pong cooldown blocks bouncing back to the broken relay without blocking
+    /// emergency failover to an uninvolved 3rd healthy backup relay.
+    pub last_departed_relay: Option<String>,
+    /// True when the latest `last_switch_at` was a smooth `RestoreAutoFallback` (never blocks an
+    /// immediate re-failover if the primary relapses right after restoration).
+    pub last_switch_was_restore: bool,
     pub consecutive_high_latency_rounds: u32,
     pub tracked_active_relay: Option<String>,
     pub degraded_to_direct_by_guard: bool,
@@ -117,7 +155,10 @@ pub(crate) struct PreAccelGuardState {
 impl PreAccelGuardState {
     pub(crate) fn reset(&mut self) {
         self.last_check_at = None;
+        self.last_storm_check_at = None;
         self.last_switch_at = None;
+        self.last_departed_relay = None;
+        self.last_switch_was_restore = false;
         self.consecutive_high_latency_rounds = 0;
         self.tracked_active_relay = None;
         self.degraded_to_direct_by_guard = false;
@@ -136,9 +177,35 @@ impl PreAccelGuardState {
     /// Pure deterministic state-machine tick evaluating whether to hold, fail over to the fastest
     /// healthy backup relay, degrade to `DIRECT` on total relay outage, or restore
     /// `PREACCEL_FALLBACK_GROUP` once healthy again after the 120s anti-ping-pong cooldown.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn evaluate(
         &mut self,
         snapshot: &PreAccelGuardSnapshot,
+        now: Instant,
+    ) -> PreAccelGuardDecision {
+        self.evaluate_with_fallback_context(snapshot, &[], false, now)
+    }
+
+    /// Deterministic state-machine tick with explicit `fallback_is_lb` (uses `snapshot.samples`
+    /// ordering as fallback order when tests do not pass a separate `fallback_order`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn evaluate_with_lb_flag(
+        &mut self,
+        snapshot: &PreAccelGuardSnapshot,
+        fallback_is_lb: bool,
+        now: Instant,
+    ) -> PreAccelGuardDecision {
+        self.evaluate_with_fallback_context(snapshot, &[], fallback_is_lb, now)
+    }
+
+    /// Full deterministic state-machine tick receiving Mihomo's actual `PREACCEL_FALLBACK_GROUP`
+    /// concrete relay ordering (`fallback_order`, falling back to `snapshot.samples` order when
+    /// empty) and whether `PREACCEL_FALLBACK_GROUP` currently resolves to `PREACCEL_LB_GROUP`.
+    pub(crate) fn evaluate_with_fallback_context(
+        &mut self,
+        snapshot: &PreAccelGuardSnapshot,
+        fallback_order: &[String],
+        fallback_is_lb: bool,
         now: Instant,
     ) -> PreAccelGuardDecision {
         if snapshot.samples.is_empty() {
@@ -159,6 +226,9 @@ impl PreAccelGuardState {
         {
             self.pinned_backup_by_guard = None;
             self.consecutive_recovery_rounds = 0;
+            self.last_switch_at = None;
+            self.last_departed_relay = None;
+            self.last_switch_was_restore = false;
         }
 
         let cooldown_elapsed = self.is_cooldown_elapsed(now);
@@ -186,37 +256,62 @@ impl PreAccelGuardState {
             // a clean fast relay is already back online, switch straight to the clean relay.
             if let Some(ref fb_now) = snapshot.fallback_group_now
                 && let Some(fb_sample) = snapshot.samples.iter().find(|s| &s.proxy_name == fb_now)
-                && (fb_sample.live_delay_ms.is_none()
-                    || fb_sample.throughput_degraded
-                    || fb_sample
-                        .live_delay_ms
-                        .is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS))
-                && let Some(clean_fast) = pick_fastest_backup(
-                    &snapshot.samples,
-                    Some(fb_now.as_str()),
-                    Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
-                    true,
-                )
             {
-                let to_ms = clean_fast.live_delay_ms.unwrap_or(1);
-                let to_name = clean_fast.proxy_name.clone();
-                self.degraded_to_direct_by_guard = false;
-                self.pinned_backup_by_guard = Some(to_name.clone());
-                self.last_switch_at = Some(now);
-                self.consecutive_recovery_rounds = 0;
-                return PreAccelGuardDecision::SwitchToBackup {
-                    from_target: "DIRECT".to_string(),
-                    to_relay: to_name,
-                    to_relay_delay_ms: to_ms,
-                    reason: format!(
-                        "国内中转已恢复可达（自动池首选中转「{fb_now}」仍异常，先切至健康备线）"
-                    ),
-                };
+                if is_live_sample_faulty(fb_sample)
+                    && let Some(clean_fast) = pick_fastest_backup(
+                        &snapshot.samples,
+                        Some(fb_now.as_str()),
+                        Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
+                        true,
+                    )
+                {
+                    let to_ms = clean_fast.live_delay_ms.unwrap_or(1);
+                    let to_name = clean_fast.proxy_name.clone();
+                    self.degraded_to_direct_by_guard = false;
+                    self.pinned_backup_by_guard = Some(to_name.clone());
+                    self.last_switch_at = Some(now);
+                    self.last_departed_relay = None;
+                    self.last_switch_was_restore = false;
+                    self.consecutive_recovery_rounds = 0;
+                    return PreAccelGuardDecision::SwitchToBackup {
+                        from_target: "DIRECT".to_string(),
+                        to_relay: to_name,
+                        to_relay_delay_ms: to_ms,
+                        reason: format!(
+                            "国内中转已恢复可达（自动池首选中转「{fb_now}」仍异常，先切至健康备线）"
+                        ),
+                    };
+                }
+                // Symmetric protection with Subcase 3d: if `fb_now` itself is healthy, yet a
+                // strictly higher-priority relay in `PREACCEL_FALLBACK_GROUP` is still faulty,
+                // pin `fb_now` directly instead of exposing traffic to a flapping primary rebound.
+                if !fallback_is_lb
+                    && !is_live_sample_faulty(fb_sample)
+                    && has_higher_priority_faulty_relay(snapshot, fallback_order, fb_now)
+                    && let Some(fb_ms) = fb_sample.live_delay_ms
+                {
+                    let to_name = fb_now.clone();
+                    self.degraded_to_direct_by_guard = false;
+                    self.pinned_backup_by_guard = Some(to_name.clone());
+                    self.last_switch_at = Some(now);
+                    self.last_departed_relay = None;
+                    self.last_switch_was_restore = false;
+                    self.consecutive_recovery_rounds = 0;
+                    return PreAccelGuardDecision::SwitchToBackup {
+                        from_target: "DIRECT".to_string(),
+                        to_relay: to_name,
+                        to_relay_delay_ms: fb_ms,
+                        reason: "国内中转已恢复可达（更高顺位主中转仍故障，先锁定健康备线防止回弹）"
+                            .to_string(),
+                    };
+                }
             }
 
             self.degraded_to_direct_by_guard = false;
             self.pinned_backup_by_guard = None;
             self.last_switch_at = Some(now);
+            self.last_departed_relay = None;
+            self.last_switch_was_restore = true;
             self.consecutive_recovery_rounds = 0;
             return PreAccelGuardDecision::RestoreAutoFallback {
                 from_target: "DIRECT".to_string(),
@@ -233,6 +328,8 @@ impl PreAccelGuardState {
             self.degraded_to_direct_by_guard = true;
             self.pinned_backup_by_guard = None;
             self.last_switch_at = Some(now);
+            self.last_departed_relay = None;
+            self.last_switch_was_restore = false;
             return PreAccelGuardDecision::DegradeToDirect {
                 from_target: snapshot.select_target.clone(),
                 reason: format!(
@@ -261,19 +358,40 @@ impl PreAccelGuardState {
         let Some(active_ms) = active_sample.and_then(|s| s.live_delay_ms) else {
             self.consecutive_high_latency_rounds = 0;
             self.consecutive_recovery_rounds = 0;
-            let backup = pick_fastest_backup(&snapshot.samples, Some(active_name), None, true)
-                .or_else(|| pick_fastest_backup(&snapshot.samples, Some(active_name), None, false));
-            let Some(target) = backup else {
+            let emergency_third_relay_only = !cooldown_elapsed && !self.last_switch_was_restore;
+            let target = if emergency_third_relay_only {
+                let avoid_departed = self.last_departed_relay.as_deref();
+                pick_fastest_backup_excluding_two(
+                    &snapshot.samples,
+                    Some(active_name),
+                    avoid_departed,
+                    None,
+                    true,
+                )
+                .or_else(|| {
+                    pick_fastest_backup_excluding_two(
+                        &snapshot.samples,
+                        Some(active_name),
+                        avoid_departed,
+                        None,
+                        false,
+                    )
+                })
+            } else {
+                pick_fastest_backup(&snapshot.samples, Some(active_name), None, true).or_else(
+                    || pick_fastest_backup(&snapshot.samples, Some(active_name), None, false),
+                )
+            };
+            let Some(target) = target else {
                 return PreAccelGuardDecision::Hold;
             };
-            if !cooldown_elapsed {
-                return PreAccelGuardDecision::Hold;
-            }
             let to_name = target.proxy_name.clone();
             let to_ms = target.live_delay_ms.unwrap_or(1);
             self.pinned_backup_by_guard = Some(to_name.clone());
             self.degraded_to_direct_by_guard = false;
             self.last_switch_at = Some(now);
+            self.last_departed_relay = Some(active_name.to_string());
+            self.last_switch_was_restore = false;
             return PreAccelGuardDecision::SwitchToBackup {
                 from_target: active_name.to_string(),
                 to_relay: to_name,
@@ -299,7 +417,7 @@ impl PreAccelGuardState {
             ) else {
                 return PreAccelGuardDecision::Hold;
             };
-            if !cooldown_elapsed {
+            if !cooldown_elapsed && !self.last_switch_was_restore {
                 return PreAccelGuardDecision::Hold;
             }
             let rounds = self.consecutive_high_latency_rounds;
@@ -309,6 +427,8 @@ impl PreAccelGuardState {
             self.pinned_backup_by_guard = Some(to_name.clone());
             self.degraded_to_direct_by_guard = false;
             self.last_switch_at = Some(now);
+            self.last_departed_relay = Some(active_name.to_string());
+            self.last_switch_was_restore = false;
             return PreAccelGuardDecision::SwitchToBackup {
                 from_target: active_name.to_string(),
                 to_relay: to_name,
@@ -331,13 +451,15 @@ impl PreAccelGuardState {
                 Some(active_name),
                 Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
                 true,
-            ) && cooldown_elapsed
+            ) && (cooldown_elapsed || self.last_switch_was_restore)
             {
                 let to_name = target.proxy_name.clone();
                 let to_ms = target.live_delay_ms.unwrap_or(1);
                 self.pinned_backup_by_guard = Some(to_name.clone());
                 self.degraded_to_direct_by_guard = false;
                 self.last_switch_at = Some(now);
+                self.last_departed_relay = Some(active_name.to_string());
+                self.last_switch_was_restore = false;
                 return PreAccelGuardDecision::SwitchToBackup {
                     from_target: active_name.to_string(),
                     to_relay: to_name,
@@ -350,17 +472,97 @@ impl PreAccelGuardState {
             return PreAccelGuardDecision::Hold;
         }
 
+        // Subcase 3d-pre: Outer `PREACCEL_SELECT_GROUP` is still pointed at `PREACCEL_FALLBACK_GROUP`,
+        // while Mihomo's internal `fallback` group has already moved traffic onto a lower-priority
+        // concrete healthy relay (`!fallback_is_lb`, `active_idx > 0` in actual fallback ordering).
+        // Immediately pin that healthy relay on `PREACCEL_SELECT_GROUP` with anti-ping-pong
+        // cooldown to stop Mihomo's internal probe from bouncing back to a flapping primary relay.
+        let pin_allowed_by_cooldown = cooldown_elapsed
+            || self.last_switch_was_restore
+            || self.last_departed_relay.as_deref() != Some(active_name);
+        if !fallback_is_lb
+            && snapshot.select_target == PREACCEL_FALLBACK_GROUP
+            && snapshot.fallback_group_now.as_deref() == Some(active_name)
+            && !is_control_proxy_entry(active_name)
+            && pin_allowed_by_cooldown
+            && let Some(active_idx) = fallback_priority_index(snapshot, fallback_order, active_name)
+            && active_idx > 0
+        {
+            let prev_clean = self
+                .last_observed_actual_relay
+                .as_deref()
+                .map(str::trim)
+                .filter(|prev| !is_control_proxy_entry(prev));
+            let departed_trigger: Option<(String, bool)> = match prev_clean {
+                // Steady state: already observed running on `active_name` — NEVER re-pin!
+                Some(prev_name) if prev_name == active_name => None,
+                // Observed transition `prev_name -> active_name`: only pin when `prev_name` sits
+                // at a strictly higher priority (`prev_idx < active_idx`) in Mihomo `fallback`.
+                Some(prev_name) => {
+                    let prev_idx = fallback_priority_index(snapshot, fallback_order, prev_name);
+                    if prev_idx.is_some_and(|p| p < active_idx) {
+                        let prev_faulty = snapshot
+                            .samples
+                            .iter()
+                            .find(|s| s.proxy_name == prev_name)
+                            .is_some_and(is_live_sample_faulty);
+                        Some((prev_name.to_string(), prev_faulty))
+                    } else {
+                        None
+                    }
+                }
+                // True first observation after startup/reset: if Mihomo fallback is already on a
+                // lower-priority backup (`active_idx > 0`) while a strictly higher-priority relay
+                // in `fallback_order[..active_idx]` probes faulty, pin immediately.
+                None => find_first_faulty_higher_priority_relay(snapshot, fallback_order, active_idx)
+                    .map(|name| (name, true)),
+            };
+
+            if let Some((departed_name, departed_faulty)) = departed_trigger {
+                let to_name = active_name.to_string();
+                self.pinned_backup_by_guard = Some(to_name.clone());
+                self.degraded_to_direct_by_guard = false;
+                self.consecutive_recovery_rounds = 0;
+                self.last_switch_at = Some(now);
+                self.last_departed_relay = Some(departed_name.clone());
+                self.last_switch_was_restore = false;
+                let reason = if departed_faulty {
+                    format!(
+                        "检测到「{PREACCEL_FALLBACK_GROUP}」已切离故障/劣化中转「{departed_name}」，立即锁定健康备线防止秒级回弹"
+                    )
+                } else {
+                    format!(
+                        "检测到「{PREACCEL_FALLBACK_GROUP}」刚将高优中转「{departed_name}」降级切至备线，立即锁定健康备线防止半残闪绿回弹"
+                    )
+                };
+                return PreAccelGuardDecision::SwitchToBackup {
+                    from_target: departed_name,
+                    to_relay: to_name,
+                    to_relay_delay_ms: active_ms,
+                    reason,
+                };
+            }
+        }
+
         // Subcase 3d: Currently pinned on a healthy backup by the guard — smoothly restore
         // `PREACCEL_FALLBACK_GROUP` once cooldown (>= 120s) has elapsed and the fallback pool's
         // live head proves consistently healthy (< 60ms, non-degraded) for 2 consecutive rounds.
+        // In non-LB mode, stay pinned while `fallback_group_now` is still on the same pinned
+        // backup AND a strictly higher-priority relay in `fallback_order` remains faulty,
+        // avoiding premature unpin -> rebound churn. In LB mode, `fallback_group_now` already
+        // represents the worst LB member so `< 60ms` proves the whole LB pool is healthy.
         if self.pinned_backup_by_guard.as_deref() == Some(snapshot.select_target.as_str()) {
             if !cooldown_elapsed {
                 self.consecutive_recovery_rounds = 0;
                 return PreAccelGuardDecision::Hold;
             }
+            let pinned_name = snapshot.select_target.as_str();
+            let higher_priority_still_faulty = !fallback_is_lb
+                && has_higher_priority_faulty_relay(snapshot, fallback_order, pinned_name);
             let fb_healthy = snapshot
                 .fallback_group_now
                 .as_deref()
+                .filter(|fb_name| !(*fb_name == pinned_name && higher_priority_still_faulty))
                 .and_then(|fb_name| snapshot.samples.iter().find(|s| s.proxy_name == fb_name))
                 .and_then(|s| {
                     let ms = s.live_delay_ms?;
@@ -378,6 +580,8 @@ impl PreAccelGuardState {
                     self.pinned_backup_by_guard = None;
                     self.consecutive_recovery_rounds = 0;
                     self.last_switch_at = Some(now);
+                    self.last_departed_relay = None;
+                    self.last_switch_was_restore = true;
                     return PreAccelGuardDecision::RestoreAutoFallback {
                         from_target,
                         recovered_relay: fb_name,
@@ -398,16 +602,81 @@ impl PreAccelGuardState {
     }
 }
 
+fn fallback_priority_index(
+    snapshot: &PreAccelGuardSnapshot,
+    fallback_order: &[String],
+    relay_name: &str,
+) -> Option<usize> {
+    if !fallback_order.is_empty() {
+        fallback_order.iter().position(|n| n == relay_name)
+    } else {
+        snapshot.samples.iter().position(|s| s.proxy_name == relay_name)
+    }
+}
+
+fn find_first_faulty_higher_priority_relay(
+    snapshot: &PreAccelGuardSnapshot,
+    fallback_order: &[String],
+    target_idx: usize,
+) -> Option<String> {
+    if !fallback_order.is_empty() {
+        fallback_order.iter().take(target_idx).find_map(|name| {
+            if is_control_proxy_entry(name) {
+                return None;
+            }
+            snapshot
+                .samples
+                .iter()
+                .find(|s| s.proxy_name == *name && is_live_sample_faulty(s))
+                .map(|s| s.proxy_name.clone())
+        })
+    } else {
+        snapshot
+            .samples
+            .iter()
+            .take(target_idx)
+            .find(|s| !is_control_proxy_entry(&s.proxy_name) && is_live_sample_faulty(s))
+            .map(|s| s.proxy_name.clone())
+    }
+}
+
+fn has_higher_priority_faulty_relay(
+    snapshot: &PreAccelGuardSnapshot,
+    fallback_order: &[String],
+    relay_name: &str,
+) -> bool {
+    fallback_priority_index(snapshot, fallback_order, relay_name)
+        .is_some_and(|idx| find_first_faulty_higher_priority_relay(snapshot, fallback_order, idx).is_some())
+}
+
 fn pick_fastest_backup<'a>(
     samples: &'a [RelayLiveSample],
     exclude_name: Option<&str>,
     max_delay_exclusive_ms: Option<u64>,
     require_not_throughput_degraded: bool,
 ) -> Option<&'a RelayLiveSample> {
+    pick_fastest_backup_excluding_two(
+        samples,
+        exclude_name,
+        None,
+        max_delay_exclusive_ms,
+        require_not_throughput_degraded,
+    )
+}
+
+fn pick_fastest_backup_excluding_two<'a>(
+    samples: &'a [RelayLiveSample],
+    exclude_a: Option<&str>,
+    exclude_b: Option<&str>,
+    max_delay_exclusive_ms: Option<u64>,
+    require_not_throughput_degraded: bool,
+) -> Option<&'a RelayLiveSample> {
     samples
         .iter()
         .filter(|s| {
-            if exclude_name.is_some_and(|ex| ex == s.proxy_name) {
+            if exclude_a.is_some_and(|ex| ex == s.proxy_name)
+                || exclude_b.is_some_and(|ex| ex == s.proxy_name)
+            {
                 return false;
             }
             if require_not_throughput_degraded && s.throughput_degraded {
@@ -429,10 +698,38 @@ fn pick_fastest_backup<'a>(
 /// Pure cadence gate deciding whether the domestic pre-acceleration guard should run on this tick.
 ///
 /// - Disabled (`!preaccel_enabled || !auto_failover`) => always `false` (zero overhead).
-/// - Active session storm (`has_pending_storms`) => allowed once `>= 10s` since last check.
+/// - Active session storm (`has_pending_storms`) => allowed once `>= 10s` since last storm check
+///   (never blocked by a recent routine 45s check).
 /// - High throughput without storm => suppressed unless currently degraded to `DIRECT` waiting
 ///   to detect relay recovery.
-/// - Routine tick => allowed once `>= 45s` since last check.
+/// - Routine tick => allowed once `>= 45s` since last routine check.
+pub(crate) fn should_run_preaccel_guard_check_split(
+    preaccel_enabled: bool,
+    auto_failover: bool,
+    has_pending_storms: bool,
+    high_throughput: bool,
+    degraded_to_direct: bool,
+    last_routine_check_at: Option<Instant>,
+    last_storm_check_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !preaccel_enabled || !auto_failover {
+        return false;
+    }
+    if has_pending_storms {
+        return last_storm_check_at.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= PREACCEL_GUARD_STORM_MIN_INTERVAL
+        });
+    }
+    if high_throughput && !degraded_to_direct {
+        return false;
+    }
+    last_routine_check_at.is_none_or(|prev| {
+        now.saturating_duration_since(prev) >= PREACCEL_GUARD_CHECK_INTERVAL
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn should_run_preaccel_guard_check(
     preaccel_enabled: bool,
     auto_failover: bool,
@@ -442,20 +739,16 @@ pub(crate) fn should_run_preaccel_guard_check(
     last_check_at: Option<Instant>,
     now: Instant,
 ) -> bool {
-    if !preaccel_enabled || !auto_failover {
-        return false;
-    }
-    if has_pending_storms {
-        return last_check_at.is_none_or(|prev| {
-            now.saturating_duration_since(prev) >= PREACCEL_GUARD_STORM_MIN_INTERVAL
-        });
-    }
-    if high_throughput && !degraded_to_direct {
-        return false;
-    }
-    last_check_at.is_none_or(|prev| {
-        now.saturating_duration_since(prev) >= PREACCEL_GUARD_CHECK_INTERVAL
-    })
+    should_run_preaccel_guard_check_split(
+        preaccel_enabled,
+        auto_failover,
+        has_pending_storms,
+        high_throughput,
+        degraded_to_direct,
+        last_check_at,
+        last_check_at,
+        now,
+    )
 }
 
 /// Select the worst-health member inside a multi-cloud `load-balance` group as the effective
@@ -644,31 +937,13 @@ pub(crate) fn select_guard_zombie_connection_ids(
     ids
 }
 
-async fn drain_guard_zombie_connections_for_faulty_relays(
+async fn close_guard_zombie_connections_once(
     st: &AppState,
-    faulty_relay_names: &[String],
-    keep_relay_name: Option<&str>,
+    effective_faulty: &[String],
+    keep: Option<&str>,
     healthy_affinity_relays: &HashSet<String>,
-    context_label: &str,
+    already_closed: &mut HashSet<String>,
 ) -> usize {
-    if !st.adapter.has_live_controller().await {
-        return 0;
-    }
-    let keep = keep_relay_name
-        .map(str::trim)
-        .filter(|s| !is_control_proxy_entry(s));
-    let mut seen_names: HashSet<String> = HashSet::new();
-    let effective_faulty: Vec<String> = faulty_relay_names
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !is_control_proxy_entry(s) && Some(*s) != keep)
-        .filter(|s| seen_names.insert((*s).to_string()))
-        .map(ToString::to_string)
-        .collect();
-    if effective_faulty.is_empty() {
-        return 0;
-    }
-
     let snapshot = match tokio::time::timeout(Duration::from_secs(3), st.adapter.list_connections())
         .await
     {
@@ -683,12 +958,15 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
         }
     };
 
-    let target_ids = select_guard_zombie_connection_ids(
+    let target_ids: Vec<String> = select_guard_zombie_connection_ids(
         &snapshot.connections,
-        &effective_faulty,
+        effective_faulty,
         keep,
         healthy_affinity_relays,
-    );
+    )
+    .into_iter()
+    .filter(|id| !already_closed.contains(id))
+    .collect();
     if target_ids.is_empty() {
         return 0;
     }
@@ -708,8 +986,14 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
         }
         while let Some(joined) = join_set.join_next().await {
             match joined {
-                Ok((_, Ok(()))) => closed += 1,
-                Ok((_, Err(CatError::NotFound(_)))) => {}
+                Ok((conn_id, Ok(()))) => {
+                    if already_closed.insert(conn_id) {
+                        closed += 1;
+                    }
+                }
+                Ok((conn_id, Err(CatError::NotFound(_)))) => {
+                    already_closed.insert(conn_id);
+                }
                 Ok((conn_id, Err(err))) => {
                     tracing::debug!(
                         "failed to close zombie preaccel guard connection `{conn_id}`: {err}"
@@ -721,6 +1005,64 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
             }
         }
     }
+    closed
+}
+
+async fn drain_guard_zombie_connections_for_faulty_relays(
+    st: &AppState,
+    faulty_relay_names: &[String],
+    keep_relay_name: Option<&str>,
+    healthy_affinity_relays: &HashSet<String>,
+    context_label: &str,
+    always_second_pass: bool,
+) -> usize {
+    if !st.adapter.has_live_controller().await {
+        return 0;
+    }
+    let keep = keep_relay_name
+        .map(str::trim)
+        .filter(|s| !is_control_proxy_entry(s));
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let effective_faulty: Vec<String> = faulty_relay_names
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !is_control_proxy_entry(s) && Some(*s) != keep)
+        .filter(|s| seen_names.insert((*s).to_string()))
+        .map(ToString::to_string)
+        .collect();
+    if effective_faulty.is_empty() {
+        return 0;
+    }
+
+    let mut already_closed: HashSet<String> = HashSet::new();
+    let first_pass = close_guard_zombie_connections_once(
+        st,
+        &effective_faulty,
+        keep,
+        healthy_affinity_relays,
+        &mut already_closed,
+    )
+    .await;
+    let second_pass = if (first_pass > 0 || always_second_pass)
+        && !st.shutting_down.load(Ordering::SeqCst)
+    {
+        tokio::time::sleep(PREACCEL_GUARD_DRAIN_SECOND_PASS_DELAY).await;
+        if st.shutting_down.load(Ordering::SeqCst) {
+            0
+        } else {
+            close_guard_zombie_connections_once(
+                st,
+                &effective_faulty,
+                keep,
+                healthy_affinity_relays,
+                &mut already_closed,
+            )
+            .await
+        }
+    } else {
+        0
+    };
+    let closed = first_pass + second_pass;
 
     if closed > 0 {
         st.log_app_event(
@@ -768,6 +1110,26 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick_with_affinity(
     lb_members: &[String],
     protected_affinity_relays: &HashSet<String>,
 ) -> (Vec<String>, Option<String>) {
+    detect_zombie_relays_to_drain_after_tick_with_context(
+        prev_observed_actual_relay,
+        drained_degraded_relays,
+        snapshot,
+        decision,
+        lb_members,
+        protected_affinity_relays,
+        false,
+    )
+}
+
+pub(crate) fn detect_zombie_relays_to_drain_after_tick_with_context(
+    prev_observed_actual_relay: Option<&str>,
+    drained_degraded_relays: &mut HashSet<String>,
+    snapshot: &PreAccelGuardSnapshot,
+    decision: &PreAccelGuardDecision,
+    lb_members: &[String],
+    protected_affinity_relays: &HashSet<String>,
+    is_guard_pinned: bool,
+) -> (Vec<String>, Option<String>) {
     // Any relay currently probing cleanly healthy becomes eligible for future zombie cleanup again.
     for sample in &snapshot.samples {
         if !is_live_sample_faulty(sample) {
@@ -799,7 +1161,15 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick_with_affinity(
             if is_control_proxy_entry(from_target) {
                 return (Vec::new(), keep);
             }
-            if from_target != to_relay {
+            // Only drain `from_target` when it is absent from samples or confirmed faulty/degraded;
+            // when a priority-demotion pin fires on a transient flash-green probe, pin the outer
+            // selector without blindly severing potentially healthy existing flows on `from_target`.
+            let from_target_proven_healthy = snapshot
+                .samples
+                .iter()
+                .find(|s| s.proxy_name == *from_target)
+                .is_some_and(|s| !is_live_sample_faulty(s));
+            if from_target != to_relay && !from_target_proven_healthy {
                 push_target(from_target);
             }
             if let Some(prev) = prev_observed_actual_relay
@@ -870,14 +1240,14 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick_with_affinity(
             }
 
             // 2. First-observation safety net:
-            //    - While on `PREACCEL_FALLBACK_GROUP`, include every faulty/degraded non-active
-            //      relay so `select_guard_zombie_connection_ids` can drain stale global zombie
-            //      connections at connection-chain granularity while preserving healthy per-host
-            //      affinity chains on `protected_affinity_relays`.
-            //    - In fixed primary / non-fallback mode (`select_target != PREACCEL_FALLBACK_GROUP`),
-            //      also sweep completely timed-out (`live_delay_ms == None`) relays outside
-            //      `protected_affinity_relays` so zombies stuck on dead affinity relays drain too.
-            if snapshot.select_target == PREACCEL_FALLBACK_GROUP {
+            //    - While on `PREACCEL_FALLBACK_GROUP` OR temporarily guard-pinned onto a backup,
+            //      include every faulty/degraded non-active relay so connection-chain adjudication
+            //      (`select_guard_zombie_connection_ids`) drains stale global zombies (e.g. a
+            //      previously flash-green departed primary that later degraded) while strictly
+            //      preserving healthy per-host affinity chains on `protected_affinity_relays`.
+            //    - In user-fixed single-relay mode (`!is_guard_pinned`), only sweep completely
+            //      timed-out (`live_delay_ms == None`) relays outside `protected_affinity_relays`.
+            if snapshot.select_target == PREACCEL_FALLBACK_GROUP || is_guard_pinned {
                 for sample in &snapshot.samples {
                     let name = sample.proxy_name.as_str();
                     if is_control_proxy_entry(name)
@@ -1010,7 +1380,8 @@ async fn probe_relay_domestic_delay_ms(
 }
 
 /// Low-overhead runtime domestic pre-acceleration health check executed inside the strategy
-/// watchdog loop. Returns `true` when an automatic controller switch was performed.
+/// watchdog loop. Returns a [`PreAccelGuardTickOutcome`] indicating whether a faulty relay was
+/// mitigated (so the watchdog can clear same-tick storm alerts and avoid blaming overseas nodes).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn maybe_run_preaccel_guard_tick(
     app_h: &tauri::AppHandle,
@@ -1023,25 +1394,25 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     has_pending_storms: bool,
     high_throughput: bool,
     guard_state: &mut PreAccelGuardState,
-) -> bool {
+) -> PreAccelGuardTickOutcome {
     if !cfg.preaccel.enabled || !cfg.preaccel.auto_failover {
         guard_state.reset();
-        return false;
+        return PreAccelGuardTickOutcome::Noop;
     }
 
     let now = Instant::now();
-    if !should_run_preaccel_guard_check(
+    if !should_run_preaccel_guard_check_split(
         cfg.preaccel.enabled,
         cfg.preaccel.auto_failover,
         has_pending_storms,
         high_throughput,
         guard_state.degraded_to_direct_by_guard,
         guard_state.last_check_at,
+        guard_state.last_storm_check_at,
         now,
     ) {
-        return false;
+        return PreAccelGuardTickOutcome::Noop;
     }
-    guard_state.last_check_at = Some(now);
 
     let (mut enabled_relays, affinity_relay_ids): (Vec<PreAccelRelay>, HashSet<String>) = st
         .storage
@@ -1059,7 +1430,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         })
         .unwrap_or_default();
     if enabled_relays.is_empty() {
-        return false;
+        return PreAccelGuardTickOutcome::Noop;
     }
     enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
 
@@ -1072,33 +1443,11 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     )
     .await
     else {
-        return false;
+        return PreAccelGuardTickOutcome::Noop;
     };
     let Some(select_target) = select_info.now else {
-        return false;
+        return PreAccelGuardTickOutcome::Noop;
     };
-
-    let all_concrete_relays: Vec<String> = select_info
-        .all
-        .into_iter()
-        .filter(|name| !is_control_proxy_entry(name))
-        .collect();
-    let mut relay_names: Vec<String> = all_concrete_relays
-        .iter()
-        .take(MAX_RELAYS_PROBED_PER_TICK)
-        .cloned()
-        .collect();
-    // Always include the previously observed active relay if it still exists in the pool so an
-    // internal Mihomo fallback off relay #9+ can still be confirmed faulty and drained.
-    if let Some(prev_actual) = guard_state.last_observed_actual_relay.as_deref()
-        && all_concrete_relays.iter().any(|n| n == prev_actual)
-        && !relay_names.iter().any(|n| n == prev_actual)
-    {
-        relay_names.push(prev_actual.to_string());
-    }
-    if relay_names.is_empty() {
-        return false;
-    }
 
     let fallback_info = fetch_controller_proxy_group(
         http_client,
@@ -1108,9 +1457,20 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         PREACCEL_FALLBACK_GROUP,
     )
     .await;
-    let fallback_now_raw = fallback_info.and_then(|info| info.now);
+    let fallback_now_raw = fallback_info.as_ref().and_then(|info| info.now.clone());
+    let fallback_order: Vec<String> = fallback_info
+        .as_ref()
+        .map(|info| {
+            info.all
+                .iter()
+                .filter(|name| !is_control_proxy_entry(name))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let fallback_is_lb = fallback_now_raw.as_deref() == Some(PREACCEL_LB_GROUP);
 
-    let lb_members: Vec<String> = if fallback_now_raw.as_deref() == Some(PREACCEL_LB_GROUP) {
+    let lb_members: Vec<String> = if fallback_is_lb {
         fetch_controller_proxy_group(
             http_client,
             ctrl_host,
@@ -1130,6 +1490,40 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         Vec::new()
     };
 
+    let all_concrete_relays: Vec<String> = select_info
+        .all
+        .into_iter()
+        .filter(|name| !is_control_proxy_entry(name))
+        .collect();
+    let mut relay_names: Vec<String> = all_concrete_relays
+        .iter()
+        .take(MAX_RELAYS_PROBED_PER_TICK)
+        .cloned()
+        .collect();
+    // Always include active/LB/previously-observed concrete relays even when the pool has >8
+    // relays so an active relay at position #9+ is never falsely treated as timed out.
+    let mut ensure_probed = |candidate: &str| {
+        if !is_control_proxy_entry(candidate)
+            && all_concrete_relays.iter().any(|n| n == candidate)
+            && !relay_names.iter().any(|n| n == candidate)
+        {
+            relay_names.push(candidate.to_string());
+        }
+    };
+    ensure_probed(&select_target);
+    if let Some(fb_raw) = fallback_now_raw.as_deref() {
+        ensure_probed(fb_raw);
+    }
+    for lb_member in &lb_members {
+        ensure_probed(lb_member);
+    }
+    if let Some(prev_actual) = guard_state.last_observed_actual_relay.as_deref() {
+        ensure_probed(prev_actual);
+    }
+    if relay_names.is_empty() {
+        return PreAccelGuardTickOutcome::Noop;
+    }
+
     let probe_url = if validate_domestic_probe_url(&cfg.preaccel.probe_url).is_ok() {
         cfg.preaccel.probe_url.trim()
     } else {
@@ -1140,7 +1534,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     let mut samples: Vec<RelayLiveSample> = Vec::with_capacity(relay_names.len());
     for chunk in relay_names.chunks(4) {
         if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
-            return false;
+            return PreAccelGuardTickOutcome::Noop;
         }
         let mut batch = tokio::task::JoinSet::new();
         for (idx, proxy_name) in chunk.iter().cloned().enumerate() {
@@ -1180,7 +1574,114 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     }
 
     if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
-        return false;
+        return PreAccelGuardTickOutcome::Noop;
+    }
+
+    // Retry-before-penalize for the currently active domestic relay: if a single 204 probe timed
+    // out (e.g. one-off late-evening packet jitter), confirm once after 800ms before cutting over
+    // and force-closing all live streams riding on it. Zero extra latency when healthy.
+    let provisional_fallback_now = match fallback_now_raw.as_deref() {
+        Some(PREACCEL_LB_GROUP) => pick_worst_lb_member_name(&lb_members, &samples),
+        Some(other) if !is_control_proxy_entry(other) => Some(other.to_string()),
+        _ => None,
+    };
+    let provisional_active_name = if select_target.eq_ignore_ascii_case("DIRECT") {
+        None
+    } else if select_target == PREACCEL_FALLBACK_GROUP {
+        provisional_fallback_now.clone()
+    } else {
+        Some(select_target.clone())
+    };
+    if let Some(active_name) = provisional_active_name.as_deref()
+        && let Some(active_sample) = samples.iter_mut().find(|s| s.proxy_name == active_name)
+        && active_sample.live_delay_ms.is_none()
+    {
+        tokio::time::sleep(PREACCEL_GUARD_ACTIVE_RETRY_DELAY).await;
+        if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
+            return PreAccelGuardTickOutcome::Noop;
+        }
+        if let Some(retry_ms) = probe_relay_domestic_delay_ms(
+            http_client,
+            ctrl_host,
+            controller_port,
+            secret,
+            active_name,
+            probe_url,
+            PREACCEL_GUARD_PROBE_TIMEOUT_MS,
+        )
+        .await
+        {
+            tracing::info!(
+                relay = %active_name,
+                retry_ms,
+                "active domestic preaccel relay recovered on 800ms retry-before-penalize check"
+            );
+            active_sample.live_delay_ms = Some(retry_ms);
+        }
+    }
+
+    // Reverse confirmation during active session storms: if Mihomo internal `fallback` just
+    // demoted a strictly higher-priority relay (`prev_actual`) while a storm is firing, yet the
+    // single-shot 204 on `prev_actual` briefly flashed green, run one 500ms confirmation probe so
+    // half-dead zombie streams on `prev_actual` are caught and drained instead of lingering.
+    if has_pending_storms
+        && !fallback_is_lb
+        && select_target == PREACCEL_FALLBACK_GROUP
+        && let Some(active_name) = provisional_active_name.as_deref()
+        && let Some(prev_name) = guard_state
+            .last_observed_actual_relay
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !is_control_proxy_entry(p) && *p != active_name)
+    {
+        let prev_idx = if !fallback_order.is_empty() {
+            fallback_order.iter().position(|n| n == prev_name)
+        } else {
+            samples.iter().position(|s| s.proxy_name == prev_name)
+        };
+        let active_idx = if !fallback_order.is_empty() {
+            fallback_order.iter().position(|n| n == active_name)
+        } else {
+            samples.iter().position(|s| s.proxy_name == active_name)
+        };
+        if let (Some(p), Some(a)) = (prev_idx, active_idx)
+            && p < a
+            && let Some(prev_sample) = samples.iter_mut().find(|s| s.proxy_name == prev_name)
+            && !is_live_sample_faulty(prev_sample)
+        {
+            tokio::time::sleep(PREACCEL_GUARD_DEMOTED_REPROBE_DELAY).await;
+            if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
+                return PreAccelGuardTickOutcome::Noop;
+            }
+            let recheck_ms = probe_relay_domestic_delay_ms(
+                http_client,
+                ctrl_host,
+                controller_port,
+                secret,
+                prev_name,
+                probe_url,
+                PREACCEL_GUARD_PROBE_TIMEOUT_MS,
+            )
+            .await;
+            if recheck_ms.is_none()
+                || recheck_ms.is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS)
+            {
+                prev_sample.live_delay_ms = recheck_ms;
+            }
+        }
+    }
+
+    if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
+        return PreAccelGuardTickOutcome::Noop;
+    }
+
+    // Record check completion timestamp only after probing succeeded (so transient controller
+    // errors or `probe_running` aborts never lock out the next 10s/45s window).
+    let probe_done_at = Instant::now();
+    if has_pending_storms {
+        guard_state.last_storm_check_at = Some(probe_done_at);
+    } else {
+        guard_state.last_check_at = Some(probe_done_at);
     }
 
     let resolved_fallback_now = match fallback_now_raw.as_deref() {
@@ -1215,7 +1716,12 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     let eval_now = Instant::now();
     let prev_state = guard_state.clone();
     let prev_observed_actual_relay = guard_state.last_observed_actual_relay.clone();
-    let decision = guard_state.evaluate(&snapshot, eval_now);
+    let decision = guard_state.evaluate_with_fallback_context(
+        &snapshot,
+        &fallback_order,
+        fallback_is_lb,
+        eval_now,
+    );
 
     match &decision {
         PreAccelGuardDecision::Hold => {
@@ -1226,18 +1732,37 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             // active connections on the currently running relay.
             let fallback_state_known =
                 snapshot.select_target != PREACCEL_FALLBACK_GROUP || fallback_now_raw.is_some();
+            let is_guard_pinned = guard_state.pinned_backup_by_guard.as_deref()
+                == Some(snapshot.select_target.as_str());
+            let is_global_relay_scope =
+                snapshot.select_target == PREACCEL_FALLBACK_GROUP || is_guard_pinned;
+            let active_relay_confirmed_dead = snapshot
+                .effective_relay_name
+                .as_deref()
+                .and_then(|name| snapshot.samples.iter().find(|s| s.proxy_name == name))
+                .is_some_and(|s| s.live_delay_ms.is_none());
+            let mut drained_any = false;
+            let mut observed_global_faulty_relay = active_relay_confirmed_dead;
             if fallback_state_known {
                 let (faulty_relays, keep_relay) =
-                    detect_zombie_relays_to_drain_after_tick_with_affinity(
+                    detect_zombie_relays_to_drain_after_tick_with_context(
                         prev_observed_actual_relay.as_deref(),
                         &mut guard_state.drained_degraded_relays,
                         &snapshot,
                         &decision,
                         &lb_members,
                         &healthy_affinity_relays,
+                        is_guard_pinned,
                     );
                 guard_state.last_observed_actual_relay = snapshot.effective_relay_name.clone();
                 if !faulty_relays.is_empty() {
+                    if is_global_relay_scope {
+                        observed_global_faulty_relay = true;
+                        // Pre-arm storm grace before the first DELETE when draining global relay
+                        // zombies (avoid wiping unrelated groups when only sweeping dead affinity
+                        // relays in user-fixed single-relay mode).
+                        st.reset_all_session_storms_after_relay_failover();
+                    }
                     let context_label = if snapshot.select_target == PREACCEL_FALLBACK_GROUP {
                         match snapshot.effective_relay_name.as_deref() {
                             Some(curr) => format!(
@@ -1254,14 +1779,25 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         keep_relay.as_deref(),
                         &healthy_affinity_relays,
                         &context_label,
+                        false,
                     )
                     .await;
                     if closed > 0 {
+                        drained_any = true;
+                        if is_global_relay_scope {
+                            st.reset_all_session_storms_after_relay_failover();
+                        }
                         commands::emit_runtime_snapshot(app_h, st);
                     }
                 }
             }
-            false
+            if drained_any && is_global_relay_scope {
+                PreAccelGuardTickOutcome::MitigatedFaultyRelay
+            } else if observed_global_faulty_relay {
+                PreAccelGuardTickOutcome::FaultyRelayObserved
+            } else {
+                PreAccelGuardTickOutcome::Noop
+            }
         }
         PreAccelGuardDecision::SwitchToBackup {
             from_target,
@@ -1269,31 +1805,42 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             to_relay_delay_ms,
             reason,
         } => {
+            let from_faulty_relay = !is_control_proxy_entry(from_target);
             match st
                 .adapter
                 .select_group_proxy(PREACCEL_SELECT_GROUP, to_relay)
                 .await
             {
                 Ok(()) => {
+                    if from_faulty_relay {
+                        // Arm 12s storm grace BEFORE draining zombies so Mihomo teardown logs
+                        // never race with the watchdog runner.
+                        st.reset_all_session_storms_after_relay_failover();
+                    }
                     let (faulty_relays, keep_relay) =
-                        detect_zombie_relays_to_drain_after_tick_with_affinity(
+                        detect_zombie_relays_to_drain_after_tick_with_context(
                             prev_observed_actual_relay.as_deref(),
                             &mut guard_state.drained_degraded_relays,
                             &snapshot,
                             &decision,
                             &lb_members,
                             &healthy_affinity_relays,
+                            true,
                         );
                     guard_state.last_observed_actual_relay = Some(to_relay.clone());
                     if !faulty_relays.is_empty() {
-                        drain_guard_zombie_connections_for_faulty_relays(
+                        let closed = drain_guard_zombie_connections_for_faulty_relays(
                             st,
                             &faulty_relays,
                             keep_relay.as_deref(),
                             &healthy_affinity_relays,
                             &format!("运行时看门狗熔断切备至「{to_relay}」"),
+                            from_faulty_relay,
                         )
                         .await;
+                        if closed > 0 && from_faulty_relay {
+                            st.reset_all_session_storms_after_relay_failover();
+                        }
                     }
                     st.log_app_event(
                         "warning",
@@ -1306,7 +1853,11 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     commands::emit_runtime_snapshot(app_h, st);
                     commands::emit_relays_updated(app_h);
                     commands::refresh_tray(app_h, st);
-                    true
+                    if from_faulty_relay {
+                        PreAccelGuardTickOutcome::MitigatedFaultyRelay
+                    } else {
+                        PreAccelGuardTickOutcome::SmoothRestored
+                    }
                 }
                 Err(err) => {
                     *guard_state = prev_state;
@@ -1317,7 +1868,48 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             "运行时看门狗尝试切备（{from_target} -> {to_relay}）失败：{err}"
                         ),
                     );
-                    false
+                    // Even if outer-selector pinning failed, traffic is already on `to_relay`
+                    // under `PREACCEL_FALLBACK_GROUP`: still drain confirmed-faulty zombies on
+                    // `from_target`, while keeping `last_observed_actual_relay` unchanged so the
+                    // next tick can retry pinning the outer selector.
+                    if from_faulty_relay
+                        && !fallback_is_lb
+                        && snapshot.select_target == PREACCEL_FALLBACK_GROUP
+                        && snapshot.effective_relay_name.as_deref() == Some(to_relay.as_str())
+                    {
+                        let (faulty_relays, keep_relay) =
+                            detect_zombie_relays_to_drain_after_tick_with_context(
+                                prev_observed_actual_relay.as_deref(),
+                                &mut guard_state.drained_degraded_relays,
+                                &snapshot,
+                                &decision,
+                                &lb_members,
+                                &healthy_affinity_relays,
+                                false,
+                            );
+                        if !faulty_relays.is_empty() {
+                            st.reset_all_session_storms_after_relay_failover();
+                            let closed = drain_guard_zombie_connections_for_faulty_relays(
+                                st,
+                                &faulty_relays,
+                                keep_relay.as_deref(),
+                                &healthy_affinity_relays,
+                                &format!("检测到「{PREACCEL_FALLBACK_GROUP}」已切至「{to_relay}」且旧中转已故障/劣化"),
+                                false,
+                            )
+                            .await;
+                            if closed > 0 {
+                                st.reset_all_session_storms_after_relay_failover();
+                                commands::emit_runtime_snapshot(app_h, st);
+                                return PreAccelGuardTickOutcome::MitigatedFaultyRelay;
+                            }
+                        }
+                    }
+                    if from_faulty_relay {
+                        PreAccelGuardTickOutcome::FaultyRelayObserved
+                    } else {
+                        PreAccelGuardTickOutcome::Noop
+                    }
                 }
             }
         }
@@ -1331,25 +1923,31 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                 .await
             {
                 Ok(()) => {
+                    st.reset_all_session_storms_after_relay_failover();
                     let (faulty_relays, keep_relay) =
-                        detect_zombie_relays_to_drain_after_tick_with_affinity(
+                        detect_zombie_relays_to_drain_after_tick_with_context(
                             prev_observed_actual_relay.as_deref(),
                             &mut guard_state.drained_degraded_relays,
                             &snapshot,
                             &decision,
                             &lb_members,
                             &healthy_affinity_relays,
+                            false,
                         );
                     guard_state.last_observed_actual_relay = None;
                     if !faulty_relays.is_empty() {
-                        drain_guard_zombie_connections_for_faulty_relays(
+                        let closed = drain_guard_zombie_connections_for_faulty_relays(
                             st,
                             &faulty_relays,
                             keep_relay.as_deref(),
                             &healthy_affinity_relays,
                             "国内提速全池中转不可达已降级 DIRECT",
+                            true,
                         )
                         .await;
+                        if closed > 0 {
+                            st.reset_all_session_storms_after_relay_failover();
+                        }
                     }
                     st.log_app_event(
                         "warning",
@@ -1361,7 +1959,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     commands::emit_runtime_snapshot(app_h, st);
                     commands::emit_relays_updated(app_h);
                     commands::refresh_tray(app_h, st);
-                    true
+                    PreAccelGuardTickOutcome::MitigatedFaultyRelay
                 }
                 Err(err) => {
                     *guard_state = prev_state;
@@ -1370,7 +1968,8 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         "国内提速",
                         &format!("国内提速全池不可达时尝试临时降级 DIRECT 失败：{err}"),
                     );
-                    false
+                    // All domestic relays were confirmed unreachable — still suppress blaming exit nodes.
+                    PreAccelGuardTickOutcome::FaultyRelayObserved
                 }
             }
         }
@@ -1387,13 +1986,14 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             {
                 Ok(()) => {
                     // Smooth recovery back to auto-fallback NEVER severs healthy connections.
-                    let _ = detect_zombie_relays_to_drain_after_tick_with_affinity(
+                    let _ = detect_zombie_relays_to_drain_after_tick_with_context(
                         prev_observed_actual_relay.as_deref(),
                         &mut guard_state.drained_degraded_relays,
                         &snapshot,
                         &decision,
                         &lb_members,
                         &healthy_affinity_relays,
+                        false,
                     );
                     guard_state.last_observed_actual_relay = snapshot
                         .fallback_group_now
@@ -1409,7 +2009,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     commands::emit_runtime_snapshot(app_h, st);
                     commands::emit_relays_updated(app_h);
                     commands::refresh_tray(app_h, st);
-                    true
+                    PreAccelGuardTickOutcome::SmoothRestored
                 }
                 Err(err) => {
                     *guard_state = prev_state;
@@ -1420,7 +2020,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             "国内提速恢复后尝试切回「{PREACCEL_FALLBACK_GROUP}」失败：{err}"
                         ),
                     );
-                    false
+                    PreAccelGuardTickOutcome::Noop
                 }
             }
         }
@@ -2232,5 +2832,472 @@ mod tests {
             &healthy_aff_pinned,
         );
         assert_eq!(targets_redead, vec!["Dead-Affinity".to_string()]);
+    }
+
+    #[test]
+    fn guard_pins_outer_selector_on_mihomo_internal_fallback_switch_and_prevents_rebound_or_early_unpin()
+    {
+        let t0 = Instant::now();
+        let mut state = PreAccelGuardState::default();
+
+        // Tick 0: Healthy on primary SH relay under `PREACCEL_FALLBACK_GROUP`.
+        let snap_healthy_sh = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-SH-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-SH-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", Some(32), false),
+                sample("Ali-HZ-AnyTLS", Some(45), false),
+            ],
+        };
+        assert_eq!(
+            state.evaluate_with_lb_flag(&snap_healthy_sh, false, t0),
+            PreAccelGuardDecision::Hold
+        );
+        state.last_observed_actual_relay = Some("Ali-SH-AnyTLS".to_string());
+
+        // Tick 1 (exact 20:04:02 scenario): Mihomo internal `fallback` just switched to healthy
+        // `Ali-HZ-AnyTLS` (47ms) while `Ali-SH-AnyTLS` timed out (`None`). Guard MUST immediately
+        // promote HZ to an explicit outer-selector pin (`SwitchToBackup`) with 120s cooldown!
+        let snap_internal_failover = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", None, false),
+                sample("Ali-HZ-AnyTLS", Some(47), false),
+            ],
+        };
+        let dec1 = state.evaluate_with_lb_flag(
+            &snap_internal_failover,
+            false,
+            t0 + Duration::from_secs(45),
+        );
+        assert!(matches!(
+            dec1,
+            PreAccelGuardDecision::SwitchToBackup {
+                ref from_target,
+                ref to_relay,
+                to_relay_delay_ms: 47,
+                ..
+            } if from_target == "Ali-SH-AnyTLS" && to_relay == "Ali-HZ-AnyTLS"
+        ));
+        assert_eq!(
+            state.pinned_backup_by_guard.as_deref(),
+            Some("Ali-HZ-AnyTLS")
+        );
+
+        // Zombie drain on this `SwitchToBackup` drains faulty SH while protecting HZ!
+        let mut drained = HashSet::new();
+        let (targets, keep) = detect_zombie_relays_to_drain_after_tick(
+            Some("Ali-SH-AnyTLS"),
+            &mut drained,
+            &snap_internal_failover,
+            &dec1,
+            &[],
+        );
+        assert_eq!(targets, vec!["Ali-SH-AnyTLS".to_string()]);
+        assert_eq!(keep.as_deref(), Some("Ali-HZ-AnyTLS"));
+
+        // Tick 2 (+90s, inside 120s cooldown): even if SH briefly flashes green, stay pinned on HZ.
+        let snap_sh_flash_green = PreAccelGuardSnapshot {
+            select_target: "Ali-HZ-AnyTLS".to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-SH-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", Some(38), false),
+                sample("Ali-HZ-AnyTLS", Some(46), false),
+            ],
+        };
+        assert_eq!(
+            state.evaluate_with_lb_flag(&snap_sh_flash_green, false, t0 + Duration::from_secs(90)),
+            PreAccelGuardDecision::Hold
+        );
+
+        // Tick 3 & 4 (after 120s cooldown, but SH is STILL dead and Mihomo fallback is still HZ):
+        // MUST NOT prematurely unpin back to `PREACCEL_FALLBACK_GROUP`!
+        let snap_sh_still_dead = PreAccelGuardSnapshot {
+            select_target: "Ali-HZ-AnyTLS".to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", None, false),
+                sample("Ali-HZ-AnyTLS", Some(45), false),
+            ],
+        };
+        assert_eq!(
+            state.evaluate_with_lb_flag(&snap_sh_still_dead, false, t0 + Duration::from_secs(180)),
+            PreAccelGuardDecision::Hold
+        );
+        assert_eq!(
+            state.evaluate_with_lb_flag(&snap_sh_still_dead, false, t0 + Duration::from_secs(225)),
+            PreAccelGuardDecision::Hold
+        );
+        assert_eq!(state.consecutive_recovery_rounds, 0);
+
+        // Tick 5 & 6: Once SH truly recovers (< 60ms) for 2 consecutive rounds, smoothly restore.
+        assert_eq!(
+            state.evaluate_with_lb_flag(&snap_sh_flash_green, false, t0 + Duration::from_secs(270)),
+            PreAccelGuardDecision::Hold
+        );
+        assert_eq!(state.consecutive_recovery_rounds, 1);
+        let restore =
+            state.evaluate_with_lb_flag(&snap_sh_flash_green, false, t0 + Duration::from_secs(315));
+        assert!(matches!(
+            restore,
+            PreAccelGuardDecision::RestoreAutoFallback {
+                ref from_target,
+                ref recovered_relay,
+                recovered_delay_ms: 38,
+                ..
+            } if from_target == "Ali-HZ-AnyTLS" && recovered_relay == "Ali-SH-AnyTLS"
+        ));
+    }
+
+    #[test]
+    fn guard_internal_fallback_pin_handles_flash_green_demotion_first_observation_and_ignores_recovery_or_lb()
+    {
+        let t0 = Instant::now();
+
+        // 1. Demotion (idx 0 SH -> idx 1 HZ) where single-shot 204 on SH briefly flashed green (35ms):
+        //    Guard still pins outer selector to HZ to stop ping-pong rebound, while zombie drainer
+        //    preserves potentially healthy existing flows on SH since SH was not proven faulty.
+        let mut st_demote = PreAccelGuardState {
+            last_observed_actual_relay: Some("Ali-SH-AnyTLS".to_string()),
+            ..Default::default()
+        };
+        let snap_demote_flash_green = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", Some(35), false),
+                sample("Ali-HZ-AnyTLS", Some(44), false),
+            ],
+        };
+        let dec_demote = st_demote.evaluate_with_lb_flag(&snap_demote_flash_green, false, t0);
+        assert!(matches!(
+            dec_demote,
+            PreAccelGuardDecision::SwitchToBackup {
+                ref from_target,
+                ref to_relay,
+                ..
+            } if from_target == "Ali-SH-AnyTLS" && to_relay == "Ali-HZ-AnyTLS"
+        ));
+        let mut drained = HashSet::new();
+        let (targets, keep) = detect_zombie_relays_to_drain_after_tick(
+            Some("Ali-SH-AnyTLS"),
+            &mut drained,
+            &snap_demote_flash_green,
+            &dec_demote,
+            &[],
+        );
+        assert!(
+            targets.is_empty(),
+            "flash-green primary must NOT be blindly force-drained"
+        );
+        assert_eq!(keep.as_deref(), Some("Ali-HZ-AnyTLS"));
+
+        // 2. Normal healthy recovery return (idx 1 HZ -> idx 0 SH, both healthy) -> Hold!
+        let mut st_recover = PreAccelGuardState {
+            last_observed_actual_relay: Some("Ali-HZ-AnyTLS".to_string()),
+            ..Default::default()
+        };
+        let snap_healthy_return = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-SH-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-SH-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", Some(33), false),
+                sample("Ali-HZ-AnyTLS", Some(44), false),
+            ],
+        };
+        assert_eq!(
+            st_recover.evaluate_with_lb_flag(&snap_healthy_return, false, t0),
+            PreAccelGuardDecision::Hold
+        );
+
+        // 3. Multi-cloud LB mode (`fallback_is_lb == true`):
+        //    - Two healthy LB members swap worst-delay position (idx 0 -> idx 1): MUST Hold, never
+        //      falsely pin to a single relay!
+        //    - When an LB member actually dies (`None`), `pick_worst_lb_member_name` selects the
+        //      dead member and Subcase 3a switches to the healthy backup; once both LB members
+        //      recover (< 60ms) even if an unrelated non-LB relay in `select_info.all` is faulty,
+        //      Subcase 3d MUST still restore multi-cloud LB!
+        let mut st_lb = PreAccelGuardState {
+            last_observed_actual_relay: Some("Ali-SH-AnyTLS".to_string()),
+            ..Default::default()
+        };
+        let snap_lb_healthy_swap = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", Some(35), false),
+                sample("Ali-HZ-AnyTLS", Some(42), false),
+            ],
+        };
+        assert_eq!(
+            st_lb.evaluate_with_fallback_context(&snap_lb_healthy_swap, &[], true, t0),
+            PreAccelGuardDecision::Hold,
+            "healthy LB worst-member jitter must never trigger single-relay pin"
+        );
+        let snap_lb_one_dead = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-SH-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-SH-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", None, false),
+                sample("Ali-SH-HY2", None, false),
+                sample("Ali-HZ-AnyTLS", Some(25), false),
+            ],
+        };
+        assert!(matches!(
+            st_lb.evaluate_with_fallback_context(&snap_lb_one_dead, &[], true, t0),
+            PreAccelGuardDecision::SwitchToBackup { ref to_relay, .. } if to_relay == "Ali-HZ-AnyTLS"
+        ));
+        // After cooldown, both LB members (SH=19ms, HZ=25ms -> worst LB member = HZ == pinned)
+        // are healthy while unrelated `Ali-SH-HY2` between them in `select_info.all` is still dead:
+        // LB mode MUST still smoothly restore after 2 healthy rounds!
+        let snap_lb_recovered = PreAccelGuardSnapshot {
+            select_target: "Ali-HZ-AnyTLS".to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", Some(19), false),
+                sample("Ali-SH-HY2", None, false),
+                sample("Ali-HZ-AnyTLS", Some(25), false),
+            ],
+        };
+        assert_eq!(
+            st_lb.evaluate_with_fallback_context(
+                &snap_lb_recovered,
+                &[],
+                true,
+                t0 + Duration::from_secs(130)
+            ),
+            PreAccelGuardDecision::Hold
+        );
+        assert!(matches!(
+            st_lb.evaluate_with_fallback_context(
+                &snap_lb_recovered,
+                &[],
+                true,
+                t0 + Duration::from_secs(175)
+            ),
+            PreAccelGuardDecision::RestoreAutoFallback { .. }
+        ));
+
+        // 4. First observation (`last_observed == None`) while primary SH is already faulty and
+        //    Mihomo fallback sits on healthy HZ -> pins HZ immediately; if SH is healthy -> Hold.
+        let snap_first_faulty = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", None, false),
+                sample("Ali-HZ-AnyTLS", Some(42), false),
+            ],
+        };
+        let mut st_first_faulty = PreAccelGuardState::default();
+        assert!(matches!(
+            st_first_faulty.evaluate_with_fallback_context(&snap_first_faulty, &[], false, t0),
+            PreAccelGuardDecision::SwitchToBackup {
+                ref from_target,
+                ref to_relay,
+                ..
+            } if from_target == "Ali-SH-AnyTLS" && to_relay == "Ali-HZ-AnyTLS"
+        ));
+        let mut st_first_healthy = PreAccelGuardState::default();
+        assert_eq!(
+            st_first_healthy.evaluate_with_fallback_context(
+                &snap_demote_flash_green,
+                &[],
+                false,
+                t0
+            ),
+            PreAccelGuardDecision::Hold
+        );
+    }
+
+    #[test]
+    fn guard_prevents_steady_state_repin_respects_fallback_order_and_handles_three_relay_failover_and_split_cadence()
+    {
+        let t0 = Instant::now();
+
+        // 1. Steady-state (`last_observed == Some(active_name)`) MUST NEVER collapse into the
+        //    first-observation branch and falsely re-pin even when a higher-priority relay is dead.
+        let mut st_steady = PreAccelGuardState {
+            last_observed_actual_relay: Some("Ali-HZ-AnyTLS".to_string()),
+            ..Default::default()
+        };
+        let snap_steady_hz = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", None, false),
+                sample("Ali-HZ-AnyTLS", Some(44), false),
+            ],
+        };
+        assert_eq!(
+            st_steady.evaluate_with_fallback_context(&snap_steady_hz, &[], false, t0),
+            PreAccelGuardDecision::Hold,
+            "steady-state already on backup must NEVER falsely re-pin"
+        );
+
+        // 2. Real `fallback_order` overrides `select_info.all`: when DB demoted SH behind HZ so
+        //    `fallback_order = [HZ, SH]`, running on HZ (idx 0) MUST NOT pin even if SH is
+        //    throughput-degraded, and manual reorder from faulty SH -> HZ (idx 0) MUST NOT pin.
+        let fallback_hz_first = vec!["Ali-HZ-AnyTLS".to_string(), "Ali-SH-AnyTLS".to_string()];
+        let snap_db_demoted = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", Some(25), true),
+                sample("Ali-HZ-AnyTLS", Some(20), false),
+            ],
+        };
+        let mut st_first_db = PreAccelGuardState::default();
+        assert_eq!(
+            st_first_db.evaluate_with_fallback_context(
+                &snap_db_demoted,
+                &fallback_hz_first,
+                false,
+                t0
+            ),
+            PreAccelGuardDecision::Hold
+        );
+        let mut st_reordered = PreAccelGuardState {
+            last_observed_actual_relay: Some("Ali-SH-AnyTLS".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            st_reordered.evaluate_with_fallback_context(
+                &snap_db_demoted,
+                &fallback_hz_first,
+                false,
+                t0
+            ),
+            PreAccelGuardDecision::Hold,
+            "manual reorder/switch putting healthy HZ at fallback index 0 must not lock single relay"
+        );
+
+        // 3. 3-relay pool: after pinning HZ due to SH outage, if HZ itself dies 20s later inside
+        //    the 120s cooldown, MUST immediately fail over to uninvolved 3rd healthy relay `GZ`
+        //    rather than suffering a 100s blackout!
+        let mut st_three = PreAccelGuardState {
+            last_observed_actual_relay: Some("Ali-SH-AnyTLS".to_string()),
+            ..Default::default()
+        };
+        let snap_3_sh_dead = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", None, false),
+                sample("Ali-HZ-AnyTLS", Some(40), false),
+                sample("Ali-GZ-AnyTLS", Some(32), false),
+            ],
+        };
+        assert!(matches!(
+            st_three.evaluate_with_fallback_context(&snap_3_sh_dead, &[], false, t0),
+            PreAccelGuardDecision::SwitchToBackup { ref to_relay, .. } if to_relay == "Ali-HZ-AnyTLS"
+        ));
+        let snap_3_hz_dies_20s = PreAccelGuardSnapshot {
+            select_target: "Ali-HZ-AnyTLS".to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-GZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", Some(28), false), // recently departed -> avoid bouncing back!
+                sample("Ali-HZ-AnyTLS", None, false),
+                sample("Ali-GZ-AnyTLS", Some(32), false), // uninvolved 3rd relay -> immediate failover!
+            ],
+        };
+        assert!(matches!(
+            st_three.evaluate_with_fallback_context(
+                &snap_3_hz_dies_20s,
+                &[],
+                false,
+                t0 + Duration::from_secs(20)
+            ),
+            PreAccelGuardDecision::SwitchToBackup { ref to_relay, .. } if to_relay == "Ali-GZ-AnyTLS"
+        ));
+
+        // 4. Relapse right after `RestoreAutoFallback` (within 120s) MUST re-pin immediately!
+        let mut st_relapse = PreAccelGuardState {
+            last_switch_at: Some(t0),
+            last_switch_was_restore: true,
+            last_observed_actual_relay: Some("Ali-SH-AnyTLS".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            st_relapse.evaluate_with_fallback_context(
+                &snap_steady_hz,
+                &[],
+                false,
+                t0 + Duration::from_secs(15)
+            ),
+            PreAccelGuardDecision::SwitchToBackup { ref to_relay, .. } if to_relay == "Ali-HZ-AnyTLS"
+        ));
+
+        // 5. Case 1 (`DIRECT` recovery): when `fb_now` (HZ) is healthy but higher-priority SH is
+        //    still faulty, pin HZ directly instead of unguarded `RestoreAutoFallback`.
+        let mut st_direct = PreAccelGuardState {
+            degraded_to_direct_by_guard: true,
+            last_switch_at: Some(t0),
+            ..Default::default()
+        };
+        let snap_direct_partial = PreAccelGuardSnapshot {
+            select_target: "DIRECT".to_string(),
+            effective_relay_name: None,
+            fallback_group_now: Some("Ali-HZ-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", None, false),
+                sample("Ali-HZ-AnyTLS", Some(45), false),
+            ],
+        };
+        assert!(matches!(
+            st_direct.evaluate_with_fallback_context(
+                &snap_direct_partial,
+                &[],
+                false,
+                t0 + Duration::from_secs(125)
+            ),
+            PreAccelGuardDecision::SwitchToBackup {
+                ref from_target,
+                ref to_relay,
+                ..
+            } if from_target == "DIRECT" && to_relay == "Ali-HZ-AnyTLS"
+        ));
+
+        // 6. Split routine (45s) vs storm (10s) cadence eliminates the 10s post-routine blind spot.
+        assert!(
+            should_run_preaccel_guard_check_split(
+                true,
+                true,
+                true,
+                false,
+                false,
+                Some(t0),
+                None,
+                t0 + Duration::from_secs(3),
+            ),
+            "storm arriving 3s after a routine check must NOT be blocked by routine timestamp"
+        );
+        assert!(
+            !should_run_preaccel_guard_check_split(
+                true,
+                true,
+                true,
+                false,
+                false,
+                Some(t0),
+                Some(t0 + Duration::from_secs(3)),
+                t0 + Duration::from_secs(8),
+            ),
+            "second storm within 10s of a prior storm check must still be rate-limited"
+        );
     }
 }
