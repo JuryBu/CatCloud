@@ -279,6 +279,21 @@ impl Storage {
         Ok(changed > 0)
     }
 
+    /// Persist a fresh positive domestic RTT (`last_probe_ms`) WITHOUT clearing any existing
+    /// failed-throughput sentinel (`0.0 Mbps`). Used when an end-to-end relay check was aborted
+    /// due to an unhealthy overseas reference node so previously proven dead relays are NEVER
+    /// whitewashed back into the healthy pool.
+    pub fn update_preaccel_probe_rtt_only(&self, id: &str, rtt_ms: f64) -> CatResult<bool> {
+        if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
+            return Ok(false);
+        }
+        let changed = self.conn.execute(
+            "UPDATE preaccel_relays SET last_probe_ms = ?2 WHERE id = ?1",
+            params![id, rtt_ms],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Replace end-to-end two-hop speed metrics (`last_up_mbps`, `last_down_mbps`, `last_mbps`)
     /// with the exact values measured in this run (clearing any direction that failed instead of
     /// retaining stale historical speeds via `COALESCE`), while optionally updating `last_probe_ms`
@@ -294,7 +309,15 @@ impl Storage {
         let clean_probe = last_probe_ms.filter(|&v| v.is_finite() && v > 0.0);
         let clean_up = last_up_mbps.filter(|&v| v.is_finite() && v >= 0.0);
         let clean_down = last_down_mbps.filter(|&v| v.is_finite() && v >= 0.0);
-        let clean_mbps = clean_up.or(clean_down);
+        // Preserve explicit 0.0 failed-direction sentinels in legacy `last_mbps` so a one-way
+        // dead relay (e.g. upload=0.0, download=8.0) is never masked by backfilling `last_mbps`.
+        let clean_mbps = if clean_up.is_some_and(|v| v <= RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS)
+            || clean_down.is_some_and(|v| v <= RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS)
+        {
+            Some(RELAY_FAILED_SPEED_SENTINEL_MBPS)
+        } else {
+            clean_up.or(clean_down)
+        };
         let (update_ref_flag, ref_val): (i64, Option<&str>) = match last_speed_ref_node {
             None => (0, None),
             Some(None) => (1, None),

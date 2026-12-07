@@ -540,7 +540,7 @@ enum RelayProbeTransport {
 /// Measure real end-to-end RTT to a domestic pre-acceleration relay using up to 3 independent
 /// samples (median for 3 samples, minimum for 2) to eliminate cold-start first-packet spikes,
 /// with strict fast-fail guards and a hard 4200 ms total budget.
-pub(in crate::commands) async fn measure_relay_real_rtt_ms(relay: &PreAccelRelay) -> Result<f64, String> {
+pub(crate) async fn measure_relay_real_rtt_ms(relay: &PreAccelRelay) -> Result<f64, String> {
     const MAX_SAMPLES: usize = 3;
     const SINGLE_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1800);
     const TIMEOUT_RETRY_CAP: Duration = Duration::from_millis(1200);
@@ -876,7 +876,7 @@ fn pick_smart_from_refs<'a>(candidates: &[&'a ProxyNode]) -> Option<&'a ProxyNod
 }
 
 
-pub(in crate::commands) fn select_comparison_overseas_node(
+pub(crate) fn select_comparison_overseas_node(
     groups: &[MultiGroup],
     nodes: &[ProxyNode],
     route_mode: RouteTargetMode,
@@ -1803,7 +1803,7 @@ pub struct PreAccelRelaySpeedResultDto {
 /// Separate direct domestic relay RTT from two-hop overseas chain latency:
 /// returns `(db_direct_update_ms, dto_direct_latency_ms, chain_latency_ms)`.
 /// Never falls back `last_probe_ms` to overseas `side_latency_ms`.
-pub(in crate::commands) fn split_relay_direct_and_chain_latency(
+pub(crate) fn split_relay_direct_and_chain_latency(
     relay_real_rtt_ms: Option<f64>,
     existing_last_probe_ms: Option<f64>,
     side_latency_ms: Option<f64>,

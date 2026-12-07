@@ -19,10 +19,11 @@ use super::policy::{
     collect_enabled_group_member_ids, collect_enabled_group_member_ids_from_summaries,
     dual_health_to_runtime, evaluate_storm_assisted_tick, evaluate_watchdog_active_health_tick,
     format_dual_probe_summary, format_trigger_reason, format_watchdog_decision_log_line,
-    node_entry_needs_high_throughput_recovery, prioritize_watchdog_failover_candidates,
-    record_watchdog_decision_event_and_persist, resolve_effective_watchdog_switch_close_policy,
-    resolve_watchdog_switch_close_policy, should_run_high_throughput_recovery_refresh,
-    should_suppress_watchdog_for_high_throughput,
+    has_verified_fast_clean_standby, node_entry_needs_high_throughput_recovery,
+    prioritize_watchdog_failover_candidates, record_watchdog_decision_event_and_persist,
+    resolve_effective_watchdog_switch_close_policy, resolve_watchdog_switch_close_policy,
+    should_run_high_throughput_recovery_refresh, should_suppress_watchdog_for_high_throughput,
+    sustained_upload_tier,
 };
 use super::storm::{
     DialLogClassification, SessionStormAlert, SessionStormTracker, classify_mihomo_dial_log,
@@ -1301,5 +1302,245 @@ fn session_storm_tracker_global_relay_failover_reset_suppresses_residual_errors_
     assert!(!should_clear_pending_storms_after_relay_guard(
         PreAccelGuardTickOutcome::SmoothRestored,
         false
+    ));
+}
+
+#[test]
+fn failover_prioritization_ranks_verified_fast_upload_above_untested_and_stalled_garbage() {
+    let mk_node = |id: &str, sub: &str| ProxyNode {
+        id: id.to_string(),
+        sub_id: sub.to_string(),
+        name: id.to_string(),
+        protocol: "vless".to_string(),
+        server: format!("{id}.example.com"),
+        port: 443,
+        enabled: true,
+        ..Default::default()
+    };
+
+    let active = mk_node("active", "sub-a");
+    let fast_standby = mk_node("fast-standby", "sub-a");
+    let untested = mk_node("untested", "sub-b");
+    let slow_standby = mk_node("slow-standby", "sub-c");
+    let failed_upload = mk_node("failed-upload", "sub-d");
+    let nodes = vec![
+        active.clone(),
+        fast_standby.clone(),
+        untested.clone(),
+        slow_standby.clone(),
+        failed_upload.clone(),
+    ];
+
+    let mut snaps = HashMap::new();
+    let mut s_fast = ProbeSnapshot {
+        node_id: "fast-standby".into(),
+        ok: true,
+        google_clean: Some(true),
+        up_mbps: Some(18.5),
+        ..Default::default()
+    };
+    s_fast.per_probe_ok.insert("builtin_upload".into(), true);
+    snaps.insert("fast-standby".into(), s_fast);
+
+    snaps.insert(
+        "untested".into(),
+        ProbeSnapshot {
+            node_id: "untested".into(),
+            ok: true,
+            google_clean: Some(true),
+            ..Default::default()
+        },
+    );
+
+    let mut s_slow = ProbeSnapshot {
+        node_id: "slow-standby".into(),
+        ok: true,
+        google_clean: Some(true),
+        up_mbps: Some(1.8),
+        ..Default::default()
+    };
+    s_slow.per_probe_ok.insert("builtin_upload".into(), true);
+    snaps.insert("slow-standby".into(), s_slow);
+
+    let mut s_fail = ProbeSnapshot {
+        node_id: "failed-upload".into(),
+        ok: true,
+        google_clean: Some(true),
+        up_mbps: None,
+        ..Default::default()
+    };
+    s_fail.per_probe_ok.insert("builtin_upload".into(), false);
+    snaps.insert("failed-upload".into(), s_fail);
+
+    assert_eq!(sustained_upload_tier(snaps.get("fast-standby")), 0);
+    assert_eq!(sustained_upload_tier(snaps.get("untested")), 1);
+    assert_eq!(sustained_upload_tier(snaps.get("slow-standby")), 2);
+    assert_eq!(sustained_upload_tier(snaps.get("failed-upload")), 2);
+
+    // Even when `failed-upload` & `slow-standby` come from different providers (cross-sub bonus),
+    // verified sustained upload (`fast-standby`) strictly beats untested, which strictly beats
+    // stalled / failed-upload nodes so garbage backups never jump ahead on 204 green alone.
+    let ranked = vec![
+        ("failed-upload".into(), 0u8),
+        ("slow-standby".into(), 0u8),
+        ("untested".into(), 0u8),
+        ("fast-standby".into(), 0u8),
+    ];
+    let ordered = prioritize_watchdog_failover_candidates(
+        ranked,
+        &active,
+        &nodes,
+        &snaps,
+        WatchdogFailoverTrigger::RepeatedSessionStorm {
+            burst_count: 10,
+            window_secs: 10,
+            strikes_in_window: 1,
+        },
+        true,
+        4,
+    );
+    assert_eq!(ordered[0], "fast-standby");
+    assert_eq!(ordered[1], "untested");
+    assert!(ordered[2..].contains(&"slow-standby".to_string()));
+    assert!(ordered[2..].contains(&"failed-upload".to_string()));
+}
+
+#[test]
+fn verified_fast_clean_standby_gates_first_strike_storm_escalation() {
+    let now_utc = chrono::Utc::now();
+    let now_inst = Instant::now();
+    let fresh_ts = (now_utc - chrono::Duration::minutes(5)).to_rfc3339();
+    let stale_l2_ts = (now_utc - chrono::Duration::hours(4)).to_rfc3339();
+
+    let mk_node = |id: &str, proto: &str| ProxyNode {
+        id: id.to_string(),
+        name: id.to_string(),
+        protocol: proto.to_string(),
+        server: format!("{id}.example.com"),
+        port: 443,
+        enabled: true,
+        ..Default::default()
+    };
+    let active = mk_node("active", "vless");
+    let standby = mk_node("standby", "vless");
+    let nodes = vec![active.clone(), standby.clone()];
+    let group = MultiGroup {
+        id: "g-tw".into(),
+        name: "台湾多选组".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["active".into(), "standby".into()],
+        active_node_id: Some("active".into()),
+        hard_gates: vec!["google_clean == 1".into(), "site_unlocked(\"gemini\") == 1".into()],
+        ..Default::default()
+    };
+    let protected = vec!["google_clean".to_string(), "gemini".to_string()];
+
+    let mut good_snap = ProbeSnapshot {
+        node_id: "standby".into(),
+        ok: true,
+        google_clean: Some(true),
+        up_mbps: Some(15.2),
+        down_mbps: Some(30.0),
+        tested_at: fresh_ts.clone(),
+        ..Default::default()
+    };
+    good_snap.unlocked_sites.insert("gemini".into(), true);
+    good_snap
+        .per_probe_tested_at
+        .insert("builtin_google_cn".into(), fresh_ts.clone());
+    good_snap
+        .per_probe_tested_at
+        .insert("builtin_unlock_gemini".into(), fresh_ts.clone());
+    good_snap
+        .per_probe_tested_at
+        .insert("builtin_upload".into(), fresh_ts.clone());
+    good_snap.per_probe_ok.insert("builtin_upload".into(), true);
+
+    let mut snaps = HashMap::new();
+    snaps.insert("standby".into(), good_snap.clone());
+    let empty_pool = NodeHealthPool::new();
+    let empty_cd = HashSet::new();
+
+    // 1. Fresh Tier-0 clean + verified >= 5M upload standby -> immediate first-strike escalation!
+    assert!(has_verified_fast_clean_standby(
+        &group,
+        "active",
+        &nodes,
+        &snaps,
+        &protected,
+        30,
+        &empty_cd,
+        &empty_pool,
+        now_inst,
+        now_utc,
+    ));
+
+    // 2. Standby recently switched out (anti-ping-pong cooldown) -> MUST hold instead of flapping.
+    let mut cd = HashSet::new();
+    cd.insert("standby".to_string());
+    assert!(!has_verified_fast_clean_standby(
+        &group,
+        "active",
+        &nodes,
+        &snaps,
+        &protected,
+        30,
+        &cd,
+        &empty_pool,
+        now_inst,
+        now_utc,
+    ));
+
+    // 3. Standby upload < 5 Mbps -> MUST NOT trigger eager first-strike cutover.
+    let mut slow_snap = good_snap.clone();
+    slow_snap.up_mbps = Some(2.4);
+    snaps.insert("standby".into(), slow_snap);
+    assert!(!has_verified_fast_clean_standby(
+        &group,
+        "active",
+        &nodes,
+        &snaps,
+        &protected,
+        30,
+        &empty_cd,
+        &empty_pool,
+        now_inst,
+        now_utc,
+    ));
+
+    // 4. Stale L2 timestamp (> 2h) -> MUST NOT trigger eager first-strike cutover.
+    let mut stale_l2_snap = good_snap.clone();
+    stale_l2_snap
+        .per_probe_tested_at
+        .insert("builtin_upload".into(), stale_l2_ts);
+    snaps.insert("standby".into(), stale_l2_snap);
+    assert!(!has_verified_fast_clean_standby(
+        &group,
+        "active",
+        &nodes,
+        &snaps,
+        &protected,
+        30,
+        &empty_cd,
+        &empty_pool,
+        now_inst,
+        now_utc,
+    ));
+
+    // 5. Dirty history in 24h -> MUST NOT trigger eager first-strike cutover.
+    let mut dirty_snap = good_snap;
+    dirty_snap.recent_google_dirty_count = 1;
+    snaps.insert("standby".into(), dirty_snap);
+    assert!(!has_verified_fast_clean_standby(
+        &group,
+        "active",
+        &nodes,
+        &snaps,
+        &protected,
+        30,
+        &empty_cd,
+        &empty_pool,
+        now_inst,
+        now_utc,
     ));
 }

@@ -19,9 +19,9 @@ use crate::commands::{
 use super::policy::{
     GuardBackoffTracker, GuardCycleMode, GuardCycleOutcome, GuardTargetSpec,
     aggregate_overall_guard_state, build_target_status_from_verdict, compute_next_check_remaining,
-    evaluate_fresh_snapshot_risk, google_home_passes_for_snapshot, is_l1_snapshot_stale,
+    evaluate_pre_switch_fresh_snapshot, google_home_passes_for_snapshot,
     pick_stale_dirty_recheck_candidates, push_recent_event, push_unique_service,
-    select_target_indices_for_guard_cycle, state_severity,
+    select_pool_sweep_candidates, select_target_indices_for_guard_cycle, state_severity,
 };
 use super::probe_exec::{
     CancelSlotGuard, emit_guard_status, is_high_throughput_busy, persist_confirmed_reports,
@@ -29,20 +29,21 @@ use super::probe_exec::{
 };
 use super::{
     ACCOUNT_GUARD_ANTI_PINGPONG_MIN_SECS, ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS,
-    ACCOUNT_GUARD_FAILOVER_TOTAL_BUDGET_SECS, ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS,
-    ACCOUNT_GUARD_MAX_FAILOVER_CANDIDATES, ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL,
-    ACCOUNT_GUARD_PER_REQ_TIMEOUT_SECS,
+    ACCOUNT_GUARD_FAILOVER_TOTAL_BUDGET_SECS, ACCOUNT_GUARD_FULL_POOL_SWEEP_MAX,
+    ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS, ACCOUNT_GUARD_MAX_FAILOVER_CANDIDATES,
+    ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL, ACCOUNT_GUARD_PER_REQ_TIMEOUT_SECS,
+    PreSwitchVerifyOutcome,
 };
 
 pub(super) fn collect_active_guard_targets(
     st: &AppState,
     cfg: &catcloud_core::models::AppConfig,
     now_utc: DateTime<Utc>,
+    mode: GuardCycleMode,
 ) -> (Vec<GuardTargetSpec>, Vec<ProxyNode>, HashMap<String, ProbeSnapshot>, Vec<ProbeDefinition>) {
     let health_pool = st.snapshot_node_health_pool();
     let now_inst = Instant::now();
     let guard_cfg = &cfg.account_guard;
-    let prewarm_count = (guard_cfg.prewarm_backup_count as usize).min(2);
 
     let Ok(db) = st.storage.lock() else {
         return (Vec::new(), Vec::new(), HashMap::new(), Vec::new());
@@ -107,60 +108,29 @@ pub(super) fn collect_active_guard_targets(
         };
         let required_services =
             AccountGuardService::collect_from_tokens_and_gates(&guard_cfg.protected_services, &g.hard_gates);
-        let mut prewarm_candidates = Vec::new();
-        if prewarm_count > 0 {
-            let cooldowns = st.active_recently_switched_out_for_group(&g.id, now_inst);
-            let ranked_ids = commands::pick_group_candidates_with_cooldown_and_runtime(
-                g,
-                &nodes,
-                &snaps,
-                Some(&active_node.id),
-                &cooldowns,
-                Some(&health_pool),
-                now_inst,
-                prewarm_count.saturating_add(2),
-            );
-            for cid in ranked_ids {
-                if prewarm_candidates.len() >= prewarm_count {
-                    break;
-                }
-                if !is_l1_snapshot_stale(
-                    snaps.get(&cid),
-                    &required_services,
-                    guard_cfg.stale_snapshot_min,
-                    now_utc,
-                ) {
-                    continue;
-                }
-                if let Some(cnode) = nodes.iter().find(|n| n.id == cid && n.enabled) {
-                    prewarm_candidates.push(cnode.clone());
-                }
-            }
-        }
-        // Piggyback at most 1 stale dirty high-upload node into the SAME isolated probe core
-        // (even when `prewarm_backup_count == 0`) so temporarily flagged fast nodes recover
-        // automatically once clean again without spawning an extra probe core.
-        let mut dirty_exclude: HashSet<String> = HashSet::new();
-        dirty_exclude.insert(active_node.id.clone());
-        for pre in &prewarm_candidates {
-            dirty_exclude.insert(pre.id.clone());
-        }
-        let min_dirty_age_secs = i64::from(guard_cfg.stale_snapshot_min)
-            .saturating_mul(60)
-            .max(ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS);
-        for recheck_node in pick_stale_dirty_recheck_candidates(
+        let cooldowns = st.active_recently_switched_out_for_group(&g.id, now_inst);
+        let ranked_ids = commands::pick_group_candidates_with_cooldown_and_runtime(
+            g,
+            &nodes,
+            &snaps,
+            Some(&active_node.id),
+            &cooldowns,
+            Some(&health_pool),
+            now_inst,
+            ACCOUNT_GUARD_FULL_POOL_SWEEP_MAX.saturating_add(4),
+        );
+        let prewarm_candidates = select_pool_sweep_candidates(
             g,
             &nodes,
             &snaps,
             &required_services,
-            &dirty_exclude,
-            min_dirty_age_secs,
+            &active_node.id,
+            &ranked_ids,
+            mode,
+            guard_cfg.prewarm_backup_count,
+            guard_cfg.stale_snapshot_min,
             now_utc,
-            1,
-            false,
-        ) {
-            prewarm_candidates.push(recheck_node);
-        }
+        );
         targets.push(GuardTargetSpec {
             target_kind: if is_primary {
                 "primary_group"
@@ -335,7 +305,7 @@ pub(super) async fn run_guard_cycle(
 
     let now_utc = Utc::now();
     let (mut targets, all_nodes, all_snaps, probe_defs) =
-        collect_active_guard_targets(st, &cfg, now_utc);
+        collect_active_guard_targets(st, &cfg, now_utc, mode);
     if targets.is_empty() {
         return Err("暂无活跃代理节点可供验净".to_string());
     }
@@ -417,13 +387,16 @@ pub(super) async fn run_guard_cycle(
     let probe_res = if batch_items.is_empty() {
         Ok(HashMap::new())
     } else {
+        // Preempt any low-priority background `pool_maintenance` L2 probe before acquiring
+        // `isolated_probe_lock` so manual/periodic account guard checks never get blocked.
+        st.cancel_in_flight_pool_maintenance();
         let iso_guard_res = if manual {
             tokio::time::timeout(Duration::from_secs(5), st.isolated_probe_lock.lock())
                 .await
                 .map_err(|_| "隔离测速通道忙碌，请稍后再试".to_string())
         } else {
-            st.isolated_probe_lock
-                .try_lock()
+            tokio::time::timeout(Duration::from_millis(1500), st.isolated_probe_lock.lock())
+                .await
                 .map_err(|_| "busy".to_string())
         };
         match iso_guard_res {
@@ -488,6 +461,52 @@ pub(super) async fn run_guard_cycle(
     };
 
     persist_confirmed_reports(app, st, &reports);
+
+    // Log a concise per-group standby sweep summary when background candidate pool checks ran.
+    for &idx in &selected_indices {
+        let target = &targets[idx];
+        let Some(ref group) = target.group else {
+            continue;
+        };
+        if target.prewarm_candidates.is_empty() {
+            continue;
+        }
+        let mut clean_n = 0usize;
+        let mut risk_n = 0usize;
+        let mut inc_n = 0usize;
+        let mut risk_names: Vec<&str> = Vec::new();
+        for cand in &target.prewarm_candidates {
+            match reports.get(&cand.id).map(|r| &r.verdict) {
+                Some(AccountGuardVerdict::Clean { .. }) => clean_n += 1,
+                Some(AccountGuardVerdict::RiskDetected { .. }) => {
+                    risk_n += 1;
+                    risk_names.push(cand.name.as_str());
+                }
+                _ => inc_n += 1,
+            }
+        }
+        let total = target.prewarm_candidates.len();
+        if risk_n > 0 {
+            st.log_app_event(
+                "warning",
+                "保号守卫",
+                &format!(
+                    "分组「{}」后台候选池巡检完成（{total} 个备用）：纯净热备 {clean_n}、检出送中/受限 {risk_n}（{}）、待复核 {inc_n}",
+                    group.name,
+                    risk_names.join("、")
+                ),
+            );
+        } else if matches!(mode, GuardCycleMode::FullPeriodic | GuardCycleMode::Manual) {
+            st.log_app_event(
+                "info",
+                "保号守卫",
+                &format!(
+                    "分组「{}」后台候选池巡检完成（{total} 个备用）：纯净热备 {clean_n}、待复核 {inc_n}",
+                    group.name
+                ),
+            );
+        }
+    }
 
     // Advance tiered backoff (120s -> 300s -> 600s) once per actually probed active target node
     // whose verdict is neither `Clean` nor `RiskDetected` (including `Inconclusive` or missing
@@ -897,34 +916,62 @@ pub(super) async fn run_guard_cycle(
                     let Some(cnode) = all_nodes.iter().find(|n| &n.id == cid && n.enabled) else {
                         continue;
                     };
+                    let csnap = latest_snaps.get(cid);
+                    // Enforce chronic 24h Google-dirty ban (>=3 hits) BEFORE reusing any in-round
+                    // report so multi-group shared prewarm can never bypass it.
+                    let is_chronic_dirty_repeater = target
+                        .required_services
+                        .contains(&AccountGuardService::GoogleClean)
+                        && csnap.is_some_and(|s| s.recent_google_dirty_count >= 3);
+                    if is_chronic_dirty_repeater {
+                        continue;
+                    }
                     if let Some(pre_rep) = reports.get(cid) {
+                        let covered_all_required = match &pre_rep.verdict {
+                            AccountGuardVerdict::Clean {
+                                checked_services, ..
+                            } => target
+                                .required_services
+                                .iter()
+                                .all(|svc| checked_services.iter().any(|cs| cs == svc.as_str())),
+                            _ => true,
+                        };
                         match pre_rep.verdict {
-                            AccountGuardVerdict::Clean { .. } => {
+                            AccountGuardVerdict::Clean { .. } if covered_all_required => {
                                 verified_clean_candidate =
                                     Some((cnode.clone(), Some(pre_rep.verdict.clone())));
                                 break;
                             }
+                            AccountGuardVerdict::Clean { .. } => {
+                                // Shared node was only probed for a subset of services in another
+                                // group -> fall through to probe all required services for this group.
+                            }
                             AccountGuardVerdict::Inconclusive { .. } => {
                                 backup_inconclusive_or_aborted = true;
+                                continue;
                             }
-                            AccountGuardVerdict::RiskDetected { .. } => {}
+                            AccountGuardVerdict::RiskDetected { .. } => {
+                                continue;
+                            }
                         }
-                        continue;
                     }
-                    let csnap = latest_snaps.get(cid);
-                    if !is_l1_snapshot_stale(
+                    // Strictly honor the same 0 ms fast-path gate as `watchdog` so nodes with any
+                    // 24h Google-dirty history (`recent_google_dirty_count > 0`) NEVER bypass live
+                    // 3-pass verification, and chronic repeat offenders (`>= 3`) are blocked outright.
+                    match evaluate_pre_switch_fresh_snapshot(
                         csnap,
                         &target.required_services,
                         guard_cfg.stale_snapshot_min,
                         Utc::now(),
                     ) {
-                        if csnap.is_some_and(|s| {
-                            evaluate_fresh_snapshot_risk(s, &target.required_services).is_none()
-                        }) {
+                        Some(PreSwitchVerifyOutcome::Clean) => {
                             verified_clean_candidate = Some((cnode.clone(), None));
                             break;
                         }
-                        continue;
+                        Some(PreSwitchVerifyOutcome::RiskDetected { .. }) => {
+                            continue;
+                        }
+                        Some(PreSwitchVerifyOutcome::Inconclusive { .. }) | None => {}
                     }
                     candidates_to_probe.push((
                         cnode.clone(),
@@ -994,6 +1041,7 @@ pub(super) async fn run_guard_cycle(
                             break;
                         }
                         let backup_probe_res = {
+                            st.cancel_in_flight_pool_maintenance();
                             let wait_dur = if manual {
                                 Duration::from_secs(5)
                             } else {

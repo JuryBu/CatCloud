@@ -17,10 +17,10 @@ use super::policy::{
     build_watchdog_cooldown_entries, choose_verified_candidate_from_probes,
     collect_enabled_group_member_ids_from_summaries, dual_health_to_runtime,
     evaluate_storm_assisted_tick, evaluate_watchdog_active_health_tick, format_dual_probe_summary,
-    format_trigger_reason, format_watchdog_decision_log_line, is_watchdog_high_throughput,
-    prioritize_watchdog_failover_candidates_with_relays,
-    resolve_effective_watchdog_switch_close_policy,
-    resolve_node_compiled_proxy, should_suppress_watchdog_for_high_throughput,
+    format_trigger_reason, format_watchdog_decision_log_line, has_verified_fast_clean_standby,
+    is_watchdog_high_throughput, prioritize_watchdog_failover_candidates_with_relays,
+    resolve_effective_watchdog_switch_close_policy, resolve_node_compiled_proxy,
+    should_suppress_watchdog_for_high_throughput,
 };
 use super::preaccel_guard::{
     PreAccelGuardState, PreAccelGuardTickOutcome, maybe_run_preaccel_guard_tick,
@@ -554,16 +554,70 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             window_secs,
                             strikes,
                         } => {
-                            let win_desc = super::policy::format_storm_window_desc(window_secs, burst_count);
-                            st.log_app_event(
-                                "warning",
-                                "自动切优",
-                                &format!(
-                                    "分组「{}」当前节点「{}」出现连接断流风暴（{win_desc}），实时复测已自愈（15 分钟内第 {strikes} 次观察，暂保持当前节点）",
-                                    group.name, active_node.name
-                                ),
-                            );
-                            None
+                            let win_desc =
+                                super::policy::format_storm_window_desc(window_secs, burst_count);
+                            let fast_standby_ready = if cooldown_elapsed {
+                                let check_now = Instant::now();
+                                let switch_out_cd = st
+                                    .active_recently_switched_out_for_group(&group.id, check_now);
+                                let pool_snap = st.snapshot_node_health_pool();
+                                st.storage
+                                    .lock()
+                                    .ok()
+                                    .and_then(|db| {
+                                        let latest_group =
+                                            db.get_multi_group(&group.id).ok().flatten()?;
+                                        let latest_nodes = db.list_nodes().ok()?;
+                                        let node_ids: Vec<String> =
+                                            latest_nodes.iter().map(|n| n.id.clone()).collect();
+                                        let snaps = db
+                                            .get_probe_snapshots_batch(
+                                                &node_ids,
+                                                latest_group.primary_probe_id.as_deref(),
+                                            )
+                                            .unwrap_or_default();
+                                        Some(has_verified_fast_clean_standby(
+                                            &latest_group,
+                                            &active_node.id,
+                                            &latest_nodes,
+                                            &snaps,
+                                            &cfg.account_guard.protected_services,
+                                            cfg.account_guard.stale_snapshot_min,
+                                            &switch_out_cd,
+                                            &pool_snap,
+                                            check_now,
+                                            chrono::Utc::now(),
+                                        ))
+                                    })
+                                    .unwrap_or(false)
+                            } else {
+                                false
+                            };
+                            if fast_standby_ready {
+                                st.log_app_event(
+                                    "warning",
+                                    "自动切优",
+                                    &format!(
+                                        "分组「{}」当前节点「{}」出现连接断流风暴（{win_desc}），热备池已握有新鲜验绿高速备用，跳过 15 分钟观察窗立即切离并按组策略清理旧连",
+                                        group.name, active_node.name
+                                    ),
+                                );
+                                Some(WatchdogFailoverTrigger::RepeatedSessionStorm {
+                                    burst_count,
+                                    window_secs,
+                                    strikes_in_window: strikes,
+                                })
+                            } else {
+                                st.log_app_event(
+                                    "warning",
+                                    "自动切优",
+                                    &format!(
+                                        "分组「{}」当前节点「{}」出现连接断流风暴（{win_desc}），实时复测已自愈（15 分钟内第 {strikes} 次观察，暂保持当前节点）",
+                                        group.name, active_node.name
+                                    ),
+                                );
+                                None
+                            }
                         }
                         WatchdogTickDecision::HoldCooldown => {
                             tracing::debug!(
@@ -801,7 +855,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             let mut probed_results: Vec<((String, String), DualProbeHealth)> =
                                 Vec::with_capacity(probed_total);
                             let mut any_backup_dual_probe_passed = false;
-                            let pre_verify_total_budget = Duration::from_secs(6);
+                            let pre_verify_total_budget = Duration::from_secs(8);
                             let mut pre_verify_elapsed = Duration::ZERO;
                             let mut pre_verify_live_probes: usize = 0;
                             let mut rejected_dirty_backup_ids: HashSet<String> = HashSet::new();

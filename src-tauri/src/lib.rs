@@ -3,6 +3,7 @@ pub mod app_log;
 pub mod commands;
 pub mod lan_sync;
 pub mod lifecycle;
+mod pool_maintenance;
 pub mod shortcuts;
 mod telemetry_loop;
 pub mod tray;
@@ -861,6 +862,8 @@ pub fn run_with_paths(paths: AppPaths) {
             watchdog::spawn_group_strategy_watchdog(&handle);
             // Spawn background runtime AI account-protection guard (12s cold-start silent window).
             account_guard::spawn_account_guard(&handle);
+            // Spawn staggered background L2 sustained-throughput & domestic relay health maintenance (90s cold-start silence).
+            pool_maintenance::spawn_pool_maintenance(&handle);
             // Spawn background auto-update checker & portable staging loop (45s cold-start silence).
             spawn_auto_update_loop(&handle);
             // Spawn background subscription traffic-only auto-refresh loop (30s cold-start silence).

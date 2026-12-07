@@ -1,0 +1,2142 @@
+//! Staggered background throughput & relay health maintenance (`pool_maintenance`).
+//!
+//! Complements the lightweight 10-minute `account_guard` L0/L1 sweep with low-frequency
+//! off-peak L2 sustained-throughput verification so multi-group rankings and domestic
+//! pre-acceleration relays never rely on days-old speed snapshots or single-burst false greens:
+//! 1. Serially probes active multi-group surviving candidates (capped per round, strictly yielding
+//!    via a dedicated `pool_maintenance_cancel_tx` + 1s live watcher to high-throughput traffic,
+//!    manual speed tests, account-guard checks, and watchdog pre-switch verification) with a
+//!    two-pass sustained upload probe that catches burst-bucket throttling and consecutive-POST
+//!    timeouts.
+//! 2. Serially probes enabled domestic pre-acceleration relays end-to-end against a healthy
+//!    high-upload overseas reference node, demoting 0 Mbps / one-way-dead / severely throttled
+//!    relays even when HTTP 204 latency stays green while never whitewashing dead relays on
+//!    reference-node outages.
+//! 3. When the explicitly active node in a healthy `StickyBest` / `ConditionalPool` group is
+//!    confirmed severely upload-throttled across two consecutive verifications (`< 2.5 Mbps` or
+//!    sustained failure) while a Tier-0 freshly-verified clean standby passing all `hard_gates`
+//!    and stability/download/transport invariants measures `>= 10 Mbps` (`>= 3x` faster), migrates
+//!    to the standby following the group's configured `switch_mode` (draining slow legacy
+//!    connections under `ForceCloseOld` without touching healthy new-node or other-group streams).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary;
+use catcloud_core::models::{
+    MultiGroup, MultiGroupMode, MultiGroupState, PreAccelDispatchStrategy, PreAccelRelay,
+    ProbeDefinition, ProbeKind, ProbeResultRecord, ProbeSnapshot, ProxyMode, ProxyNode,
+    RouteTargetMode, SwitchMode, is_ipv6_only_node, node_instability_tier,
+};
+use catcloud_core::preaccel::generator::RELAY_HIGH_LATENCY_DEGRADED_MS;
+use catcloud_core::preaccel::{NodePreAccelTarget, resolve_node_preaccel_target};
+use catcloud_core::probe::account_guard::AccountGuardService;
+use catcloud_core::probe::{
+    DEFAULT_READY_TIMEOUT, IsolatedProbeCore, RelayDualSpeedPorts, ThroughputProbeConfig,
+    build_isolated_http_client, run_download_probe_with_config, run_upload_probe_with_config,
+};
+use catcloud_core::storage::RELAY_FAILED_SPEED_SENTINEL_MBPS;
+use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
+use catcloud_core::strategy::health_pool::{NodeHealthPool, WatchdogDecisionEvent};
+use chrono::{DateTime, Utc};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::account_guard::{
+    PreSwitchVerifyOutcome, evaluate_fresh_snapshot_risk, evaluate_pre_switch_fresh_snapshot,
+    load_preaccel_probe_plan,
+};
+use crate::commands::{self, AppState, EVENT_STRATEGY_SWITCH};
+
+/// Strict cold-start silence before any background throughput check may run (preserves 0 idle
+/// startup traffic across 5s/12s/30s/45s startup audits).
+const POOL_MAINT_COLD_START_SILENT_SECS: u64 = 90;
+/// Normal steady-state maintenance interval (30 minutes).
+const POOL_MAINT_INTERVAL_SECS: u64 = 30 * 60;
+/// Treat L2 throughput records older than 30 minutes (or missing) as stale.
+const POOL_MAINT_STALE_SPEED_SECS: i64 = 30 * 60;
+/// Defer starting a new background L2 pass ONLY when live host proxy traffic exceeds 1.5 MiB/s
+/// (measured BEFORE spawning `catcloud-probe-core.exe` so the probe's own TUN-DIRECT traffic
+/// can NEVER self-cancel the running pass).
+const POOL_MAINT_HEAVY_TRAFFIC_THRESHOLD_BPS: u64 = 1536 * 1024;
+const POOL_MAINT_HEAVY_TRAFFIC_WINDOW_MS: i64 = 10_000;
+/// Maximum surviving candidates measured per round across active multi-groups.
+const POOL_MAINT_MAX_NODES_PER_RUN: usize = 6;
+/// Defer interval when live traffic, manual speed tests, or account guard are busy.
+const POOL_MAINT_BUSY_DEFER_SECS: u64 = 180;
+/// Maximum enabled domestic pre-accel relays measured per round (with rotating cursor).
+const POOL_MAINT_RELAY_MAX_PER_RUN: usize = 6;
+/// Minimum known upload speed (Mbps) preferred when choosing a reference overseas node for relay checks.
+const POOL_MAINT_RELAY_REF_MIN_UP_MBPS: f64 = 10.0;
+/// Trigger a consecutive 2 MiB pass-2 upload verification whenever pass-1 looks fast (`>= 6 Mbps`)
+/// to unmask burst-bucket throttling or consecutive-upload timeouts.
+const POOL_MAINT_SUSTAINED_PASS2_TRIGGER_MBPS: f64 = 6.0;
+/// Active node sustained upload below this floor (or sustained failure) qualifies as severely throttled.
+const POOL_MAINT_SUSTAINED_SLOW_UP_MBPS: f64 = 2.5;
+/// Replacement standby must measure at least this sustained upload AND `>= 3x` the active node.
+const POOL_MAINT_FAST_BACKUP_MIN_UP_MBPS: f64 = 10.0;
+const POOL_MAINT_FAST_BACKUP_MIN_RATIO: f64 = 3.0;
+/// Minimum anti-ping-pong interval between slow-speed smooth switches on the same group.
+const POOL_MAINT_SLOW_SWITCH_COOLDOWN_SECS: u64 = 600;
+const POOL_MAINT_PRUNE_KEEP_PER_PROBE: usize = 20;
+
+/// RAII guard for the dedicated `st.pool_maintenance_cancel_tx` slot.
+struct PoolMaintCancelSlotGuard<'a> {
+    st: &'a AppState,
+}
+
+impl Drop for PoolMaintCancelSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.st.pool_maintenance_cancel_tx.lock() {
+            *slot = None;
+        }
+    }
+}
+
+/// Interruptible sleep that wakes every <= 2 seconds to observe `shutting_down`.
+async fn sleep_interruptible(app: &AppHandle, total: Duration) -> bool {
+    let deadline = Instant::now() + total;
+    while Instant::now() < deadline {
+        let Some(st) = app.try_state::<AppState>() else {
+            return false;
+        };
+        if st.shutting_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(rem.min(Duration::from_secs(2))).await;
+    }
+    true
+}
+
+/// Spawn the low-frequency off-peak background L2 throughput & relay health maintenance loop.
+pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
+    let app_h = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if !sleep_interruptible(&app_h, Duration::from_secs(POOL_MAINT_COLD_START_SILENT_SECS)).await
+        {
+            return;
+        }
+
+        let mut last_full_run_at: Option<Instant> = None;
+        let mut last_slow_switch_by_group: HashMap<String, Instant> = HashMap::new();
+        let mut relay_cursor: usize = 0;
+
+        loop {
+            let Some(st) = app_h.try_state::<AppState>() else {
+                break;
+            };
+            if st.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+
+            let now_inst = Instant::now();
+            let interval = Duration::from_secs(POOL_MAINT_INTERVAL_SECS);
+            let due = last_full_run_at
+                .map(|last| now_inst.saturating_duration_since(last) >= interval)
+                .unwrap_or(true);
+            if !due {
+                let wait = last_full_run_at
+                    .map(|last| (last + interval).saturating_duration_since(now_inst))
+                    .unwrap_or(interval)
+                    .min(Duration::from_secs(30));
+                if !sleep_interruptible(&app_h, wait.max(Duration::from_secs(2))).await {
+                    break;
+                }
+                continue;
+            }
+
+            let cfg = st.snapshot_config();
+            let core_live = cfg.proxy_mode != ProxyMode::Direct
+                && st.snapshot_runtime().running
+                && st.adapter.has_live_controller().await;
+            if !core_live {
+                if !sleep_interruptible(&app_h, Duration::from_secs(30)).await {
+                    break;
+                }
+                continue;
+            }
+
+            if st.probe_running.load(Ordering::SeqCst)
+                || st.account_guard_running.load(Ordering::SeqCst)
+                || st.account_guard_manual_pending.load(Ordering::SeqCst)
+                || is_heavy_live_traffic_busy(&st)
+            {
+                tracing::debug!(
+                    "pool maintenance deferred: live traffic, batch probe, or account guard active"
+                );
+                if !sleep_interruptible(&app_h, Duration::from_secs(POOL_MAINT_BUSY_DEFER_SECS))
+                    .await
+                {
+                    break;
+                }
+                continue;
+            }
+
+            let completed = run_pool_maintenance_pass(
+                &app_h,
+                &st,
+                &mut last_slow_switch_by_group,
+                &mut relay_cursor,
+            )
+            .await;
+            if completed {
+                last_full_run_at = Some(Instant::now());
+            } else if !sleep_interruptible(&app_h, Duration::from_secs(POOL_MAINT_BUSY_DEFER_SECS))
+                .await
+            {
+                break;
+            }
+        }
+    });
+}
+
+/// Return the oldest RFC3339 timestamp among `builtin_upload` and `builtin_download` in `snap`,
+/// or `None` if either L2 speed metric has never been recorded.
+pub(crate) fn oldest_l2_speed_tested_at(snap: Option<&ProbeSnapshot>) -> Option<DateTime<Utc>> {
+    let snap = snap?;
+    let mut oldest: Option<DateTime<Utc>> = None;
+    for pid in ["builtin_upload", "builtin_download"] {
+        let raw = snap.per_probe_tested_at.get(pid)?;
+        let parsed = DateTime::parse_from_rfc3339(raw.trim())
+            .ok()?
+            .with_timezone(&Utc);
+        oldest = Some(match oldest {
+            Some(cur) if cur <= parsed => cur,
+            _ => parsed,
+        });
+    }
+    oldest
+}
+
+/// Select up to `max_nodes` enabled, group-compliant candidates across active multi-groups whose L2
+/// throughput snapshot is missing or older than `stale_secs`.
+/// - Active group exit nodes always come first so live throttling is detected promptly.
+/// - Non-active standbys are filtered strictly against their owning group's `required_services`
+///   via `evaluate_fresh_snapshot_risk` (never rejecting nodes merely for an unguarded site like
+///   Claude/Windsurf), plus chronic 24h Google-dirty repeaters (`>= 3`) and runtime cooldowns.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_l2_maintenance_candidates(
+    active_groups: &[(&MultiGroup, &ProxyNode, Vec<AccountGuardService>)],
+    all_nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    health_pool: Option<&NodeHealthPool>,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+    stale_secs: i64,
+    max_nodes: usize,
+) -> Vec<ProxyNode> {
+    if max_nodes == 0 || active_groups.is_empty() {
+        return Vec::new();
+    }
+
+    let mut active_ids: HashSet<&str> = HashSet::new();
+    // Map each candidate node ID to all owning group required-service lists; a shared node is
+    // eligible as long as it is clean in at least one active owning group.
+    let mut member_service_lists: HashMap<String, Vec<&[AccountGuardService]>> = HashMap::new();
+    let mut member_order: Vec<String> = Vec::new();
+
+    for (group, active_node, req_svcs) in active_groups {
+        active_ids.insert(active_node.id.as_str());
+        member_service_lists
+            .entry(active_node.id.clone())
+            .or_insert_with(|| {
+                member_order.push(active_node.id.clone());
+                Vec::new()
+            })
+            .push(req_svcs.as_slice());
+
+        for node in all_nodes {
+            if !node.enabled || node.id == active_node.id {
+                continue;
+            }
+            if commands::is_valid_group_member(group, &node.id, all_nodes) {
+                member_service_lists
+                    .entry(node.id.clone())
+                    .or_insert_with(|| {
+                        member_order.push(node.id.clone());
+                        Vec::new()
+                    })
+                    .push(req_svcs.as_slice());
+            }
+        }
+    }
+
+    let mut scored: Vec<(u8, u8, i64, String, ProxyNode)> = Vec::new();
+    for nid in member_order {
+        let Some(node) = all_nodes.iter().find(|n| n.id == nid && n.enabled) else {
+            continue;
+        };
+        let is_active = active_ids.contains(node.id.as_str());
+        let snap = snaps.get(&node.id);
+
+        if !is_active {
+            let service_lists = member_service_lists
+                .get(&node.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Some(s) = snap {
+                let compliant_in_any_group = service_lists.iter().any(|req| {
+                    let risk_free = evaluate_fresh_snapshot_risk(s, req).is_none();
+                    let not_chronic_repeater = !req.contains(&AccountGuardService::GoogleClean)
+                        || s.recent_google_dirty_count < 3;
+                    risk_free && not_chronic_repeater
+                });
+                if !compliant_in_any_group {
+                    continue;
+                }
+            }
+            if health_pool
+                .and_then(|pool| pool.get(&node.id))
+                .is_some_and(|h| h.is_in_cooldown(now_inst))
+            {
+                continue;
+            }
+        }
+
+        let oldest_l2 = oldest_l2_speed_tested_at(snap);
+        let needs_probe = match oldest_l2 {
+            None => true,
+            Some(ts) => now_utc.signed_duration_since(ts).num_seconds() >= stale_secs,
+        };
+        if !needs_probe {
+            continue;
+        }
+
+        let active_rank = if is_active { 0u8 } else { 1u8 };
+        let missing_rank = if oldest_l2.is_none() { 0u8 } else { 1u8 };
+        let oldest_ts = oldest_l2.map(|t| t.timestamp()).unwrap_or(i64::MIN);
+        scored.push((
+            active_rank,
+            missing_rank,
+            oldest_ts,
+            node.id.clone(),
+            node.clone(),
+        ));
+    }
+
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    scored
+        .into_iter()
+        .take(max_nodes)
+        .map(|(_, _, _, _, n)| n)
+        .collect()
+}
+
+/// Combine initial upload pass (`512 KiB -> 2 MiB`) with an optional consecutive 2 MiB pass-2
+/// probe to unmask burst-bucket throttling or consecutive-POST timeouts:
+/// - No pass-2 -> returns `pass1` verbatim.
+/// - Pass-2 failed/timed out -> returns `ok = false, up_mbps = None` so stale high burst rates
+///   cannot masquerade as sustained throughput in group rankings.
+/// - Pass-2 succeeded -> adopts the conservative sustained rate `min(up1, up2)`.
+pub(crate) fn combine_sustained_upload_passes(
+    pass1: ProbeResultRecord,
+    pass2: Option<ProbeResultRecord>,
+) -> ProbeResultRecord {
+    let Some(p2) = pass2 else {
+        return pass1;
+    };
+    let up1 = pass1.up_mbps.filter(|v| v.is_finite() && *v > 0.0);
+    if !pass1.ok || up1.is_none() {
+        return pass1;
+    }
+    let up1 = up1.unwrap_or(0.0);
+
+    if !p2.ok {
+        let p2_err = p2.detail.as_deref().unwrap_or("pass2_timeout_or_error");
+        return ProbeResultRecord {
+            node_id: pass1.node_id,
+            probe_id: pass1.probe_id,
+            tested_at: p2.tested_at,
+            ok: false,
+            latency_ms: p2.latency_ms.or(pass1.latency_ms),
+            up_mbps: None,
+            detail: Some(format!(
+                "sustained_pass2_failed(pass1={up1:.2}Mbps): {p2_err}"
+            )),
+            ..Default::default()
+        };
+    }
+
+    let up2 = p2.up_mbps.filter(|v| v.is_finite() && *v > 0.0);
+    let Some(up2) = up2 else {
+        return ProbeResultRecord {
+            node_id: pass1.node_id,
+            probe_id: pass1.probe_id,
+            tested_at: p2.tested_at,
+            ok: false,
+            latency_ms: p2.latency_ms.or(pass1.latency_ms),
+            up_mbps: None,
+            detail: Some(format!(
+                "sustained_pass2_invalid_rate(pass1={up1:.2}Mbps)"
+            )),
+            ..Default::default()
+        };
+    };
+
+    let effective = up1.min(up2);
+    let rounded = (effective * 100.0).round() / 100.0;
+    ProbeResultRecord {
+        node_id: pass1.node_id,
+        probe_id: pass1.probe_id,
+        tested_at: p2.tested_at,
+        ok: true,
+        latency_ms: p2.latency_ms.or(pass1.latency_ms),
+        up_mbps: Some(rounded),
+        detail: Some(format!(
+            "sustained_upload_ok: pass1={up1:.2}, pass2={up2:.2}, effective={rounded:.2}"
+        )),
+        ..Default::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SustainedUploadSample {
+    pub ok: bool,
+    pub up_mbps: Option<f64>,
+    pub down_ok: bool,
+    pub latency_ms: Option<f64>,
+    /// True only after a slow/failed active sample was re-verified on a second upload check.
+    pub confirmed_slow: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SlowSwitchDecision {
+    pub from_node_id: String,
+    pub from_node_name: String,
+    pub to_node_id: String,
+    pub to_node_name: String,
+    pub active_up_mbps: Option<f64>,
+    pub backup_up_mbps: f64,
+}
+
+/// Decide whether a healthy (non-`CircuitOpen`) `StickyBest` / `ConditionalPool` group whose
+/// explicitly active node was confirmed severely upload-throttled (`confirmed_slow == true`,
+/// `< 2.5 Mbps` or sustained failure across re-verification) should smoothly migrate new traffic
+/// to a Tier-0 freshly-verified clean standby (`>= 10 Mbps` and `>= 3x`):
+/// - Considers BOTH freshly probed candidates in `fresh_samples` AND already-fresh (< `stale_l2_secs`)
+///   clean group standbys in `snaps` so a fast standby tested 10 minutes earlier is never missed.
+/// - Enforces group `hard_gates` via `evaluate_group_candidates_with_runtime`, rejects candidates
+///   with failed download, runtime cooldown, `instability_tier > 0`, or pure-UDP downgrade when
+///   the active node is non-UDP.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_slow_active_smooth_switch(
+    group: &MultiGroup,
+    active_node: &ProxyNode,
+    all_nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    fresh_samples: &HashMap<String, SustainedUploadSample>,
+    health_pool: Option<&NodeHealthPool>,
+    required_services: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    switch_cooldowns: &HashSet<String>,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+) -> Option<SlowSwitchDecision> {
+    if group.state == MultiGroupState::CircuitOpen || group.active_node_id.is_none() {
+        return None;
+    }
+    if !matches!(
+        group.mode,
+        MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
+    ) {
+        return None;
+    }
+    let active_sample = fresh_samples.get(&active_node.id)?;
+    if !active_sample.confirmed_slow {
+        return None;
+    }
+    let active_up = active_sample
+        .up_mbps
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let active_severely_slow =
+        !active_sample.ok || active_up.is_none_or(|v| v < POOL_MAINT_SUSTAINED_SLOW_UP_MBPS);
+    if !active_severely_slow {
+        return None;
+    }
+
+    let min_backup_up = match active_up {
+        Some(v) if v > 0.0 => {
+            (v * POOL_MAINT_FAST_BACKUP_MIN_RATIO).max(POOL_MAINT_FAST_BACKUP_MIN_UP_MBPS)
+        }
+        _ => POOL_MAINT_FAST_BACKUP_MIN_UP_MBPS,
+    };
+
+    // Enforce group hard_gates when configured so smooth slow-speed switches never violate
+    // latency, download, or custom formula gates.
+    let gate_passed_ids: Option<HashSet<String>> = if group.hard_gates.is_empty() {
+        None
+    } else {
+        let eval =
+            evaluate_group_candidates_with_runtime(group, all_nodes, snaps, health_pool, now_inst)
+                .ok()?;
+        Some(
+            eval.healthy_candidates
+                .into_iter()
+                .chain(eval.gate_passed.into_iter())
+                .filter(|c| c.ok && c.passed_hard_gates)
+                .map(|c| c.node_id)
+                .collect(),
+        )
+    };
+
+    let active_is_udp_only = active_node.is_udp_only_transport();
+    let mut best: Option<(f64, f64, &ProxyNode)> = None;
+
+    for cnode in all_nodes {
+        if !cnode.enabled || cnode.id == active_node.id || switch_cooldowns.contains(&cnode.id) {
+            continue;
+        }
+        if !commands::is_valid_group_member(group, &cnode.id, all_nodes) {
+            continue;
+        }
+        // Never downgrade a non-UDP active node onto a pure-UDP standby that cannot ride TCP preaccel.
+        if !active_is_udp_only && cnode.is_udp_only_transport() {
+            continue;
+        }
+        if let Some(ref allowed) = gate_passed_ids
+            && !allowed.contains(&cnode.id)
+        {
+            continue;
+        }
+        if health_pool
+            .and_then(|pool| pool.get(&cnode.id))
+            .is_some_and(|h| h.is_in_cooldown(now_inst))
+        {
+            continue;
+        }
+
+        let csnap = snaps.get(&cnode.id);
+        if node_instability_tier(csnap) > 0 {
+            continue;
+        }
+        if commands::google_purity_tier(csnap) != 0 {
+            continue;
+        }
+        if !matches!(
+            evaluate_pre_switch_fresh_snapshot(csnap, required_services, stale_snapshot_min, now_utc),
+            Some(PreSwitchVerifyOutcome::Clean)
+        ) {
+            continue;
+        }
+
+        // Pull upload rate from this round's sample, OR a fresh (< 30m) valid DB snapshot.
+        let (cand_up, cand_lat) = if let Some(sample) = fresh_samples.get(&cnode.id) {
+            if !sample.ok || !sample.down_ok {
+                continue;
+            }
+            let Some(up) = sample.up_mbps.filter(|v| v.is_finite() && *v >= min_backup_up) else {
+                continue;
+            };
+            (up, sample.latency_ms)
+        } else {
+            let Some(snap) = csnap else {
+                continue;
+            };
+            let Some(oldest_l2) = oldest_l2_speed_tested_at(Some(snap)) else {
+                continue;
+            };
+            if now_utc.signed_duration_since(oldest_l2).num_seconds() >= POOL_MAINT_STALE_SPEED_SECS
+            {
+                continue;
+            }
+            if snap.per_probe_ok.get("builtin_upload") != Some(&true)
+                || snap.per_probe_ok.get("builtin_download") == Some(&false)
+            {
+                continue;
+            }
+            let Some(up) = snap.up_mbps.filter(|v| v.is_finite() && *v >= min_backup_up) else {
+                continue;
+            };
+            (up, snap.latency_ms)
+        };
+
+        let lat = cand_lat
+            .or_else(|| csnap.and_then(|s| s.latency_ms))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(9999.0);
+        let replace = match best {
+            None => true,
+            Some((best_up, best_lat, _)) => {
+                cand_up > best_up + 0.05 || ((cand_up - best_up).abs() <= 0.05 && lat < best_lat)
+            }
+        };
+        if replace {
+            best = Some((cand_up, lat, cnode));
+        }
+    }
+
+    let (backup_up_mbps, _, best_node) = best?;
+    Some(SlowSwitchDecision {
+        from_node_id: active_node.id.clone(),
+        from_node_name: active_node.name.clone(),
+        to_node_id: best_node.id.clone(),
+        to_node_name: best_node.name.clone(),
+        active_up_mbps: active_up,
+        backup_up_mbps,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RelayMaintObservation {
+    pub relay_id: String,
+    pub relay_name: String,
+    pub direct_rtt_ms: Option<f64>,
+    pub chain_ok: bool,
+    pub chain_up_mbps: Option<f64>,
+    pub chain_down_mbps: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RelayMaintAction {
+    UpdateE2eMetrics {
+        relay_id: String,
+        direct_rtt_ms: Option<f64>,
+        up_mbps: Option<f64>,
+        down_mbps: Option<f64>,
+    },
+    MarkFailed {
+        relay_id: String,
+        failed_probe_ms: Option<f64>,
+    },
+    UpdateDirectRttOnly {
+        relay_id: String,
+        direct_rtt_ms: f64,
+    },
+    NoOp,
+}
+
+/// Classify a completed batch of background domestic-relay end-to-end speed observations:
+/// - If `>= 2` relays were tested and EVERY relay failed end-to-end while at least one kept
+///   healthy domestic RTT, treat the overseas reference node as suspect and emit
+///   `UpdateDirectRttOnly` (which NEVER clears prior 0.0 Mbps failed sentinels).
+/// - When `chain_ok == true` (at least one direction succeeded, proving the reference node is
+///   alive), any direction that explicitly failed (`None`) is recorded as the explicit
+///   `RELAY_FAILED_SPEED_SENTINEL_MBPS` (`0.0`) so one-way dead relays (e.g. upload timeout +
+///   download ok) are immediately marked degraded instead of masked by `NULL`.
+pub(crate) fn classify_background_relay_batch(
+    observations: &[RelayMaintObservation],
+) -> Vec<RelayMaintAction> {
+    if observations.is_empty() {
+        return Vec::new();
+    }
+    let any_chain_ok = observations.iter().any(|o| o.chain_ok);
+    let any_direct_rtt_ok = observations
+        .iter()
+        .any(|o| o.direct_rtt_ms.is_some_and(|v| v.is_finite() && v > 0.0));
+    let reference_node_suspect = !any_chain_ok && observations.len() >= 2 && any_direct_rtt_ok;
+
+    observations
+        .iter()
+        .map(|obs| {
+            let valid_rtt = obs.direct_rtt_ms.filter(|v| v.is_finite() && *v > 0.0);
+            if obs.chain_ok {
+                let up = obs
+                    .chain_up_mbps
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or(Some(RELAY_FAILED_SPEED_SENTINEL_MBPS));
+                let down = obs
+                    .chain_down_mbps
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or(Some(RELAY_FAILED_SPEED_SENTINEL_MBPS));
+                RelayMaintAction::UpdateE2eMetrics {
+                    relay_id: obs.relay_id.clone(),
+                    direct_rtt_ms: valid_rtt,
+                    up_mbps: up,
+                    down_mbps: down,
+                }
+            } else if reference_node_suspect {
+                match valid_rtt {
+                    Some(rtt) => RelayMaintAction::UpdateDirectRttOnly {
+                        relay_id: obs.relay_id.clone(),
+                        direct_rtt_ms: rtt,
+                    },
+                    None => RelayMaintAction::NoOp,
+                }
+            } else if any_chain_ok || valid_rtt.is_none() {
+                RelayMaintAction::MarkFailed {
+                    relay_id: obs.relay_id.clone(),
+                    failed_probe_ms: valid_rtt.filter(|&ms| ms >= RELAY_HIGH_LATENCY_DEGRADED_MS),
+                }
+            } else {
+                match valid_rtt {
+                    Some(rtt) => RelayMaintAction::UpdateDirectRttOnly {
+                        relay_id: obs.relay_id.clone(),
+                        direct_rtt_ms: rtt,
+                    },
+                    None => RelayMaintAction::NoOp,
+                }
+            }
+        })
+        .collect()
+}
+
+/// Choose the healthiest non-UDP overseas reference node for domestic relay throughput checks.
+/// Prefers a recently verified high-upload (`>= 10 Mbps`) TCP node over a currently throttled
+/// homepage node so a slow exit node never falsely condemns healthy domestic relays.
+pub(crate) fn select_healthy_relay_reference_node(
+    groups: &[MultiGroup],
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    route_mode: RouteTargetMode,
+    active_single_node_id: Option<&str>,
+    active_group_id: Option<&str>,
+    relays_support_ipv6: bool,
+) -> Option<ProxyNode> {
+    let is_eligible_ref = |n: &ProxyNode| -> bool {
+        if !n.enabled || n.is_udp_only_transport() {
+            return false;
+        }
+        if !relays_support_ipv6 && is_ipv6_only_node(n) && n.preaccel_override != Some(true) {
+            return false;
+        }
+        if n.preaccel_override == Some(false) {
+            return false;
+        }
+        if n.entry_direct_verified && n.preaccel_override != Some(true) {
+            return false;
+        }
+        true
+    };
+
+    // First look inside the active group (then all enabled nodes) for a proven high-upload node.
+    let mut best_fast: Option<(f64, &ProxyNode)> = None;
+    let active_group_members: HashSet<&str> = active_group_id
+        .and_then(|aid| groups.iter().find(|g| g.id == aid))
+        .map(|g| g.member_node_ids.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    for n in nodes {
+        if !is_eligible_ref(n) {
+            continue;
+        }
+        let Some(snap) = snaps.get(&n.id) else {
+            continue;
+        };
+        if !snap.ok
+            || snap.per_probe_ok.get("builtin_upload") == Some(&false)
+            || snap.google_clean == Some(false)
+            || snap.ip_risk_level.as_deref() == Some("proxy_risk")
+        {
+            continue;
+        }
+        let Some(up) = snap
+            .up_mbps
+            .filter(|v| v.is_finite() && *v >= POOL_MAINT_RELAY_REF_MIN_UP_MBPS)
+        else {
+            continue;
+        };
+        let bonus = if active_group_members.contains(n.id.as_str()) {
+            1000.0
+        } else {
+            0.0
+        };
+        let score = bonus + up;
+        if best_fast.is_none_or(|(best_s, _)| score > best_s) {
+            best_fast = Some((score, n));
+        }
+    }
+
+    if let Some((_, fast_node)) = best_fast {
+        return Some(fast_node.clone());
+    }
+
+    commands::select_comparison_overseas_node(
+        groups,
+        nodes,
+        route_mode,
+        active_single_node_id,
+        active_group_id,
+        None,
+        relays_support_ipv6,
+    )
+    .ok()
+    .map(|(n, _)| n)
+}
+
+/// Select up to `max_relays` enabled relays starting from rotating `cursor` so pools larger than
+/// `POOL_MAINT_RELAY_MAX_PER_RUN` receive fair round-robin coverage across cycles.
+pub(crate) fn select_rotating_relay_batch(
+    all_enabled_sorted: &[PreAccelRelay],
+    cursor: &mut usize,
+    max_relays: usize,
+) -> Vec<PreAccelRelay> {
+    let total = all_enabled_sorted.len();
+    if total == 0 || max_relays == 0 {
+        return Vec::new();
+    }
+    if total <= max_relays {
+        *cursor = 0;
+        return all_enabled_sorted.to_vec();
+    }
+    let start = *cursor % total;
+    let mut out = Vec::with_capacity(max_relays);
+    for i in 0..max_relays {
+        out.push(all_enabled_sorted[(start + i) % total].clone());
+    }
+    *cursor = (start + max_relays) % total;
+    out
+}
+
+fn default_upload_probe_def(defs: &[ProbeDefinition]) -> ProbeDefinition {
+    defs.iter()
+        .find(|d| d.id == "builtin_upload")
+        .cloned()
+        .unwrap_or_else(|| ProbeDefinition {
+            id: "builtin_upload".to_string(),
+            name: "Cloudflare Upload Throughput".to_string(),
+            kind: ProbeKind::Upload,
+            target_url: "https://speed.cloudflare.com/__up".to_string(),
+            method: "POST".to_string(),
+            expected_status: Some(200),
+            body_regex: None,
+            payload_bytes: Some(2 * 1024 * 1024),
+            timeout_ms: 10_000,
+            builtin: true,
+        })
+}
+
+fn default_download_probe_def(defs: &[ProbeDefinition]) -> ProbeDefinition {
+    let mut def = defs
+        .iter()
+        .find(|d| d.id == "builtin_download")
+        .cloned()
+        .unwrap_or_else(|| ProbeDefinition {
+            id: "builtin_download".to_string(),
+            name: "Cloudflare Download Throughput".to_string(),
+            kind: ProbeKind::Download,
+            target_url: "https://speed.cloudflare.com/__down?bytes=2097152".to_string(),
+            method: "GET".to_string(),
+            expected_status: Some(200),
+            body_regex: None,
+            payload_bytes: Some(2 * 1024 * 1024),
+            timeout_ms: 10_000,
+            builtin: true,
+        });
+    def.payload_bytes = Some(2 * 1024 * 1024);
+    def.timeout_ms = def.timeout_ms.clamp(4_000, 12_000);
+    def
+}
+
+/// Check whether live user traffic (measured strictly BEFORE spawning an isolated probe core)
+/// exceeds 1.5 MiB/s so background L2 checks defer during real large transfers without being
+/// falsely tripped by routine chat bursts or the probe core's own TUN-DIRECT traffic.
+fn is_heavy_live_traffic_busy(st: &AppState) -> bool {
+    let cached = st
+        .cached_metrics
+        .read()
+        .map(|g| *g)
+        .unwrap_or_default();
+    if cached.up_bps.max(cached.down_bps) >= POOL_MAINT_HEAVY_TRAFFIC_THRESHOLD_BPS {
+        return true;
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let cutoff_ms = now_ms.saturating_sub(POOL_MAINT_HEAVY_TRAFFIC_WINDOW_MS);
+    let (peak_up, peak_down) = st.telemetry.traffic_peak_since(cutoff_ms);
+    peak_up.max(peak_down) >= POOL_MAINT_HEAVY_TRAFFIC_THRESHOLD_BPS
+}
+
+/// Check high-priority preemption signals while a background L2 probe core is active.
+/// Deliberately excludes main-core `/traffic` metrics because under Windows TUN mode
+/// `catcloud-probe-core.exe` matches `PROCESS-NAME,...,DIRECT` inside Mihomo and its own
+/// 2 MiB upload test traffic is counted in `/traffic`, which would otherwise self-cancel!
+fn should_yield_background_maintenance(
+    st: &AppState,
+    cancel_rx: &tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    *cancel_rx.borrow()
+        || st.shutting_down.load(Ordering::SeqCst)
+        || st.probe_running.load(Ordering::SeqCst)
+        || st.account_guard_running.load(Ordering::SeqCst)
+        || st.account_guard_manual_pending.load(Ordering::SeqCst)
+}
+
+/// Spawn a lightweight 1-second background watcher that triggers `cancel_tx` immediately if
+/// manual speed tests, account-guard, or application shutdown arrive mid-transfer.
+fn spawn_yield_watcher(
+    app: &AppHandle,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let app_h = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if *cancel_tx.borrow() {
+                break;
+            }
+            let Some(st) = app_h.try_state::<AppState>() else {
+                let _ = cancel_tx.send(true);
+                break;
+            };
+            if st.shutting_down.load(Ordering::SeqCst)
+                || st.probe_running.load(Ordering::SeqCst)
+                || st.account_guard_running.load(Ordering::SeqCst)
+                || st.account_guard_manual_pending.load(Ordering::SeqCst)
+            {
+                let _ = cancel_tx.send(true);
+                break;
+            }
+        }
+    })
+}
+
+async fn run_pool_maintenance_pass(
+    app: &AppHandle,
+    st: &AppState,
+    last_slow_switch_by_group: &mut HashMap<String, Instant>,
+    relay_cursor: &mut usize,
+) -> bool {
+    let cfg = st.snapshot_config();
+    // Strict Direct-mode early exit: never fire background relay or node traffic when Direct.
+    if cfg.proxy_mode == ProxyMode::Direct {
+        return true;
+    }
+    if cfg.route_mode != RouteTargetMode::Group {
+        return run_background_relay_speed_check(app, st, &cfg, relay_cursor).await;
+    }
+
+    let extra_candidates = st.extra_binary_candidates();
+    let Ok(resolution) = resolve_mihomo_binary(&cfg, &st.paths, &extra_candidates, false) else {
+        return false;
+    };
+    let Some(mihomo_bin) = resolution.path else {
+        return false;
+    };
+
+    let temp_root = st.paths.runtime_dir.join("probe_sandbox");
+    if std::fs::create_dir_all(&temp_root).is_err() {
+        return false;
+    }
+
+    let now_utc = Utc::now();
+    let now_inst = Instant::now();
+    let health_pool = st.snapshot_node_health_pool();
+
+    let (active_group_specs, all_nodes, all_snaps, probe_defs, host_affinities) = {
+        let Ok(db) = st.storage.lock() else {
+            return false;
+        };
+        let nodes = db.list_nodes().unwrap_or_default();
+        let groups = db.list_multi_groups().unwrap_or_default();
+        let defs = db.list_probe_definitions().unwrap_or_default();
+        let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let snaps = db
+            .get_probe_snapshots_batch(&node_ids, None)
+            .unwrap_or_default();
+        let affinities = db.list_host_relay_affinities().ok();
+
+        let primary_gid = cfg
+            .active_group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|aid| groups.iter().find(|g| g.id == aid).map(|g| g.id.clone()))
+            .or_else(|| groups.first().map(|g| g.id.clone()));
+
+        let mut specs: Vec<(MultiGroup, ProxyNode, Vec<AccountGuardService>)> = Vec::new();
+        let mut seen_gids: HashSet<String> = HashSet::new();
+        for g in &groups {
+            let is_primary = primary_gid.as_deref() == Some(g.id.as_str());
+            if !(is_primary || g.independent_routing) || !seen_gids.insert(g.id.clone()) {
+                continue;
+            }
+            // Never touch or implicitly revive a strictly circuit-broken (`REJECT`) group.
+            if g.state == MultiGroupState::CircuitOpen {
+                continue;
+            }
+            if let Some(active) = commands::resolve_valid_group_active_node(g, &nodes) {
+                let req_svcs = AccountGuardService::collect_from_tokens_and_gates(
+                    &cfg.account_guard.protected_services,
+                    &g.hard_gates,
+                );
+                specs.push((g.clone(), active.clone(), req_svcs));
+            }
+        }
+        (specs, nodes, snaps, defs, affinities)
+    };
+
+    let active_node_ids_set: HashSet<String> = active_group_specs
+        .iter()
+        .map(|(_, active, _)| active.id.clone())
+        .collect();
+    let active_refs: Vec<(&MultiGroup, &ProxyNode, Vec<AccountGuardService>)> = active_group_specs
+        .iter()
+        .map(|(g, a, req)| (g, a, req.clone()))
+        .collect();
+    let target_nodes = select_l2_maintenance_candidates(
+        &active_refs,
+        &all_nodes,
+        &all_snaps,
+        Some(&health_pool),
+        now_inst,
+        now_utc,
+        POOL_MAINT_STALE_SPEED_SECS,
+        POOL_MAINT_MAX_NODES_PER_RUN,
+    );
+
+    let mut fresh_samples: HashMap<String, SustainedUploadSample> = HashMap::new();
+    let mut yielded_early = false;
+
+    if !target_nodes.is_empty() {
+        let Ok(_iso_guard) = st.isolated_probe_lock.try_lock() else {
+            return false;
+        };
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let watcher = spawn_yield_watcher(app, cancel_tx.clone());
+        if let Ok(mut slot) = st.pool_maintenance_cancel_tx.lock() {
+            *slot = Some(cancel_tx);
+        }
+        let _cancel_slot_guard = PoolMaintCancelSlotGuard { st };
+
+        if should_yield_background_maintenance(st, &cancel_rx) {
+            watcher.abort();
+            return false;
+        }
+
+        let (preaccel_relays, dispatch_strategy) = load_preaccel_probe_plan(st, &cfg);
+        let mut buckets: Vec<(
+            Option<Vec<String>>,
+            Vec<PreAccelRelay>,
+            PreAccelDispatchStrategy,
+            Vec<ProxyNode>,
+        )> = Vec::new();
+        for node in &target_nodes {
+            if !preaccel_relays.is_empty()
+                && let NodePreAccelTarget::AffinityRelays(aff_relays) = resolve_node_preaccel_target(
+                    node,
+                    cfg.preaccel.skip_443_native,
+                    &preaccel_relays,
+                    host_affinities.as_ref(),
+                )
+            {
+                let key: Option<Vec<String>> =
+                    Some(aff_relays.iter().map(|r| r.id.clone()).collect());
+                let mut probe_node = node.clone();
+                probe_node.entry_direct_verified = false;
+                probe_node.preaccel_override = Some(true);
+                if let Some(bucket) = buckets.iter_mut().find(|b| b.0 == key) {
+                    bucket.3.push(probe_node);
+                } else {
+                    buckets.push((
+                        key,
+                        aff_relays.into_iter().cloned().collect(),
+                        PreAccelDispatchStrategy::Fallback,
+                        vec![probe_node],
+                    ));
+                }
+            } else if let Some(bucket) = buckets.iter_mut().find(|b| b.0.is_none()) {
+                bucket.3.push(node.clone());
+            } else {
+                buckets.push((
+                    None,
+                    preaccel_relays.clone(),
+                    dispatch_strategy,
+                    vec![node.clone()],
+                ));
+            }
+        }
+
+        let up_def = default_upload_probe_def(&probe_defs);
+        let dl_def = default_download_probe_def(&probe_defs);
+        let up_cfg_pass1 = ThroughputProbeConfig {
+            fuse_bytes: 512 * 1024,
+            fuse_min_mbps: 0.2,
+            max_payload_bytes: 2 * 1024 * 1024,
+        };
+        let up_cfg_pass2 = ThroughputProbeConfig {
+            fuse_bytes: 2 * 1024 * 1024,
+            fuse_min_mbps: 0.2,
+            max_payload_bytes: 2 * 1024 * 1024,
+        };
+        let dl_cfg = ThroughputProbeConfig {
+            fuse_bytes: 512 * 1024,
+            fuse_min_mbps: 0.2,
+            max_payload_bytes: 2 * 1024 * 1024,
+        };
+
+        let mut any_written = false;
+        let mut probed_summary: Vec<String> = Vec::new();
+
+        for (_, bucket_relays, bucket_strategy, bucket_nodes) in buckets {
+            if should_yield_background_maintenance(st, &cancel_rx) {
+                yielded_early = true;
+                break;
+            }
+            let probe_core = match tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|&c| c) => {
+                    yielded_early = true;
+                    break;
+                }
+                res = IsolatedProbeCore::spawn_with_options_and_preaccel_pool(
+                    &mihomo_bin,
+                    &temp_root,
+                    &st.job_guard,
+                    &bucket_nodes,
+                    &[],
+                    DEFAULT_READY_TIMEOUT,
+                    &bucket_relays,
+                    bucket_strategy,
+                    cfg.preaccel.lb_strategy,
+                    cfg.preaccel.skip_443_native,
+                ) => res,
+            } {
+                Ok(core) => core,
+                Err(err) => {
+                    tracing::debug!("pool maintenance isolated core spawn failed: {err}");
+                    continue;
+                }
+            };
+
+            // Measure strictly serially (1 node at a time) so background maintenance NEVER
+            // competes for local uplink bandwidth.
+            for node in &bucket_nodes {
+                if should_yield_background_maintenance(st, &cancel_rx) {
+                    yielded_early = true;
+                    break;
+                }
+                let Some(port) = probe_core.port_for_node(&node.id) else {
+                    continue;
+                };
+                let Ok(client) = build_isolated_http_client(port, Duration::from_secs(12)) else {
+                    continue;
+                };
+
+                let pass1 = tokio::select! {
+                    biased;
+                    _ = cancel_rx.wait_for(|&c| c) => {
+                        yielded_early = true;
+                        break;
+                    }
+                    rec = run_upload_probe_with_config(&client, &node.id, &up_def, &up_cfg_pass1) => rec,
+                };
+
+                let pass2 = if pass1.ok
+                    && pass1
+                        .up_mbps
+                        .is_some_and(|v| v.is_finite() && v >= POOL_MAINT_SUSTAINED_PASS2_TRIGGER_MBPS)
+                    && !should_yield_background_maintenance(st, &cancel_rx)
+                {
+                    let mut p2_def = up_def.clone();
+                    p2_def.payload_bytes = Some(2 * 1024 * 1024);
+                    p2_def.timeout_ms = p2_def.timeout_ms.clamp(5_000, 10_000);
+                    let rec = tokio::select! {
+                        biased;
+                        _ = cancel_rx.wait_for(|&c| c) => {
+                            yielded_early = true;
+                            break;
+                        }
+                        rec = run_upload_probe_with_config(&client, &node.id, &p2_def, &up_cfg_pass2) => rec,
+                    };
+                    Some(rec)
+                } else {
+                    None
+                };
+                if yielded_early {
+                    break;
+                }
+
+                let mut up_rec = combine_sustained_upload_passes(pass1, pass2);
+
+                // If an active node looks severely slow or failed sustained pass-2, run ONE
+                // confirmation 2 MiB upload check before declaring `confirmed_slow = true` so a
+                // momentary Cloudflare hiccup never triggers an unnecessary smooth switch.
+                let initially_slow = !up_rec.ok
+                    || up_rec
+                        .up_mbps
+                        .is_none_or(|v| !v.is_finite() || v < POOL_MAINT_SUSTAINED_SLOW_UP_MBPS);
+                let mut confirmed_slow = false;
+                if initially_slow
+                    && active_node_ids_set.contains(&node.id)
+                    && !should_yield_background_maintenance(st, &cancel_rx)
+                {
+                    let mut recheck_def = up_def.clone();
+                    recheck_def.payload_bytes = Some(2 * 1024 * 1024);
+                    recheck_def.timeout_ms = recheck_def.timeout_ms.clamp(6_000, 10_000);
+                    let recheck_rec = tokio::select! {
+                        biased;
+                        _ = cancel_rx.wait_for(|&c| c) => {
+                            yielded_early = true;
+                            break;
+                        }
+                        rec = run_upload_probe_with_config(&client, &node.id, &recheck_def, &up_cfg_pass2) => rec,
+                    };
+                    let recheck_slow = !recheck_rec.ok
+                        || recheck_rec
+                            .up_mbps
+                            .is_none_or(|v| !v.is_finite() || v < POOL_MAINT_SUSTAINED_SLOW_UP_MBPS);
+                    if recheck_slow {
+                        confirmed_slow = true;
+                    } else {
+                        // Active node recovered on confirmation recheck -> adopt healthy rate.
+                        up_rec = recheck_rec;
+                    }
+                }
+                if yielded_early {
+                    break;
+                }
+
+                let dl_rec = if !should_yield_background_maintenance(st, &cancel_rx) {
+                    let rec = tokio::select! {
+                        biased;
+                        _ = cancel_rx.wait_for(|&c| c) => {
+                            yielded_early = true;
+                            None
+                        }
+                        rec = run_download_probe_with_config(&client, &node.id, &dl_def, &dl_cfg) => Some(rec),
+                    };
+                    rec
+                } else {
+                    yielded_early = true;
+                    None
+                };
+
+                // Persist completed upload (and optional download) consistently before yielding.
+                let mut recs = vec![up_rec.clone()];
+                if let Some(ref d) = dl_rec {
+                    recs.push(d.clone());
+                }
+                if let Ok(mut db) = st.storage.lock() {
+                    if db.insert_probe_results_batch(&recs).is_ok() {
+                        any_written = true;
+                        let _ = db.prune_old_probe_results(POOL_MAINT_PRUNE_KEEP_PER_PROBE);
+                    }
+                }
+
+                let down_ok = dl_rec.as_ref().is_none_or(|d| d.ok);
+                fresh_samples.insert(
+                    node.id.clone(),
+                    SustainedUploadSample {
+                        ok: up_rec.ok,
+                        up_mbps: up_rec.up_mbps,
+                        down_ok,
+                        latency_ms: up_rec.latency_ms,
+                        confirmed_slow,
+                    },
+                );
+
+                let up_txt = up_rec
+                    .up_mbps
+                    .filter(|v| up_rec.ok && v.is_finite() && *v > 0.0)
+                    .map(|v| format!("↑{v:.1}M"))
+                    .unwrap_or_else(|| "↑失速/超时".to_string());
+                let dl_txt = dl_rec
+                    .as_ref()
+                    .and_then(|d| d.down_mbps.filter(|v| d.ok && v.is_finite() && *v > 0.0))
+                    .map(|v| format!("↓{v:.1}M"))
+                    .unwrap_or_else(|| "↓--".to_string());
+                probed_summary.push(format!("{}({up_txt}/{dl_txt})", node.name));
+
+                if yielded_early {
+                    break;
+                }
+            }
+
+            let _ = probe_core.shutdown().await;
+            if yielded_early {
+                break;
+            }
+        }
+
+        watcher.abort();
+        drop(_cancel_slot_guard);
+        drop(_iso_guard);
+
+        if any_written {
+            commands::emit_nodes_updated(app);
+        }
+        if !probed_summary.is_empty() {
+            st.log_app_event(
+                "info",
+                "后台体检",
+                &format!(
+                    "错峰持续上下行体检完成（{} 个候选{}）：{}",
+                    probed_summary.len(),
+                    if yielded_early {
+                        "，遇高优任务或大流量提前让路"
+                    } else {
+                        ""
+                    },
+                    probed_summary.join("、")
+                ),
+            );
+        }
+    }
+
+    // Evaluate optional zero-disconnect smooth switch if an explicitly active node in a healthy
+    // group was double-confirmed severely upload-throttled while a Tier-0 clean standby passing
+    // all group gates measures >= 10 Mbps (>= 3x). Note: smooth switch preserves all in-flight
+    // connections (`close_old_override = Some(false)`) and never checks main-core `/traffic` right
+    // after our own probe just pushed 2 MiB through TUN-DIRECT.
+    if !fresh_samples.is_empty() && !yielded_early {
+        let latest_snaps = st
+            .storage
+            .lock()
+            .ok()
+            .map(|db| {
+                let ids: Vec<String> = all_nodes.iter().map(|n| n.id.clone()).collect();
+                db.get_probe_snapshots_batch(&ids, None).unwrap_or_default()
+            })
+            .unwrap_or(all_snaps);
+        let latest_pool = st.snapshot_node_health_pool();
+        let now_switch_inst = Instant::now();
+        let now_switch_utc = Utc::now();
+
+        for (group, active_node, required_services) in &active_group_specs {
+            let cool_dur = Duration::from_secs(
+                group
+                    .cooldown_sec
+                    .max(POOL_MAINT_SLOW_SWITCH_COOLDOWN_SECS),
+            );
+            if last_slow_switch_by_group
+                .get(&group.id)
+                .is_some_and(|t| now_switch_inst.saturating_duration_since(*t) < cool_dur)
+            {
+                continue;
+            }
+            let switch_cooldowns =
+                st.active_recently_switched_out_for_group(&group.id, now_switch_inst);
+            let Some(decision) = decide_slow_active_smooth_switch(
+                group,
+                active_node,
+                &all_nodes,
+                &latest_snaps,
+                &fresh_samples,
+                Some(&latest_pool),
+                required_services,
+                cfg.account_guard.stale_snapshot_min,
+                &switch_cooldowns,
+                now_switch_inst,
+                now_switch_utc,
+            ) else {
+                continue;
+            };
+
+            if st.shutting_down.load(Ordering::SeqCst)
+                || st.probe_running.load(Ordering::SeqCst)
+                || st.account_guard_running.load(Ordering::SeqCst)
+            {
+                break;
+            }
+
+            let keep_existing = matches!(group.switch_mode, SwitchMode::GracefulNewOnly);
+            let switch_res = commands::select_group_node_in_place_checked_internal(
+                app,
+                st,
+                group.id.clone(),
+                decision.to_node_id.clone(),
+                None, // Honor group switch_mode (ForceCloseOld drains slow legacy connections on the demoted node).
+                Some(decision.from_node_name.clone()),
+                group.active_node_id.as_deref(),
+            )
+            .await;
+
+            match switch_res {
+                Ok(_) => {
+                    last_slow_switch_by_group.insert(group.id.clone(), Instant::now());
+                    st.record_group_auto_switch(&group.id);
+                    st.record_recently_switched_out(&group.id, &decision.from_node_id, cool_dur);
+                    let active_desc = decision
+                        .active_up_mbps
+                        .map(|v| format!("{v:.2} Mbps"))
+                        .unwrap_or_else(|| "连发超时/失速".to_string());
+                    let conn_policy_desc = if keep_existing {
+                        "不断开存量连接"
+                    } else {
+                        "已按组策略清理旧慢节点残留连接"
+                    };
+                    let msg = format!(
+                        "分组「{}」后台持续上行体检二次确认现役节点「{}」严重限速（{active_desc}），已切换至已验净高速热备「{}」（持续上行 {:.2} Mbps，{conn_policy_desc}）",
+                        group.name,
+                        decision.from_node_name,
+                        decision.to_node_name,
+                        decision.backup_up_mbps
+                    );
+                    st.log_app_event("warning", "后台体检", &msg);
+                    let wd_event = WatchdogDecisionEvent {
+                        timestamp: Utc::now().to_rfc3339(),
+                        group_id: group.id.clone(),
+                        group_name: group.name.clone(),
+                        trigger_reason: format!(
+                            "后台错峰持续上行体检二次确认现役限速（{active_desc}）"
+                        ),
+                        action: "background_sustained_speed_switch".to_string(),
+                        from_node_id: Some(decision.from_node_id.clone()),
+                        from_node_name: Some(decision.from_node_name.clone()),
+                        to_node_id: Some(decision.to_node_id.clone()),
+                        to_node_name: Some(decision.to_node_name.clone()),
+                        current_probe_summary: format!(
+                            "原持续上行 {active_desc} -> 热备 {:.2} Mbps",
+                            decision.backup_up_mbps
+                        ),
+                        candidates: Vec::new(),
+                        next_recheck_at: None,
+                        keep_existing_connections: keep_existing,
+                    };
+                    let _ = st.record_watchdog_decision_event(wd_event, None, None);
+                    let _ = app.emit(
+                        EVENT_STRATEGY_SWITCH,
+                        serde_json::json!({
+                            "group_name": group.name,
+                            "from_node": decision.from_node_name,
+                            "to_node": decision.to_node_name,
+                            "reason": format!("后台持续上行体检二次确认现役限速（{active_desc}），已切至高速热备（{conn_policy_desc}）"),
+                        }),
+                    );
+                }
+                Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                    st.log_app_event(
+                        "info",
+                        "后台体检",
+                        &format!("分组「{}」已手动切线，跳过后台慢速平滑切优", group.name),
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!("pool maintenance smooth switch failed: {err}");
+                }
+            }
+        }
+    }
+
+    if yielded_early {
+        return false;
+    }
+
+    // Re-check mode right before Part 2 in case the user switched to Direct mid-pass.
+    let latest_cfg = st.snapshot_config();
+    if latest_cfg.proxy_mode == ProxyMode::Direct {
+        return true;
+    }
+
+    // Part 2: Off-peak domestic pre-acceleration relay end-to-end throughput health check.
+    run_background_relay_speed_check(app, st, &latest_cfg, relay_cursor).await
+}
+
+async fn run_background_relay_speed_check(
+    app: &AppHandle,
+    st: &AppState,
+    cfg: &catcloud_core::models::AppConfig,
+    relay_cursor: &mut usize,
+) -> bool {
+    if !cfg.preaccel.enabled || cfg.proxy_mode == ProxyMode::Direct {
+        return true;
+    }
+    let (enabled_relays, reference_node) = {
+        let Ok(db) = st.storage.lock() else {
+            return false;
+        };
+        let mut relays = db.list_preaccel_relays(true).unwrap_or_default();
+        relays.retain(|r| !r.server.trim().is_empty() && r.port > 0);
+        relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+        let batch_relays =
+            select_rotating_relay_batch(&relays, relay_cursor, POOL_MAINT_RELAY_MAX_PER_RUN);
+        if batch_relays.is_empty() {
+            return true;
+        }
+        let relays_support_ipv6 = batch_relays.iter().all(|r| r.supports_ipv6);
+        let groups = db.list_multi_groups().unwrap_or_default();
+        let nodes = db.list_nodes().unwrap_or_default();
+        let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let snaps = db
+            .get_probe_snapshots_batch(&node_ids, None)
+            .unwrap_or_default();
+        let ref_node = select_healthy_relay_reference_node(
+            &groups,
+            &nodes,
+            &snaps,
+            cfg.route_mode,
+            cfg.active_single_node_id.as_deref(),
+            cfg.active_group_id.as_deref(),
+            relays_support_ipv6,
+        );
+        (batch_relays, ref_node)
+    };
+
+    let Some(ref_node) = reference_node else {
+        return true;
+    };
+
+    let extra_candidates = st.extra_binary_candidates();
+    let Ok(resolution) = resolve_mihomo_binary(cfg, &st.paths, &extra_candidates, false) else {
+        return false;
+    };
+    let Some(mihomo_bin) = resolution.path else {
+        return false;
+    };
+    let temp_root = st.paths.runtime_dir.join("probe_sandbox");
+    if std::fs::create_dir_all(&temp_root).is_err() {
+        return false;
+    }
+
+    let Ok(_iso_guard) = st.isolated_probe_lock.try_lock() else {
+        return false;
+    };
+    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let watcher = spawn_yield_watcher(app, cancel_tx.clone());
+    if let Ok(mut slot) = st.pool_maintenance_cancel_tx.lock() {
+        *slot = Some(cancel_tx);
+    }
+    let _cancel_slot_guard = PoolMaintCancelSlotGuard { st };
+
+    if should_yield_background_maintenance(st, &cancel_rx) {
+        watcher.abort();
+        return false;
+    }
+
+    let (probe_core, dual_ports) = match tokio::select! {
+        biased;
+        _ = cancel_rx.wait_for(|&c| c) => {
+            watcher.abort();
+            return false;
+        }
+        res = IsolatedProbeCore::spawn_for_preaccel_relay_dual_speeds(
+            &mihomo_bin,
+            &temp_root,
+            &st.job_guard,
+            &enabled_relays,
+            Some(&ref_node),
+            &[],
+            DEFAULT_READY_TIMEOUT,
+        ) => res,
+    } {
+        Ok(pair) => pair,
+        Err(err) => {
+            watcher.abort();
+            tracing::debug!("background relay speed probe core spawn failed: {err}");
+            return false;
+        }
+    };
+
+    let port_map: HashMap<String, RelayDualSpeedPorts> = dual_ports
+        .into_iter()
+        .map(|entry| (entry.relay_id.clone(), entry))
+        .collect();
+
+    let tp_cfg = ThroughputProbeConfig {
+        fuse_bytes: 512 * 1024,
+        fuse_min_mbps: 0.2,
+        max_payload_bytes: 2 * 1024 * 1024,
+    };
+    let up_def = ProbeDefinition {
+        id: "bg_relay_upload".to_string(),
+        name: "Background Relay Upload".to_string(),
+        kind: ProbeKind::Upload,
+        target_url: "https://speed.cloudflare.com/__up".to_string(),
+        method: "POST".to_string(),
+        expected_status: Some(200),
+        body_regex: None,
+        payload_bytes: Some(2 * 1024 * 1024),
+        timeout_ms: 9_000,
+        builtin: false,
+    };
+    let dl_def = ProbeDefinition {
+        id: "bg_relay_download".to_string(),
+        name: "Background Relay Download".to_string(),
+        kind: ProbeKind::Download,
+        target_url: "https://speed.cloudflare.com/__down?bytes=2097152".to_string(),
+        method: "GET".to_string(),
+        expected_status: Some(200),
+        body_regex: None,
+        payload_bytes: Some(2 * 1024 * 1024),
+        timeout_ms: 9_000,
+        builtin: false,
+    };
+
+    let mut observations: Vec<RelayMaintObservation> = Vec::with_capacity(enabled_relays.len());
+    let mut yielded_early = false;
+
+    for relay in &enabled_relays {
+        if should_yield_background_maintenance(st, &cancel_rx) {
+            yielded_early = true;
+            break;
+        }
+        let Some(ports) = port_map.get(&relay.id) else {
+            continue;
+        };
+        let Some(chain_port) = ports.chain_port else {
+            continue;
+        };
+
+        let direct_rtt_ms = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|&c| c) => {
+                yielded_early = true;
+                break;
+            }
+            rtt = commands::measure_relay_real_rtt_ms(relay) => rtt.ok(),
+        };
+        let (recorded_direct_ms, _, _) = commands::split_relay_direct_and_chain_latency(
+            direct_rtt_ms,
+            relay.last_probe_ms,
+            None,
+        );
+
+        let Ok(client) = build_isolated_http_client(chain_port, Duration::from_secs(11)) else {
+            observations.push(RelayMaintObservation {
+                relay_id: relay.id.clone(),
+                relay_name: relay.name.clone(),
+                direct_rtt_ms: recorded_direct_ms,
+                chain_ok: false,
+                chain_up_mbps: None,
+                chain_down_mbps: None,
+            });
+            continue;
+        };
+
+        let mut up_rec = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|&c| c) => {
+                yielded_early = true;
+                break;
+            }
+            rec = run_upload_probe_with_config(&client, &relay.id, &up_def, &tp_cfg) => rec,
+        };
+        // Double-confirm any low/failed end-to-end relay upload (< 3.0 Mbps or timeout) with ONE
+        // immediate 2 MiB confirmation upload before demoting/failing over the relay so a single
+        // transient hiccup never disconnects live streams unnecessarily.
+        let initial_up_low = !up_rec.ok
+            || up_rec
+                .up_mbps
+                .is_none_or(|v| !v.is_finite() || v < 3.0);
+        if initial_up_low && !should_yield_background_maintenance(st, &cancel_rx) {
+            let recheck_rec = tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|&c| c) => {
+                    yielded_early = true;
+                    break;
+                }
+                rec = run_upload_probe_with_config(&client, &relay.id, &up_def, &tp_cfg) => rec,
+            };
+            if recheck_rec.ok
+                && recheck_rec
+                    .up_mbps
+                    .is_some_and(|v| v.is_finite() && v >= 3.0)
+            {
+                up_rec = recheck_rec;
+            }
+        }
+        let dl_rec = if !should_yield_background_maintenance(st, &cancel_rx) {
+            let mut rec = tokio::select! {
+                biased;
+                _ = cancel_rx.wait_for(|&c| c) => {
+                    yielded_early = true;
+                    break;
+                }
+                rec = run_download_probe_with_config(&client, &relay.id, &dl_def, &tp_cfg) => rec,
+            };
+            // Symmetrically double-confirm any low/failed end-to-end relay download (< 3.0 Mbps or
+            // timeout) with ONE immediate 2 MiB confirmation download so a single transient blip
+            // never triggers a relay failover flap while upload is healthy.
+            let initial_dl_low = !rec.ok
+                || rec
+                    .down_mbps
+                    .is_none_or(|v| !v.is_finite() || v < 3.0);
+            if initial_dl_low && !should_yield_background_maintenance(st, &cancel_rx) {
+                let recheck_dl = tokio::select! {
+                    biased;
+                    _ = cancel_rx.wait_for(|&c| c) => {
+                        yielded_early = true;
+                        break;
+                    }
+                    r = run_download_probe_with_config(&client, &relay.id, &dl_def, &tp_cfg) => r,
+                };
+                if recheck_dl.ok
+                    && recheck_dl
+                        .down_mbps
+                        .is_some_and(|v| v.is_finite() && v >= 3.0)
+                {
+                    rec = recheck_dl;
+                }
+            }
+            Some(rec)
+        } else {
+            yielded_early = true;
+            break;
+        };
+
+        let up_mbps = up_rec
+            .up_mbps
+            .filter(|v| up_rec.ok && v.is_finite() && *v > 0.0);
+        let down_mbps = dl_rec
+            .as_ref()
+            .and_then(|d| d.down_mbps.filter(|v| d.ok && v.is_finite() && *v > 0.0));
+        let chain_ok = up_mbps.is_some() || down_mbps.is_some();
+
+        observations.push(RelayMaintObservation {
+            relay_id: relay.id.clone(),
+            relay_name: relay.name.clone(),
+            direct_rtt_ms: recorded_direct_ms,
+            chain_ok,
+            chain_up_mbps: up_mbps,
+            chain_down_mbps: down_mbps,
+        });
+    }
+
+    let _ = probe_core.shutdown().await;
+    watcher.abort();
+    drop(_cancel_slot_guard);
+    drop(_iso_guard);
+
+    if yielded_early || observations.is_empty() {
+        return !yielded_early;
+    }
+
+    let actions = classify_background_relay_batch(&observations);
+    let mut any_updated = false;
+    let mut summary_parts: Vec<String> = Vec::with_capacity(observations.len());
+
+    if let Ok(db) = st.storage.lock() {
+        for (obs, action) in observations.iter().zip(actions.iter()) {
+            match action {
+                RelayMaintAction::UpdateE2eMetrics {
+                    relay_id,
+                    direct_rtt_ms,
+                    up_mbps,
+                    down_mbps,
+                } => {
+                    if db
+                        .replace_preaccel_e2e_speed_metrics(
+                            relay_id,
+                            *direct_rtt_ms,
+                            *up_mbps,
+                            *down_mbps,
+                            Some(Some(ref_node.name.as_str())),
+                        )
+                        .is_ok()
+                    {
+                        any_updated = true;
+                    }
+                    let u = up_mbps
+                        .map(|v| {
+                            if v <= RELAY_FAILED_SPEED_SENTINEL_MBPS {
+                                "↑失速0M".to_string()
+                            } else {
+                                format!("↑{v:.1}M")
+                            }
+                        })
+                        .unwrap_or_else(|| "↑--".to_string());
+                    let d = down_mbps
+                        .map(|v| {
+                            if v <= RELAY_FAILED_SPEED_SENTINEL_MBPS {
+                                "↓失速0M".to_string()
+                            } else {
+                                format!("↓{v:.1}M")
+                            }
+                        })
+                        .unwrap_or_else(|| "↓--".to_string());
+                    summary_parts.push(format!("{}({u}/{d})", obs.relay_name));
+                }
+                RelayMaintAction::MarkFailed {
+                    relay_id,
+                    failed_probe_ms,
+                } => {
+                    if db
+                        .mark_preaccel_relay_probe_failed(relay_id, *failed_probe_ms)
+                        .is_ok()
+                    {
+                        any_updated = true;
+                    }
+                    summary_parts.push(format!("{}(端到端失速/失败)", obs.relay_name));
+                }
+                RelayMaintAction::UpdateDirectRttOnly {
+                    relay_id,
+                    direct_rtt_ms,
+                } => {
+                    // Strictly update RTT ONLY without clearing prior 0.0 Mbps failed sentinels
+                    // so dead relays are never whitewashed during an overseas reference outage.
+                    if db
+                        .update_preaccel_probe_rtt_only(relay_id, *direct_rtt_ms)
+                        .is_ok()
+                    {
+                        any_updated = true;
+                    }
+                    summary_parts.push(format!(
+                        "{}(仅更新RTT={:.1}ms，参考节点异常免责)",
+                        obs.relay_name, direct_rtt_ms
+                    ));
+                }
+                RelayMaintAction::NoOp => {}
+            }
+        }
+    }
+
+    if any_updated {
+        commands::emit_relays_updated(app);
+    }
+    if !summary_parts.is_empty() {
+        st.log_app_event(
+            "info",
+            "后台体检",
+            &format!(
+                "国内提速中转错峰上下行体检完成（参考节点「{}」）：{}",
+                ref_node.name,
+                summary_parts.join("、")
+            ),
+        );
+    }
+    if any_updated {
+        let _ = commands::maybe_auto_failover_degraded_preaccel_relay(
+            app,
+            st,
+            "后台错峰中转体检",
+        )
+        .await;
+    }
+
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_node(id: &str, name: &str) -> ProxyNode {
+        ProxyNode {
+            id: id.to_string(),
+            name: name.to_string(),
+            protocol: "vless".to_string(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn mk_clean_fresh_snap(
+        node_id: &str,
+        now: DateTime<Utc>,
+        l2_age_mins: Option<i64>,
+    ) -> ProbeSnapshot {
+        let l1_ts = (now - chrono::Duration::minutes(5)).to_rfc3339();
+        let mut snap = ProbeSnapshot {
+            node_id: node_id.to_string(),
+            ok: true,
+            google_clean: Some(true),
+            ip_risk_level: Some("clean".to_string()),
+            recent_google_dirty_count: 0,
+            tested_at: l1_ts.clone(),
+            ..Default::default()
+        };
+        snap.per_probe_tested_at
+            .insert("builtin_google_cn".to_string(), l1_ts.clone());
+        snap.per_probe_tested_at
+            .insert("builtin_unlock_gemini".to_string(), l1_ts);
+        snap.unlocked_sites.insert("gemini".to_string(), true);
+        if let Some(mins) = l2_age_mins {
+            let l2_ts = (now - chrono::Duration::minutes(mins)).to_rfc3339();
+            snap.per_probe_tested_at
+                .insert("builtin_upload".to_string(), l2_ts.clone());
+            snap.per_probe_tested_at
+                .insert("builtin_download".to_string(), l2_ts);
+            snap.per_probe_ok.insert("builtin_upload".to_string(), true);
+            snap.per_probe_ok
+                .insert("builtin_download".to_string(), true);
+        }
+        snap
+    }
+
+    #[test]
+    fn select_l2_candidates_honors_group_required_services_and_skips_dirty_or_fresh() {
+        let now = Utc::now();
+        let now_inst = Instant::now();
+        let active = mk_node("n-active", "Active");
+        let missing = mk_node("n-missing", "MissingL2");
+        let unguarded_site_fail = mk_node("n-no-claude", "NoClaudeButOk");
+        let stale = mk_node("n-stale", "StaleL2");
+        let fresh = mk_node("n-fresh", "FreshL2");
+        let dirty = mk_node("n-dirty", "DirtyNode");
+        let repeat_dirty = mk_node("n-repeat", "RepeatDirty");
+
+        let nodes = vec![
+            active.clone(),
+            missing.clone(),
+            unguarded_site_fail.clone(),
+            stale.clone(),
+            fresh.clone(),
+            dirty.clone(),
+            repeat_dirty.clone(),
+        ];
+        let group = MultiGroup {
+            id: "g1".to_string(),
+            name: "TW".to_string(),
+            member_node_ids: nodes.iter().map(|n| n.id.clone()).collect(),
+            active_node_id: Some("n-active".to_string()),
+            ..Default::default()
+        };
+        let req = vec![AccountGuardService::GoogleClean, AccountGuardService::Gemini];
+
+        let mut snaps = HashMap::new();
+        snaps.insert(
+            "n-active".into(),
+            mk_clean_fresh_snap("n-active", now, Some(45)),
+        );
+        snaps.insert("n-missing".into(), mk_clean_fresh_snap("n-missing", now, None));
+        // Claude is false, but this group only guards GoogleClean + Gemini -> MUST remain eligible!
+        let mut s_no_claude = mk_clean_fresh_snap("n-no-claude", now, None);
+        s_no_claude.unlocked_sites.insert("claude".into(), false);
+        snaps.insert("n-no-claude".into(), s_no_claude);
+
+        snaps.insert("n-stale".into(), mk_clean_fresh_snap("n-stale", now, Some(90)));
+        snaps.insert("n-fresh".into(), mk_clean_fresh_snap("n-fresh", now, Some(10)));
+
+        let mut s_dirty = mk_clean_fresh_snap("n-dirty", now, None);
+        s_dirty.google_clean = Some(false);
+        snaps.insert("n-dirty".into(), s_dirty);
+
+        let mut s_rep = mk_clean_fresh_snap("n-repeat", now, None);
+        s_rep.recent_google_dirty_count = 3;
+        snaps.insert("n-repeat".into(), s_rep);
+
+        let picked = select_l2_maintenance_candidates(
+            &[(&group, &active, req)],
+            &nodes,
+            &snaps,
+            None,
+            now_inst,
+            now,
+            POOL_MAINT_STALE_SPEED_SECS,
+            6,
+        );
+        let ids: Vec<&str> = picked.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["n-active", "n-missing", "n-no-claude", "n-stale"]);
+    }
+
+    #[test]
+    fn combine_sustained_upload_catches_burst_decay_and_pass2_timeout() {
+        let p1 = ProbeResultRecord {
+            node_id: "n1".into(),
+            probe_id: "builtin_upload".into(),
+            tested_at: "2026-12-08T00:00:00Z".into(),
+            ok: true,
+            latency_ms: Some(600.0),
+            up_mbps: Some(25.1),
+            ..Default::default()
+        };
+
+        let p2_slow = ProbeResultRecord {
+            node_id: "n1".into(),
+            probe_id: "builtin_upload".into(),
+            tested_at: "2026-12-08T00:00:03Z".into(),
+            ok: true,
+            latency_ms: Some(3800.0),
+            up_mbps: Some(4.2),
+            ..Default::default()
+        };
+        let combined_slow = combine_sustained_upload_passes(p1.clone(), Some(p2_slow));
+        assert!(combined_slow.ok);
+        assert_eq!(combined_slow.up_mbps, Some(4.2));
+
+        let p2_fail = ProbeResultRecord {
+            node_id: "n1".into(),
+            probe_id: "builtin_upload".into(),
+            tested_at: "2026-12-08T00:00:10Z".into(),
+            ok: false,
+            detail: Some("upload timed out".into()),
+            ..Default::default()
+        };
+        let combined_fail = combine_sustained_upload_passes(p1, Some(p2_fail));
+        assert!(!combined_fail.ok);
+        assert_eq!(combined_fail.up_mbps, None);
+    }
+
+    #[test]
+    fn slow_active_smooth_switch_blocks_circuit_open_unconfirmed_udp_and_uses_fresh_standby() {
+        let now = Utc::now();
+        let now_inst = Instant::now();
+        let active = mk_node("n-active", "Shark-TW03");
+        let fast_fresh_db = mk_node("n-fast-db", "Yesha-TW06");
+        let fast_udp = ProxyNode {
+            protocol: "hysteria2".into(),
+            ..mk_node("n-fast-udp", "PureUDP")
+        };
+        let fast_bad_dl = mk_node("n-fast-nodl", "NoDownload");
+
+        let nodes = vec![
+            active.clone(),
+            fast_fresh_db.clone(),
+            fast_udp.clone(),
+            fast_bad_dl.clone(),
+        ];
+        let mut group = MultiGroup {
+            id: "g1".into(),
+            name: "台湾多选组".into(),
+            mode: MultiGroupMode::StickyBest,
+            state: MultiGroupState::Healthy,
+            member_node_ids: nodes.iter().map(|n| n.id.clone()).collect(),
+            active_node_id: Some("n-active".into()),
+            ..Default::default()
+        };
+        let req = vec![AccountGuardService::GoogleClean, AccountGuardService::Gemini];
+
+        let mut snaps = HashMap::new();
+        snaps.insert("n-active".into(), mk_clean_fresh_snap("n-active", now, Some(1)));
+        // `n-fast-db` was probed 10 minutes ago (not in `fresh_samples`) with 48 Mbps upload -> eligible!
+        let mut s_db = mk_clean_fresh_snap("n-fast-db", now, Some(10));
+        s_db.up_mbps = Some(48.0);
+        s_db.down_mbps = Some(60.0);
+        snaps.insert("n-fast-db".into(), s_db);
+        snaps.insert("n-fast-udp".into(), mk_clean_fresh_snap("n-fast-udp", now, Some(1)));
+        snaps.insert("n-fast-nodl".into(), mk_clean_fresh_snap("n-fast-nodl", now, Some(1)));
+
+        let mut samples = HashMap::new();
+        // Unconfirmed single hiccup -> must NOT switch.
+        samples.insert(
+            "n-active".into(),
+            SustainedUploadSample {
+                ok: false,
+                up_mbps: None,
+                down_ok: true,
+                latency_ms: Some(180.0),
+                confirmed_slow: false,
+            },
+        );
+        samples.insert(
+            "n-fast-udp".into(),
+            SustainedUploadSample {
+                ok: true,
+                up_mbps: Some(90.0),
+                down_ok: true,
+                latency_ms: Some(80.0),
+                confirmed_slow: false,
+            },
+        );
+        samples.insert(
+            "n-fast-nodl".into(),
+            SustainedUploadSample {
+                ok: true,
+                up_mbps: Some(85.0),
+                down_ok: false,
+                latency_ms: Some(80.0),
+                confirmed_slow: false,
+            },
+        );
+
+        assert!(
+            decide_slow_active_smooth_switch(
+                &group,
+                &active,
+                &nodes,
+                &snaps,
+                &samples,
+                None,
+                &req,
+                30,
+                &HashSet::new(),
+                now_inst,
+                now,
+            )
+            .is_none(),
+            "unconfirmed single hiccup must never trigger switch"
+        );
+
+        // Once confirmed slow -> skips pure-UDP & download-failed nodes and picks fresh DB standby `n-fast-db`!
+        samples.get_mut("n-active").unwrap().confirmed_slow = true;
+        let dec = decide_slow_active_smooth_switch(
+            &group,
+            &active,
+            &nodes,
+            &snaps,
+            &samples,
+            None,
+            &req,
+            30,
+            &HashSet::new(),
+            now_inst,
+            now,
+        )
+        .expect("confirmed slow active should switch to fresh Tier-0 standby");
+        assert_eq!(dec.to_node_id, "n-fast-db");
+
+        // CircuitOpen group must NEVER be revived by slow-speed smooth switch.
+        group.state = MultiGroupState::CircuitOpen;
+        assert!(
+            decide_slow_active_smooth_switch(
+                &group,
+                &active,
+                &nodes,
+                &snaps,
+                &samples,
+                None,
+                &req,
+                30,
+                &HashSet::new(),
+                now_inst,
+                now,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn background_relay_batch_marks_one_way_dead_with_zero_sentinel_and_guards_ref_outage() {
+        // Case 1: One-way dead (upload timed out = None, download ok = 12.0 Mbps) MUST write 0.0 sentinel!
+        let one_way = vec![RelayMaintObservation {
+            relay_id: "r-oneway".into(),
+            relay_name: "OneWay".into(),
+            direct_rtt_ms: Some(20.0),
+            chain_ok: true,
+            chain_up_mbps: None,
+            chain_down_mbps: Some(12.0),
+        }];
+        let act = classify_background_relay_batch(&one_way);
+        assert_eq!(
+            act[0],
+            RelayMaintAction::UpdateE2eMetrics {
+                relay_id: "r-oneway".into(),
+                direct_rtt_ms: Some(20.0),
+                up_mbps: Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+                down_mbps: Some(12.0),
+            }
+        );
+
+        // Case 2: Reference outage (both fail e2e while domestic RTT healthy) -> UpdateDirectRttOnly.
+        let ref_down = vec![
+            RelayMaintObservation {
+                relay_id: "r1".into(),
+                relay_name: "HZ".into(),
+                direct_rtt_ms: Some(20.0),
+                chain_ok: false,
+                chain_up_mbps: None,
+                chain_down_mbps: None,
+            },
+            RelayMaintObservation {
+                relay_id: "r2".into(),
+                relay_name: "SH".into(),
+                direct_rtt_ms: Some(24.0),
+                chain_ok: false,
+                chain_up_mbps: None,
+                chain_down_mbps: None,
+            },
+        ];
+        let safe = classify_background_relay_batch(&ref_down);
+        assert!(matches!(safe[0], RelayMaintAction::UpdateDirectRttOnly { .. }));
+        assert!(matches!(safe[1], RelayMaintAction::UpdateDirectRttOnly { .. }));
+    }
+
+    #[test]
+    fn rotating_relay_batch_covers_pools_larger_than_cap() {
+        let relays: Vec<PreAccelRelay> = (1..=8)
+            .map(|i| PreAccelRelay {
+                id: format!("r{i}"),
+                name: format!("R{i}"),
+                enabled: true,
+                priority: i,
+                ..Default::default()
+            })
+            .collect();
+        let mut cursor = 0usize;
+        let b1: Vec<String> = select_rotating_relay_batch(&relays, &mut cursor, 6)
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        let b2: Vec<String> = select_rotating_relay_batch(&relays, &mut cursor, 6)
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(b1, vec!["r1", "r2", "r3", "r4", "r5", "r6"]);
+        assert_eq!(b2, vec!["r7", "r8", "r1", "r2", "r3", "r4"]);
+    }
+}

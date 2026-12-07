@@ -13,7 +13,8 @@ use super::policy::{
     compute_guard_loop_next_sleep, evaluate_fresh_snapshot_risk,
     evaluate_pre_switch_fresh_snapshot, google_home_passes_for_snapshot, is_l1_snapshot_stale,
     pick_stale_dirty_recheck_candidates, resolve_pre_switch_fallback_outcome,
-    select_target_indices_for_guard_cycle, stale_dirty_recheck_cooldown_secs,
+    select_pool_sweep_candidates, select_target_indices_for_guard_cycle,
+    stale_dirty_recheck_cooldown_secs,
 };
 
 fn snap_with_l1_times(times: &[(&str, &str)], top_tested_at: &str) -> ProbeSnapshot {
@@ -651,5 +652,149 @@ fn pre_switch_fallback_fails_closed_for_dirty_or_24h_flagged_candidates() {
     assert!(matches!(
         evaluate_pre_switch_fresh_snapshot(Some(&fresh_chronic), &services, 30, now_utc),
         Some(PreSwitchVerifyOutcome::Clean)
+    ));
+}
+
+#[test]
+fn pool_sweep_covers_all_active_standbys_and_tracks_dirty_history_without_whitewashing_repeaters() {
+    let now = DateTime::parse_from_rfc3339("2026-12-08T00:30:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mk_node = |id: &str| ProxyNode {
+        id: id.to_string(),
+        name: id.to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+
+    let nodes = vec![
+        mk_node("n-active"),
+        mk_node("n-never"),
+        mk_node("n-hist-12m"),
+        mk_node("n-stale-40m"),
+        mk_node("n-refresh-20m"),
+        mk_node("n-fresh-5m"),
+        mk_node("n-dirty-ready"),
+        mk_node("n-dirty-repeat3"),
+    ];
+    let group = MultiGroup {
+        id: "g-tw".to_string(),
+        name: "台湾多选组".to_string(),
+        member_node_ids: nodes.iter().map(|n| n.id.clone()).collect(),
+        active_node_id: Some("n-active".to_string()),
+        ..Default::default()
+    };
+    let req = vec![AccountGuardService::GoogleClean, AccountGuardService::Gemini];
+    let ranked: Vec<String> = vec![
+        "n-fresh-5m".into(),
+        "n-refresh-20m".into(),
+        "n-stale-40m".into(),
+        "n-hist-12m".into(),
+        "n-never".into(),
+    ];
+
+    let mut snaps = HashMap::new();
+    let ts_ago = |mins: i64| (now - chrono::Duration::minutes(mins)).to_rfc3339();
+    let mk_l1 = |id: &str, mins: i64, dirty_cnt: u32, clean: bool| {
+        let ts = ts_ago(mins);
+        let mut s = snap_with_l1_times(
+            &[("builtin_google_cn", &ts), ("builtin_unlock_gemini", &ts)],
+            &ts,
+        );
+        s.node_id = id.to_string();
+        s.google_clean = Some(clean);
+        s.recent_google_dirty_count = dirty_cnt;
+        if dirty_cnt > 0 {
+            s.last_google_dirty_at = Some(ts);
+        }
+        s
+    };
+
+    snaps.insert("n-hist-12m".into(), mk_l1("n-hist-12m", 12, 1, true));
+    snaps.insert("n-stale-40m".into(), mk_l1("n-stale-40m", 40, 0, true));
+    snaps.insert("n-refresh-20m".into(), mk_l1("n-refresh-20m", 20, 0, true));
+    snaps.insert("n-fresh-5m".into(), mk_l1("n-fresh-5m", 5, 0, true));
+    // Currently dirty with 0 Google dirty incidents (AI-only dirty) and 45m old -> eligible.
+    let mut s_dirty_ready = mk_l1("n-dirty-ready", 45, 0, true);
+    s_dirty_ready.unlocked_sites.insert("gemini".into(), false);
+    snaps.insert("n-dirty-ready".into(), s_dirty_ready);
+    // Repeat offender (>= 3 hits in 24h) -> must stay banned from automatic background sweep.
+    snaps.insert("n-dirty-repeat3".into(), mk_l1("n-dirty-repeat3", 180, 3, true));
+
+    // FullPeriodic with legacy `prewarm_backup_count = 1` sweeps ALL eligible standbys in priority order:
+    // never probed -> 24h dirty-history >=10m -> stale >=30m -> cooldown-ready dirty -> refresh >=15m;
+    // skips active, <15m fresh, and >=3 repeat offender.
+    let full = select_pool_sweep_candidates(
+        &group,
+        &nodes,
+        &snaps,
+        &req,
+        "n-active",
+        &ranked,
+        GuardCycleMode::FullPeriodic,
+        1,
+        30,
+        now,
+    );
+    let full_ids: Vec<&str> = full.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(
+        full_ids,
+        vec![
+            "n-never",
+            "n-hist-12m",
+            "n-stale-40m",
+            "n-dirty-ready",
+            "n-refresh-20m",
+        ]
+    );
+
+    // Opt-out (`prewarm_backup_count == 0`) still preserves legacy behavior (only 1 dirty recheck).
+    let opt_out = select_pool_sweep_candidates(
+        &group,
+        &nodes,
+        &snaps,
+        &req,
+        "n-active",
+        &ranked,
+        GuardCycleMode::FullPeriodic,
+        0,
+        30,
+        now,
+    );
+    let opt_out_ids: Vec<&str> = opt_out.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(opt_out_ids, vec!["n-dirty-ready"]);
+
+    // TargetedRetryOrStale must ALSO block chronic >=3 repeat offenders and currently-dirty nodes
+    // from being pulled into quick prewarm even when ranked first and stale.
+    let ranked_with_bad = vec![
+        "n-dirty-repeat3".to_string(),
+        "n-dirty-ready".to_string(),
+        "n-stale-40m".to_string(),
+    ];
+    let targeted = select_pool_sweep_candidates(
+        &group,
+        &nodes,
+        &snaps,
+        &req,
+        "n-active",
+        &ranked_with_bad,
+        GuardCycleMode::TargetedRetryOrStale,
+        1,
+        30,
+        now,
+    );
+    let targeted_ids: Vec<&str> = targeted.iter().map(|n| n.id.as_str()).collect();
+    assert!(
+        !targeted_ids.contains(&"n-dirty-repeat3"),
+        "TargetedRetryOrStale must never pull >=3 repeat offender into quick prewarm"
+    );
+    assert!(targeted_ids.contains(&"n-stale-40m"));
+
+    // Even when a chronic >=3 repeat offender's snapshot is STALE, evaluate_pre_switch_fresh_snapshot
+    // must immediately reject it (RiskDetected) rather than returning None and allowing live recheck.
+    let stale_chronic = snaps.get("n-dirty-repeat3").unwrap();
+    assert!(matches!(
+        evaluate_pre_switch_fresh_snapshot(Some(stale_chronic), &req, 30, now),
+        Some(PreSwitchVerifyOutcome::RiskDetected { .. })
     ));
 }

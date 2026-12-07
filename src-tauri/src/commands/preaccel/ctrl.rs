@@ -2269,7 +2269,7 @@ fn format_relay_health_brief(relay: &PreAccelRelay) -> String {
 /// When `cfg.preaccel.enabled && cfg.preaccel.auto_failover`, automatically switches
 /// `active_relay_id` to the best healthy backup, hot-reloads the running core & standalone
 /// tunnel, records a clear `[国内提速]` event, and refreshes UI / tray state.
-pub(in crate::commands) async fn maybe_auto_failover_degraded_preaccel_relay(
+pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
     app: &AppHandle,
     state: &AppState,
     trigger_source: &str,

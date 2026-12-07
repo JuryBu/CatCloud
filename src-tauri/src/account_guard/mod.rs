@@ -32,11 +32,13 @@ use policy::{
 use probe_exec::{emit_guard_status, is_high_throughput_busy};
 
 pub use probe_exec::verify_candidate_clean_before_switch;
+pub(crate) use probe_exec::load_preaccel_probe_plan;
 #[allow(unused_imports)]
 pub(crate) use policy::{
-    aggregate_overall_guard_state, evaluate_fresh_snapshot_risk, google_home_passes_for_snapshot,
-    is_l1_snapshot_stale, latest_required_l1_tested_at, oldest_required_l1_tested_at,
-    pick_stale_dirty_recheck_candidates, stale_dirty_recheck_cooldown_secs,
+    aggregate_overall_guard_state, evaluate_fresh_snapshot_risk, evaluate_pre_switch_fresh_snapshot,
+    google_home_passes_for_snapshot, is_l1_snapshot_stale, latest_required_l1_tested_at,
+    oldest_required_l1_tested_at, pick_stale_dirty_recheck_candidates, select_pool_sweep_candidates,
+    stale_dirty_recheck_cooldown_secs,
 };
 
 pub(super) const ACCOUNT_GUARD_STARTUP_SILENT_SECS: u64 = 12;
@@ -47,6 +49,12 @@ pub(super) const ACCOUNT_GUARD_MAX_FAILOVER_CANDIDATES: usize = 4;
 pub(super) const ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL: usize = 16;
 pub(super) const ACCOUNT_GUARD_FAILOVER_TOTAL_BUDGET_SECS: u64 = 35;
 pub(super) const ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS: i64 = 30 * 60;
+pub(super) const ACCOUNT_GUARD_FULL_POOL_SWEEP_MAX: usize = 12;
+pub(super) const ACCOUNT_GUARD_MANUAL_POOL_SWEEP_MAX: usize = 4;
+pub(super) const ACCOUNT_GUARD_PROBE_CONCURRENCY: usize = 6;
+pub(super) const ACCOUNT_GUARD_FULL_POOL_REFRESH_AGE_SECS: i64 = 15 * 60;
+pub(super) const ACCOUNT_GUARD_HISTORY_DIRTY_SWEEP_AGE_SECS: i64 = 10 * 60;
+pub(super) const ACCOUNT_GUARD_BG_DIRTY_RECHECK_LIMIT: usize = 2;
 pub(super) const ACCOUNT_GUARD_MAX_RECENT_EVENTS: usize = 20;
 pub(super) const ACCOUNT_GUARD_HIGH_THROUGHPUT_THRESHOLD_BPS: u64 = 256 * 1024;
 pub(super) const ACCOUNT_GUARD_HIGH_THROUGHPUT_WINDOW_MS: i64 = 10_000;
@@ -123,8 +131,12 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                 if res.is_ok() {
                     last_periodic_run_at = Some(Instant::now());
                 }
-                let (post_targets, _, _, _) =
-                    collect_active_guard_targets(&st, &st.snapshot_config(), Utc::now());
+                let (post_targets, _, _, _) = collect_active_guard_targets(
+                    &st,
+                    &st.snapshot_config(),
+                    Utc::now(),
+                    GuardCycleMode::TargetedRetryOrStale,
+                );
                 last_active_sig = active_signature_for_targets(&post_targets);
                 let post_active_ids: HashSet<&str> = post_targets
                     .iter()
@@ -171,8 +183,12 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
 
             let now_utc = Utc::now();
             let now_inst = Instant::now();
-            let (mut targets, nodes_for_reconcile, snaps, _defs) =
-                collect_active_guard_targets(&st, &cfg, now_utc);
+            let (mut targets, nodes_for_reconcile, snaps, _defs) = collect_active_guard_targets(
+                &st,
+                &cfg,
+                now_utc,
+                GuardCycleMode::TargetedRetryOrStale,
+            );
             let _ = reconcile_live_group_active_nodes(&app_h, &st, &mut targets, &nodes_for_reconcile).await;
             let cur_sig = active_signature_for_targets(&targets);
             let sig_changed = !cur_sig.is_empty() && cur_sig != last_active_sig;
@@ -314,8 +330,12 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                 // Sync `last_active_sig` to the post-cycle active nodes so an automatic
                 // risk-failover switch (A -> B) NEVER re-triggers a 12s switch debounce that
                 // would re-probe B and overwrite the `"switched"` banner on Home.
-                let (post_targets, _, _, _) =
-                    collect_active_guard_targets(&st, &st.snapshot_config(), Utc::now());
+                let (post_targets, _, _, _) = collect_active_guard_targets(
+                    &st,
+                    &st.snapshot_config(),
+                    Utc::now(),
+                    GuardCycleMode::TargetedRetryOrStale,
+                );
                 last_active_sig = active_signature_for_targets(&post_targets);
                 let post_active_ids: HashSet<&str> = post_targets
                     .iter()

@@ -6,6 +6,7 @@ use catcloud_core::models::{
     node_instability_tier,
 };
 use catcloud_core::preaccel::resolve_effective_affinity_relays;
+use catcloud_core::probe::account_guard::AccountGuardService;
 use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
 use catcloud_core::strategy::health_pool::{
     NodeHealthPool, RuntimeDualHealth, WatchdogCandidateTrace, WatchdogCooldownNodeEntry,
@@ -13,7 +14,9 @@ use catcloud_core::strategy::health_pool::{
 };
 #[cfg(test)]
 use catcloud_core::strategy::health_pool::{WatchdogStateSnapshot, write_watchdog_state_snapshot};
+use chrono::{DateTime, Utc};
 
+use crate::account_guard::{PreSwitchVerifyOutcome, evaluate_pre_switch_fresh_snapshot};
 use crate::commands::{self, AppState};
 
 use super::storm::SessionStormAlert;
@@ -404,6 +407,120 @@ pub(super) fn resolve_effective_watchdog_switch_close_policy(
 /// 7. On `TotalOutage` or `RepeatedSessionStorm`, diversify away from the failing node's
 ///    subscription and entry host first (`0: different sub & host < 1: same sub, different host <
 ///    2: same sub & same host`) to avoid colliding with a provider-wide outage cluster.
+/// Minimum sustained upload throughput (Mbps) required for a backup candidate to be treated as
+/// a verified fast standby during failover prioritization and first-strike storm escalation.
+pub(super) const WATCHDOG_FAST_STANDBY_MIN_UP_MBPS: f64 = 5.0;
+/// Maximum age (seconds) of a verified `builtin_upload` snapshot to qualify a standby for
+/// immediate first-strike storm failover without waiting through the 15-minute observation window.
+const WATCHDOG_FAST_STANDBY_L2_FRESH_SECS: i64 = 2 * 60 * 60;
+
+/// Classify a candidate's recent sustained upload verification (`builtin_upload`) so failover
+/// strictly prefers proven high-upload standbys (`0`), over untested nodes (`1`), over nodes
+/// whose recent sustained upload explicitly failed or stalled below 5 Mbps (`2`).
+pub(super) fn sustained_upload_tier(snap: Option<&ProbeSnapshot>) -> u8 {
+    let Some(s) = snap else {
+        return 1;
+    };
+    match s.per_probe_ok.get("builtin_upload").copied() {
+        Some(true) => {
+            if s.up_mbps
+                .is_some_and(|v| v.is_finite() && v >= WATCHDOG_FAST_STANDBY_MIN_UP_MBPS)
+            {
+                0
+            } else {
+                2
+            }
+        }
+        Some(false) => 2,
+        None => 1,
+    }
+}
+
+/// Returns true when `group` already holds at least one enabled, non-cooled backup candidate
+/// passing hard gates with fresh clean L1 verdict (0 dirty hits in 24h), non-UDP-only transport,
+/// 0 instability events in 24h, and a fresh (`<= 2h`) verified `builtin_upload >= 5.0 Mbps`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn has_verified_fast_clean_standby(
+    group: &MultiGroup,
+    active_node_id: &str,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    protected_services: &[String],
+    stale_snapshot_min: u32,
+    recently_switched_out: &HashSet<String>,
+    health_pool: &NodeHealthPool,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    let required_services =
+        AccountGuardService::collect_from_tokens_and_gates(protected_services, &group.hard_gates);
+    let ranked_bucketed = commands::pick_group_candidates_with_buckets_and_runtime(
+        group,
+        nodes,
+        snaps,
+        Some(active_node_id),
+        recently_switched_out,
+        Some(health_pool),
+        now_inst,
+        nodes.len(),
+    );
+    let node_by_id: HashMap<&str, &ProxyNode> =
+        nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    for (cid, rank_bucket) in ranked_bucketed {
+        if rank_bucket != 0 {
+            continue;
+        }
+        if recently_switched_out.contains(&cid)
+            || health_pool
+                .get(&cid)
+                .is_some_and(|h| h.is_in_cooldown(now_inst))
+        {
+            continue;
+        }
+        let Some(cand) = node_by_id.get(cid.as_str()).copied() else {
+            continue;
+        };
+        if !cand.enabled || cand.is_udp_only_transport() {
+            continue;
+        }
+        let Some(snap) = snaps.get(&cid) else {
+            continue;
+        };
+        if !snap.ok
+            || commands::google_purity_tier(Some(snap)) != 0
+            || node_instability_tier(Some(snap)) != 0
+            || sustained_upload_tier(Some(snap)) != 0
+        {
+            continue;
+        }
+        let l2_fresh = snap
+            .per_probe_tested_at
+            .get("builtin_upload")
+            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| {
+                now_utc
+                    .signed_duration_since(dt.with_timezone(&Utc))
+                    .num_seconds()
+            })
+            .is_some_and(|age| age <= WATCHDOG_FAST_STANDBY_L2_FRESH_SECS);
+        if !l2_fresh {
+            continue;
+        }
+        if !required_services.is_empty()
+            && evaluate_pre_switch_fresh_snapshot(
+                Some(snap),
+                &required_services,
+                stale_snapshot_min,
+                now_utc,
+            ) != Some(PreSwitchVerifyOutcome::Clean)
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prioritize_watchdog_failover_candidates_with_relays(
     ranked_bucketed_ids: Vec<(String, u8)>,
@@ -435,6 +552,7 @@ pub(super) fn prioritize_watchdog_failover_candidates_with_relays(
         let purity_tier = commands::google_purity_tier(snap);
         let udp_only = cand.is_some_and(ProxyNode::is_udp_only_transport);
         let instability_tier = node_instability_tier(snap);
+        let upload_tier = sustained_upload_tier(snap);
         let has_effective_affinity = preaccel_active
             && cand.is_some_and(|n| {
                 n.preaccel_override != Some(false)
@@ -466,6 +584,7 @@ pub(super) fn prioritize_watchdog_failover_candidates_with_relays(
             purity_tier,
             udp_only,
             instability_tier,
+            upload_tier,
             *rank_bucket,
             forced_bare_direct,
             provider_penalty,

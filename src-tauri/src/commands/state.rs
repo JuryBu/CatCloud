@@ -222,6 +222,10 @@ pub struct AppState {
     pub account_guard_manual_pending: Arc<AtomicBool>,
     pub account_guard_wake_notify: Arc<tokio::sync::Notify>,
     pub account_guard_cancel_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    /// Separate cancellation slot for low-priority background `pool_maintenance` L2 probes so
+    /// higher-priority `account_guard`, `watchdog` pre-switch verification, and manual probes can
+    /// preempt it immediately without colliding with `account_guard_cancel_tx`.
+    pub pool_maintenance_cancel_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     pub account_guard_round_tx: tokio::sync::watch::Sender<u64>,
     pub account_guard_manual_waiters:
         Mutex<Vec<tokio::sync::oneshot::Sender<Result<AccountGuardStatusDto, String>>>>,
@@ -513,6 +517,7 @@ impl AppState {
             account_guard_manual_pending: Arc::new(AtomicBool::new(false)),
             account_guard_wake_notify: Arc::new(tokio::sync::Notify::new()),
             account_guard_cancel_tx: Mutex::new(None),
+            pool_maintenance_cancel_tx: Mutex::new(None),
             account_guard_round_tx,
             account_guard_manual_waiters: Mutex::new(Vec::new()),
             account_guard_status: RwLock::new(initial_guard_status),
@@ -537,9 +542,21 @@ impl AppState {
         *guard = cidrs;
     }
 
-    /// Abort any in-flight runtime account-guard isolated probe core immediately so manual batch
-    /// probes, core stops, or mode switches never contend for or double-spawn `IsolatedProbeCore`.
+    /// Abort any in-flight low-priority background `pool_maintenance` L2 probe immediately so
+    /// high-priority account-guard, watchdog pre-switch verification, or manual probes never wait.
+    pub fn cancel_in_flight_pool_maintenance(&self) {
+        if let Ok(guard) = self.pool_maintenance_cancel_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(true);
+            }
+        }
+    }
+
+    /// Abort any in-flight runtime account-guard (and low-priority pool maintenance) isolated probe
+    /// core immediately so manual batch probes, core stops, or mode switches never contend for or
+    /// double-spawn `IsolatedProbeCore`.
     pub fn cancel_in_flight_account_guard(&self) {
+        self.cancel_in_flight_pool_maintenance();
         if let Ok(guard) = self.account_guard_cancel_tx.lock() {
             if let Some(tx) = guard.as_ref() {
                 let _ = tx.send(true);

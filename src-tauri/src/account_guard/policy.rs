@@ -10,7 +10,10 @@ use crate::commands::{
 };
 
 use super::{
-    ACCOUNT_GUARD_ALL_DIRTY_BACKOFF_SECS, ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS,
+    ACCOUNT_GUARD_ALL_DIRTY_BACKOFF_SECS, ACCOUNT_GUARD_BG_DIRTY_RECHECK_LIMIT,
+    ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS, ACCOUNT_GUARD_FULL_POOL_REFRESH_AGE_SECS,
+    ACCOUNT_GUARD_FULL_POOL_SWEEP_MAX, ACCOUNT_GUARD_HISTORY_DIRTY_SWEEP_AGE_SECS,
+    ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS, ACCOUNT_GUARD_MANUAL_POOL_SWEEP_MAX,
     ACCOUNT_GUARD_MAX_RECENT_EVENTS, PreSwitchVerifyOutcome,
 };
 
@@ -194,6 +197,221 @@ pub(crate) fn pick_stale_dirty_recheck_candidates(
             .then_with(|| a.3.cmp(&b.3))
     });
     eligible.into_iter().take(limit).map(|(_, _, _, _, n)| n).collect()
+}
+
+/// Select standby candidates inside an active multi-group for lightweight background L0/L1
+/// inspection (no throughput tests) inside the same short-lived isolated probe core as the active
+/// node:
+/// - When `prewarm_backup_count == 0`, respects opt-out and only piggybacks at most 1 cooldown-ready
+///   stale dirty member.
+/// - In `TargetedRetryOrStale` mode, quickly prewarms the top `prewarm_backup_count.max(2)` stale
+///   ranked backups + 1 cooldown-ready dirty member so recovery cycles remain fast.
+/// - In `FullPeriodic` / `Manual` mode, performs a bounded full-pool sweep (up to
+///   `ACCOUNT_GUARD_FULL_POOL_SWEEP_MAX` = 12 candidates per group):
+///   1. Unprobed or stale non-dirty members AND members with 24h Google-dirty history whose last
+///      L1 verification is `>= 10m` old (so historical dirty nodes are continuously re-verified
+///      with strict 3-pass checks BEFORE failover ever happens);
+///   2. Up to `ACCOUNT_GUARD_BG_DIRTY_RECHECK_LIMIT` (2) currently-dirty members past their tiered
+///      anti-whitewash cooldown (2h / 6h; 3+ repeat offenders remain banned for 24h);
+///   3. Remaining non-dirty group members whose oldest required L1 record is `>= 15m` old (oldest
+///      first), keeping the entire active candidate pool warm for 0 ms failover fast paths.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_pool_sweep_candidates(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+    active_node_id: &str,
+    ranked_candidate_ids: &[String],
+    mode: GuardCycleMode,
+    prewarm_backup_count: u8,
+    stale_snapshot_min: u32,
+    now_utc: DateTime<Utc>,
+) -> Vec<ProxyNode> {
+    let mut selected: Vec<ProxyNode> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(active_node_id.to_string());
+
+    let min_dirty_age_secs = i64::from(stale_snapshot_min)
+        .saturating_mul(60)
+        .max(ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS);
+
+    if prewarm_backup_count == 0 {
+        for recheck_node in pick_stale_dirty_recheck_candidates(
+            group,
+            nodes,
+            snaps,
+            required_services,
+            &seen,
+            min_dirty_age_secs,
+            now_utc,
+            1,
+            false,
+        ) {
+            if seen.insert(recheck_node.id.clone()) {
+                selected.push(recheck_node);
+            }
+        }
+        return selected;
+    }
+
+    if mode == GuardCycleMode::TargetedRetryOrStale {
+        let quick_limit = usize::from(prewarm_backup_count).max(2).min(4);
+        let require_google = required_services.contains(&AccountGuardService::GoogleClean);
+        for cid in ranked_candidate_ids {
+            if selected.len() >= quick_limit {
+                break;
+            }
+            if seen.contains(cid) {
+                continue;
+            }
+            let csnap = snaps.get(cid);
+            // Enforce the exact same anti-whitewash guards as FullPeriodic: never pull
+            // currently-flagged dirty nodes or >=3 chronic repeat offenders into quick prewarm.
+            if csnap.is_some_and(|s| evaluate_fresh_snapshot_risk(s, required_services).is_some()) {
+                continue;
+            }
+            if require_google && csnap.is_some_and(|s| s.recent_google_dirty_count >= 3) {
+                continue;
+            }
+            if !is_l1_snapshot_stale(csnap, required_services, stale_snapshot_min, now_utc) {
+                continue;
+            }
+            if let Some(cnode) = nodes.iter().find(|n| &n.id == cid && n.enabled) {
+                seen.insert(cnode.id.clone());
+                selected.push(cnode.clone());
+            }
+        }
+        for recheck_node in pick_stale_dirty_recheck_candidates(
+            group,
+            nodes,
+            snaps,
+            required_services,
+            &seen,
+            min_dirty_age_secs,
+            now_utc,
+            1,
+            false,
+        ) {
+            if seen.insert(recheck_node.id.clone()) {
+                selected.push(recheck_node);
+            }
+        }
+        return selected;
+    }
+
+    let max_sweep = if mode == GuardCycleMode::Manual {
+        ACCOUNT_GUARD_MANUAL_POOL_SWEEP_MAX
+    } else {
+        ACCOUNT_GUARD_FULL_POOL_SWEEP_MAX
+    };
+    let rank_pos: HashMap<&str, usize> = ranked_candidate_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+
+    // Collect every valid enabled standby member of this group (ranked first, plus any unranked).
+    let mut non_dirty_urgent: Vec<(u8, i64, usize, ProxyNode)> = Vec::new();
+    let mut non_dirty_refresh: Vec<(i64, usize, ProxyNode)> = Vec::new();
+    for node in nodes {
+        if !node.enabled || seen.contains(&node.id) {
+            continue;
+        }
+        if !commands::is_valid_group_member(group, &node.id, nodes) {
+            continue;
+        }
+        let snap = snaps.get(&node.id);
+        // Currently flagged dirty/restricted members are handled strictly by tiered cooldown below.
+        if snap.is_some_and(|s| evaluate_fresh_snapshot_risk(s, required_services).is_some()) {
+            continue;
+        }
+        // Chronic repeat offenders (>= 3 confirmed 24h Google dirty hits) are barred from automatic
+        // background whitewashing until their 24h window ages out.
+        if required_services.contains(&AccountGuardService::GoogleClean)
+            && snap.is_some_and(|s| s.recent_google_dirty_count >= 3)
+        {
+            continue;
+        }
+
+        let pos = rank_pos.get(node.id.as_str()).copied().unwrap_or(usize::MAX);
+        let oldest = oldest_required_l1_tested_at(snap, required_services);
+        let has_dirty_history = snap.is_some_and(|s| s.recent_google_dirty_count > 0);
+        let is_stale = is_l1_snapshot_stale(snap, required_services, stale_snapshot_min, now_utc);
+        let age_secs = oldest
+            .map(|ts| now_utc.signed_duration_since(ts).num_seconds())
+            .unwrap_or(i64::MAX);
+
+        if oldest.is_none() {
+            // Priority 0: never L1-probed member in this active candidate group.
+            non_dirty_urgent.push((0, i64::MIN, pos, node.clone()));
+        } else if has_dirty_history && age_secs >= ACCOUNT_GUARD_HISTORY_DIRTY_SWEEP_AGE_SECS {
+            // Priority 1: member with 1-2 recent Google-dirty incidents -> proactively verify with
+            // strict 3-pass check every >= 10 minutes so we know BEFORE any failover whether it is
+            // currently hijacked.
+            non_dirty_urgent.push((1, oldest.map(|t| t.timestamp()).unwrap_or(0), pos, node.clone()));
+        } else if is_stale {
+            // Priority 2: stale L1 snapshot past `stale_snapshot_min`.
+            non_dirty_urgent.push((2, oldest.map(|t| t.timestamp()).unwrap_or(0), pos, node.clone()));
+        } else if age_secs >= ACCOUNT_GUARD_FULL_POOL_REFRESH_AGE_SECS {
+            // Priority 3: rolling pool freshness refresh (>= 15m old, oldest first).
+            non_dirty_refresh.push((oldest.map(|t| t.timestamp()).unwrap_or(0), pos, node.clone()));
+        }
+    }
+
+    non_dirty_urgent.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.id.cmp(&b.3.id))
+    });
+    for (_, _, _, node) in non_dirty_urgent {
+        if selected.len() >= max_sweep {
+            break;
+        }
+        if seen.insert(node.id.clone()) {
+            selected.push(node);
+        }
+    }
+
+    // Tier 2: cooldown-eligible dirty members (up to 2 per group per sweep).
+    if selected.len() < max_sweep {
+        let dirty_slots = ACCOUNT_GUARD_BG_DIRTY_RECHECK_LIMIT.min(max_sweep - selected.len());
+        for recheck_node in pick_stale_dirty_recheck_candidates(
+            group,
+            nodes,
+            snaps,
+            required_services,
+            &seen,
+            min_dirty_age_secs,
+            now_utc,
+            dirty_slots,
+            false,
+        ) {
+            if seen.insert(recheck_node.id.clone()) {
+                selected.push(recheck_node);
+            }
+        }
+    }
+
+    // Tier 3: rolling freshness refresh for remaining active members >= 15m old.
+    if selected.len() < max_sweep {
+        non_dirty_refresh.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.id.cmp(&b.2.id))
+        });
+        for (_, _, node) in non_dirty_refresh {
+            if selected.len() >= max_sweep {
+                break;
+            }
+            if seen.insert(node.id.clone()) {
+                selected.push(node);
+            }
+        }
+    }
+
+    selected
 }
 
 /// Return `true` when `snap` lacks any required L1 check or its oldest required L1 record is
@@ -390,7 +608,7 @@ pub(super) fn build_target_status_from_verdict(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GuardCycleMode {
+pub(crate) enum GuardCycleMode {
     Manual,
     FullPeriodic,
     TargetedRetryOrStale,
@@ -651,12 +869,25 @@ pub(super) fn resolve_pre_switch_fallback_outcome(
 /// - When the candidate has 1–2 confirmed dirty hits in the last 24 hours, refuse the 0 ms fast
 ///   path (`None`) so the caller must perform live 3-pass verification (or fail closed if busy).
 /// - Only fresh snapshots with zero risk and zero 24h dirty hits return `Some(Clean)`.
-pub(super) fn evaluate_pre_switch_fresh_snapshot(
+pub(crate) fn evaluate_pre_switch_fresh_snapshot(
     effective_snap: Option<&ProbeSnapshot>,
     required_services: &[AccountGuardService],
     stale_snapshot_min: u32,
     now_utc: DateTime<Utc>,
 ) -> Option<PreSwitchVerifyOutcome> {
+    // Chronic 24h Google-dirty repeat offenders (>= 3 confirmed hits) are ALWAYS rejected up front
+    // regardless of whether their L1 snapshot is fresh or stale, aligning with the 24h anti-whitewash ban.
+    if required_services.contains(&AccountGuardService::GoogleClean)
+        && let Some(snap) = effective_snap
+        && snap.recent_google_dirty_count >= 3
+    {
+        return Some(PreSwitchVerifyOutcome::RiskDetected {
+            reasons: vec![format!(
+                "近 24h 已确认送中 {} 次（高频送中节点禁止切入）",
+                snap.recent_google_dirty_count
+            )],
+        });
+    }
     if is_l1_snapshot_stale(effective_snap, required_services, stale_snapshot_min, now_utc) {
         return None;
     }
@@ -664,18 +895,10 @@ pub(super) fn evaluate_pre_switch_fresh_snapshot(
         if let Some(reasons) = evaluate_fresh_snapshot_risk(snap, required_services) {
             return Some(PreSwitchVerifyOutcome::RiskDetected { reasons });
         }
-        if required_services.contains(&AccountGuardService::GoogleClean) {
-            if snap.recent_google_dirty_count >= 3 {
-                return Some(PreSwitchVerifyOutcome::RiskDetected {
-                    reasons: vec![format!(
-                        "近 24h 已确认送中 {} 次（高频送中节点禁止切入）",
-                        snap.recent_google_dirty_count
-                    )],
-                });
-            }
-            if snap.recent_google_dirty_count > 0 {
-                return None;
-            }
+        if required_services.contains(&AccountGuardService::GoogleClean)
+            && snap.recent_google_dirty_count > 0
+        {
+            return None;
         }
     }
     Some(PreSwitchVerifyOutcome::Clean)

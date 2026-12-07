@@ -3656,3 +3656,55 @@ fn v9_to_v10_migration_backup_affinities_and_instability_remap_on_merge() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn update_preaccel_probe_rtt_only_preserves_failed_sentinel_and_one_way_zero_marks_degraded() {
+    let dir = std::env::temp_dir().join(format!(
+        "catcloud-preaccel-rtt-only-sentinel-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let storage = Storage::open(&dir.join("catcloud.sqlite")).expect("open storage");
+    let relay = PreAccelRelay {
+        id: "r-udp-dead".to_string(),
+        name: "Dead UDP".to_string(),
+        protocol: "hysteria2".to_string(),
+        server: "198.51.100.88".to_string(),
+        port: 443,
+        enabled: true,
+        priority: 1,
+        ..Default::default()
+    };
+    storage.upsert_preaccel_relay(&relay).unwrap();
+    storage
+        .mark_preaccel_relay_probe_failed("r-udp-dead", None)
+        .unwrap();
+
+    // Updating direct RTT only during a reference-node outage MUST keep 0.0 Mbps failed sentinel.
+    assert!(storage.update_preaccel_probe_rtt_only("r-udp-dead", 21.5).unwrap());
+    let after_rtt = storage.get_preaccel_relay("r-udp-dead").unwrap().unwrap();
+    assert_eq!(after_rtt.last_probe_ms, Some(21.5));
+    assert_eq!(after_rtt.last_up_mbps, Some(0.0));
+    assert_eq!(after_rtt.last_down_mbps, Some(0.0));
+    assert!(crate::preaccel::generator::is_relay_throughput_degraded(&after_rtt));
+
+    // One-way dead e2e (upload = 0.0 sentinel, download = 14.2 Mbps) MUST keep `last_mbps = 0.0`
+    // and stay degraded instead of being masked by download speed.
+    storage
+        .replace_preaccel_e2e_speed_metrics(
+            "r-udp-dead",
+            Some(22.0),
+            Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+            Some(14.2),
+            Some(Some("TW-Ref")),
+        )
+        .unwrap();
+    let one_way = storage.get_preaccel_relay("r-udp-dead").unwrap().unwrap();
+    assert_eq!(one_way.last_up_mbps, Some(0.0));
+    assert_eq!(one_way.last_down_mbps, Some(14.2));
+    assert_eq!(one_way.last_mbps, Some(0.0));
+    assert!(crate::preaccel::generator::is_relay_throughput_degraded(&one_way));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
