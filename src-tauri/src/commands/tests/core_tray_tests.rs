@@ -2495,3 +2495,128 @@ fn hot_swap_compatible_service_outdated_preserves_tun_privilege_and_live_dto() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn stage40_tun_phantom_device_rotation_and_retry_guard() {
+    use crate::commands::core_lifecycle::{
+        next_fallback_tun_device_name, should_retry_tun_with_alternate_device_name,
+    };
+    use crate::commands::probes::filter_affinity_false_positives_after_primary_recheck;
+    use std::collections::{HashMap, HashSet};
+
+    // 1. Device rotation cycles cleanly through fallback slots and handles empty/custom prefixes.
+    assert_eq!(next_fallback_tun_device_name(""), "CatCloud2");
+    assert_eq!(next_fallback_tun_device_name("CatCloud"), "CatCloud2");
+    assert_eq!(next_fallback_tun_device_name("CatCloud2"), "CatCloud3");
+    assert_eq!(next_fallback_tun_device_name("CatCloud3"), "CatCloud4");
+    assert_eq!(next_fallback_tun_device_name("CatCloud4"), "CatCloud");
+    assert_eq!(next_fallback_tun_device_name("MyTun"), "MyTun2");
+    assert_eq!(next_fallback_tun_device_name("MyTun2"), "MyTun3");
+    let long32 = "A".repeat(32);
+    let rotated_long = next_fallback_tun_device_name(&long32);
+    assert!(
+        rotated_long.len() <= 32,
+        "rotated device name must respect 32-byte yaml_guard cap: `{rotated_long}`"
+    );
+    assert!(rotated_long.ends_with('2'));
+
+    // 2. Retry guard activates on silent timeout / phantom error (even if trailing core log
+    //    mentions unrelated keywords), never on explicit elevation or conflict errors.
+    assert!(should_retry_tun_with_alternate_device_name(true, false, None));
+    assert!(should_retry_tun_with_alternate_device_name(
+        true,
+        false,
+        Some("TUN activation timed out (last core log: [TUN] default interface changed by monitor, => WLAN)")
+    ));
+    assert!(should_retry_tun_with_alternate_device_name(
+        true,
+        false,
+        Some("TUN activation timed out (last core log: level=error msg=\"unrelated file exists\")")
+    ));
+    assert!(!should_retry_tun_with_alternate_device_name(true, true, None));
+    assert!(!should_retry_tun_with_alternate_device_name(false, false, None));
+    assert!(!should_retry_tun_with_alternate_device_name(
+        true,
+        false,
+        Some("Start TUN listening error: Access is denied.")
+    ));
+    assert!(!should_retry_tun_with_alternate_device_name(
+        true,
+        false,
+        Some("Start TUN listening error: The object already exists.")
+    ));
+    let timeout_user_msg = format_mihomo_error_for_user(
+        "TUN activation timed out (last core log: level=error msg=\"something timed out\")",
+    );
+    assert!(
+        !timeout_user_msg.contains("配置校验"),
+        "TUN activation timeout must never be mislabeled as config validation error: {timeout_user_msg}"
+    );
+
+    // 3. Affinity false-positive filter blocks transient jitter on normal overseas hosts while
+    //    preserving true blocked hosts and already direct-verified (`entry_is_cn == 2`) hosts.
+    let mut matched: HashMap<String, Vec<String>> = HashMap::from([
+        ("vc.fireduocc.com".to_string(), vec!["relay-hz".to_string()]),
+        ("gsl-blocked.example".to_string(), vec!["relay-cm".to_string()]),
+        ("direct-verified.example".to_string(), vec!["relay-hz".to_string()]),
+    ]);
+    let primary_passed: HashSet<String> = HashSet::from([
+        "vc.fireduocc.com".to_string(),
+        "direct-verified.example".to_string(),
+    ]);
+    let direct_verified: HashSet<String> =
+        HashSet::from(["direct-verified.example".to_string()]);
+    let cleared = filter_affinity_false_positives_after_primary_recheck(
+        &mut matched,
+        &primary_passed,
+        &direct_verified,
+    );
+    assert_eq!(cleared, vec!["vc.fireduocc.com".to_string()]);
+    assert!(!matched.contains_key("vc.fireduocc.com"));
+    assert_eq!(
+        matched.get("gsl-blocked.example"),
+        Some(&vec!["relay-cm".to_string()])
+    );
+    assert_eq!(
+        matched.get("direct-verified.example"),
+        Some(&vec!["relay-hz".to_string()])
+    );
+
+    // 4. `--force` narrow-affinity unlock selector targets ONLY non-direct overseas hosts
+    //    with active narrow affinity, never touching `entry_is_cn == 2` direct hosts.
+    use crate::commands::probes::select_narrow_affinity_hosts_for_force_unlock;
+    use catcloud_core::models::{HostRelayAffinity, PreAccelRelay};
+    let relays = vec![PreAccelRelay {
+        id: "relay-hz".to_string(),
+        enabled: true,
+        server: "198.51.100.10".to_string(),
+        port: 443,
+        ..Default::default()
+    }];
+    let existing = HashMap::from([
+        (
+            "vc.fireduocc.com".to_string(),
+            HostRelayAffinity {
+                host_key: "vc.fireduocc.com".to_string(),
+                relay_ids: vec!["relay-hz".to_string()],
+                tested_relay_hosts: vec!["198.51.100.10".to_string()],
+                updated_at: "2026-12-07T00:00:00Z".to_string(),
+            },
+        ),
+        (
+            "direct-verified.example".to_string(),
+            HostRelayAffinity {
+                host_key: "direct-verified.example".to_string(),
+                relay_ids: vec!["relay-hz".to_string()],
+                tested_relay_hosts: vec!["198.51.100.10".to_string()],
+                updated_at: "2026-12-07T00:00:00Z".to_string(),
+            },
+        ),
+    ]);
+    let unlock_targets = select_narrow_affinity_hosts_for_force_unlock(
+        &["direct-verified.example".to_string()],
+        &existing,
+        &relays,
+    );
+    assert_eq!(unlock_targets, vec!["vc.fireduocc.com".to_string()]);
+}

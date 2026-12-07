@@ -67,6 +67,8 @@ pub struct RelayAffinityReprobeReport {
     pub checked_hosts: usize,
     pub matched_hosts: Vec<String>,
     pub still_direct_hosts: Vec<String>,
+    #[serde(default)]
+    pub unlocked_hosts: Vec<String>,
     pub reloaded: bool,
     pub message: String,
 }
@@ -287,6 +289,27 @@ async fn probe_hosts_through_candidate_relays(
     }
 }
 
+/// Filter out hosts whose default primary relay passed a same-window reverse re-check right after
+/// an alternate relay succeeded, preventing transient jitter on normal overseas hosts
+/// (`entry_direct_verified == false`) from permanently locking the host onto a narrow backup relay.
+pub(in crate::commands) fn filter_affinity_false_positives_after_primary_recheck(
+    matched_by_host: &mut HashMap<String, Vec<String>>,
+    primary_recheck_passed_hosts: &HashSet<String>,
+    direct_verified_hosts: &HashSet<String>,
+) -> Vec<String> {
+    let mut cleared = Vec::new();
+    for host in primary_recheck_passed_hosts {
+        if direct_verified_hosts.contains(host) {
+            continue;
+        }
+        if matched_by_host.remove(host).is_some() {
+            cleared.push(host.clone());
+        }
+    }
+    cleared.sort();
+    cleared
+}
+
 fn normalize_probe_server_host(server: &str) -> String {
     server
         .trim()
@@ -385,6 +408,47 @@ pub(in crate::commands) fn select_direct_hosts_for_affinity_reprobe(
         }
     }
     out.sort();
+    out
+}
+
+/// Select non-direct (`!entry_is_cn == 2`) hosts currently bound to a narrow active relay
+/// affinity that should be re-checked during `force == true` reprobe and unlocked back to the
+/// global relay pool once the default primary / multi-cloud relays are reachable again.
+pub(in crate::commands) fn select_narrow_affinity_hosts_for_force_unlock(
+    direct_hosts: &[String],
+    existing_affinities: &HashMap<String, HostRelayAffinity>,
+    enabled_relays: &[PreAccelRelay],
+) -> Vec<String> {
+    let direct_set: HashSet<String> = direct_hosts
+        .iter()
+        .map(|h| normalize_affinity_host_key(h))
+        .filter(|h| !h.is_empty())
+        .collect();
+    let enabled_relay_ids: HashSet<&str> = enabled_relays
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.id.as_str())
+        .collect();
+    let mut out: Vec<String> = existing_affinities
+        .iter()
+        .filter_map(|(hk, aff)| {
+            let norm = normalize_affinity_host_key(hk);
+            if norm.is_empty() || direct_set.contains(&norm) {
+                return None;
+            }
+            let has_active_affinity = aff
+                .relay_ids
+                .iter()
+                .any(|rid| enabled_relay_ids.contains(rid.as_str()));
+            if has_active_affinity {
+                Some(norm)
+            } else {
+                None
+            }
+        })
+        .collect();
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -549,18 +613,52 @@ pub async fn reprobe_direct_hosts_relay_affinity(
         &enabled_relays,
         is_force,
     );
+    let narrow_unlock_hosts = if is_force {
+        select_narrow_affinity_hosts_for_force_unlock(
+            &direct_hosts,
+            &existing_affinities,
+            &enabled_relays,
+        )
+    } else {
+        Vec::new()
+    };
 
-    if target_hosts.is_empty() {
+    if target_hosts.is_empty() && narrow_unlock_hosts.is_empty() {
         return Ok(RelayAffinityReprobeReport {
             checked_hosts: 0,
             matched_hosts: Vec::new(),
             still_direct_hosts: Vec::new(),
+            unlocked_hosts: Vec::new(),
             reloaded: false,
-            message: "当前没有需要重新匹配国内中转的直连主机".to_string(),
+            message: "当前没有需要重新匹配或复核解锁国内中转的主机".to_string(),
         });
     }
 
     let empty_exclude: HashSet<String> = HashSet::new();
+    let all_healthy_physical_relays = select_alternate_physical_host_relays(
+        &enabled_relays,
+        &empty_exclude,
+        enabled_relays.len(),
+    );
+    let preaccel_host_selection = select_physical_host_relays(&enabled_relays);
+    let pool_lb_active = is_preaccel_pool_lb_effective(
+        cfg.preaccel.dispatch_strategy,
+        cfg.preaccel.active_relay_id.as_deref(),
+        &enabled_relays,
+        preaccel_host_selection.distinct_host_count,
+    );
+    let unlock_check_relays: Vec<PreAccelRelay> = if pool_lb_active {
+        all_healthy_physical_relays.clone()
+    } else {
+        enabled_relays
+            .iter()
+            .find(|r| !is_relay_degraded_in_pool(r, &enabled_relays))
+            .or_else(|| enabled_relays.first())
+            .cloned()
+            .into_iter()
+            .collect()
+    };
+
     let already_tested_map: Option<HashMap<String, HashSet<String>>> = if is_force {
         None
     } else {
@@ -579,16 +677,13 @@ pub async fn reprobe_direct_hosts_relay_affinity(
                 .collect(),
         )
     };
-    let candidate_relays: Vec<PreAccelRelay> = if let Some(ref tested_map) = already_tested_map {
+    let candidate_relays: Vec<PreAccelRelay> = if target_hosts.is_empty() {
+        Vec::new()
+    } else if let Some(ref tested_map) = already_tested_map {
         // Prioritize physical relay hosts that at least one target host has NOT yet tested,
         // so pools with >4 physical hosts never starve a newly added 5th physical host.
-        let all_healthy_reps = select_alternate_physical_host_relays(
-            &enabled_relays,
-            &empty_exclude,
-            enabled_relays.len(),
-        );
-        all_healthy_reps
-            .into_iter()
+        all_healthy_physical_relays
+            .iter()
             .filter(|r| {
                 let rh = normalize_relay_host_key(&r.server);
                 !rh.is_empty()
@@ -599,94 +694,129 @@ pub async fn reprobe_direct_hosts_relay_affinity(
                     })
             })
             .take(AFFINITY_PROBE_MAX_RELAYS)
+            .cloned()
             .collect()
     } else {
-        select_alternate_physical_host_relays(
-            &enabled_relays,
-            &empty_exclude,
-            AFFINITY_PROBE_MAX_RELAYS,
-        )
+        all_healthy_physical_relays
+            .iter()
+            .take(AFFINITY_PROBE_MAX_RELAYS)
+            .cloned()
+            .collect()
     };
-    if candidate_relays.is_empty() {
+    if candidate_relays.is_empty() && (narrow_unlock_hosts.is_empty() || unlock_check_relays.is_empty()) {
         return Ok(RelayAffinityReprobeReport {
             checked_hosts: 0,
             matched_hosts: Vec::new(),
             still_direct_hosts: target_hosts,
+            unlocked_hosts: Vec::new(),
             reloaded: false,
             message: "当前没有可用的健康国内中转可供亲和复测".to_string(),
         });
     }
 
-    let any_candidate_supports_ipv6 = candidate_relays.iter().any(|r| r.supports_ipv6);
-    let mut host_reps: Vec<(String, ProxyNode)> = Vec::with_capacity(target_hosts.len());
-    for host_key in &target_hosts {
-        let rep = all_nodes
-            .iter()
-            .find(|n| {
+    let pick_rep_for_host = |host_key: &str, prefer_direct_verified: bool, allow_v6: bool| {
+        let find_match = |require_direct: bool, require_v4: bool| {
+            all_nodes.iter().find(|n| {
                 n.enabled
-                    && n.entry_direct_verified
+                    && (!require_direct || n.entry_direct_verified)
                     && !n.is_udp_only_transport()
                     && n.preaccel_override != Some(false)
-                    && !is_ipv6_only_node(n)
-                    && normalize_affinity_host_key(&n.server) == *host_key
+                    && (!require_v4 || !is_ipv6_only_node(n))
+                    && normalize_affinity_host_key(&n.server) == host_key
             })
-            .or_else(|| {
-                all_nodes.iter().find(|n| {
-                    n.enabled
-                        && !n.is_udp_only_transport()
-                        && n.preaccel_override != Some(false)
-                        && !is_ipv6_only_node(n)
-                        && normalize_affinity_host_key(&n.server) == *host_key
-                })
-            })
-            .or_else(|| {
-                if !any_candidate_supports_ipv6 {
-                    return None;
-                }
-                all_nodes.iter().find(|n| {
-                    n.enabled
-                        && !n.is_udp_only_transport()
-                        && n.preaccel_override != Some(false)
-                        && normalize_affinity_host_key(&n.server) == *host_key
-                })
-            });
-        if let Some(node) = rep {
-            host_reps.push((host_key.clone(), node.clone()));
+        };
+        if prefer_direct_verified {
+            find_match(true, true)
+                .or_else(|| find_match(false, true))
+                .or_else(|| if allow_v6 { find_match(false, false) } else { None })
+                .cloned()
+        } else {
+            find_match(false, true)
+                .or_else(|| if allow_v6 { find_match(false, false) } else { None })
+                .cloned()
+        }
+    };
+
+    let any_candidate_supports_ipv6 = candidate_relays.iter().any(|r| r.supports_ipv6);
+    let mut host_reps: Vec<(String, ProxyNode)> = Vec::with_capacity(target_hosts.len());
+    if !candidate_relays.is_empty() {
+        for host_key in &target_hosts {
+            if let Some(node) = pick_rep_for_host(host_key, true, any_candidate_supports_ipv6) {
+                host_reps.push((host_key.clone(), node));
+            }
         }
     }
 
-    if host_reps.is_empty() {
+    let unlock_supports_ipv6 =
+        !unlock_check_relays.is_empty() && unlock_check_relays.iter().all(|r| r.supports_ipv6);
+    let mut unlock_reps: Vec<(String, ProxyNode)> = Vec::with_capacity(narrow_unlock_hosts.len());
+    if is_force && !unlock_check_relays.is_empty() {
+        for host_key in &narrow_unlock_hosts {
+            if let Some(node) = pick_rep_for_host(host_key, false, unlock_supports_ipv6) {
+                unlock_reps.push((host_key.clone(), node));
+            }
+        }
+    }
+
+    if host_reps.is_empty() && unlock_reps.is_empty() {
         return Ok(RelayAffinityReprobeReport {
             checked_hosts: 0,
             matched_hosts: Vec::new(),
             still_direct_hosts: Vec::new(),
+            unlocked_hosts: Vec::new(),
             reloaded: false,
-            message: "未找到可复测的已启用直连代表节点".to_string(),
+            message: "未找到可复测的已启用代表节点".to_string(),
         });
     }
 
     let temp_root = state.paths.runtime_dir.join("probe_sandbox");
     std::fs::create_dir_all(&temp_root).map_err(|e| e.to_string())?;
 
-    let outcome = probe_hosts_through_candidate_relays(
-        &mihomo_bin,
-        &temp_root,
-        &state.job_guard,
-        &host_reps,
-        &candidate_relays,
-        already_tested_map.as_ref(),
-        cfg.preaccel.skip_443_native,
-        &mut cancel_rx,
-    )
-    .await;
+    let direct_outcome = if !host_reps.is_empty() {
+        Some(
+            probe_hosts_through_candidate_relays(
+                &mihomo_bin,
+                &temp_root,
+                &state.job_guard,
+                &host_reps,
+                &candidate_relays,
+                already_tested_map.as_ref(),
+                cfg.preaccel.skip_443_native,
+                &mut cancel_rx,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+
+    let direct_cancelled = direct_outcome.as_ref().is_some_and(|o| o.cancelled);
+    let unlock_outcome = if !direct_cancelled && !unlock_reps.is_empty() {
+        Some(
+            probe_hosts_through_candidate_relays(
+                &mihomo_bin,
+                &temp_root,
+                &state.job_guard,
+                &unlock_reps,
+                &unlock_check_relays,
+                None,
+                cfg.preaccel.skip_443_native,
+                &mut cancel_rx,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
 
     drop(_isolated_probe_guard);
 
-    if outcome.cancelled {
+    if direct_cancelled || unlock_outcome.as_ref().is_some_and(|o| o.cancelled) {
         return Ok(RelayAffinityReprobeReport {
             checked_hosts: 0,
             matched_hosts: Vec::new(),
             still_direct_hosts: Vec::new(),
+            unlocked_hosts: Vec::new(),
             reloaded: false,
             message: "已手动取消直连主机亲和中转复测".to_string(),
         });
@@ -694,52 +824,70 @@ pub async fn reprobe_direct_hosts_relay_affinity(
 
     let enabled_relay_id_set: HashSet<&str> =
         enabled_relays.iter().map(|r| r.id.as_str()).collect();
-    let checked_hosts = host_reps.len();
+    let checked_hosts = host_reps.len() + unlock_reps.len();
     let mut matched_hosts: Vec<String> = Vec::new();
     let mut still_direct_hosts: Vec<String> = Vec::new();
+    let mut unlocked_hosts: Vec<String> = Vec::new();
 
     {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
-        for (host_key, _) in &host_reps {
-            let new_matched = outcome
-                .matched_relay_ids_by_host
-                .get(host_key)
-                .cloned()
-                .unwrap_or_default();
-            let newly_tested = outcome
-                .tested_hosts_by_host
-                .get(host_key)
-                .cloned()
-                .unwrap_or_default();
+        if let Some(ref outcome) = direct_outcome {
+            for (host_key, _) in &host_reps {
+                let new_matched = outcome
+                    .matched_relay_ids_by_host
+                    .get(host_key)
+                    .cloned()
+                    .unwrap_or_default();
+                let newly_tested = outcome
+                    .tested_hosts_by_host
+                    .get(host_key)
+                    .cloned()
+                    .unwrap_or_default();
 
-            // Strictly preserve `entry_is_cn = 2` as the direct-fallback safety net, and merge
-            // against the latest SQLite row so temporarily disabled or out-of-window relays still
-            // present in `preaccel_relays` are NEVER wiped out (even when `force == Some(true)`).
-            let merged = merge_and_upsert_host_relay_affinity(
-                &db,
-                host_key,
-                &new_matched,
-                &newly_tested,
-                &all_known_relay_ids,
-            );
-            let has_active_affinity = merged
-                .as_ref()
-                .map(|aff| {
-                    aff.relay_ids
-                        .iter()
-                        .any(|rid| enabled_relay_id_set.contains(rid.as_str()))
-                })
-                .unwrap_or_else(|_| !new_matched.is_empty());
-            if has_active_affinity {
-                matched_hosts.push(host_key.clone());
-            } else {
-                still_direct_hosts.push(host_key.clone());
+                // Strictly preserve `entry_is_cn = 2` as the direct-fallback safety net, and merge
+                // against the latest SQLite row so temporarily disabled or out-of-window relays still
+                // present in `preaccel_relays` are NEVER wiped out (even when `force == Some(true)`).
+                let merged = merge_and_upsert_host_relay_affinity(
+                    &db,
+                    host_key,
+                    &new_matched,
+                    &newly_tested,
+                    &all_known_relay_ids,
+                );
+                let has_active_affinity = merged
+                    .as_ref()
+                    .map(|aff| {
+                        aff.relay_ids
+                            .iter()
+                            .any(|rid| enabled_relay_id_set.contains(rid.as_str()))
+                    })
+                    .unwrap_or_else(|_| !new_matched.is_empty());
+                if has_active_affinity {
+                    matched_hosts.push(host_key.clone());
+                } else {
+                    still_direct_hosts.push(host_key.clone());
+                }
+            }
+        }
+        if let Some(ref u_outcome) = unlock_outcome {
+            let required_pass_count = unlock_check_relays.len().max(1);
+            for (host_key, _) in &unlock_reps {
+                let passed_count = u_outcome
+                    .matched_relay_ids_by_host
+                    .get(host_key)
+                    .map(|ids| ids.len())
+                    .unwrap_or(0);
+                if passed_count >= required_pass_count
+                    && db.delete_host_relay_affinity(host_key).unwrap_or(false)
+                {
+                    unlocked_hosts.push(host_key.clone());
+                }
             }
         }
     }
 
     let mut reloaded = false;
-    if !matched_hosts.is_empty() {
+    if !matched_hosts.is_empty() || !unlocked_hosts.is_empty() {
         let latest_cfg = state.snapshot_config();
         if state.snapshot_runtime().running || state.adapter.has_live_controller().await {
             if let Some(reload_outcome) =
@@ -755,9 +903,10 @@ pub async fn reprobe_direct_hosts_relay_affinity(
             "info",
             "国内提速",
             &format!(
-                "直连主机亲和复测完成：检查 {} 个主机，成功匹配专属亲和中转 {} 个，保持直连 {} 个{}",
+                "主机亲和复测完成：检查 {} 个主机，新匹配亲和中转 {} 个，解锁冗余窄亲和回归全局双活 {} 个，保持直连 {} 个{}",
                 checked_hosts,
                 matched_hosts.len(),
+                unlocked_hosts.len(),
                 still_direct_hosts.len(),
                 if reloaded { "，已平滑热重载生效" } else { "" }
             ),
@@ -767,22 +916,23 @@ pub async fn reprobe_direct_hosts_relay_affinity(
             "info",
             "国内提速",
             &format!(
-                "直连主机亲和复测完成：检查 {} 个主机，当前可用中转均不可达，继续保持安全直连",
+                "主机亲和复测完成：检查 {} 个主机，暂未发现可新增亲和或可解锁的主机",
                 checked_hosts
             ),
         );
     }
 
-    let message = if !matched_hosts.is_empty() {
+    let message = if !matched_hosts.is_empty() || !unlocked_hosts.is_empty() {
         format!(
-            "已复测 {} 个直连主机：{} 个成功匹配专属亲和中转{}",
+            "已复测 {} 个主机：{} 个匹配专属亲和中转，{} 个解锁历史窄亲和回归全局双活{}",
             checked_hosts,
             matched_hosts.len(),
+            unlocked_hosts.len(),
             if reloaded { "并平滑热重载生效" } else { "" }
         )
     } else {
         format!(
-            "已复测 {} 个直连主机，现有其他物理主机中转均不可达，继续保持直连退路",
+            "已复测 {} 个主机，现有中转路由保持不变",
             checked_hosts
         )
     };
@@ -791,6 +941,7 @@ pub async fn reprobe_direct_hosts_relay_affinity(
         checked_hosts,
         matched_hosts,
         still_direct_hosts,
+        unlocked_hosts,
         reloaded,
         message,
     })
@@ -993,12 +1144,20 @@ pub async fn run_isolated_probes(
         .iter()
         .map(|r| (r.id.clone(), r.clone()))
         .collect();
-    let initial_primary_relay_host: Option<String> = preaccel_relays
+    let initial_primary_relay: Option<PreAccelRelay> = preaccel_relays
         .iter()
         .find(|r| !is_relay_degraded_in_pool(r, &preaccel_relays))
         .or_else(|| preaccel_relays.first())
+        .cloned();
+    let initial_primary_relay_host: Option<String> = initial_primary_relay
+        .as_ref()
         .map(|r| normalize_relay_host_key(&r.server))
         .filter(|h| !h.is_empty());
+    let all_healthy_physical_relays = select_alternate_physical_host_relays(
+        &preaccel_relays,
+        &HashSet::new(),
+        preaccel_relays.len(),
+    );
     let affinity_exclude_hosts: HashSet<String> = if preaccel_lb_active {
         HashSet::new()
     } else {
@@ -1520,6 +1679,7 @@ pub async fn run_isolated_probes(
         // failed through it, test up to 4 other healthy physical-host relays (1 rep node per host,
         // <=12/batch, <=3s L0 timeout). Only exact relay IDs that pass live L0 are recorded in
         // `host_relay_affinity`; `entry_is_cn = 2` is NEVER wiped.
+        let mut chunk_false_positive_hosts: HashSet<String> = HashSet::new();
         if !cancelled
             && chunk_relay_confirmed_alive
             && !confirmed_wrapped_fail_hosts.is_empty()
@@ -1545,7 +1705,7 @@ pub async fn run_isolated_probes(
             }
 
             if !host_reps.is_empty() {
-                let aff_outcome = probe_hosts_through_candidate_relays(
+                let mut aff_outcome = probe_hosts_through_candidate_relays(
                     &mihomo_bin,
                     &temp_root,
                     &state.job_guard,
@@ -1559,9 +1719,77 @@ pub async fn run_isolated_probes(
                 if aff_outcome.cancelled {
                     cancelled = true;
                 } else {
+                    // Same-window reverse re-check for hosts NOT already verified direct-only
+                    // (`entry_is_cn == 2`): prevents a momentary target jitter from locking a
+                    // normal overseas host onto a single backup relay.
+                    // - Fallback mode: re-check the active healthy primary relay.
+                    // - Multi-cloud LB mode: require ALL enabled healthy physical-cloud primary
+                    //   relays to pass so legitimate single-cloud affinity (reachable on Cloud A
+                    //   only, blocked on Cloud B) is NEVER falsely invalidated.
+                    let direct_verified_rep_hosts: HashSet<String> = host_reps
+                        .iter()
+                        .filter(|(_, n)| n.entry_direct_verified)
+                        .map(|(hk, _)| hk.clone())
+                        .collect();
+                    let recheck_reps: Vec<(String, ProxyNode)> = host_reps
+                        .iter()
+                        .filter(|(hk, n)| {
+                            !n.entry_direct_verified
+                                && aff_outcome
+                                    .matched_relay_ids_by_host
+                                    .get(hk)
+                                    .is_some_and(|v| !v.is_empty())
+                        })
+                        .cloned()
+                        .collect();
+                    let reverse_check_relays: Vec<PreAccelRelay> = if preaccel_lb_active {
+                        all_healthy_physical_relays.clone()
+                    } else {
+                        initial_primary_relay.iter().cloned().collect()
+                    };
+                    if !recheck_reps.is_empty() && !reverse_check_relays.is_empty() {
+                        let rev_outcome = probe_hosts_through_candidate_relays(
+                            &mihomo_bin,
+                            &temp_root,
+                            &state.job_guard,
+                            &recheck_reps,
+                            &reverse_check_relays,
+                            None,
+                            cfg.preaccel.skip_443_native,
+                            &mut cancel_rx,
+                        )
+                        .await;
+                        if rev_outcome.cancelled {
+                            cancelled = true;
+                        } else {
+                            let required_pass_count = reverse_check_relays.len();
+                            let primary_passed: HashSet<String> = rev_outcome
+                                .matched_relay_ids_by_host
+                                .into_iter()
+                                .filter(|(_, ids)| ids.len() >= required_pass_count)
+                                .map(|(hk, _)| hk)
+                                .collect();
+                            let cleared = filter_affinity_false_positives_after_primary_recheck(
+                                &mut aff_outcome.matched_relay_ids_by_host,
+                                &primary_passed,
+                                &direct_verified_rep_hosts,
+                            );
+                            for hk in cleared {
+                                confirmed_wrapped_fail_hosts.remove(&hk);
+                                if let Ok(mut ok_guard) = host_wrapped_ok_hosts.lock() {
+                                    ok_guard.insert(hk.clone());
+                                }
+                                chunk_false_positive_hosts.insert(hk);
+                            }
+                        }
+                    }
+                    if !cancelled {
                     let mut newly_matched_count = 0usize;
                     if let Ok(db) = state.storage.lock() {
                         for (host_key, _) in &host_reps {
+                            if chunk_false_positive_hosts.contains(host_key) {
+                                continue;
+                            }
                             let mut all_tested_hosts: Vec<String> = Vec::new();
                             if let Some(ref primary_hk) = initial_primary_relay_host {
                                 all_tested_hosts.push(primary_hk.clone());
@@ -1612,14 +1840,15 @@ pub async fn run_isolated_probes(
                             ),
                         );
                     }
+                    }
                 }
             }
         }
 
-        // Measure both pre-routed affinity nodes (from SQLite or earlier chunks) and newly
-        // affinity-matched nodes from this chunk through their affinity relay pool, removing
-        // matched nodes from `failed_wrapped_auto_ids` so they do NOT fall through to direct
-        // contrast `entry_is_cn = 2`.
+        // Measure pre-routed affinity nodes, newly affinity-matched nodes, AND transient-jitter
+        // false-positive hosts (re-probed via the healthy primary/global pool) while removing all
+        // of them from `failed_wrapped_auto_ids` so NONE can fall through to bare-direct contrast
+        // and get misclassified as `entry_is_cn = 2`.
         if !cancelled {
             let mut affinity_measure_buckets = pre_routed_affinity_buckets;
             for node in chunk {
@@ -1627,7 +1856,26 @@ pub async fn run_isolated_probes(
                     continue;
                 }
                 let norm = normalize_probe_server_host(&node.server);
-                if norm.is_empty() || !confirmed_affinity_hosts.contains_key(&norm) {
+                if norm.is_empty() {
+                    continue;
+                }
+                if chunk_false_positive_hosts.contains(&norm) && !preaccel_relays.is_empty() {
+                    failed_wrapped_auto_ids.remove(&node.id);
+                    let key: Vec<String> = preaccel_relays.iter().map(|r| r.id.clone()).collect();
+                    let mut probe_node = node.clone();
+                    probe_node.entry_direct_verified = false;
+                    probe_node.preaccel_override = Some(true);
+                    if let Some(bucket) = affinity_measure_buckets
+                        .iter_mut()
+                        .find(|(k, _, _)| *k == key)
+                    {
+                        bucket.2.push(probe_node);
+                    } else {
+                        affinity_measure_buckets.push((key, preaccel_relays.clone(), vec![probe_node]));
+                    }
+                    continue;
+                }
+                if !confirmed_affinity_hosts.contains_key(&norm) {
                     continue;
                 }
                 let aff_relays: Vec<PreAccelRelay> = {
@@ -1888,7 +2136,7 @@ pub async fn run_isolated_probes(
         // only enabled when latency probes are selected; re-probes L0-failed auto-wrapped nodes
         // without preaccel, replaces their failed results when direct succeeds, and only persists
         // `entry_is_cn = 2` when the relay itself passed E2E forwarding verification in this chunk
-        // AND direct latency <= 80ms.
+        // AND direct latency <= AUTO_DIRECT_ENTRY_MAX_LATENCY_MS (2500ms).
         if !cancelled && can_auto_direct_retry && !failed_wrapped_auto_ids.is_empty() {
             let direct_retry_nodes: Vec<ProxyNode> = chunk
                 .iter()

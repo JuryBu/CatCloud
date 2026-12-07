@@ -736,8 +736,8 @@ export const ja: DeepStringDict<TranslationDict> = {
     degradedBadge: "優先度低下",
     testedAtLatency: "遅延測定",
     testedAtSpeed: "帯域測定",
-    cooldownSec: "自動切替停止 {sec}秒",
-    cooldownActive: "自動切替停止",
+    cooldownSec: "不安定クールダウン {sec}秒",
+    cooldownActive: "不安定クールダウン中",
     cooldownRetryHint: "バックグラウンド監視で接続異常を検知したため自動切替を一時停止中（約 {sec} 秒後に再確認、手動選択・測定は可能）",
     cooldownHint: "バックグラウンド監視により自動切替を一時停止中（手動選択・測定は可能）",
     reasonPrefix: "理由: ",
@@ -757,6 +757,10 @@ export const ja: DeepStringDict<TranslationDict> = {
     activeFiltersCount: "{count} 件選択中",
     probeOptionsBtn: "測定オプション",
     keepaliveActiveTag: "60秒あり",
+    keepaliveOk: "持続接続安定",
+    keepaliveFailed: "持続接続切断",
+    keepaliveHistoricalOk: "過去の持続安定",
+    keepaliveHistoricalTooltip: "過去の60秒持続接続記録です（現在の遅延測定はタイムアウト）",
   },
   groups: {
     clearActiveProtectedConfirm:

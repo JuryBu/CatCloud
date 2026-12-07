@@ -588,11 +588,22 @@ function SpeedTestRowInner({
                 <div
                   className={`mt-0.5 whitespace-nowrap text-[10px] font-medium ${
                     snap.keepalive_60s_ok
-                      ? "text-[var(--green)]"
+                      ? resolvedLatency.state === "failed"
+                        ? "text-[var(--muted)]"
+                        : "text-[var(--green)]"
                       : "text-[var(--red)]"
                   }`}
+                  title={
+                    snap.keepalive_60s_ok && resolvedLatency.state === "failed"
+                      ? dict.speedTest.keepaliveHistoricalTooltip
+                      : undefined
+                  }
                 >
-                  {snap.keepalive_60s_ok ? "长连接稳" : "长连接断"}
+                  {snap.keepalive_60s_ok
+                    ? resolvedLatency.state === "failed"
+                      ? dict.speedTest.keepaliveHistoricalOk
+                      : dict.speedTest.keepaliveOk
+                    : dict.speedTest.keepaliveFailed}
                 </div>
               )}
           </div>

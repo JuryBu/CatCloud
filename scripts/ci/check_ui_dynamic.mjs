@@ -336,7 +336,7 @@ async function main() {
       failures.push(`PreAccel dual-metric card check failed: ${JSON.stringify(preaccelCheck)}`);
     }
 
-    // Check 6: Speed-test page renders 4-state AI badges cleanly without horizontal clipping
+    // Check 6: Speed-test page renders 4-state AI badges + honest timeout/cooldown/historical-keepalive cleanly
     const speedCheck = await cdp.evalJson(`(async () => {
       const btn = Array.from(document.querySelectorAll("button")).find((b) =>
         (b.textContent || "").includes("节点与测速")
@@ -346,9 +346,25 @@ async function main() {
       await new Promise((r) => setTimeout(r, 450));
       const text = document.body.innerText || "";
       const hasAiBadges = text.includes("Gemini") && text.includes("Claude") && text.includes("ChatGPT");
-      const hasLegacyCooldownLeak = /冷却\\s*\\d+s/.test(text);
+      const hasLegacyCooldownLeak = /(?<!失稳)冷却\\s*\\d+s/.test(text) || text.includes("切优暂停");
+      const hkRow = Array.from(document.querySelectorAll("tr")).find((tr) =>
+        (tr.textContent || "").includes("HK-IEPL-05")
+      );
+      const hkRowText = hkRow ? (hkRow.innerText || hkRow.textContent || "") : "";
+      const hkHonestTimeout =
+        hkRowText.includes("超时") &&
+        hkRowText.includes("失稳冷却 42s") &&
+        hkRowText.includes("历史长连稳") &&
+        !hkRowText.includes("长连接稳");
       const overflow = document.documentElement.scrollWidth > window.innerWidth + 1;
-      return { ok: hasAiBadges && !hasLegacyCooldownLeak && !overflow, hasAiBadges, hasLegacyCooldownLeak, overflow };
+      return {
+        ok: hasAiBadges && !hasLegacyCooldownLeak && hkHonestTimeout && !overflow,
+        hasAiBadges,
+        hasLegacyCooldownLeak,
+        hkHonestTimeout,
+        hkRowSample: hkRowText.slice(0, 140),
+        overflow,
+      };
     })()`);
     if (!speedCheck.ok) {
       failures.push(`Speed-test page check failed: ${JSON.stringify(speedCheck)}`);

@@ -5,15 +5,18 @@ use super::{
     WATCHDOG_STORM_ALERT_TTL, WATCHDOG_STORM_BURST_THRESHOLD, WATCHDOG_STORM_BURST_WINDOW,
     WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD, WATCHDOG_STORM_DIRECT_OUTAGE_WINDOW,
     WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP, WATCHDOG_STORM_MAX_TRACKED_GROUPS,
+    WATCHDOG_STORM_SUSTAINED_THRESHOLD, WATCHDOG_STORM_SUSTAINED_WINDOW,
     WATCHDOG_STORM_WAKE_COOLDOWN,
 };
 
 /// Per-group session-storm alert emitted by `SessionStormTracker` when a proxy group suffers a
-/// short burst of dial/session errors while local `DIRECT` connectivity remains healthy.
+/// short burst (10s) or sustained drip (180s) of dial/session errors while local `DIRECT`
+/// connectivity remains healthy.
 #[derive(Debug, Clone)]
 pub struct SessionStormAlert {
     pub group_name: String,
     pub burst_count: usize,
+    pub window_secs: u64,
     pub triggered_at: Instant,
 }
 
@@ -118,6 +121,7 @@ pub(super) fn classify_mihomo_dial_log(level: &str, payload: &str) -> DialLogCla
 pub struct SessionStormTracker {
     direct_errors: VecDeque<Instant>,
     group_errors: HashMap<String, VecDeque<Instant>>,
+    sustained_group_errors: HashMap<String, VecDeque<Instant>>,
     last_triggered_at: HashMap<String, Instant>,
     pending_alerts: HashMap<String, SessionStormAlert>,
 }
@@ -162,6 +166,7 @@ impl SessionStormTracker {
                     // Physical upstream internet outage detected: suppress proxy-group storm
                     // triggers so we never blame healthy nodes for local ISP disconnects.
                     self.group_errors.clear();
+                    self.sustained_group_errors.clear();
                     self.pending_alerts.clear();
                 }
                 None
@@ -198,6 +203,45 @@ impl SessionStormTracker {
                             .map(|(k, _)| k.clone())
                         {
                             self.group_errors.remove(&oldest_key);
+                            self.sustained_group_errors.remove(&oldest_key);
+                        }
+                    }
+                }
+
+                // Independently prune and bound `sustained_group_errors` (180s) and
+                // `last_triggered_at` (12s cooldown) so distinct group names arriving >10s apart
+                // can never grow these maps unboundedly.
+                if !self.sustained_group_errors.contains_key(&group_name)
+                    && self.sustained_group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+                {
+                    self.sustained_group_errors.retain(|_, q| {
+                        Self::prune_deque(q, now, WATCHDOG_STORM_SUSTAINED_WINDOW);
+                        !q.is_empty()
+                    });
+                    if self.sustained_group_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
+                        if let Some(oldest_key) = self
+                            .sustained_group_errors
+                            .iter()
+                            .min_by_key(|(_, q)| q.back().copied())
+                            .map(|(k, _)| k.clone())
+                        {
+                            self.sustained_group_errors.remove(&oldest_key);
+                            self.group_errors.remove(&oldest_key);
+                        }
+                    }
+                }
+                if self.last_triggered_at.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
+                    self.last_triggered_at.retain(|_, last| {
+                        now.saturating_duration_since(*last) < WATCHDOG_STORM_WAKE_COOLDOWN
+                    });
+                    if self.last_triggered_at.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
+                        if let Some(oldest_key) = self
+                            .last_triggered_at
+                            .iter()
+                            .min_by_key(|(_, ts)| **ts)
+                            .map(|(k, _)| k.clone())
+                        {
+                            self.last_triggered_at.remove(&oldest_key);
                         }
                     }
                 }
@@ -210,22 +254,48 @@ impl SessionStormTracker {
                 deque.push_back(now);
                 let burst_count = deque.len();
 
-                if burst_count < WATCHDOG_STORM_BURST_THRESHOLD {
-                    return None;
+                let sustained = self
+                    .sustained_group_errors
+                    .entry(group_name.clone())
+                    .or_default();
+                Self::prune_deque(sustained, now, WATCHDOG_STORM_SUSTAINED_WINDOW);
+                if sustained.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
+                    sustained.pop_front();
                 }
+                sustained.push_back(now);
+                let sustained_count = sustained.len();
+
+                let triggered = if burst_count >= WATCHDOG_STORM_BURST_THRESHOLD {
+                    Some((burst_count, WATCHDOG_STORM_BURST_WINDOW.as_secs()))
+                } else if sustained_count >= WATCHDOG_STORM_SUSTAINED_THRESHOLD {
+                    Some((sustained_count, WATCHDOG_STORM_SUSTAINED_WINDOW.as_secs()))
+                } else {
+                    None
+                };
+
+                let Some((effective_count, window_secs)) = triggered else {
+                    return None;
+                };
 
                 self.last_triggered_at.insert(group_name.clone(), now);
                 deque.clear();
+                sustained.clear();
 
                 let alert = SessionStormAlert {
                     group_name: group_name.clone(),
-                    burst_count,
+                    burst_count: effective_count,
+                    window_secs,
                     triggered_at: now,
                 };
                 self.pending_alerts
                     .entry(group_name)
                     .and_modify(|existing| {
-                        existing.burst_count = existing.burst_count.max(alert.burst_count);
+                        if alert.burst_count >= existing.burst_count
+                            || alert.window_secs < existing.window_secs
+                        {
+                            existing.burst_count = alert.burst_count;
+                            existing.window_secs = alert.window_secs;
+                        }
                         existing.triggered_at = alert.triggered_at;
                     })
                     .or_insert_with(|| alert.clone());
@@ -252,6 +322,7 @@ impl SessionStormTracker {
             return;
         }
         self.group_errors.remove(key);
+        self.sustained_group_errors.remove(key);
         self.pending_alerts.remove(key);
         self.last_triggered_at.insert(key.to_string(), now);
     }

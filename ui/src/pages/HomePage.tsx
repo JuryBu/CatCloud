@@ -1142,23 +1142,21 @@ export function HomePage() {
     uiLang,
     dict.home.probeUnreachableHint,
   ]);
-  const activeLatencyColor =
-    activeNodeHealthHint?.status === "cooldown" && activeResolvedLatency.state === "failed"
-      ? "var(--amber)"
-      : getLatencyColor(displayLatencyMs, displayLatencyOk);
+  const activeLatencyColor = getLatencyColor(displayLatencyMs, displayLatencyOk);
   const activeLatencyText =
     activeResolvedLatency.latencyMs !== null
       ? `${Math.round(activeResolvedLatency.latencyMs)} ms`
-      : activeNodeHealthHint?.status === "cooldown" &&
-          activeResolvedLatency.state === "failed"
-        ? activeNodeHealthHint.cooldown_remaining_sec > 0
-          ? formatI18nTemplate(dict.latency.cooldownSec, {
-              sec: Math.ceil(activeNodeHealthHint.cooldown_remaining_sec),
-            })
-          : dict.latency.cooldownActive
-        : activeResolvedLatency.state === "failed"
-          ? dict.latency.timeoutShort
-          : dict.latency.untestedShort;
+      : activeResolvedLatency.state === "failed"
+        ? dict.latency.timeoutShort
+        : dict.latency.untestedShort;
+  const activeCooldownBadge =
+    activeNodeHealthHint?.status === "cooldown" && activeResolvedLatency.state === "failed"
+      ? activeNodeHealthHint.cooldown_remaining_sec > 0
+        ? formatI18nTemplate(dict.latency.cooldownSec, {
+            sec: Math.ceil(activeNodeHealthHint.cooldown_remaining_sec),
+          })
+        : dict.latency.cooldownActive
+      : null;
   const displayUpMbps =
     hasValidUpMbps(activeNodeProbe)
       ? activeNodeProbe!.up_mbps!
@@ -2552,6 +2550,11 @@ export function HomePage() {
                                 {activeJitterLabel}
                               </span>
                             )}
+                            {activeCooldownBadge && (
+                              <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--amber-soft)] px-1.5 py-[1px] text-[9.5px] font-medium text-[var(--amber)]">
+                                {activeCooldownBadge}
+                              </span>
+                            )}
                             {activeTestedRelative && (
                               <span className="text-[10.5px] text-[var(--muted)]/85">
                                 · {activeTestedRelative}
@@ -2805,7 +2808,7 @@ export function HomePage() {
                           </span>
                           <span
                             data-testid="home-active-latency-meta"
-                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"
+                            className="inline-flex min-w-0 flex-wrap items-center gap-1"
                             title={activeLatencyTooltip}
                           >
                             <span
@@ -2823,6 +2826,11 @@ export function HomePage() {
                             {activeJitterLabel && (
                               <span className="cc-mono text-[10px] text-[var(--muted)]">
                                 {activeJitterLabel}
+                              </span>
+                            )}
+                            {activeCooldownBadge && (
+                              <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--amber-soft)] px-1.5 py-[1px] text-[9.5px] font-medium text-[var(--amber)]">
+                                {activeCooldownBadge}
                               </span>
                             )}
                             {activeTestedRelative && (
@@ -3223,9 +3231,14 @@ export function HomePage() {
                               const down = hasValidDownMbps(snap) ? snap!.down_mbps! : null;
                               const googleState = getProbeGoogleState(snap);
                               const aiInfo = getProbeAiBadges(snap);
-                              const latColor = isHintCooldown
-                                ? "var(--amber)"
-                                : getLatencyColor(lat, latOk);
+                              const latColor = getLatencyColor(lat, latOk);
+                              const cooldownBadgeText = isHintCooldown
+                                ? hint && hint.cooldown_remaining_sec > 0
+                                  ? formatI18nTemplate(dict.latency.cooldownSec, {
+                                      sec: Math.ceil(hint.cooldown_remaining_sec),
+                                    })
+                                  : dict.latency.cooldownActive
+                                : null;
                               const latTooltip = formatHomeLatencyTooltip(resolvedLat, dict, hint, snap);
                               const nodeRegionCode = resolveNodeRegionCode(node);
                               const hasRegionTag = Boolean(
@@ -3284,21 +3297,22 @@ export function HomePage() {
                                       </span>
                                     )}
                                     <span
-                                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap cc-mono cc-tabular text-[11px] font-semibold"
+                                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap cc-mono cc-tabular text-[11px] font-semibold"
                                       style={{ color: latColor }}
                                       title={latTooltip}
                                     >
-                                      {lat !== null
-                                        ? `${Math.round(lat)} ms`
-                                        : isHintCooldown
-                                          ? hint && hint.cooldown_remaining_sec > 0
-                                            ? formatI18nTemplate(dict.latency.cooldownSec, {
-                                                sec: Math.ceil(hint.cooldown_remaining_sec),
-                                              })
-                                            : dict.latency.cooldownActive
+                                      <span>
+                                        {lat !== null
+                                          ? `${Math.round(lat)} ms`
                                           : resolvedLat.state === "failed"
                                             ? dict.latency.timeoutShort
                                             : dict.latency.untestedShort}
+                                      </span>
+                                      {cooldownBadgeText && (
+                                        <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--amber-soft)] px-1.5 py-[1px] text-[9.5px] font-medium text-[var(--amber)]">
+                                          {cooldownBadgeText}
+                                        </span>
+                                      )}
                                     </span>
                                   </div>
 

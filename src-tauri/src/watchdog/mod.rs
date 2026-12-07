@@ -32,6 +32,8 @@ pub(super) const WATCHDOG_RECOVERY_LIMIT: usize = 2;
 
 pub(super) const WATCHDOG_STORM_BURST_WINDOW: Duration = Duration::from_secs(10);
 pub(super) const WATCHDOG_STORM_BURST_THRESHOLD: usize = 6;
+pub(super) const WATCHDOG_STORM_SUSTAINED_WINDOW: Duration = Duration::from_secs(180);
+pub(super) const WATCHDOG_STORM_SUSTAINED_THRESHOLD: usize = 8;
 pub(super) const WATCHDOG_STORM_WAKE_COOLDOWN: Duration = Duration::from_secs(12);
 pub(super) const WATCHDOG_STORM_ALERT_TTL: Duration = Duration::from_secs(45);
 pub(super) const WATCHDOG_STORM_DIRECT_OUTAGE_WINDOW: Duration = Duration::from_secs(15);

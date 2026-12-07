@@ -727,8 +727,8 @@ export const zhCN = {
     degradedBadge: "已降权",
     testedAtLatency: "延迟测于",
     testedAtSpeed: "带宽测于",
-    cooldownSec: "切优暂停 {sec}s",
-    cooldownActive: "切优暂停",
+    cooldownSec: "失稳冷却 {sec}s",
+    cooldownActive: "失稳冷却中",
     cooldownRetryHint: "后台运行守护检测到连通异常，已暂停自动切到该节点，约 {sec} 秒后复查（不影响手动选用或测速）",
     cooldownHint: "后台运行守护已暂停自动切到该节点（不影响手动选用或测速）",
     reasonPrefix: "原因: ",
@@ -747,6 +747,10 @@ export const zhCN = {
     activeFiltersCount: "已选 {count} 项",
     probeOptionsBtn: "测速选项",
     keepaliveActiveTag: "含 60s",
+    keepaliveOk: "长连接稳",
+    keepaliveFailed: "长连接断",
+    keepaliveHistoricalOk: "历史长连稳",
+    keepaliveHistoricalTooltip: "历史 60 秒长连接记录，当前节点延迟检测已超时",
   },
   groups: {
     clearActiveProtectedConfirm:

@@ -735,6 +735,24 @@ pub(super) fn read_bounded_file_lines(path: &Path, max_bytes: u64) -> Vec<String
     if file.read_to_end(&mut buf).is_err() {
         return Vec::new();
     }
+    let buf = if buf.contains(&0) {
+        let mut cleaned = Vec::with_capacity(buf.len());
+        let mut in_nul_run = false;
+        for b in buf {
+            if b == 0 {
+                if !in_nul_run {
+                    cleaned.push(b'\n');
+                    in_nul_run = true;
+                }
+            } else {
+                in_nul_run = false;
+                cleaned.push(b);
+            }
+        }
+        cleaned
+    } else {
+        buf
+    };
     let raw = String::from_utf8_lossy(&buf);
     let content = if start > 0 {
         match raw.find('\n') {

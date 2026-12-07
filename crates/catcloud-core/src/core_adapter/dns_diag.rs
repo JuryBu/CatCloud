@@ -284,6 +284,24 @@ pub fn analyze_dns_tls_diagnostics_from_log_file(
     if file.read_to_end(&mut buf).is_err() {
         return analyze_dns_tls_diagnostics(&[], &format!("{file_label} read failed"));
     }
+    let buf = if buf.contains(&0) {
+        let mut cleaned = Vec::with_capacity(buf.len());
+        let mut in_nul_run = false;
+        for b in buf {
+            if b == 0 {
+                if !in_nul_run {
+                    cleaned.push(b'\n');
+                    in_nul_run = true;
+                }
+            } else {
+                in_nul_run = false;
+                cleaned.push(b);
+            }
+        }
+        cleaned
+    } else {
+        buf
+    };
 
     let text = String::from_utf8_lossy(&buf);
     let mut lines: Vec<String> = text.lines().map(ToString::to_string).collect();
@@ -891,5 +909,29 @@ mod tests {
             vec!["AliDNS DoH/DoT (223.5.5.*)".to_string()]
         );
         assert_eq!(diag.affected_paths, vec!["direct".to_string()]);
+    }
+
+    #[test]
+    fn dns_tls_log_file_reader_strips_power_loss_nul_bytes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "catcloud_stage40_dns_nul_{}.log",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut raw = Vec::new();
+        // No trailing newline before crash: NUL run must fold into `\n` so the post-reboot line
+        // never glues onto the truncated pre-crash line and breaks timestamp extraction.
+        raw.extend_from_slice(b"2026-12-07T07:53:09Z [info] [core] truncated before crash");
+        raw.extend(std::iter::repeat_n(0u8, 1257));
+        raw.extend_from_slice(
+            br#"2026-12-07T08:01:02Z [warning] [mihomo] [DNS] direct-nameserver resolve api.example.test failed: Post "https://223.5.5.5/dns-query": tls: failed to verify certificate: x509: cannot validate certificate for 223.5.5.5"#,
+        );
+        raw.push(b'\n');
+        std::fs::write(&tmp, &raw).expect("write corrupted log");
+
+        let diag = analyze_dns_tls_diagnostics_from_log_file(&tmp, 64 * 1024);
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(diag.status, DNS_TLS_STATUS_CERT_FAILED);
+        assert_eq!(diag.failure_count, 1);
+        assert_eq!(diag.first_seen_at.as_deref(), Some("2026-12-07T08:01:02Z"));
     }
 }

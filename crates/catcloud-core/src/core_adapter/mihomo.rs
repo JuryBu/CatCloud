@@ -1145,8 +1145,9 @@ async fn fetch_and_persist_service_stderr_tail(stderr_log_path: &Path) -> String
 }
 
 /// Maximum time to poll live `GET /configs` for asynchronous Wintun/TUN activation right after
-/// Mihomo controller startup or hot reload (covers cold-boot 0.89s+ adapter initialization races).
-const TUN_ACTIVATION_POLL_TIMEOUT: Duration = Duration::from_millis(3000);
+/// Mihomo controller startup or hot reload (covers cold-boot / post-reboot Wintun adapter races
+/// while still short-circuiting immediately on any new `Start TUN listening error` line).
+const TUN_ACTIVATION_POLL_TIMEOUT: Duration = Duration::from_millis(6500);
 
 /// Polling interval while waiting for asynchronous TUN adapter activation.
 const TUN_ACTIVATION_POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -1184,6 +1185,44 @@ pub(crate) fn extract_latest_tun_listening_error(raw: &str) -> Option<String> {
         }
         Some(format!("{}...", &extracted[..end]))
     }
+}
+
+/// Extract a bounded, sanitized fallback diagnostic snippet from Mihomo output when TUN
+/// activation polling times out without an explicit `Start TUN listening error` line
+/// (e.g. Windows Wintun phantom adapter hanging silently after `[TUN] default interface changed`).
+pub(crate) fn extract_tun_timeout_diagnostic(raw: &str) -> Option<String> {
+    let pick = raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty() && {
+                let lower = line.to_ascii_lowercase();
+                lower.contains("[tun]") || lower.contains("wintun")
+            }
+        })
+        .or_else(|| {
+            raw.lines().rev().map(str::trim).find(|line| {
+                !line.is_empty() && {
+                    let lower = line.to_ascii_lowercase();
+                    lower.contains("error") || lower.contains("failed")
+                }
+            })
+        })
+        .or_else(|| raw.lines().rev().map(str::trim).find(|line| !line.is_empty()))?;
+
+    let sanitized = crate::sanitize::sanitize_log_line(pick);
+    let max_bytes = 240;
+    let clipped = if sanitized.len() <= max_bytes {
+        sanitized
+    } else {
+        let mut end = max_bytes;
+        while end > 0 && !sanitized.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &sanitized[..end])
+    };
+    Some(format!("TUN activation timed out (last core log: {clipped})"))
 }
 
 #[derive(Debug)]
@@ -1992,7 +2031,7 @@ impl MihomoAdapter {
     ///
     /// - When `expected_tun_enabled == false`, performs a single bounded query (800ms) and never
     ///   falls back to reading the on-disk YAML.
-    /// - When `expected_tun_enabled == true`, polls up to `TUN_ACTIVATION_POLL_TIMEOUT` (3000ms,
+    /// - When `expected_tun_enabled == true`, polls up to `TUN_ACTIVATION_POLL_TIMEOUT` (6500ms,
     ///   150ms interval), immediately returning `(true, None)` once `tun.enable == true` or
     ///   short-circuiting with `(false, Some(err))` as soon as a *new* `Start TUN listening error`
     ///   line appears after `baseline_tun_error_count`.
@@ -2085,7 +2124,12 @@ impl MihomoAdapter {
             return (false, Some(err_summary));
         }
 
-        (false, None)
+        if let Some(path) = stderr_log_path {
+            if !final_raw.trim().is_empty() {
+                let _ = std::fs::write(path, final_raw.as_bytes());
+            }
+        }
+        (false, extract_tun_timeout_diagnostic(&final_raw))
     }
 
     /// Gracefully stop the managed Mihomo process (local child or helper-service core) if running.
@@ -3959,6 +4003,24 @@ fn read_stderr_tail(log_path: &Path, max_bytes: usize) -> String {
     if file.read_to_end(&mut buf).is_err() {
         return String::new();
     }
+    let buf = if buf.contains(&0) {
+        let mut cleaned = Vec::with_capacity(buf.len());
+        let mut in_nul_run = false;
+        for b in buf {
+            if b == 0 {
+                if !in_nul_run {
+                    cleaned.push(b'\n');
+                    in_nul_run = true;
+                }
+            } else {
+                in_nul_run = false;
+                cleaned.push(b);
+            }
+        }
+        cleaned
+    } else {
+        buf
+    };
     let raw = String::from_utf8_lossy(&buf);
     let compact = raw
         .lines()
@@ -5374,7 +5436,7 @@ mod tests {
         assert!(!active2);
         assert!(
             t0.elapsed() < Duration::from_millis(1000),
-            "new TUN error must short-circuit quickly instead of waiting full 3s"
+            "new TUN error must short-circuit quickly instead of waiting full 6.5s"
         );
         let msg = err2.expect("must capture exact new TUN listening error");
         assert!(
@@ -5457,5 +5519,20 @@ mod tests {
             select_orphan_inner_connection_ids_for_endpoint(&ipv6_conns, "[2001:DB8::1]", 443),
             vec!["inner-v6"]
         );
+    }
+
+    #[test]
+    fn extract_tun_timeout_diagnostic_surfaces_last_tun_log_line() {
+        assert_eq!(extract_tun_timeout_diagnostic(""), None);
+        assert_eq!(extract_tun_timeout_diagnostic("   \n\t\n"), None);
+
+        let raw = concat!(
+            "time=\"2026-12-07T08:15:21Z\" level=info msg=\"RESTful API listening at: 127.0.0.1:29090\"\n",
+            "time=\"2026-12-07T08:15:21Z\" level=info msg=\"[TUN] default interface changed by monitor, => WLAN\"\n",
+            "time=\"2026-12-07T08:15:22Z\" level=info msg=\"Start initial compatible provider default\"\n"
+        );
+        let diag = extract_tun_timeout_diagnostic(raw).expect("must extract last [TUN] line");
+        assert!(diag.contains("TUN activation timed out"));
+        assert!(diag.contains("[TUN] default interface changed by monitor"));
     }
 }

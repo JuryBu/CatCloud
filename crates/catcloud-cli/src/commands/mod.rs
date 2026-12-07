@@ -44,7 +44,9 @@ pub async fn dispatch(paths: &AppPaths, as_json: bool, cmd: Commands) -> Result<
         Commands::Probe { action } => {
             Box::pin(probe_group::handle_probe(paths, as_json, action)).await
         }
-        Commands::Group { action } => probe_group::handle_group(paths, as_json, action),
+        Commands::Group { action } => {
+            Box::pin(probe_group::handle_group(paths, as_json, action)).await
+        }
         Commands::Preaccel { action } => {
             Box::pin(preaccel::handle_preaccel(paths, as_json, action)).await
         }

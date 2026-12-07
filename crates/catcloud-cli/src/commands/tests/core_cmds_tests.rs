@@ -2584,3 +2584,34 @@ fn stage39_cli_probe_batch_pre_routes_affinity_and_run_matched_nodes() {
         assert_eq!(n.preaccel_override, Some(true));
     }
 }
+
+#[test]
+fn stage40_cli_bounded_log_reader_strips_power_loss_nul_bytes() {
+    use crate::commands::redact_helpers::read_bounded_file_lines;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!(
+        "catcloud_stage40_cli_nul_{}_{}.log",
+        std::process::id(),
+        nanos
+    ));
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"2026-12-07T07:53:09Z [info] [core] truncated before power loss");
+    raw.extend(std::iter::repeat_n(0u8, 1257));
+    raw.extend_from_slice(b"2026-12-07T08:01:00Z [warning] [tun] after reboot\n");
+    std::fs::write(&tmp, &raw).expect("write corrupted cli log");
+
+    let lines = read_bounded_file_lines(&tmp, 64 * 1024);
+    let _ = std::fs::remove_file(&tmp);
+
+    assert_eq!(lines.len(), 2);
+    assert!(lines.iter().all(|l| !l.contains('\0')));
+    assert_eq!(
+        lines[0],
+        "2026-12-07T07:53:09Z [info] [core] truncated before power loss"
+    );
+    assert_eq!(lines[1], "2026-12-07T08:01:00Z [warning] [tun] after reboot");
+}

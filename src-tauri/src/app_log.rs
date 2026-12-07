@@ -211,6 +211,26 @@ fn read_tail_lines(path: &Path, max_bytes: u64) -> Vec<String> {
     if file.read_to_end(&mut buf).is_err() {
         return Vec::new();
     }
+    // Collapse runs of NUL (`0x00`) bytes left behind by sudden power loss / hard reboot into
+    // a single newline so a truncated pre-crash line never glues onto the next post-reboot line.
+    let buf = if buf.contains(&0) {
+        let mut cleaned = Vec::with_capacity(buf.len());
+        let mut in_nul_run = false;
+        for b in buf {
+            if b == 0 {
+                if !in_nul_run {
+                    cleaned.push(b'\n');
+                    in_nul_run = true;
+                }
+            } else {
+                in_nul_run = false;
+                cleaned.push(b);
+            }
+        }
+        cleaned
+    } else {
+        buf
+    };
     let text = String::from_utf8_lossy(&buf);
     let mut lines = text.lines();
     // Drop the possibly truncated partial first line when we seeked into the middle of the file.
@@ -772,5 +792,29 @@ mod tests {
         assert!(clean.contains("1.3.6.1.5.5"));
         assert!(clean.contains("2026-11-26T03:44:51Z"));
         assert_eq!(sanitize_log_line(&clean), clean);
+    }
+
+    #[test]
+    fn read_recent_lines_strips_power_loss_nul_bytes() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_stage40_applog_nul_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp log dir");
+        let log_path = tmp_dir.join(APP_LOG_FILENAME);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"2026-12-07T07:53:09Z [info] [core] truncated before reboot");
+        raw.extend(std::iter::repeat_n(0u8, 1257));
+        raw.extend_from_slice(b"2026-12-07T08:01:00Z [info] [core] line after reboot\n");
+        std::fs::write(&log_path, &raw).expect("write corrupted catcloud.log");
+
+        let logger = RotatingAppLogger::new(tmp_dir.clone());
+        let lines = logger.read_recent_lines(10);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| !l.contains('\0')));
+        assert_eq!(lines[0], "2026-12-07T07:53:09Z [info] [core] truncated before reboot");
+        assert_eq!(lines[1], "2026-12-07T08:01:00Z [info] [core] line after reboot");
     }
 }

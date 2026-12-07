@@ -766,8 +766,49 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
             // intra-poll 1Hz `/traffic` deltas so the two sources NEVER double-count each other.
             let mut session = TelemetryForwarderState::new(initial_gen);
             let mut last_tray_sync = Instant::now();
+            let mut last_im_observe_at: Option<Instant> = None;
             let mut conn_poll = tokio::time::interval(Duration::from_secs(2));
             conn_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let maybe_observe_im_bypass = |st: &AppState, conns: &[catcloud_core::core_adapter::ActiveConnection]| {
+                let cfg = st.snapshot_config();
+                if !(cfg.tun.enabled
+                    && catcloud_core::core_adapter::config_compiler::is_effective_domestic_im_tun_bypass_enabled(&cfg))
+                {
+                    return;
+                }
+                let observed = catcloud_core::core_adapter::domestic_im_bypass::extract_observed_domestic_im_direct_ipv4s(conns);
+                if observed.is_empty() {
+                    return;
+                }
+                let data_dir = st.paths.root_data_dir.clone();
+                let runtime_dir = st.paths.runtime_dir.clone();
+                let fake_ip_range = cfg.dns.fake_ip_range.trim().to_string();
+                let logger = Arc::clone(&st.app_logger);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let fake_ranges: Vec<&str> = if fake_ip_range.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![fake_ip_range.as_str()]
+                    };
+                    let res = catcloud_core::core_adapter::domestic_im_bypass::record_observed_domestic_im_ips(
+                        &data_dir,
+                        &runtime_dir,
+                        &fake_ranges,
+                        &observed,
+                    );
+                    if res.changed && res.added_count > 0 {
+                        logger.append_line(
+                            "info",
+                            "虚拟网卡",
+                            &format!(
+                                "运行态自动识别到 {} 个新的国内 IM 直连 /24 网段并已写入绕过缓存（总计 {} 段，将在下次开启或重载虚拟网卡时自动生效）",
+                                res.added_count, res.total_count
+                            ),
+                        );
+                    }
+                });
+            };
 
             loop {
                 tokio::select! {
@@ -795,6 +836,21 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                                         );
                                     }
                                 }
+                                // Low-frequency background check (every 5 minutes) when hidden in
+                                // tray so built-in carrier IM IP pools (e.g. NTQQ after Wi-Fi
+                                // roaming) are still harvested cleanly with near-zero overhead.
+                                let im_due = last_im_observe_at
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(300));
+                                if im_due
+                                    && st.snapshot_runtime().running
+                                    && st.snapshot_runtime().tun_active_in_core
+                                    && st.adapter.has_live_controller().await
+                                {
+                                    last_im_observe_at = Some(Instant::now());
+                                    if let Ok(snap) = st.adapter.list_connections().await {
+                                        maybe_observe_im_bypass(&st, &snap.connections);
+                                    }
+                                }
                                 continue;
                             }
                             if st.adapter.has_live_controller().await && st.snapshot_runtime().running {
@@ -806,6 +862,12 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                                         continue;
                                     }
                                     session.reset_if_gen_changed(cur_gen);
+                                    if last_im_observe_at
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                                    {
+                                        last_im_observe_at = Some(Instant::now());
+                                        maybe_observe_im_bypass(&st, &snap.connections);
+                                    }
                                     let conn_summary =
                                         commands::summarize_connections(&snap.connections);
                                     session.active_connections = conn_summary.app_connections;

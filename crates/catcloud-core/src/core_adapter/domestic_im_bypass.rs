@@ -15,6 +15,7 @@
 //!   space, and persists a bounded 7-day rolling cache on disk for instant zero-network
 //!   consumption during Mihomo YAML compilation.
 
+use crate::core_adapter::ActiveConnection;
 use crate::models::AppConfig;
 use crate::paths::AppPaths;
 use crate::preaccel::entry_geo::{
@@ -52,6 +53,32 @@ pub const DOMESTIC_IM_BYPASS_DOMAINS: &[&str] = &[
     "long.weixin.qq.com",
     "szshort.weixin.qq.com",
     "szlong.weixin.qq.com",
+];
+
+/// Domestic IM desktop process names eligible for runtime TUN-bypass `/24` observation.
+const DOMESTIC_IM_OBSERVED_PROCESSES: &[&str] = &[
+    "qq.exe",
+    "qqex.exe",
+    "tim.exe",
+    "wechat.exe",
+    "wechatappex.exe",
+    "weixin.exe",
+    "qq",
+    "wechat",
+    "weixin",
+];
+
+/// Standard Tencent QQ / WeChat bare-IP access ports accepted when NTQQ/WeChat connects
+/// directly to built-in IP pools without DNS (`conn.host` empty).
+const DOMESTIC_IM_BARE_IP_PORTS: &[&str] = &["80", "443", "8000", "8080", "14000", "14001", "14080"];
+
+/// Known Tencent IM domain suffixes accepted when `conn.host` is populated.
+const DOMESTIC_IM_HOST_SUFFIXES: &[&str] = &[
+    ".qq.com",
+    ".tencent.com",
+    ".tcdnos.com",
+    ".qpic.cn",
+    ".myqcloud.com",
 ];
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
@@ -725,6 +752,189 @@ pub async fn refresh_domestic_im_bypass_cache(
     )
 }
 
+fn is_domestic_im_process_name(raw_process: &str) -> bool {
+    let base = raw_process
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() {
+        return false;
+    }
+    DOMESTIC_IM_OBSERVED_PROCESSES
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(base))
+}
+
+fn is_pure_direct_chain(chains: &[String]) -> bool {
+    !chains.is_empty() && chains.iter().all(|c| c.trim().eq_ignore_ascii_case("DIRECT"))
+}
+
+fn is_domestic_im_host_or_bare_port(host: &str, dst_port: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || h.parse::<IpAddr>().is_ok() {
+        return DOMESTIC_IM_BARE_IP_PORTS.contains(&dst_port.trim());
+    }
+    DOMESTIC_IM_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| h.ends_with(suffix) || h == suffix.trim_start_matches('.'))
+}
+
+/// Extract deduplicated public IPv4 destinations observed on live TUN `DIRECT` connections
+/// owned by domestic IM desktop clients (QQ / TIM / WeChat).
+///
+/// Captures built-in carrier IP pools that NTQQ dials directly without DNS (e.g. China Mobile
+/// `:443` / `:14000` endpoints after Wi-Fi roaming) while rejecting proxied traffic, non-IM
+/// apps, embedded-browser third-party sites, and non-public/Fake-IP addresses.
+pub fn extract_observed_domestic_im_direct_ipv4s(connections: &[ActiveConnection]) -> Vec<Ipv4Addr> {
+    let mut seen: HashSet<Ipv4Addr> = HashSet::new();
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    for conn in connections {
+        if !is_domestic_im_process_name(&conn.process) {
+            continue;
+        }
+        if !is_pure_direct_chain(&conn.chains) {
+            continue;
+        }
+        // Only harvest connections that actually entered TUN (`conn_type` empty or containing `tun`).
+        let ctype = conn.conn_type.trim();
+        if !ctype.is_empty() && !ctype.to_ascii_lowercase().contains("tun") {
+            continue;
+        }
+        if !is_domestic_im_host_or_bare_port(&conn.host, &conn.destination_port) {
+            continue;
+        }
+        let Ok(ip) = conn.destination_ip.trim().parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if is_reserved_or_non_public_v4(ip) {
+            continue;
+        }
+        if seen.insert(ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+/// Strictly validate observed domestic IM IPv4 addresses against `Country.mmdb` (never falling
+/// back to coarse tables when MMDB is present) and merge any newly discovered `/24` CIDRs into
+/// the rolling disk cache.
+///
+/// Fast-paths with zero MMDB I/O and zero disk writes whenever every candidate `/24` is already
+/// present in the active non-expired cache. Never triggers a live L3 reload so active IM
+/// connections are never interrupted; newly learned `/24` blocks automatically take effect on
+/// the next TUN start or L3 reload.
+pub fn record_observed_domestic_im_ips(
+    data_dir: &Path,
+    runtime_dir: &Path,
+    fake_ip_ranges: &[&str],
+    observed_ips: &[Ipv4Addr],
+) -> DomesticImBypassRefreshResult {
+    record_observed_domestic_im_ips_with_mmdb_at(
+        data_dir,
+        runtime_dir,
+        fake_ip_ranges,
+        observed_ips,
+        None,
+        Utc::now(),
+    )
+}
+
+fn record_observed_domestic_im_ips_with_mmdb_at(
+    data_dir: &Path,
+    runtime_dir: &Path,
+    fake_ip_ranges: &[&str],
+    observed_ips: &[Ipv4Addr],
+    injected_mmdb: Option<&MmdbCountryReader>,
+    now: DateTime<Utc>,
+) -> DomesticImBypassRefreshResult {
+    if observed_ips.is_empty() {
+        let status = read_cache_status_at(data_dir, now);
+        return DomesticImBypassRefreshResult {
+            total_count: status.count,
+            cidrs: status.cached_cidrs,
+            added_count: 0,
+            updated_at: status.updated_at,
+            changed: false,
+            domains_queried: 0,
+            domains_resolved: 0,
+        };
+    }
+
+    // Quick check against current active cache: skip loading Country.mmdb & rewriting disk
+    // if every observed `/24` is already cached.
+    let snap = load_cache_snapshot_at(data_dir, now);
+    let existing_set: HashSet<String> = snap
+        .active_entries
+        .iter()
+        .take(MAX_DOMESTIC_IM_BYPASS_CIDRS)
+        .map(|e| e.cidr.clone())
+        .collect();
+    let mut unseen_ips: Vec<Ipv4Addr> = Vec::new();
+    let mut unseen_cidrs_seen: HashSet<String> = HashSet::new();
+    for &ip in observed_ips {
+        let o = ip.octets();
+        let candidate_cidr = format!("{}.{}.{}.0/24", o[0], o[1], o[2]);
+        if !existing_set.contains(&candidate_cidr) && unseen_cidrs_seen.insert(candidate_cidr) {
+            unseen_ips.push(ip);
+        }
+    }
+    if unseen_ips.is_empty() {
+        let preserved: Vec<String> = snap
+            .active_entries
+            .into_iter()
+            .filter_map(|e| validate_bypass_slash24_str(&e.cidr, fake_ip_ranges))
+            .take(MAX_DOMESTIC_IM_BYPASS_CIDRS)
+            .collect();
+        let total_count = preserved.len();
+        return DomesticImBypassRefreshResult {
+            cidrs: preserved,
+            added_count: 0,
+            total_count,
+            updated_at: snap.valid_updated_at.map(|(s, _)| s),
+            changed: false,
+            domains_queried: 0,
+            domains_resolved: 0,
+        };
+    }
+
+    let owned_mmdb = if injected_mmdb.is_none() {
+        locate_mmdb_path(runtime_dir).and_then(|p| MmdbCountryReader::from_file(&p))
+    } else {
+        None
+    };
+    let mmdb_ref = injected_mmdb.or(owned_mmdb.as_ref());
+
+    let mut fresh_cidrs: Vec<String> = Vec::new();
+    for ip in unseen_ips {
+        if let Some(cidr) = ipv4_to_validated_bypass_slash24(ip, mmdb_ref, fake_ip_ranges) {
+            fresh_cidrs.push(cidr);
+        }
+    }
+    if fresh_cidrs.is_empty() {
+        let preserved: Vec<String> = snap
+            .active_entries
+            .into_iter()
+            .filter_map(|e| validate_bypass_slash24_str(&e.cidr, fake_ip_ranges))
+            .take(MAX_DOMESTIC_IM_BYPASS_CIDRS)
+            .collect();
+        let total_count = preserved.len();
+        return DomesticImBypassRefreshResult {
+            cidrs: preserved,
+            added_count: 0,
+            total_count,
+            updated_at: snap.valid_updated_at.map(|(s, _)| s),
+            changed: false,
+            domains_queried: 0,
+            domains_resolved: 0,
+        };
+    }
+
+    merge_and_persist_cache_at(data_dir, &fresh_cidrs, 0, fresh_cidrs.len(), fake_ip_ranges, now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1205,5 +1415,91 @@ mod tests {
             &["198.18.0.0/15", collide_a.as_str()],
         );
         assert_eq!(filtered, vec![cidr_b]);
+    }
+
+    #[test]
+    fn runtime_observed_domestic_im_connections_capture_bare_ip_pools_and_reject_noise() {
+        let mk_conn = |process: &str,
+                       chains: &[&str],
+                       conn_type: &str,
+                       host: &str,
+                       dst_ip: String,
+                       dst_port: &str| ActiveConnection {
+            process: process.to_string(),
+            chains: chains.iter().map(|s| s.to_string()).collect(),
+            conn_type: conn_type.to_string(),
+            host: host.to_string(),
+            destination_ip: dst_ip,
+            destination_port: dst_port.to_string(),
+            ..Default::default()
+        };
+
+        // Construct test IPv4s programmatically (left branch < 128 = CN, right branch >= 128 = SG).
+        let ip_qq_443 = Ipv4Addr::new(39, 156, 125, 20);
+        let ip_qq_14000 = Ipv4Addr::new(39, 156, 140, 12);
+        let ip_wechat_sg = Ipv4Addr::new(223, 5, 5, 8);
+        let ip_browser = Ipv4Addr::new(223, 6, 6, 6);
+        let ip_chrome = Ipv4Addr::new(39, 156, 126, 9);
+        let ip_proxied = Ipv4Addr::new(1, 1, 1, 1);
+        let ip_high_port = Ipv4Addr::new(39, 156, 127, 1);
+        let ip_non_tun = Ipv4Addr::new(39, 156, 128, 1);
+        let ip_fake = Ipv4Addr::new(198, 19, 0, 5);
+
+        let conns = vec![
+            // Valid: NTQQ hard-coded carrier IP pool over TUN DIRECT on :443 and :14000
+            mk_conn("QQ.exe", &["DIRECT"], "Tun", "", ip_qq_443.to_string(), "443"),
+            mk_conn("QQEX.exe", &["DIRECT"], "Tun", "", ip_qq_14000.to_string(), "14000"),
+            // Valid: WeChat direct IM domain
+            mk_conn("WeChat.exe", &["DIRECT"], "Tun", "szlong.weixin.qq.com", ip_wechat_sg.to_string(), "443"),
+            // Rejected: QQ embedded browser visiting unrelated third-party site
+            mk_conn("QQ.exe", &["DIRECT"], "Tun", "random.example.org", ip_browser.to_string(), "443"),
+            // Rejected: non-IM process
+            mk_conn("chrome.exe", &["DIRECT"], "Tun", "", ip_chrome.to_string(), "443"),
+            // Rejected: proxied connection (not pure DIRECT)
+            mk_conn("QQ.exe", &["PROXY", "DIRECT"], "Tun", "", ip_proxied.to_string(), "443"),
+            // Rejected: non-IM random high port on bare IP
+            mk_conn("QQ.exe", &["DIRECT"], "Tun", "", ip_high_port.to_string(), "54321"),
+            // Rejected: non-TUN mixed proxy connection
+            mk_conn("QQ.exe", &["DIRECT"], "HTTP", "", ip_non_tun.to_string(), "443"),
+            // Rejected: Fake-IP / LAN
+            mk_conn("QQ.exe", &["DIRECT"], "Tun", "", ip_fake.to_string(), "443"),
+        ];
+
+        let extracted = extract_observed_domestic_im_direct_ipv4s(&conns);
+        assert_eq!(extracted, vec![ip_qq_443, ip_qq_14000, ip_wechat_sg]);
+
+        // Persist through strict MMDB verification (left branch <128 = CN, right >=128 = SG):
+        // ip_qq_443 & ip_qq_14000 pass CN, while ip_wechat_sg is rejected as SG by MMDB!
+        let tmp = TempTestDir::new("observed-im");
+        let mmdb = MmdbCountryReader::from_bytes(build_two_branch_test_mmdb(Some("CN"), "SG"))
+            .expect("valid test MMDB");
+        let t0 = DateTime::parse_from_rfc3339("2026-12-07T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let res = record_observed_domestic_im_ips_with_mmdb_at(
+            tmp.path(),
+            tmp.path(),
+            &["198.18.0.0/15", "198.19.0.1/16"],
+            &extracted,
+            Some(&mmdb),
+            t0,
+        );
+        let expected_cidr_1 = format!("{}/24", Ipv4Addr::new(39, 156, 125, 0));
+        let expected_cidr_2 = format!("{}/24", Ipv4Addr::new(39, 156, 140, 0));
+        assert!(res.changed);
+        assert_eq!(res.added_count, 2);
+        assert_eq!(res.cidrs, vec![expected_cidr_1, expected_cidr_2]);
+
+        // Re-observing the same `/24`s is a zero-write no-op.
+        let res_noop = record_observed_domestic_im_ips_with_mmdb_at(
+            tmp.path(),
+            tmp.path(),
+            &["198.18.0.0/15", "198.19.0.1/16"],
+            &[Ipv4Addr::new(39, 156, 125, 99)],
+            Some(&mmdb),
+            t0 + TimeDelta::seconds(60),
+        );
+        assert!(!res_noop.changed);
+        assert_eq!(res_noop.added_count, 0);
     }
 }

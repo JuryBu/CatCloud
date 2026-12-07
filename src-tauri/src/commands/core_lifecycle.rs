@@ -132,6 +132,12 @@ pub(crate) fn check_third_party_tun_conflict_for_cfg(
 pub(in crate::commands) fn format_tun_activation_failure_reason(last_error: Option<&str>) -> String {
     let raw = last_error.map(str::trim).unwrap_or_default();
     let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("tun activation timed out") {
+        return format!(
+            "虚拟网卡（TUN）激活超时（疑似系统虚拟网卡驱动阻塞或残留），已自动回滚设置：{}",
+            format_mihomo_error_for_user(raw)
+        );
+    }
     if lower.contains("already exists") || lower.contains("file exists") {
         return "虚拟网卡地址或接口与系统中其他代理软件冲突（The object already exists），已自动回滚；请先关闭第三方代理软件的虚拟网卡后再试".to_string();
     }
@@ -145,6 +151,99 @@ pub(in crate::commands) fn format_tun_activation_failure_reason(last_error: Opti
         );
     }
     "代理核心已启动，但虚拟网卡（TUN）未能成功激活，已自动回滚设置；请查看运行日志或检查系统网络适配器".to_string()
+}
+
+/// Rotate the configured TUN device name to the next clean fallback slot to self-heal
+/// Windows Wintun phantom adapter corruption (`CM_PROB_PHANTOM` / `0x1F` / `0xC00002F0`),
+/// cycling `CatCloud` -> `CatCloud2` -> `CatCloud3` -> `CatCloud4` -> `CatCloud` (and
+/// preserving any custom base prefix while respecting the 32-byte service `yaml_guard` cap).
+pub(in crate::commands) fn next_fallback_tun_device_name(current: &str) -> String {
+    const MAX_TUN_DEVICE_NAME_BYTES: usize = 32;
+    let trimmed = current.trim();
+    if trimmed.is_empty() {
+        return "CatCloud2".to_string();
+    }
+    let digits_start = trimmed
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let (raw_base, suffix) = trimmed.split_at(digits_start);
+    let base = if raw_base.trim().is_empty() {
+        "CatCloud"
+    } else {
+        raw_base.trim()
+    };
+    let next_idx: u32 = match suffix.parse::<u32>() {
+        Ok(2) => 3,
+        Ok(3) => 4,
+        Ok(n) if n >= 4 => 1,
+        _ => 2,
+    };
+    let suffix_str = if next_idx <= 1 {
+        String::new()
+    } else {
+        next_idx.to_string()
+    };
+    let max_base_bytes = MAX_TUN_DEVICE_NAME_BYTES.saturating_sub(suffix_str.len());
+    let mut end = base.len().min(max_base_bytes);
+    while end > 0 && !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    let safe_base = if end == 0 { "CatCloud" } else { &base[..end] };
+    format!("{safe_base}{suffix_str}")
+}
+
+/// Decide whether a failed TUN activation should automatically retry once with a rotated
+/// fallback device name. Explicitly allows timeout diagnostics (`TUN activation timed out ...`)
+/// while excluding explicit elevation/permission failures and third-party address conflicts.
+pub(in crate::commands) fn should_retry_tun_with_alternate_device_name(
+    eff_tun_enabled: bool,
+    tun_active_in_core: bool,
+    last_error: Option<&str>,
+) -> bool {
+    if !eff_tun_enabled || tun_active_in_core {
+        return false;
+    }
+    let lower = last_error.map(str::trim).unwrap_or_default().to_ascii_lowercase();
+    if lower.starts_with("tun activation timed out") {
+        return true;
+    }
+    if lower.contains("access is denied")
+        || lower.contains("permission denied")
+        || lower.contains("elevation")
+        || lower.contains("already exists")
+        || lower.contains("file exists")
+    {
+        return false;
+    }
+    true
+}
+
+/// Persist only the rotated `tun.device_name` to disk (loaded fresh from `config.json` so
+/// transient in-memory boot overrides like `boot_cfg.system_proxy = false` are never flushed),
+/// update `state.config`, and notify the frontend via `EVENT_CONFIG_UPDATED`.
+fn persist_rotated_tun_device_name(app: &AppHandle, state: &AppState, alt_dev: &str) {
+    let mut disk_cfg =
+        config::load_or_default(&state.paths).unwrap_or_else(|_| state.clone_config());
+    disk_cfg.tun.device_name = alt_dev.to_string();
+    if let Err(err) = config::save(&state.paths, &disk_cfg) {
+        state.log_app_event(
+            "warning",
+            "虚拟网卡",
+            &format!("自动换名「{alt_dev}」激活成功，但写入 config.json 失败：{err}"),
+        );
+        return;
+    }
+    let mut updated_mem: Option<AppConfig> = None;
+    if let Ok(mut guard) = state.config.write() {
+        let mut next_mem = (**guard).clone();
+        next_mem.tun.device_name = alt_dev.to_string();
+        *guard = Arc::new(next_mem.clone());
+        updated_mem = Some(next_mem);
+    }
+    if let Some(mem_cfg) = updated_mem {
+        let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&mem_cfg));
+    }
 }
 
 pub(in crate::commands) fn refresh_node_proxy_name_map(state: &AppState) {
@@ -522,12 +621,12 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
     let _ = std::fs::remove_file(&tmp_yaml);
 
     let start_req = CoreStartRequest {
-        binary_path,
+        binary_path: binary_path.clone(),
         working_dir: state.paths.runtime_dir.clone(),
-        config_path: runtime_yaml,
+        config_path: runtime_yaml.clone(),
         config: eff_cfg.clone(),
         allocated_ports: allocated.clone(),
-        controller_host,
+        controller_host: controller_host.clone(),
         controller_secret: secret.clone(),
         node_count: compiled.stats.total_proxies,
         rule_count: compiled.stats.total_rules,
@@ -535,11 +634,210 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         detach_on_drop: false,
     };
 
-    let status = state.adapter.start(start_req).await.map_err(|e| {
+    let mut status = state.adapter.start(start_req).await.map_err(|e| {
         let msg = format_mihomo_error_for_user(&format!("启动代理核心失败：{e}"));
         state.log_app_event("error", "核心", &msg);
         msg
     })?;
+
+    // Windows Wintun phantom-device self-heal: when an abrupt reboot or rapid stop/start leaves
+    // the previous Wintun device node wedged in `CM_PROB_PHANTOM` (`0x1F` / `0xC00002F0`),
+    // recreating the same adapter name hangs silently until activation timeout. Compile and
+    // verify the rotated config FIRST (before stopping the live core), then swap and retry once.
+    if cfg!(target_os = "windows")
+        && should_retry_tun_with_alternate_device_name(
+            eff_tun,
+            status.tun_active_in_core,
+            status.last_error.as_deref(),
+        )
+    {
+        let prev_dev_raw = eff_cfg.tun.device_name.trim().to_string();
+        let prev_dev_display = if prev_dev_raw.is_empty() {
+            "CatCloud".to_string()
+        } else {
+            prev_dev_raw.clone()
+        };
+        let alt_dev = next_fallback_tun_device_name(&prev_dev_display);
+        if alt_dev != prev_dev_display {
+            let mut retry_eff_cfg = eff_cfg.clone();
+            retry_eff_cfg.tun.device_name = alt_dev.clone();
+            let retry_input = CompileInput {
+                config: &retry_eff_cfg,
+                nodes: &nodes,
+                groups: &groups,
+                relays: &relays,
+                controller_secret: &secret,
+                allocated_ports: &allocated,
+                extra_prepend_rules: &extra_rules,
+                extra_fake_ip_filters: &extra_filters,
+                group_filtered_members: &empty_filter,
+            };
+            let retry_ok_compiled = compile_mihomo_config_with_tun_excludes(
+                &retry_input,
+                Some(&state.paths.runtime_dir),
+                &im_bypass_cidrs,
+            )
+            .ok()
+            .filter(|c| c.validation.ok);
+            if let Some(retry_compiled) = retry_ok_compiled {
+                let retry_tmp = state.paths.runtime_dir.join(format!(
+                    "runtime.{}.yaml.tmp",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                let verified = std::fs::write(&retry_tmp, retry_compiled.yaml.as_bytes()).is_ok()
+                    && verify_config_with_binary(
+                        &binary_path,
+                        &state.paths.runtime_dir,
+                        &retry_tmp,
+                        Duration::from_secs(8),
+                    )
+                    .await
+                    .is_ok();
+                let _ = std::fs::remove_file(&retry_tmp);
+                if verified {
+                    state.log_app_event(
+                        "warning",
+                        "虚拟网卡",
+                        &format!(
+                            "虚拟网卡「{prev_dev_display}」首次激活超时（疑似 Windows Wintun 幽灵设备残留），正在自动换用「{alt_dev}」重试一次…"
+                        ),
+                    );
+                    let initial_tun_error = status.last_error.clone();
+                    let _ = state.adapter.stop().await;
+                    if AppPaths::atomic_write(&runtime_yaml, retry_compiled.yaml.as_bytes()).is_ok() {
+                        let retry_req = CoreStartRequest {
+                            binary_path: binary_path.clone(),
+                            working_dir: state.paths.runtime_dir.clone(),
+                            config_path: runtime_yaml.clone(),
+                            config: retry_eff_cfg.clone(),
+                            allocated_ports: allocated.clone(),
+                            controller_host: controller_host.clone(),
+                            controller_secret: secret.clone(),
+                            node_count: retry_compiled.stats.total_proxies,
+                            rule_count: retry_compiled.stats.total_rules,
+                            active_selections: retry_compiled.active_selections.clone(),
+                            detach_on_drop: false,
+                        };
+                        match state.adapter.start(retry_req).await {
+                            Ok(retry_status) if retry_status.running && retry_status.tun_active_in_core => {
+                                status = retry_status;
+                                compiled = retry_compiled;
+                                eff_cfg = retry_eff_cfg;
+                                persist_rotated_tun_device_name(app, state, &alt_dev);
+                                state.log_app_event(
+                                    "info",
+                                    "虚拟网卡",
+                                    &format!(
+                                        "虚拟网卡已自愈：原名称「{prev_dev_display}」疑似 Wintun 幽灵残留，已自动切换并持久化为「{alt_dev}」"
+                                    ),
+                                );
+                            }
+                            Ok(retry_status) if retry_status.running => {
+                                // Keep disk `runtime.yaml`, `eff_cfg`, and `hot_reload` baseline
+                                // strictly aligned with the live retry process (do NOT persist
+                                // `alt_dev` to `config.json` since TUN did not activate).
+                                status = retry_status;
+                                compiled = retry_compiled;
+                                eff_cfg = retry_eff_cfg;
+                            }
+                            other => {
+                                let retry_err_text = match other {
+                                    Err(err) => Some(err.to_string()),
+                                    Ok(st_dead) => st_dead.last_error.or(initial_tun_error.clone()),
+                                };
+                                let _ = AppPaths::atomic_write(&runtime_yaml, compiled.yaml.as_bytes());
+                                // Retry core failed to stay up: if system proxy is configured,
+                                // cleanly recover with TUN disabled so we NEVER leave a dead core
+                                // behind an active OS system proxy blackhole.
+                                let mut recovered = false;
+                                if cfg.system_proxy.enabled {
+                                    let mut fallback_eff_cfg = eff_cfg.clone();
+                                    fallback_eff_cfg.tun.enabled = false;
+                                    let fallback_input = CompileInput {
+                                        config: &fallback_eff_cfg,
+                                        nodes: &nodes,
+                                        groups: &groups,
+                                        relays: &relays,
+                                        controller_secret: &secret,
+                                        allocated_ports: &allocated,
+                                        extra_prepend_rules: &extra_rules,
+                                        extra_fake_ip_filters: &extra_filters,
+                                        group_filtered_members: &empty_filter,
+                                    };
+                                    if let Ok(fb_compiled) = compile_mihomo_config_with_tun_excludes(
+                                        &fallback_input,
+                                        Some(&state.paths.runtime_dir),
+                                        &[],
+                                    ) {
+                                        if fb_compiled.validation.ok
+                                            && AppPaths::atomic_write(
+                                                &runtime_yaml,
+                                                fb_compiled.yaml.as_bytes(),
+                                            )
+                                            .is_ok()
+                                        {
+                                            let fb_req = CoreStartRequest {
+                                                binary_path: binary_path.clone(),
+                                                working_dir: state.paths.runtime_dir.clone(),
+                                                config_path: runtime_yaml.clone(),
+                                                config: fallback_eff_cfg.clone(),
+                                                allocated_ports: allocated.clone(),
+                                                controller_host: controller_host.clone(),
+                                                controller_secret: secret.clone(),
+                                                node_count: fb_compiled.stats.total_proxies,
+                                                rule_count: fb_compiled.stats.total_rules,
+                                                active_selections: fb_compiled
+                                                    .active_selections
+                                                    .clone(),
+                                                detach_on_drop: false,
+                                            };
+                                            if let Ok(mut fb_status) =
+                                                state.adapter.start(fb_req).await
+                                            {
+                                                if fb_status.running {
+                                                    if fb_status.last_error.is_none() {
+                                                        fb_status.last_error = retry_err_text
+                                                            .clone()
+                                                            .or(initial_tun_error.clone());
+                                                    }
+                                                    status = fb_status;
+                                                    compiled = fb_compiled;
+                                                    eff_cfg = fallback_eff_cfg;
+                                                    recovered = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !recovered {
+                                    status = state.adapter.status().await;
+                                    if status.last_error.is_none() {
+                                        status.last_error =
+                                            retry_err_text.or(initial_tun_error);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        status = state.adapter.status().await;
+                    }
+                }
+            }
+        }
+    }
+
+    if !status.running {
+        state.stop_streams();
+        let stopped_rt = state.adapter.status().await;
+        state.update_cached_runtime(stopped_rt);
+        let reason = format_tun_activation_failure_reason(status.last_error.as_deref());
+        state.set_tun_fallback_reason(Some(reason.clone()));
+        state.set_app_error(reason.clone());
+        state.log_app_event("error", "核心", &reason);
+        crate::commands::emit_runtime_snapshot(app, state);
+        sync_tray_and_window_side_effects(app, state, &cfg);
+        return Err(reason);
+    }
 
     let loaded_nodes_count = compiled.stats.total_proxies;
     let loaded_relays_count = compiled.stats.relay_proxies;
@@ -1463,21 +1761,95 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
     } else {
         prev_im_cidrs.clone()
     };
-    let outcome = state
+    let allow_tun_reload = is_tun_privilege_ready(state) || live_tun_preserved;
+    let mut outcome = state
         .hot_reload
         .apply_disk_reload(DiskReloadOptions {
             force,
             verify_with_binary: true,
             allow_l3_restart,
-            allow_tun: is_tun_privilege_ready(state) || live_tun_preserved,
-            extra_prepend_rules: extra_rules,
-            extra_fake_ip_filters: extra_filters,
+            allow_tun: allow_tun_reload,
+            extra_prepend_rules: extra_rules.clone(),
+            extra_fake_ip_filters: extra_filters.clone(),
             extra_tun_route_exclude_cidrs: reload_im_cidrs.clone(),
             ..DiskReloadOptions::default()
         })
         .await;
 
-    let status = state.adapter.status().await;
+    let mut status = state.adapter.status().await;
+
+    // Windows Wintun phantom-device self-heal on live L3 TUN enable (e.g. toggling TUN on
+    // from Home/Tray/Settings/Hotkey while the core is already running in system-proxy mode).
+    if cfg!(target_os = "windows")
+        && outcome.applied
+        && outcome.level == ReloadLevel::L3CoreRestart
+        && allow_l3_restart
+        && allow_tun_reload
+        && effective_target_cfg.tun.enabled
+        && status.running
+        && should_retry_tun_with_alternate_device_name(
+            true,
+            status.tun_active_in_core,
+            status.last_error.as_deref(),
+        )
+    {
+        let prev_dev_raw = effective_target_cfg.tun.device_name.trim().to_string();
+        let prev_dev_display = if prev_dev_raw.is_empty() {
+            "CatCloud".to_string()
+        } else {
+            prev_dev_raw.clone()
+        };
+        let alt_dev = next_fallback_tun_device_name(&prev_dev_display);
+        if alt_dev != prev_dev_display {
+            let orig_disk_cfg =
+                config::load_or_default(&state.paths).unwrap_or_else(|_| effective_target_cfg.clone());
+            let mut rotated_disk_cfg = orig_disk_cfg.clone();
+            rotated_disk_cfg.tun.device_name = alt_dev.clone();
+            if config::save(&state.paths, &rotated_disk_cfg).is_ok() {
+                state.log_app_event(
+                    "warning",
+                    "虚拟网卡",
+                    &format!(
+                        "运行态开启虚拟网卡「{prev_dev_display}」首次激活超时（疑似 Windows Wintun 幽灵设备残留），正在自动换用「{alt_dev}」重试一次…"
+                    ),
+                );
+                let retry_outcome = state
+                    .hot_reload
+                    .apply_disk_reload(DiskReloadOptions {
+                        force: true,
+                        verify_with_binary: true,
+                        allow_l3_restart: true,
+                        allow_tun: allow_tun_reload,
+                        extra_prepend_rules: extra_rules,
+                        extra_fake_ip_filters: extra_filters,
+                        extra_tun_route_exclude_cidrs: reload_im_cidrs.clone(),
+                        ..DiskReloadOptions::default()
+                    })
+                    .await;
+                let retry_status = state.adapter.status().await;
+                if retry_outcome.applied && retry_status.running && retry_status.tun_active_in_core
+                {
+                    outcome = retry_outcome;
+                    status = retry_status;
+                    persist_rotated_tun_device_name(app, state, &alt_dev);
+                    state.log_app_event(
+                        "info",
+                        "虚拟网卡",
+                        &format!(
+                            "运行态虚拟网卡已自愈：原名称「{prev_dev_display}」疑似 Wintun 幽灵残留，已自动切换并持久化为「{alt_dev}」"
+                        ),
+                    );
+                } else {
+                    let _ = config::save(&state.paths, &orig_disk_cfg);
+                    if retry_outcome.applied {
+                        outcome = retry_outcome;
+                        status = retry_status;
+                    }
+                }
+            }
+        }
+    }
+
     let new_secret = state.adapter.controller_secret().await;
     state.update_cached_runtime(status.clone());
     let cfg = state.snapshot_config();

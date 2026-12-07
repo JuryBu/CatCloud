@@ -47,6 +47,7 @@ pub(super) enum WatchdogFailoverTrigger {
     },
     RepeatedSessionStorm {
         burst_count: usize,
+        window_secs: u64,
         strikes_in_window: u32,
     },
 }
@@ -143,7 +144,11 @@ pub(super) fn resolve_node_compiled_proxy(st: &AppState, nodes: &[NodeSummary], 
 pub(super) enum WatchdogTickDecision {
     HoldHealthy,
     HoldTransient { count: u32, threshold: u32 },
-    HoldStormFirstStrike { burst_count: usize, strikes: u32 },
+    HoldStormFirstStrike {
+        burst_count: usize,
+        window_secs: u64,
+        strikes: u32,
+    },
     HoldCooldown,
     Trigger(WatchdogFailoverTrigger),
 }
@@ -266,6 +271,7 @@ pub(super) fn evaluate_storm_assisted_tick(
             } else {
                 WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::RepeatedSessionStorm {
                     burst_count: alert.burst_count,
+                    window_secs: alert.window_secs,
                     strikes_in_window,
                 })
             }
@@ -281,6 +287,7 @@ pub(super) fn evaluate_storm_assisted_tick(
             if strikes_in_window < WATCHDOG_STORM_STRIKE_THRESHOLD {
                 WatchdogTickDecision::HoldStormFirstStrike {
                     burst_count: alert.burst_count,
+                    window_secs: alert.window_secs,
                     strikes: strikes_in_window,
                 }
             } else if !cooldown_elapsed {
@@ -288,6 +295,7 @@ pub(super) fn evaluate_storm_assisted_tick(
             } else {
                 WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::RepeatedSessionStorm {
                     burst_count: alert.burst_count,
+                    window_secs: alert.window_secs,
                     strikes_in_window,
                 })
             }
@@ -306,6 +314,16 @@ pub(super) fn format_dual_probe_summary(health: DualProbeHealth) -> String {
     }
 }
 
+pub(super) fn format_storm_window_desc(window_secs: u64, burst_count: usize) -> String {
+    if window_secs <= 15 {
+        format!("{window_secs} 秒内突发 {burst_count} 次失败")
+    } else if window_secs % 60 == 0 {
+        format!("{} 分钟内持续 {burst_count} 次失败", window_secs / 60)
+    } else {
+        format!("{window_secs} 秒内持续 {burst_count} 次失败")
+    }
+}
+
 pub(super) fn format_trigger_reason(trigger: WatchdogFailoverTrigger) -> String {
     match trigger {
         WatchdogFailoverTrigger::TotalOutage { fail_count } => {
@@ -319,9 +337,11 @@ pub(super) fn format_trigger_reason(trigger: WatchdogFailoverTrigger) -> String 
         }
         WatchdogFailoverTrigger::RepeatedSessionStorm {
             burst_count,
+            window_secs,
             strikes_in_window,
         } => {
-            format!("当前节点在 15 分钟内第 {strikes_in_window} 次突发连接断流风暴（10 秒内 {burst_count} 次失败）")
+            let win_desc = format_storm_window_desc(window_secs, burst_count);
+            format!("当前节点在 15 分钟内第 {strikes_in_window} 次触发连接断流风暴（{win_desc}）")
         }
     }
 }
@@ -1017,6 +1037,7 @@ mod tests {
         ];
         let trigger = WatchdogFailoverTrigger::RepeatedSessionStorm {
             burst_count: 10,
+            window_secs: 10,
             strikes_in_window: 2,
         };
 

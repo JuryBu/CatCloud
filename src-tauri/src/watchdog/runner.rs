@@ -516,13 +516,15 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         }
                         WatchdogTickDecision::HoldStormFirstStrike {
                             burst_count,
+                            window_secs,
                             strikes,
                         } => {
+                            let win_desc = super::policy::format_storm_window_desc(window_secs, burst_count);
                             st.log_app_event(
                                 "warning",
                                 "自动切优",
                                 &format!(
-                                    "分组「{}」当前节点「{}」在 10 秒内出现 {burst_count} 次连接断流风暴，实时复测已自愈（15 分钟内第 {strikes} 次观察，暂保持当前节点）",
+                                    "分组「{}」当前节点「{}」出现连接断流风暴（{win_desc}），实时复测已自愈（15 分钟内第 {strikes} 次观察，暂保持当前节点）",
                                     group.name, active_node.name
                                 ),
                             );
@@ -1020,10 +1022,14 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                     ),
                                                     WatchdogFailoverTrigger::RepeatedSessionStorm {
                                                         burst_count,
+                                                        window_secs,
                                                         strikes_in_window,
-                                                    } => format!(
-                                                        "原节点在 15 分钟内第 {strikes_in_window} 次突发断流风暴（10 秒内 {burst_count} 次失败），已自动切换至{health_tag}节点（{verified_delay_ms} ms，{conn_action_note}）"
-                                                    ),
+                                                    } => {
+                                                        let win_desc = super::policy::format_storm_window_desc(window_secs, burst_count);
+                                                        format!(
+                                                            "原节点在 15 分钟内第 {strikes_in_window} 次触发断流风暴（{win_desc}），已自动切换至{health_tag}节点（{verified_delay_ms} ms，{conn_action_note}）"
+                                                        )
+                                                    }
                                                 };
 
                                                 let updated_pool = st.snapshot_node_health_pool();
@@ -1462,6 +1468,7 @@ mod tests {
         let storm_alert = SessionStormAlert {
             group_name: "AI".to_string(),
             burst_count: 10,
+            window_secs: 10,
             triggered_at: now,
         };
         let mut fails = 0u32;

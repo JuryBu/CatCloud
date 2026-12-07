@@ -736,8 +736,8 @@ export const en: DeepStringDict<TranslationDict> = {
     degradedBadge: "Degraded",
     testedAtLatency: "Latency tested",
     testedAtSpeed: "Speed tested",
-    cooldownSec: "Auto-switch paused {sec}s",
-    cooldownActive: "Auto-switch paused",
+    cooldownSec: "Cooling down {sec}s",
+    cooldownActive: "Cooling down",
     cooldownRetryHint: "Background guard paused auto-switching to this node after a connectivity failure; rechecking in ~{sec}s (manual use & speed tests unaffected)",
     cooldownHint: "Background guard paused auto-switching to this node (manual use & speed tests unaffected)",
     reasonPrefix: "Reason: ",
@@ -757,6 +757,10 @@ export const en: DeepStringDict<TranslationDict> = {
     activeFiltersCount: "{count} active",
     probeOptionsBtn: "Test Options",
     keepaliveActiveTag: "60s On",
+    keepaliveOk: "Keepalive OK",
+    keepaliveFailed: "Keepalive Drop",
+    keepaliveHistoricalOk: "Past Keepalive",
+    keepaliveHistoricalTooltip: "Historical 60s keepalive record; current latency probe timed out",
   },
   groups: {
     clearActiveProtectedConfirm:

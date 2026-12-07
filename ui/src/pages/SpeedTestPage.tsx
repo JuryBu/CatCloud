@@ -2067,7 +2067,7 @@ export function SpeedTestPage({
       ) {
         bandwidthOk += 1;
       }
-      if (snap?.keepalive_60s_ok === true) {
+      if (snap?.keepalive_60s_ok === true && resolved.state !== "failed") {
         keepaliveOk += 1;
       }
     }

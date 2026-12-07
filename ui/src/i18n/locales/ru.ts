@@ -736,8 +736,8 @@ export const ru: DeepStringDict<TranslationDict> = {
     degradedBadge: "Понижен",
     testedAtLatency: "Пинг проверен",
     testedAtSpeed: "Скорость проверена",
-    cooldownSec: "Автовыбор пауза {sec}с",
-    cooldownActive: "Автовыбор пауза",
+    cooldownSec: "Охлаждение узла {sec}с",
+    cooldownActive: "Охлаждение узла",
     cooldownRetryHint: "Фоновая защита временно приостановила автовыбор этого узла после сбоя; повтор через ~{sec}с (ручной выбор и тесты доступны)",
     cooldownHint: "Фоновая защита временно приостановила автовыбор этого узла (ручной выбор и тесты доступны)",
     reasonPrefix: "Причина: ",
@@ -757,6 +757,10 @@ export const ru: DeepStringDict<TranslationDict> = {
     activeFiltersCount: "Выбрано: {count}",
     probeOptionsBtn: "Настройки теста",
     keepaliveActiveTag: "60с вкл",
+    keepaliveOk: "Связь 60с ОК",
+    keepaliveFailed: "Разрыв 60с",
+    keepaliveHistoricalOk: "Прошл. 60с ОК",
+    keepaliveHistoricalTooltip: "Архивная запись 60с удержания; текущий тест задержки истёк по таймауту",
   },
   groups: {
     clearActiveProtectedConfirm:

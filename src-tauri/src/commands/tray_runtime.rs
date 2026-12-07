@@ -1709,6 +1709,7 @@ pub(in crate::commands) fn format_mihomo_error_for_user(raw: &str) -> String {
     let is_service_or_start_err = trimmed.contains("后台提权服务")
         || trimmed.starts_with("启动代理核心失败")
         || trimmed.starts_with("通过后台提权服务")
+        || trimmed.starts_with("TUN activation timed out")
         || trimmed.contains("L3 core restart failed")
         || trimmed.contains("L2 hot reload failed")
         || trimmed.contains("Mihomo exited prematurely")

@@ -665,6 +665,7 @@ fn storm_assisted_tick_observes_first_self_healed_strike_and_migrates_gracefully
     let alert = SessionStormAlert {
         group_name: "测试多选组".to_string(),
         burst_count: 14,
+        window_secs: 10,
         triggered_at: t0,
     };
 
@@ -682,6 +683,7 @@ fn storm_assisted_tick_observes_first_self_healed_strike_and_migrates_gracefully
         ),
         WatchdogTickDecision::HoldStormFirstStrike {
             burst_count: 14,
+            window_secs: 10,
             strikes: 1,
         }
     );
@@ -690,6 +692,7 @@ fn storm_assisted_tick_observes_first_self_healed_strike_and_migrates_gracefully
     let alert2 = SessionStormAlert {
         group_name: "测试多选组".to_string(),
         burst_count: 18,
+        window_secs: 180,
         triggered_at: t0 + Duration::from_secs(300),
     };
     assert_eq!(
@@ -705,8 +708,18 @@ fn storm_assisted_tick_observes_first_self_healed_strike_and_migrates_gracefully
         ),
         WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::RepeatedSessionStorm {
             burst_count: 18,
+            window_secs: 180,
             strikes_in_window: 2,
         })
+    );
+    let reason_180 = format_trigger_reason(WatchdogFailoverTrigger::RepeatedSessionStorm {
+        burst_count: 8,
+        window_secs: 180,
+        strikes_in_window: 2,
+    });
+    assert!(
+        reason_180.contains("3 分钟内持续 8 次失败") && !reason_180.contains("10 秒内"),
+        "180s sustained storm reason must report 3-minute window, got: {reason_180}"
     );
 
     // 3. Storm + active node actually dead right now -> immediate TotalOutage escalation
@@ -734,6 +747,7 @@ fn storm_assisted_tick_observes_first_self_healed_strike_and_migrates_gracefully
 fn repeated_session_storm_and_total_outage_honor_switch_mode_even_under_high_throughput() {
     let storm_trigger = WatchdogFailoverTrigger::RepeatedSessionStorm {
         burst_count: 12,
+        window_secs: 10,
         strikes_in_window: 2,
     };
     let outage_trigger = WatchdogFailoverTrigger::TotalOutage { fail_count: 2 };
@@ -873,6 +887,7 @@ fn failover_candidate_prioritization_diversifies_provider_prefers_preaccel_and_r
     ];
     let storm = WatchdogFailoverTrigger::RepeatedSessionStorm {
         burst_count: 8,
+        window_secs: 10,
         strikes_in_window: 2,
     };
 
@@ -1116,4 +1131,75 @@ fn session_storm_reset_after_switch_drops_departing_closed_pipe_burst() {
         .expect("genuine post-grace burst on new node must still trigger storm detection");
     assert_eq!(genuine.group_name, "台湾多选组");
     assert_eq!(genuine.burst_count, 6);
+}
+
+#[test]
+fn session_storm_sustained_180s_window_catches_periodic_dripping_failures() {
+    let mut tracker = SessionStormTracker::new();
+    let t0 = Instant::now();
+    let line = "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:50970(cockpit-tools.exe) --> daily-cloudcode-pa.googleapis.com:443 error: failed to create session: context deadline exceeded";
+
+    // Periodic dripping failures: 3 errors at t=0s, 3 errors at t=40s, 1 error at t=80s (7 total).
+    // Short 10s burst window never exceeds 3, so it stays silent until the 8th error in 180s.
+    for wave_sec in [0u64, 40u64] {
+        for i in 0..3u64 {
+            assert!(
+                tracker
+                    .observe_log(
+                        "warning",
+                        line,
+                        t0 + Duration::from_secs(wave_sec) + Duration::from_millis(i * 300),
+                    )
+                    .is_none(),
+                "waves 1..2 (<=6 errors spaced 40s apart) must not fire prematurely"
+            );
+        }
+    }
+    assert!(
+        tracker
+            .observe_log("warning", line, t0 + Duration::from_secs(80))
+            .is_none(),
+        "7th dripping error within 180s must not fire before sustained threshold 8"
+    );
+    let alert = tracker
+        .observe_log("warning", line, t0 + Duration::from_secs(81))
+        .expect("8th dripping error within 180s must trigger sustained storm alert");
+    assert_eq!(alert.group_name, "台湾多选组");
+    assert_eq!(alert.burst_count, 8);
+    assert_eq!(alert.window_secs, 180);
+
+    // Sustained tracker map must remain bounded even when >32 distinct groups fail >10s apart.
+    let mut cap_tracker = SessionStormTracker::new();
+    let cap_t0 = Instant::now();
+    for idx in 0..50u64 {
+        let g_line = format!(
+            "[TCP] dial Group{idx} (match Match/) 127.0.0.1:50000(app.exe) --> example.com:443 error: context deadline exceeded"
+        );
+        let _ = cap_tracker.observe_log(
+            "warning",
+            &g_line,
+            cap_t0 + Duration::from_secs(idx * 2),
+        );
+    }
+    let _ = cap_tracker.drain_pending_alerts(cap_t0 + Duration::from_secs(120));
+
+    // Reset after switch must also clear the 180s sustained buffer.
+    let t1 = t0 + Duration::from_secs(100);
+    for i in 0..5u64 {
+        assert!(
+            tracker
+                .observe_log("warning", line, t1 + Duration::from_secs(i * 20))
+                .is_none()
+        );
+    }
+    tracker.reset_group_after_switch("台湾多选组", t1 + Duration::from_secs(85));
+    let t2 = t1 + Duration::from_secs(100);
+    for i in 0..4u64 {
+        assert!(
+            tracker
+                .observe_log("warning", line, t2 + Duration::from_secs(i * 15))
+                .is_none(),
+            "post-reset sustained errors must start from zero"
+        );
+    }
 }

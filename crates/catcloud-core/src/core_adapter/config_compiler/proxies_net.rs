@@ -1239,6 +1239,25 @@ pub fn resolve_effective_tun_device_and_inet4(
     };
     push_name(&cfg.tun.device_name);
     push_name("CatCloud");
+    // Include Wintun phantom self-heal rotation slots (`CatCloud2..4` and custom base `2..4`)
+    // so a transient adapter swap never falsely triggers third-party TUN conflict detection.
+    for slot in 2..=4u8 {
+        push_name(&format!("CatCloud{slot}"));
+    }
+    let trimmed_dev = cfg.tun.device_name.trim();
+    if !trimmed_dev.is_empty() {
+        let digits_start = trimmed_dev
+            .rfind(|c: char| !c.is_ascii_digit())
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+        let base = trimmed_dev[..digits_start].trim();
+        if !base.is_empty() && !base.eq_ignore_ascii_case("CatCloud") {
+            push_name(base);
+            for slot in 2..=4u8 {
+                push_name(&format!("{base}{slot}"));
+            }
+        }
+    }
 
     let mut effective_fake_ip = cfg.dns.fake_ip_range.clone();
 

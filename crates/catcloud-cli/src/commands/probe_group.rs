@@ -2,8 +2,14 @@
 
 use anyhow::{Context, Result};
 use catcloud_core::config;
-use catcloud_core::core_adapter::config_compiler::cascade_group_name_change_in_global_rules;
-use catcloud_core::core_adapter::{BinaryResolution, resolve_mihomo_binary};
+use catcloud_core::core_adapter::config_compiler::{
+    CompileInput, cascade_group_name_change_in_global_rules, compile_mihomo_config_with_tun_excludes,
+};
+use catcloud_core::core_adapter::port_guard::AllocatedPorts;
+use catcloud_core::core_adapter::{
+    BinaryResolution, MihomoAdapter, resolve_effective_controller_endpoint_info,
+    resolve_mihomo_binary,
+};
 use catcloud_core::models::{
     DEFAULT_COST_EFFECTIVE_FORMULA, FallbackPolicy, HostRelayAffinity, MultiGroup, MultiGroupMode,
     PreAccelRelay, ProbeDefinition, ProbeKind, ProxyNode, SwitchMode, is_ipv6_only_node,
@@ -692,7 +698,53 @@ async fn execute_probe_run(paths: &AppPaths, as_json: bool, args: ProbeRunArgs) 
                         }
                     }
 
+                    // Same-window reverse re-check against the default primary relay for hosts
+                    // that are NOT already verified direct-only (`entry_is_cn == 2`): prevents a
+                    // momentary target jitter from permanently locking a normal overseas host onto
+                    // a narrow backup relay.
+                    let mut false_positive_hosts: HashSet<String> = HashSet::new();
+                    if let Some(ref primary_relay) = active_relay {
+                        let mut recheck_reps: Vec<ProxyNode> = Vec::new();
+                        let mut recheck_host_by_id: HashMap<String, String> = HashMap::new();
+                        for host_key in &pending_hosts {
+                            if !run_matched_affinity_by_host.contains_key(host_key) {
+                                continue;
+                            }
+                            if let Some(rep) = rep_by_host.get(host_key) {
+                                if !rep.entry_direct_verified {
+                                    recheck_reps.push(rep.clone());
+                                    recheck_host_by_id.insert(rep.id.clone(), host_key.clone());
+                                }
+                            }
+                        }
+                        if !recheck_reps.is_empty() {
+                            if let Ok(primary_passed_ids) = Box::pin(probe_nodes_l0_via_relay(
+                                &mihomo_bin,
+                                &probe_temp_dir,
+                                job_guard.as_ref(),
+                                &recheck_reps,
+                                primary_relay,
+                                cfg.preaccel.skip_443_native,
+                            ))
+                            .await
+                            {
+                                for node_id in primary_passed_ids {
+                                    if let Some(host_key) = recheck_host_by_id.get(&node_id) {
+                                        run_matched_affinity_by_host.remove(host_key);
+                                        affinity_matched_hosts.remove(host_key);
+                                        confirmed_wrapped_fail_hosts.remove(host_key);
+                                        wrapped_ok_hosts.insert(host_key.clone());
+                                        false_positive_hosts.insert(host_key.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     for host_key in &pending_hosts {
+                        if false_positive_hosts.contains(host_key) {
+                            continue;
+                        }
                         let new_tested = tested_by_host.remove(host_key).unwrap_or_default();
                         let new_relays: Vec<String> = run_matched_affinity_by_host
                             .get(host_key)
@@ -717,6 +769,84 @@ async fn execute_probe_run(paths: &AppPaths, as_json: bool, args: ProbeRunArgs) 
                         }
                         if new_relays.is_empty() {
                             run_exhausted_affinity_hosts.insert(host_key.clone());
+                        }
+                    }
+
+                    // Move transient-jitter false-positive hosts out of `failed_wrapped_auto_ids`
+                    // and re-run them via the verified primary relay so they NEVER fall through
+                    // into bare-direct contrast and get misclassified as `entry_is_cn = 2`.
+                    if !false_positive_hosts.is_empty() {
+                        if let Some(ref primary_relay) = active_relay {
+                            let mut fp_nodes: Vec<ProxyNode> = Vec::new();
+                            let mut fp_ids: Vec<String> = Vec::new();
+                            for node in &default_batch {
+                                if !failed_wrapped_auto_ids.contains(&node.id) {
+                                    continue;
+                                }
+                                let host_key = normalize_affinity_host_key(&node.server);
+                                if false_positive_hosts.contains(&host_key) {
+                                    fp_ids.push(node.id.clone());
+                                    let mut cloned = node.clone();
+                                    cloned.entry_direct_verified = false;
+                                    cloned.preaccel_override = Some(true);
+                                    fp_nodes.push(cloned);
+                                }
+                            }
+                            for nid in &fp_ids {
+                                failed_wrapped_auto_ids.remove(nid);
+                            }
+                            if !fp_nodes.is_empty() {
+                                if let Ok(fp_core) = Box::pin(IsolatedProbeCore::spawn_with_preaccel(
+                                    &mihomo_bin,
+                                    &probe_temp_dir,
+                                    job_guard.as_ref(),
+                                    &fp_nodes,
+                                    Some(primary_relay),
+                                    cfg.preaccel.skip_443_native,
+                                ))
+                                .await
+                                {
+                                    let f_sem = Arc::new(tokio::sync::Semaphore::new(8));
+                                    let mut f_set = tokio::task::JoinSet::new();
+                                    for binding in fp_core.bindings().to_vec() {
+                                        let sem_clone = Arc::clone(&f_sem);
+                                        let reg_clone = Arc::clone(&registry);
+                                        let opts_clone = Arc::clone(&options);
+                                        let guard_clone = Arc::clone(&job_guard);
+                                        f_set.spawn(async move {
+                                            let _permit = sem_clone
+                                                .acquire_owned()
+                                                .await
+                                                .map_err(|e| {
+                                                    anyhow::anyhow!("probe semaphore closed: {e}")
+                                                })?;
+                                            run_funnel_for_node(
+                                                reg_clone.as_ref(),
+                                                &binding.node_id,
+                                                binding.listen_port,
+                                                opts_clone.as_ref(),
+                                                Some(guard_clone.as_ref()),
+                                                None,
+                                            )
+                                            .await
+                                            .map_err(anyhow::Error::from)
+                                        });
+                                    }
+                                    let mut fp_by_id: HashMap<String, FunnelRunReport> =
+                                        HashMap::new();
+                                    while let Some(joined) = f_set.join_next().await {
+                                        if let Ok(Ok(report)) = joined {
+                                            fp_by_id.insert(report.node_id.clone(), report);
+                                        }
+                                    }
+                                    let _ = fp_core.shutdown().await;
+                                    for report in &mut default_reports {
+                                        if let Some(fp_rep) = fp_by_id.remove(&report.node_id) {
+                                            *report = fp_rep;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -999,7 +1129,128 @@ async fn execute_probe_run(paths: &AppPaths, as_json: bool, args: ProbeRunArgs) 
     )
 }
 
-pub(super) fn handle_group(paths: &AppPaths, as_json: bool, action: GroupCommand) -> Result<()> {
+async fn try_switch_live_controller_group_proxy(
+    paths: &AppPaths,
+    group_name: &str,
+    target_node_name: &str,
+    force_close_old: bool,
+) -> (bool, usize) {
+    let gname = group_name.trim();
+    let nname = target_node_name.trim();
+    if gname.is_empty() || nname.is_empty() {
+        return (false, 0);
+    }
+    let Ok(cfg) = config::load_or_default(paths) else {
+        return (false, 0);
+    };
+    let ep = resolve_effective_controller_endpoint_info(paths, &cfg);
+    let Ok(job_guard) = JobGuard::new() else {
+        return (false, 0);
+    };
+    let Ok(adapter) = MihomoAdapter::with_controller_endpoint(
+        Arc::new(job_guard),
+        &ep.host,
+        ep.port,
+        ep.secret,
+    ) else {
+        return (false, 0);
+    };
+    let prev_proxy = if force_close_old {
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            adapter.get_group_selected_proxy(gname),
+        )
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .flatten()
+    } else {
+        None
+    };
+    let switched = tokio::time::timeout(
+        Duration::from_secs(2),
+        adapter.select_group_proxy(gname, nname),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok());
+    let mut closed_connections = 0usize;
+    if switched && force_close_old && prev_proxy.as_deref() != Some(nname) {
+        closed_connections = tokio::time::timeout(
+            Duration::from_secs(2),
+            adapter.close_stale_group_connections_except(gname, nname),
+        )
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .unwrap_or(0);
+    }
+    (switched, closed_connections)
+}
+
+fn resolve_compiled_switch_targets(
+    paths: &AppPaths,
+    group: &MultiGroup,
+    all_groups: &[MultiGroup],
+    nodes: &[ProxyNode],
+    relays: &[PreAccelRelay],
+    target_node_id: &str,
+) -> (String, Option<String>) {
+    let fallback_group_name = if group.name.trim().is_empty() {
+        group.id.clone()
+    } else {
+        group.name.trim().to_string()
+    };
+    let fallback_node_name = nodes
+        .iter()
+        .find(|n| n.id == target_node_id)
+        .map(|n| n.name.clone());
+    let Ok(cfg) = config::load_or_default(paths) else {
+        return (fallback_group_name, fallback_node_name);
+    };
+    let ports = AllocatedPorts {
+        bind_host: "127.0.0.1".to_string(),
+        mixed_port: cfg.mixed_port,
+        controller_port: cfg.controller_port,
+        dns_port: cfg.dns_listen_port,
+        shifted: Vec::new(),
+    };
+    let empty_filter = HashMap::new();
+    let Ok(compiled) = compile_mihomo_config_with_tun_excludes(
+        &CompileInput {
+            config: &cfg,
+            nodes,
+            groups: all_groups,
+            relays,
+            controller_secret: "cli-group-switch-map",
+            allocated_ports: &ports,
+            extra_prepend_rules: &[],
+            extra_fake_ip_filters: &[],
+            group_filtered_members: &empty_filter,
+        },
+        Some(&paths.runtime_dir),
+        &[],
+    ) else {
+        return (fallback_group_name, fallback_node_name);
+    };
+    let compiled_group = compiled
+        .group_mappings
+        .iter()
+        .find(|m| m.group_id == group.id)
+        .map(|m| m.group_name.clone())
+        .unwrap_or(fallback_group_name);
+    let compiled_node = compiled
+        .node_id_to_proxy_name
+        .get(target_node_id)
+        .cloned()
+        .or(fallback_node_name);
+    (compiled_group, compiled_node)
+}
+
+pub(super) async fn handle_group(
+    paths: &AppPaths,
+    as_json: bool,
+    action: GroupCommand,
+) -> Result<()> {
     match action {
         GroupCommand::List => {
             let db = open_storage(paths)?;
@@ -1023,8 +1274,13 @@ pub(super) fn handle_group(paths: &AppPaths, as_json: bool, action: GroupCommand
             let mut group = db
                 .get_multi_group(&group_id)?
                 .with_context(|| format!("multi-group `{group_id}` not found"))?;
+            let all_groups = db.list_multi_groups()?;
             let nodes = db.list_nodes()?;
+            let relays = db.list_preaccel_relays(false)?;
             let next_id = if let Some(explicit) = node {
+                if !nodes.iter().any(|n| n.id == explicit && n.enabled) {
+                    anyhow::bail!("node `{explicit}` not found or disabled");
+                }
                 explicit
             } else {
                 let pool: Vec<&catcloud_core::models::ProxyNode> = if group.member_node_ids.is_empty() {
@@ -1046,9 +1302,38 @@ pub(super) fn handle_group(paths: &AppPaths, as_json: bool, action: GroupCommand
                 pool[(cur + 1) % pool.len()].id.clone()
             };
             let prev = group.active_node_id.clone();
+            let supports_select_controller = matches!(
+                group.mode,
+                MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
+            );
+            let force_close_old = matches!(group.switch_mode, SwitchMode::ForceCloseOld);
             group.active_node_id = Some(next_id.clone());
             db.upsert_multi_group(&group)?;
             drop(db);
+            let (controller_switched, closed_connections) = if supports_select_controller {
+                let (compiled_group_name, compiled_node_name) = resolve_compiled_switch_targets(
+                    paths,
+                    &group,
+                    &all_groups,
+                    &nodes,
+                    &relays,
+                    &next_id,
+                );
+                match compiled_node_name.as_deref() {
+                    Some(name) => {
+                        try_switch_live_controller_group_proxy(
+                            paths,
+                            &compiled_group_name,
+                            name,
+                            force_close_old,
+                        )
+                        .await
+                    }
+                    None => (false, 0),
+                }
+            } else {
+                (false, 0)
+            };
             let live_reload_signaled =
                 signal_config_reload_for_data_dir(&paths.root_data_dir);
             let out = json!({
@@ -1056,6 +1341,8 @@ pub(super) fn handle_group(paths: &AppPaths, as_json: bool, action: GroupCommand
                 "group_id": group_id,
                 "previous_node_id": prev,
                 "active_node_id": next_id,
+                "controller_switched": controller_switched,
+                "closed_connections": closed_connections,
                 "live_reload_signaled": live_reload_signaled,
             });
             emit_output(

@@ -292,6 +292,13 @@ const MOCK_PROBES: Record<string, ProbeSnapshot> = {
   "node-sg-02": makeMockProbe("node-sg-02", 82, 5.8, 12.1, 162.0, "SIN", "SG", 88),
   "node-us-03": makeMockProbe("node-us-03", 144, 7.5, 11.4, 154.2, "SJC", "US", 148),
   "node-tw-04": makeMockProbe("node-tw-04", 56, 3.1, 24.5, 248.0, "TPE", "TW", 61),
+  "node-hk-05": {
+    ...makeMockProbe("node-hk-05", 64, 3.8, 18.2, 120.5, "HKG", "HK", 70),
+    ok: false,
+    latency_ms: null,
+    jitter_ms: null,
+    keepalive_60s_ok: true,
+  },
 };
 
 const makeMockProbeDef = (
@@ -930,6 +937,7 @@ let mockRuntime: CoreRuntimeInfo = {
     "node-jp-01": { latency_ms: 68, status: "healthy", cooldown_remaining_sec: 0, reason: "", stage: "healthy" },
     "node-sg-02": { latency_ms: 82, status: "healthy", cooldown_remaining_sec: 0, reason: "", stage: "healthy" },
     "node-us-03": { latency_ms: 144, status: "healthy", cooldown_remaining_sec: 0, reason: "", stage: "healthy" },
+    "node-hk-05": { latency_ms: null, status: "cooldown", cooldown_remaining_sec: 42, reason: "timeout", stage: "cooldown" },
   },
   captive_portal_required: false,
   system_proxy_enabled: mockConfig.system_proxy_enabled,
