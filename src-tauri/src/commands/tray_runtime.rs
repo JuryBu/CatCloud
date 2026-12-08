@@ -1897,7 +1897,7 @@ impl Drop for ProbeRunningGuard {
 
 /// Synchronize window close policy, tray click action, tray menu/visual state, and runtime snapshot
 /// without re-registering global shortcuts (used by lower layers that do not mutate hotkey bindings).
-pub(in crate::commands) fn sync_tray_and_window_side_effects(
+pub(crate) fn sync_tray_and_window_side_effects(
     app: &AppHandle,
     state: &AppState,
     cfg: &AppConfig,

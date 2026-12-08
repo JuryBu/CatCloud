@@ -148,7 +148,7 @@ fn clear_system_proxy_if_owned_with_hint_bounded(
 }
 
 
-pub(in crate::commands) fn clear_system_proxy_if_owned_with_hint(
+pub(crate) fn clear_system_proxy_if_owned_with_hint(
     state: &AppState,
     previously_enabled: bool,
 ) -> Result<bool, String> {

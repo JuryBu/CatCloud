@@ -167,6 +167,11 @@ pub struct AppState {
     pub last_hotkey_bindings: Mutex<Option<ShortcutBindings>>,
     pub adapter_cooldown: Arc<AdapterCooldownGuard>,
     pub shutting_down: Arc<AtomicBool>,
+    /// Tracks whether the user/app currently expects the managed proxy core to be running.
+    /// Set to `true` after `start_core` / zero-downtime handoff adoption succeeds and `false`
+    /// immediately on explicit `stop_core`, allowing `core_supervisor` to distinguish real crashes
+    /// from intentional stops with zero race windows.
+    pub desired_core_running: Arc<AtomicBool>,
     pub config_transition_lock: Arc<tokio::sync::Mutex<()>>,
     pub core_lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     pub update_staging_lock: Arc<tokio::sync::Mutex<()>>,
@@ -481,6 +486,7 @@ impl AppState {
             last_hotkey_bindings: Mutex::new(None),
             adapter_cooldown: Arc::new(AdapterCooldownGuard::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            desired_core_running: Arc::new(AtomicBool::new(false)),
             config_transition_lock: Arc::new(tokio::sync::Mutex::new(())),
             core_lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             update_staging_lock: Arc::new(tokio::sync::Mutex::new(())),

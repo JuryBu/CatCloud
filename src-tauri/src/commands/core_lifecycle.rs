@@ -1015,6 +1015,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         }
     }
 
+    state.desired_core_running.store(true, Ordering::SeqCst);
     sync_tray_and_window_side_effects(app, state, &cfg);
     state.wake_account_guard();
     state.clear_direct_only_sub_traffic_backoffs();
@@ -1339,6 +1340,7 @@ pub async fn try_adopt_handoff_core_internal(
         }
     }
 
+    state.desired_core_running.store(true, Ordering::SeqCst);
     crate::commands::emit_runtime_snapshot(app, state);
     sync_tray_and_window_side_effects(app, state, &latest_cfg);
     state.wake_account_guard();
@@ -1402,6 +1404,9 @@ pub(in crate::commands) async fn stop_core_locked(
     clear_tun_intent: bool,
     allow_standalone_handoff: bool,
 ) -> Result<CoreRuntimeInfoDto, String> {
+    // Disarm crash auto-restart before tearing down the core so intentional stops can never be
+    // misclassified as unexpected crashes by `core_supervisor`.
+    state.desired_core_running.store(false, Ordering::SeqCst);
     let old_cfg = state.snapshot_config();
     let was_sys_proxy_enabled = old_cfg.system_proxy.enabled;
     let may_have_tun = config_may_have_tun(state, &old_cfg);

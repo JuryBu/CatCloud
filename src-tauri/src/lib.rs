@@ -1,6 +1,7 @@
 mod account_guard;
 pub mod app_log;
 pub mod commands;
+mod core_supervisor;
 pub mod lan_sync;
 pub mod lifecycle;
 mod pool_maintenance;
@@ -856,6 +857,8 @@ pub fn run_with_paths(paths: AppPaths) {
 
             // Spawn background telemetry event forwarders feeding frontend sparklines, logs, and tray tooltip.
             telemetry_loop::spawn_telemetry_forwarders(&handle, &state);
+            // Spawn unexpected Mihomo crash detector & bounded auto-restart supervisor.
+            core_supervisor::spawn_core_crash_supervisor(&handle);
             // Spawn background cross-platform ProxyGuard watchdog preventing third-party proxy hijacking.
             telemetry_loop::spawn_proxy_guard(&handle);
             // Spawn background multi-group health watchdog driving automatic failover for StickyBest/ConditionalPool.

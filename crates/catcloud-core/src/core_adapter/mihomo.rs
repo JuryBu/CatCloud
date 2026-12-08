@@ -1081,6 +1081,62 @@ where
     });
 }
 
+/// Structured forensic evidence captured when a managed Mihomo core exits unexpectedly
+/// (outside an explicit user stop, controlled restart, or zero-downtime handoff).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreCrashEvidence {
+    pub pid: Option<u32>,
+    pub mode: &'static str,
+    pub exit_status: Option<String>,
+    pub stderr_tail: Option<String>,
+}
+
+fn capture_unexpected_local_stderr(
+    working_dir: Option<&Path>,
+    ring: &Option<Arc<std::sync::Mutex<BoundedOutputRing>>>,
+) -> Option<String> {
+    let stderr_path = working_dir.map(|d| d.join(MIHOMO_STDERR_LOG_FILENAME));
+    if let Some(ref path) = stderr_path {
+        let from_ring = snapshot_and_persist_local_output_tail(ring, path);
+        if !from_ring.is_empty() {
+            return Some(from_ring);
+        }
+        let from_file = read_stderr_tail(path, MAX_STARTUP_STDERR_TAIL_BYTES);
+        if !from_file.is_empty() {
+            return Some(from_file);
+        }
+    } else if let Some(ring_arc) = ring.as_ref() {
+        let raw = ring_arc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_utf8();
+        let compact = compact_stderr_text(&raw, MAX_STARTUP_STDERR_TAIL_BYTES);
+        if !compact.is_empty() {
+            return Some(compact);
+        }
+    }
+    None
+}
+
+fn capture_unexpected_service_stderr(
+    working_dir: Option<&Path>,
+    raw_tail: Option<&str>,
+) -> Option<String> {
+    let raw = raw_tail?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(dir) = working_dir {
+        let _ = std::fs::write(dir.join(MIHOMO_STDERR_LOG_FILENAME), raw.as_bytes());
+    }
+    let compact = compact_stderr_text(raw, MAX_STARTUP_STDERR_TAIL_BYTES);
+    if compact.is_empty() {
+        None
+    } else {
+        Some(compact)
+    }
+}
+
 fn snapshot_and_persist_local_output_tail(
     ring: &Option<Arc<std::sync::Mutex<BoundedOutputRing>>>,
     stderr_log_path: &Path,
@@ -1255,6 +1311,7 @@ struct MihomoRuntimeState {
     detach_on_drop: bool,
     tun_active_in_core: bool,
     local_output_ring: Option<Arc<std::sync::Mutex<BoundedOutputRing>>>,
+    last_unexpected_exit: Option<CoreCrashEvidence>,
 }
 
 impl Default for MihomoRuntimeState {
@@ -1288,6 +1345,7 @@ impl Default for MihomoRuntimeState {
             detach_on_drop: false,
             tun_active_in_core: false,
             local_output_ring: None,
+            last_unexpected_exit: None,
         }
     }
 }
@@ -1476,14 +1534,31 @@ impl MihomoAdapter {
             match guard.managed_process.as_mut() {
                 Some(ManagedCoreProcess::Local(child)) => match child.try_wait() {
                     Ok(None) => ProbeAction::Alive,
-                    Ok(Some(_)) | Err(_) => {
+                    wait_res => {
+                        let exit_status = match wait_res {
+                            Ok(Some(st)) => Some(st.to_string()),
+                            Err(err) => Some(format!("try_wait error: {err}")),
+                            Ok(None) => None,
+                        };
+                        let dead_pid = guard.pid;
+                        let stale_dir = guard.working_dir.clone();
+                        let stderr_tail = capture_unexpected_local_stderr(
+                            stale_dir.as_deref(),
+                            &guard.local_output_ring,
+                        );
+                        guard.last_unexpected_exit = Some(CoreCrashEvidence {
+                            pid: dead_pid,
+                            mode: "桌面直启模式",
+                            exit_status,
+                            stderr_tail,
+                        });
                         guard.managed_process = None;
                         guard.pid = None;
                         guard.process_start_time_unix = None;
+                        guard.started_instant = None;
                         guard.tun_active_in_core = false;
-                        ProbeAction::Dead {
-                            stale_dir: guard.working_dir.clone(),
-                        }
+                        guard.local_output_ring = None;
+                        ProbeAction::Dead { stale_dir }
                     }
                 },
                 Some(ManagedCoreProcess::AdoptedLocal {
@@ -1496,11 +1571,20 @@ impl MihomoAdapter {
                     } else {
                         let dead_dir = working_dir.clone();
                         let dead_pid = *pid;
+                        let stderr_tail =
+                            capture_unexpected_local_stderr(Some(&dead_dir), &guard.local_output_ring);
+                        guard.last_unexpected_exit = Some(CoreCrashEvidence {
+                            pid: Some(dead_pid),
+                            mode: "热切接管直启模式",
+                            exit_status: None,
+                            stderr_tail,
+                        });
                         guard.managed_process = None;
                         guard.pid = None;
                         guard.process_start_time_unix = None;
                         guard.started_instant = None;
                         guard.tun_active_in_core = false;
+                        guard.local_output_ring = None;
                         self.core_job_guard.unregister_pid(dead_pid);
                         ProbeAction::Dead {
                             stale_dir: Some(dead_dir),
@@ -1532,9 +1616,13 @@ impl MihomoAdapter {
                 false
             }
             ProbeAction::CheckService { pid, working_dir } => {
-                match rpc_status(Duration::from_millis(400)).await {
+                match rpc_status(Duration::from_millis(600)).await {
                     Ok(resp) if resp.ok && resp.is_running() && resp.pid == Some(pid) => true,
                     Ok(resp) if resp.ok => {
+                        let stderr_tail = capture_unexpected_service_stderr(
+                            Some(&working_dir),
+                            resp.stderr_tail.as_deref(),
+                        );
                         let mut should_clean_meta = false;
                         {
                             let mut guard = self.state.lock().await;
@@ -1542,6 +1630,12 @@ impl MihomoAdapter {
                                 guard.managed_process,
                                 Some(ManagedCoreProcess::Service { pid: cur, .. }) if cur == pid
                             ) {
+                                guard.last_unexpected_exit = Some(CoreCrashEvidence {
+                                    pid: Some(pid),
+                                    mode: "后台服务模式",
+                                    exit_status: None,
+                                    stderr_tail,
+                                });
                                 guard.managed_process = None;
                                 guard.pid = None;
                                 guard.process_start_time_unix = None;
@@ -1561,6 +1655,21 @@ impl MihomoAdapter {
                 }
             }
         }
+    }
+
+    /// Inspect managed core liveness and consume any captured unexpected-exit forensic evidence
+    /// (exit status and persisted/service stderr tail). Safe to poll periodically from the
+    /// desktop crash-recovery supervisor without interfering with live traffic.
+    pub async fn take_unexpected_core_exit(&self) -> Option<CoreCrashEvidence> {
+        {
+            let mut guard = self.state.lock().await;
+            if let Some(ev) = guard.last_unexpected_exit.take() {
+                return Some(ev);
+            }
+        }
+        let _ = self.has_live_controller().await;
+        let mut guard = self.state.lock().await;
+        guard.last_unexpected_exit.take()
     }
 
     /// Build a matching `MihomoStreamClient` targeting the active controller endpoint and secret.
@@ -1802,6 +1911,7 @@ impl MihomoAdapter {
             guard.detach_on_drop = req.detach_on_drop;
             guard.tun_active_in_core = false;
             guard.local_output_ring = local_output_ring.clone();
+            guard.last_unexpected_exit = None;
         }
         self.managed_service_process_flag
             .store(use_service, Ordering::Release);
@@ -2149,6 +2259,7 @@ impl MihomoAdapter {
             guard.tun_active_in_core = false;
             guard.detach_on_drop = false;
             guard.local_output_ring = None;
+            guard.last_unexpected_exit = None;
             (guard.managed_process.take(), pid, working_dir)
         };
         self.managed_service_process_flag
@@ -2391,6 +2502,7 @@ impl MihomoAdapter {
 
                 let mut guard = self.state.lock().await;
                 guard.detach_on_drop = true;
+                guard.last_unexpected_exit = None;
                 Ok(ticket)
             }
             HandoffTarget::Local {
@@ -2433,6 +2545,7 @@ impl MihomoAdapter {
 
                 let mut guard = self.state.lock().await;
                 guard.detach_on_drop = true;
+                guard.last_unexpected_exit = None;
                 Ok(ticket)
             }
         }
@@ -2623,6 +2736,7 @@ impl MihomoAdapter {
             guard.external_managed_by_service = false;
             guard.detach_on_drop = false;
             guard.tun_active_in_core = ticket.tun_active_in_core;
+            guard.last_unexpected_exit = None;
         }
         self.managed_service_process_flag
             .store(is_service, Ordering::Release);
@@ -2676,13 +2790,31 @@ impl MihomoAdapter {
             match guard.managed_process.as_mut() {
                 Some(ManagedCoreProcess::Local(child)) => match child.try_wait() {
                     Ok(None) => None,
-                    Ok(Some(_)) | Err(_) => {
+                    wait_res => {
+                        let exit_status = match wait_res {
+                            Ok(Some(st)) => Some(st.to_string()),
+                            Err(err) => Some(format!("try_wait error: {err}")),
+                            Ok(None) => None,
+                        };
+                        let dead_pid = guard.pid;
+                        let stale_dir = guard.working_dir.clone();
+                        let stderr_tail = capture_unexpected_local_stderr(
+                            stale_dir.as_deref(),
+                            &guard.local_output_ring,
+                        );
+                        guard.last_unexpected_exit = Some(CoreCrashEvidence {
+                            pid: dead_pid,
+                            mode: "桌面直启模式",
+                            exit_status,
+                            stderr_tail,
+                        });
                         guard.managed_process = None;
                         guard.pid = None;
                         guard.process_start_time_unix = None;
                         guard.started_instant = None;
                         guard.tun_active_in_core = false;
-                        if let Some(dir) = guard.working_dir.clone() {
+                        guard.local_output_ring = None;
+                        if let Some(dir) = stale_dir {
                             drop(guard);
                             remove_runtime_controller_meta(&dir);
                         }
@@ -2697,11 +2829,22 @@ impl MihomoAdapter {
                     if !is_runtime_controller_meta_pid_live(*pid, *process_start_time_unix) {
                         let dead_pid = *pid;
                         let dead_dir = working_dir.clone();
+                        let stderr_tail = capture_unexpected_local_stderr(
+                            Some(&dead_dir),
+                            &guard.local_output_ring,
+                        );
+                        guard.last_unexpected_exit = Some(CoreCrashEvidence {
+                            pid: Some(dead_pid),
+                            mode: "热切接管直启模式",
+                            exit_status: None,
+                            stderr_tail,
+                        });
                         guard.managed_process = None;
                         guard.pid = None;
                         guard.process_start_time_unix = None;
                         guard.started_instant = None;
                         guard.tun_active_in_core = false;
+                        guard.local_output_ring = None;
                         self.core_job_guard.unregister_pid(dead_pid);
                         drop(guard);
                         remove_runtime_controller_meta_if_pid_matches(&dead_dir, dead_pid);
@@ -2716,9 +2859,13 @@ impl MihomoAdapter {
         };
 
         if let Some((svc_pid, svc_dir)) = maybe_service_check {
-            match rpc_status(Duration::from_millis(400)).await {
+            match rpc_status(Duration::from_millis(600)).await {
                 Ok(resp) if resp.ok && resp.is_running() && resp.pid == Some(svc_pid) => {}
                 Ok(resp) if resp.ok => {
+                    let stderr_tail = capture_unexpected_service_stderr(
+                        Some(&svc_dir),
+                        resp.stderr_tail.as_deref(),
+                    );
                     let mut should_clean_meta = false;
                     {
                         let mut guard = self.state.lock().await;
@@ -2726,6 +2873,12 @@ impl MihomoAdapter {
                             guard.managed_process,
                             Some(ManagedCoreProcess::Service { pid: cur, .. }) if cur == svc_pid
                         ) {
+                            guard.last_unexpected_exit = Some(CoreCrashEvidence {
+                                pid: Some(svc_pid),
+                                mode: "后台服务模式",
+                                exit_status: None,
+                                stderr_tail,
+                            });
                             guard.managed_process = None;
                             guard.pid = None;
                             guard.process_start_time_unix = None;
@@ -3981,7 +4134,6 @@ fn read_captured_stderr_tail(log_path: &Path, stderr_captured: bool, max_bytes: 
     read_stderr_tail(log_path, max_bytes)
 }
 
-#[cfg(test)]
 fn read_stderr_tail(log_path: &Path, max_bytes: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -4385,6 +4537,43 @@ mod tests {
         assert!(tail.len() <= MAX_STARTUP_STDERR_TAIL_BYTES + 16);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unexpected_exit_stderr_capture_persists_ring_and_service_tail_to_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud-unexpected-exit-stderr-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stderr_path = dir.join(MIHOMO_STDERR_LOG_FILENAME);
+
+        // 1. Local direct mode: ring output is persisted to `mihomo-stderr.log` instead of staying 0B.
+        let ring = Arc::new(std::sync::Mutex::new(BoundedOutputRing::new(4096)));
+        ring.lock()
+            .unwrap()
+            .push_bytes(b"fatal error: wintun ring crashed\ngoroutine 1\n");
+        let captured_local = capture_unexpected_local_stderr(Some(&dir), &Some(ring));
+        assert_eq!(
+            captured_local.as_deref(),
+            Some("fatal error: wintun ring crashed | goroutine 1")
+        );
+        let on_disk_local = std::fs::read_to_string(&stderr_path).unwrap();
+        assert!(on_disk_local.contains("wintun ring crashed"));
+
+        // 2. Service mode: RPC `stderr_tail` is persisted to `mihomo-stderr.log` and returned compactly.
+        let captured_svc = capture_unexpected_service_stderr(
+            Some(&dir),
+            Some("panic: out of memory\n[catcloud-service] managed mihomo exited (exit_code=2, hex=0x00000002)\n"),
+        );
+        assert!(captured_svc.as_deref().unwrap().contains("exit_code=2"));
+        let on_disk_svc = std::fs::read_to_string(&stderr_path).unwrap();
+        assert!(on_disk_svc.contains("out of memory"));
+
+        // 3. Empty/whitespace service tail returns None.
+        assert_eq!(capture_unexpected_service_stderr(Some(&dir), Some("   \n")), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

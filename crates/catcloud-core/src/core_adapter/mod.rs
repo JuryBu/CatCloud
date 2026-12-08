@@ -83,8 +83,8 @@ pub use hot_reload::{
     read_live_tun_route_exclude_from_path, read_runtime_yaml_tun_mtu, tun_config_requires_l3_diff,
 };
 pub use mihomo::{
-    CORE_HANDOFF_TICKET_FILENAME, ControllerEndpointSource, CoreHandoffMode, CoreHandoffTicket,
-    LiveCoreConfigSnapshot, MihomoAdapter, RUNTIME_CONTROLLER_META_FILENAME,
+    CORE_HANDOFF_TICKET_FILENAME, ControllerEndpointSource, CoreCrashEvidence, CoreHandoffMode,
+    CoreHandoffTicket, LiveCoreConfigSnapshot, MihomoAdapter, RUNTIME_CONTROLLER_META_FILENAME,
     ResolvedControllerEndpoint, RuntimeControllerMeta, cleanup_abandoned_core_handoff,
     generate_controller_secret, is_internal_or_preaccel_connection,
     is_listener_owned_by_resolved_core, is_trusted_loopback_secret_endpoint,
