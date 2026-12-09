@@ -314,3 +314,41 @@ test("affinity resolution filters IPv4-only relays for IPv6-only nodes, prefers 
   assert.ok(dispForcedAff.shortTag.startsWith("强提速·"), `got ${dispForcedAff.shortTag}`);
   assert.match(dispForcedAff.detailText, /联通云优选/);
 });
+
+test("chained landing nodes skip direct domestic pre-acceleration even when preaccel_override is true", () => {
+  const chainedByNode = {
+    protocol: "vless",
+    port: 443,
+    is_443_native: true,
+    entry_is_cn: false,
+    preaccel_eligible: true,
+    preaccel_override: true,
+    chain_dialer: { kind: "node" as const, node_id: "node-hk-relay" },
+  };
+  const dispNode = resolveNodePreAccelDisposition(chainedByNode, true, true, true);
+  assert.equal(dispNode.kind, "skipped_chained");
+  assert.equal(dispNode.shortTag, "");
+  assert.equal(dispNode.canAccelerate, false);
+  assert.equal(dispNode.overrideToggleable, false);
+  assert.equal(getNextPreAccelOverrideCycle(chainedByNode, true), null);
+
+  const chainedByGroup = {
+    protocol: "trojan",
+    port: 8443,
+    is_443_native: false,
+    entry_is_cn: false,
+    preaccel_eligible: true,
+    preaccel_override: null,
+    chain_dialer: { kind: "group" as const, group_id: "grp-hk-relays" },
+  };
+  const dispGroup = resolveNodePreAccelDisposition(chainedByGroup, true, true, true);
+  assert.equal(dispGroup.kind, "skipped_chained");
+  assert.equal(dispGroup.shortTag, "");
+  assert.equal(dispGroup.canAccelerate, false);
+  assert.equal(dispGroup.overrideToggleable, false);
+  assert.equal(getNextPreAccelOverrideCycle(chainedByGroup, true), null);
+
+  // When preaccel is globally disabled, still reports disabled cleanly
+  const dispOff = resolveNodePreAccelDisposition(chainedByNode, false, true, true);
+  assert.equal(dispOff.kind, "disabled");
+});

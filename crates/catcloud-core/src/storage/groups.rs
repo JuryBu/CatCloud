@@ -2,7 +2,8 @@ use super::Storage;
 use super::helpers::{row_to_multi_group, upsert_multi_group_with_conn};
 use crate::error::CatResult;
 use crate::models::{
-    MultiGroup, MultiGroupMode, MultiGroupState, ProxyNode, pick_smart_default_node_id,
+    ChainDialerTarget, MultiGroup, MultiGroupMode, MultiGroupState, ProxyNode,
+    pick_smart_default_node_id,
 };
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashSet;
@@ -62,6 +63,19 @@ impl Storage {
             tx.execute(
                 "UPDATE multi_groups SET fallback_pool_id = NULL WHERE fallback_pool_id = ?1",
                 params![id],
+            )?;
+            let group_target = ChainDialerTarget::Group {
+                group_id: id.to_string(),
+            }
+            .to_db_str();
+            tx.execute(
+                "
+                UPDATE nodes
+                SET chain_dialer_target = NULL,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE chain_dialer_target = ?1
+                ",
+                params![group_target],
             )?;
         }
         tx.commit()?;

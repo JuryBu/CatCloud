@@ -1,6 +1,6 @@
 use super::helpers::{
-    delete_ids_not_in_tx, ensure_column_exists, seed_builtin_probes_in_tx,
-    upsert_multi_group_with_conn, upsert_preaccel_relay_with_conn,
+    clear_dangling_chain_dialers_in_tx, delete_ids_not_in_tx, ensure_column_exists,
+    seed_builtin_probes_in_tx, upsert_multi_group_with_conn, upsert_preaccel_relay_with_conn,
     upsert_probe_definition_with_conn,
 };
 use super::{BackupDbSnapshot, CURRENT_SCHEMA_VERSION, Storage};
@@ -217,6 +217,9 @@ impl Storage {
                     ",
                 )?;
             }
+            if current < 11 {
+                ensure_column_exists(tx, "nodes", "chain_dialer_target", "TEXT")?;
+            }
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION as i64)?;
             Ok(())
         })
@@ -356,6 +359,7 @@ impl Storage {
                 }
             }
 
+            clear_dangling_chain_dialers_in_tx(tx)?;
             Ok(())
         })
     }
@@ -400,6 +404,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     entry_is_cn INTEGER,
     preaccel_eligible INTEGER NOT NULL DEFAULT 1,
     preaccel_override INTEGER,
+    chain_dialer_target TEXT,
     tags_json TEXT NOT NULL DEFAULT '[]',
     enabled INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),

@@ -11,13 +11,17 @@ use catcloud_core::core_adapter::{
     resolve_mihomo_binary,
 };
 use catcloud_core::models::{
-    DEFAULT_COST_EFFECTIVE_FORMULA, FallbackPolicy, HostRelayAffinity, MultiGroup, MultiGroupMode,
-    PreAccelRelay, ProbeDefinition, ProbeKind, ProxyNode, SwitchMode, is_ipv6_only_node,
+    ChainDialerTarget, DEFAULT_COST_EFFECTIVE_FORMULA, FallbackPolicy, HostRelayAffinity,
+    MAX_EXPLICIT_CHAIN_DIALER_HOPS, MultiGroup, MultiGroupMode, PreAccelRelay, ProbeDefinition,
+    ProbeKind, ProxyNode, SwitchMode, is_ipv6_only_node, resolve_group_chain_relay_node,
+    validate_group_chain_safety,
 };
 use catcloud_core::preaccel::generator::{NodePreAccelTarget, resolve_node_preaccel_target};
 use catcloud_core::preaccel::schema::normalize_relay_host_key;
 use catcloud_core::probe::registry::{FunnelTier, ProbeRegistry, validate_definition};
-use catcloud_core::probe::{FunnelOptions, FunnelRunReport, IsolatedProbeCore, run_funnel_for_node};
+use catcloud_core::probe::{
+    FunnelOptions, FunnelRunReport, IsolatedChainContext, IsolatedProbeCore, run_funnel_for_node,
+};
 use catcloud_core::process_guard::{JobGuard, signal_config_reload_for_data_dir};
 use catcloud_core::sanitize::{redact_ip_or_host, sanitize_json_value};
 use catcloud_core::storage::{Storage, normalize_affinity_host_key};
@@ -104,63 +108,188 @@ pub(super) async fn handle_probe(paths: &AppPaths, as_json: bool, action: ProbeC
     }
 }
 
+/// Resolve the terminal upstream proxy node that actually exits through domestic `:443`
+/// pre-acceleration by walking explicit `chain_dialer` bindings up to
+/// `MAX_EXPLICIT_CHAIN_DIALER_HOPS` (2) hops via `resolve_group_chain_relay_node`.
+pub(super) fn resolve_effective_domestic_entry_node<'a>(
+    node: &'a ProxyNode,
+    all_nodes: &'a [ProxyNode],
+    all_groups: &'a [MultiGroup],
+) -> &'a ProxyNode {
+    if node.chain_dialer.is_none() {
+        return node;
+    }
+    let mut nodes_by_id: HashMap<&str, &'a ProxyNode> =
+        HashMap::with_capacity(all_nodes.len().saturating_add(1));
+    for n in all_nodes {
+        if !n.id.trim().is_empty() {
+            nodes_by_id.insert(n.id.as_str(), n);
+        }
+    }
+    if !node.id.trim().is_empty() {
+        nodes_by_id.insert(node.id.as_str(), node);
+    }
+    let groups_by_id: HashMap<&str, &'a MultiGroup> = all_groups
+        .iter()
+        .filter(|g| !g.id.trim().is_empty())
+        .map(|g| (g.id.as_str(), g))
+        .collect();
+
+    let mut current: &'a ProxyNode = node;
+    let mut visited: HashSet<&str> = HashSet::new();
+    if !current.id.trim().is_empty() {
+        visited.insert(current.id.as_str());
+    }
+    for _ in 0..MAX_EXPLICIT_CHAIN_DIALER_HOPS {
+        let Some(ref target) = current.chain_dialer else {
+            break;
+        };
+        let next: Option<&'a ProxyNode> = match target {
+            ChainDialerTarget::Node { node_id } => {
+                let tid = node_id.trim();
+                if tid.is_empty() || visited.contains(tid) {
+                    None
+                } else {
+                    nodes_by_id.get(tid).copied().filter(|n| n.enabled)
+                }
+            }
+            ChainDialerTarget::Group { group_id } => {
+                let gid = group_id.trim();
+                if gid.is_empty() {
+                    None
+                } else {
+                    groups_by_id
+                        .get(gid)
+                        .copied()
+                        .and_then(|g| resolve_group_chain_relay_node(g, &nodes_by_id, &visited))
+                }
+            }
+        };
+        let Some(next_node) = next else {
+            break;
+        };
+        if !next_node.id.trim().is_empty() {
+            visited.insert(next_node.id.as_str());
+        }
+        current = next_node;
+    }
+    current
+}
+
+/// Build a bucket-scoped `IsolatedChainContext` for an affinity probe bucket:
+/// marks the resolved bottom-most non-chained entry node copies in `extra_nodes` with
+/// `entry_direct_verified = false` and `preaccel_override = Some(true)` without ever mutating
+/// chained landing nodes themselves.
+pub(super) fn build_affinity_bucket_chain_context(
+    base_ctx: &IsolatedChainContext,
+    override_entry_node_ids: &HashSet<String>,
+) -> IsolatedChainContext {
+    let mut ctx = base_ctx.clone();
+    if override_entry_node_ids.is_empty() {
+        return ctx;
+    }
+    for extra in &mut ctx.extra_nodes {
+        if extra.chain_dialer.is_none() && override_entry_node_ids.contains(&extra.id) {
+            extra.entry_direct_verified = false;
+            extra.preaccel_override = Some(true);
+        }
+    }
+    ctx
+}
+
+/// Return `true` only when `node` is eligible for automatic bare-direct contrast retry after a
+/// wrapped pre-accel L0 timeout. Explicitly excludes chained landing nodes (`chain_dialer.is_some()`).
+pub(super) fn is_cli_node_eligible_for_auto_direct_retry(
+    node: &ProxyNode,
+    skip_443_native: bool,
+) -> bool {
+    node.chain_dialer.is_none()
+        && node.preaccel_override.is_none()
+        && node.should_apply_preaccel(skip_443_native)
+        && !node.is_udp_only_transport()
+        && !is_ipv6_only_node(node)
+}
+
 /// Partition a probe batch before first-pass probing:
 /// - Nodes already matching an effective enabled per-host affinity relay via
 ///   `resolve_node_preaccel_target` (or earlier chunks' `run_matched_affinity_by_host`) are
-///   pre-bucketed by their winning affinity relay with `entry_direct_verified = false` and
-///   `preaccel_override = Some(true)` so they measure directly over their real affinity path.
-/// - Remaining nodes go into `default_batch` (measured via the default `active_relay` or direct).
-pub(super) fn partition_probe_batch_by_affinity(
+///   pre-bucketed by their winning affinity relay.
+/// - For chained landing nodes (`chain_dialer.is_some()`), bucketing strictly follows the resolved
+///   bottom-most domestic `:443` entry node and NEVER sets `preaccel_override = Some(true)` on the
+///   landing node itself; instead its bottom-most entry node ID is recorded in the bucket's
+///   `override_entry_node_ids` for `build_affinity_bucket_chain_context`.
+#[allow(clippy::type_complexity)]
+pub(super) fn partition_probe_batch_by_affinity_with_chain(
     batch: &[ProxyNode],
+    all_nodes: &[ProxyNode],
+    all_groups: &[MultiGroup],
     skip_443_native: bool,
     preaccel_relays: &[PreAccelRelay],
     host_affinities: &HashMap<String, HostRelayAffinity>,
     run_matched_affinity_by_host: &HashMap<String, PreAccelRelay>,
-) -> (Vec<ProxyNode>, Vec<(PreAccelRelay, Vec<ProxyNode>)>) {
+) -> (Vec<ProxyNode>, Vec<(PreAccelRelay, Vec<ProxyNode>, HashSet<String>)>) {
     if preaccel_relays.is_empty() {
         return (batch.to_vec(), Vec::new());
     }
     let mut default_batch: Vec<ProxyNode> = Vec::with_capacity(batch.len());
     let mut bucket_index: HashMap<String, usize> = HashMap::new();
-    let mut affinity_buckets: Vec<(PreAccelRelay, Vec<ProxyNode>)> = Vec::new();
+    let mut affinity_buckets: Vec<(PreAccelRelay, Vec<ProxyNode>, HashSet<String>)> = Vec::new();
 
     for node in batch {
-        let host_key = normalize_affinity_host_key(&node.server);
-        let matched_relay: Option<PreAccelRelay> = match resolve_node_preaccel_target(
-            node,
-            skip_443_native,
-            preaccel_relays,
-            Some(host_affinities),
-        ) {
-            NodePreAccelTarget::AffinityRelays(relays) => relays.first().map(|r| (*r).clone()),
-            _ => run_matched_affinity_by_host.get(&host_key).and_then(|r| {
-                let skip_native_cn_443 = skip_443_native
-                    && node.is_443_native
-                    && node.entry_is_cn == Some(true)
-                    && !node.entry_direct_verified
-                    && node.preaccel_override != Some(true);
-                let eligible = node.enabled
-                    && node.preaccel_override != Some(false)
-                    && (node.preaccel_override == Some(true)
-                        || (node.preaccel_eligible && !node.is_udp_only_transport()))
-                    && !skip_native_cn_443
-                    && !(is_ipv6_only_node(node)
-                        && node.preaccel_override != Some(true)
-                        && !r.supports_ipv6);
-                eligible.then(|| r.clone())
-            }),
+        let effective_entry = resolve_effective_domestic_entry_node(node, all_nodes, all_groups);
+        let entry_host_key = normalize_affinity_host_key(&effective_entry.server);
+        let matched_relay: Option<PreAccelRelay> = if effective_entry.chain_dialer.is_some() {
+            None
+        } else {
+            match resolve_node_preaccel_target(
+                effective_entry,
+                skip_443_native,
+                preaccel_relays,
+                Some(host_affinities),
+            ) {
+                NodePreAccelTarget::AffinityRelays(relays) => relays.first().map(|r| (*r).clone()),
+                _ => run_matched_affinity_by_host.get(&entry_host_key).and_then(|r| {
+                    let skip_native_cn_443 = skip_443_native
+                        && effective_entry.is_443_native
+                        && effective_entry.entry_is_cn == Some(true)
+                        && !effective_entry.entry_direct_verified
+                        && effective_entry.preaccel_override != Some(true);
+                    let eligible = effective_entry.enabled
+                        && effective_entry.preaccel_override != Some(false)
+                        && (effective_entry.preaccel_override == Some(true)
+                            || (effective_entry.preaccel_eligible
+                                && !effective_entry.is_udp_only_transport()))
+                        && !skip_native_cn_443
+                        && !(is_ipv6_only_node(effective_entry)
+                            && effective_entry.preaccel_override != Some(true)
+                            && !r.supports_ipv6);
+                    eligible.then(|| r.clone())
+                }),
+            }
         };
 
         if let Some(aff_relay) = matched_relay {
             let mut cloned = node.clone();
-            cloned.entry_direct_verified = false;
-            cloned.preaccel_override = Some(true);
+            let mut override_entry_id: Option<String> = None;
+            if cloned.chain_dialer.is_none() {
+                cloned.entry_direct_verified = false;
+                cloned.preaccel_override = Some(true);
+            } else {
+                override_entry_id = Some(effective_entry.id.clone());
+            }
             if let Some(&idx) = bucket_index.get(&aff_relay.id) {
                 affinity_buckets[idx].1.push(cloned);
+                if let Some(eid) = override_entry_id {
+                    affinity_buckets[idx].2.insert(eid);
+                }
             } else {
                 let idx = affinity_buckets.len();
                 bucket_index.insert(aff_relay.id.clone(), idx);
-                affinity_buckets.push((aff_relay, vec![cloned]));
+                let mut entry_ids = HashSet::new();
+                if let Some(eid) = override_entry_id {
+                    entry_ids.insert(eid);
+                }
+                affinity_buckets.push((aff_relay, vec![cloned], entry_ids));
             }
         } else {
             default_batch.push(node.clone());
@@ -168,6 +297,31 @@ pub(super) fn partition_probe_batch_by_affinity(
     }
 
     (default_batch, affinity_buckets)
+}
+
+/// Backward-compatible non-chain affinity partition wrapper used by existing CLI tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn partition_probe_batch_by_affinity(
+    batch: &[ProxyNode],
+    skip_443_native: bool,
+    preaccel_relays: &[PreAccelRelay],
+    host_affinities: &HashMap<String, HostRelayAffinity>,
+    run_matched_affinity_by_host: &HashMap<String, PreAccelRelay>,
+) -> (Vec<ProxyNode>, Vec<(PreAccelRelay, Vec<ProxyNode>)>) {
+    let (default_batch, buckets) = partition_probe_batch_by_affinity_with_chain(
+        batch,
+        batch,
+        &[],
+        skip_443_native,
+        preaccel_relays,
+        host_affinities,
+        run_matched_affinity_by_host,
+    );
+    let plain_buckets = buckets
+        .into_iter()
+        .map(|(relay, nodes, _)| (relay, nodes))
+        .collect();
+    (default_batch, plain_buckets)
 }
 
 async fn execute_probe_run(paths: &AppPaths, as_json: bool, args: ProbeRunArgs) -> Result<()> {
@@ -307,8 +461,15 @@ async fn execute_probe_run(paths: &AppPaths, as_json: bool, args: ProbeRunArgs) 
     let registry = Arc::new(reg);
     let options = Arc::new(FunnelOptions {
         max_tier,
+        sustained_upload_pass2: true,
         ..FunnelOptions::default()
     });
+    let all_nodes_for_chain = db.list_nodes()?;
+    let all_groups_for_chain = db.list_multi_groups()?;
+    let base_chain_ctx = IsolatedChainContext {
+        extra_nodes: all_nodes_for_chain.clone(),
+        extra_groups: all_groups_for_chain.clone(),
+    };
     let all_relays = db.list_preaccel_relays(false).unwrap_or_default();
     let all_existing_relay_ids: HashSet<String> =
         all_relays.iter().map(|r| r.id.clone()).collect();
@@ -362,8 +523,10 @@ async fn execute_probe_run(paths: &AppPaths, as_json: bool, args: ProbeRunArgs) 
 
     for batch in nodes.chunks(32) {
         let (default_batch, pre_routed_affinity_buckets) = if active_relay.is_some() {
-            partition_probe_batch_by_affinity(
+            partition_probe_batch_by_affinity_with_chain(
                 batch,
+                &all_nodes_for_chain,
+                &all_groups_for_chain,
                 cfg.preaccel.skip_443_native,
                 &preaccel_relays,
                 &host_affinities,
@@ -376,17 +539,20 @@ async fn execute_probe_run(paths: &AppPaths, as_json: bool, args: ProbeRunArgs) 
         let mut batch_reports: Vec<FunnelRunReport> = Vec::with_capacity(batch.len());
 
         // First-pass measurement for nodes already bound to an effective enabled affinity relay.
-        for (aff_relay, bucket_nodes) in pre_routed_affinity_buckets {
+        for (aff_relay, bucket_nodes, override_entry_ids) in pre_routed_affinity_buckets {
             if bucket_nodes.is_empty() {
                 continue;
             }
-            let aff_core = Box::pin(IsolatedProbeCore::spawn_with_preaccel(
+            let bucket_chain_ctx =
+                build_affinity_bucket_chain_context(&base_chain_ctx, &override_entry_ids);
+            let aff_core = Box::pin(IsolatedProbeCore::spawn_with_preaccel_and_chain(
                 &mihomo_bin,
                 &probe_temp_dir,
                 job_guard.as_ref(),
                 &bucket_nodes,
                 Some(&aff_relay),
                 cfg.preaccel.skip_443_native,
+                Some(&bucket_chain_ctx),
             ))
             .await?;
 
@@ -441,13 +607,14 @@ async fn execute_probe_run(paths: &AppPaths, as_json: bool, args: ProbeRunArgs) 
         if !default_batch.is_empty() {
             let default_nodes_by_id: HashMap<&str, &ProxyNode> =
                 default_batch.iter().map(|n| (n.id.as_str(), n)).collect();
-            let core = Box::pin(IsolatedProbeCore::spawn_with_preaccel(
+            let core = Box::pin(IsolatedProbeCore::spawn_with_preaccel_and_chain(
                 &mihomo_bin,
                 &probe_temp_dir,
                 job_guard.as_ref(),
                 &default_batch,
                 active_relay.as_ref(),
                 cfg.preaccel.skip_443_native,
+                Some(&base_chain_ctx),
             ))
             .await?;
 
@@ -511,10 +678,8 @@ async fn execute_probe_run(paths: &AppPaths, as_json: bool, args: ProbeRunArgs) 
                         .trim_end_matches(']')
                         .trim_end_matches('.')
                         .to_ascii_lowercase();
-                    let eligible = node.preaccel_override.is_none()
-                        && node.should_apply_preaccel(cfg.preaccel.skip_443_native)
-                        && !node.is_udp_only_transport()
-                        && !is_ipv6_only_node(node);
+                    let eligible =
+                        is_cli_node_eligible_for_auto_direct_retry(node, cfg.preaccel.skip_443_native);
                     if !eligible {
                         continue;
                     }
@@ -937,7 +1102,7 @@ async fn execute_probe_run(paths: &AppPaths, as_json: bool, args: ProbeRunArgs) 
             if !failed_wrapped_auto_ids.is_empty() {
                 let retry_nodes: Vec<ProxyNode> = default_batch
                     .iter()
-                    .filter(|n| failed_wrapped_auto_ids.contains(&n.id))
+                    .filter(|n| n.chain_dialer.is_none() && failed_wrapped_auto_ids.contains(&n.id))
                     .cloned()
                     .collect();
                 if !retry_nodes.is_empty() {
@@ -1715,6 +1880,9 @@ pub(super) fn execute_group_create(paths: &AppPaths, args: GroupCreateArgs) -> R
         }
     };
 
+    let all_nodes = db.list_nodes()?;
+    let all_groups = db.list_multi_groups()?;
+    validate_group_chain_safety(&all_nodes, &all_groups, &group).map_err(anyhow::Error::msg)?;
     db.upsert_multi_group(&group)?;
     drop(db);
 
@@ -1812,6 +1980,9 @@ pub(super) fn execute_group_members(paths: &AppPaths, args: GroupMembersArgs) ->
         }
     }
 
+    let all_nodes = db.list_nodes()?;
+    let all_groups = db.list_multi_groups()?;
+    validate_group_chain_safety(&all_nodes, &all_groups, &group).map_err(anyhow::Error::msg)?;
     db.upsert_multi_group(&group)?;
     drop(db);
     let live_reload_signaled = signal_config_reload_for_data_dir(&paths.root_data_dir);
@@ -1921,4 +2092,201 @@ pub(super) fn build_group_eval_payload(paths: &AppPaths, group_id: &str) -> Resu
             .unwrap_or(0)
     );
     Ok((out, human))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catcloud_core::models::SubscriptionRecord;
+    use catcloud_core::probe::generate_controller_secret;
+
+    fn make_node(id: &str, server: &str) -> ProxyNode {
+        ProxyNode {
+            id: id.to_string(),
+            sub_id: "sub-1".to_string(),
+            name: id.to_string(),
+            protocol: "anytls".to_string(),
+            server: server.to_string(),
+            port: 8443,
+            enabled: true,
+            preaccel_eligible: true,
+            ..Default::default()
+        }
+    }
+
+    fn make_relay(id: &str, server: &str, priority: i32) -> PreAccelRelay {
+        PreAccelRelay {
+            id: id.to_string(),
+            name: id.to_string(),
+            server: server.to_string(),
+            port: 443,
+            protocol: "anytls".to_string(),
+            enabled: true,
+            priority,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cli_probe_affinity_bucketing_follows_bottom_entry_node_and_excludes_chain_from_direct_retry() {
+        let mut hk_entry = make_node("hk-1", "198.51.100.10");
+        hk_entry.entry_direct_verified = true;
+        let mut tw_landing = make_node("tw-1", "203.0.113.20");
+        tw_landing.chain_dialer = Some(ChainDialerTarget::Group {
+            group_id: "g-hk".to_string(),
+        });
+        let plain_us = make_node("us-1", "198.51.100.99");
+
+        let hk_group = MultiGroup {
+            id: "g-hk".to_string(),
+            name: "香港前置组".to_string(),
+            member_node_ids: vec!["hk-1".to_string()],
+            active_node_id: Some("hk-1".to_string()),
+            ..Default::default()
+        };
+
+        let r_default = make_relay("relay-default", "10.0.0.1", 1);
+        let r_aff = make_relay("relay-cmcc", "10.0.0.2", 2);
+        let relays = vec![r_default, r_aff];
+
+        let mut affinities = HashMap::new();
+        affinities.insert(
+            "198.51.100.10".to_string(),
+            HostRelayAffinity {
+                host_key: "198.51.100.10".to_string(),
+                relay_ids: vec!["relay-cmcc".to_string()],
+                tested_relay_hosts: vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()],
+                updated_at: Utc::now().to_rfc3339(),
+            },
+        );
+
+        let all_nodes = vec![hk_entry, tw_landing.clone(), plain_us.clone()];
+        let all_groups = vec![hk_group];
+
+        // Chained landing node is strictly excluded from bare-direct auto retry.
+        assert!(!is_cli_node_eligible_for_auto_direct_retry(&tw_landing, true));
+        assert!(is_cli_node_eligible_for_auto_direct_retry(&plain_us, true));
+
+        // Probe batch containing only `[tw_landing, plain_us]` must route `tw_landing` into
+        // `relay-cmcc` via its bottom entry `hk-1`, without mutating `tw_landing.preaccel_override`.
+        let (default_batch, buckets) = partition_probe_batch_by_affinity_with_chain(
+            &[tw_landing, plain_us],
+            &all_nodes,
+            &all_groups,
+            true,
+            &relays,
+            &affinities,
+            &HashMap::new(),
+        );
+        assert_eq!(default_batch.len(), 1);
+        assert_eq!(default_batch[0].id, "us-1");
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].0.id, "relay-cmcc");
+        assert_eq!(buckets[0].1.len(), 1);
+        assert_eq!(buckets[0].1[0].id, "tw-1");
+        assert_eq!(
+            buckets[0].1[0].preaccel_override, None,
+            "chained landing node must NEVER receive preaccel_override = Some(true)"
+        );
+        assert!(buckets[0].2.contains("hk-1"));
+
+        let base_ctx = IsolatedChainContext {
+            extra_nodes: all_nodes,
+            extra_groups: all_groups,
+        };
+        let bucket_ctx = build_affinity_bucket_chain_context(&base_ctx, &buckets[0].2);
+        let hk_in_ctx = bucket_ctx
+            .extra_nodes
+            .iter()
+            .find(|n| n.id == "hk-1")
+            .unwrap();
+        assert_eq!(hk_in_ctx.preaccel_override, Some(true));
+        assert!(!hk_in_ctx.entry_direct_verified);
+        let tw_in_ctx = bucket_ctx
+            .extra_nodes
+            .iter()
+            .find(|n| n.id == "tw-1")
+            .unwrap();
+        assert_eq!(tw_in_ctx.preaccel_override, None);
+    }
+
+    #[test]
+    fn cli_group_members_and_create_enforce_chain_cycle_safety() {
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud-cli-group-chain-{}",
+            &generate_controller_secret()[..12]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_data_dir(dir.clone(), true).unwrap();
+        {
+            let db = open_storage(&paths).unwrap();
+            db.upsert_subscription(&SubscriptionRecord {
+                id: "sub-1".to_string(),
+                name: "Sub 1".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let hk = make_node("hk-1", "198.51.100.1");
+            let mut tw = make_node("tw-1", "203.0.113.2");
+            tw.chain_dialer = Some(ChainDialerTarget::Group {
+                group_id: "g-hk".to_string(),
+            });
+            db.upsert_node(&hk).unwrap();
+            db.upsert_node(&tw).unwrap();
+            db.upsert_multi_group(&MultiGroup {
+                id: "g-hk".to_string(),
+                name: "香港前置组".to_string(),
+                member_node_ids: vec!["hk-1".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        // Adding tw-1 into its own relay group g-hk must fail.
+        assert!(
+            execute_group_members(
+                &paths,
+                GroupMembersArgs {
+                    id: "g-hk".to_string(),
+                    action: "add".to_string(),
+                    nodes: "tw-1".to_string(),
+                },
+            )
+            .is_err()
+        );
+        // Removing the last static enabled member hk-1 from active relay group g-hk must fail.
+        assert!(
+            execute_group_members(
+                &paths,
+                GroupMembersArgs {
+                    id: "g-hk".to_string(),
+                    action: "remove".to_string(),
+                    nodes: "hk-1".to_string(),
+                },
+            )
+            .is_err()
+        );
+        // Updating via `group create --id g-hk --nodes tw-1` must also fail.
+        assert!(
+            execute_group_create(
+                &paths,
+                GroupCreateArgs {
+                    id: "g-hk".to_string(),
+                    name: None,
+                    mode: None,
+                    formula: None,
+                    fallback: None,
+                    switch_mode: None,
+                    nodes: Some("tw-1".to_string()),
+                    independent_routing: None,
+                    match_rules: None,
+                    add_match_rule: Vec::new(),
+                    hard_gate: Vec::new(),
+                },
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

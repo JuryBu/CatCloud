@@ -4,9 +4,10 @@
 use super::types::{
     CompileInput, CompileStats, CompiledCoreConfig, CompiledGroupMapping,
     DEFAULT_FALLBACK_GROUP_NAME, DEFAULT_LOAD_BALANCE_URL, PREACCEL_FALLBACK_GROUP_NAME,
-    PREACCEL_LB_GROUP_NAME, PREACCEL_SELECT_GROUP_NAME, SINGLE_NODE_GROUP_NAME,
-    direct_rule_for_host_or_ip, extract_url_host, insert_bool, insert_str, insert_u64,
-    is_preaccel_dialer_target, make_unique_name, push_unique, sha256_hex, str_val, string_seq,
+    PREACCEL_LB_GROUP_NAME, PREACCEL_SELECT_GROUP_NAME, SINGLE_NODE_GROUP_NAME, StaticCheckIssue,
+    StaticCheckSeverity, direct_rule_for_host_or_ip, extract_url_host, insert_bool, insert_str,
+    insert_u64, is_preaccel_dialer_target, make_unique_name, push_unique, sha256_hex, str_val,
+    string_seq,
 };
 use super::rules::{
     collect_valid_rule_target_names, enforce_mandatory_safety_rules_at_top,
@@ -22,8 +23,8 @@ use crate::config::validate_config;
 use crate::core_adapter::format_host_port;
 use crate::error::{CatError, CatResult};
 use crate::models::{
-    FallbackPolicy, MultiGroupMode, MultiGroupState, OverrideMode, PreAccelRelay, RouteTargetMode,
-    pick_smart_default_node_id,
+    ChainDialerTarget, FallbackPolicy, MultiGroup, MultiGroupMode, MultiGroupState, OverrideMode,
+    PreAccelRelay, ProxyNode, RouteTargetMode, pick_smart_default_node_id,
 };
 use crate::preaccel::generator::{
     AffinityGroupPoolBuilder, NodePreAccelTarget, build_preaccel_proxy_groups,
@@ -94,8 +95,10 @@ pub fn compile_mihomo_config_with_tun_excludes(
     enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
     let preaccel_active = cfg.preaccel.enabled && !enabled_relays.is_empty();
 
-    // Determine which enabled business nodes (and optional active group subset) need compilation.
-    let (compiled_nodes, allowed_group_ids) = select_nodes_and_groups_for_compile(input);
+    // Determine which enabled business nodes, optional active group subset, and chain-only relay
+    // groups need compilation.
+    let (compiled_nodes, allowed_group_ids, chain_only_group_ids) =
+        select_nodes_and_groups_for_compile(input);
 
     let mut root = Mapping::new();
 
@@ -294,12 +297,9 @@ pub fn compile_mihomo_config_with_tun_excludes(
     );
     root.insert(str_val("dns"), Value::Mapping(dns_map));
 
-    // 5. Compile proxies (domestic relays + business nodes with optional dialer-proxy).
-    //    (TUN section is emitted immediately after dangling `dialer-proxy` stripping so
-    //    `effective_tun_mtu` accurately reflects whether any proxy remains dialer-wrapped.)
-    // Pre-seed Mihomo built-in target names and pre-acceleration group names so user-provided
-    // relay/node names (e.g. a relay literally named `DIRECT`) never collide with reserved names
-    // or get filtered out of load-balance groups.
+    // 5. Phase 1: Reserve built-in names + all compiled proxy-group names, compile domestic
+    //    relays, and deterministically pre-allocate every compiled business proxy name so no
+    //    proxy and proxy-group can ever collide (while keeping non-colliding names 100% intact).
     let mut used_proxy_names: HashSet<String> = [
         "DIRECT",
         "REJECT",
@@ -311,6 +311,40 @@ pub fn compile_mihomo_config_with_tun_excludes(
     .into_iter()
     .map(ToString::to_string)
     .collect();
+
+    let compiled_groups: Vec<&MultiGroup> = input
+        .groups
+        .iter()
+        .filter(|group| {
+            if let Some(ref allowed_groups) = allowed_group_ids {
+                if !allowed_groups.contains(group.id.trim()) {
+                    return false;
+                }
+            }
+            let raw_name = if group.name.trim().is_empty() {
+                group.id.trim()
+            } else {
+                group.name.trim()
+            };
+            !raw_name.is_empty()
+        })
+        .collect();
+
+    let mut group_id_to_name: HashMap<String, String> = HashMap::with_capacity(compiled_groups.len());
+    let mut group_id_by_compiled_name: HashMap<String, String> =
+        HashMap::with_capacity(compiled_groups.len());
+    for &group in &compiled_groups {
+        let gid = group.id.trim();
+        let base_name = if group.name.trim().is_empty() {
+            gid.to_string()
+        } else {
+            group.name.trim().to_string()
+        };
+        let unique_group_name = make_unique_name(&base_name, &mut used_proxy_names);
+        group_id_to_name.insert(gid.to_string(), unique_group_name.clone());
+        group_id_by_compiled_name.insert(unique_group_name, gid.to_string());
+    }
+
     let mut compiled_proxies: Vec<Value> = Vec::new();
     let mut relay_id_to_name: HashMap<String, String> = HashMap::new();
     let mut relay_names_ordered: Vec<String> = Vec::new();
@@ -331,11 +365,6 @@ pub fn compile_mihomo_config_with_tun_excludes(
     }
 
     let enabled_owned: Vec<PreAccelRelay> = enabled_relays.iter().map(|r| (*r).clone()).collect();
-    let mut node_id_to_name: HashMap<String, String> = HashMap::new();
-    let mut all_enabled_node_names: Vec<String> = Vec::new();
-    let mut dialer_wrapped_proxies = 0usize;
-    let mut skipped_443_native_proxies = 0usize;
-    let mut skipped_ipv6_proxies = 0usize;
 
     // Pre-reserve all user multi-group names and built-in group names so deduplicated per-host
     // affinity groups never collide with any proxy or user group name.
@@ -352,7 +381,13 @@ pub fn compile_mihomo_config_with_tun_excludes(
             affinity_reserved_names.insert(g_name.to_string());
         }
     }
-    let mut affinity_builder = AffinityGroupPoolBuilder::new();
+
+    let mut node_id_to_name: HashMap<String, String> = HashMap::with_capacity(compiled_nodes.len());
+    let mut all_enabled_node_names: Vec<String> = Vec::with_capacity(compiled_nodes.len());
+    let mut compiled_nodes_by_id: HashMap<&str, &ProxyNode> =
+        HashMap::with_capacity(compiled_nodes.len());
+    let mut compiled_node_id_by_name: HashMap<String, String> =
+        HashMap::with_capacity(compiled_nodes.len());
 
     for &node in &compiled_nodes {
         let base_name = if node.name.trim().is_empty() {
@@ -362,90 +397,29 @@ pub fn compile_mihomo_config_with_tun_excludes(
         };
         let unique_name = make_unique_name(&base_name, &mut used_proxy_names);
         affinity_reserved_names.insert(unique_name.clone());
-        let mut proxy_map = build_node_proxy_mapping(node, &unique_name)?;
-
-        if preaccel_active {
-            match resolve_node_preaccel_target(
-                node,
-                cfg.preaccel.skip_443_native,
-                &enabled_owned,
-                None,
-            ) {
-                NodePreAccelTarget::AffinityRelays(aff_relays) => {
-                    if let Some(group_name) = affinity_builder.allocate_group_for_relays(
-                        &aff_relays,
-                        &relay_id_to_name,
-                        cfg.preaccel.probe_url.trim(),
-                        cfg.preaccel.probe_interval_sec,
-                        &mut affinity_reserved_names,
-                    ) {
-                        used_proxy_names.insert(group_name.clone());
-                        insert_str(&mut proxy_map, "dialer-proxy", &group_name);
-                        dialer_wrapped_proxies += 1;
-                    } else if proxy_map
-                        .get("dialer-proxy")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_preaccel_dialer_target)
-                    {
-                        proxy_map.shift_remove("dialer-proxy");
-                    }
-                }
-                NodePreAccelTarget::GlobalSelect => {
-                    insert_str(&mut proxy_map, "dialer-proxy", PREACCEL_SELECT_GROUP_NAME);
-                    dialer_wrapped_proxies += 1;
-                }
-                NodePreAccelTarget::None {
-                    skipped_ipv6,
-                    skipped_443_native,
-                } => {
-                    if proxy_map
-                        .get("dialer-proxy")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_preaccel_dialer_target)
-                    {
-                        proxy_map.shift_remove("dialer-proxy");
-                    }
-                    if skipped_ipv6 {
-                        skipped_ipv6_proxies += 1;
-                    } else if skipped_443_native {
-                        skipped_443_native_proxies += 1;
-                    }
-                }
-            }
-        } else if proxy_map
-            .get("dialer-proxy")
-            .and_then(Value::as_str)
-            .is_some_and(is_preaccel_dialer_target)
-        {
-            proxy_map.shift_remove("dialer-proxy");
-        }
-
-        compiled_proxies.push(Value::Mapping(proxy_map));
         node_id_to_name.insert(node.id.clone(), unique_name.clone());
+        compiled_node_id_by_name.insert(unique_name.clone(), node.id.clone());
         all_enabled_node_names.push(unique_name);
+        compiled_nodes_by_id.insert(node.id.as_str(), node);
     }
 
-    // 7. Compile proxy-groups: pre-acceleration chain + deduplicated affinity groups + MultiGroupMode variants.
-    let mut proxy_groups: Vec<Value> = Vec::new();
+    // Compute upstream landing nodes that directly or indirectly depend on each chain-referenced
+    // multi-group so those landing nodes are stripped from the relay group's compiled member list
+    // (preventing dynamic self-cycles, especially for `ConditionalPool` groups).
+    let upstream_dependents_by_group = compute_upstream_chain_dependents_by_group(
+        &compiled_nodes,
+        &compiled_groups,
+        input.group_filtered_members,
+    );
+
+    // 6. Compile user multi-groups first (with full `node_id_to_name` & `group_id_to_name` ready)
+    //    to determine which groups are chain-valid (non-empty real proxies, not CircuitOpen) and
+    //    their exact compiled member node IDs for Phase 2 cycle verification.
+    let mut user_proxy_groups: Vec<Value> = Vec::with_capacity(compiled_groups.len());
     let mut group_mappings: Vec<CompiledGroupMapping> = Vec::new();
     let mut active_selections: BTreeMap<String, String> = BTreeMap::new();
-
-    if preaccel_active {
-        let built = build_preaccel_proxy_groups(
-            &cfg.preaccel,
-            &enabled_owned,
-            &relay_id_to_name,
-            &relay_names_ordered,
-            cfg.preaccel.probe_url.trim(),
-            cfg.preaccel.probe_interval_sec,
-        );
-        active_selections.insert(
-            PREACCEL_SELECT_GROUP_NAME.to_string(),
-            built.default_select_target,
-        );
-        proxy_groups.extend(built.proxy_groups);
-        proxy_groups.extend(affinity_builder.into_groups());
-    }
+    let mut chain_valid_group_ids: HashSet<String> = HashSet::new();
+    let mut compiled_group_member_node_ids: HashMap<String, Vec<String>> = HashMap::new();
 
     let mut default_match_target: Option<String> = None;
     let mut effective_active_group_id: Option<String> = None;
@@ -455,39 +429,49 @@ pub fn compile_mihomo_config_with_tun_excludes(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    for group in input.groups {
-        if let Some(ref allowed_groups) = allowed_group_ids {
-            if !allowed_groups.contains(group.id.trim()) {
-                continue;
-            }
-        }
-        let group_name = if group.name.trim().is_empty() {
-            group.id.trim().to_string()
+    for &group in &compiled_groups {
+        let gid = group.id.trim();
+        let raw_group_name = if group.name.trim().is_empty() {
+            gid.to_string()
         } else {
             group.name.trim().to_string()
         };
+        let group_name = group_id_to_name
+            .get(gid)
+            .cloned()
+            .unwrap_or_else(|| raw_group_name.clone());
         if group_name.is_empty() {
             continue;
         }
-        if preferred_active_group_id == Some(group.id.trim()) {
+        let is_chain_only = chain_only_group_ids.contains(gid);
+        if preferred_active_group_id == Some(gid) {
             default_match_target = Some(group_name.clone());
-            effective_active_group_id = Some(group.id.trim().to_string());
-        } else if default_match_target.is_none() {
+            effective_active_group_id = Some(gid.to_string());
+        } else if default_match_target.is_none() && !is_chain_only {
             default_match_target = Some(group_name.clone());
-            effective_active_group_id = Some(group.id.trim().to_string());
+            effective_active_group_id = Some(gid.to_string());
         }
 
-        // Resolve member list: honor hard-gate filtered override (including explicit empty list).
+        // Resolve member list: honor hard-gate filtered override (including explicit empty list)
+        // and strip any upstream landing nodes that depend on this group as a chain relay.
         let explicit_filtered = input
             .group_filtered_members
             .get(&group.id)
-            .or_else(|| input.group_filtered_members.get(&group_name));
+            .or_else(|| input.group_filtered_members.get(&raw_group_name));
+        let excluded_upstream_ids = upstream_dependents_by_group.get(gid);
+        let is_excluded_for_cycle = |nid: &str| -> bool {
+            excluded_upstream_ids.is_some_and(|set| set.contains(nid))
+        };
 
         let mut members: Vec<String> = Vec::new();
+        let mut real_member_node_ids: Vec<String> = Vec::new();
         if let Some(filtered_ids) = explicit_filtered {
             for nid in filtered_ids {
                 if let Some(proxy_name) = node_id_to_name.get(nid) {
-                    push_unique(&mut members, proxy_name.clone());
+                    if !is_excluded_for_cycle(nid) {
+                        push_unique(&mut members, proxy_name.clone());
+                        push_unique(&mut real_member_node_ids, nid.clone());
+                    }
                 } else if nid == "REJECT" || nid == "DIRECT" {
                     push_unique(&mut members, nid.clone());
                 }
@@ -495,14 +479,20 @@ pub fn compile_mihomo_config_with_tun_excludes(
         } else if !group.member_node_ids.is_empty() {
             for nid in &group.member_node_ids {
                 if let Some(proxy_name) = node_id_to_name.get(nid) {
-                    push_unique(&mut members, proxy_name.clone());
+                    if !is_excluded_for_cycle(nid) {
+                        push_unique(&mut members, proxy_name.clone());
+                        push_unique(&mut real_member_node_ids, nid.clone());
+                    }
                 } else if nid == "REJECT" || nid == "DIRECT" {
                     push_unique(&mut members, nid.clone());
                 }
             }
         } else if group.mode == MultiGroupMode::ConditionalPool || group.dynamic_filter.is_some() {
-            for name in &all_enabled_node_names {
-                push_unique(&mut members, name.clone());
+            for (&node, proxy_name) in compiled_nodes.iter().zip(all_enabled_node_names.iter()) {
+                if !is_excluded_for_cycle(node.id.as_str()) {
+                    push_unique(&mut members, proxy_name.clone());
+                    push_unique(&mut real_member_node_ids, node.id.clone());
+                }
             }
         }
 
@@ -607,6 +597,20 @@ pub fn compile_mihomo_config_with_tun_excludes(
             }
         };
 
+        let final_has_real_proxy = members
+            .iter()
+            .any(|m| !m.eq_ignore_ascii_case("DIRECT") && !m.eq_ignore_ascii_case("REJECT"));
+        let active_is_builtin = final_active
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case("DIRECT") || a.eq_ignore_ascii_case("REJECT"));
+        if group.state != MultiGroupState::CircuitOpen
+            && final_has_real_proxy
+            && !active_is_builtin
+        {
+            chain_valid_group_ids.insert(gid.to_string());
+            compiled_group_member_node_ids.insert(gid.to_string(), real_member_node_ids);
+        }
+
         group_mappings.push(CompiledGroupMapping {
             group_id: group.id.clone(),
             group_name: group_name.clone(),
@@ -615,8 +619,179 @@ pub fn compile_mihomo_config_with_tun_excludes(
             member_proxy_names: members,
             has_reject_slot,
         });
-        proxy_groups.push(Value::Mapping(group_map));
+        user_proxy_groups.push(Value::Mapping(group_map));
     }
+
+    // 7. Phase 2: Compile business proxies with structured `chain_dialer` cycle/validity checks
+    //    or domestic `:443` pre-acceleration wrapping.
+    let mut dialer_wrapped_proxies = 0usize;
+    let mut skipped_443_native_proxies = 0usize;
+    let mut skipped_ipv6_proxies = 0usize;
+    let mut affinity_builder = AffinityGroupPoolBuilder::new();
+    let mut compile_warnings: Vec<StaticCheckIssue> = Vec::new();
+    let chain_cycle_graph = ChainCycleGraph {
+        nodes_by_id: &compiled_nodes_by_id,
+        group_member_node_ids: &compiled_group_member_node_ids,
+        node_id_by_name: &compiled_node_id_by_name,
+        group_id_by_name: &group_id_by_compiled_name,
+    };
+
+    for (&node, unique_name) in compiled_nodes.iter().zip(all_enabled_node_names.iter()) {
+        let mut proxy_map = build_node_proxy_mapping(node, unique_name)?;
+
+        if let Some(chain_target) = node.chain_dialer.as_ref() {
+            // Native chain proxy landing node: bind explicit upstream relay target after verifying
+            // existence, chain validity, and acyclicity; always skip direct domestic :443 wrapping
+            // so the upstream relay hop consumes domestic pre-acceleration instead.
+            let resolved_chain_target: Result<String, String> = match chain_target {
+                ChainDialerTarget::Node { node_id } => {
+                    let target_id = node_id.trim();
+                    if target_id.is_empty() {
+                        Err("前置节点 ID 为空".to_string())
+                    } else if target_id == node.id.trim() {
+                        Err("不能将节点自身设为前置接力".to_string())
+                    } else if let Some(target_name) = node_id_to_name.get(target_id) {
+                        if has_chain_cycle_from_node(
+                            node.id.as_str(),
+                            chain_target,
+                            &chain_cycle_graph,
+                        ) {
+                            Err(format!("指向前置节点 `{target_name}` 会形成循环依赖"))
+                        } else {
+                            Ok(target_name.clone())
+                        }
+                    } else {
+                        Err(format!("前置节点 `{target_id}` 未启用或未进入编译集"))
+                    }
+                }
+                ChainDialerTarget::Group { group_id } => {
+                    let target_gid = group_id.trim();
+                    if target_gid.is_empty() {
+                        Err("前置多选组 ID 为空".to_string())
+                    } else if let Some(target_group_name) = group_id_to_name.get(target_gid) {
+                        if !chain_valid_group_ids.contains(target_gid) {
+                            Err(format!(
+                                "前置多选组「{target_group_name}」无可用代理成员或已熔断（CircuitOpen/空组/仅含内置兜底）"
+                            ))
+                        } else if has_chain_cycle_from_node(
+                            node.id.as_str(),
+                            chain_target,
+                            &chain_cycle_graph,
+                        ) {
+                            Err(format!(
+                                "指向前置多选组「{target_group_name}」会形成循环依赖"
+                            ))
+                        } else {
+                            Ok(target_group_name.clone())
+                        }
+                    } else {
+                        Err(format!("前置多选组 `{target_gid}` 不存在或未进入编译集"))
+                    }
+                }
+            };
+
+            match resolved_chain_target {
+                Ok(target_compiled_name) => {
+                    insert_str(&mut proxy_map, "dialer-proxy", &target_compiled_name);
+                    dialer_wrapped_proxies += 1;
+                }
+                Err(reason) => {
+                    // Strip any stale `dialer-proxy` inherited from `raw_config` and emit a clear
+                    // warning instead of silently leaving a broken/cyclic or unwarned fallback.
+                    proxy_map.shift_remove("dialer-proxy");
+                    tracing::warn!(
+                        node_id = %node.id,
+                        node_name = %unique_name,
+                        reason = %reason,
+                        "skipped invalid chain_dialer target during Mihomo config compilation"
+                    );
+                    compile_warnings.push(StaticCheckIssue {
+                        code: "invalid_chain_dialer_target".to_string(),
+                        severity: StaticCheckSeverity::Warning,
+                        message: format!(
+                            "链式节点「{unique_name}」的前置接力目标无效，已清除 dialer-proxy：{reason}"
+                        ),
+                    });
+                }
+            }
+        } else if preaccel_active {
+            match resolve_node_preaccel_target(
+                node,
+                cfg.preaccel.skip_443_native,
+                &enabled_owned,
+                None,
+            ) {
+                NodePreAccelTarget::AffinityRelays(aff_relays) => {
+                    if let Some(group_name) = affinity_builder.allocate_group_for_relays(
+                        &aff_relays,
+                        &relay_id_to_name,
+                        cfg.preaccel.probe_url.trim(),
+                        cfg.preaccel.probe_interval_sec,
+                        &mut affinity_reserved_names,
+                    ) {
+                        used_proxy_names.insert(group_name.clone());
+                        insert_str(&mut proxy_map, "dialer-proxy", &group_name);
+                        dialer_wrapped_proxies += 1;
+                    } else if proxy_map
+                        .get("dialer-proxy")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_preaccel_dialer_target)
+                    {
+                        proxy_map.shift_remove("dialer-proxy");
+                    }
+                }
+                NodePreAccelTarget::GlobalSelect => {
+                    insert_str(&mut proxy_map, "dialer-proxy", PREACCEL_SELECT_GROUP_NAME);
+                    dialer_wrapped_proxies += 1;
+                }
+                NodePreAccelTarget::None {
+                    skipped_ipv6,
+                    skipped_443_native,
+                } => {
+                    if proxy_map
+                        .get("dialer-proxy")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_preaccel_dialer_target)
+                    {
+                        proxy_map.shift_remove("dialer-proxy");
+                    }
+                    if skipped_ipv6 {
+                        skipped_ipv6_proxies += 1;
+                    } else if skipped_443_native {
+                        skipped_443_native_proxies += 1;
+                    }
+                }
+            }
+        } else if proxy_map
+            .get("dialer-proxy")
+            .and_then(Value::as_str)
+            .is_some_and(is_preaccel_dialer_target)
+        {
+            proxy_map.shift_remove("dialer-proxy");
+        }
+
+        compiled_proxies.push(Value::Mapping(proxy_map));
+    }
+
+    // Assemble final `proxy-groups` in canonical order: pre-acceleration -> affinity -> user groups.
+    let mut proxy_groups: Vec<Value> = Vec::new();
+    if preaccel_active {
+        let built = build_preaccel_proxy_groups(
+            &cfg.preaccel,
+            &enabled_owned,
+            &relay_id_to_name,
+            &relay_names_ordered,
+            cfg.preaccel.probe_url.trim(),
+            cfg.preaccel.probe_interval_sec,
+        );
+        active_selections.insert(
+            PREACCEL_SELECT_GROUP_NAME.to_string(),
+            built.default_select_target,
+        );
+        proxy_groups.extend(built.proxy_groups);
+        proxy_groups.extend(affinity_builder.into_groups());
+    }
+    proxy_groups.extend(user_proxy_groups);
 
     let resolved_single_proxy_name: Option<String> = if cfg.route_mode == RouteTargetMode::Single {
         cfg.active_single_node_id
@@ -736,6 +911,8 @@ pub fn compile_mihomo_config_with_tun_excludes(
         "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
         "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
         "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+        "AND,((NETWORK,TCP),(IP-CIDR,224.0.0.0/4,no-resolve)),REJECT",
+        "AND,((NETWORK,TCP),(IP-CIDR6,ff00::/8,no-resolve)),REJECT",
         "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve",
         "IP-CIDR,255.255.255.255/32,DIRECT,no-resolve",
         "IP-CIDR6,::1/128,DIRECT,no-resolve",
@@ -870,23 +1047,29 @@ pub fn compile_mihomo_config_with_tun_excludes(
         let active_group_id_ref = effective_active_group_id.as_deref();
         // Emit the active home group's match_rules FIRST for highest priority, followed ONLY by
         // other groups with `independent_routing == true`. Unselected groups with
-        // `independent_routing == false` still keep their compiled `proxy-group` for instant
-        // switching, but never inject match_rules that could silently hijack traffic.
-        let active_first = input
-            .groups
-            .iter()
-            .filter(|g| active_group_id_ref == Some(g.id.trim()));
-        let independent_others = input
-            .groups
-            .iter()
-            .filter(|g| active_group_id_ref != Some(g.id.trim()) && g.independent_routing);
+        // `independent_routing == false` and chain-only relay groups never inject match_rules.
+        let active_first = compiled_groups.iter().copied().filter(|g| {
+            active_group_id_ref == Some(g.id.trim())
+                && !chain_only_group_ids.contains(g.id.trim())
+        });
+        let independent_others = compiled_groups.iter().copied().filter(|g| {
+            active_group_id_ref != Some(g.id.trim())
+                && g.independent_routing
+                && !chain_only_group_ids.contains(g.id.trim())
+        });
 
         for group in active_first.chain(independent_others) {
-            let target = if group.name.trim().is_empty() {
-                group.id.trim()
-            } else {
-                group.name.trim()
-            };
+            let gid = group.id.trim();
+            let target = group_id_to_name
+                .get(gid)
+                .map(String::as_str)
+                .unwrap_or_else(|| {
+                    if group.name.trim().is_empty() {
+                        gid
+                    } else {
+                        group.name.trim()
+                    }
+                });
             if target.is_empty() {
                 continue;
             }
@@ -1170,7 +1353,10 @@ pub fn compile_mihomo_config_with_tun_excludes(
     }
 
     let yaml = serde_yaml_ng::to_string(&final_value)?;
-    let validation = validate_compiled_yaml(&yaml, &relay_servers_for_validation)?;
+    let mut validation = validate_compiled_yaml(&yaml, &relay_servers_for_validation)?;
+    if !compile_warnings.is_empty() {
+        validation.issues.extend(compile_warnings);
+    }
 
     let total_proxies = final_value
         .get("proxies")
@@ -1209,6 +1395,241 @@ pub fn compile_mihomo_config_with_tun_excludes(
         validation,
         sha256,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ChainGraphVertex<'a> {
+    Node(&'a str),
+    Group(&'a str),
+}
+
+fn compute_upstream_chain_dependents_by_group<'a>(
+    compiled_nodes: &[&'a ProxyNode],
+    compiled_groups: &[&'a MultiGroup],
+    group_filtered_members: &HashMap<String, Vec<String>>,
+) -> HashMap<String, HashSet<String>> {
+    let compiled_node_ids: HashSet<&'a str> =
+        compiled_nodes.iter().map(|n| n.id.as_str()).collect();
+    let compiled_group_ids: HashSet<&'a str> =
+        compiled_groups.iter().map(|g| g.id.trim()).collect();
+
+    let mut rev_adj: HashMap<ChainGraphVertex<'a>, Vec<ChainGraphVertex<'a>>> = HashMap::new();
+    let mut referenced_groups: HashSet<&'a str> = HashSet::new();
+
+    for &node in compiled_nodes {
+        let Some(target) = node.chain_dialer.as_ref() else {
+            continue;
+        };
+        match target {
+            ChainDialerTarget::Node { node_id } => {
+                if let Some(&target_id) = compiled_node_ids.get(node_id.trim()) {
+                    rev_adj
+                        .entry(ChainGraphVertex::Node(target_id))
+                        .or_default()
+                        .push(ChainGraphVertex::Node(node.id.as_str()));
+                }
+            }
+            ChainDialerTarget::Group { group_id } => {
+                if let Some(&target_gid) = compiled_group_ids.get(group_id.trim()) {
+                    referenced_groups.insert(target_gid);
+                    rev_adj
+                        .entry(ChainGraphVertex::Group(target_gid))
+                        .or_default()
+                        .push(ChainGraphVertex::Node(node.id.as_str()));
+                }
+            }
+        }
+    }
+
+    if referenced_groups.is_empty() {
+        return HashMap::new();
+    }
+
+    for &group in compiled_groups {
+        let gid = group.id.trim();
+        let raw_gname = if group.name.trim().is_empty() {
+            gid
+        } else {
+            group.name.trim()
+        };
+        let explicit_filtered = group_filtered_members
+            .get(&group.id)
+            .or_else(|| group_filtered_members.get(raw_gname));
+        let static_ids: &[String] = if let Some(filtered) = explicit_filtered {
+            filtered.as_slice()
+        } else {
+            group.member_node_ids.as_slice()
+        };
+        for nid in static_ids {
+            if let Some(&canonical_nid) = compiled_node_ids.get(nid.as_str()) {
+                rev_adj
+                    .entry(ChainGraphVertex::Node(canonical_nid))
+                    .or_default()
+                    .push(ChainGraphVertex::Group(gid));
+            }
+        }
+    }
+
+    let mut result: HashMap<String, HashSet<String>> =
+        HashMap::with_capacity(referenced_groups.len());
+    for target_gid in referenced_groups {
+        let mut upstream_nodes: HashSet<String> = HashSet::new();
+        let mut visited: HashSet<ChainGraphVertex<'a>> = HashSet::new();
+        let mut queue: Vec<ChainGraphVertex<'a>> = vec![ChainGraphVertex::Group(target_gid)];
+        visited.insert(ChainGraphVertex::Group(target_gid));
+
+        while let Some(curr) = queue.pop() {
+            if let Some(parents) = rev_adj.get(&curr) {
+                for &parent in parents {
+                    if visited.insert(parent) {
+                        if let ChainGraphVertex::Node(uid) = parent {
+                            upstream_nodes.insert(uid.to_string());
+                        }
+                        queue.push(parent);
+                    }
+                }
+            }
+        }
+        if !upstream_nodes.is_empty() {
+            result.insert(target_gid.to_string(), upstream_nodes);
+        }
+    }
+    result
+}
+
+struct ChainCycleGraph<'n, 'g> {
+    nodes_by_id: &'g HashMap<&'n str, &'n ProxyNode>,
+    group_member_node_ids: &'g HashMap<String, Vec<String>>,
+    node_id_by_name: &'g HashMap<String, String>,
+    group_id_by_name: &'g HashMap<String, String>,
+}
+
+struct ChainCycleVisitState<'n, 'g> {
+    visiting_nodes: HashSet<&'n str>,
+    visited_nodes: HashSet<&'n str>,
+    visiting_groups: HashSet<&'g str>,
+    visited_groups: HashSet<&'g str>,
+}
+
+fn has_chain_cycle_from_node<'n, 'g>(
+    start_node_id: &'n str,
+    target: &ChainDialerTarget,
+    graph: &ChainCycleGraph<'n, 'g>,
+) -> bool {
+    fn dfs_node<'n, 'g>(
+        nid: &'n str,
+        graph: &ChainCycleGraph<'n, 'g>,
+        state: &mut ChainCycleVisitState<'n, 'g>,
+    ) -> bool {
+        if state.visiting_nodes.contains(nid) {
+            return true;
+        }
+        if state.visited_nodes.contains(nid) {
+            return false;
+        }
+        state.visiting_nodes.insert(nid);
+
+        if let Some(&node) = graph.nodes_by_id.get(nid) {
+            if let Some(next_target) = node.chain_dialer.as_ref() {
+                let cyclic = match next_target {
+                    ChainDialerTarget::Node { node_id } => graph
+                        .nodes_by_id
+                        .get_key_value(node_id.trim())
+                        .is_some_and(|(&canonical_id, _)| dfs_node(canonical_id, graph, state)),
+                    ChainDialerTarget::Group { group_id } => graph
+                        .group_member_node_ids
+                        .get_key_value(group_id.trim())
+                        .is_some_and(|(canonical_gid, _)| {
+                            dfs_group(canonical_gid.as_str(), graph, state)
+                        }),
+                };
+                if cyclic {
+                    return true;
+                }
+            } else if let Some(dp) = node
+                .raw_config
+                .get("dialer-proxy")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_preaccel_dialer_target(s))
+            {
+                if let Some(target_nid) = graph.node_id_by_name.get(dp) {
+                    if let Some((&canonical_id, _)) =
+                        graph.nodes_by_id.get_key_value(target_nid.as_str())
+                    {
+                        if dfs_node(canonical_id, graph, state) {
+                            return true;
+                        }
+                    }
+                } else if let Some(target_gid) = graph.group_id_by_name.get(dp) {
+                    if let Some((canonical_gid, _)) =
+                        graph.group_member_node_ids.get_key_value(target_gid.as_str())
+                    {
+                        if dfs_group(canonical_gid.as_str(), graph, state) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        state.visiting_nodes.remove(nid);
+        state.visited_nodes.insert(nid);
+        false
+    }
+
+    fn dfs_group<'n, 'g>(
+        gid: &'g str,
+        graph: &ChainCycleGraph<'n, 'g>,
+        state: &mut ChainCycleVisitState<'n, 'g>,
+    ) -> bool {
+        if state.visiting_groups.contains(gid) {
+            return true;
+        }
+        if state.visited_groups.contains(gid) {
+            return false;
+        }
+        state.visiting_groups.insert(gid);
+
+        if let Some(members) = graph.group_member_node_ids.get(gid) {
+            for member_nid in members {
+                if let Some((&canonical_id, _)) =
+                    graph.nodes_by_id.get_key_value(member_nid.as_str())
+                {
+                    if dfs_node(canonical_id, graph, state) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        state.visiting_groups.remove(gid);
+        state.visited_groups.insert(gid);
+        false
+    }
+
+    let mut state = ChainCycleVisitState {
+        visiting_nodes: HashSet::new(),
+        visited_nodes: HashSet::new(),
+        visiting_groups: HashSet::new(),
+        visited_groups: HashSet::new(),
+    };
+    if let Some((&canonical_start, _)) = graph.nodes_by_id.get_key_value(start_node_id) {
+        state.visiting_nodes.insert(canonical_start);
+    } else {
+        state.visiting_nodes.insert(start_node_id);
+    }
+
+    match target {
+        ChainDialerTarget::Node { node_id } => graph
+            .nodes_by_id
+            .get_key_value(node_id.trim())
+            .is_some_and(|(&canonical_id, _)| dfs_node(canonical_id, graph, &mut state)),
+        ChainDialerTarget::Group { group_id } => graph
+            .group_member_node_ids
+            .get_key_value(group_id.trim())
+            .is_some_and(|(canonical_gid, _)| dfs_group(canonical_gid.as_str(), graph, &mut state)),
+    }
 }
 
 /// Redact sensitive credential fields, controller secrets, and upstream/relay IP or domain

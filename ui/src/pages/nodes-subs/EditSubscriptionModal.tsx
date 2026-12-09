@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
-import type { SubscriptionRecord } from "../../api/tauri";
+import { LOCAL_CHAIN_CLONES_SUB_ID, type SubscriptionRecord } from "../../api/tauri";
 import { SUB_KIND_LABELS, parseClashInstallConfigUrl } from "./utils";
 
 type SubscriptionWithLock = SubscriptionRecord & { nodes_locked?: boolean };
@@ -64,7 +64,7 @@ export function EditSubscriptionModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, busy, onClose]);
 
-  if (!open || !subscription || typeof document === "undefined") return null;
+  if (!open || !subscription || subscription.id === LOCAL_CHAIN_CLONES_SUB_ID || typeof document === "undefined") return null;
 
   const isUrlSub = subscription.kind === "url";
   const originalUrl = (subscription.url_or_cmd ?? "").trim();

@@ -212,7 +212,13 @@ pub struct AppState {
     pub tun_service_op_in_progress: AtomicBool,
     /// Real-time Mihomo dial-error burst tracker that wakes the group watchdog on session storms.
     pub session_storm_tracker: Mutex<crate::watchdog::SessionStormTracker>,
-    /// Event-driven wakeup signal allowing `telemetry_loop` to alert `watchdog` immediately.
+    /// Consecutive moderate download-only low-speed streak per domestic pre-accel relay ID
+    /// (`1.0 <= down < 3.0 Mbps` while `up >= 3.0 Mbps`), debouncing evening download blips.
+    pub relay_low_down_streaks: Mutex<HashMap<String, u32>>,
+    /// Pending active-node L1 TLS-stall blackhole alerts (`group_id -> active_node_id`) raised by
+    /// `account_guard` for consumption by the multi-group `watchdog`.
+    pub l1_stall_alerts: Mutex<HashMap<String, String>>,
+    /// Event-driven wakeup signal allowing `telemetry_loop` and `account_guard` to alert `watchdog` immediately.
     pub watchdog_wake_notify: Arc<tokio::sync::Notify>,
     /// Atomic re-entrancy guard preventing overlapping background `:443` entry-IP geo refreshes.
     pub entry_geo_refreshing: Arc<AtomicBool>,
@@ -514,6 +520,8 @@ impl AppState {
             tun_service_snapshot_cache: Mutex::new(None),
             tun_service_op_in_progress: AtomicBool::new(false),
             session_storm_tracker: Mutex::new(crate::watchdog::SessionStormTracker::new()),
+            relay_low_down_streaks: Mutex::new(HashMap::new()),
+            l1_stall_alerts: Mutex::new(HashMap::new()),
             watchdog_wake_notify: Arc::new(tokio::sync::Notify::new()),
             entry_geo_refreshing: Arc::new(AtomicBool::new(false)),
             entry_geo_pending: Arc::new(AtomicBool::new(false)),
@@ -845,6 +853,71 @@ impl AppState {
             .lock()
             .ok()
             .is_some_and(|tracker| tracker.is_in_relay_failover_grace(Instant::now()))
+    }
+
+    /// Increment and return the consecutive moderate download-only low-speed streak for `relay_id`.
+    pub fn increment_relay_low_down_streak(&self, relay_id: &str) -> u32 {
+        let rid = relay_id.trim();
+        if rid.is_empty() {
+            return 0;
+        }
+        let mut guard = self
+            .relay_low_down_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let count = guard.entry(rid.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+
+    /// Reset the consecutive moderate download-only low-speed streak for `relay_id`.
+    pub fn reset_relay_low_down_streak(&self, relay_id: &str) {
+        let rid = relay_id.trim();
+        if rid.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .relay_low_down_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(rid);
+    }
+
+    /// Clear all per-relay moderate download-only low-speed streaks.
+    #[allow(dead_code)]
+    pub fn clear_all_relay_low_down_streaks(&self) {
+        let mut guard = self
+            .relay_low_down_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+
+    /// Queue an active-node L1 TLS-stall blackhole alert (`group_id -> active_node_id`) and wake
+    /// the multi-group watchdog immediately.
+    pub fn push_l1_stall_alert(&self, group_id: &str, active_node_id: &str) {
+        let gid = group_id.trim();
+        let nid = active_node_id.trim();
+        if gid.is_empty() || nid.is_empty() {
+            return;
+        }
+        {
+            let mut guard = self
+                .l1_stall_alerts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert(gid.to_string(), nid.to_string());
+        }
+        self.watchdog_wake_notify.notify_one();
+    }
+
+    /// Drain all queued L1 TLS-stall blackhole alerts for consumption by the multi-group watchdog.
+    pub fn drain_l1_stall_alerts(&self) -> HashMap<String, String> {
+        let mut guard = self
+            .l1_stall_alerts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
     }
 
     /// Signal any in-flight update package download to abort immediately.
@@ -1219,6 +1292,37 @@ impl AppState {
         if let Ok(mut pool) = self.node_health_pool.write() {
             pool.reset_node(node_id);
         }
+    }
+
+    pub fn record_node_l1_stall_cooldown(&self, node_id: &str) {
+        let trimmed = node_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut pool) = self.node_health_pool.write() {
+            pool.record_l1_stall_cooldown(trimmed, Instant::now());
+        }
+    }
+
+    pub fn clear_node_l1_stall_cooldown(&self, node_id: &str) {
+        let trimmed = node_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut pool) = self.node_health_pool.write() {
+            pool.clear_l1_stall_cooldown(trimmed);
+        }
+    }
+
+    pub fn is_node_in_l1_stall_cooldown(&self, node_id: &str) -> bool {
+        let trimmed = node_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.node_health_pool
+            .read()
+            .ok()
+            .is_some_and(|pool| pool.is_in_l1_stall_cooldown(trimmed, Instant::now()))
     }
 
     /// Resolve the freshest latency for `node_id`: prefers live runtime probes in `node_health_pool`

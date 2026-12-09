@@ -424,6 +424,7 @@ pub async fn upsert_preaccel_relay(
             ));
         }
     }
+    state.reset_relay_low_down_streak(&relay.id);
     let cfg = state.snapshot_config();
     if auto_disabled_preaccel {
         if state.global_preaccel.status().running
@@ -541,6 +542,7 @@ pub async fn delete_preaccel_relay(
                 return Err(format!("删除国内中转失败，核心配置重载未通过：{detail}"));
             }
         }
+        state.reset_relay_low_down_streak(&relay_id);
         let cfg = state.snapshot_config();
         if auto_disabled_preaccel {
             if state.global_preaccel.status().running
@@ -2263,6 +2265,13 @@ fn format_relay_health_brief(relay: &PreAccelRelay) -> String {
 }
 
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreAccelFailoverResult {
+    pub departed_relay_id: String,
+    #[allow(dead_code)]
+    pub selected_relay_id: String,
+}
+
 /// After relay latency or throughput benchmarks persist fresh metrics, check whether the active
 /// domestic pre-acceleration relay is degraded while a healthy enabled backup exists.
 ///
@@ -2273,7 +2282,7 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
     app: &AppHandle,
     state: &AppState,
     trigger_source: &str,
-) -> Option<String> {
+) -> Option<PreAccelFailoverResult> {
     let quick_cfg = state.snapshot_config();
     if !quick_cfg.preaccel.enabled || !quick_cfg.preaccel.auto_failover {
         return None;
@@ -2332,6 +2341,7 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
         if in_two_layer_lb {
             let mut degraded_lb_members: Vec<String> = Vec::new();
             let mut degraded_lb_proxy_names: Vec<String> = Vec::new();
+            let mut degraded_lb_relay_ids: Vec<String> = Vec::new();
             for r in &host_selection.primary_host_relays {
                 if is_relay_degraded_in_pool(r, &enabled_relays) {
                     let reason = describe_relay_degradation_reason(r, &enabled_relays)
@@ -2342,6 +2352,7 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
                         .cloned()
                         .unwrap_or_else(|| r.name.trim().to_string());
                     degraded_lb_proxy_names.push(compiled_name);
+                    degraded_lb_relay_ids.push(r.id.clone());
                 }
             }
             if !degraded_lb_members.is_empty() {
@@ -2353,6 +2364,9 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
                     &format!("{trigger_source}将劣化中转移出多云均衡主池"),
                 )
                 .await;
+                for rid in &degraded_lb_relay_ids {
+                    state.reset_relay_low_down_streak(rid);
+                }
                 sync_running_global_preaccel_if_active(state, &prev_cfg).await;
                 state.log_app_event(
                     "warning",
@@ -2464,6 +2478,14 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
         .await;
     }
 
+    state.reset_relay_low_down_streak(&current_primary.id);
+    if in_two_layer_lb {
+        for r in &host_selection.primary_host_relays {
+            if is_relay_degraded_in_pool(r, &enabled_relays) {
+                state.reset_relay_low_down_streak(&r.id);
+            }
+        }
+    }
     sync_running_global_preaccel_if_active(state, &cfg).await;
     state.log_app_event(
         "warning",
@@ -2477,7 +2499,10 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
     emit_config_updated(app, &cfg);
     emit_relays_updated(app);
     emit_runtime_snapshot(app, state);
-    Some(best_relay.id.clone())
+    Some(PreAccelFailoverResult {
+        departed_relay_id: current_primary.id.clone(),
+        selected_relay_id: best_relay.id.clone(),
+    })
 }
 
 
@@ -2488,7 +2513,19 @@ pub async fn select_preaccel_relay(
     relay_id: String,
 ) -> Result<String, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
-    select_preaccel_relay_locked(&app, &state, relay_id, true).await
+    let prev_active_id = state.snapshot_config().preaccel.active_relay_id.clone();
+    let res = select_preaccel_relay_locked(&app, &state, relay_id, true).await;
+    if let Ok(ref selected) = res {
+        if let Some(prev_id) = prev_active_id.as_deref() {
+            state.reset_relay_low_down_streak(prev_id);
+        }
+        if !selected.eq_ignore_ascii_case("auto")
+            && !selected.eq_ignore_ascii_case("load_balance")
+        {
+            state.reset_relay_low_down_streak(selected);
+        }
+    }
+    res
 }
 
 

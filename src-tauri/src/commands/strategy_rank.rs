@@ -770,7 +770,10 @@ fn collect_ranked_group_candidates_with_buckets(
     let allowed = |id: &str| {
         active_trimmed != Some(id)
             && !cooldown_node_ids.contains(id)
-            && !(exclude_pool_cooldowns && health_pool.is_some_and(|p| p.is_in_cooldown(id, now)))
+            && !(exclude_pool_cooldowns
+                && health_pool.is_some_and(|p| {
+                    p.is_in_cooldown(id, now) || p.is_in_l1_stall_cooldown(id, now)
+                }))
             && is_valid_group_member(group, id, nodes)
     };
     let fallback_allowed = |id: &str| {
@@ -1244,6 +1247,8 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
                         .find(|c| {
                             let snap = snaps.get(&c.node_id);
                             c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                                && !health_pool
+                                    .is_some_and(|p| p.is_in_l1_stall_cooldown(&c.node_id, now))
                                 && !is_explicitly_google_or_gemini_restricted(group, snap)
                                 && google_purity_tier(snap) == target_tier
                                 && is_udp_only(&c.node_id) == want_udp_only
@@ -1253,6 +1258,8 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
                             report.gate_passed.iter().find(|c| {
                                 let snap = snaps.get(&c.node_id);
                                 c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                                    && !health_pool
+                                        .is_some_and(|p| p.is_in_l1_stall_cooldown(&c.node_id, now))
                                     && !is_explicitly_google_or_gemini_restricted(group, snap)
                                     && google_purity_tier(snap) == target_tier
                                     && is_udp_only(&c.node_id) == want_udp_only
@@ -1269,6 +1276,8 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
                         report.gate_rejected.iter().find(|c| {
                             let snap = snaps.get(&c.node_id);
                             c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                                && !health_pool
+                                    .is_some_and(|p| p.is_in_l1_stall_cooldown(&c.node_id, now))
                                 && !is_explicitly_google_or_gemini_restricted(group, snap)
                                 && google_purity_tier(snap) == target_tier
                                 && is_udp_only(&c.node_id) == want_udp_only
@@ -2376,6 +2385,77 @@ mod tests {
         )
         .expect("runtime-failed unprobed active node must fail over to reachable backup");
         assert_eq!(fail_dec.to_node_id, "n-storm");
+    }
+
+    #[test]
+    fn l1_stall_cooldown_node_is_excluded_from_group_candidates_and_reconcile() {
+        let now = Instant::now();
+        let nodes = vec![
+            mk_node("n-active", "当前节点"),
+            mk_node("n-blackhole", "20M-黑洞节点"),
+            mk_node("n-healthy", "12M-正常节点"),
+        ];
+        let mut snaps = HashMap::new();
+        for (id, up) in [("n-active", 10.0), ("n-blackhole", 20.0), ("n-healthy", 12.0)] {
+            snaps.insert(
+                id.to_string(),
+                ProbeSnapshot {
+                    node_id: id.to_string(),
+                    tested_at: "2026-12-09T10:00:00Z".to_string(),
+                    ok: true,
+                    latency_ms: Some(50.0),
+                    up_mbps: Some(up),
+                    down_mbps: Some(80.0),
+                    google_clean: Some(true),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut pool = NodeHealthPool::new();
+        pool.record_l1_stall_cooldown("n-blackhole", now);
+        pool.record_probe_result("n-healthy", RuntimeDualHealth::FullHealthy, Some(50.0), now);
+
+        let group = MultiGroup {
+            id: "g-l1".to_string(),
+            name: "L1测试组".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec![
+                "n-active".to_string(),
+                "n-blackhole".to_string(),
+                "n-healthy".to_string(),
+            ],
+            active_node_id: Some("n-active".to_string()),
+            ..Default::default()
+        };
+
+        // Even with empty `recently_switched_out` (45s expired), `pick_group_candidates_with_buckets_and_runtime`
+        // must exclude `n-blackhole` while its 15m `l1_stall_cooldown` is active.
+        let picked = pick_group_candidates_with_buckets_and_runtime(
+            &group,
+            &nodes,
+            &snaps,
+            Some("n-active"),
+            &HashSet::new(),
+            Some(&pool),
+            now,
+            4,
+        );
+        let picked_ids: Vec<&str> = picked.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(picked_ids, vec!["n-healthy"]);
+
+        // Reconcile on failed active node must also switch to `n-healthy`, never back to `n-blackhole`.
+        pool.record_probe_result("n-active", RuntimeDualHealth::Failed, None, now);
+        let mut g_reconcile = group;
+        let dec = reconcile_group_best_node_in_memory_with_runtime(
+            &mut g_reconcile,
+            &nodes,
+            &snaps,
+            Some(&pool),
+            now,
+        )
+        .expect("failed active node should switch to healthy backup");
+        assert_eq!(dec.to_node_id, "n-healthy");
     }
 }
 

@@ -1177,6 +1177,7 @@ async fn stage23_reload_handoff_uses_desktop_ack_rejects_nonzero_and_falls_back_
             preaccel_eligible: false,
             preaccel_override: None,
             affinity_relay_ids: Vec::new(),
+            chain_dialer: None,
             tags: Vec::new(),
             enabled: true,
         })

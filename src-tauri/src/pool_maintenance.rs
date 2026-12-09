@@ -25,12 +25,11 @@ use std::time::{Duration, Instant};
 
 use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary;
 use catcloud_core::models::{
-    MultiGroup, MultiGroupMode, MultiGroupState, PreAccelDispatchStrategy, PreAccelRelay,
-    ProbeDefinition, ProbeKind, ProbeResultRecord, ProbeSnapshot, ProxyMode, ProxyNode,
-    RouteTargetMode, SwitchMode, is_ipv6_only_node, node_instability_tier,
+    MultiGroup, MultiGroupMode, MultiGroupState, PreAccelRelay, ProbeDefinition, ProbeKind,
+    ProbeResultRecord, ProbeSnapshot, ProxyMode, ProxyNode, RouteTargetMode, SwitchMode,
+    is_ipv6_only_node, node_instability_tier,
 };
 use catcloud_core::preaccel::generator::RELAY_HIGH_LATENCY_DEGRADED_MS;
-use catcloud_core::preaccel::{NodePreAccelTarget, resolve_node_preaccel_target};
 use catcloud_core::probe::account_guard::AccountGuardService;
 use catcloud_core::probe::{
     DEFAULT_READY_TIMEOUT, IsolatedProbeCore, RelayDualSpeedPorts, ThroughputProbeConfig,
@@ -44,7 +43,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::account_guard::{
     PreSwitchVerifyOutcome, evaluate_fresh_snapshot_risk, evaluate_pre_switch_fresh_snapshot,
-    load_preaccel_probe_plan,
+    load_preaccel_probe_plan, partition_probe_nodes_with_chain_affinity,
 };
 use crate::commands::{self, AppState, EVENT_STRATEGY_SWITCH};
 
@@ -79,6 +78,13 @@ const POOL_MAINT_FAST_BACKUP_MIN_RATIO: f64 = 3.0;
 /// Minimum anti-ping-pong interval between slow-speed smooth switches on the same group.
 const POOL_MAINT_SLOW_SWITCH_COOLDOWN_SECS: u64 = 600;
 const POOL_MAINT_PRUNE_KEEP_PER_PROBE: usize = 20;
+/// End-to-end relay throughput threshold (Mbps) matching `is_relay_throughput_degraded`.
+const RELAY_DEGRADED_SPEED_THRESHOLD_MBPS: f64 = 3.0;
+/// Severe download collapse floor (Mbps): values below this bypass cross-round debounce immediately.
+const RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS: f64 = 1.0;
+/// Consecutive moderate download-only low-speed rounds (`up >= 3.0 && 1.0 <= down < 3.0`) required
+/// before persisting the low download reading and triggering relay failover.
+const RELAY_LOW_DOWN_DEBOUNCE_STREAK_REQUIRED: u32 = 2;
 
 /// RAII guard for the dedicated `st.pool_maintenance_cancel_tx` slot.
 struct PoolMaintCancelSlotGuard<'a> {
@@ -288,7 +294,7 @@ pub(crate) fn select_l2_maintenance_candidates(
             }
             if health_pool
                 .and_then(|pool| pool.get(&node.id))
-                .is_some_and(|h| h.is_in_cooldown(now_inst))
+                .is_some_and(|h| h.is_in_cooldown(now_inst) || h.is_in_l1_stall_cooldown(now_inst))
             {
                 continue;
             }
@@ -506,7 +512,7 @@ pub(crate) fn decide_slow_active_smooth_switch(
         }
         if health_pool
             .and_then(|pool| pool.get(&cnode.id))
-            .is_some_and(|h| h.is_in_cooldown(now_inst))
+            .is_some_and(|h| h.is_in_cooldown(now_inst) || h.is_in_l1_stall_cooldown(now_inst))
         {
             continue;
         }
@@ -676,9 +682,125 @@ pub(crate) fn classify_background_relay_batch(
         .collect()
 }
 
-/// Choose the healthiest non-UDP overseas reference node for domestic relay throughput checks.
-/// Prefers a recently verified high-upload (`>= 10 Mbps`) TCP node over a currently throttled
-/// homepage node so a slow exit node never falsely condemns healthy domestic relays.
+/// Merge an initial relay throughput probe with its immediate confirmation recheck:
+/// - Whenever the recheck returned a valid positive speed (`ok && val.is_finite() && val > 0.0`):
+///   - If the initial probe failed or produced no positive speed, ALWAYS retain the recheck so a
+///     valid `1.5–2.9 Mbps` reading is never discarded back into a `0.0 Mbps` failed sentinel.
+///   - If both probes produced valid positive speeds, keep the better (`max`) real reading.
+/// - Otherwise retain the initial probe record.
+pub(crate) fn merge_relay_recheck_probe(
+    initial: ProbeResultRecord,
+    recheck: ProbeResultRecord,
+    is_upload: bool,
+) -> ProbeResultRecord {
+    let extract = |rec: &ProbeResultRecord| -> Option<f64> {
+        if !rec.ok {
+            return None;
+        }
+        let val = if is_upload {
+            rec.up_mbps
+        } else {
+            rec.down_mbps
+        };
+        val.filter(|v| v.is_finite() && *v > 0.0)
+    };
+    match (extract(&initial), extract(&recheck)) {
+        (None, Some(_)) => recheck,
+        (Some(v1), Some(v2)) => {
+            if v2 >= v1 {
+                recheck
+            } else {
+                initial
+            }
+        }
+        _ => initial,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RelayLowDownDebounceOutcome {
+    /// Persist `effective_down_mbps` directly into DB.
+    Persist {
+        effective_down_mbps: Option<f64>,
+        confirmed_after_debounce: bool,
+        reset_streak: bool,
+    },
+    /// First moderate download-only dip (`up >= 3.0 && 1.0 <= down < 3.0`) on a healthy baseline:
+    /// preserve prior healthy `last_down_mbps` (`None` or `>= 3.0`) until next round confirms.
+    HoldBaselineForDebounce {
+        preserved_down_mbps: Option<f64>,
+        observed_down_mbps: f64,
+        observed_up_mbps: f64,
+    },
+}
+
+/// Evaluate cross-round 2-strike debounce for moderate evening download-only relay throttling:
+/// - Upload `< 3.0 Mbps`, one-way `0.0` sentinel, or download collapse `< 1.0 Mbps` take effect
+///   immediately without delay (and reset the moderate-dip streak).
+/// - Download `>= 3.0 Mbps` takes effect immediately and resets the streak.
+/// - Only when `up >= 3.0 && 1.0 <= down < 3.0` on a healthy prior DB baseline (`None` or `>= 3.0`):
+///   - 1st consecutive round (`streak == 1`): preserve prior healthy `last_down_mbps` while updating
+///     `direct_rtt_ms` and healthy `up_mbps`.
+///   - 2nd consecutive round (`streak >= 2`): persist the real low download reading and reset streak.
+pub(crate) fn apply_relay_low_down_debounce<F>(
+    up_mbps: Option<f64>,
+    down_mbps: Option<f64>,
+    prev_db_down_mbps: Option<f64>,
+    increment_streak: F,
+) -> RelayLowDownDebounceOutcome
+where
+    F: FnOnce() -> u32,
+{
+    let healthy_up = up_mbps.filter(|v| v.is_finite() && *v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+    let valid_down = down_mbps.filter(|v| v.is_finite());
+
+    let is_moderate_down_only = healthy_up.is_some()
+        && valid_down.is_some_and(|d| {
+            d >= RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS && d < RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
+        });
+
+    if !is_moderate_down_only {
+        return RelayLowDownDebounceOutcome::Persist {
+            effective_down_mbps: down_mbps,
+            confirmed_after_debounce: false,
+            reset_streak: true,
+        };
+    }
+
+    let prev_baseline_healthy = prev_db_down_mbps
+        .filter(|v| v.is_finite())
+        .is_none_or(|v| v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+    if !prev_baseline_healthy {
+        return RelayLowDownDebounceOutcome::Persist {
+            effective_down_mbps: down_mbps,
+            confirmed_after_debounce: false,
+            reset_streak: true,
+        };
+    }
+
+    let obs_up = healthy_up.unwrap_or(0.0);
+    let obs_down = valid_down.unwrap_or(0.0);
+    let streak = increment_streak();
+    if streak < RELAY_LOW_DOWN_DEBOUNCE_STREAK_REQUIRED {
+        RelayLowDownDebounceOutcome::HoldBaselineForDebounce {
+            preserved_down_mbps: prev_db_down_mbps
+                .filter(|v| v.is_finite() && *v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS),
+            observed_down_mbps: obs_down,
+            observed_up_mbps: obs_up,
+        }
+    } else {
+        RelayLowDownDebounceOutcome::Persist {
+            effective_down_mbps: down_mbps,
+            confirmed_after_debounce: true,
+            reset_streak: true,
+        }
+    }
+}
+
+/// Choose the healthiest non-UDP, non-chained overseas reference node for domestic relay throughput
+/// checks. Prefers a recently verified high-upload (`>= 10 Mbps`) TCP node over a currently
+/// throttled homepage node so a slow exit node never falsely condemns healthy domestic relays,
+/// and strictly excludes chained landing nodes (`chain_dialer.is_some()`).
 pub(crate) fn select_healthy_relay_reference_node(
     groups: &[MultiGroup],
     nodes: &[ProxyNode],
@@ -689,7 +811,7 @@ pub(crate) fn select_healthy_relay_reference_node(
     relays_support_ipv6: bool,
 ) -> Option<ProxyNode> {
     let is_eligible_ref = |n: &ProxyNode| -> bool {
-        if !n.enabled || n.is_udp_only_transport() {
+        if !n.enabled || n.is_udp_only_transport() || n.chain_dialer.is_some() {
             return false;
         }
         if !relays_support_ipv6 && is_ipv6_only_node(n) && n.preaccel_override != Some(true) {
@@ -746,9 +868,18 @@ pub(crate) fn select_healthy_relay_reference_node(
         return Some(fast_node.clone());
     }
 
+    let non_chain_nodes: Vec<ProxyNode> = nodes
+        .iter()
+        .filter(|n| n.chain_dialer.is_none())
+        .cloned()
+        .collect();
+    if non_chain_nodes.is_empty() {
+        return None;
+    }
+
     commands::select_comparison_overseas_node(
         groups,
-        nodes,
+        &non_chain_nodes,
         route_mode,
         active_single_node_id,
         active_group_id,
@@ -757,6 +888,7 @@ pub(crate) fn select_healthy_relay_reference_node(
     )
     .ok()
     .map(|(n, _)| n)
+    .filter(|n| n.chain_dialer.is_none())
 }
 
 /// Select up to `max_relays` enabled relays starting from rotating `cursor` so pools larger than
@@ -917,7 +1049,7 @@ async fn run_pool_maintenance_pass(
     let now_inst = Instant::now();
     let health_pool = st.snapshot_node_health_pool();
 
-    let (active_group_specs, all_nodes, all_snaps, probe_defs, host_affinities) = {
+    let (active_group_specs, all_nodes, all_groups, all_snaps, probe_defs, host_affinities) = {
         let Ok(db) = st.storage.lock() else {
             return false;
         };
@@ -957,7 +1089,7 @@ async fn run_pool_maintenance_pass(
                 specs.push((g.clone(), active.clone(), req_svcs));
             }
         }
-        (specs, nodes, snaps, defs, affinities)
+        (specs, nodes, groups, snaps, defs, affinities)
     };
 
     let active_node_ids_set: HashSet<String> = active_group_specs
@@ -999,47 +1131,17 @@ async fn run_pool_maintenance_pass(
         }
 
         let (preaccel_relays, dispatch_strategy) = load_preaccel_probe_plan(st, &cfg);
-        let mut buckets: Vec<(
-            Option<Vec<String>>,
-            Vec<PreAccelRelay>,
-            PreAccelDispatchStrategy,
-            Vec<ProxyNode>,
-        )> = Vec::new();
-        for node in &target_nodes {
-            if !preaccel_relays.is_empty()
-                && let NodePreAccelTarget::AffinityRelays(aff_relays) = resolve_node_preaccel_target(
-                    node,
-                    cfg.preaccel.skip_443_native,
-                    &preaccel_relays,
-                    host_affinities.as_ref(),
-                )
-            {
-                let key: Option<Vec<String>> =
-                    Some(aff_relays.iter().map(|r| r.id.clone()).collect());
-                let mut probe_node = node.clone();
-                probe_node.entry_direct_verified = false;
-                probe_node.preaccel_override = Some(true);
-                if let Some(bucket) = buckets.iter_mut().find(|b| b.0 == key) {
-                    bucket.3.push(probe_node);
-                } else {
-                    buckets.push((
-                        key,
-                        aff_relays.into_iter().cloned().collect(),
-                        PreAccelDispatchStrategy::Fallback,
-                        vec![probe_node],
-                    ));
-                }
-            } else if let Some(bucket) = buckets.iter_mut().find(|b| b.0.is_none()) {
-                bucket.3.push(node.clone());
-            } else {
-                buckets.push((
-                    None,
-                    preaccel_relays.clone(),
-                    dispatch_strategy,
-                    vec![node.clone()],
-                ));
-            }
-        }
+        let bucket_inputs: Vec<(ProxyNode, ())> =
+            target_nodes.iter().map(|node| (node.clone(), ())).collect();
+        let buckets = partition_probe_nodes_with_chain_affinity(
+            &bucket_inputs,
+            &all_nodes,
+            &all_groups,
+            &preaccel_relays,
+            dispatch_strategy,
+            cfg.preaccel.skip_443_native,
+            host_affinities.as_ref(),
+        );
 
         let up_def = default_upload_probe_def(&probe_defs);
         let dl_def = default_download_probe_def(&probe_defs);
@@ -1062,28 +1164,31 @@ async fn run_pool_maintenance_pass(
         let mut any_written = false;
         let mut probed_summary: Vec<String> = Vec::new();
 
-        for (_, bucket_relays, bucket_strategy, bucket_nodes) in buckets {
+        for bucket in buckets {
             if should_yield_background_maintenance(st, &cancel_rx) {
                 yielded_early = true;
                 break;
             }
+            let bucket_nodes: Vec<ProxyNode> =
+                bucket.items.into_iter().map(|(n, _)| n).collect();
             let probe_core = match tokio::select! {
                 biased;
                 _ = cancel_rx.wait_for(|&c| c) => {
                     yielded_early = true;
                     break;
                 }
-                res = IsolatedProbeCore::spawn_with_options_and_preaccel_pool(
+                res = IsolatedProbeCore::spawn_with_options_and_preaccel_pool_and_chain(
                     &mihomo_bin,
                     &temp_root,
                     &st.job_guard,
                     &bucket_nodes,
                     &[],
                     DEFAULT_READY_TIMEOUT,
-                    &bucket_relays,
-                    bucket_strategy,
+                    &bucket.relays,
+                    bucket.strategy,
                     cfg.preaccel.lb_strategy,
                     cfg.preaccel.skip_443_native,
+                    Some(&bucket.chain_ctx),
                 ) => res,
             } {
                 Ok(core) => core,
@@ -1598,11 +1703,12 @@ async fn run_background_relay_speed_check(
         };
         // Double-confirm any low/failed end-to-end relay upload (< 3.0 Mbps or timeout) with ONE
         // immediate 2 MiB confirmation upload before demoting/failing over the relay so a single
-        // transient hiccup never disconnects live streams unnecessarily.
+        // transient hiccup never disconnects live streams unnecessarily, always retaining any valid
+        // positive recheck speed (`> 0.0 Mbps`) instead of discarding it back to `0.0` sentinel.
         let initial_up_low = !up_rec.ok
             || up_rec
                 .up_mbps
-                .is_none_or(|v| !v.is_finite() || v < 3.0);
+                .is_none_or(|v| !v.is_finite() || v < RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
         if initial_up_low && !should_yield_background_maintenance(st, &cancel_rx) {
             let recheck_rec = tokio::select! {
                 biased;
@@ -1612,13 +1718,7 @@ async fn run_background_relay_speed_check(
                 }
                 rec = run_upload_probe_with_config(&client, &relay.id, &up_def, &tp_cfg) => rec,
             };
-            if recheck_rec.ok
-                && recheck_rec
-                    .up_mbps
-                    .is_some_and(|v| v.is_finite() && v >= 3.0)
-            {
-                up_rec = recheck_rec;
-            }
+            up_rec = merge_relay_recheck_probe(up_rec, recheck_rec, true);
         }
         let dl_rec = if !should_yield_background_maintenance(st, &cancel_rx) {
             let mut rec = tokio::select! {
@@ -1630,12 +1730,12 @@ async fn run_background_relay_speed_check(
                 rec = run_download_probe_with_config(&client, &relay.id, &dl_def, &tp_cfg) => rec,
             };
             // Symmetrically double-confirm any low/failed end-to-end relay download (< 3.0 Mbps or
-            // timeout) with ONE immediate 2 MiB confirmation download so a single transient blip
-            // never triggers a relay failover flap while upload is healthy.
+            // timeout) with ONE immediate 2 MiB confirmation download, retaining any valid positive
+            // recheck speed (`> 0.0 Mbps`) rather than falling back to a `0.0` failed sentinel.
             let initial_dl_low = !rec.ok
                 || rec
                     .down_mbps
-                    .is_none_or(|v| !v.is_finite() || v < 3.0);
+                    .is_none_or(|v| !v.is_finite() || v < RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
             if initial_dl_low && !should_yield_background_maintenance(st, &cancel_rx) {
                 let recheck_dl = tokio::select! {
                     biased;
@@ -1645,13 +1745,7 @@ async fn run_background_relay_speed_check(
                     }
                     r = run_download_probe_with_config(&client, &relay.id, &dl_def, &tp_cfg) => r,
                 };
-                if recheck_dl.ok
-                    && recheck_dl
-                        .down_mbps
-                        .is_some_and(|v| v.is_finite() && v >= 3.0)
-                {
-                    rec = recheck_dl;
-                }
+                rec = merge_relay_recheck_probe(rec, recheck_dl, false);
             }
             Some(rec)
         } else {
@@ -1689,11 +1783,151 @@ async fn run_background_relay_speed_check(
     let actions = classify_background_relay_batch(&observations);
     let mut any_updated = false;
     let mut summary_parts: Vec<String> = Vec::with_capacity(observations.len());
+    let mut debounce_observe_logs: Vec<String> = Vec::new();
+
+    // Snapshot latest DB `last_down_mbps` baselines first (brief lock, released before touching
+    // `st.relay_low_down_streaks` to avoid any nested lock ordering).
+    let prev_down_by_id: HashMap<String, Option<f64>> = st
+        .storage
+        .lock()
+        .ok()
+        .map(|db| {
+            db.list_preaccel_relays(false)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| (r.id, r.last_down_mbps))
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            enabled_relays
+                .iter()
+                .map(|r| (r.id.clone(), r.last_down_mbps))
+                .collect()
+        });
+
+    enum ResolvedRelayPersistOp<'a> {
+        UpdateE2e {
+            relay_id: &'a str,
+            direct_rtt_ms: Option<f64>,
+            up_mbps: Option<f64>,
+            down_mbps: Option<f64>,
+        },
+        MarkFailed {
+            relay_id: &'a str,
+            failed_probe_ms: Option<f64>,
+        },
+        UpdateDirectRttOnly {
+            relay_id: &'a str,
+            direct_rtt_ms: f64,
+        },
+    }
+
+    let mut persist_ops: Vec<ResolvedRelayPersistOp<'_>> = Vec::with_capacity(observations.len());
+
+    for (obs, action) in observations.iter().zip(actions.iter()) {
+        match action {
+            RelayMaintAction::UpdateE2eMetrics {
+                relay_id,
+                direct_rtt_ms,
+                up_mbps,
+                down_mbps,
+            } => {
+                let prev_down = prev_down_by_id.get(relay_id.as_str()).copied().flatten();
+                let debounce = apply_relay_low_down_debounce(*up_mbps, *down_mbps, prev_down, || {
+                    st.increment_relay_low_down_streak(relay_id)
+                });
+                let u = up_mbps
+                    .map(|v| {
+                        if v <= RELAY_FAILED_SPEED_SENTINEL_MBPS {
+                            "↑失速0M".to_string()
+                        } else {
+                            format!("↑{v:.1}M")
+                        }
+                    })
+                    .unwrap_or_else(|| "↑--".to_string());
+                match debounce {
+                    RelayLowDownDebounceOutcome::HoldBaselineForDebounce {
+                        preserved_down_mbps,
+                        observed_down_mbps,
+                        observed_up_mbps,
+                    } => {
+                        persist_ops.push(ResolvedRelayPersistOp::UpdateE2e {
+                            relay_id: relay_id.as_str(),
+                            direct_rtt_ms: *direct_rtt_ms,
+                            up_mbps: *up_mbps,
+                            down_mbps: preserved_down_mbps,
+                        });
+                        debounce_observe_logs.push(format!(
+                            "中转「{}」首轮纯下行偏低 ({observed_down_mbps:.1}M，上行 {observed_up_mbps:.1}M 正常)，防抖观察暂保留原下行基线，待下轮二次确认",
+                            obs.relay_name
+                        ));
+                        summary_parts.push(format!(
+                            "{}({u}/↓{observed_down_mbps:.1}M防抖观察)",
+                            obs.relay_name
+                        ));
+                    }
+                    RelayLowDownDebounceOutcome::Persist {
+                        effective_down_mbps,
+                        confirmed_after_debounce,
+                        reset_streak,
+                    } => {
+                        if reset_streak {
+                            st.reset_relay_low_down_streak(relay_id);
+                        }
+                        persist_ops.push(ResolvedRelayPersistOp::UpdateE2e {
+                            relay_id: relay_id.as_str(),
+                            direct_rtt_ms: *direct_rtt_ms,
+                            up_mbps: *up_mbps,
+                            down_mbps: effective_down_mbps,
+                        });
+                        let d = effective_down_mbps
+                            .map(|v| {
+                                if v <= RELAY_FAILED_SPEED_SENTINEL_MBPS {
+                                    "↓失速0M".to_string()
+                                } else if confirmed_after_debounce {
+                                    format!("↓{v:.1}M(连续2轮确认)")
+                                } else {
+                                    format!("↓{v:.1}M")
+                                }
+                            })
+                            .unwrap_or_else(|| "↓--".to_string());
+                        summary_parts.push(format!("{}({u}/{d})", obs.relay_name));
+                    }
+                }
+            }
+            RelayMaintAction::MarkFailed {
+                relay_id,
+                failed_probe_ms,
+            } => {
+                st.reset_relay_low_down_streak(relay_id);
+                persist_ops.push(ResolvedRelayPersistOp::MarkFailed {
+                    relay_id: relay_id.as_str(),
+                    failed_probe_ms: *failed_probe_ms,
+                });
+                summary_parts.push(format!("{}(端到端失速/失败)", obs.relay_name));
+            }
+            RelayMaintAction::UpdateDirectRttOnly {
+                relay_id,
+                direct_rtt_ms,
+            } => {
+                st.reset_relay_low_down_streak(relay_id);
+                persist_ops.push(ResolvedRelayPersistOp::UpdateDirectRttOnly {
+                    relay_id: relay_id.as_str(),
+                    direct_rtt_ms: *direct_rtt_ms,
+                });
+                summary_parts.push(format!(
+                    "{}(仅更新RTT={:.1}ms，参考节点异常免责)",
+                    obs.relay_name, direct_rtt_ms
+                ));
+            }
+            RelayMaintAction::NoOp => {}
+        }
+    }
 
     if let Ok(db) = st.storage.lock() {
-        for (obs, action) in observations.iter().zip(actions.iter()) {
-            match action {
-                RelayMaintAction::UpdateE2eMetrics {
+        for op in persist_ops {
+            match op {
+                ResolvedRelayPersistOp::UpdateE2e {
                     relay_id,
                     direct_rtt_ms,
                     up_mbps,
@@ -1702,69 +1936,47 @@ async fn run_background_relay_speed_check(
                     if db
                         .replace_preaccel_e2e_speed_metrics(
                             relay_id,
-                            *direct_rtt_ms,
-                            *up_mbps,
-                            *down_mbps,
+                            direct_rtt_ms,
+                            up_mbps,
+                            down_mbps,
                             Some(Some(ref_node.name.as_str())),
                         )
                         .is_ok()
                     {
                         any_updated = true;
                     }
-                    let u = up_mbps
-                        .map(|v| {
-                            if v <= RELAY_FAILED_SPEED_SENTINEL_MBPS {
-                                "↑失速0M".to_string()
-                            } else {
-                                format!("↑{v:.1}M")
-                            }
-                        })
-                        .unwrap_or_else(|| "↑--".to_string());
-                    let d = down_mbps
-                        .map(|v| {
-                            if v <= RELAY_FAILED_SPEED_SENTINEL_MBPS {
-                                "↓失速0M".to_string()
-                            } else {
-                                format!("↓{v:.1}M")
-                            }
-                        })
-                        .unwrap_or_else(|| "↓--".to_string());
-                    summary_parts.push(format!("{}({u}/{d})", obs.relay_name));
                 }
-                RelayMaintAction::MarkFailed {
+                ResolvedRelayPersistOp::MarkFailed {
                     relay_id,
                     failed_probe_ms,
                 } => {
                     if db
-                        .mark_preaccel_relay_probe_failed(relay_id, *failed_probe_ms)
+                        .mark_preaccel_relay_probe_failed(relay_id, failed_probe_ms)
                         .is_ok()
                     {
                         any_updated = true;
                     }
-                    summary_parts.push(format!("{}(端到端失速/失败)", obs.relay_name));
                 }
-                RelayMaintAction::UpdateDirectRttOnly {
+                ResolvedRelayPersistOp::UpdateDirectRttOnly {
                     relay_id,
                     direct_rtt_ms,
                 } => {
                     // Strictly update RTT ONLY without clearing prior 0.0 Mbps failed sentinels
                     // so dead relays are never whitewashed during an overseas reference outage.
                     if db
-                        .update_preaccel_probe_rtt_only(relay_id, *direct_rtt_ms)
+                        .update_preaccel_probe_rtt_only(relay_id, direct_rtt_ms)
                         .is_ok()
                     {
                         any_updated = true;
                     }
-                    summary_parts.push(format!(
-                        "{}(仅更新RTT={:.1}ms，参考节点异常免责)",
-                        obs.relay_name, direct_rtt_ms
-                    ));
                 }
-                RelayMaintAction::NoOp => {}
             }
         }
     }
 
+    for msg in debounce_observe_logs {
+        st.log_app_event("info", "后台体检", &msg);
+    }
     if any_updated {
         commands::emit_relays_updated(app);
     }
@@ -1780,12 +1992,11 @@ async fn run_background_relay_speed_check(
         );
     }
     if any_updated {
-        let _ = commands::maybe_auto_failover_degraded_preaccel_relay(
-            app,
-            st,
-            "后台错峰中转体检",
-        )
-        .await;
+        if let Some(failover) =
+            commands::maybe_auto_failover_degraded_preaccel_relay(app, st, "后台错峰中转体检").await
+        {
+            st.reset_relay_low_down_streak(&failover.departed_relay_id);
+        }
     }
 
     true
@@ -2138,5 +2349,406 @@ mod tests {
             .collect();
         assert_eq!(b1, vec!["r1", "r2", "r3", "r4", "r5", "r6"]);
         assert_eq!(b2, vec!["r7", "r8", "r1", "r2", "r3", "r4"]);
+    }
+
+    #[test]
+    fn merge_relay_recheck_retains_positive_sub_3mbps_reading_symmetrically_for_up_and_down() {
+        let fail_up = ProbeResultRecord {
+            node_id: "r1".into(),
+            probe_id: "bg_relay_upload".into(),
+            ok: false,
+            up_mbps: None,
+            detail: Some("timeout".into()),
+            ..Default::default()
+        };
+        let recheck_up_18 = ProbeResultRecord {
+            node_id: "r1".into(),
+            probe_id: "bg_relay_upload".into(),
+            ok: true,
+            up_mbps: Some(1.8),
+            ..Default::default()
+        };
+        let merged_up = merge_relay_recheck_probe(fail_up, recheck_up_18, true);
+        assert!(merged_up.ok);
+        assert_eq!(
+            merged_up.up_mbps,
+            Some(1.8),
+            "initial upload failure + 1.8M recheck must keep 1.8M instead of writing 0.0 sentinel"
+        );
+
+        let fail_dl = ProbeResultRecord {
+            node_id: "r1".into(),
+            probe_id: "bg_relay_download".into(),
+            ok: false,
+            down_mbps: None,
+            detail: Some("timeout".into()),
+            ..Default::default()
+        };
+        let recheck_dl_18 = ProbeResultRecord {
+            node_id: "r1".into(),
+            probe_id: "bg_relay_download".into(),
+            ok: true,
+            down_mbps: Some(1.8),
+            ..Default::default()
+        };
+        let merged_dl = merge_relay_recheck_probe(fail_dl, recheck_dl_18, false);
+        assert!(merged_dl.ok);
+        assert_eq!(
+            merged_dl.down_mbps,
+            Some(1.8),
+            "initial download failure + 1.8M recheck must keep 1.8M instead of writing 0.0 sentinel"
+        );
+
+        // When both initial and recheck return positive speeds, keep the max.
+        let init_dl_15 = ProbeResultRecord {
+            node_id: "r1".into(),
+            probe_id: "bg_relay_download".into(),
+            ok: true,
+            down_mbps: Some(1.5),
+            ..Default::default()
+        };
+        let recheck_dl_26 = ProbeResultRecord {
+            node_id: "r1".into(),
+            probe_id: "bg_relay_download".into(),
+            ok: true,
+            down_mbps: Some(2.6),
+            ..Default::default()
+        };
+        let best_dl = merge_relay_recheck_probe(init_dl_15, recheck_dl_26, false);
+        assert_eq!(best_dl.down_mbps, Some(2.6));
+    }
+
+    #[test]
+    fn relay_low_down_debounce_holds_first_moderate_dip_confirms_second_and_never_delays_collapse() {
+        let mut streak = 0u32;
+
+        // Round 1: moderate download-only dip (up=15M, down=2.2M) on healthy 14M baseline -> hold 14M.
+        let r1 = apply_relay_low_down_debounce(Some(15.0), Some(2.2), Some(14.0), || {
+            streak += 1;
+            streak
+        });
+        assert_eq!(
+            r1,
+            RelayLowDownDebounceOutcome::HoldBaselineForDebounce {
+                preserved_down_mbps: Some(14.0),
+                observed_down_mbps: 2.2,
+                observed_up_mbps: 15.0,
+            }
+        );
+        assert_eq!(streak, 1);
+
+        // Round 2: second consecutive moderate dip -> confirm and persist 2.2M + reset streak.
+        let r2 = apply_relay_low_down_debounce(Some(15.0), Some(2.2), Some(14.0), || {
+            streak += 1;
+            streak
+        });
+        assert_eq!(
+            r2,
+            RelayLowDownDebounceOutcome::Persist {
+                effective_down_mbps: Some(2.2),
+                confirmed_after_debounce: true,
+                reset_streak: true,
+            }
+        );
+        if matches!(r2, RelayLowDownDebounceOutcome::Persist { reset_streak: true, .. }) {
+            streak = 0;
+        }
+
+        // Severe collapse (< 1.0 Mbps) MUST take effect immediately on round 1 without debouncing.
+        let collapse = apply_relay_low_down_debounce(Some(15.0), Some(0.6), Some(14.0), || {
+            streak += 1;
+            streak
+        });
+        assert_eq!(
+            collapse,
+            RelayLowDownDebounceOutcome::Persist {
+                effective_down_mbps: Some(0.6),
+                confirmed_after_debounce: false,
+                reset_streak: true,
+            }
+        );
+        assert_eq!(streak, 0, "collapse path must not wait on debounce streak");
+
+        // Mid-window recovery (>= 3.0M) resets streak so a later dip starts fresh at round 1.
+        let dip_again = apply_relay_low_down_debounce(Some(15.0), Some(2.4), None, || {
+            streak += 1;
+            streak
+        });
+        assert_eq!(
+            dip_again,
+            RelayLowDownDebounceOutcome::HoldBaselineForDebounce {
+                preserved_down_mbps: None,
+                observed_down_mbps: 2.4,
+                observed_up_mbps: 15.0,
+            }
+        );
+        assert_eq!(streak, 1);
+
+        let recovered = apply_relay_low_down_debounce(Some(15.0), Some(8.5), Some(14.0), || {
+            streak += 1;
+            streak
+        });
+        assert_eq!(
+            recovered,
+            RelayLowDownDebounceOutcome::Persist {
+                effective_down_mbps: Some(8.5),
+                confirmed_after_debounce: false,
+                reset_streak: true,
+            }
+        );
+        streak = 0;
+
+        let post_recovery_dip =
+            apply_relay_low_down_debounce(Some(15.0), Some(2.1), Some(8.5), || {
+                streak += 1;
+                streak
+            });
+        assert_eq!(
+            post_recovery_dip,
+            RelayLowDownDebounceOutcome::HoldBaselineForDebounce {
+                preserved_down_mbps: Some(8.5),
+                observed_down_mbps: 2.1,
+                observed_up_mbps: 15.0,
+            }
+        );
+        assert_eq!(streak, 1);
+    }
+
+    #[test]
+    fn relay_reference_node_selector_strictly_excludes_chained_landing_nodes() {
+        use catcloud_core::models::ChainDialerTarget;
+
+        let mut chained_fast = mk_node("n-chained-fast", "TW-Chained-Fast");
+        chained_fast.server = "203.0.113.10".into();
+        chained_fast.port = 443;
+        chained_fast.chain_dialer = Some(ChainDialerTarget::Node {
+            node_id: "n-direct-ok".into(),
+        });
+
+        let mut direct_ok = mk_node("n-direct-ok", "HK-Direct");
+        direct_ok.server = "198.51.100.20".into();
+        direct_ok.port = 443;
+
+        let nodes = vec![chained_fast.clone(), direct_ok.clone()];
+        let group = MultiGroup {
+            id: "g1".into(),
+            name: "Main".into(),
+            member_node_ids: vec!["n-chained-fast".into(), "n-direct-ok".into()],
+            active_node_id: Some("n-chained-fast".into()),
+            ..Default::default()
+        };
+
+        let mut snaps = HashMap::new();
+        snaps.insert(
+            "n-chained-fast".into(),
+            ProbeSnapshot {
+                node_id: "n-chained-fast".into(),
+                ok: true,
+                up_mbps: Some(85.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "n-direct-ok".into(),
+            ProbeSnapshot {
+                node_id: "n-direct-ok".into(),
+                ok: true,
+                up_mbps: Some(15.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+
+        let chosen = select_healthy_relay_reference_node(
+            &[group.clone()],
+            &nodes,
+            &snaps,
+            RouteTargetMode::Group,
+            None,
+            Some("g1"),
+            false,
+        )
+        .expect("must fall back to non-chained node");
+        assert_eq!(chosen.id, "n-direct-ok");
+
+        // Even when no fast snapshots exist (fallback path), chained active node must NEVER be picked.
+        let fallback_chosen = select_healthy_relay_reference_node(
+            &[group.clone()],
+            &nodes,
+            &HashMap::new(),
+            RouteTargetMode::Group,
+            Some("n-chained-fast"),
+            Some("g1"),
+            false,
+        )
+        .expect("fallback must pick non-chained node");
+        assert_eq!(fallback_chosen.id, "n-direct-ok");
+
+        // When only chained nodes exist, return None rather than measuring relays through a 3-hop chain.
+        assert!(
+            select_healthy_relay_reference_node(
+                &[group],
+                &[chained_fast],
+                &snaps,
+                RouteTargetMode::Single,
+                Some("n-chained-fast"),
+                None,
+                false,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn pool_maintenance_and_slow_switch_exclude_l1_stall_cooldown_nodes() {
+        let now_utc = Utc::now();
+        let now_inst = Instant::now();
+        let active = mk_node("n-active", "Active-Slow");
+        let blackhole = mk_node("n-blackhole", "Fast-L1-Stall");
+        let healthy = mk_node("n-healthy", "Healthy-Backup");
+        let nodes = vec![active.clone(), blackhole.clone(), healthy.clone()];
+        let group = MultiGroup {
+            id: "g1".into(),
+            name: "Main".into(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["n-active".into(), "n-blackhole".into(), "n-healthy".into()],
+            active_node_id: Some("n-active".into()),
+            ..Default::default()
+        };
+
+        let mut snaps = HashMap::new();
+        let mut s_active = mk_clean_fresh_snap("n-active", now_utc, Some(60));
+        s_active.up_mbps = Some(1.2);
+        snaps.insert("n-active".into(), s_active);
+
+        let mut s_bh = mk_clean_fresh_snap("n-blackhole", now_utc, Some(60));
+        s_bh.up_mbps = Some(45.0);
+        snaps.insert("n-blackhole".into(), s_bh);
+
+        let mut s_ok = mk_clean_fresh_snap("n-healthy", now_utc, Some(5));
+        s_ok.up_mbps = Some(18.0);
+        snaps.insert("n-healthy".into(), s_ok);
+
+        let mut pool = NodeHealthPool::new();
+        pool.record_l1_stall_cooldown("n-blackhole", now_inst);
+
+        // 1. Background L2 candidate selector must skip non-active `n-blackhole` during L1 stall cooldown.
+        let maint_picks = select_l2_maintenance_candidates(
+            &[(&group, &active, vec![AccountGuardService::GoogleClean])],
+            &nodes,
+            &snaps,
+            Some(&pool),
+            now_inst,
+            now_utc,
+            POOL_MAINT_STALE_SPEED_SECS,
+            4,
+        );
+        let maint_ids: Vec<&str> = maint_picks.iter().map(|n| n.id.as_str()).collect();
+        assert!(
+            !maint_ids.contains(&"n-blackhole"),
+            "pool maintenance must skip L1 stall cooldown backup node, got {maint_ids:?}"
+        );
+
+        // 2. Slow-active smooth switch must skip 45Mbps `n-blackhole` and pick 18Mbps `n-healthy`.
+        let mut fresh_samples = HashMap::new();
+        fresh_samples.insert(
+            "n-active".into(),
+            SustainedUploadSample {
+                ok: true,
+                up_mbps: Some(1.2),
+                down_ok: true,
+                latency_ms: Some(60.0),
+                confirmed_slow: true,
+            },
+        );
+        fresh_samples.insert(
+            "n-blackhole".into(),
+            SustainedUploadSample {
+                ok: true,
+                up_mbps: Some(45.0),
+                down_ok: true,
+                latency_ms: Some(40.0),
+                confirmed_slow: false,
+            },
+        );
+        let decision = decide_slow_active_smooth_switch(
+            &group,
+            &active,
+            &nodes,
+            &snaps,
+            &fresh_samples,
+            Some(&pool),
+            &[AccountGuardService::GoogleClean, AccountGuardService::Gemini],
+            30,
+            &HashSet::new(),
+            now_inst,
+            now_utc,
+        )
+        .expect("should switch to healthy backup while excluding L1 stall blackhole");
+        assert_eq!(decision.to_node_id, "n-healthy");
+    }
+
+    #[test]
+    fn per_relay_low_down_streak_reset_never_clears_other_observing_relays() {
+        use catcloud_core::models::AppConfig;
+        use catcloud_core::process_guard::JobGuard;
+        use catcloud_core::storage::Storage;
+        use catcloud_core::AppPaths;
+        use std::sync::Arc;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "catcloud_relay_streak_iso_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = AppPaths::from_data_dir(tmp.clone(), true).expect("create temp AppPaths");
+        let storage = Storage::open(&paths.db_path).expect("open temp sqlite storage");
+        let job_guard = Arc::new(JobGuard::new().expect("create JobGuard"));
+        let state = AppState::new(paths, AppConfig::default(), storage, job_guard);
+
+        // Both `relay-faulty` and `relay-observing` enter round-1 moderate download dip (`streak=1`).
+        let r1_faulty = apply_relay_low_down_debounce(Some(16.0), Some(2.2), Some(20.0), || {
+            state.increment_relay_low_down_streak("relay-faulty")
+        });
+        assert!(matches!(
+            r1_faulty,
+            RelayLowDownDebounceOutcome::HoldBaselineForDebounce { .. }
+        ));
+        let r1_obs = apply_relay_low_down_debounce(Some(15.0), Some(2.3), Some(18.0), || {
+            state.increment_relay_low_down_streak("relay-observing")
+        });
+        assert!(matches!(
+            r1_obs,
+            RelayLowDownDebounceOutcome::HoldBaselineForDebounce { .. }
+        ));
+
+        // Failing over / editing / deleting `relay-faulty` resets ONLY `relay-faulty`.
+        state.reset_relay_low_down_streak("relay-faulty");
+
+        // Next dip on `relay-observing` MUST immediately hit `streak=2` (confirmed after debounce)
+        // instead of being reset back to round 1.
+        let r2_obs = apply_relay_low_down_debounce(Some(15.0), Some(2.1), Some(18.0), || {
+            state.increment_relay_low_down_streak("relay-observing")
+        });
+        assert_eq!(
+            r2_obs,
+            RelayLowDownDebounceOutcome::Persist {
+                effective_down_mbps: Some(2.1),
+                confirmed_after_debounce: true,
+                reset_streak: true,
+            }
+        );
+
+        // Meanwhile `relay-faulty` starts fresh at `streak=1` after its per-ID reset.
+        let r_faulty_fresh = apply_relay_low_down_debounce(Some(16.0), Some(2.2), Some(20.0), || {
+            state.increment_relay_low_down_streak("relay-faulty")
+        });
+        assert!(matches!(
+            r_faulty_fresh,
+            RelayLowDownDebounceOutcome::HoldBaselineForDebounce { .. }
+        ));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

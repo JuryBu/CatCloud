@@ -10,7 +10,8 @@ use crate::core_adapter::format_host_port;
 use crate::core_adapter::port_guard::AllocatedPorts;
 use crate::error::{CatError, CatResult};
 use crate::models::{
-    AppConfig, MultiGroup, MultiGroupMode, PreAccelRelay, ProxyMode, ProxyNode, RouteTargetMode,
+    AppConfig, ChainDialerTarget, MultiGroup, MultiGroupMode, PreAccelRelay, ProxyMode, ProxyNode,
+    RouteTargetMode,
 };
 use serde_yaml_ng::{Mapping, Number, Value};
 use std::collections::{HashMap, HashSet};
@@ -86,34 +87,37 @@ pub(super) fn strip_dangling_dialer_proxies(
     removed_preaccel
 }
 
-/// Select enabled business nodes (and optional active group-ID subset) for compilation.
+/// Select enabled business nodes, optional active group-ID subset, and the set of
+/// chain-only relay group IDs (groups pulled in solely as `chain_dialer` / `dialer-proxy`
+/// upstream relays rather than normal routing targets).
 ///
 /// When `!compile_all_nodes`, `proxy_mode != ProxyMode::Global`, and `input.nodes.len() > 32`,
-/// trims compiled proxies and `fake-ip-filter` entries down to nodes referenced by:
+/// runs a joint `group <-> node` worklist fixed-point expansion to retain:
 /// - `RouteTargetMode::Single`: `active_single_node_id` (if enabled), plus any user multi-groups
-///   (and their transitive `fallback_pool_id` / members) or nodes referenced by global/extra rules;
-/// - `RouteTargetMode::Group` (or Single fallback): the active home group, every
-///   `independent_routing == true` group, any user multi-groups/nodes referenced by global/extra
-///   rules or emitted group `match_rules`, and any transitive `fallback_pool_id` backup groups,
-///   plus any chained `dialer-proxy` node references.
+///   or nodes referenced by global/extra/inline rules and their transitive dependencies;
+/// - `RouteTargetMode::Group` (or Single fallback): the effective active home group, every
+///   `independent_routing == true` group, any user multi-groups/nodes referenced by global/extra/
+///   inline rules or emitted group `match_rules`, their transitive `fallback_pool_id` backup
+///   groups, and all transitive `chain_dialer` (`Node` or `Group`) and legacy
+///   `raw_config["dialer-proxy"]` relay dependencies.
 ///
-/// Safety fallback: if the active referenced set is empty (or an active `ConditionalPool`
-/// consumes all enabled nodes dynamically), all enabled nodes and groups are preserved.
+/// Chain-only relay groups never expand `match_rules`, never hijack `default_match_target`, and
+/// never trigger `need_all_enabled` fallback when empty/dynamic.
 pub(super) fn select_nodes_and_groups_for_compile<'a>(
     input: &CompileInput<'a>,
-) -> (Vec<&'a ProxyNode>, Option<HashSet<String>>) {
+) -> (Vec<&'a ProxyNode>, Option<HashSet<String>>, HashSet<String>) {
     let cfg = input.config;
     let enabled_nodes: Vec<&'a ProxyNode> = input.nodes.iter().filter(|n| n.enabled).collect();
-    let should_prune = !cfg.core_runtime.compile_all_nodes
-        && cfg.proxy_mode != ProxyMode::Global
-        && input.nodes.len() > 32;
-    if !should_prune || enabled_nodes.is_empty() {
-        return (enabled_nodes, None);
+    if enabled_nodes.is_empty() {
+        return (enabled_nodes, None, HashSet::new());
     }
 
     let enabled_node_ids: HashSet<&'a str> = enabled_nodes.iter().map(|n| n.id.as_str()).collect();
+    let mut enabled_node_by_id: HashMap<&'a str, &'a ProxyNode> =
+        HashMap::with_capacity(enabled_nodes.len());
     let mut enabled_nodes_by_name: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
     for &node in &enabled_nodes {
+        enabled_node_by_id.insert(node.id.as_str(), node);
         let trimmed = node.name.trim();
         if !trimmed.is_empty() {
             enabled_nodes_by_name
@@ -123,15 +127,7 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
         }
     }
 
-    let mut active_node_ids: HashSet<&'a str> = HashSet::new();
-
-    // Index all valid user multi-groups by ID and compiled name, and resolve effective active group.
-    let preferred_active_group_id = cfg
-        .active_group_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let mut effective_active_group_id: Option<&'a str> = None;
+    // Index all valid user multi-groups by ID and raw display name.
     let mut group_by_id: HashMap<&'a str, &'a MultiGroup> = HashMap::new();
     let mut group_ids_by_name: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
     for group in input.groups {
@@ -146,10 +142,73 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
         }
         group_by_id.insert(g_id, group);
         group_ids_by_name.entry(g_name).or_default().push(g_id);
-        if preferred_active_group_id == Some(g_id) {
+    }
+
+    // Discover groups referenced directly by any enabled node as a chain relay (`chain_dialer`
+    // or legacy `raw_config["dialer-proxy"]`) so fallback selection of `effective_active_group_id`
+    // never lets a pure chain-relay group hijack the default exit route.
+    let mut direct_chain_group_ids: HashSet<&'a str> = HashSet::new();
+    for &node in &enabled_nodes {
+        if let Some(ChainDialerTarget::Group { group_id }) = node.chain_dialer.as_ref() {
+            if let Some((&canonical_gid, _)) = group_by_id.get_key_value(group_id.trim()) {
+                direct_chain_group_ids.insert(canonical_gid);
+            }
+        } else if node.chain_dialer.is_none() {
+            if let Some(dp) = node
+                .raw_config
+                .get("dialer-proxy")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_preaccel_dialer_target(s))
+            {
+                if let Some(target_gids) = group_ids_by_name.get(dp) {
+                    for &target_gid in target_gids {
+                        direct_chain_group_ids.insert(target_gid);
+                    }
+                }
+            }
+        }
+    }
+
+    // Expand direct chain-relay groups transitively along `fallback_pool_id` so neither a primary
+    // chain-relay group nor its backup pool can hijack fallback `effective_active_group_id`.
+    let mut chain_reachable_group_ids: HashSet<&'a str> = HashSet::new();
+    let mut chain_seed_queue: Vec<&'a str> = direct_chain_group_ids.iter().copied().collect();
+    while let Some(gid) = chain_seed_queue.pop() {
+        if !chain_reachable_group_ids.insert(gid) {
+            continue;
+        }
+        if let Some(group) = group_by_id.get(gid) {
+            if let Some(fb_id) = group
+                .fallback_pool_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some((&canonical_fb, _)) = group_by_id.get_key_value(fb_id) {
+                    if !chain_reachable_group_ids.contains(canonical_fb) {
+                        chain_seed_queue.push(canonical_fb);
+                    }
+                }
+            }
+        }
+    }
+
+    let preferred_active_group_id = cfg
+        .active_group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut effective_active_group_id: Option<&'a str> = preferred_active_group_id
+        .and_then(|pref| group_by_id.get_key_value(pref).map(|(&k, _)| k));
+    if effective_active_group_id.is_none() {
+        for group in input.groups {
+            let g_id = group.id.trim();
+            if !group_by_id.contains_key(g_id) || chain_reachable_group_ids.contains(g_id) {
+                continue;
+            }
             effective_active_group_id = Some(g_id);
-        } else if effective_active_group_id.is_none() {
-            effective_active_group_id = Some(g_id);
+            break;
         }
     }
 
@@ -164,23 +223,26 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
         None
     };
 
-    let mut active_group_ids: HashSet<String> = HashSet::new();
-    let mut queue: Vec<&'a str> = Vec::new();
+    let mut active_node_ids: HashSet<&'a str> = HashSet::new();
+    let mut node_queue: Vec<&'a str> = Vec::new();
+    let mut routing_group_queue: Vec<&'a str> = Vec::new();
 
     if let Some(single_id) = single_mode_node_id {
         // Direct single-node mode: always keep the selected single node; unrelated groups are
-        // pruned unless referenced by global/extra rules below.
-        active_node_ids.insert(single_id);
+        // pruned unless referenced by global/extra/inline rules or chain_dialer below.
+        if active_node_ids.insert(single_id) {
+            node_queue.push(single_id);
+        }
     } else {
         // Group mode (or Single fallback when active_single_node_id is absent/disabled).
         if let Some(active_gid) = effective_active_group_id {
-            queue.push(active_gid);
+            routing_group_queue.push(active_gid);
         }
         for group in input.groups {
             if group.independent_routing {
                 let g_id = group.id.trim();
-                if !g_id.is_empty() {
-                    queue.push(g_id);
+                if group_by_id.contains_key(g_id) {
+                    routing_group_queue.push(g_id);
                 }
             }
         }
@@ -203,12 +265,14 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
         if let Some(target) = extract_mihomo_rule_target(raw_rule) {
             if let Some(gids) = group_ids_by_name.get(target) {
                 for &gid in gids {
-                    queue.push(gid);
+                    routing_group_queue.push(gid);
                 }
             }
             if let Some(nids) = enabled_nodes_by_name.get(target) {
                 for &nid in nids {
-                    active_node_ids.insert(nid);
+                    if active_node_ids.insert(nid) {
+                        node_queue.push(nid);
+                    }
                 }
             }
         }
@@ -235,12 +299,14 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
                         if let Some(target) = extract_mihomo_rule_target(raw_rule) {
                             if let Some(gids) = group_ids_by_name.get(target) {
                                 for &gid in gids {
-                                    queue.push(gid);
+                                    routing_group_queue.push(gid);
                                 }
                             }
                             if let Some(nids) = enabled_nodes_by_name.get(target) {
                                 for &nid in nids {
-                                    active_node_ids.insert(nid);
+                                    if active_node_ids.insert(nid) {
+                                        node_queue.push(nid);
+                                    }
                                 }
                             }
                         }
@@ -250,20 +316,93 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
         }
     }
 
-    // 3. Transitively expand active groups via `fallback_pool_id` and emitted `match_rules`.
-    while let Some(gid) = queue.pop() {
-        if !active_group_ids.insert(gid.to_string()) {
-            continue;
+    let should_prune = !cfg.core_runtime.compile_all_nodes
+        && cfg.proxy_mode != ProxyMode::Global
+        && input.nodes.len() > 32;
+
+    if !should_prune {
+        let mut routing_group_ids: HashSet<String> = HashSet::new();
+        let mut processed_routing: HashSet<&'a str> = HashSet::new();
+        while let Some(gid) = routing_group_queue.pop() {
+            if !processed_routing.insert(gid) {
+                continue;
+            }
+            routing_group_ids.insert(gid.to_string());
+            if let Some(group) = group_by_id.get(gid) {
+                if let Some(fb_id) = group
+                    .fallback_pool_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !processed_routing.contains(fb_id) {
+                        routing_group_queue.push(fb_id);
+                    }
+                }
+                if single_mode_node_id.is_none()
+                    && !cfg.rules_override.custom_rules_only
+                    && (effective_active_group_id == Some(gid) || group.independent_routing)
+                {
+                    let g_name = if group.name.trim().is_empty() {
+                        gid
+                    } else {
+                        group.name.trim()
+                    };
+                    for raw_rule in &group.match_rules {
+                        for expanded in expand_group_match_rule(raw_rule, g_name) {
+                            if let Some(target) = extract_mihomo_rule_target(&expanded) {
+                                if let Some(target_gids) = group_ids_by_name.get(target) {
+                                    for &target_gid in target_gids {
+                                        if !processed_routing.contains(target_gid) {
+                                            routing_group_queue.push(target_gid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if let Some(group) = group_by_id.get(gid) {
+        let chain_only_group_ids =
+            chain_only_from_reachable(&chain_reachable_group_ids, &routing_group_ids);
+        return (enabled_nodes, None, chain_only_group_ids);
+    }
+
+    // 3. Joint group <-> node worklist fixed-point loop.
+    let mut routing_group_ids: HashSet<String> = HashSet::new();
+    let mut active_group_ids: HashSet<String> = HashSet::new();
+    let mut chain_only_group_ids: HashSet<String> = HashSet::new();
+    let mut chain_group_queue: Vec<&'a str> = Vec::new();
+    let mut processed_routing_groups: HashSet<&'a str> = HashSet::new();
+    let mut processed_chain_groups: HashSet<&'a str> = HashSet::new();
+    let mut processed_nodes: HashSet<&'a str> = HashSet::new();
+    let mut need_all_enabled = false;
+
+    while !routing_group_queue.is_empty()
+        || !chain_group_queue.is_empty()
+        || !node_queue.is_empty()
+    {
+        // A. Normal routing groups: expand `fallback_pool_id`, emitted `match_rules`, and members.
+        while let Some(gid) = routing_group_queue.pop() {
+            if !processed_routing_groups.insert(gid) {
+                continue;
+            }
+            routing_group_ids.insert(gid.to_string());
+            chain_only_group_ids.remove(gid);
+            active_group_ids.insert(gid.to_string());
+
+            let Some(&group) = group_by_id.get(gid) else {
+                continue;
+            };
             if let Some(fb_id) = group
                 .fallback_pool_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if !active_group_ids.contains(fb_id) {
-                    queue.push(fb_id);
+                if !processed_routing_groups.contains(fb_id) {
+                    routing_group_queue.push(fb_id);
                 }
             }
             if single_mode_node_id.is_none()
@@ -280,16 +419,165 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
                         if let Some(target) = extract_mihomo_rule_target(&expanded) {
                             if let Some(target_gids) = group_ids_by_name.get(target) {
                                 for &target_gid in target_gids {
-                                    if !active_group_ids.contains(target_gid) {
-                                        queue.push(target_gid);
+                                    if !processed_routing_groups.contains(target_gid) {
+                                        routing_group_queue.push(target_gid);
                                     }
                                 }
                             }
                             if let Some(nids) = enabled_nodes_by_name.get(target) {
                                 for &nid in nids {
-                                    active_node_ids.insert(nid);
+                                    if active_node_ids.insert(nid) {
+                                        node_queue.push(nid);
+                                    }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            let group_name = if group.name.trim().is_empty() {
+                gid
+            } else {
+                group.name.trim()
+            };
+            let explicit_filtered = input
+                .group_filtered_members
+                .get(&group.id)
+                .or_else(|| input.group_filtered_members.get(group_name));
+            if let Some(filtered_ids) = explicit_filtered {
+                for nid in filtered_ids {
+                    if let Some(&id_ref) = enabled_node_ids.get(nid.as_str()) {
+                        if active_node_ids.insert(id_ref) {
+                            node_queue.push(id_ref);
+                        }
+                    }
+                }
+            } else if !group.member_node_ids.is_empty() {
+                for nid in &group.member_node_ids {
+                    if let Some(&id_ref) = enabled_node_ids.get(nid.as_str()) {
+                        if active_node_ids.insert(id_ref) {
+                            node_queue.push(id_ref);
+                        }
+                    }
+                }
+            } else if group.mode == MultiGroupMode::ConditionalPool || group.dynamic_filter.is_some()
+            {
+                need_all_enabled = true;
+            }
+        }
+
+        if need_all_enabled {
+            break;
+        }
+
+        // B. Chain-only relay groups: pull in `fallback_pool_id` and static/filtered enabled
+        //    members only; never expand `match_rules` and never trigger `need_all_enabled` for an
+        //    empty `ConditionalPool` / `dynamic_filter` relay group.
+        while let Some(gid) = chain_group_queue.pop() {
+            if !processed_chain_groups.insert(gid) {
+                continue;
+            }
+            active_group_ids.insert(gid.to_string());
+            if !routing_group_ids.contains(gid) {
+                chain_only_group_ids.insert(gid.to_string());
+            }
+            let Some(&group) = group_by_id.get(gid) else {
+                continue;
+            };
+            if let Some(fb_id) = group
+                .fallback_pool_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some((&canonical_fb, _)) = group_by_id.get_key_value(fb_id) {
+                    if !processed_chain_groups.contains(canonical_fb)
+                        && !processed_routing_groups.contains(canonical_fb)
+                    {
+                        chain_group_queue.push(canonical_fb);
+                    }
+                }
+            }
+
+            let group_name = if group.name.trim().is_empty() {
+                gid
+            } else {
+                group.name.trim()
+            };
+            let explicit_filtered = input
+                .group_filtered_members
+                .get(&group.id)
+                .or_else(|| input.group_filtered_members.get(group_name));
+            if let Some(filtered_ids) = explicit_filtered {
+                for nid in filtered_ids {
+                    if let Some(&id_ref) = enabled_node_ids.get(nid.as_str()) {
+                        if active_node_ids.insert(id_ref) {
+                            node_queue.push(id_ref);
+                        }
+                    }
+                }
+            } else if !group.member_node_ids.is_empty() {
+                for nid in &group.member_node_ids {
+                    if let Some(&id_ref) = enabled_node_ids.get(nid.as_str()) {
+                        if active_node_ids.insert(id_ref) {
+                            node_queue.push(id_ref);
+                        }
+                    }
+                }
+            }
+        }
+
+        // C. Active nodes: follow structured `chain_dialer` and legacy `raw_config["dialer-proxy"]`
+        //    targets (supporting both proxy names and multi-group names) until fixed point.
+        while let Some(nid) = node_queue.pop() {
+            if !processed_nodes.insert(nid) {
+                continue;
+            }
+            let Some(&node) = enabled_node_by_id.get(nid) else {
+                continue;
+            };
+            if let Some(target) = node.chain_dialer.as_ref() {
+                match target {
+                    ChainDialerTarget::Node { node_id } => {
+                        let target_id = node_id.trim();
+                        if let Some(&id_ref) = enabled_node_ids.get(target_id) {
+                            if active_node_ids.insert(id_ref) {
+                                node_queue.push(id_ref);
+                            }
+                        }
+                    }
+                    ChainDialerTarget::Group { group_id } => {
+                        let target_gid = group_id.trim();
+                        if let Some((&canonical_gid, _)) = group_by_id.get_key_value(target_gid) {
+                            if !processed_chain_groups.contains(canonical_gid)
+                                && !processed_routing_groups.contains(canonical_gid)
+                            {
+                                chain_group_queue.push(canonical_gid);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(dp) = node
+                .raw_config
+                .get("dialer-proxy")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_preaccel_dialer_target(s))
+            {
+                if let Some(target_nids) = enabled_nodes_by_name.get(dp) {
+                    for &target_nid in target_nids {
+                        if active_node_ids.insert(target_nid) {
+                            node_queue.push(target_nid);
+                        }
+                    }
+                }
+                if let Some(target_gids) = group_ids_by_name.get(dp) {
+                    for &target_gid in target_gids {
+                        if !processed_chain_groups.contains(target_gid)
+                            && !processed_routing_groups.contains(target_gid)
+                        {
+                            chain_group_queue.push(target_gid);
                         }
                     }
                 }
@@ -297,94 +585,35 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
         }
     }
 
-    let mut need_all_enabled = false;
-    for group in input.groups {
-        let g_id = group.id.trim();
-        if !active_group_ids.contains(g_id) {
-            continue;
-        }
-        let group_name = if group.name.trim().is_empty() {
-            g_id
-        } else {
-            group.name.trim()
-        };
-        let explicit_filtered = input
-            .group_filtered_members
-            .get(&group.id)
-            .or_else(|| input.group_filtered_members.get(group_name));
-        if let Some(filtered_ids) = explicit_filtered {
-            for nid in filtered_ids {
-                if let Some(&id_ref) = enabled_node_ids.get(nid.as_str()) {
-                    active_node_ids.insert(id_ref);
-                }
-            }
-        } else if !group.member_node_ids.is_empty() {
-            for nid in &group.member_node_ids {
-                if let Some(&id_ref) = enabled_node_ids.get(nid.as_str()) {
-                    active_node_ids.insert(id_ref);
-                }
-            }
-        } else if group.mode == MultiGroupMode::ConditionalPool || group.dynamic_filter.is_some() {
-            need_all_enabled = true;
-            break;
-        }
-    }
-
     if need_all_enabled || active_node_ids.is_empty() {
-        return (enabled_nodes, None);
+        let chain_only_unpruned =
+            chain_only_from_reachable(&chain_reachable_group_ids, &routing_group_ids);
+        return (enabled_nodes, None, chain_only_unpruned);
     }
 
-    expand_chained_dialer_nodes(&enabled_nodes, &mut active_node_ids);
     let selected: Vec<&'a ProxyNode> = enabled_nodes
         .into_iter()
         .filter(|n| active_node_ids.contains(n.id.as_str()))
         .collect();
     if selected.is_empty() {
         let all_enabled: Vec<&'a ProxyNode> = input.nodes.iter().filter(|n| n.enabled).collect();
-        return (all_enabled, None);
+        let chain_only_unpruned =
+            chain_only_from_reachable(&chain_reachable_group_ids, &routing_group_ids);
+        return (all_enabled, None, chain_only_unpruned);
     }
-    (selected, Some(active_group_ids))
+    (selected, Some(active_group_ids), chain_only_group_ids)
 }
 
-fn expand_chained_dialer_nodes<'a>(
-    enabled_nodes: &[&'a ProxyNode],
-    active_node_ids: &mut HashSet<&'a str>,
-) {
-    let mut by_name: HashMap<&str, Vec<&'a ProxyNode>> = HashMap::new();
-    for &node in enabled_nodes {
-        let trimmed = node.name.trim();
-        if !trimmed.is_empty() {
-            by_name.entry(trimmed).or_default().push(node);
-        }
-    }
-    loop {
-        let mut added = false;
-        let snapshot: Vec<&'a str> = active_node_ids.iter().copied().collect();
-        for &node in enabled_nodes {
-            if !snapshot.contains(&node.id.as_str()) {
-                continue;
-            }
-            let Some(dp) = node
-                .raw_config
-                .get("dialer-proxy")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !is_preaccel_dialer_target(s))
-            else {
-                continue;
-            };
-            if let Some(targets) = by_name.get(dp) {
-                for target in targets {
-                    if active_node_ids.insert(target.id.as_str()) {
-                        added = true;
-                    }
-                }
-            }
-        }
-        if !added {
-            break;
-        }
-    }
+fn chain_only_from_reachable(
+    chain_reachable_group_ids: &HashSet<&str>,
+    routing_group_ids: &HashSet<String>,
+) -> HashSet<String> {
+    chain_reachable_group_ids
+        .iter()
+        .copied()
+        .filter(|gid| !routing_group_ids.contains(*gid))
+        .map(ToString::to_string)
+        .collect()
 }
 
 pub(super) fn build_sniffer_section(

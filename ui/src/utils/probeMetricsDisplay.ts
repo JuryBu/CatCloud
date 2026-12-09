@@ -137,6 +137,8 @@ export function formatExactTestedAt(
 }
 
 export type ProbeFailureCategory =
+  | "cn_blocked"
+  | "tls_timeout"
   | "timeout"
   | "tls_handshake"
   | "conn_reset"
@@ -149,20 +151,41 @@ export type ProbeFailureCategory =
 function classifyFailureCategory(raw: string): ProbeFailureCategory {
   const s = raw.toLowerCase();
   if (
+    s.includes("cn_blocked") ||
+    s.includes("china blocked") ||
+    s.includes("mainland blocked") ||
+    s.includes("direct_blocked") ||
+    s.includes("need_chain") ||
+    s.includes("geo_blocked") ||
+    s.includes("禁大陆") ||
+    s.includes("建议配前置") ||
+    s.includes("大陆阻断") ||
+    s.includes("直连受阻") ||
+    s.includes("403 forbidden") ||
+    s.includes("http 403")
+  ) {
+    return "cn_blocked";
+  }
+  const hasTlsMarker =
+    s.includes("tls") ||
+    s.includes("handshake") ||
+    s.includes("ssl") ||
+    s.includes("握手");
+  const hasTimeoutMarker =
     s.includes("timed out") ||
     s.includes("timeout") ||
     s.includes("deadline") ||
-    s.includes("超时")
-  ) {
+    s.includes("超时");
+  if (hasTlsMarker && hasTimeoutMarker) {
+    return "tls_timeout";
+  }
+  if (hasTimeoutMarker) {
     return "timeout";
   }
   if (
-    s.includes("tls") ||
-    s.includes("handshake") ||
+    hasTlsMarker ||
     s.includes("certificate") ||
-    s.includes("x509") ||
-    s.includes("ssl") ||
-    s.includes("握手")
+    s.includes("x509")
   ) {
     return "tls_handshake";
   }
@@ -219,6 +242,18 @@ function classifyFailureCategory(raw: string): ProbeFailureCategory {
 }
 
 const FAILURE_LABELS: Record<ProbeFailureCategory, Record<UiLanguage, string>> = {
+  cn_blocked: {
+    "zh-CN": "疑似禁大陆直连 / 建议配前置",
+    en: "Likely CN-blocked · try relay",
+    ja: "中国本土直連不可・中継推奨",
+    ru: "Блок CN · нужен релей",
+  },
+  tls_timeout: {
+    "zh-CN": "TLS 握手超时",
+    en: "TLS handshake timeout",
+    ja: "TLS ハンドシェイクタイムアウト",
+    ru: "Таймаут TLS-рукопожатия",
+  },
   timeout: {
     "zh-CN": "连接超时",
     en: "Connection timed out",
@@ -232,7 +267,7 @@ const FAILURE_LABELS: Record<ProbeFailureCategory, Record<UiLanguage, string>> =
     ru: "Ошибка TLS-рукопожатия",
   },
   conn_reset: {
-    "zh-CN": "连接被重置或中断",
+    "zh-CN": "连接重置",
     en: "Connection reset",
     ja: "接続がリセットされました",
     ru: "Соединение сброшено",
@@ -269,6 +304,69 @@ const FAILURE_LABELS: Record<ProbeFailureCategory, Record<UiLanguage, string>> =
   },
 };
 
+const FAILURE_COMPACT_LABELS: Record<ProbeFailureCategory, Record<UiLanguage, string>> = {
+  cn_blocked: {
+    "zh-CN": "禁大陆/配前置",
+    en: "CN blocked",
+    ja: "直連不可",
+    ru: "Блок CN",
+  },
+  tls_timeout: {
+    "zh-CN": "TLS 握手超时",
+    en: "TLS timeout",
+    ja: "TLS 超時",
+    ru: "Таймаут TLS",
+  },
+  timeout: {
+    "zh-CN": "连接超时",
+    en: "Timed out",
+    ja: "タイムアウト",
+    ru: "Таймаут",
+  },
+  tls_handshake: {
+    "zh-CN": "TLS 握手失败",
+    en: "TLS failed",
+    ja: "TLS 失敗",
+    ru: "Сбой TLS",
+  },
+  conn_reset: {
+    "zh-CN": "连接重置",
+    en: "Conn reset",
+    ja: "接続リセット",
+    ru: "Сброс",
+  },
+  conn_refused: {
+    "zh-CN": "拒绝连接",
+    en: "Refused",
+    ja: "接続拒否",
+    ru: "Отказ",
+  },
+  dns_error: {
+    "zh-CN": "DNS 失败",
+    en: "DNS failed",
+    ja: "DNS 失敗",
+    ru: "Сбой DNS",
+  },
+  auth_error: {
+    "zh-CN": "鉴权异常",
+    en: "Auth error",
+    ja: "認証異常",
+    ru: "Ошибка авт.",
+  },
+  core_unavailable: {
+    "zh-CN": "核心未就绪",
+    en: "Core N/A",
+    ja: "コア未準備",
+    ru: "Ядро н/д",
+  },
+  unreachable: {
+    "zh-CN": "节点不可达",
+    en: "Unreachable",
+    ja: "到達不可",
+    ru: "Недоступен",
+  },
+};
+
 /**
  * Classify a sanitized failure category across all error candidates, preferring the first
  * specific (non-fallback) match so an old benign detail string (e.g. "HTTP 204") never shadows
@@ -300,6 +398,13 @@ export function formatProbeFailureCategory(
   lang: UiLanguage = "zh-CN"
 ): string {
   return FAILURE_LABELS[category][lang] ?? FAILURE_LABELS[category]["zh-CN"];
+}
+
+export function formatProbeFailureCompact(
+  category: ProbeFailureCategory,
+  lang: UiLanguage = "zh-CN"
+): string {
+  return FAILURE_COMPACT_LABELS[category][lang] ?? FAILURE_COMPACT_LABELS[category]["zh-CN"];
 }
 
 export const DEFAULT_ACCOUNT_GUARD_SERVICES = [
@@ -398,6 +503,21 @@ export function summarizeProbeFailureReason(
   lang: UiLanguage = "zh-CN"
 ): string {
   return formatProbeFailureCategory(
+    classifyProbeFailureReason(snap, rawError, healthHint),
+    lang
+  );
+}
+
+/**
+ * Compact failure label optimized for narrow table latency cells (~80px).
+ */
+export function summarizeProbeFailureCompact(
+  snap?: ProbeSnapshot | null,
+  rawError?: string | null,
+  healthHint?: NodeHealthHint | null,
+  lang: UiLanguage = "zh-CN"
+): string {
+  return formatProbeFailureCompact(
     classifyProbeFailureReason(snap, rawError, healthHint),
     lang
   );

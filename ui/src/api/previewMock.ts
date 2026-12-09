@@ -20,8 +20,10 @@ import {
   isTauriEnv,
 } from "./ipc";
 import { DEFAULT_APP_CONFIG } from "./normalizers";
-import type {
-  ProxyMode,
+import {
+  LOCAL_CHAIN_CLONES_SUB_ID,
+  type ChainDialerTarget,
+  type ProxyMode,
   CoreHealthStatus,
   PreAccelOverrideMode,
   GlobalPreAccelScope,
@@ -233,6 +235,22 @@ const MOCK_NODES: ProxyNode[] = [
     tags: ["clean-google", "iepl"],
     enabled: true,
   },
+  {
+    id: "node-tw-06",
+    sub_id: "sub-backup",
+    name: "TW-Relay-06 · 1x",
+    protocol: "vless",
+    server: "tw04.example.invalid",
+    port: 8443,
+    region_code: "TW",
+    multiplier: 1.0,
+    is_443_native: false,
+    entry_is_cn: false,
+    preaccel_override: null,
+    chain_dialer: { kind: "node", node_id: "node-jp-01" },
+    tags: ["clean-google", "chain-demo"],
+    enabled: true,
+  },
 ];
 
 const MOCK_UNLOCKED_ALL: Record<string, boolean> = {
@@ -298,6 +316,13 @@ const MOCK_PROBES: Record<string, ProbeSnapshot> = {
     latency_ms: null,
     jitter_ms: null,
     keepalive_60s_ok: true,
+  },
+  "node-tw-06": {
+    ...makeMockProbe("node-tw-06", 74, 4.6, 16.2, 192.0, "TPE", "TW", 79),
+    ip_clean: false,
+    ip_risk_level: "datacenter",
+    ip_asn: "AS64512 Example Datacenter",
+    ip_risk_flags: "datacenter",
   },
 };
 
@@ -1654,7 +1679,18 @@ export const previewApi = {
     const before = mockGroups.length;
     mockGroups = mockGroups.filter((g) => g.id !== groupId);
     const deleted = mockGroups.length < before;
-    if (deleted) emitMockGroupsUpdated();
+    if (deleted) {
+      let clearedChain = false;
+      mockNodes = mockNodes.map((n) => {
+        if (n.chain_dialer?.kind === "group" && n.chain_dialer.group_id === groupId) {
+          clearedChain = true;
+          return { ...n, chain_dialer: null };
+        }
+        return n;
+      });
+      if (clearedChain) emitMockNodesUpdated();
+      emitMockGroupsUpdated();
+    }
     return deleted;
   },
 
@@ -1681,6 +1717,213 @@ export const previewApi = {
           return { ...n, preaccel_override: val };
         });
     return updated;
+  },
+
+  async setNodesChainProxy(
+    nodeIds: string[],
+    chainTarget: ChainDialerTarget | null
+  ): Promise<number> {
+    const idSet = new Set(nodeIds.map((id) => id.trim()).filter(Boolean));
+    if (idSet.size === 0) return 0;
+
+    if (chainTarget) {
+      const nodeById = new Map(mockNodes.map((n) => [n.id, n]));
+      const groupById = new Map(mockGroups.map((g) => [g.id, g]));
+
+      if (chainTarget.kind === "node") {
+        const target = nodeById.get(chainTarget.node_id);
+        if (!target || !target.enabled) {
+          throw new Error("所选前置节点不存在或已停用");
+        }
+        if (idSet.has(target.id)) {
+          throw new Error("不能将节点自身设为前置代理（会形成自环）");
+        }
+      } else {
+        const grp = groupById.get(chainTarget.group_id);
+        if (!grp) {
+          throw new Error("所选前置多选组不存在");
+        }
+        const enabledMembers = grp.member_node_ids.filter((mid) => nodeById.get(mid)?.enabled);
+        if (enabledMembers.length === 0) {
+          throw new Error("前置多选组必须包含至少 1 个已启用的静态成员节点");
+        }
+        for (const mid of enabledMembers) {
+          if (idSet.has(mid)) {
+            throw new Error(`前置多选组「${grp.name}」包含当前目标落地节点，会形成闭环`);
+          }
+        }
+      }
+
+      // Cycle & max-2-hop DFS check on candidate graph
+      const nextTargetMap = new Map<string, ChainDialerTarget | null>();
+      for (const n of mockNodes) {
+        nextTargetMap.set(n.id, idSet.has(n.id) ? chainTarget : (n.chain_dialer ?? null));
+      }
+      const visitDepth = (startId: string, stack: Set<string>): number => {
+        const t = nextTargetMap.get(startId);
+        if (!t) return 0;
+        const nextIds =
+          t.kind === "node"
+            ? [t.node_id]
+            : (groupById.get(t.group_id)?.member_node_ids ?? []).filter(
+                (mid) => nodeById.get(mid)?.enabled
+              );
+        let maxSub = 0;
+        for (const nid of nextIds) {
+          if (stack.has(nid)) {
+            throw new Error("检测到前置代理闭环，请更换其他前置节点或分组");
+          }
+          stack.add(nid);
+          const sub = 1 + visitDepth(nid, stack);
+          stack.delete(nid);
+          if (sub > 2) {
+            throw new Error("显式前置接力最多支持 2 跳（不含外层国内 443 提速）");
+          }
+          if (sub > maxSub) maxSub = sub;
+        }
+        return maxSub;
+      };
+      for (const nid of idSet) {
+        visitDepth(nid, new Set([nid]));
+      }
+    }
+
+    let updated = 0;
+    mockNodes = mockNodes.map((n) => {
+      if (!idSet.has(n.id)) return n;
+      updated += 1;
+      return {
+        ...n,
+        chain_dialer: chainTarget ? structuredClone(chainTarget) : null,
+      };
+    });
+    if (updated > 0) emitMockNodesUpdated();
+    return updated;
+  },
+
+  async cloneNodeWithChain(params: {
+    sourceNodeId: string;
+    name?: string | null;
+    chainTarget: ChainDialerTarget | null;
+    addToGroupIds?: string[] | null;
+  }): Promise<ProxyNode> {
+    const source = mockNodes.find((n) => n.id === params.sourceNodeId);
+    if (!source) {
+      throw new Error(`未找到源节点：${params.sourceNodeId}`);
+    }
+    const nowIso = new Date().toISOString();
+    let cloneSubCreated = false;
+    if (!mockSubscriptions.some((s) => s.id === LOCAL_CHAIN_CLONES_SUB_ID)) {
+      mockSubscriptions = [
+        ...mockSubscriptions,
+        {
+          id: LOCAL_CHAIN_CLONES_SUB_ID,
+          name: "链式节点副本",
+          kind: "migrated",
+          url_or_cmd: "local://chain-clones",
+          refresh_interval_sec: 0,
+          traffic_used_bytes: 0,
+          traffic_total_bytes: 0,
+          expires_at: null,
+          traffic_updated_at: null,
+          traffic_error: null,
+          nodes_locked: true,
+          last_ok_at: nowIso,
+          last_error: null,
+          enabled: true,
+        },
+      ];
+      cloneSubCreated = true;
+    }
+
+    const clonedId = `clone-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const clonedName = params.name?.trim() || `${source.name} (链式)`;
+    const cloned: ProxyNode = {
+      ...structuredClone(source),
+      id: clonedId,
+      sub_id: LOCAL_CHAIN_CLONES_SUB_ID,
+      name: clonedName,
+      chain_dialer: params.chainTarget ? structuredClone(params.chainTarget) : null,
+    };
+
+    if (params.chainTarget) {
+      const nodeById = new Map(mockNodes.map((n) => [n.id, n]));
+      const groupById = new Map(mockGroups.map((g) => [g.id, g]));
+      if (params.chainTarget.kind === "node") {
+        const relay = nodeById.get(params.chainTarget.node_id);
+        if (!relay || !relay.enabled) {
+          throw new Error("所选前置节点不存在或已停用");
+        }
+      } else {
+        const grp = groupById.get(params.chainTarget.group_id);
+        const enabledMembers = (grp?.member_node_ids ?? []).filter((mid) => nodeById.get(mid)?.enabled);
+        if (!grp || enabledMembers.length === 0) {
+          throw new Error("前置多选组必须包含至少 1 个已启用的静态成员节点");
+        }
+        if (params.addToGroupIds?.includes(grp.id)) {
+          throw new Error(`不能同时把克隆副本加入其自身前置组「${grp.name}」（会形成闭环）`);
+        }
+      }
+    }
+
+    mockNodes = [...mockNodes, cloned];
+    let groupsChanged = false;
+    if (params.addToGroupIds && params.addToGroupIds.length > 0) {
+      const targetGroupSet = new Set(params.addToGroupIds);
+      mockGroups = mockGroups.map((g) => {
+        if (!targetGroupSet.has(g.id)) return g;
+        if (g.member_node_ids.includes(clonedId)) return g;
+        groupsChanged = true;
+        return { ...g, member_node_ids: [...g.member_node_ids, clonedId] };
+      });
+    }
+
+    if (cloneSubCreated) emitMockSubscriptionsUpdated();
+    emitMockNodesUpdated();
+    if (groupsChanged) emitMockGroupsUpdated();
+    return structuredClone(cloned);
+  },
+
+  async renameNode(nodeId: string, newName: string): Promise<boolean> {
+    const trimmed = newName.trim();
+    if (!trimmed) {
+      throw new Error("节点名称不能为空");
+    }
+    let found = false;
+    mockNodes = mockNodes.map((n) => {
+      if (n.id !== nodeId) return n;
+      found = true;
+      return { ...n, name: trimmed };
+    });
+    if (found) emitMockNodesUpdated();
+    return found;
+  },
+
+  async deleteNode(nodeId: string): Promise<number> {
+    const before = mockNodes.length;
+    mockNodes = mockNodes
+      .filter((n) => n.id !== nodeId)
+      .map((n) =>
+        n.chain_dialer?.kind === "node" && n.chain_dialer.node_id === nodeId
+          ? { ...n, chain_dialer: null }
+          : n
+      );
+    const removed = before - mockNodes.length;
+    if (removed > 0) {
+      delete mockProbes[nodeId];
+      let groupsChanged = false;
+      mockGroups = mockGroups.map((g) => {
+        if (!g.member_node_ids.includes(nodeId) && g.active_node_id !== nodeId) return g;
+        groupsChanged = true;
+        const member_node_ids = g.member_node_ids.filter((id) => id !== nodeId);
+        const active_node_id =
+          g.active_node_id === nodeId ? (member_node_ids[0] ?? null) : g.active_node_id;
+        return { ...g, member_node_ids, active_node_id };
+      });
+      emitMockNodesUpdated();
+      if (groupsChanged) emitMockGroupsUpdated();
+    }
+    return removed;
   },
 
   async listProbeDefinitions(): Promise<ProbeDefinition[]> {
@@ -1936,6 +2179,11 @@ export const previewApi = {
     mockSubscriptions = mockSubscriptions.filter((s) => s.id !== subId);
     mockNodes = mockNodes.filter((n) => n.sub_id !== subId);
     const validNodeIds = new Set(mockNodes.map((n) => n.id));
+    mockNodes = mockNodes.map((n) =>
+      n.chain_dialer?.kind === "node" && !validNodeIds.has(n.chain_dialer.node_id)
+        ? { ...n, chain_dialer: null }
+        : n
+    );
     mockGroups = mockGroups.map((group) => {
           const member_node_ids = group.member_node_ids.filter((id) => validNodeIds.has(id));
           const active_node_id =
@@ -1957,6 +2205,9 @@ export const previewApi = {
     if (!trimmed) {
           throw new Error("订阅组名称不能为空");
         }
+    if (subId === LOCAL_CHAIN_CLONES_SUB_ID) {
+      throw new Error("本地链式副本集不支持重命名");
+    }
     const target = mockSubscriptions.find((s) => s.id === subId);
     if (!target) throw new Error(`未找到订阅组：${subId}`);
     target.name = trimmed;
@@ -1964,6 +2215,9 @@ export const previewApi = {
   },
 
   async applyNodesToExistingSubscription(targetSubId: string, nodes: ProxyNode[], mode: SubscriptionUpdateMode): Promise<SubscriptionNodesUpdateResult> {
+    if (targetSubId === LOCAL_CHAIN_CLONES_SUB_ID) {
+      throw new Error("本地链式副本集由系统锁定保护，不支持导入覆盖");
+    }
     const existing = mockNodes.filter((n) => n.sub_id === targetSubId);
     const incomingWithSub = nodes.map((n) => ({ ...n, sub_id: targetSubId }));
     if (mode === "replace_latest") {
@@ -2005,6 +2259,12 @@ export const previewApi = {
     convertTargetToMigrated?: boolean;
     trafficPolicy?: "keep_target" | "keep_source" | "sum_traffic" | "clear";
   }): Promise<MergeSubscriptionsResult> {
+    if (
+      params.sourceSubId === LOCAL_CHAIN_CLONES_SUB_ID ||
+      params.targetSubId === LOCAL_CHAIN_CLONES_SUB_ID
+    ) {
+      throw new Error("本地链式副本集不支持合并");
+    }
     const source = mockSubscriptions.find((s) => s.id === params.sourceSubId);
     const target = mockSubscriptions.find((s) => s.id === params.targetSubId);
     if (!target) throw new Error("未找到目标组");
@@ -2270,7 +2530,7 @@ export const previewApi = {
     let refreshed = 0;
     let trafficOnlyLocked = 0;
     mockSubscriptions = mockSubscriptions.map((s) => {
-          if (!s.enabled) return s;
+          if (!s.enabled || s.id === LOCAL_CHAIN_CLONES_SUB_ID) return s;
           if (s.nodes_locked) {
             trafficOnlyLocked += 1;
             return s.kind === "url"
@@ -2417,6 +2677,9 @@ export const previewApi = {
     subId: string,
     patch: { name?: string; url_or_cmd?: string; nodes_locked?: boolean }
   ): Promise<SubscriptionRecord> {
+    if (subId === LOCAL_CHAIN_CLONES_SUB_ID) {
+      throw new Error("本地链式副本集不支持编辑链接或解锁");
+    }
     const target = mockSubscriptions.find((s) => s.id === subId);
     if (!target) {
       throw new Error(`未找到订阅：${subId}`);

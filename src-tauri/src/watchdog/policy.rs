@@ -53,6 +53,7 @@ pub(super) enum WatchdogFailoverTrigger {
         window_secs: u64,
         strikes_in_window: u32,
     },
+    L1StallBlackhole,
 }
 
 pub(super) fn classify_dual_probe_health(
@@ -346,12 +347,15 @@ pub(super) fn format_trigger_reason(trigger: WatchdogFailoverTrigger) -> String 
             let win_desc = format_storm_window_desc(window_secs, burst_count);
             format!("当前节点在 15 分钟内第 {strikes_in_window} 次触发连接断流风暴（{win_desc}）")
         }
+        WatchdogFailoverTrigger::L1StallBlackhole => {
+            "连续多轮保号慢握手超时（L1黑洞），已平滑切向验净热备".to_string()
+        }
     }
 }
 
 /// Resolve `(close_old_override, keep_existing_connections)` for multi-group watchdog failover:
-/// - `SustainedDegraded` (partial single-origin degradation) preserves live streams by default
-///   (`Some(false)`, `true`).
+/// - `SustainedDegraded` (partial single-origin degradation) and `L1StallBlackhole` preserve live
+///   streams smoothly by default (`Some(false)`, `true`).
 /// - `TotalOutage` and `RepeatedSessionStorm` strictly honor the group's
 ///   `SwitchMode::{ForceCloseOld, GracefulNewOnly}` policy so dead/storm-looping connections
 ///   (e.g. pinned HTTP/2 or AI RPC pools) are actively drained when `ForceCloseOld` is configured.
@@ -360,7 +364,8 @@ pub(super) fn resolve_watchdog_switch_close_policy(
     switch_mode: &SwitchMode,
 ) -> (Option<bool>, bool) {
     let close_old_override = match trigger {
-        WatchdogFailoverTrigger::SustainedDegraded { .. } => Some(false),
+        WatchdogFailoverTrigger::SustainedDegraded { .. }
+        | WatchdogFailoverTrigger::L1StallBlackhole => Some(false),
         WatchdogFailoverTrigger::TotalOutage { .. }
         | WatchdogFailoverTrigger::RepeatedSessionStorm { .. } => None,
     };
@@ -473,7 +478,7 @@ pub(super) fn has_verified_fast_clean_standby(
         if recently_switched_out.contains(&cid)
             || health_pool
                 .get(&cid)
-                .is_some_and(|h| h.is_in_cooldown(now_inst))
+                .is_some_and(|h| h.is_in_cooldown(now_inst) || h.is_in_l1_stall_cooldown(now_inst))
         {
             continue;
         }
@@ -542,6 +547,7 @@ pub(super) fn prioritize_watchdog_failover_candidates_with_relays(
         trigger,
         WatchdogFailoverTrigger::TotalOutage { .. }
             | WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
+            | WatchdogFailoverTrigger::L1StallBlackhole
     );
 
     let mut ordered = ranked_bucketed_ids;
@@ -971,12 +977,121 @@ pub(super) fn choose_verified_candidate_from_probes<T: Clone>(
 const WATCHDOG_HIGH_THROUGHPUT_RECOVERY_REFRESH_COOLDOWN: Duration = Duration::from_secs(20);
 
 /// Guard #1 policy: high-throughput traffic suppresses routine periodic probing and background
-/// sweeps, but MUST NEVER silently swallow confirmed session-storm alerts (`!pending_storms.is_empty()`).
+/// sweeps, but MUST NEVER silently swallow confirmed session-storm or L1-stall alerts.
 pub(super) fn should_suppress_watchdog_for_high_throughput(
     high_throughput: bool,
-    has_pending_storms: bool,
+    has_urgent_alerts: bool,
 ) -> bool {
-    high_throughput && !has_pending_storms
+    high_throughput && !has_urgent_alerts
+}
+
+/// Decide whether the watchdog tick should skip overseas probing right after draining alerts
+/// (and running the domestic pre-acceleration guard):
+/// - Never skip when ANY urgent alert (`has_pending_storms || has_pending_l1_stalls`) is pending,
+///   unless `mitigated_faulty_relay` just switched/drained a domestic relay.
+/// - Skip spurious signal wakeups when neither storm nor L1-stall alerts remain pending.
+pub(super) fn should_skip_tick_after_wake(
+    woken_by_signal: bool,
+    has_pending_storms: bool,
+    has_pending_l1_stalls: bool,
+    mitigated_faulty_relay: bool,
+) -> bool {
+    let has_urgent_alerts = has_pending_storms || has_pending_l1_stalls;
+    (woken_by_signal && !has_urgent_alerts) || mitigated_faulty_relay
+}
+
+/// Upgrade an otherwise-holding active-node evaluation to `L1StallBlackhole` when an active-node
+/// L1 TLS-stall alert matches `current_active_node_id`, even if lightweight 204 probing returned
+/// `FullHealthy`. If a more severe trigger (e.g. `TotalOutage` / storm) already fired, keep it.
+pub(super) fn resolve_l1_stall_override_trigger(
+    base_trigger: Option<WatchdogFailoverTrigger>,
+    l1_stall_alert_node_id: Option<&str>,
+    current_active_node_id: &str,
+) -> Option<WatchdogFailoverTrigger> {
+    if base_trigger.is_some() {
+        return base_trigger;
+    }
+    if l1_stall_alert_node_id == Some(current_active_node_id) {
+        Some(WatchdogFailoverTrigger::L1StallBlackhole)
+    } else {
+        None
+    }
+}
+
+/// Hard safety filter for `L1StallBlackhole` failover candidates before dual-204 & live-L1 probing:
+/// strictly excludes candidates inside `recently_switched_out`, standard backoff/storm cooldown,
+/// or `l1_stall_cooldown`, and blocks pure-UDP downgrades when the active node is non-UDP.
+pub(super) fn filter_l1_stall_failover_candidates(
+    mut ranked_bucketed: Vec<(String, u8)>,
+    active_node: &ProxyNode,
+    nodes: &[ProxyNode],
+    switch_out_cooldowns: &HashSet<String>,
+    health_pool: &NodeHealthPool,
+    now: Instant,
+) -> Vec<(String, u8)> {
+    let active_is_udp_only = active_node.is_udp_only_transport();
+    let node_by_id: HashMap<&str, &ProxyNode> =
+        nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    ranked_bucketed.retain(|(cid, _)| {
+        if switch_out_cooldowns.contains(cid)
+            || health_pool.is_in_cooldown(cid, now)
+            || health_pool.is_in_l1_stall_cooldown(cid, now)
+        {
+            return false;
+        }
+        if !active_is_udp_only
+            && node_by_id
+                .get(cid.as_str())
+                .is_some_and(|n| n.is_udp_only_transport())
+        {
+            return false;
+        }
+        true
+    });
+    ranked_bucketed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreSwitchGateAction {
+    Accept,
+    RejectRisk,
+    RejectInconclusiveStrict,
+    AllowInconclusiveEmergency,
+}
+
+/// Evaluate `PreSwitchVerifyOutcome` under `trigger`:
+/// - `L1StallBlackhole` strictly rejects `Inconclusive` (`RejectInconclusiveStrict`), never
+///   failing open into an unverified candidate that may itself be an L1 blackhole.
+/// - Emergency outage/storm triggers retain existing clean-history fail-open semantics.
+pub(super) fn evaluate_pre_switch_gate_for_trigger(
+    trigger: WatchdogFailoverTrigger,
+    outcome: &PreSwitchVerifyOutcome,
+) -> PreSwitchGateAction {
+    match outcome {
+        PreSwitchVerifyOutcome::Clean => PreSwitchGateAction::Accept,
+        PreSwitchVerifyOutcome::RiskDetected { .. } => PreSwitchGateAction::RejectRisk,
+        PreSwitchVerifyOutcome::Inconclusive { .. } => {
+            if matches!(trigger, WatchdogFailoverTrigger::L1StallBlackhole) {
+                PreSwitchGateAction::RejectInconclusiveStrict
+            } else {
+                PreSwitchGateAction::AllowInconclusiveEmergency
+            }
+        }
+    }
+}
+
+/// Guard whether `trigger` is ever permitted to engage `StrictCircuitBreak -> REJECT`.
+/// `L1StallBlackhole` NEVER enters `REJECT` regardless of candidate availability.
+pub(super) fn trigger_allows_strict_circuit_break_reject(
+    trigger: WatchdogFailoverTrigger,
+    candidates_empty: bool,
+) -> bool {
+    match trigger {
+        WatchdogFailoverTrigger::L1StallBlackhole => false,
+        WatchdogFailoverTrigger::TotalOutage { .. } => true,
+        WatchdogFailoverTrigger::SustainedDegraded { .. }
+        | WatchdogFailoverTrigger::RepeatedSessionStorm { .. } => candidates_empty,
+    }
 }
 
 /// Guard #1 recovery exception: while high-throughput traffic is active (e.g. immediately after a

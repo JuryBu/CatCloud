@@ -1,13 +1,22 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use catcloud_core::models::{MultiGroup, ProbeSnapshot, ProxyNode};
-use catcloud_core::probe::account_guard::AccountGuardService;
+use catcloud_core::models::{
+    ChainDialerTarget, HostRelayAffinity, MultiGroup, PreAccelDispatchStrategy, PreAccelRelay,
+    ProbeResultRecord, ProbeSnapshot, ProxyNode,
+};
+use catcloud_core::probe::account_guard::{
+    AccountGuardNodeCheckReport, AccountGuardService, AccountGuardVerdict,
+};
+use catcloud_core::strategy::health_pool::{NodeHealthPool, RuntimeDualHealth};
 use chrono::{DateTime, Utc};
 
 use crate::commands::AccountGuardTargetStatusDto;
 
-use super::PreSwitchVerifyOutcome;
+use super::cycle::{
+    InRoundBackupReportAction, classify_in_round_backup_report,
+    has_non_outage_evidence_from_batch_or_pool,
+};
 use super::policy::{
     GuardBackoffTracker, GuardCycleMode, GuardTargetSpec, aggregate_overall_guard_state,
     compute_guard_loop_next_sleep, evaluate_fresh_snapshot_risk,
@@ -15,6 +24,13 @@ use super::policy::{
     pick_stale_dirty_recheck_candidates, resolve_pre_switch_fallback_outcome,
     select_pool_sweep_candidates, select_target_indices_for_guard_cycle,
     stale_dirty_recheck_cooldown_secs,
+};
+use super::probe_exec::{
+    format_pre_switch_inconclusive_reason, partition_probe_nodes_with_chain_affinity,
+};
+use super::{
+    ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD,
+    ACCOUNT_GUARD_L1_STALL_ALERT_COOLDOWN_SECS, PreSwitchVerifyOutcome,
 };
 
 fn snap_with_l1_times(times: &[(&str, &str)], top_tested_at: &str) -> ProbeSnapshot {
@@ -797,4 +813,306 @@ fn pool_sweep_covers_all_active_standbys_and_tracks_dirty_history_without_whitew
         evaluate_pre_switch_fresh_snapshot(Some(stale_chronic), &req, 30, now),
         Some(PreSwitchVerifyOutcome::RiskDetected { .. })
     ));
+}
+
+#[test]
+fn l1_stall_alert_threshold_throttles_for_15m_and_resets_on_clear() {
+    assert_eq!(ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD, 3);
+    let mut tracker = GuardBackoffTracker::default();
+    let t0 = Instant::now();
+
+    // Rounds 1 and 2 stay below threshold (3).
+    let _ = tracker.record_inconclusive("n-stall", t0);
+    assert_eq!(tracker.inconclusive_count("n-stall"), 1);
+    assert!(!tracker.can_emit_l1_stall_alert("n-stall", t0));
+
+    let t1 = t0 + Duration::from_secs(120);
+    let _ = tracker.record_inconclusive("n-stall", t1);
+    assert_eq!(tracker.inconclusive_count("n-stall"), 2);
+    assert!(!tracker.can_emit_l1_stall_alert("n-stall", t1));
+
+    // Round 3 crosses threshold -> alert allowed once, then throttled for 15 minutes (900s).
+    let t2 = t1 + Duration::from_secs(300);
+    let _ = tracker.record_inconclusive("n-stall", t2);
+    assert_eq!(tracker.inconclusive_count("n-stall"), 3);
+    assert!(tracker.can_emit_l1_stall_alert("n-stall", t2));
+
+    tracker.mark_l1_stall_alert_emitted("n-stall", t2);
+    // Next 600s inconclusive backoff retry MUST be throttled (< 900s cooldown).
+    let t3 = t2 + Duration::from_secs(600);
+    let _ = tracker.record_inconclusive("n-stall", t3);
+    assert_eq!(tracker.inconclusive_count("n-stall"), 4);
+    assert!(
+        !tracker.can_emit_l1_stall_alert("n-stall", t3),
+        "must throttle repeat L1 stall alerts within 15m window"
+    );
+
+    // Once full 15m cooldown elapses, alert becomes eligible again.
+    let t4 = t2 + Duration::from_secs(ACCOUNT_GUARD_L1_STALL_ALERT_COOLDOWN_SECS);
+    assert!(tracker.can_emit_l1_stall_alert("n-stall", t4));
+
+    // Clearing the node resets both inconclusive count and alert throttle timestamp.
+    tracker.clear_node("n-stall");
+    assert_eq!(tracker.inconclusive_count("n-stall"), 0);
+    assert!(!tracker.can_emit_l1_stall_alert("n-stall", t4));
+}
+
+#[test]
+fn l1_stall_non_outage_check_accepts_batch_l0_l1_or_fresh_pool_and_rejects_stale_outage() {
+    let t0 = Instant::now();
+    let mk_node = |id: &str| ProxyNode {
+        id: id.to_string(),
+        name: id.to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    let nodes = vec![mk_node("n-active"), mk_node("n-peer")];
+    let group = MultiGroup {
+        id: "g1".into(),
+        name: "TW".into(),
+        member_node_ids: vec!["n-active".into(), "n-peer".into()],
+        active_node_id: Some("n-active".into()),
+        ..Default::default()
+    };
+
+    // Case 1: Empty batch + empty health pool -> no local evidence yet (caller falls back to domestic 204).
+    let empty_reports: HashMap<String, AccountGuardNodeCheckReport> = HashMap::new();
+    let empty_pool = NodeHealthPool::new();
+    assert!(!has_non_outage_evidence_from_batch_or_pool(
+        &group,
+        "n-active",
+        &nodes,
+        &empty_reports,
+        &empty_pool,
+        t0,
+    ));
+
+    // Case 2: Another node in the same batch passed L0 (`builtin_latency` ok) even with inconclusive L1.
+    let mut batch_l0 = HashMap::new();
+    batch_l0.insert(
+        "n-peer".to_string(),
+        AccountGuardNodeCheckReport {
+            node_id: "n-peer".to_string(),
+            verdict: AccountGuardVerdict::Inconclusive {
+                reasons: vec!["timeout".into()],
+                exit_country: None,
+                ip_risk_level: None,
+                checked_services: vec!["google_clean".into()],
+                checked_at: "2026-12-09T00:00:00Z".into(),
+            },
+            records: vec![ProbeResultRecord {
+                node_id: "n-peer".into(),
+                probe_id: "builtin_latency".into(),
+                ok: true,
+                latency_ms: Some(92.0),
+                ..Default::default()
+            }],
+        },
+    );
+    assert!(has_non_outage_evidence_from_batch_or_pool(
+        &group,
+        "n-active",
+        &nodes,
+        &batch_l0,
+        &empty_pool,
+        t0,
+    ));
+
+    // Case 3: Another group member has FullHealthy in NodeHealthPool within 120s -> confirmed non-outage,
+    // while stale (> 120s) health pool entry does NOT count.
+    let mut pool = NodeHealthPool::new();
+    pool.record_probe_result("n-peer", RuntimeDualHealth::FullHealthy, Some(75.0), t0);
+    assert!(has_non_outage_evidence_from_batch_or_pool(
+        &group,
+        "n-active",
+        &nodes,
+        &empty_reports,
+        &pool,
+        t0 + Duration::from_secs(119),
+    ));
+    assert!(!has_non_outage_evidence_from_batch_or_pool(
+        &group,
+        "n-active",
+        &nodes,
+        &empty_reports,
+        &pool,
+        t0 + Duration::from_secs(121),
+    ));
+}
+
+#[test]
+fn chain_affinity_partitioning_buckets_by_entry_relay_and_never_overrides_chained_landing_node() {
+    let relay_a = PreAccelRelay {
+        id: "relay-a".into(),
+        name: "Relay-A".into(),
+        server: "203.0.113.10".into(),
+        port: 443,
+        protocol: "anytls".into(),
+        password: "pass".into(),
+        priority: 10,
+        enabled: true,
+        ..Default::default()
+    };
+    let relay_b = PreAccelRelay {
+        id: "relay-b".into(),
+        name: "Relay-B".into(),
+        server: "198.51.100.20".into(),
+        port: 443,
+        protocol: "anytls".into(),
+        password: "pass".into(),
+        priority: 20,
+        enabled: true,
+        ..Default::default()
+    };
+    let relays = vec![relay_a, relay_b];
+
+    // Underlying domestic-443 entry relay (marked entry_direct_verified=true, revived by affinity relay-b).
+    let entry_hk = ProxyNode {
+        id: "hk-entry".into(),
+        name: "HK-Entry".into(),
+        protocol: "anytls".into(),
+        server: "hk-entry.example.com".into(),
+        port: 443,
+        entry_is_cn: Some(true),
+        entry_direct_verified: true,
+        preaccel_eligible: true,
+        preaccel_override: None,
+        affinity_relay_ids: vec!["relay-b".into()],
+        enabled: true,
+        ..Default::default()
+    };
+    // Chained landing node pointing to a relay group whose active member is `hk-entry`.
+    let tw_landing = ProxyNode {
+        id: "tw-landing".into(),
+        name: "TW-Landing".into(),
+        protocol: "vless".into(),
+        server: "tw-land.example.com".into(),
+        port: 443,
+        entry_direct_verified: true,
+        preaccel_eligible: true,
+        preaccel_override: None,
+        chain_dialer: Some(ChainDialerTarget::Group {
+            group_id: "grp-hk-relay".into(),
+        }),
+        enabled: true,
+        ..Default::default()
+    };
+    let relay_group = MultiGroup {
+        id: "grp-hk-relay".into(),
+        name: "HK前置组".into(),
+        member_node_ids: vec!["hk-entry".into()],
+        active_node_id: Some("hk-entry".into()),
+        ..Default::default()
+    };
+
+    let all_nodes = vec![entry_hk.clone(), tw_landing.clone()];
+    let all_groups = vec![relay_group];
+    let mut affinities = HashMap::new();
+    affinities.insert(
+        "hk-entry.example.com".to_string(),
+        HostRelayAffinity {
+            host_key: "hk-entry.example.com".into(),
+            relay_ids: vec!["relay-b".into()],
+            ..Default::default()
+        },
+    );
+
+    let items = vec![(tw_landing, ())];
+    let buckets = partition_probe_nodes_with_chain_affinity(
+        &items,
+        &all_nodes,
+        &all_groups,
+        &relays,
+        PreAccelDispatchStrategy::Auto,
+        true,
+        Some(&affinities),
+    );
+    assert_eq!(buckets.len(), 1);
+    let bucket = &buckets[0];
+    // Bucketed by underlying entry relay's affinity relay (`relay-b`).
+    let bucket_relay_ids: Vec<&str> = bucket.relays.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(bucket_relay_ids, vec!["relay-b"]);
+    assert_eq!(bucket.strategy, PreAccelDispatchStrategy::Fallback);
+
+    // Chained landing node itself MUST NOT have `preaccel_override = Some(true)` forced on it.
+    let probe_landing = &bucket.items[0].0;
+    assert_eq!(probe_landing.id, "tw-landing");
+    assert_eq!(probe_landing.preaccel_override, None);
+    assert!(probe_landing.entry_direct_verified);
+
+    // Underlying entry relay inside `chain_ctx.extra_nodes` MUST carry the affinity override!
+    let ctx_entry = bucket
+        .chain_ctx
+        .extra_nodes
+        .iter()
+        .find(|n| n.id == "hk-entry")
+        .expect("entry relay present in chain_ctx.extra_nodes");
+    assert_eq!(ctx_entry.preaccel_override, Some(true));
+    assert!(!ctx_entry.entry_direct_verified);
+}
+
+#[test]
+fn stale_dirty_rescue_in_round_report_requires_full_service_coverage_and_strict_live_copy() {
+    // Group A only probed `google_clean`; Group B requires both `google_clean` AND `claude`.
+    let partial_clean = AccountGuardVerdict::Clean {
+        exit_country: Some("TW".into()),
+        ip_risk_level: Some("clean".into()),
+        checked_services: vec!["google_clean".into()],
+        checked_at: "2026-12-09T12:00:00Z".into(),
+    };
+    let group_b_required = vec![
+        AccountGuardService::GoogleClean,
+        AccountGuardService::Claude,
+    ];
+    assert_eq!(
+        classify_in_round_backup_report(&partial_clean, &group_b_required),
+        InRoundBackupReportAction::NeedReprobeForMissingServices,
+        "stale-dirty rescue MUST NOT accept a Clean report missing required services like Claude"
+    );
+
+    // Once all required services are covered, the Clean report can be reused directly.
+    let full_clean = AccountGuardVerdict::Clean {
+        exit_country: Some("TW".into()),
+        ip_risk_level: Some("clean".into()),
+        checked_services: vec!["google_clean".into(), "claude".into()],
+        checked_at: "2026-12-09T12:00:00Z".into(),
+    };
+    assert_eq!(
+        classify_in_round_backup_report(&full_clean, &group_b_required),
+        InRoundBackupReportAction::AcceptClean
+    );
+
+    // RiskDetected and Inconclusive still map to their respective skip actions.
+    let risk = AccountGuardVerdict::RiskDetected {
+        reasons: vec!["Claude 受限".into()],
+        exit_country: Some("HK".into()),
+        ip_risk_level: None,
+        checked_services: vec!["google_clean".into()],
+        failed_services: vec!["claude".into()],
+        checked_at: "2026-12-09T12:00:00Z".into(),
+    };
+    assert_eq!(
+        classify_in_round_backup_report(&risk, &group_b_required),
+        InRoundBackupReportAction::SkipRisk
+    );
+    let inc = AccountGuardVerdict::Inconclusive {
+        reasons: vec!["timeout".into()],
+        exit_country: None,
+        ip_risk_level: None,
+        checked_services: vec!["google_clean".into()],
+        checked_at: "2026-12-09T12:00:00Z".into(),
+    };
+    assert_eq!(
+        classify_in_round_backup_report(&inc, &group_b_required),
+        InRoundBackupReportAction::SkipInconclusive
+    );
+
+    // P2-5: `force_live_probe == true` must never emit contradictory "放行应急切优" wording.
+    let strict_msg = format_pre_switch_inconclusive_reason("切前验净超时或被取消", true);
+    assert!(strict_msg.contains("严格实时验净未通过，拒绝切入"));
+    assert!(!strict_msg.contains("放行应急切优"));
+
+    let emergency_msg = format_pre_switch_inconclusive_reason("切前验净超时或被取消", false);
+    assert!(emergency_msg.contains("放行应急切优并在切入后立即补验"));
+    assert!(!emergency_msg.contains("拒绝切入"));
 }

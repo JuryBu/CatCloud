@@ -2,8 +2,8 @@ use super::{sample_node, sample_ports, sample_relay};
 use super::super::*;
 use crate::core_adapter::port_guard::AllocatedPorts;
 use crate::models::{
-    AppConfig, FallbackPolicy, MultiGroup, MultiGroupMode, MultiGroupState, ProxyMode, ProxyNode,
-    RouteTargetMode,
+    AppConfig, ChainDialerTarget, FallbackPolicy, MultiGroup, MultiGroupMode, MultiGroupState,
+    ProxyMode, ProxyNode, RouteTargetMode,
 };
 use serde_yaml_ng::Value;
 use std::collections::HashMap;
@@ -1369,4 +1369,539 @@ proxy-providers:
     assert_eq!(compiled_provider_only.value["tun"]["mtu"].as_u64(), Some(1400));
     assert_eq!(compiled_provider_only.stats.effective_tun_mtu, 1400);
     assert_eq!(compiled_provider_only.stats.dialer_wrapped_proxies, 1);
+}
+
+#[test]
+fn stage42_three_hop_native_chain_proxy_compiles_with_preaccel_mtu_and_validates() {
+    let mut cfg = AppConfig::default();
+    cfg.preaccel.enabled = true;
+    cfg.preaccel.auto_failover = true;
+    cfg.tun.enabled = true;
+    cfg.tun.mtu = 1500;
+
+    let relays = vec![
+        sample_relay("r-cn-1", "CN-Relay-1", "203.0.113.10", 10),
+        sample_relay("r-cn-2", "CN-Relay-2", "198.51.100.20", 20),
+    ];
+
+    let mut hk_relay = sample_node("n-hk", "HK-Relay-01", 8443, false);
+    hk_relay.region_code = "HK".to_string();
+    hk_relay.server = "hk-relay.overseas.test".to_string();
+    hk_relay.raw_config["server"] = serde_json::json!("hk-relay.overseas.test");
+
+    let mut tw_landing = sample_node("n-tw", "TW-HiNet-01", 8443, false);
+    tw_landing.region_code = "TW".to_string();
+    tw_landing.server = "tw-hinet.overseas.test".to_string();
+    tw_landing.raw_config["server"] = serde_json::json!("tw-hinet.overseas.test");
+    // Even if preaccel_override is Some(true), native chain_dialer must take precedence.
+    tw_landing.preaccel_override = Some(true);
+    tw_landing.chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "n-hk".to_string(),
+    });
+
+    let tw_group = MultiGroup {
+        id: "g-tw".to_string(),
+        name: "TW-Group".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-tw".to_string()],
+        active_node_id: Some("n-tw".to_string()),
+        ..Default::default()
+    };
+
+    let ports = sample_ports();
+    let empty = HashMap::new();
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &[hk_relay, tw_landing],
+        groups: &[tw_group],
+        relays: &relays,
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("3-hop native chain compile must succeed");
+
+    assert!(
+        compiled.validation.ok,
+        "3-hop native chain config must pass static validation, got: {:?}",
+        compiled.validation.issues
+    );
+    assert!(compiled.stats.effective_tun_mtu <= 1400);
+    assert_eq!(compiled.value["tun"]["mtu"].as_u64(), Some(1400));
+
+    let proxies = compiled.value["proxies"].as_sequence().unwrap();
+    let p_tw = proxies
+        .iter()
+        .find(|p| p["name"] == "TW-HiNet-01")
+        .expect("TW landing proxy compiled");
+    assert_eq!(
+        p_tw["dialer-proxy"].as_str(),
+        Some("HK-Relay-01"),
+        "landing node must dial via HK relay node"
+    );
+
+    let p_hk = proxies
+        .iter()
+        .find(|p| p["name"] == "HK-Relay-01")
+        .expect("HK relay proxy compiled");
+    assert_eq!(
+        p_hk["dialer-proxy"].as_str(),
+        Some(PREACCEL_SELECT_GROUP_NAME),
+        "overseas HK relay must still consume domestic :443 pre-acceleration"
+    );
+
+    // Domestic relay IPs must have DIRECT anti-loop rules, while overseas HK relay must NOT.
+    let rules: Vec<&str> = compiled.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(rules.contains(&"IP-CIDR,203.0.113.10/32,DIRECT,no-resolve"));
+    assert!(rules.contains(&"IP-CIDR,198.51.100.20/32,DIRECT,no-resolve"));
+    assert!(
+        !rules.iter().any(|r| r.contains("hk-relay.overseas.test")),
+        "overseas HK chain relay must not get a top-level DIRECT rule"
+    );
+
+    let fake_filters: Vec<&str> = compiled.value["dns"]["fake-ip-filter"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(fake_filters.contains(&"hk-relay.overseas.test"));
+    assert!(fake_filters.contains(&"tw-hinet.overseas.test"));
+}
+
+#[test]
+fn stage42_overseas_load_balance_chain_group_validates_and_guards_invalid_or_dynamic_cycles() {
+    let mut cfg = AppConfig::default();
+    cfg.preaccel.enabled = true;
+    cfg.tun.enabled = true;
+    cfg.tun.mtu = 1500;
+    cfg.active_group_id = Some("g-tw-main".to_string());
+
+    let relays = vec![sample_relay("r-cn", "CN-443", "203.0.113.10", 10)];
+
+    // Intentionally name one node identical to the relay multi-group to verify collision prevention.
+    let mut hk1 = sample_node("n-hk-1", "HK-LB-Relay", 8443, false);
+    hk1.server = "hk1.overseas.test".to_string();
+    hk1.raw_config["server"] = serde_json::json!("hk1.overseas.test");
+
+    let mut hk2 = sample_node("n-hk-2", "HK-Relay-02", 8443, false);
+    hk2.server = "hk2.overseas.test".to_string();
+    hk2.raw_config["server"] = serde_json::json!("hk2.overseas.test");
+
+    let mut tw_ok = sample_node("n-tw-ok", "TW-Landing-OK", 8443, false);
+    tw_ok.server = "tw-ok.overseas.test".to_string();
+    tw_ok.raw_config["server"] = serde_json::json!("tw-ok.overseas.test");
+    tw_ok.chain_dialer = Some(ChainDialerTarget::Group {
+        group_id: "g-hk-lb".to_string(),
+    });
+
+    // Landing node pointing to a CircuitOpen relay group, carrying a stale raw_config dialer-proxy.
+    let mut tw_open = sample_node("n-tw-open", "TW-Landing-BrokenRelay", 8443, false);
+    tw_open.server = "tw-open.overseas.test".to_string();
+    tw_open.raw_config = serde_json::json!({
+        "name": "TW-Landing-BrokenRelay",
+        "type": "trojan",
+        "server": "tw-open.overseas.test",
+        "port": 8443,
+        "password": "demo",
+        "dialer-proxy": "HK-Relay-02"
+    });
+    tw_open.chain_dialer = Some(ChainDialerTarget::Group {
+        group_id: "g-hk-open".to_string(),
+    });
+
+    // Landing node pointing to a ConditionalPool (dynamic all-node group): compiler must strip
+    // `n-tw-cond` from `g-cond-relay` members so no dynamic self-cycle forms.
+    let mut tw_cond = sample_node("n-tw-cond", "TW-Landing-Cond", 8443, false);
+    tw_cond.server = "tw-cond.overseas.test".to_string();
+    tw_cond.raw_config["server"] = serde_json::json!("tw-cond.overseas.test");
+    tw_cond.chain_dialer = Some(ChainDialerTarget::Group {
+        group_id: "g-cond-relay".to_string(),
+    });
+
+    let g_hk_lb = MultiGroup {
+        id: "g-hk-lb".to_string(),
+        name: "HK-LB-Relay".to_string(),
+        mode: MultiGroupMode::LoadBalanceConsistentHash,
+        member_node_ids: vec!["n-hk-1".into(), "n-hk-2".into()],
+        ..Default::default()
+    };
+    let g_hk_open = MultiGroup {
+        id: "g-hk-open".to_string(),
+        name: "HK-Open-Relay".to_string(),
+        mode: MultiGroupMode::LoadBalanceRoundRobin,
+        member_node_ids: vec!["n-hk-2".into()],
+        fallback_policy: FallbackPolicy::StrictCircuitBreak,
+        state: MultiGroupState::CircuitOpen,
+        ..Default::default()
+    };
+    let g_cond_relay = MultiGroup {
+        id: "g-cond-relay".to_string(),
+        name: "Cond-Relay-Pool".to_string(),
+        mode: MultiGroupMode::ConditionalPool,
+        member_node_ids: Vec::new(),
+        ..Default::default()
+    };
+    let g_tw_main = MultiGroup {
+        id: "g-tw-main".to_string(),
+        name: "TW-Main".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-tw-ok".into(), "n-tw-open".into(), "n-tw-cond".into()],
+        active_node_id: Some("n-tw-ok".to_string()),
+        ..Default::default()
+    };
+
+    let ports = sample_ports();
+    let empty = HashMap::new();
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &[hk1, hk2, tw_ok, tw_open, tw_cond],
+        groups: &[g_hk_lb, g_hk_open, g_cond_relay, g_tw_main],
+        relays: &relays,
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("overseas load-balance chain compile must succeed");
+
+    // Static validator must accept overseas load-balance relay group with cloudflare 204 probe
+    // and zero missing_relay_direct_rule / forbidden_overseas_domestic_probe / group_cycle errors.
+    assert!(
+        compiled.validation.ok,
+        "validation failed unexpectedly: {:?}",
+        compiled.validation.issues
+    );
+    assert!(compiled.stats.effective_tun_mtu <= 1400);
+
+    // Group keeps its canonical name while colliding proxy gets suffixed `(2)`.
+    assert_eq!(
+        compiled.node_id_to_proxy_name.get("n-hk-1").map(String::as_str),
+        Some("HK-LB-Relay (2)")
+    );
+
+    let proxies = compiled.value["proxies"].as_sequence().unwrap();
+    let p_tw_ok = proxies.iter().find(|p| p["name"] == "TW-Landing-OK").unwrap();
+    assert_eq!(p_tw_ok["dialer-proxy"].as_str(), Some("HK-LB-Relay"));
+
+    // CircuitOpen relay group target must strip stale dialer-proxy and record a warning.
+    let p_tw_open = proxies
+        .iter()
+        .find(|p| p["name"] == "TW-Landing-BrokenRelay")
+        .unwrap();
+    assert!(
+        p_tw_open.get("dialer-proxy").is_none(),
+        "stale raw_config dialer-proxy must be stripped when chain target is CircuitOpen"
+    );
+    assert!(
+        compiled
+            .validation
+            .warnings()
+            .iter()
+            .any(|w| w.code == "invalid_chain_dialer_target"
+                && w.message.contains("TW-Landing-BrokenRelay")),
+        "expected invalid_chain_dialer_target warning, got: {:?}",
+        compiled.validation.warnings()
+    );
+
+    // ConditionalPool relay group must strip dependent landing node `TW-Landing-Cond` to prevent
+    // dynamic self-cycles while keeping valid non-dependent relay nodes.
+    let pg = compiled.value["proxy-groups"].as_sequence().unwrap();
+    let cond_group = pg
+        .iter()
+        .find(|g| g["name"] == "Cond-Relay-Pool")
+        .expect("Cond-Relay-Pool compiled");
+    let cond_members: Vec<&str> = cond_group["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !cond_members.contains(&"TW-Landing-Cond"),
+        "dependent landing node must be stripped from ConditionalPool relay group: {cond_members:?}"
+    );
+    assert!(cond_members.contains(&"HK-Relay-02"));
+    let p_tw_cond = proxies.iter().find(|p| p["name"] == "TW-Landing-Cond").unwrap();
+    assert_eq!(p_tw_cond["dialer-proxy"].as_str(), Some("Cond-Relay-Pool"));
+}
+
+#[test]
+fn stage42_over_32_nodes_joint_worklist_pruning_and_chain_only_group_isolation() {
+    let mut nodes: Vec<ProxyNode> = Vec::with_capacity(40);
+    for i in 0..40 {
+        let id = format!("n-{i:02}");
+        let name = format!("Node-{i:02}");
+        let host = format!("node-{i:02}.chain-prune.test");
+        let mut n = sample_node(&id, &name, 8443, false);
+        n.server = host.clone();
+        n.raw_config["server"] = serde_json::json!(host);
+        nodes.push(n);
+    }
+    // 2-hop chain across groups & nodes: n-00 -> Group(g-hk-relay) -> n-20 -> Node(n-30),
+    // plus g-hk-relay.fallback_pool_id = g-hk-fb -> n-21.
+    nodes[0].chain_dialer = Some(ChainDialerTarget::Group {
+        group_id: "g-hk-relay".to_string(),
+    });
+    nodes[20].chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "n-30".to_string(),
+    });
+
+    // Deliberately list the chain-only relay group FIRST to verify it NEVER hijacks default MATCH
+    // or expands its own match_rules.
+    let g_hk_relay = MultiGroup {
+        id: "g-hk-relay".to_string(),
+        name: "HK-Chain-Relay".to_string(),
+        mode: MultiGroupMode::LoadBalanceConsistentHash,
+        match_rules: vec!["DOMAIN-SUFFIX,hijack-chain-only.test".to_string()],
+        member_node_ids: vec!["n-20".into()],
+        fallback_pool_id: Some("g-hk-fb".to_string()),
+        independent_routing: false,
+        ..Default::default()
+    };
+    let g_hk_fb = MultiGroup {
+        id: "g-hk-fb".to_string(),
+        name: "HK-Chain-Backup".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        match_rules: vec!["DOMAIN-SUFFIX,hijack-backup.test".to_string()],
+        member_node_ids: vec!["n-21".into()],
+        independent_routing: false,
+        ..Default::default()
+    };
+    let g_tw_main = MultiGroup {
+        id: "g-tw-main".to_string(),
+        name: "TW-Main".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-00".into()],
+        active_node_id: Some("n-00".to_string()),
+        independent_routing: false,
+        ..Default::default()
+    };
+    let g_idle = MultiGroup {
+        id: "g-idle".to_string(),
+        name: "Idle-Group".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-10".into(), "n-11".into()],
+        independent_routing: false,
+        ..Default::default()
+    };
+
+    let groups = vec![g_hk_relay, g_hk_fb, g_tw_main, g_idle];
+    let ports = sample_ports();
+    let empty = HashMap::new();
+
+    // 1. Active group set explicitly: joint fixed-point loop keeps exactly 4 reachable nodes
+    //    (n-00, n-20, n-21, n-30), puts all 4 domains into fake-ip-filter, and strips Idle-Group.
+    let mut cfg = AppConfig::default();
+    cfg.proxy_mode = ProxyMode::Rule;
+    cfg.core_runtime.compile_all_nodes = false;
+    cfg.active_group_id = Some("g-tw-main".to_string());
+
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("pruned chain compile must succeed");
+    assert!(
+        compiled.validation.ok,
+        "issues: {:?}",
+        compiled.validation.issues
+    );
+
+    let proxy_names: Vec<&str> = compiled.value["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(proxy_names.len(), 4, "got proxies: {proxy_names:?}");
+    for expected in ["Node-00", "Node-20", "Node-21", "Node-30"] {
+        assert!(proxy_names.contains(&expected));
+    }
+    assert!(!proxy_names.contains(&"Node-10"));
+
+    let fake_filters: Vec<&str> = compiled.value["dns"]["fake-ip-filter"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for host in [
+        "node-00.chain-prune.test",
+        "node-20.chain-prune.test",
+        "node-21.chain-prune.test",
+        "node-30.chain-prune.test",
+    ] {
+        assert!(
+            fake_filters.contains(&host),
+            "2-hop chain host `{host}` must be in fake-ip-filter"
+        );
+    }
+
+    let pg_names: Vec<&str> = compiled.value["proxy-groups"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(|g| g["name"].as_str())
+        .collect();
+    assert!(pg_names.contains(&"TW-Main"));
+    assert!(pg_names.contains(&"HK-Chain-Relay"));
+    assert!(pg_names.contains(&"HK-Chain-Backup"));
+    assert!(!pg_names.contains(&"Idle-Group"));
+
+    let rules: Vec<&str> = compiled.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!rules.iter().any(|r| r.contains("hijack-chain-only.test")));
+    assert!(!rules.iter().any(|r| r.contains("hijack-backup.test")));
+    assert_eq!(rules.last().copied(), Some("MATCH,TW-Main"));
+
+    // 2. When active_group_id is None/stale, chain-only HK-Chain-Relay (listed first!) must NOT
+    //    hijack default MATCH or emit its match_rules; TW-Main wins default exit cleanly.
+    let mut cfg_stale = cfg.clone();
+    cfg_stale.active_group_id = Some("g-deleted-old".to_string());
+    let compiled_stale = compile_mihomo_config(&CompileInput {
+        config: &cfg_stale,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("stale active_group_id compile must succeed");
+    assert!(compiled_stale.validation.ok);
+    let stale_rules: Vec<&str> = compiled_stale.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!stale_rules.iter().any(|r| r.contains("hijack-chain-only.test")));
+    assert_eq!(stale_rules.last().copied(), Some("MATCH,TW-Main"));
+
+    // 3. Chain-only empty ConditionalPool must NOT trigger `need_all_enabled` expansion to all 40 nodes.
+    let mut nodes_empty_cond = nodes.clone();
+    nodes_empty_cond[0].chain_dialer = Some(ChainDialerTarget::Group {
+        group_id: "g-empty-cond".to_string(),
+    });
+    let g_empty_cond = MultiGroup {
+        id: "g-empty-cond".to_string(),
+        name: "Empty-Cond-Relay".to_string(),
+        mode: MultiGroupMode::ConditionalPool,
+        member_node_ids: Vec::new(),
+        independent_routing: false,
+        ..Default::default()
+    };
+    let compiled_empty_cond = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes_empty_cond,
+        groups: &[g_empty_cond, groups[2].clone()],
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("empty ConditionalPool chain relay compile must succeed");
+    assert!(compiled_empty_cond.validation.ok);
+    assert_eq!(
+        compiled_empty_cond.stats.total_proxies, 1,
+        "empty ConditionalPool chain relay must not expand pruning to all 40 nodes"
+    );
+    assert!(
+        compiled_empty_cond
+            .validation
+            .warnings()
+            .iter()
+            .any(|w| w.code == "invalid_chain_dialer_target"),
+        "empty ConditionalPool chain relay must emit invalid_chain_dialer_target warning"
+    );
+}
+
+#[test]
+fn stage42_multicast_tcp_reject_rules_precede_udp_direct_and_survive_override() {
+    let mut cfg = AppConfig::default();
+    cfg.rules_override.inline_override_yaml = Some(
+        "rules:\n  - DOMAIN-SUFFIX,custom-after-safety.test,DIRECT\n  - MATCH,DIRECT\n".to_string(),
+    );
+    let nodes = vec![sample_node("n1", "Node-JP-01", 443, true)];
+    let ports = sample_ports();
+    let empty = HashMap::new();
+
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &[],
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("compile with multicast TCP mute rules");
+    assert!(
+        compiled.validation.ok,
+        "issues: {:?}",
+        compiled.validation.issues
+    );
+
+    let rules: Vec<&str> = compiled.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+
+    let idx_v4_tcp_reject = rules
+        .iter()
+        .position(|r| *r == "AND,((NETWORK,TCP),(IP-CIDR,224.0.0.0/4,no-resolve)),REJECT")
+        .expect("IPv4 multicast TCP REJECT rule must be present");
+    let idx_v6_tcp_reject = rules
+        .iter()
+        .position(|r| *r == "AND,((NETWORK,TCP),(IP-CIDR6,ff00::/8,no-resolve)),REJECT")
+        .expect("IPv6 multicast TCP REJECT rule must be present");
+    let idx_v4_direct = rules
+        .iter()
+        .position(|r| *r == "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve")
+        .expect("IPv4 multicast UDP DIRECT rule must stay intact");
+    let idx_custom = rules
+        .iter()
+        .position(|r| *r == "DOMAIN-SUFFIX,custom-after-safety.test,DIRECT")
+        .expect("user overridden rule must stay intact");
+
+    assert!(
+        idx_v4_tcp_reject < idx_v4_direct,
+        "IPv4 multicast TCP REJECT must precede IP-CIDR,224.0.0.0/4,DIRECT,no-resolve"
+    );
+    assert!(
+        idx_v6_tcp_reject < idx_v4_direct,
+        "IPv6 multicast TCP REJECT must precede IP-CIDR,224.0.0.0/4,DIRECT,no-resolve"
+    );
+    assert!(
+        idx_v4_direct < idx_custom,
+        "multicast safety rules must be pinned ahead of overridden user rules"
+    );
 }

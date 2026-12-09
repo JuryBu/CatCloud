@@ -12,15 +12,18 @@ use tauri::{Emitter, Manager};
 use crate::commands::{self, AppState};
 
 use super::policy::{
-    DualProbeHealth, WatchdogFailoverTrigger, WatchdogTickDecision,
+    DualProbeHealth, PreSwitchGateAction, WatchdogFailoverTrigger, WatchdogTickDecision,
     build_watchdog_backoff_entries, build_watchdog_candidate_traces,
     build_watchdog_cooldown_entries, choose_verified_candidate_from_probes,
     collect_enabled_group_member_ids_from_summaries, dual_health_to_runtime,
-    evaluate_storm_assisted_tick, evaluate_watchdog_active_health_tick, format_dual_probe_summary,
-    format_trigger_reason, format_watchdog_decision_log_line, has_verified_fast_clean_standby,
-    is_watchdog_high_throughput, prioritize_watchdog_failover_candidates_with_relays,
-    resolve_effective_watchdog_switch_close_policy, resolve_node_compiled_proxy,
-    should_suppress_watchdog_for_high_throughput,
+    evaluate_pre_switch_gate_for_trigger, evaluate_storm_assisted_tick,
+    evaluate_watchdog_active_health_tick, filter_l1_stall_failover_candidates,
+    format_dual_probe_summary, format_trigger_reason, format_watchdog_decision_log_line,
+    has_verified_fast_clean_standby, is_watchdog_high_throughput,
+    prioritize_watchdog_failover_candidates_with_relays,
+    resolve_effective_watchdog_switch_close_policy, resolve_l1_stall_override_trigger,
+    resolve_node_compiled_proxy, should_skip_tick_after_wake,
+    should_suppress_watchdog_for_high_throughput, trigger_allows_strict_circuit_break_reject,
 };
 use super::preaccel_guard::{
     PreAccelGuardState, PreAccelGuardTickOutcome, maybe_run_preaccel_guard_tick,
@@ -47,6 +50,42 @@ pub(super) fn should_clear_pending_storms_after_relay_guard(
         PreAccelGuardTickOutcome::MitigatedFaultyRelay
             | PreAccelGuardTickOutcome::FaultyRelayObserved
     ) || in_relay_failover_grace
+}
+
+/// Re-insert unconsumed L1 TLS-stall blackhole alerts back into `st.l1_stall_alerts` without
+/// immediately firing `watchdog_wake_notify.notify_one()`, avoiding busy-wait wake loops while
+/// guaranteeing alerts survive transient `probe_running` or relay-failover skips and are consumed
+/// on the next 25s tick (or next urgent wake). Newer alerts already queued for the same group are
+/// preserved via `entry(...).or_insert(...)`.
+pub(super) fn requeue_pending_l1_stalls(st: &AppState, remaining: HashMap<String, String>) {
+    if remaining.is_empty() || st.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut guard = st
+        .l1_stall_alerts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (gid, nid) in remaining {
+        let gid_trimmed = gid.trim();
+        let nid_trimmed = nid.trim();
+        if !gid_trimmed.is_empty() && !nid_trimmed.is_empty() {
+            guard
+                .entry(gid_trimmed.to_string())
+                .or_insert_with(|| nid_trimmed.to_string());
+        }
+    }
+}
+
+/// Decide whether Step 1 (active health probe + failover evaluation) must execute for `group`:
+/// - Normally skipped during the 180s `failed_group_backoff_until` window.
+/// - An explicit active-node L1 TLS-stall blackhole alert (`has_l1_stall_for_group`) ALWAYS
+///   bypasses `in_group_backoff` so a drained `pending_l1_stalls` alert is never silently
+///   swallowed and locked out for 15 minutes.
+pub(super) fn should_run_watchdog_active_step(
+    in_group_backoff: bool,
+    has_l1_stall_for_group: bool,
+) -> bool {
+    !in_group_backoff || has_l1_stall_for_group
 }
 
 pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
@@ -77,7 +116,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             let wake_notify = app_h
                 .try_state::<AppState>()
                 .map(|st| Arc::clone(&st.watchdog_wake_notify));
-            let woken_by_storm = if let Some(ref notify) = wake_notify {
+            let woken_by_signal = if let Some(ref notify) = wake_notify {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(WATCHDOG_INTERVAL_SECS)) => false,
                     _ = notify.notified() => true,
@@ -87,7 +126,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 false
             };
 
-            if woken_by_storm {
+            if woken_by_signal {
                 // Brief debounce so a short error burst finishes coalescing before probing.
                 tokio::time::sleep(Duration::from_millis(WATCHDOG_STORM_WAKE_DEBOUNCE_MS)).await;
             }
@@ -100,7 +139,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             }
 
             // Skip health checks while isolated speed probes are saturating local bandwidth
-            // (do NOT drain pending storm alerts here so real storms survive brief probes).
+            // (do NOT drain pending storm / L1-stall alerts here so real alerts survive brief probes).
             if st.probe_running.load(Ordering::SeqCst) {
                 continue;
             }
@@ -108,6 +147,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             let cfg = st.snapshot_config();
             if cfg.proxy_mode == ProxyMode::Direct {
                 let _ = st.drain_session_storm_alerts();
+                let _ = st.drain_l1_stall_alerts();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 preaccel_guard_state.reset();
@@ -116,6 +156,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
 
             if !st.adapter.has_live_controller().await {
                 let _ = st.drain_session_storm_alerts();
+                let _ = st.drain_l1_stall_alerts();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 preaccel_guard_state.reset();
@@ -124,6 +165,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             let rt = st.adapter.runtime_status().await;
             if !rt.running {
                 let _ = st.drain_session_storm_alerts();
+                let _ = st.drain_l1_stall_alerts();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 preaccel_guard_state.reset();
@@ -131,8 +173,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             }
 
             let mut pending_storms = st.drain_session_storm_alerts();
+            let mut pending_l1_stalls = st.drain_l1_stall_alerts();
             let high_throughput = is_watchdog_high_throughput(&st);
             let mut has_pending_storms = !pending_storms.is_empty();
+            let has_pending_l1_stalls = !pending_l1_stalls.is_empty();
+            let mut has_urgent_alerts = has_pending_storms || has_pending_l1_stalls;
 
             let secret = st.adapter.controller_secret().await;
             let ctrl_host = match rt.controller_host.trim() {
@@ -145,7 +190,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             // promptly during confirmed session storms) when `preaccel.enabled && auto_failover`,
             // failing over broken/high-latency/degraded relays before overseas node checks run.
             let mut relay_guard_outcome = PreAccelGuardTickOutcome::Noop;
-            if !(woken_by_storm && !has_pending_storms) {
+            if !(woken_by_signal && !has_urgent_alerts) {
                 relay_guard_outcome = maybe_run_preaccel_guard_tick(
                     &app_h,
                     &st,
@@ -171,28 +216,35 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     );
                     pending_storms.clear();
                     has_pending_storms = false;
+                    has_urgent_alerts = has_pending_storms || has_pending_l1_stalls;
                 }
                 if st.shutting_down.load(Ordering::SeqCst)
                     || st.probe_running.load(Ordering::SeqCst)
                 {
+                    requeue_pending_l1_stalls(&st, std::mem::take(&mut pending_l1_stalls));
                     continue;
                 }
             }
 
-            // Skip overseas probing on this tick if we were only woken by a storm that has now
-            // been attributed to a domestic relay, or if the domestic relay just switched/degraded
-            // (give the newly selected relay / DIRECT path one tick to settle before judging exits).
-            if (woken_by_storm && !has_pending_storms)
-                || relay_guard_outcome == PreAccelGuardTickOutcome::MitigatedFaultyRelay
-            {
+            // Skip overseas probing on this tick if we were only woken by a signal whose alerts
+            // have already cleared, or if the domestic relay just switched/degraded (give the
+            // newly selected relay / DIRECT path one tick to settle before judging exits).
+            if should_skip_tick_after_wake(
+                woken_by_signal,
+                has_pending_storms,
+                has_pending_l1_stalls,
+                relay_guard_outcome == PreAccelGuardTickOutcome::MitigatedFaultyRelay,
+            ) {
+                requeue_pending_l1_stalls(&st, std::mem::take(&mut pending_l1_stalls));
                 continue;
             }
 
             // Guard #1: suppress routine probing & reset failure counters whenever sustained
             // high-throughput traffic (>= 256 KiB/s within the 10s sliding window) is active and
-            // no session-storm alert is pending. Still allow a throttled read-only recovery probe
-            // for active nodes stuck in Failed/Degraded so post-outage red badges self-clear.
-            if should_suppress_watchdog_for_high_throughput(high_throughput, has_pending_storms) {
+            // no urgent alert (session storm or L1 stall blackhole) is pending. Still allow a
+            // throttled read-only recovery probe for active nodes stuck in Failed/Degraded so
+            // post-outage red badges self-clear.
+            if should_suppress_watchdog_for_high_throughput(high_throughput, has_urgent_alerts) {
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput(
@@ -213,17 +265,16 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 continue;
             }
 
-            // When high throughput is active and we only bypassed Guard #1 due to a confirmed
-            // session storm, restrict this round strictly to storm-affected groups and skip
-            // unrelated read-only / background sweeps.
-            let storm_only_round = woken_by_storm || (high_throughput && has_pending_storms);
+            // When woken by an urgent signal or bypassing Guard #1 during high throughput, restrict
+            // this round strictly to affected groups and skip unrelated read-only / background sweeps.
+            let urgent_only_round = woken_by_signal || (high_throughput && has_urgent_alerts);
 
             // Single-node mode: run one read-only dual 204 health check (no failover) so the
             // home page and floating capsule always receive fresh real-time latency.
             if cfg.route_mode == RouteTargetMode::Single {
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
-                if storm_only_round {
+                if urgent_only_round {
                     if high_throughput {
                         maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput(
                             &app_h,
@@ -283,6 +334,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 )
             });
             let Some((groups, nodes)) = snapshot_res else {
+                requeue_pending_l1_stalls(&st, std::mem::take(&mut pending_l1_stalls));
                 continue;
             };
             if groups.is_empty() || nodes.is_empty() {
@@ -348,8 +400,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             let mut should_emit_runtime = false;
 
             // Read-only latency refresh for single-member groups and non-failover active groups
-            // (skipped on targeted session-storm wakeups to keep storm probing zero-overhead).
-            if !storm_only_round {
+            // (skipped on targeted urgent wakeups to keep urgent probing zero-overhead).
+            if !urgent_only_round {
                 for group in &readonly_groups {
                 if st.shutting_down.load(Ordering::SeqCst)
                     || st.probe_running.load(Ordering::SeqCst)
@@ -385,12 +437,13 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             }
             }
 
-            let mut handled_any_storm_group = false;
+            let mut handled_any_urgent_group = false;
 
             for group in failover_groups {
                 if st.shutting_down.load(Ordering::SeqCst)
                     || st.probe_running.load(Ordering::SeqCst)
                 {
+                    requeue_pending_l1_stalls(&st, std::mem::take(&mut pending_l1_stalls));
                     break;
                 }
                 let g_proxy_name = if group.name.trim().is_empty() {
@@ -408,14 +461,17 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         None
                     }
                 });
-                if storm_alert.is_some() {
-                    handled_any_storm_group = true;
+                let l1_stall_active_id = pending_l1_stalls.remove(&group.id);
+                let has_l1_stall_for_group = l1_stall_active_id.is_some();
+                let has_urgent_for_group = storm_alert.is_some() || has_l1_stall_for_group;
+                if has_urgent_for_group {
+                    handled_any_urgent_group = true;
                 }
-                if storm_only_round && storm_alert.is_none() {
+                if urgent_only_round && !has_urgent_for_group {
                     continue;
                 }
-                if storm_alert.is_none() && is_watchdog_high_throughput(&st) {
-                    if pending_storms.is_empty() {
+                if !has_urgent_for_group && is_watchdog_high_throughput(&st) {
+                    if pending_storms.is_empty() && pending_l1_stalls.is_empty() {
                         consecutive_fail_counts.clear();
                         consecutive_degraded_counts.clear();
                         break;
@@ -447,7 +503,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
 
                 // Step 1: Active node dual 204 health check with retry-before-penalize (1500ms)
                 // and runtime-health-aware failover when confirmed outage / sustained degradation.
-                if !in_group_backoff {
+                // Explicit active-node L1 TLS-stall alerts penetrate `in_group_backoff` so a
+                // drained alert is never silently swallowed for the 15m throttle window.
+                if should_run_watchdog_active_step(in_group_backoff, has_l1_stall_for_group) {
                     let compiled_proxy =
                         st.resolve_compiled_proxy_name(&active_node.id, &active_node.name);
                     let health = probe_compiled_proxy_dual_health_with_retry(
@@ -465,17 +523,21 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     if st.shutting_down.load(Ordering::SeqCst)
                         || st.probe_running.load(Ordering::SeqCst)
                     {
+                        if let Some(ref nid) = l1_stall_active_id {
+                            pending_l1_stalls.insert(group.id.clone(), nid.clone());
+                        }
+                        requeue_pending_l1_stalls(&st, std::mem::take(&mut pending_l1_stalls));
                         break;
                     }
                     // Guard #1 (re-check): abort routine penalty & failover if high-throughput
-                    // transfer started during the probe (never suppress confirmed storm alerts or
-                    // skip remaining storm-affected groups still waiting in `pending_storms`).
-                    if storm_alert.is_none() && is_watchdog_high_throughput(&st) {
+                    // transfer started during the probe (never suppress confirmed storm / L1-stall
+                    // alerts or skip remaining urgent groups still waiting in pending queues).
+                    if !has_urgent_for_group && is_watchdog_high_throughput(&st) {
                         tracing::debug!(
                             group = %group.name,
                             "group strategy watchdog aborted penalty/failover: high-throughput transfer active"
                         );
-                        if pending_storms.is_empty() {
+                        if pending_storms.is_empty() && pending_l1_stalls.is_empty() {
                             consecutive_fail_counts.clear();
                             consecutive_degraded_counts.clear();
                             break;
@@ -537,7 +599,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         consecutive_degraded_counts.insert(group.id.clone(), cur_degraded);
                     }
 
-                    let failover_trigger = match tick_decision {
+                    let base_trigger = match tick_decision {
                         WatchdogTickDecision::HoldHealthy => None,
                         WatchdogTickDecision::HoldTransient { count, threshold } => {
                             tracing::debug!(
@@ -629,6 +691,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         }
                         WatchdogTickDecision::Trigger(trigger) => Some(trigger),
                     };
+                    let failover_trigger = resolve_l1_stall_override_trigger(
+                        base_trigger,
+                        l1_stall_active_id.as_deref(),
+                        &active_node.id,
+                    );
 
                     if let Some(trigger) = failover_trigger {
                         let trigger_reason_text = format_trigger_reason(trigger);
@@ -690,7 +757,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 Vec::new()
                             };
                             let preaccel_active = cfg.preaccel.enabled && !enabled_relays.is_empty();
-                            let full_ranked_bucketed =
+                            let mut full_ranked_bucketed =
                                 commands::pick_group_candidates_with_buckets_and_runtime(
                                     &latest_group,
                                     &latest_nodes,
@@ -701,6 +768,16 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     rank_now,
                                     latest_nodes.len().max(WATCHDOG_MAX_FAILOVER_CANDIDATES),
                                 );
+                            if matches!(trigger, WatchdogFailoverTrigger::L1StallBlackhole) {
+                                full_ranked_bucketed = filter_l1_stall_failover_candidates(
+                                    full_ranked_bucketed,
+                                    &latest_active,
+                                    &latest_nodes,
+                                    &switch_out_cooldowns,
+                                    &health_pool_snap,
+                                    rank_now,
+                                );
+                            }
                             let candidate_ids = prioritize_watchdog_failover_candidates_with_relays(
                                 full_ranked_bucketed,
                                 &latest_active,
@@ -735,6 +812,17 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             if candidates.is_empty() {
                                 let gid = latest_group.id.clone();
                                 let gname = latest_group.name.clone();
+                                if matches!(trigger, WatchdogFailoverTrigger::L1StallBlackhole) {
+                                    st.log_app_event(
+                                        "warning",
+                                        "自动切优",
+                                        &format!(
+                                            "分组「{gname}」现役节点「{}」连续保号慢握手超时，但当前未找到双绿且实时验净的热备，保持现役不盲切",
+                                            active_node.name
+                                        ),
+                                    );
+                                    continue;
+                                }
                                 let any_restricted = latest_nodes.iter().any(|n| {
                                     n.enabled
                                         && n.id != active_node.id
@@ -755,6 +843,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     st.record_group_auto_switch(&gid);
                                     if latest_group.fallback_policy
                                         == catcloud_core::models::FallbackPolicy::StrictCircuitBreak
+                                        && trigger_allows_strict_circuit_break_reject(trigger, true)
                                     {
                                         consecutive_fail_counts.remove(&gid);
                                         consecutive_degraded_counts.remove(&gid);
@@ -847,15 +936,28 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
 
                             // Guard #3: sequentially dual-probe top candidates outside sync locks
                             // with retry-before-penalize (`timeout=3500ms`), and run bounded
-                            // pre-switch cleanliness verification (`<= 6s` total budget, max 2 live
-                            // probes) so dirty/hijacked backups are skipped BEFORE switching.
+                            // pre-switch cleanliness verification so dirty/hijacked backups are
+                            // skipped BEFORE switching. For `L1StallBlackhole`, strictly require
+                            // dual-204 `FullHealthy` AND live `PreSwitchVerifyOutcome::Clean`
+                            // (never fail-open on `Inconclusive`).
+                            let is_l1_stall_trigger =
+                                matches!(trigger, WatchdogFailoverTrigger::L1StallBlackhole);
                             let bypass_ht_guard = storm_alert.is_some()
-                                || matches!(trigger, WatchdogFailoverTrigger::TotalOutage { .. });
+                                || matches!(
+                                    trigger,
+                                    WatchdogFailoverTrigger::TotalOutage { .. }
+                                        | WatchdogFailoverTrigger::L1StallBlackhole
+                                );
                             let probed_total = candidates.len();
                             let mut probed_results: Vec<((String, String), DualProbeHealth)> =
                                 Vec::with_capacity(probed_total);
                             let mut any_backup_dual_probe_passed = false;
-                            let pre_verify_total_budget = Duration::from_secs(8);
+                            let pre_verify_total_budget = if is_l1_stall_trigger {
+                                Duration::from_secs(18)
+                            } else {
+                                Duration::from_secs(8)
+                            };
+                            let max_live_verify_probes: usize = if is_l1_stall_trigger { 3 } else { 2 };
                             let mut pre_verify_elapsed = Duration::ZERO;
                             let mut pre_verify_live_probes: usize = 0;
                             let mut rejected_dirty_backup_ids: HashSet<String> = HashSet::new();
@@ -900,62 +1002,103 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 };
 
                                 if passes_trigger_health {
-                                    if let Some(cand_node) =
+                                    let Some(cand_node) =
                                         latest_nodes.iter().find(|n| n.id == cand_id)
-                                    {
-                                        // Beyond the live-probe cap (2 backups), pass Duration::ZERO
-                                        // so the 0 ms fresh-snapshot dirty check still blocks known-dirty
-                                        // backups without spawning another isolated probe core.
-                                        let remaining_budget = if pre_verify_live_probes < 2 {
-                                            pre_verify_total_budget.saturating_sub(pre_verify_elapsed)
-                                        } else {
-                                            Duration::ZERO
-                                        };
-                                        let verify_started = Instant::now();
-                                        let verify_outcome =
-                                            crate::account_guard::verify_candidate_clean_before_switch(
-                                                &app_h,
-                                                &st,
-                                                &latest_group,
-                                                cand_node,
-                                                latest_snaps.get(&cand_id),
-                                                remaining_budget,
-                                            )
-                                            .await;
-                                        let took = verify_started.elapsed();
-                                        if remaining_budget > Duration::ZERO
-                                            && took >= Duration::from_millis(50)
-                                        {
-                                            pre_verify_elapsed =
-                                                pre_verify_elapsed.saturating_add(took);
-                                            pre_verify_live_probes += 1;
+                                    else {
+                                        if is_l1_stall_trigger {
+                                            continue;
                                         }
-                                        match verify_outcome {
-                                            crate::account_guard::PreSwitchVerifyOutcome::RiskDetected {
-                                                reasons,
-                                            } => {
-                                                rejected_dirty_backup_ids.insert(cand_id.clone());
-                                                st.log_app_event(
-                                                    "warning",
-                                                    "保号守卫",
-                                                    &format!(
-                                                        "自动切优切入前验净拦截脏备用「{cand_name}」（{}），继续检测下一候选",
-                                                        reasons.join("；")
-                                                    ),
-                                                );
-                                                continue;
-                                            }
-                                            crate::account_guard::PreSwitchVerifyOutcome::Inconclusive {
+                                        probed_results.push(((cand_id, cand_name), cand_health));
+                                        continue;
+                                    };
+                                    // Beyond the live-probe cap, pass Duration::ZERO so known-dirty
+                                    // checks still block bad backups without spawning another core
+                                    // (and under `L1StallBlackhole`, strict rejection stops blind switches).
+                                    let remaining_budget = if pre_verify_live_probes < max_live_verify_probes {
+                                        pre_verify_total_budget.saturating_sub(pre_verify_elapsed)
+                                    } else {
+                                        Duration::ZERO
+                                    };
+                                    let verify_started = Instant::now();
+                                    let verify_outcome = if is_l1_stall_trigger {
+                                        crate::account_guard::verify_candidate_clean_before_switch_strict_live(
+                                            &app_h,
+                                            &st,
+                                            &latest_group,
+                                            cand_node,
+                                            latest_snaps.get(&cand_id),
+                                            remaining_budget,
+                                        )
+                                        .await
+                                    } else {
+                                        crate::account_guard::verify_candidate_clean_before_switch(
+                                            &app_h,
+                                            &st,
+                                            &latest_group,
+                                            cand_node,
+                                            latest_snaps.get(&cand_id),
+                                            remaining_budget,
+                                        )
+                                        .await
+                                    };
+                                    let took = verify_started.elapsed();
+                                    if remaining_budget > Duration::ZERO
+                                        && took >= Duration::from_millis(50)
+                                    {
+                                        pre_verify_elapsed =
+                                            pre_verify_elapsed.saturating_add(took);
+                                        pre_verify_live_probes += 1;
+                                    }
+                                    match evaluate_pre_switch_gate_for_trigger(
+                                        trigger,
+                                        &verify_outcome,
+                                    ) {
+                                        PreSwitchGateAction::RejectRisk => {
+                                            let reasons_str = match verify_outcome {
+                                                crate::account_guard::PreSwitchVerifyOutcome::RiskDetected {
+                                                    reasons,
+                                                } => reasons.join("；"),
+                                                _ => String::new(),
+                                            };
+                                            rejected_dirty_backup_ids.insert(cand_id.clone());
+                                            st.log_app_event(
+                                                "warning",
+                                                "保号守卫",
+                                                &format!(
+                                                    "自动切优切入前验净拦截脏备用「{cand_name}」（{reasons_str}），继续检测下一候选"
+                                                ),
+                                            );
+                                            continue;
+                                        }
+                                        PreSwitchGateAction::RejectInconclusiveStrict => {
+                                            let reason_str = match verify_outcome {
+                                                crate::account_guard::PreSwitchVerifyOutcome::Inconclusive {
+                                                    reason,
+                                                } => reason,
+                                                _ => "实时验净未确认".to_string(),
+                                            };
+                                            st.log_app_event(
+                                                "info",
+                                                "自动切优",
+                                                &format!(
+                                                    "L1 黑洞切离拒绝未实时验净通过的候选「{cand_name}」（{reason_str}），绝不盲切，继续检测下一候选"
+                                                ),
+                                            );
+                                            continue;
+                                        }
+                                        PreSwitchGateAction::AllowInconclusiveEmergency => {
+                                            if let crate::account_guard::PreSwitchVerifyOutcome::Inconclusive {
                                                 reason,
-                                            } => {
+                                            } = verify_outcome
+                                            {
                                                 tracing::info!(
                                                     "pre-switch verify inconclusive for clean-history backup '{}': {}",
                                                     cand_name,
                                                     reason
                                                 );
                                             }
-                                            crate::account_guard::PreSwitchVerifyOutcome::Clean => {}
                                         }
+                                        PreSwitchGateAction::Accept => {}
                                     }
                                 }
 
@@ -999,8 +1142,13 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     || st.probe_running.load(Ordering::SeqCst)
                                     || blocked_by_ht;
                                 if aborted_by_env {
+                                    if st.probe_running.load(Ordering::SeqCst) {
+                                        if let Some(ref nid) = l1_stall_active_id {
+                                            pending_l1_stalls.insert(group.id.clone(), nid.clone());
+                                        }
+                                    }
                                     if blocked_by_ht {
-                                        if pending_storms.is_empty() {
+                                        if pending_storms.is_empty() && pending_l1_stalls.is_empty() {
                                             consecutive_fail_counts.clear();
                                             consecutive_degraded_counts.clear();
                                         } else {
@@ -1076,7 +1224,15 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 last_auto_switch_at.insert(gid.clone(), now_inst);
                                                 st.record_group_auto_switch(&gid);
                                                 // Anti-ping-pong protection shared with account_guard:
-                                                // shield the switched-out old node inside cooldown_sec.
+                                                // shield the switched-out old node inside cooldown_sec,
+                                                // and record the independent 15m L1 stall cooldown ONLY
+                                                // once the L1-blackholed node has actually been replaced.
+                                                if matches!(
+                                                    trigger,
+                                                    WatchdogFailoverTrigger::L1StallBlackhole
+                                                ) {
+                                                    st.record_node_l1_stall_cooldown(&active_node.id);
+                                                }
                                                 st.record_recently_switched_out(
                                                     &gid,
                                                     &active_node.id,
@@ -1119,6 +1275,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                             "原节点在 15 分钟内第 {strikes_in_window} 次触发断流风暴（{win_desc}），已自动切换至{health_tag}节点（{verified_delay_ms} ms，{conn_action_note}）"
                                                         )
                                                     }
+                                                    WatchdogFailoverTrigger::L1StallBlackhole => format!(
+                                                        "原节点连续多轮保号慢握手超时（L1黑洞），已平滑切换至双绿验净热备节点（{verified_delay_ms} ms，{conn_action_note}）"
+                                                    ),
                                                 };
 
                                                 let updated_pool = st.snapshot_node_health_pool();
@@ -1215,6 +1374,24 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         }
                                     }
                                 }
+                            } else if matches!(trigger, WatchdogFailoverTrigger::L1StallBlackhole) {
+                                if st.probe_running.load(Ordering::SeqCst) {
+                                    if let Some(ref nid) = l1_stall_active_id {
+                                        pending_l1_stalls.insert(group.id.clone(), nid.clone());
+                                    }
+                                } else {
+                                    // Never fail-open, never trigger `StrictCircuitBreak -> REJECT`,
+                                    // and never mark `l1_stall_cooldown` on the active node when no
+                                    // dual-204 + live-Clean standby was found.
+                                    st.log_app_event(
+                                        "warning",
+                                        "自动切优",
+                                        &format!(
+                                            "分组「{gname}」现役节点「{}」连续保号慢握手超时，但巡检顺位前 {probed_total} 个候选均未找到双绿且实时验净的热备，保持现役不盲切",
+                                            active_node.name
+                                        ),
+                                    );
+                                }
                             } else if !probed_results.is_empty() || !rejected_dirty_backup_ids.is_empty() {
                                 if matches!(
                                     trigger,
@@ -1246,7 +1423,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     st.set_group_backoff_until(&gid, Some(backoff_until));
                                     if latest_group.fallback_policy
                                         == catcloud_core::models::FallbackPolicy::StrictCircuitBreak
-                                        && matches!(trigger, WatchdogFailoverTrigger::TotalOutage { .. })
+                                        && trigger_allows_strict_circuit_break_reject(trigger, false)
                                     {
                                         let expected_active =
                                             latest_group.active_node_id.as_deref();
@@ -1322,7 +1499,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     }
                 }
 
-                if storm_only_round {
+                if urgent_only_round {
                     continue;
                 }
 
@@ -1331,10 +1508,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 if st.shutting_down.load(Ordering::SeqCst)
                     || st.probe_running.load(Ordering::SeqCst)
                 {
+                    requeue_pending_l1_stalls(&st, std::mem::take(&mut pending_l1_stalls));
                     break;
                 }
                 if is_watchdog_high_throughput(&st) {
-                    if pending_storms.is_empty() {
+                    if pending_storms.is_empty() && pending_l1_stalls.is_empty() {
                         break;
                     }
                     continue;
@@ -1387,10 +1565,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 if st.shutting_down.load(Ordering::SeqCst)
                     || st.probe_running.load(Ordering::SeqCst)
                 {
+                    requeue_pending_l1_stalls(&st, std::mem::take(&mut pending_l1_stalls));
                     break;
                 }
                 if is_watchdog_high_throughput(&st) {
-                    if pending_storms.is_empty() {
+                    if pending_storms.is_empty() && pending_l1_stalls.is_empty() {
                         break;
                     }
                     continue;
@@ -1434,8 +1613,12 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 }
             }
 
+            if st.probe_running.load(Ordering::SeqCst) && !pending_l1_stalls.is_empty() {
+                requeue_pending_l1_stalls(&st, std::mem::take(&mut pending_l1_stalls));
+            }
+
             if high_throughput
-                && !handled_any_storm_group
+                && !handled_any_urgent_group
                 && !st.shutting_down.load(Ordering::SeqCst)
                 && !st.probe_running.load(Ordering::SeqCst)
             {
@@ -1671,5 +1854,81 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn pending_l1_stalls_requeue_survives_probe_running_and_bypasses_group_backoff() {
+        use catcloud_core::models::AppConfig;
+        use catcloud_core::process_guard::JobGuard;
+        use catcloud_core::AppPaths;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "catcloud_watchdog_l1_requeue_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = AppPaths::from_data_dir(tmp.clone(), true).expect("create temp AppPaths");
+        let storage = Storage::open(&paths.db_path).expect("open temp sqlite storage");
+        let job_guard = Arc::new(JobGuard::new().expect("create JobGuard"));
+        let state = AppState::new(paths, AppConfig::default(), storage, job_guard);
+
+        // 1. `should_run_watchdog_active_step` penetrates 180s `in_group_backoff` when L1 stall
+        //    alert is present, while still honoring backoff during routine ticks.
+        assert!(!should_run_watchdog_active_step(true, false));
+        assert!(should_run_watchdog_active_step(true, true));
+        assert!(should_run_watchdog_active_step(false, false));
+        assert!(should_run_watchdog_active_step(false, true));
+
+        // 2. Draining alerts then hitting `probe_running` / `mitigated_faulty_relay` must requeue
+        //    all unconsumed alerts without firing an immediate wake notification (no busy loop).
+        state.push_l1_stall_alert("g-main", "node-blackhole-1");
+        state.push_l1_stall_alert("g-aux", "node-blackhole-2");
+        // Consume the notification generated by `push_l1_stall_alert`.
+        state.watchdog_wake_notify.notified().await;
+
+        let mut drained = state.drain_l1_stall_alerts();
+        assert_eq!(drained.len(), 2);
+        assert!(state.drain_l1_stall_alerts().is_empty());
+
+        // Simulate a newer alert arriving for `g-aux` while this tick was in flight.
+        state.push_l1_stall_alert("g-aux", "node-blackhole-2-newer");
+        state.watchdog_wake_notify.notified().await;
+
+        // Requeue remaining unconsumed alerts on transient `probe_running` interruption.
+        state.probe_running.store(true, Ordering::SeqCst);
+        requeue_pending_l1_stalls(&state, std::mem::take(&mut drained));
+
+        // Verify requeue did NOT trigger a new `watchdog_wake_notify` permit (preventing spin).
+        let woken_immediately = tokio::time::timeout(
+            Duration::from_millis(30),
+            state.watchdog_wake_notify.notified(),
+        )
+        .await
+        .is_ok();
+        assert!(
+            !woken_immediately,
+            "requeue_pending_l1_stalls must NOT immediately re-notify watchdog_wake_notify"
+        );
+
+        let after_requeue = state.drain_l1_stall_alerts();
+        assert_eq!(
+            after_requeue.get("g-main").map(String::as_str),
+            Some("node-blackhole-1"),
+            "unconsumed g-main L1 stall alert must survive probe_running interruption"
+        );
+        assert_eq!(
+            after_requeue.get("g-aux").map(String::as_str),
+            Some("node-blackhole-2-newer"),
+            "requeue must preserve newer alert already queued for the same group"
+        );
+
+        // 3. When shutting down, requeue is a no-op so shutdown exits cleanly.
+        state.shutting_down.store(true, Ordering::SeqCst);
+        let mut late = HashMap::new();
+        late.insert("g-main".to_string(), "node-blackhole-1".to_string());
+        requeue_pending_l1_stalls(&state, late);
+        assert!(state.drain_l1_stall_alerts().is_empty());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -9,11 +9,13 @@ import {
   formatExactTestedAt,
   formatJitterLabel,
   formatProbeFailureCategory,
+  formatProbeFailureCompact,
   formatRelativeTestedAt,
   isProbeSnapshotStale,
   resolveDisplayedL1OldestTestedAtMs,
   resolveL1AccountGuardTestedAtMs,
   resolveLatencyTestedAtMs,
+  summarizeProbeFailureCompact,
   summarizeProbeFailureReason,
 } from "./probeMetricsDisplay.ts";
 
@@ -170,6 +172,44 @@ test("summarizeProbeFailureReason prefers specific error categories across candi
     "DNS resolution failed"
   );
   assert.equal(summarizeProbeFailureReason(null, null, null, "zh-CN"), "节点暂不可达");
+
+  // Stage 42 additions: TLS handshake timeout, CN-blocked direct hint, and compact table labels
+  assert.equal(
+    classifyProbeFailureReason(
+      makeSnap({ ok: false, per_probe_detail: { builtin_latency: "TLS handshake timeout after 5000ms" } })
+    ),
+    "tls_timeout"
+  );
+  assert.equal(
+    summarizeProbeFailureReason(null, "tls handshake timed out", null, "zh-CN"),
+    "TLS 握手超时"
+  );
+  assert.equal(
+    summarizeProbeFailureCompact(null, "tls handshake timed out", null, "en"),
+    "TLS timeout"
+  );
+  assert.equal(
+    classifyProbeFailureReason(
+      makeSnap({ ok: false, per_probe_detail: { builtin_latency: "cn_blocked: direct_blocked from mainland" } })
+    ),
+    "cn_blocked"
+  );
+  assert.equal(
+    summarizeProbeFailureReason(null, "cn_blocked: direct_blocked", null, "zh-CN"),
+    "疑似禁大陆直连 / 建议配前置"
+  );
+  assert.equal(
+    summarizeProbeFailureCompact(null, "cn_blocked: direct_blocked", null, "zh-CN"),
+    "禁大陆/配前置"
+  );
+  assert.equal(
+    formatProbeFailureCompact("conn_reset", "zh-CN"),
+    "连接重置"
+  );
+  assert.equal(
+    summarizeProbeFailureReason(null, "connection reset by peer", null, "zh-CN"),
+    "连接重置"
+  );
 });
 
 test("resolveL1AccountGuardTestedAtMs uses min required L1 timestamp and ignores fresher L0 tested_at", () => {

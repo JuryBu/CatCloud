@@ -1,9 +1,10 @@
 use super::helpers::upsert_node_with_conn;
 use super::*;
 use crate::models::{
-    DEFAULT_COST_EFFECTIVE_FORMULA, DynamicFilterSpec, FallbackPolicy, MmRelayBundleV1,
-    MultiGroupMode, MultiGroupState, NodeFilter, ProbeKind, ProbeResultRecord, ProxyNode,
-    SubscriptionKind, SubscriptionRecord, SwitchMode, TriggerRule,
+    ChainDialerTarget, DEFAULT_COST_EFFECTIVE_FORMULA, DynamicFilterSpec, FallbackPolicy,
+    LOCAL_CHAIN_CLONES_SUB_ID, LOCAL_CHAIN_CLONES_SUB_NAME, LOCAL_CHAIN_CLONES_SUB_URL,
+    MmRelayBundleV1, MultiGroupMode, MultiGroupState, NodeFilter, ProbeKind, ProbeResultRecord,
+    ProxyNode, SubscriptionKind, SubscriptionRecord, SwitchMode, TriggerRule,
 };
 use rusqlite::params;
 use uuid::Uuid;
@@ -56,6 +57,7 @@ fn sample_node(
         preaccel_eligible: !is_443_native,
         preaccel_override: None,
         affinity_relay_ids: Vec::new(),
+        chain_dialer: None,
         tags: tags.iter().map(|s| (*s).to_string()).collect(),
         enabled: true,
     }
@@ -1068,6 +1070,7 @@ fn sample_vless_node(
         preaccel_eligible: true,
         preaccel_override: None,
         affinity_relay_ids: Vec::new(),
+        chain_dialer: None,
         tags: vec!["ai".to_string()],
         enabled: true,
     }
@@ -3707,4 +3710,849 @@ fn update_preaccel_probe_rtt_only_preserves_failed_sentinel_and_one_way_zero_mar
     assert!(crate::preaccel::generator::is_relay_throughput_degraded(&one_way));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v10_to_v11_migration_adds_chain_dialer_target_losslessly_and_backup_clears_dangling() {
+    let dir = std::env::temp_dir().join(format!("catcloud-v11-mig-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let db_path = dir.join("catcloud.sqlite");
+
+    // 1. Create an authentic v10 database (no `chain_dialer_target` column on `nodes`).
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw v10 sqlite");
+        conn.execute_batch(
+            "
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE subscriptions (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                url_or_cmd TEXT NOT NULL,
+                refresh_interval_sec INTEGER NOT NULL DEFAULT 3600,
+                traffic_used INTEGER NOT NULL DEFAULT 0,
+                traffic_total INTEGER NOT NULL DEFAULT 0,
+                expires_at TEXT,
+                etag TEXT,
+                last_ok_at TEXT,
+                last_error TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                traffic_updated_at TEXT,
+                traffic_error TEXT,
+                nodes_locked INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+            );
+            CREATE TABLE nodes (
+                id TEXT PRIMARY KEY NOT NULL,
+                sub_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                server TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                raw_json TEXT NOT NULL,
+                region_code TEXT NOT NULL DEFAULT 'UNK',
+                multiplier REAL NOT NULL DEFAULT 1.0,
+                is_443_native INTEGER NOT NULL DEFAULT 0,
+                entry_is_cn INTEGER,
+                preaccel_eligible INTEGER NOT NULL DEFAULT 1,
+                preaccel_override INTEGER,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                FOREIGN KEY (sub_id) REFERENCES subscriptions(id) ON DELETE CASCADE
+            );
+            CREATE TABLE probe_definitions (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                target_url TEXT NOT NULL,
+                method TEXT NOT NULL DEFAULT 'GET',
+                expected_status INTEGER,
+                body_regex TEXT,
+                payload_bytes INTEGER,
+                timeout_ms INTEGER NOT NULL DEFAULT 8000,
+                builtin INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE probe_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                node_id TEXT NOT NULL,
+                probe_id TEXT NOT NULL,
+                tested_at TEXT NOT NULL,
+                ok INTEGER NOT NULL DEFAULT 0,
+                latency_ms REAL,
+                jitter_ms REAL,
+                loss_pct REAL,
+                up_mbps REAL,
+                down_mbps REAL,
+                cf_loc TEXT,
+                yt_gl TEXT,
+                google_clean INTEGER,
+                keepalive_60s_ok INTEGER,
+                unlocked_map_json TEXT NOT NULL DEFAULT '{}',
+                detail TEXT,
+                ip_clean INTEGER,
+                ip_risk_level TEXT,
+                ip_asn TEXT,
+                ip_risk_flags TEXT,
+                FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE,
+                FOREIGN KEY (probe_id) REFERENCES probe_definitions(id) ON DELETE CASCADE
+            );
+            CREATE TABLE multi_groups (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                match_rules_json TEXT NOT NULL DEFAULT '[]',
+                member_node_ids_json TEXT NOT NULL DEFAULT '[]',
+                dynamic_filter_json TEXT,
+                primary_probe_id TEXT,
+                hard_gates_json TEXT NOT NULL DEFAULT '[]',
+                trigger_rules_json TEXT NOT NULL DEFAULT '[]',
+                formula_expr TEXT NOT NULL,
+                fallback_policy TEXT NOT NULL,
+                fallback_pool_id TEXT,
+                escalated_since TEXT,
+                recover_probe_interval_sec INTEGER NOT NULL DEFAULT 120,
+                switch_mode TEXT NOT NULL,
+                cooldown_sec INTEGER NOT NULL DEFAULT 60,
+                hysteresis_pct REAL NOT NULL DEFAULT 20.0,
+                active_node_id TEXT,
+                state TEXT NOT NULL DEFAULT 'idle',
+                independent_routing INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE preaccel_relays (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                provider TEXT NOT NULL DEFAULT '',
+                region TEXT NOT NULL DEFAULT '',
+                server TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 443,
+                protocol TEXT NOT NULL,
+                password TEXT NOT NULL DEFAULT '',
+                sni TEXT,
+                skip_cert_verify INTEGER NOT NULL DEFAULT 1,
+                priority INTEGER NOT NULL DEFAULT 100,
+                expires_at TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_probe_ms REAL,
+                last_mbps REAL,
+                last_up_mbps REAL,
+                last_down_mbps REAL,
+                supports_ipv6 INTEGER NOT NULL DEFAULT 0,
+                last_speed_ref_node TEXT,
+                last_direct_up_mbps REAL,
+                last_direct_down_mbps REAL
+            );
+            CREATE TABLE host_relay_affinity (
+                host_key TEXT PRIMARY KEY NOT NULL,
+                relay_ids_json TEXT NOT NULL DEFAULT '[]',
+                tested_relay_hosts_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+            );
+            CREATE TABLE node_instability_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                node_id TEXT NOT NULL,
+                event_kind TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
+            );
+            INSERT INTO subscriptions (id, name, kind, url_or_cmd)
+            VALUES ('sub-v10', 'Legacy v10', 'url', 'https://v10.example.invalid/sub');
+            INSERT INTO nodes (id, sub_id, name, protocol, server, port, raw_json, region_code, multiplier, is_443_native)
+            VALUES
+                ('n-hk', 'sub-v10', 'HK-Relay', 'vless', 'hk.example.invalid', 443, '{\"name\":\"HK-Relay\",\"type\":\"vless\"}', 'HK', 1.0, 1),
+                ('n-tw', 'sub-v10', 'TW-Home', 'vless', 'tw.example.invalid', 443, '{\"name\":\"TW-Home\",\"type\":\"vless\"}', 'TW', 2.0, 1);
+            PRAGMA user_version = 10;
+            ",
+        )
+        .expect("seed v10 db");
+    }
+
+    // 2. Open with Storage::open -> migrates v10 -> v11 losslessly.
+    {
+        let mut storage = Storage::open(&db_path).expect("migrate v10->v11");
+        assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 11);
+
+        let hk = storage.get_node("n-hk").unwrap().expect("n-hk preserved");
+        let tw = storage.get_node("n-tw").unwrap().expect("n-tw preserved");
+        assert_eq!(hk.name, "HK-Relay");
+        assert_eq!(hk.chain_dialer, None);
+        assert_eq!(tw.multiplier, 2.0);
+        assert_eq!(tw.chain_dialer, None);
+
+        // Bind TW -> HK and verify backup restore cleans dangling group/self references.
+        let relay_grp = MultiGroup {
+            id: "g-hk-relay".into(),
+            name: "HK Relays".into(),
+            member_node_ids: vec!["n-hk".into()],
+            ..Default::default()
+        };
+        storage.upsert_multi_group(&relay_grp).unwrap();
+        storage
+            .set_nodes_chain_dialer_batch(&[(
+                "n-tw".into(),
+                Some(ChainDialerTarget::Group {
+                    group_id: "g-hk-relay".into(),
+                }),
+            )])
+            .unwrap();
+        assert_eq!(
+            storage.get_node("n-tw").unwrap().unwrap().chain_dialer,
+            Some(ChainDialerTarget::Group {
+                group_id: "g-hk-relay".into(),
+            })
+        );
+
+        // Replacing all multi_groups with an empty list deletes `g-hk-relay` and must clear `n-tw.chain_dialer`.
+        storage
+            .apply_backup_entities_atomic_with_affinities(&[], &[], &[], None, true)
+            .expect("atomic backup replace_all");
+        assert_eq!(
+            storage.get_node("n-tw").unwrap().unwrap().chain_dialer,
+            None
+        );
+
+        // Persist a valid node binding so reopen verifies idempotency and durability.
+        storage
+            .set_nodes_chain_dialer_batch(&[(
+                "n-tw".into(),
+                Some(ChainDialerTarget::Node {
+                    node_id: "n-hk".into(),
+                }),
+            )])
+            .unwrap();
+    }
+
+    // 3. Reopen is idempotent and retains chain_dialer_target.
+    {
+        let storage = Storage::open(&db_path).expect("reopen v11 db");
+        assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            storage.get_node("n-tw").unwrap().unwrap().chain_dialer,
+            Some(ChainDialerTarget::Node {
+                node_id: "n-hk".into(),
+            })
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chain_dialer_batch_updates_rollback_summaries_and_rename_node() {
+    let storage = Storage::open_in_memory().unwrap();
+    storage.upsert_subscription(&sample_sub("sub-c", "ChainSub")).unwrap();
+    let n_hk = sample_node("n-hk", "sub-c", "HK", 1.0, "vless", true, &[]);
+    let n_tw1 = sample_node("n-tw1", "sub-c", "TW", 1.0, "vless", true, &[]);
+    let n_tw2 = sample_node("n-tw2", "sub-c", "TW", 1.0, "vless", true, &[]);
+    storage.upsert_node(&n_hk).unwrap();
+    storage.upsert_node(&n_tw1).unwrap();
+    storage.upsert_node(&n_tw2).unwrap();
+
+    let g_hk = MultiGroup {
+        id: "g-hk".into(),
+        name: "HK Relay Pool".into(),
+        member_node_ids: vec!["n-hk".into()],
+        ..Default::default()
+    };
+    storage.upsert_multi_group(&g_hk).unwrap();
+
+    // Batch set Node & Group targets atomically and capture previous snapshot.
+    let target_node = ChainDialerTarget::Node {
+        node_id: "n-hk".into(),
+    };
+    let target_group = ChainDialerTarget::Group {
+        group_id: "g-hk".into(),
+    };
+    let prev = storage
+        .set_nodes_chain_dialer_batch(&[
+            ("n-tw1".into(), Some(target_node.clone())),
+            ("n-tw2".into(), Some(target_group.clone())),
+        ])
+        .unwrap();
+    assert_eq!(
+        prev,
+        vec![("n-tw1".into(), None), ("n-tw2".into(), None)]
+    );
+
+    // Verify get_node, list_nodes, and list_node_summaries all return chain_dialer accurately.
+    assert_eq!(
+        storage.get_node("n-tw1").unwrap().unwrap().chain_dialer,
+        Some(target_node.clone())
+    );
+    assert_eq!(
+        storage.get_node("n-tw2").unwrap().unwrap().chain_dialer,
+        Some(target_group.clone())
+    );
+    let nodes = storage.list_nodes().unwrap();
+    assert_eq!(
+        nodes.iter().find(|n| n.id == "n-tw1").unwrap().chain_dialer,
+        Some(target_node.clone())
+    );
+    let summaries = storage.list_node_summaries().unwrap();
+    assert_eq!(
+        summaries.iter().find(|s| s.id == "n-tw1").unwrap().chain_dialer,
+        Some(target_node.clone())
+    );
+    assert_eq!(
+        summaries.iter().find(|s| s.id == "n-tw2").unwrap().chain_dialer,
+        Some(target_group.clone())
+    );
+    assert_eq!(
+        summaries.iter().find(|s| s.id == "n-hk").unwrap().chain_dialer,
+        None
+    );
+
+    // Invalid empty target mid-batch must roll back the entire batch atomically.
+    let err = storage
+        .set_nodes_chain_dialer_batch(&[
+            ("n-tw1".into(), None),
+            (
+                "n-tw2".into(),
+                Some(ChainDialerTarget::Node {
+                    node_id: "   ".into(),
+                }),
+            ),
+        ])
+        .unwrap_err();
+    assert!(err.to_string().contains("不能为空"));
+    assert_eq!(
+        storage.get_node("n-tw1").unwrap().unwrap().chain_dialer,
+        Some(target_node.clone())
+    );
+
+    // Rollback using captured previous snapshot restores both nodes to None atomically.
+    let prev_before_rollback = storage.set_nodes_chain_dialer_batch(&prev).unwrap();
+    assert_eq!(
+        prev_before_rollback,
+        vec![
+            ("n-tw1".into(), Some(target_node)),
+            ("n-tw2".into(), Some(target_group)),
+        ]
+    );
+    assert_eq!(storage.get_node("n-tw1").unwrap().unwrap().chain_dialer, None);
+    assert_eq!(storage.get_node("n-tw2").unwrap().unwrap().chain_dialer, None);
+
+    // rename_node synchronizes both `nodes.name` and `raw_json.name`.
+    assert!(storage.rename_node("n-tw1", "TW-HiNet-经HK").unwrap());
+    let renamed = storage.get_node("n-tw1").unwrap().unwrap();
+    assert_eq!(renamed.name, "TW-HiNet-经HK");
+    assert_eq!(
+        renamed.raw_config.get("name").and_then(|v| v.as_str()),
+        Some("TW-HiNet-经HK")
+    );
+    assert!(!storage.rename_node("n-missing", "Ghost").unwrap());
+    assert!(storage.rename_node("n-tw1", "   ").is_err());
+}
+
+#[test]
+fn subscription_refreshes_and_merges_preserve_remap_prevent_self_loop_and_clear_deleted_relays() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    storage.upsert_subscription(&sample_sub("sub-1", "MainSub")).unwrap();
+    storage.upsert_subscription(&sample_sub("sub-2", "LandingSub")).unwrap();
+
+    // --- Part A: `replace_subscription_nodes` ---
+    let hk_old = sample_vless_node("hk-old", "sub-1", "HK-1", "hk1.example.invalid", 443, "u-hk", "/hk");
+    let drop_relay = sample_vless_node("hk-drop", "sub-1", "HK-Drop", "drop.example.invalid", 443, "u-drop", "/drop");
+    let mut tw_same = sample_vless_node("tw-same", "sub-1", "TW-Same", "tw1.example.invalid", 443, "u-tw1", "/tw1");
+    tw_same.chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "hk-old".into(),
+    });
+    let mut tw_drop = sample_vless_node("tw-drop", "sub-1", "TW-Drop", "tw2.example.invalid", 443, "u-tw2", "/tw2");
+    tw_drop.chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "hk-drop".into(),
+    });
+    // Two duplicate physical nodes where one points to the other: collapsing them must NOT create self-loop.
+    let dup_a = sample_vless_node("dup-a", "sub-1", "JP-Dup-A", "jp.example.invalid", 443, "u-jp", "/jp");
+    let mut dup_b = sample_vless_node("dup-b", "sub-1", "JP-Dup-B", "jp.example.invalid", 443, "u-jp", "/jp");
+    dup_b.chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "dup-a".into(),
+    });
+
+    // Cross-subscription landing node pointing to `hk-old`.
+    let mut ext_tw = sample_vless_node("ext-tw", "sub-2", "TW-Ext", "ext.example.invalid", 443, "u-ext", "/ext");
+    ext_tw.chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "hk-old".into(),
+    });
+
+    for n in [&hk_old, &drop_relay, &tw_same, &tw_drop, &dup_a, &dup_b, &ext_tw] {
+        storage.upsert_node(n).unwrap();
+    }
+
+    // Refresh `sub-1`: `hk-old` gets renamed ID `hk-new` (same fingerprint), `hk-drop` vanishes,
+    // `tw-same` & `tw-drop` keep IDs (incoming `chain_dialer = None`), `dup-a` & `dup-b` collapse into `jp-new`.
+    let hk_new = sample_vless_node("hk-new", "sub-1", "HK-1-v2", "hk1.example.invalid", 443, "u-hk", "/hk");
+    let tw_same_fresh = sample_vless_node("tw-same", "sub-1", "TW-Same-v2", "tw1.example.invalid", 443, "u-tw1", "/tw1");
+    let tw_drop_fresh = sample_vless_node("tw-drop", "sub-1", "TW-Drop-v2", "tw2.example.invalid", 443, "u-tw2", "/tw2");
+    let jp_new = sample_vless_node("jp-new", "sub-1", "JP-Merged", "jp.example.invalid", 443, "u-jp", "/jp");
+
+    storage
+        .replace_subscription_nodes("sub-1", &[hk_new, tw_same_fresh, tw_drop_fresh, jp_new])
+        .expect("replace_subscription_nodes");
+
+    // `tw-same` and cross-sub `ext-tw` both remapped `hk-old -> hk-new`!
+    assert_eq!(
+        storage.get_node("tw-same").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "hk-new".into(),
+        })
+    );
+    assert_eq!(
+        storage.get_node("ext-tw").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "hk-new".into(),
+        })
+    );
+    // `tw-drop` pointed to vanished `hk-drop` -> cleared to None.
+    assert_eq!(
+        storage.get_node("tw-drop").unwrap().unwrap().chain_dialer,
+        None
+    );
+    // `jp-new` collapsed `dup-a` + `dup-b (chain -> dup-a)` -> self-loop prevented -> None.
+    assert_eq!(
+        storage.get_node("jp-new").unwrap().unwrap().chain_dialer,
+        None
+    );
+
+    // --- Part B: `update_subscription_nodes_with_mode` (ReplaceLatest & MergeDedup) ---
+    // Add duplicate `hk-dup` and point `tw-drop` -> `hk-dup`, plus add `hk-ephemeral` and point `ext-tw` -> `hk-ephemeral`.
+    let hk_dup = sample_vless_node("hk-dup", "sub-1", "HK-Dup", "hk1.example.invalid", 443, "u-hk", "/hk");
+    let hk_eph = sample_vless_node("hk-eph", "sub-1", "HK-Eph", "eph.example.invalid", 443, "u-eph", "/eph");
+    storage.upsert_node(&hk_dup).unwrap();
+    storage.upsert_node(&hk_eph).unwrap();
+    storage
+        .set_nodes_chain_dialer_batch(&[
+            (
+                "tw-drop".into(),
+                Some(ChainDialerTarget::Node {
+                    node_id: "hk-dup".into(),
+                }),
+            ),
+            (
+                "ext-tw".into(),
+                Some(ChainDialerTarget::Node {
+                    node_id: "hk-eph".into(),
+                }),
+            ),
+        ])
+        .unwrap();
+
+    // ReplaceLatest keeps `hk-new` (reusing exact id), drops `hk-dup` (remapped -> `hk-new`) and `hk-eph` (removed).
+    let refresh_in = vec![
+        sample_vless_node("hk-new", "sub-1", "HK-1-v3", "hk1.example.invalid", 443, "u-hk", "/hk"),
+        sample_vless_node("tw-same", "sub-1", "TW-Same-v3", "tw1.example.invalid", 443, "u-tw1", "/tw1"),
+        sample_vless_node("tw-drop", "sub-1", "TW-Drop-v3", "tw2.example.invalid", 443, "u-tw2", "/tw2"),
+        sample_vless_node("jp-new", "sub-1", "JP-v3", "jp.example.invalid", 443, "u-jp", "/jp"),
+    ];
+    let rl_res = storage
+        .update_subscription_nodes_with_mode("sub-1", &refresh_in, SubscriptionUpdateMode::ReplaceLatest)
+        .expect("ReplaceLatest");
+    assert_eq!(rl_res.id_remap.get("hk-dup").map(String::as_str), Some("hk-new"));
+    assert_eq!(
+        storage.get_node("tw-same").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "hk-new".into(),
+        })
+    );
+    assert_eq!(
+        storage.get_node("tw-drop").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "hk-new".into(),
+        })
+    );
+    assert_eq!(
+        storage.get_node("ext-tw").unwrap().unwrap().chain_dialer,
+        None,
+        "deleted upstream relay must clear cross-sub chain_dialer"
+    );
+
+    // MergeDedup Pass 1 (exact ID) & Pass 2 (fingerprint match with different incoming ID) both preserve chain_dialer.
+    let md_in = vec![
+        sample_vless_node("tw-same", "sub-1", "TW-Same-Pass1", "tw1.example.invalid", 443, "u-tw1", "/tw1"),
+        sample_vless_node("tw-drop-newid", "sub-1", "TW-Drop-Pass2", "tw2.example.invalid", 443, "u-tw2", "/tw2"),
+    ];
+    storage
+        .update_subscription_nodes_with_mode("sub-1", &md_in, SubscriptionUpdateMode::MergeDedup)
+        .expect("MergeDedup");
+    assert_eq!(
+        storage.get_node("tw-same").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "hk-new".into(),
+        })
+    );
+    assert_eq!(
+        storage.get_node("tw-drop").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "hk-new".into(),
+        })
+    );
+
+    // --- Part C: `merge_subscriptions_with_policy` ---
+    storage.upsert_subscription(&sample_sub("sub-src", "SourceMerge")).unwrap();
+    // Duplicate of `jp-new` carrying a `chain_dialer -> hk-new` (while `jp-new` currently has None): must inherit!
+    let mut src_jp_dup = sample_vless_node("src-jp", "sub-src", "JP-SrcDup", "jp.example.invalid", 443, "u-jp", "/jp");
+    src_jp_dup.chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "hk-new".into(),
+    });
+    // Duplicate of `hk-new` referenced by `ext-tw`: merging must remap `ext-tw` from `src-hk` -> `hk-new`.
+    let src_hk_dup = sample_vless_node("src-hk", "sub-src", "HK-SrcDup", "hk1.example.invalid", 443, "u-hk", "/hk");
+    storage.upsert_node(&src_jp_dup).unwrap();
+    storage.upsert_node(&src_hk_dup).unwrap();
+    storage
+        .set_nodes_chain_dialer_batch(&[(
+            "ext-tw".into(),
+            Some(ChainDialerTarget::Node {
+                node_id: "src-hk".into(),
+            }),
+        )])
+        .unwrap();
+
+    let merge_res = storage
+        .merge_subscriptions_with_policy(
+            "sub-src",
+            "sub-1",
+            None,
+            true,
+            false,
+            MergeTrafficPolicy::KeepTarget,
+        )
+        .expect("merge_subscriptions_with_policy");
+    assert_eq!(merge_res.deduplicated_count, 2);
+    assert_eq!(
+        storage.get_node("jp-new").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "hk-new".into(),
+        }),
+        "kept node without chain_dialer must inherit from deduplicated source node"
+    );
+    assert_eq!(
+        storage.get_node("ext-tw").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "hk-new".into(),
+        }),
+        "referencer pointing to deduplicated source node must remap to kept node"
+    );
+}
+
+#[test]
+fn delete_multi_group_delete_subscription_and_delete_node_cascade_clear_chain_dialers() {
+    let storage = Storage::open_in_memory().unwrap();
+    storage.upsert_subscription(&sample_sub("sub-relay", "RelaySub")).unwrap();
+    storage.upsert_subscription(&sample_sub("sub-land", "LandSub")).unwrap();
+
+    let r1 = sample_node("r1", "sub-relay", "HK", 1.0, "vless", true, &[]);
+    let r2 = sample_node("r2", "sub-relay", "HK", 1.0, "vless", true, &[]);
+    let l1 = sample_node("l1", "sub-land", "TW", 1.0, "vless", true, &[]);
+    let l2 = sample_node("l2", "sub-land", "TW", 1.0, "vless", true, &[]);
+    let l3 = sample_node("l3", "sub-land", "TW", 1.0, "vless", true, &[]);
+    for n in [&r1, &r2, &l1, &l2, &l3] {
+        storage.upsert_node(n).unwrap();
+    }
+
+    let g_relay = MultiGroup {
+        id: "g-relay".into(),
+        name: "HK Relay Group".into(),
+        member_node_ids: vec!["r1".into(), "r2".into()],
+        active_node_id: Some("r1".into()),
+        ..Default::default()
+    };
+    storage.upsert_multi_group(&g_relay).unwrap();
+
+    storage
+        .set_nodes_chain_dialer_batch(&[
+            (
+                "l1".into(),
+                Some(ChainDialerTarget::Group {
+                    group_id: "g-relay".into(),
+                }),
+            ),
+            (
+                "l2".into(),
+                Some(ChainDialerTarget::Node {
+                    node_id: "r1".into(),
+                }),
+            ),
+            (
+                "l3".into(),
+                Some(ChainDialerTarget::Node {
+                    node_id: "r2".into(),
+                }),
+            ),
+        ])
+        .unwrap();
+
+    // 1. Snapshot group referencers, delete multi-group -> `l1` cleared; verify snapshot restores if needed.
+    let grp_refs = storage.list_chain_referencers_for_group("g-relay").unwrap();
+    assert_eq!(
+        grp_refs,
+        vec![(
+            "l1".into(),
+            Some(ChainDialerTarget::Group {
+                group_id: "g-relay".into(),
+            }),
+        )]
+    );
+    assert!(storage.delete_multi_group("g-relay").unwrap());
+    assert_eq!(storage.get_node("l1").unwrap().unwrap().chain_dialer, None);
+
+    // Re-create a group containing `r1` as active member so `delete_node_with_chain_cleanup` tests group cleanup too.
+    let g_use = MultiGroup {
+        id: "g-use".into(),
+        name: "Active Group".into(),
+        member_node_ids: vec!["r1".into(), "r2".into()],
+        active_node_id: Some("r1".into()),
+        ..Default::default()
+    };
+    storage.upsert_multi_group(&g_use).unwrap();
+
+    // 2. `delete_node_with_chain_cleanup("r1")` clears `l2.chain_dialer`, removes `r1` from `g-use`, and returns snapshot.
+    let affected = storage.delete_node_with_chain_cleanup("r1").unwrap();
+    assert_eq!(
+        affected,
+        vec![(
+            "l2".into(),
+            Some(ChainDialerTarget::Node {
+                node_id: "r1".into(),
+            }),
+        )]
+    );
+    assert!(storage.get_node("r1").unwrap().is_none());
+    assert_eq!(storage.get_node("l2").unwrap().unwrap().chain_dialer, None);
+    let g_use_after = storage.get_multi_group("g-use").unwrap().unwrap();
+    assert_eq!(g_use_after.member_node_ids, vec!["r2".to_string()]);
+    assert_eq!(g_use_after.active_node_id, None);
+
+    // 3. `delete_subscription("sub-relay")` removes `r2` and cascades NULL onto `l3.chain_dialer`.
+    assert!(storage.delete_subscription("sub-relay").unwrap());
+    assert_eq!(storage.get_node("l3").unwrap().unwrap().chain_dialer, None);
+
+    // 4. Legacy `delete_node` also cascades chain_dialer cleanup identically.
+    let r3 = sample_node("r3", "sub-land", "SG", 1.0, "vless", true, &[]);
+    storage.upsert_node(&r3).unwrap();
+    storage
+        .set_nodes_chain_dialer_batch(&[(
+            "l1".into(),
+            Some(ChainDialerTarget::Node {
+                node_id: "r3".into(),
+            }),
+        )])
+        .unwrap();
+    assert!(storage.delete_node("r3").unwrap());
+    assert_eq!(storage.get_node("l1").unwrap().unwrap().chain_dialer, None);
+}
+
+#[test]
+fn ensure_local_chain_clones_subscription_is_idempotent_locked_and_self_healing() {
+    let storage = Storage::open_in_memory().unwrap();
+
+    let first = storage.ensure_local_chain_clones_subscription().unwrap();
+    assert_eq!(first.id, LOCAL_CHAIN_CLONES_SUB_ID);
+    assert_eq!(first.name, LOCAL_CHAIN_CLONES_SUB_NAME);
+    assert_eq!(first.kind, SubscriptionKind::Migrated);
+    assert_eq!(first.url_or_cmd, LOCAL_CHAIN_CLONES_SUB_URL);
+    assert!(first.nodes_locked);
+    assert!(first.enabled);
+
+    // Second call is strictly idempotent.
+    let second = storage.ensure_local_chain_clones_subscription().unwrap();
+    assert_eq!(second, first);
+
+    // Locked clone subscription rejects overwrite refreshes.
+    let dummy = sample_node("n-c1", LOCAL_CHAIN_CLONES_SUB_ID, "TW", 1.0, "vless", true, &[]);
+    let err = storage
+        .update_subscription_nodes_with_mode(
+            LOCAL_CHAIN_CLONES_SUB_ID,
+            &[dummy],
+            SubscriptionUpdateMode::ReplaceLatest,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("已锁定节点"));
+
+    // Even if tampered with (`nodes_locked = false`), calling ensure heals protection flags.
+    let mut tampered = first.clone();
+    tampered.nodes_locked = false;
+    tampered.enabled = false;
+    storage.upsert_subscription(&tampered).unwrap();
+    let healed = storage.ensure_local_chain_clones_subscription().unwrap();
+    assert!(healed.nodes_locked);
+    assert!(healed.enabled);
+    assert_eq!(healed.kind, SubscriptionKind::Migrated);
+    assert_eq!(healed.url_or_cmd, LOCAL_CHAIN_CLONES_SUB_URL);
+}
+
+#[test]
+fn fingerprint_collision_never_inherits_self_loop_in_replace_or_replace_latest() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    storage
+        .upsert_subscription(&sample_sub("sub-fp", "FingerprintSub"))
+        .unwrap();
+
+    // Case 1: `replace_subscription_nodes`
+    // Surviving `old-1` has no chain_dialer; duplicate-fingerprint `old-2` points to `old-1` and
+    // vanishes on refresh. Refreshing with only `old-1` MUST NOT inherit `Node(old-1)` self-loop.
+    let old_1 = sample_vless_node("old-1", "sub-fp", "HK-Orig", "fp1.example.invalid", 443, "u-fp1", "/fp1");
+    let mut old_2 = sample_vless_node("old-2", "sub-fp", "HK-Dup", "fp1.example.invalid", 443, "u-fp1", "/fp1");
+    old_2.chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "old-1".into(),
+    });
+    storage.upsert_node(&old_1).unwrap();
+    storage.upsert_node(&old_2).unwrap();
+
+    let incoming_1 = sample_vless_node("old-1", "sub-fp", "HK-Orig-v2", "fp1.example.invalid", 443, "u-fp1", "/fp1");
+    storage
+        .replace_subscription_nodes("sub-fp", &[incoming_1])
+        .expect("replace_subscription_nodes");
+    assert_eq!(
+        storage.get_node("old-1").unwrap().unwrap().chain_dialer,
+        None,
+        "surviving node without chain_dialer must never inherit self-loop from vanished same-fingerprint sibling"
+    );
+
+    // Case 2: `update_subscription_nodes_with_mode(ReplaceLatest)` with identical collision pattern.
+    let mut old_2_again = sample_vless_node("old-2", "sub-fp", "HK-Dup-Again", "fp1.example.invalid", 443, "u-fp1", "/fp1");
+    old_2_again.chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "old-1".into(),
+    });
+    storage.upsert_node(&old_2_again).unwrap();
+
+    let incoming_rl = sample_vless_node("old-1", "sub-fp", "HK-Orig-v3", "fp1.example.invalid", 443, "u-fp1", "/fp1");
+    storage
+        .update_subscription_nodes_with_mode(
+            "sub-fp",
+            &[incoming_rl],
+            SubscriptionUpdateMode::ReplaceLatest,
+        )
+        .expect("ReplaceLatest");
+    assert_eq!(
+        storage.get_node("old-1").unwrap().unwrap().chain_dialer,
+        None,
+        "ReplaceLatest must never inherit self-loop onto surviving node on fingerprint collision"
+    );
+
+    // Case 3: Genuine new ID replacing a single vanished node with valid upstream still inherits,
+    // while a dangling target is cleaned by `clear_dangling_chain_dialers_in_tx`.
+    let relay = sample_vless_node("relay-ok", "sub-fp", "SG-Relay", "sg.example.invalid", 443, "u-sg", "/sg");
+    let mut old_land = sample_vless_node("land-old", "sub-fp", "TW-Old", "tw.example.invalid", 443, "u-tw", "/tw");
+    old_land.chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "relay-ok".into(),
+    });
+    storage.upsert_node(&relay).unwrap();
+    storage.upsert_node(&old_land).unwrap();
+
+    let relay_fresh = sample_vless_node("relay-ok", "sub-fp", "SG-Relay-v2", "sg.example.invalid", 443, "u-sg", "/sg");
+    let land_new_id = sample_vless_node("land-new", "sub-fp", "TW-New", "tw.example.invalid", 443, "u-tw", "/tw");
+    storage
+        .replace_subscription_nodes("sub-fp", &[relay_fresh, land_new_id])
+        .expect("replace_subscription_nodes inherits valid chain on new id");
+    assert_eq!(
+        storage.get_node("land-new").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "relay-ok".into(),
+        })
+    );
+}
+
+#[test]
+fn reconcile_chain_dialer_single_step_remap_prevents_chained_and_swapped_double_rewrite() {
+    use super::helpers::reconcile_chain_dialer_on_node_changes_in_tx;
+    use std::collections::{HashMap, HashSet};
+
+    let storage = Storage::open_in_memory().unwrap();
+    storage
+        .upsert_subscription(&sample_sub("sub-rm", "RemapSub"))
+        .unwrap();
+
+    for id in ["A", "B", "C", "X", "Y", "D", "land-a", "land-b", "land-x", "land-y", "land-d"] {
+        let node = sample_node(id, "sub-rm", "HK", 1.0, "vless", true, &[]);
+        storage.upsert_node(&node).unwrap();
+    }
+
+    storage
+        .set_nodes_chain_dialer_batch(&[
+            (
+                "land-a".into(),
+                Some(ChainDialerTarget::Node {
+                    node_id: "A".into(),
+                }),
+            ),
+            (
+                "land-b".into(),
+                Some(ChainDialerTarget::Node {
+                    node_id: "B".into(),
+                }),
+            ),
+            (
+                "land-x".into(),
+                Some(ChainDialerTarget::Node {
+                    node_id: "X".into(),
+                }),
+            ),
+            (
+                "land-y".into(),
+                Some(ChainDialerTarget::Node {
+                    node_id: "Y".into(),
+                }),
+            ),
+            (
+                "land-d".into(),
+                Some(ChainDialerTarget::Node {
+                    node_id: "D".into(),
+                }),
+            ),
+            // Self-loop guard: row `B` currently points to `A`; remapping `A -> B` must clear `B` to None.
+            (
+                "B".into(),
+                Some(ChainDialerTarget::Node {
+                    node_id: "A".into(),
+                }),
+            ),
+        ])
+        .unwrap();
+
+    // Simultaneous chained remap (`A -> B, B -> C`), swap remap (`X -> Y, Y -> X`), and removal (`D`).
+    let mut id_remap = HashMap::new();
+    id_remap.insert("A".to_string(), "B".to_string());
+    id_remap.insert("B".to_string(), "C".to_string());
+    id_remap.insert("X".to_string(), "Y".to_string());
+    id_remap.insert("Y".to_string(), "X".to_string());
+    let mut removed_ids = HashSet::new();
+    removed_ids.insert("D".to_string());
+
+    let tx = storage.conn.unchecked_transaction().unwrap();
+    let changed = reconcile_chain_dialer_on_node_changes_in_tx(&tx, &id_remap, &removed_ids)
+        .expect("single-step reconcile");
+    tx.commit().unwrap();
+    assert_eq!(changed, 6);
+
+    // Chained remap: `land-a` MUST land on `B` (NEVER double-rewritten to `C`!), `land-b` -> `C`.
+    assert_eq!(
+        storage.get_node("land-a").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "B".into(),
+        })
+    );
+    assert_eq!(
+        storage.get_node("land-b").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "C".into(),
+        })
+    );
+    // Swap remap: `land-x` -> `Y` and `land-y` -> `X` without colliding!
+    assert_eq!(
+        storage.get_node("land-x").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "Y".into(),
+        })
+    );
+    assert_eq!(
+        storage.get_node("land-y").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "X".into(),
+        })
+    );
+    // Removed ID cleared to None, and self-loop (`B -> A` with `A -> B`) cleared to None.
+    assert_eq!(storage.get_node("land-d").unwrap().unwrap().chain_dialer, None);
+    assert_eq!(storage.get_node("B").unwrap().unwrap().chain_dialer, None);
 }

@@ -9,21 +9,24 @@ use catcloud_core::strategy::health_pool::{
     read_watchdog_state_snapshot,
 };
 
+use crate::account_guard::PreSwitchVerifyOutcome;
 use crate::commands;
 
 use super::WATCHDOG_STORM_WAKE_COOLDOWN;
 use super::policy::{
-    DualProbeHealth, WatchdogFailoverTrigger, WatchdogTickDecision,
+    DualProbeHealth, PreSwitchGateAction, WatchdogFailoverTrigger, WatchdogTickDecision,
     build_watchdog_candidate_traces, build_watchdog_cooldown_entries,
     choose_verified_candidate_from_probes, classify_dual_probe_health,
     collect_enabled_group_member_ids, collect_enabled_group_member_ids_from_summaries,
-    dual_health_to_runtime, evaluate_storm_assisted_tick, evaluate_watchdog_active_health_tick,
+    dual_health_to_runtime, evaluate_pre_switch_gate_for_trigger, evaluate_storm_assisted_tick,
+    evaluate_watchdog_active_health_tick, filter_l1_stall_failover_candidates,
     format_dual_probe_summary, format_trigger_reason, format_watchdog_decision_log_line,
     has_verified_fast_clean_standby, node_entry_needs_high_throughput_recovery,
     prioritize_watchdog_failover_candidates, record_watchdog_decision_event_and_persist,
-    resolve_effective_watchdog_switch_close_policy, resolve_watchdog_switch_close_policy,
-    should_run_high_throughput_recovery_refresh, should_suppress_watchdog_for_high_throughput,
-    sustained_upload_tier,
+    resolve_effective_watchdog_switch_close_policy, resolve_l1_stall_override_trigger,
+    resolve_watchdog_switch_close_policy, should_run_high_throughput_recovery_refresh,
+    should_skip_tick_after_wake, should_suppress_watchdog_for_high_throughput,
+    sustained_upload_tier, trigger_allows_strict_circuit_break_reject,
 };
 use super::storm::{
     DialLogClassification, SessionStormAlert, SessionStormTracker, classify_mihomo_dial_log,
@@ -1543,4 +1546,161 @@ fn verified_fast_clean_standby_gates_first_strike_storm_escalation() {
         now_inst,
         now_utc,
     ));
+}
+
+#[test]
+fn l1_stall_blackhole_enforces_strict_clean_gate_never_rejects_and_is_never_skipped_on_wake() {
+    let trigger = WatchdogFailoverTrigger::L1StallBlackhole;
+
+    // 1. Trigger reason & smooth close policy.
+    let reason = format_trigger_reason(trigger);
+    assert!(
+        reason.contains("L1黑洞"),
+        "expected L1黑洞 in trigger reason, got: {reason}"
+    );
+    assert_eq!(
+        resolve_watchdog_switch_close_policy(trigger, &SwitchMode::ForceCloseOld),
+        (Some(false), true),
+        "L1StallBlackhole must migrate smoothly without dropping live connections"
+    );
+    assert_eq!(
+        resolve_effective_watchdog_switch_close_policy(trigger, &SwitchMode::ForceCloseOld, true),
+        (Some(false), true)
+    );
+
+    // 2. Wakeup & high-throughput gates MUST NOT skip pending L1 stall alerts when `has_pending_storms == false`.
+    assert!(
+        !should_skip_tick_after_wake(true, false, true, false),
+        "woken_by_signal with pending_l1_stalls and no storms MUST NOT be skipped"
+    );
+    assert!(
+        should_skip_tick_after_wake(true, false, false, false),
+        "spurious signal wakeup with neither storms nor L1 stalls still skips"
+    );
+    assert!(
+        should_skip_tick_after_wake(true, false, true, true),
+        "domestic relay failover tick yields 1 tick for the new relay to settle"
+    );
+    assert!(
+        !should_suppress_watchdog_for_high_throughput(true, true),
+        "high throughput must not suppress urgent L1 stall alerts"
+    );
+
+    // 3. Matching active-node L1 stall alert overrides HoldHealthy (204 FullHealthy),
+    //    while mismatched alert (already switched away) is ignored and TotalOutage stays intact.
+    assert_eq!(
+        resolve_l1_stall_override_trigger(None, Some("n-active"), "n-active"),
+        Some(WatchdogFailoverTrigger::L1StallBlackhole)
+    );
+    assert_eq!(
+        resolve_l1_stall_override_trigger(None, Some("n-old"), "n-new"),
+        None
+    );
+    assert_eq!(
+        resolve_l1_stall_override_trigger(
+            Some(WatchdogFailoverTrigger::TotalOutage { fail_count: 2 }),
+            Some("n-active"),
+            "n-active",
+        ),
+        Some(WatchdogFailoverTrigger::TotalOutage { fail_count: 2 })
+    );
+
+    // 4. Pre-switch gate: `L1StallBlackhole` MUST strictly reject `Inconclusive` (zero fail-open),
+    //    whereas `TotalOutage` retains emergency clean-history fail-open.
+    let inc = PreSwitchVerifyOutcome::Inconclusive {
+        reason: "live probe timed out".into(),
+    };
+    let risk = PreSwitchVerifyOutcome::RiskDetected {
+        reasons: vec!["google_cn".into()],
+    };
+    assert_eq!(
+        evaluate_pre_switch_gate_for_trigger(trigger, &inc),
+        PreSwitchGateAction::RejectInconclusiveStrict
+    );
+    assert_eq!(
+        evaluate_pre_switch_gate_for_trigger(trigger, &risk),
+        PreSwitchGateAction::RejectRisk
+    );
+    assert_eq!(
+        evaluate_pre_switch_gate_for_trigger(trigger, &PreSwitchVerifyOutcome::Clean),
+        PreSwitchGateAction::Accept
+    );
+    assert_eq!(
+        evaluate_pre_switch_gate_for_trigger(
+            WatchdogFailoverTrigger::TotalOutage { fail_count: 2 },
+            &inc,
+        ),
+        PreSwitchGateAction::AllowInconclusiveEmergency
+    );
+
+    // 5. Probe candidate selection accepts ONLY dual-204 FullHealthy (2/2), never Degraded (1/2).
+    let only_degraded = vec![(
+        "n-deg",
+        DualProbeHealth::Degraded {
+            passed_delay_ms: 85,
+            failed_source: "Google",
+        },
+    )];
+    assert_eq!(choose_verified_candidate_from_probes(trigger, &only_degraded), None);
+    let with_full = vec![
+        (
+            "n-deg",
+            DualProbeHealth::Degraded {
+                passed_delay_ms: 85,
+                failed_source: "Google",
+            },
+        ),
+        ("n-ok", DualProbeHealth::FullHealthy(72)),
+    ];
+    assert_eq!(
+        choose_verified_candidate_from_probes(trigger, &with_full),
+        Some(("n-ok", 72, true))
+    );
+
+    // 6. StrictCircuitBreak -> REJECT is unconditionally forbidden for `L1StallBlackhole`.
+    assert!(!trigger_allows_strict_circuit_break_reject(trigger, true));
+    assert!(!trigger_allows_strict_circuit_break_reject(trigger, false));
+    assert!(trigger_allows_strict_circuit_break_reject(
+        WatchdogFailoverTrigger::TotalOutage { fail_count: 2 },
+        false,
+    ));
+
+    // 7. Candidate hard filter blocks recently-switched-out, cooldown, l1_stall_cooldown, and pure-UDP downgrade.
+    let now = Instant::now();
+    let mk_node = |id: &str, proto: &str| ProxyNode {
+        id: id.into(),
+        name: id.into(),
+        protocol: proto.into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let active = mk_node("n-active", "vless");
+    let nodes = vec![
+        active.clone(),
+        mk_node("n-udp", "hysteria2"),
+        mk_node("n-switched-out", "vless"),
+        mk_node("n-cooldown", "vless"),
+        mk_node("n-l1-cool", "vless"),
+        mk_node("n-good", "vless"),
+    ];
+    let mut pool = NodeHealthPool::new();
+    pool.record_probe_result("n-cooldown", RuntimeDualHealth::Failed, None, now);
+    pool.record_l1_stall_cooldown("n-l1-cool", now);
+    let switched_out: HashSet<String> = ["n-switched-out".to_string()].into_iter().collect();
+    let ranked = vec![
+        ("n-udp".into(), 0),
+        ("n-switched-out".into(), 0),
+        ("n-cooldown".into(), 0),
+        ("n-l1-cool".into(), 0),
+        ("n-good".into(), 0),
+    ];
+    let filtered = filter_l1_stall_failover_candidates(
+        ranked,
+        &active,
+        &nodes,
+        &switched_out,
+        &pool,
+        now + Duration::from_secs(5),
+    );
+    assert_eq!(filtered, vec![("n-good".to_string(), 0)]);
 }

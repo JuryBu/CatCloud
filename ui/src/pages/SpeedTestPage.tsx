@@ -8,6 +8,7 @@ import {
   Clock,
   Filter,
   Layers,
+  Link2,
   Loader2,
   Package,
   Plus,
@@ -35,6 +36,7 @@ import {
   useState,
 } from "react";
 import {
+  type ChainDialerTarget,
   type DynamicFilterSpec,
   type MultiGroup,
   type ProbeDefinition,
@@ -82,6 +84,12 @@ import {
   usePersistedState,
   writeUiPref,
 } from "../utils/uiPrefs";
+import {
+  ChainProxyModal,
+  type ChainProxyModalMode,
+  DeleteCloneNodeModal,
+  RenameCloneNodeModal,
+} from "./speed-test/ChainProxyModal";
 import { type ProbeTimestampIdSets, SpeedTestRow } from "./speed-test/SpeedTestRow";
 
 const ShareBundleModal = lazy(() =>
@@ -623,8 +631,21 @@ export function SpeedTestPage({
   const subscriptions = useAppSelector((s) => s.subscriptions);
   const groups = useAppSelector((s) => s.groups);
   const config = useAppSelector((s) => s.config);
-  const dict = useUiDict(normalizeUiLanguage(config.personalization.ui_language));
+  const uiLang = normalizeUiLanguage(config.personalization.ui_language);
+  const dict = useUiDict(uiLang);
   const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [chainModalState, setChainModalState] = useState<{
+    open: boolean;
+    mode: ChainProxyModalMode;
+    targetNodes: ProxyNode[];
+  }>({ open: false, mode: "bind", targetNodes: [] });
+  const [chainModalBusy, setChainModalBusy] = useState(false);
+  const [chainModalError, setChainModalError] = useState<string | null>(null);
+  const [renameTargetNode, setRenameTargetNode] = useState<ProxyNode | null>(null);
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [deleteTargetNode, setDeleteTargetNode] = useState<ProxyNode | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
   const preAccelRelays = useAppSelector((s) => s.preAccelRelays);
   const runtime = useAppSelector((s) => s.runtime);
   const isSingleMode = runtime.route_mode === "single";
@@ -1103,6 +1124,37 @@ export function SpeedTestPage({
     }
     return map;
   }, [subscriptions]);
+
+  const nodeNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const n of nodes) {
+      map.set(n.id, n.name);
+    }
+    return map;
+  }, [nodes]);
+
+  const groupNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const g of groups) {
+      map.set(g.id, formatGroupDisplayName(g.name));
+    }
+    return map;
+  }, [groups]);
+
+  const sameServerCountByHost = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const n of nodes) {
+      const host = n.server
+        .trim()
+        .toLowerCase()
+        .replace(/^\[/, "")
+        .replace(/\]$/, "")
+        .replace(/\.+$/, "");
+      if (!host) continue;
+      counts.set(host, (counts.get(host) ?? 0) + 1);
+    }
+    return counts;
+  }, [nodes]);
 
   const sourceOptions = useMemo(() => {
     const seen = new Map<string, string>();
@@ -1889,6 +1941,143 @@ export function SpeedTestPage({
   const handleSingleNodeProbe = useCallback((nodeId: string, tier: "full" | "latency") => {
     void executeProbesRef.current([nodeId], tier, true);
   }, []);
+
+  const handleOpenChainBindSingle = useCallback((node: ProxyNode) => {
+    setChainModalError(null);
+    setChainModalState({ open: true, mode: "bind", targetNodes: [node] });
+  }, []);
+
+  const handleOpenChainCloneSingle = useCallback((node: ProxyNode) => {
+    setChainModalError(null);
+    setChainModalState({ open: true, mode: "clone", targetNodes: [node] });
+  }, []);
+
+  const handleOpenChainBindBatch = useCallback(() => {
+    const picked = nodes.filter((n) => validSelectedIdsRef.current.has(n.id));
+    if (picked.length === 0) return;
+    setChainModalError(null);
+    setChainModalState({ open: true, mode: "bind", targetNodes: picked });
+  }, [nodes]);
+
+  const handleCloseChainModal = useCallback(() => {
+    if (chainModalBusy) return;
+    setChainModalState((prev) => ({ ...prev, open: false }));
+    setChainModalError(null);
+  }, [chainModalBusy]);
+
+  const handleSubmitChainBind = useCallback(
+    async (chainTarget: ChainDialerTarget | null) => {
+      if (chainModalBusy || chainModalState.targetNodes.length === 0) return;
+      setChainModalBusy(true);
+      setChainModalError(null);
+      try {
+        const ids = chainModalState.targetNodes.map((n) => n.id);
+        const updated = await appActions.setNodesChainProxy(ids, chainTarget);
+        setChainModalState((prev) => ({ ...prev, open: false }));
+        if (chainTarget) {
+          const targetLabel =
+            chainTarget.kind === "node"
+              ? (nodeNameById.get(chainTarget.node_id) ?? chainTarget.node_id)
+              : (groupNameById.get(chainTarget.group_id) ?? chainTarget.group_id);
+          appActions.showToast(
+            updated > 1
+              ? `已为 ${updated} 个节点设置前置接力「${targetLabel}」`
+              : `已设置前置接力「${targetLabel}」`,
+            "ok"
+          );
+        } else {
+          appActions.showToast(
+            updated > 1 ? `已清除 ${updated} 个节点的前置接力` : "已清除前置接力",
+            "info"
+          );
+        }
+      } catch (err) {
+        setChainModalError(formatErrorMessage(err));
+      } finally {
+        setChainModalBusy(false);
+      }
+    },
+    [chainModalBusy, chainModalState.targetNodes, nodeNameById, groupNameById]
+  );
+
+  const handleSubmitChainClone = useCallback(
+    async (payload: {
+      sourceNodeId: string;
+      name: string;
+      chainTarget: ChainDialerTarget | null;
+      addToGroupIds: string[];
+    }) => {
+      if (chainModalBusy) return;
+      setChainModalBusy(true);
+      setChainModalError(null);
+      try {
+        const created = await appActions.cloneNodeWithChain({
+          sourceNodeId: payload.sourceNodeId,
+          name: payload.name,
+          chainTarget: payload.chainTarget,
+          addToGroupIds: payload.addToGroupIds,
+        });
+        setChainModalState((prev) => ({ ...prev, open: false }));
+        appActions.showToast(`已创建链式副本「${created.name}」`, "ok");
+      } catch (err) {
+        setChainModalError(formatErrorMessage(err));
+      } finally {
+        setChainModalBusy(false);
+      }
+    },
+    [chainModalBusy]
+  );
+
+  const handleRequestRenameNode = useCallback((node: ProxyNode) => {
+    setRenameError(null);
+    setRenameTargetNode(node);
+  }, []);
+
+  const handleConfirmRenameNode = useCallback(
+    async (nodeId: string, newName: string) => {
+      if (renameBusy) return;
+      setRenameBusy(true);
+      setRenameError(null);
+      try {
+        await appActions.renameNode(nodeId, newName);
+        setRenameTargetNode(null);
+        appActions.showToast(`副本已重命名为「${newName}」`, "ok");
+      } catch (err) {
+        setRenameError(formatErrorMessage(err));
+      } finally {
+        setRenameBusy(false);
+      }
+    },
+    [renameBusy]
+  );
+
+  const handleRequestDeleteNode = useCallback((node: ProxyNode) => {
+    setDeleteTargetNode(node);
+  }, []);
+
+  const handleConfirmDeleteNode = useCallback(
+    async (nodeId: string) => {
+      if (deleteBusy) return;
+      setDeleteBusy(true);
+      const targetName = deleteTargetNode?.name ?? nodeId;
+      try {
+        await appActions.deleteNode(nodeId);
+        setSelectedIds((prev) => {
+          if (!prev.has(nodeId)) return prev;
+          const next = new Set(prev);
+          next.delete(nodeId);
+          return next;
+        });
+        setDeleteTargetNode(null);
+        appActions.showToast(`已删除链式副本「${targetName}」`, "info");
+      } catch (err) {
+        appActions.showToast(`删除副本失败：${formatErrorMessage(err)}`, "warn");
+      } finally {
+        setDeleteBusy(false);
+      }
+    },
+    [deleteBusy, deleteTargetNode, setSelectedIds]
+  );
 
   const handleAddProbe = async (ev: FormEvent) => {
     ev.preventDefault();
@@ -3000,14 +3189,25 @@ export function SpeedTestPage({
 
             <div className="flex flex-wrap items-center gap-1.5">
               {selectedCount >= 1 && (
-                <button
-                  type="button"
-                  onClick={() => setShareModalOpen(true)}
-                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--accent)]/55 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--accent-ink)]"
-                >
-                  <Package className="h-3 w-3 shrink-0" />
-                  <span>导出已选 (.zip)</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    data-testid="speedtest-batch-chain-btn"
+                    onClick={handleOpenChainBindBatch}
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--sky)]/55 bg-[var(--sky-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--sky)] transition-colors hover:bg-[var(--sky)] hover:text-[var(--accent-ink)]"
+                  >
+                    <Link2 className="h-3 w-3 shrink-0" />
+                    <span>{dict.speedTest.batchSetChainBtn}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShareModalOpen(true)}
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--accent)]/55 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--accent-ink)]"
+                  >
+                    <Package className="h-3 w-3 shrink-0" />
+                    <span>导出已选 (.zip)</span>
+                  </button>
+                </>
               )}
               <button
                 type="button"
@@ -3058,14 +3258,15 @@ export function SpeedTestPage({
 
         {/* Clean Paginated Results Table */}
         <div
+          data-testid="speedtest-table-scroll"
           className={`mt-3 overflow-x-auto rounded-xl border border-[var(--line)] ${
             modifierHeld ? "select-none" : ""
           }`}
         >
-          <table className="w-full min-w-[924px] table-fixed border-collapse text-left text-xs">
+          <table className="w-full min-w-[860px] table-fixed border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-[var(--line)] bg-[var(--bg-elevated)] text-[11px] text-[var(--muted)]">
-                <th className="w-8 px-2 py-2.5 text-center">
+                <th className="w-[30px] px-1 py-2.5 text-center">
                   <input
                     type="checkbox"
                     checked={allPageSelected}
@@ -3078,24 +3279,24 @@ export function SpeedTestPage({
                 </th>
                 {(
                   [
-                    { key: "name", label: "节点名称", cls: "w-[196px] min-w-[178px] px-2" },
-                    { key: "source", label: "来源", cls: "w-[84px] px-1.5" },
-                    { key: "latency", label: "延迟", cls: "w-[78px] px-1.5" },
+                    { key: "name", label: "节点名称", cls: "w-[172px] px-1.5" },
+                    { key: "source", label: "来源", cls: "w-[68px] px-1" },
+                    { key: "latency", label: "延迟", cls: "w-[80px] px-1" },
                     {
                       key: "up",
                       label: "上传",
                       sub: "Mbps",
-                      cls: "w-[72px] px-1",
+                      cls: "w-[64px] px-1",
                       title: "测速带宽单位 Mbps（8 Mbps ≈ 1 MB/s）",
                     },
                     {
                       key: "down",
                       label: "下载",
                       sub: "Mbps",
-                      cls: "w-[74px] px-1",
+                      cls: "w-[64px] px-1",
                       title: "测速带宽单位 Mbps（8 Mbps ≈ 1 MB/s）",
                     },
-                    { key: "google", label: "谷歌地区", cls: "w-[68px] px-1" },
+                    { key: "google", label: "谷歌地区", cls: "w-[62px] px-1" },
                     { key: "unlocks", label: "AI 解锁", cls: "w-[126px] px-1" },
                   ] as ReadonlyArray<{
                     key: SortKey;
@@ -3123,7 +3324,7 @@ export function SpeedTestPage({
                     </button>
                   </th>
                 ))}
-                <th className="w-[204px] whitespace-nowrap px-1.5 py-2.5 text-right font-medium">
+                <th className="w-[198px] whitespace-nowrap px-1 py-2.5 text-right font-medium">
                   操作
                 </th>
               </tr>
@@ -3138,39 +3339,62 @@ export function SpeedTestPage({
                   sourceName,
                   regionCode,
                   regionLabel,
-                }) => (
-                  <SpeedTestRow
-                    key={node.id}
-                    node={node}
-                    snap={snap}
-                    healthHint={healthHint}
-                    sourceName={sourceName}
-                    regionCode={regionCode}
-                    regionLabel={regionLabel}
-                    isSelected={validSelectedIds.has(node.id)}
-                    isActiveNode={runtime.active_node_id === node.id}
-                    isSingleMode={isSingleMode}
-                    isFlashing={recentFlashIds.has(node.id)}
-                    isProbingThis={isRunning && probeActiveNodeIdSet.has(node.id)}
-                    isSwitchingThis={switchingNodeId === node.id}
-                    isProbeActionDisabled={isProbeActionDisabled}
-                    isBlockedByBenchmark={isBlockedByBenchmark}
-                    preaccelEnabled={config.preaccel.enabled}
-                    skip443Native={config.preaccel.skip_443_native}
-                    hasEnabledRelay={hasEnabledPreAccelRelay}
-                    enabledRelays={enabledPreAccelRelays}
-                    isTogglingPreAccel={togglingPreAccelNodeId === node.id}
-                    probeTimestampIdSets={probeTimestampIdSets}
-                    dict={dict}
-                    onRowMouseDown={handleRowMouseDown}
-                    onRowMouseEnter={handleRowMouseEnter}
-                    onRowClick={handleRowClick}
-                    onCheckboxClick={handleRowCheckboxClick}
-                    onSwitchToNode={handleSwitchToNode}
-                    onProbeNode={handleSingleNodeProbe}
-                    onTogglePreAccelOverride={handleToggleNodePreAccelOverride}
-                  />
-                )
+                }) => {
+                  const normalizedHost = node.server
+                    .trim()
+                    .toLowerCase()
+                    .replace(/^\[/, "")
+                    .replace(/\]$/, "")
+                    .replace(/\.+$/, "");
+                  const sameServerCount = normalizedHost
+                    ? (sameServerCountByHost.get(normalizedHost) ?? 1)
+                    : 1;
+                  const chainLabel = node.chain_dialer
+                    ? node.chain_dialer.kind === "node"
+                      ? (nodeNameById.get(node.chain_dialer.node_id) ?? node.chain_dialer.node_id)
+                      : (groupNameById.get(node.chain_dialer.group_id) ?? node.chain_dialer.group_id)
+                    : null;
+                  return (
+                    <SpeedTestRow
+                      key={node.id}
+                      node={node}
+                      snap={snap}
+                      healthHint={healthHint}
+                      sourceName={sourceName}
+                      regionCode={regionCode}
+                      regionLabel={regionLabel}
+                      chainLabel={chainLabel}
+                      sameServerCount={sameServerCount}
+                      uiLang={uiLang}
+                      isSelected={validSelectedIds.has(node.id)}
+                      isActiveNode={runtime.active_node_id === node.id}
+                      isSingleMode={isSingleMode}
+                      isFlashing={recentFlashIds.has(node.id)}
+                      isProbingThis={isRunning && probeActiveNodeIdSet.has(node.id)}
+                      isSwitchingThis={switchingNodeId === node.id}
+                      isProbeActionDisabled={isProbeActionDisabled}
+                      isBlockedByBenchmark={isBlockedByBenchmark}
+                      preaccelEnabled={config.preaccel.enabled}
+                      skip443Native={config.preaccel.skip_443_native}
+                      hasEnabledRelay={hasEnabledPreAccelRelay}
+                      enabledRelays={enabledPreAccelRelays}
+                      isTogglingPreAccel={togglingPreAccelNodeId === node.id}
+                      probeTimestampIdSets={probeTimestampIdSets}
+                      dict={dict}
+                      onRowMouseDown={handleRowMouseDown}
+                      onRowMouseEnter={handleRowMouseEnter}
+                      onRowClick={handleRowClick}
+                      onCheckboxClick={handleRowCheckboxClick}
+                      onSwitchToNode={handleSwitchToNode}
+                      onProbeNode={handleSingleNodeProbe}
+                      onTogglePreAccelOverride={handleToggleNodePreAccelOverride}
+                      onOpenChainModal={handleOpenChainBindSingle}
+                      onOpenCloneModal={handleOpenChainCloneSingle}
+                      onRequestRenameNode={handleRequestRenameNode}
+                      onRequestDeleteNode={handleRequestDeleteNode}
+                    />
+                  );
+                }
               )}
 
               {pagedRows.length === 0 && (
@@ -3310,6 +3534,46 @@ export function SpeedTestPage({
           />
         </Suspense>
       )}
+
+      <ChainProxyModal
+        open={chainModalState.open}
+        mode={chainModalState.mode}
+        targetNodes={chainModalState.targetNodes}
+        allNodes={nodes}
+        groups={groups}
+        probes={probes}
+        subNameById={subNameById}
+        dict={dict}
+        busy={chainModalBusy}
+        error={chainModalError}
+        onClose={handleCloseChainModal}
+        onSubmitBind={handleSubmitChainBind}
+        onSubmitClone={handleSubmitChainClone}
+      />
+
+      <RenameCloneNodeModal
+        node={renameTargetNode}
+        dict={dict}
+        busy={renameBusy}
+        error={renameError}
+        onClose={() => {
+          if (!renameBusy) {
+            setRenameTargetNode(null);
+            setRenameError(null);
+          }
+        }}
+        onConfirm={handleConfirmRenameNode}
+      />
+
+      <DeleteCloneNodeModal
+        node={deleteTargetNode}
+        dict={dict}
+        busy={deleteBusy}
+        onClose={() => {
+          if (!deleteBusy) setDeleteTargetNode(null);
+        }}
+        onConfirm={handleConfirmDeleteNode}
+      />
     </div>
   );
 }

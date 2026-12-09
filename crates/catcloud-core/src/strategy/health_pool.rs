@@ -39,6 +39,14 @@ pub const SESSION_STORM_COOLDOWN_SECS: u64 = 900;
 /// Base score penalty applied after a confirmed high-concurrency session storm.
 pub const SESSION_STORM_PENALTY_BASE: f64 = 240.0;
 
+/// Independent cooldown duration (15 minutes) applied to a switched-out node after consecutive
+/// account-guard L1 TLS-stall timeouts, preventing immediate bounce-back without mislabeling an
+/// unswitched active node as hard-offline `"cooldown"`.
+pub const L1_STALL_COOLDOWN_SECS: u64 = 900;
+
+/// Base score penalty applied while a switched-out node is inside active `l1_stall_cooldown`.
+pub const L1_STALL_PENALTY_BASE: f64 = 180.0;
+
 /// Consecutive 2/2 `FullHealthy` probes required to lift cooldown / backoff.
 pub const RECOVERY_STREAK_REQUIRED: u32 = 2;
 
@@ -91,6 +99,11 @@ pub struct RuntimeNodeHealth {
     /// Dedicated cooldown deadline for confirmed session storms (`>= 900s`), monotonic `max`
     /// and immune to routine L0 probe resets (`reset_node`).
     pub storm_cooldown_until: Option<Instant>,
+    /// Independent 15-minute demotion cooldown applied ONLY after a node is switched out due to
+    /// consecutive account-guard L1 TLS-stall timeouts. Intentionally excluded from
+    /// [`Self::effective_cooldown_until`] so an active node is never falsely marked red `"cooldown"`,
+    /// yet immune to 25s light 204 probes and routine L0 `reset_node_at` whitewashing.
+    pub l1_stall_cooldown_until: Option<Instant>,
     pub recovery_streak: u32,
     pub probation_remaining: u8,
     pub last_probed_at: Option<Instant>,
@@ -112,6 +125,57 @@ impl RuntimeNodeHealth {
     /// Returns `true` while the node is actively inside its storm strong-cooldown window.
     pub fn is_in_storm_cooldown(&self, now: Instant) -> bool {
         self.storm_cooldown_until.is_some_and(|until| until > now)
+    }
+
+    /// Returns `true` while the node is actively inside its independent L1 TLS-stall cooldown window.
+    pub fn is_in_l1_stall_cooldown(&self, now: Instant) -> bool {
+        self.l1_stall_cooldown_until.is_some_and(|until| until > now)
+    }
+
+    /// Remaining L1 TLS-stall cooldown duration in whole seconds (rounded up to at least 1s while active).
+    pub fn l1_stall_cooldown_remaining_sec(&self, now: Instant) -> u64 {
+        let Some(until) = self.l1_stall_cooldown_until else {
+            return 0;
+        };
+        let Some(rem) = until.checked_duration_since(now) else {
+            return 0;
+        };
+        if rem.is_zero() {
+            return 0;
+        }
+        let secs = rem.as_secs();
+        if rem.subsec_nanos() > 0 {
+            secs.saturating_add(1)
+        } else {
+            secs
+        }
+    }
+
+    /// Effective runtime score penalty at monotonic timestamp `now`, incorporating active
+    /// `l1_stall_cooldown` (`L1_STALL_PENALTY_BASE`) while dropping expired pure L1-stall residual
+    /// penalties once the 15-minute window has elapsed.
+    pub fn effective_penalty_score(&self, now: Instant) -> f64 {
+        let base = if self.penalty_score.is_finite() && self.penalty_score > 0.0 {
+            self.penalty_score
+        } else {
+            0.0
+        };
+        if self.is_in_l1_stall_cooldown(now) {
+            base.max(L1_STALL_PENALTY_BASE)
+        } else if self.l1_stall_cooldown_until.is_some()
+            && self.backoff_stage == 0
+            && self.cooldown_until.is_none()
+            && self.storm_cooldown_until.is_none()
+            && self.probation_remaining == 0
+            && !matches!(
+                self.last_health,
+                Some(RuntimeDualHealth::Degraded | RuntimeDualHealth::Failed)
+            )
+        {
+            0.0
+        } else {
+            base
+        }
     }
 
     /// Returns `true` while the node is actively inside its backoff or storm cooldown window.
@@ -139,10 +203,12 @@ impl RuntimeNodeHealth {
         }
     }
 
-    /// Returns `true` if this node still carries any active cooldown, backoff, penalty, or probation.
+    /// Returns `true` if this node still carries any active cooldown, L1 stall cooldown, backoff,
+    /// penalty, or probation.
     pub fn needs_recovery_attention(&self) -> bool {
         self.cooldown_until.is_some()
             || self.storm_cooldown_until.is_some()
+            || self.l1_stall_cooldown_until.is_some()
             || self.backoff_stage > 0
             || self.penalty_score > 1e-6
             || self.probation_remaining > 0
@@ -152,10 +218,12 @@ impl RuntimeNodeHealth {
     pub fn status_label(&self, now: Instant) -> &'static str {
         if self.is_in_cooldown(now) {
             "cooldown"
+        } else if self.is_in_l1_stall_cooldown(now) {
+            "degraded"
         } else if self.probation_remaining > 0 {
             "probation"
         } else if self.backoff_stage > 0
-            || self.penalty_score > 1e-6
+            || self.effective_penalty_score(now) > 1e-6
             || matches!(
                 self.last_health,
                 Some(RuntimeDualHealth::Degraded | RuntimeDualHealth::Failed)
@@ -173,14 +241,17 @@ impl RuntimeNodeHealth {
             "storm_cooldown".to_string()
         } else if self.is_in_cooldown(now) {
             format!("cooldown_s{}", self.backoff_stage.max(1))
+        } else if self.is_in_l1_stall_cooldown(now) {
+            "l1_stall_cooldown".to_string()
         } else if self.probation_remaining > 0 {
             "probation".to_string()
         } else if self.backoff_stage > 0
             || self.cooldown_until.is_some()
             || self.storm_cooldown_until.is_some()
+            || self.l1_stall_cooldown_until.is_some()
         {
             "recovery_pending".to_string()
-        } else if self.penalty_score > 1e-6
+        } else if self.effective_penalty_score(now) > 1e-6
             || matches!(
                 self.last_health,
                 Some(RuntimeDualHealth::Degraded | RuntimeDualHealth::Failed)
@@ -201,22 +272,32 @@ impl RuntimeNodeHealth {
             let rem = self.cooldown_remaining_sec(now);
             let stage = self.backoff_stage.max(1);
             format!("连续探测超时，冷却退避中（第 {stage} 阶，剩余 {rem}s）")
+        } else if self.is_in_l1_stall_cooldown(now) {
+            let rem = self.l1_stall_cooldown_remaining_sec(now);
+            format!("近期连续保号 TLS 慢握手超时，冷却保护中（剩余 {rem}s）")
         } else if self.probation_remaining > 0 {
             "恢复观察中（半罚分保护，避免抖动回切）".to_string()
         } else if self.backoff_stage > 0
             || self.cooldown_until.is_some()
             || self.storm_cooldown_until.is_some()
+            || self.l1_stall_cooldown_until.is_some()
         {
             if self.recovery_streak > 0 {
                 format!(
                     "恢复观察中（已连续通过 {}/{} 次双源检测）",
                     self.recovery_streak, RECOVERY_STREAK_REQUIRED
                 )
+            } else if self.l1_stall_cooldown_until.is_some()
+                && self.backoff_stage == 0
+                && self.cooldown_until.is_none()
+                && self.storm_cooldown_until.is_none()
+            {
+                "近期保号 TLS 慢握手冷却到期，等待恢复复测".to_string()
             } else {
                 "连续探测超时，冷却到期等待恢复复测".to_string()
             }
         } else if matches!(self.last_health, Some(RuntimeDualHealth::Degraded))
-            || self.penalty_score > 1e-6
+            || self.effective_penalty_score(now) > 1e-6
         {
             "双源半残降权（仅单侧探测通过）".to_string()
         } else if matches!(self.last_health, Some(RuntimeDualHealth::Failed)) {
@@ -315,6 +396,20 @@ impl NodeHealthPool {
             return;
         }
 
+        // Likewise, while a switched-out node is inside an unexpired L1 TLS-stall cooldown,
+        // 25s lightweight 204 `FullHealthy` probes must NEVER whitewash `l1_stall_cooldown_until`
+        // or its demotion penalty (still refreshing `last_probed_at` so sweeps respect cadence).
+        if health == RuntimeDualHealth::FullHealthy && entry.is_in_l1_stall_cooldown(now) {
+            entry.last_probed_at = Some(now);
+            entry.last_probed_at_utc_ms = Some(probed_at_ms);
+            if was_needing_recovery {
+                entry.last_recovery_check_at = Some(now);
+            }
+            entry.penalty_score = entry.penalty_score.max(L1_STALL_PENALTY_BASE);
+            entry.recovery_streak = 0;
+            return;
+        }
+
         entry.last_probed_at = Some(now);
         entry.last_probed_at_utc_ms = Some(probed_at_ms);
         if was_needing_recovery {
@@ -335,31 +430,43 @@ impl NodeHealthPool {
             RuntimeDualHealth::FullHealthy => {
                 entry.last_health = Some(RuntimeDualHealth::FullHealthy);
 
-                // Never lift an unexpired session-storm strong cooldown early on light probes.
-                if entry.is_in_storm_cooldown(now) {
+                // Never lift an unexpired session-storm or L1-stall cooldown early on light probes.
+                if entry.is_in_storm_cooldown(now) || entry.is_in_l1_stall_cooldown(now) {
                     entry.recovery_streak = 0;
                     return;
                 }
 
                 let in_cooldown_or_unrecovered = entry.cooldown_until.is_some()
                     || entry.storm_cooldown_until.is_some()
+                    || entry.l1_stall_cooldown_until.is_some()
                     || entry.backoff_stage > 0
                     || (entry.penalty_score > 1e-6 && entry.probation_remaining == 0);
 
                 if in_cooldown_or_unrecovered {
                     entry.recovery_streak = entry.recovery_streak.saturating_add(1);
                     if entry.recovery_streak >= RECOVERY_STREAK_REQUIRED {
+                        let pure_l1_stall_expired = entry.l1_stall_cooldown_until.is_some()
+                            && entry.backoff_stage == 0
+                            && entry.cooldown_until.is_none()
+                            && entry.storm_cooldown_until.is_none()
+                            && !entry.is_in_l1_stall_cooldown(now);
                         entry.cooldown_until = None;
                         entry.storm_cooldown_until = None;
+                        entry.l1_stall_cooldown_until = None;
                         entry.backoff_stage = 0;
                         entry.recovery_streak = 0;
-                        let halved = (entry.penalty_score * 0.5).max(0.0);
-                        if halved > 1e-6 {
-                            entry.penalty_score = halved;
-                            entry.probation_remaining = 1;
-                        } else {
+                        if pure_l1_stall_expired {
                             entry.penalty_score = 0.0;
                             entry.probation_remaining = 0;
+                        } else {
+                            let halved = (entry.penalty_score * 0.5).max(0.0);
+                            if halved > 1e-6 {
+                                entry.penalty_score = halved;
+                                entry.probation_remaining = 1;
+                            } else {
+                                entry.penalty_score = 0.0;
+                                entry.probation_remaining = 0;
+                            }
                         }
                     }
                 } else if entry.probation_remaining > 0 {
@@ -373,6 +480,7 @@ impl NodeHealthPool {
                     entry.backoff_stage = 0;
                     entry.cooldown_until = None;
                     entry.storm_cooldown_until = None;
+                    entry.l1_stall_cooldown_until = None;
                     entry.recovery_streak = 0;
                     entry.probation_remaining = 0;
                 }
@@ -384,9 +492,10 @@ impl NodeHealthPool {
                 if entry.backoff_stage > 0
                     || entry.cooldown_until.is_some()
                     || entry.storm_cooldown_until.is_some()
+                    || entry.l1_stall_cooldown_until.is_some()
                 {
-                    // Still recovering from a hard failure: do not clear backoff and do not
-                    // reduce existing heavy penalty or shorten an active storm cooldown.
+                    // Still recovering from a hard failure or L1-stall demotion: do not clear
+                    // backoff and do not reduce existing heavy penalty or shorten active cooldowns.
                     if !entry.is_in_cooldown(now) && entry.backoff_stage > 0 {
                         let secs = backoff_cooldown_secs(entry.backoff_stage);
                         let next_until = now + Duration::from_secs(secs);
@@ -469,6 +578,73 @@ impl NodeHealthPool {
         entry.probation_remaining = 0;
     }
 
+    /// Record an independent 15-minute L1 TLS-stall cooldown for a switched-out node (`node_id`),
+    /// demoting it in candidate scoring (`L1_STALL_PENALTY_BASE = 180.0`) without mixing into
+    /// `effective_cooldown_until` or whitewashing on 25s lightweight 204 probes / L0 resets.
+    pub fn record_l1_stall_cooldown(&mut self, node_id: &str, now: Instant) {
+        self.record_l1_stall_cooldown_at_utc(
+            node_id,
+            now,
+            chrono::Utc::now().timestamp_millis(),
+        );
+    }
+
+    /// Deterministic UTC-stamped variant of [`Self::record_l1_stall_cooldown`].
+    pub fn record_l1_stall_cooldown_at_utc(
+        &mut self,
+        node_id: &str,
+        now: Instant,
+        probed_at_ms: i64,
+    ) {
+        let trimmed = node_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let entry = self.nodes.entry(trimmed.to_string()).or_default();
+        let stall_until = now + Duration::from_secs(L1_STALL_COOLDOWN_SECS);
+        entry.last_probed_at = Some(now);
+        entry.last_probed_at_utc_ms = Some(probed_at_ms);
+        entry.l1_stall_cooldown_until = Some(
+            entry
+                .l1_stall_cooldown_until
+                .map_or(stall_until, |prev| prev.max(stall_until)),
+        );
+        entry.penalty_score = entry.penalty_score.max(L1_STALL_PENALTY_BASE);
+        entry.recovery_streak = 0;
+        entry.probation_remaining = 0;
+    }
+
+    /// Returns `true` when `node_id` is currently inside an active L1 TLS-stall cooldown window.
+    pub fn is_in_l1_stall_cooldown(&self, node_id: &str, now: Instant) -> bool {
+        self.nodes
+            .get(node_id)
+            .is_some_and(|entry| entry.is_in_l1_stall_cooldown(now))
+    }
+
+    /// Clear `l1_stall_cooldown_until` for `node_id` (intended to be called ONLY after real
+    /// account-guard L1 `Clean` verification succeeds or on explicit manual clear), without
+    /// whitewashing any independent active session-storm or failure-backoff cooldown.
+    pub fn clear_l1_stall_cooldown(&mut self, node_id: &str) {
+        let Some(entry) = self.nodes.get_mut(node_id) else {
+            return;
+        };
+        if entry.l1_stall_cooldown_until.take().is_none() {
+            return;
+        }
+        let has_other_hard_state = entry.storm_cooldown_until.is_some()
+            || entry.cooldown_until.is_some()
+            || entry.backoff_stage > 0;
+        if !has_other_hard_state {
+            if matches!(entry.last_health, Some(RuntimeDualHealth::Degraded)) {
+                entry.penalty_score = entry.penalty_score.min(DEGRADED_PENALTY_CAP);
+            } else if !matches!(entry.last_health, Some(RuntimeDualHealth::Failed)) {
+                entry.penalty_score = 0.0;
+                entry.probation_remaining = 0;
+                entry.recovery_streak = 0;
+            }
+        }
+    }
+
     /// Round-robin selector for lightweight background 204 sweeps of non-cooling group members.
     ///
     /// Picks up to `batch_size` distinct members (excluding `exclude_active` and any node in
@@ -502,7 +678,7 @@ impl NodeHealthPool {
                 continue;
             }
             if let Some(entry) = self.nodes.get(raw_id) {
-                if entry.is_in_cooldown(now) {
+                if entry.is_in_cooldown(now) || entry.is_in_l1_stall_cooldown(now) {
                     continue;
                 }
                 if let Some(last) = entry.last_probed_at {
@@ -544,7 +720,10 @@ impl NodeHealthPool {
             let Some(entry) = self.nodes.get(id) else {
                 continue;
             };
-            if !entry.needs_recovery_attention() || entry.is_in_cooldown(now) {
+            if !entry.needs_recovery_attention()
+                || entry.is_in_cooldown(now)
+                || entry.is_in_l1_stall_cooldown(now)
+            {
                 continue;
             }
             let last_check = entry.last_recovery_check_at.or(entry.last_probed_at);
@@ -585,7 +764,9 @@ impl NodeHealthPool {
                 NodeHealthHintDto {
                     latency_ms,
                     status: status.to_string(),
-                    cooldown_remaining_sec: entry.cooldown_remaining_sec(now),
+                    cooldown_remaining_sec: entry
+                        .cooldown_remaining_sec(now)
+                        .max(entry.l1_stall_cooldown_remaining_sec(now)),
                     reason: entry.reason_zh(now),
                     stage: entry.stage_label(now),
                     probed_at_ms: entry.last_probed_at_utc_ms,
@@ -654,17 +835,37 @@ impl NodeHealthPool {
     }
 
     /// Deterministic timestamp variant of [`Self::reset_node`].
+    ///
+    /// Preserves any unexpired `storm_cooldown_until` or `l1_stall_cooldown_until` so routine L0
+    /// connectivity probes never whitewash high-concurrency storms or consecutive L1 TLS stalls;
+    /// clearing `l1_stall_cooldown_until` early requires real L1 `Clean` verification via
+    /// [`Self::clear_l1_stall_cooldown`] or explicit [`Self::force_clear_node`].
     pub fn reset_node_at(&mut self, node_id: &str, now: Instant) {
         let Some(entry) = self.nodes.get_mut(node_id) else {
             return;
         };
-        if let Some(storm_until) = entry.storm_cooldown_until.filter(|&u| u > now) {
+        let active_storm = entry.storm_cooldown_until.filter(|&u| u > now);
+        let active_l1_stall = entry.l1_stall_cooldown_until.filter(|&u| u > now);
+        if let Some(storm_until) = active_storm {
             entry.cooldown_until = Some(storm_until);
+            entry.storm_cooldown_until = Some(storm_until);
+            entry.l1_stall_cooldown_until = active_l1_stall;
             entry.backoff_stage = entry.backoff_stage.max(MAX_BACKOFF_STAGE);
             entry.penalty_score = entry.penalty_score.max(SESSION_STORM_PENALTY_BASE);
             entry.recovery_streak = 0;
             entry.probation_remaining = 0;
             entry.last_health = Some(RuntimeDualHealth::Failed);
+        } else if let Some(l1_until) = active_l1_stall {
+            entry.ewma_latency_ms = None;
+            entry.last_raw_latency_ms = None;
+            entry.last_health = None;
+            entry.backoff_stage = 0;
+            entry.cooldown_until = None;
+            entry.storm_cooldown_until = None;
+            entry.l1_stall_cooldown_until = Some(l1_until);
+            entry.penalty_score = L1_STALL_PENALTY_BASE;
+            entry.recovery_streak = 0;
+            entry.probation_remaining = 0;
         } else {
             self.nodes.remove(node_id);
         }
@@ -1295,5 +1496,218 @@ mod tests {
         assert!(pool.is_in_cooldown("tw02", t_after));
         pool.force_clear_node("tw02");
         assert!(pool.get("tw02").is_none());
+    }
+
+    #[test]
+    fn l1_stall_cooldown_resists_light_204_and_l0_reset_and_demotes_candidate_ranking() {
+        let mut pool = NodeHealthPool::new();
+        let t0 = Instant::now();
+        let ts0 = 1_796_000_000_000_i64;
+
+        // 1. Healthy node switches out after consecutive L1 TLS-stall timeouts -> record cooldown.
+        pool.record_probe_result_at_utc("n-stall", RuntimeDualHealth::FullHealthy, Some(55.0), t0, ts0);
+        pool.record_l1_stall_cooldown_at_utc("n-stall", t0, ts0 + 1000);
+
+        let h0 = pool.get("n-stall").expect("tracked");
+        assert!(h0.is_in_l1_stall_cooldown(t0));
+        assert!(pool.is_in_l1_stall_cooldown("n-stall", t0));
+        assert_eq!(h0.l1_stall_cooldown_remaining_sec(t0), L1_STALL_COOLDOWN_SECS);
+        // Must NOT be mixed into `effective_cooldown_until` (never falsely marks red `"cooldown"`).
+        assert!(!h0.is_in_cooldown(t0));
+        assert_eq!(h0.effective_cooldown_until(), None);
+        assert_eq!(h0.status_label(t0), "degraded");
+        assert_eq!(h0.stage_label(t0), "l1_stall_cooldown");
+        assert!(h0.needs_recovery_attention());
+        let reason0 = h0.reason_zh(t0);
+        assert!(
+            reason0.contains("保号 TLS 慢握手超时") && reason0.contains("900s"),
+            "reason={reason0}"
+        );
+        assert!((h0.effective_penalty_score(t0) - L1_STALL_PENALTY_BASE).abs() < 1e-6);
+        assert!(h0.penalty_score >= L1_STALL_PENALTY_BASE);
+
+        // 2. 25s lightweight 204 `FullHealthy` probe must NOT whitewash active `l1_stall_cooldown`,
+        //    while still refreshing `last_probed_at` and `last_probed_at_utc_ms`.
+        let t1 = t0 + Duration::from_secs(25);
+        let ts1 = ts0 + 25_000;
+        pool.record_probe_result_at_utc("n-stall", RuntimeDualHealth::FullHealthy, Some(42.0), t1, ts1);
+        let h1 = pool.get("n-stall").unwrap();
+        assert!(h1.is_in_l1_stall_cooldown(t1));
+        assert_eq!(h1.last_probed_at, Some(t1));
+        assert_eq!(h1.last_probed_at_utc_ms, Some(ts1));
+        assert!((h1.effective_penalty_score(t1) - L1_STALL_PENALTY_BASE).abs() < 1e-6);
+        assert_eq!(h1.recovery_streak, 0);
+
+        // 3. Routine L0 `reset_node_at` must NOT whitewash unexpired `l1_stall_cooldown`.
+        let t2 = t0 + Duration::from_secs(40);
+        pool.reset_node_at("n-stall", t2);
+        let h2 = pool.get("n-stall").expect("preserved by unexpired l1_stall_cooldown");
+        assert!(h2.is_in_l1_stall_cooldown(t2));
+        assert!((h2.effective_penalty_score(t2) - L1_STALL_PENALTY_BASE).abs() < 1e-6);
+
+        // 4. Verify scoring demotion in `evaluate_group_candidates_with_runtime`:
+        //    healthy backup (`n-backup`) beats the slightly faster L1-stalled old node (`n-stall`).
+        let mk_node = |id: &str| crate::models::ProxyNode {
+            id: id.to_string(),
+            sub_id: "sub-1".to_string(),
+            name: id.to_string(),
+            protocol: "trojan".to_string(),
+            server: format!("{id}.example.invalid"),
+            port: 443,
+            region_code: "TW".to_string(),
+            multiplier: 1.0,
+            is_443_native: true,
+            enabled: true,
+            ..Default::default()
+        };
+        let nodes = vec![mk_node("n-stall"), mk_node("n-backup")];
+        let mut snaps = HashMap::new();
+        snaps.insert(
+            "n-stall".to_string(),
+            crate::models::ProbeSnapshot {
+                node_id: "n-stall".to_string(),
+                tested_at: "2026-12-09T00:00:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(40.0),
+                up_mbps: Some(12.0),
+                down_mbps: Some(150.0),
+                google_clean: Some(true),
+                keepalive_60s_ok: Some(true),
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "n-backup".to_string(),
+            crate::models::ProbeSnapshot {
+                node_id: "n-backup".to_string(),
+                tested_at: "2026-12-09T00:00:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(50.0),
+                up_mbps: Some(10.0),
+                down_mbps: Some(120.0),
+                google_clean: Some(true),
+                keepalive_60s_ok: Some(true),
+                ..Default::default()
+            },
+        );
+        let group = crate::models::MultiGroup {
+            id: "g-ai".to_string(),
+            name: "AI".to_string(),
+            member_node_ids: vec!["n-stall".to_string(), "n-backup".to_string()],
+            ..Default::default()
+        };
+        let eval = crate::strategy::evaluator::evaluate_group_candidates_with_runtime(
+            &group,
+            &nodes,
+            &snaps,
+            Some(&pool),
+            t2,
+        )
+        .expect("evaluate candidates");
+        assert_eq!(
+            eval.healthy_candidates.first().map(|c| c.node_id.as_str()),
+            Some("n-backup"),
+            "active l1_stall_cooldown penalty must demote n-stall below healthy n-backup"
+        );
+
+        // 5. Explicit `clear_l1_stall_cooldown` (real L1 Clean verification) clears immediately.
+        pool.clear_l1_stall_cooldown("n-stall");
+        let h_cleared = pool.get("n-stall").unwrap();
+        assert!(!h_cleared.is_in_l1_stall_cooldown(t2));
+        assert_eq!(h_cleared.l1_stall_cooldown_until, None);
+        assert!((h_cleared.effective_penalty_score(t2) - 0.0).abs() < 1e-6);
+        assert_eq!(h_cleared.stage_label(t2), "healthy");
+
+        // 6. Expiry path: after 900s, cooldown expires and `effective_penalty_score` drops to 0.0,
+        //    and routine `reset_node_at` or two `FullHealthy` probes clean it up completely.
+        pool.record_l1_stall_cooldown_at_utc("n-exp", t0, ts0);
+        let t_after = t0 + Duration::from_secs(L1_STALL_COOLDOWN_SECS + 5);
+        assert!(!pool.is_in_l1_stall_cooldown("n-exp", t_after));
+        assert_eq!(pool.get("n-exp").unwrap().l1_stall_cooldown_remaining_sec(t_after), 0);
+        assert!((pool.get("n-exp").unwrap().effective_penalty_score(t_after) - 0.0).abs() < 1e-6);
+        pool.record_probe_result("n-exp", RuntimeDualHealth::FullHealthy, Some(50.0), t_after);
+        pool.record_probe_result(
+            "n-exp",
+            RuntimeDualHealth::FullHealthy,
+            Some(48.0),
+            t_after + Duration::from_secs(60),
+        );
+        assert_eq!(pool.get("n-exp").unwrap().l1_stall_cooldown_until, None);
+
+        // 7. `clear_l1_stall_cooldown` must NEVER wipe an independent active `storm_cooldown_until`.
+        pool.record_session_storm_failure("n-both", t0);
+        pool.record_l1_stall_cooldown("n-both", t0);
+        pool.clear_l1_stall_cooldown("n-both");
+        let h_both = pool.get("n-both").unwrap();
+        assert_eq!(h_both.l1_stall_cooldown_until, None);
+        assert!(h_both.is_in_storm_cooldown(t0));
+        assert!(h_both.penalty_score >= SESSION_STORM_PENALTY_BASE);
+    }
+
+    #[test]
+    fn pure_l1_stall_expiry_clears_without_probation_regression_and_hints_expose_countdown() {
+        let mut pool = NodeHealthPool::new();
+        let t0 = Instant::now();
+        let ts0 = 1_796_100_000_000_i64;
+
+        pool.record_l1_stall_cooldown_at_utc("n-l1", t0, ts0);
+
+        // 1. Active L1 stall cooldown: `build_hints_snapshot` MUST expose remaining seconds matching
+        //    the Chinese reason text instead of returning `cooldown_remaining_sec = 0`.
+        let t_mid = t0 + Duration::from_secs(123);
+        let hints_mid = pool.build_hints_snapshot(t_mid);
+        let hint_mid = hints_mid.get("n-l1").expect("l1 hint present");
+        let expected_rem = L1_STALL_COOLDOWN_SECS - 123;
+        assert_eq!(hint_mid.cooldown_remaining_sec, expected_rem);
+        assert_eq!(hint_mid.stage, "l1_stall_cooldown");
+        assert!(
+            hint_mid.reason.contains(&format!("剩余 {expected_rem}s")),
+            "reason must match DTO cooldown_remaining_sec: {}",
+            hint_mid.reason
+        );
+
+        // 2. After 900s expiry, two consecutive 204 FullHealthy probes MUST zero penalty_score and
+        //    probation_remaining cleanly (NEVER regress back to `"probation"` with 90.0 penalty!).
+        let t_after = t0 + Duration::from_secs(L1_STALL_COOLDOWN_SECS + 5);
+        assert_eq!(pool.build_hints_snapshot(t_after)["n-l1"].cooldown_remaining_sec, 0);
+        assert_eq!(pool.get("n-l1").unwrap().status_label(t_after), "healthy");
+
+        pool.record_probe_result("n-l1", RuntimeDualHealth::FullHealthy, Some(48.0), t_after);
+        pool.record_probe_result(
+            "n-l1",
+            RuntimeDualHealth::FullHealthy,
+            Some(46.0),
+            t_after + Duration::from_secs(65),
+        );
+        let t_done = t_after + Duration::from_secs(65);
+        let h_done = pool.get("n-l1").unwrap();
+        assert_eq!(h_done.l1_stall_cooldown_until, None);
+        assert_eq!(h_done.probation_remaining, 0);
+        assert!((h_done.penalty_score - 0.0).abs() < 1e-6);
+        assert_eq!(h_done.status_label(t_done), "healthy");
+        assert_eq!(h_done.stage_label(t_done), "healthy");
+        assert!(!h_done.needs_recovery_attention());
+
+        // 3. When combined with a real hard failure (`backoff_stage > 0`), recovery MUST still keep
+        //    its half-penalty probation guard after both cooldowns expire.
+        pool.record_probe_result("n-hard-l1", RuntimeDualHealth::Failed, None, t0);
+        pool.record_l1_stall_cooldown("n-hard-l1", t0);
+        pool.record_probe_result(
+            "n-hard-l1",
+            RuntimeDualHealth::FullHealthy,
+            Some(50.0),
+            t_after,
+        );
+        pool.record_probe_result(
+            "n-hard-l1",
+            RuntimeDualHealth::FullHealthy,
+            Some(50.0),
+            t_done,
+        );
+        let h_hard = pool.get("n-hard-l1").unwrap();
+        assert_eq!(h_hard.l1_stall_cooldown_until, None);
+        assert_eq!(h_hard.probation_remaining, 1);
+        assert!(h_hard.penalty_score > 0.0);
+        assert_eq!(h_hard.status_label(t_done), "probation");
     }
 }

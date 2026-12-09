@@ -154,13 +154,99 @@ pub async fn run_latency_probe(
     run_latency_probe_with_warmup(client, node_id, def, sample_count, do_warmup).await
 }
 
+#[derive(Debug, Clone)]
+struct LatencyAttemptFailure {
+    /// True when the attempt failed due to timeout or hard transport/connection errors (TLS
+    /// handshake timeout/error, connection reset/EOF, connection refused, DNS failure) rather
+    /// than receiving an HTTP 4xx/5xx status response.
+    is_transport_or_timeout: bool,
+    /// Concise error description preserving transport category keywords for UI diagnostics.
+    message: String,
+}
+
+fn classify_latency_reqwest_error(err: &reqwest::Error) -> LatencyAttemptFailure {
+    let mut parts: Vec<String> = vec![err.to_string()];
+    let mut source = std::error::Error::source(err);
+    while let Some(src) = source {
+        let text = src.to_string();
+        if !text.is_empty() && !parts.iter().any(|p| p == &text) {
+            parts.push(text);
+        }
+        source = std::error::Error::source(src);
+    }
+    let joined = parts.join(" | ");
+    let lower = joined.to_ascii_lowercase();
+
+    let is_timeout = err.is_timeout()
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline");
+    let is_tls = lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("handshake")
+        || lower.contains("certificate")
+        || lower.contains("x509");
+    let is_reset = lower.contains("connection reset")
+        || lower.contains("econnreset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("10054")
+        || lower.contains("connection closed before")
+        || lower.contains("forcibly closed");
+    let is_refused = lower.contains("connection refused")
+        || lower.contains("econnrefused")
+        || lower.contains("10061");
+    let is_dns = lower.contains("dns")
+        || lower.contains("no such host")
+        || lower.contains("failed to lookup")
+        || lower.contains("name or service not known");
+    let is_connect = err.is_connect()
+        || is_tls
+        || is_reset
+        || is_refused
+        || is_dns
+        || lower.contains("socks")
+        || lower.contains("proxy")
+        || lower.contains("eof");
+
+    let is_transport_or_timeout =
+        !err.is_status() && !err.is_builder() && (is_timeout || is_connect || err.is_request());
+
+    let root_reason = parts
+        .last()
+        .map(String::as_str)
+        .unwrap_or_else(|| parts[0].as_str());
+    let message = if is_timeout && is_tls {
+        format!("TLS handshake timeout: {root_reason}")
+    } else if is_timeout {
+        format!("request timed out: {root_reason}")
+    } else if is_tls {
+        format!("TLS handshake failed: {root_reason}")
+    } else if is_reset {
+        format!("connection reset / unexpected EOF: {root_reason}")
+    } else if is_refused {
+        format!("connection refused: {root_reason}")
+    } else if is_dns {
+        format!("DNS lookup failed: {root_reason}")
+    } else if err.is_connect() {
+        format!("connect failed: {root_reason}")
+    } else {
+        joined
+    };
+
+    LatencyAttemptFailure {
+        is_transport_or_timeout,
+        message,
+    }
+}
+
 async fn execute_single_latency_attempt(
     client: &reqwest::Client,
     method: Method,
     target_url: &str,
     expected_status: Option<u16>,
     timeout: Duration,
-) -> Result<f64, String> {
+) -> Result<f64, LatencyAttemptFailure> {
     let started = Instant::now();
     match client
         .request(method, target_url)
@@ -181,10 +267,13 @@ async fn execute_single_latency_attempt(
             if status_ok {
                 Ok(elapsed_ms)
             } else {
-                Err(format!("unexpected HTTP status {status}"))
+                Err(LatencyAttemptFailure {
+                    is_transport_or_timeout: false,
+                    message: format!("unexpected HTTP status {status}"),
+                })
             }
         }
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(classify_latency_reqwest_error(&err)),
     }
 }
 
@@ -206,6 +295,7 @@ async fn run_latency_probe_with_warmup(
     let target_url = def.target_url.trim();
 
     let mut warmup_ok_ms: Option<f64> = None;
+    let mut warmup_hard_fail = false;
     let mut last_error: Option<String> = None;
 
     if do_warmup {
@@ -222,8 +312,10 @@ async fn run_latency_probe_with_warmup(
                 warmup_ok_ms = Some(ms);
             }
             Err(err) => {
-                // Never abort on warmup failure; proceed to full sample attempts.
-                last_error = Some(err);
+                // Never abort on warmup failure alone; proceed to sample #1 so transient cold-start
+                // failures still recover while confirmed blackholes can early-stop right after sample #1.
+                warmup_hard_fail = err.is_transport_or_timeout;
+                last_error = Some(err.message);
             }
         }
     }
@@ -238,7 +330,9 @@ async fn run_latency_probe_with_warmup(
     };
 
     let mut timings: Vec<Option<f64>> = Vec::with_capacity(measured_count);
-    for _ in 0..measured_count {
+    let mut consecutive_hard_failures: usize = usize::from(warmup_hard_fail);
+    let mut early_stopped = false;
+    for sample_idx in 0..measured_count {
         match execute_single_latency_attempt(
             client,
             method.clone(),
@@ -248,10 +342,30 @@ async fn run_latency_probe_with_warmup(
         )
         .await
         {
-            Ok(ms) => timings.push(Some(ms)),
+            Ok(ms) => {
+                timings.push(Some(ms));
+                consecutive_hard_failures = 0;
+            }
             Err(err) => {
                 timings.push(None);
-                last_error = Some(err);
+                let is_hard = err.is_transport_or_timeout;
+                last_error = Some(err.message);
+                if is_hard {
+                    consecutive_hard_failures = consecutive_hard_failures.saturating_add(1);
+                    let hit_blackhole_early_stop = if do_warmup {
+                        warmup_hard_fail && sample_idx == 0 && sample_idx + 1 < measured_count
+                    } else {
+                        consecutive_hard_failures >= 2
+                            && sample_idx == 1
+                            && sample_idx + 1 < measured_count
+                    };
+                    if hit_blackhole_early_stop {
+                        early_stopped = true;
+                        break;
+                    }
+                } else {
+                    consecutive_hard_failures = 0;
+                }
             }
         }
     }
@@ -323,6 +437,21 @@ async fn run_latency_probe_with_warmup(
         };
     }
 
+    let detail = if early_stopped {
+        format!(
+            "blackhole_early_stop({} of {} samples failed): {}",
+            stats.total_count,
+            measured_count,
+            last_error.unwrap_or_else(|| "request timed out".to_string())
+        )
+    } else {
+        format!(
+            "all {} samples failed: {}",
+            stats.total_count,
+            last_error.unwrap_or_else(|| "request failed".to_string())
+        )
+    };
+
     ProbeResultRecord {
         node_id: node_id.to_string(),
         probe_id: def.id.clone(),
@@ -331,11 +460,7 @@ async fn run_latency_probe_with_warmup(
         latency_ms: None,
         jitter_ms: None,
         loss_pct: Some(stats.loss_pct),
-        detail: Some(format!(
-            "all {} samples failed: {}",
-            stats.total_count,
-            last_error.unwrap_or_else(|| "request failed".to_string())
-        )),
+        detail: Some(detail),
         ..Default::default()
     }
 }
@@ -4478,6 +4603,151 @@ mod tests {
         assert!(!rec_fail.ok);
         assert!(rec_fail.latency_ms.is_none());
         assert_eq!(rec_fail.loss_pct, Some(100.0));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn latency_probe_early_stops_on_consecutive_blackhole_timeout_or_hard_reset() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stall_hits = Arc::new(AtomicUsize::new(0));
+        let reset_hits = Arc::new(AtomicUsize::new(0));
+        let recover_hits = Arc::new(AtomicUsize::new(0));
+
+        let c_stall = Arc::clone(&stall_hits);
+        let c_reset = Arc::clone(&reset_hits);
+        let c_recover = Arc::clone(&recover_hits);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let c_stall = Arc::clone(&c_stall);
+                let c_reset = Arc::clone(&c_reset);
+                let c_recover = Arc::clone(&c_recover);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::with_capacity(1024);
+                    let mut tmp = [0u8; 512];
+                    loop {
+                        req_buf.clear();
+                        let mut eof = false;
+                        while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let n = socket.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                eof = true;
+                                break;
+                            }
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            if req_buf.len() > 8 * 1024 {
+                                eof = true;
+                                break;
+                            }
+                        }
+                        if eof && req_buf.is_empty() {
+                            break;
+                        }
+                        let req = String::from_utf8_lossy(&req_buf);
+                        let path = req
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/");
+                        match path {
+                            "/blackhole_timeout" => {
+                                c_stall.fetch_add(1, Ordering::SeqCst);
+                                sleep(Duration::from_secs(5)).await;
+                                break;
+                            }
+                            "/hard_drop" => {
+                                c_reset.fetch_add(1, Ordering::SeqCst);
+                                // Drop TCP connection immediately without any HTTP response.
+                                break;
+                            }
+                            "/hard_drop_then_ok" => {
+                                let idx = c_recover.fetch_add(1, Ordering::SeqCst);
+                                if idx == 0 {
+                                    break;
+                                }
+                                if socket
+                                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+
+        // 1. Consecutive timeout (warmup + sample #1) early-stops at 2 attempts instead of 4.
+        let def_timeout = ProbeDefinition {
+            id: "builtin_latency".to_string(),
+            target_url: format!("http://127.0.0.1:{port}/blackhole_timeout"),
+            method: "GET".to_string(),
+            expected_status: Some(204),
+            timeout_ms: 250,
+            ..Default::default()
+        };
+        let rec_timeout = run_latency_probe_with_warmup(&client, "n-dead", &def_timeout, 3, true).await;
+        assert!(!rec_timeout.ok);
+        assert!(rec_timeout.latency_ms.is_none());
+        assert_eq!(rec_timeout.loss_pct, Some(100.0));
+        assert_eq!(
+            stall_hits.load(Ordering::SeqCst),
+            2,
+            "blackhole timeout must early-stop after warmup + sample #1 (2 attempts, not 4)"
+        );
+        let detail_t = rec_timeout.detail.as_deref().unwrap_or("");
+        assert!(detail_t.contains("blackhole_early_stop"), "detail={detail_t}");
+        assert!(
+            detail_t.to_ascii_lowercase().contains("timed out"),
+            "timeout classification must be preserved in detail={detail_t}"
+        );
+
+        // 2. Consecutive hard connection drop (warmup + sample #1) early-stops at 2 attempts.
+        let def_drop = ProbeDefinition {
+            target_url: format!("http://127.0.0.1:{port}/hard_drop"),
+            timeout_ms: 1000,
+            ..def_timeout.clone()
+        };
+        let rec_drop = run_latency_probe_with_warmup(&client, "n-drop", &def_drop, 3, true).await;
+        assert!(!rec_drop.ok);
+        assert_eq!(rec_drop.loss_pct, Some(100.0));
+        assert_eq!(
+            reset_hits.load(Ordering::SeqCst),
+            2,
+            "hard drop must early-stop after warmup + sample #1 (2 attempts, not 4)"
+        );
+        let detail_d = rec_drop.detail.as_deref().unwrap_or("");
+        assert!(detail_d.contains("blackhole_early_stop"), "detail={detail_d}");
+
+        // 3. Warmup hard drop followed by sample #1 success must NOT early-stop (full recovery).
+        let def_recover = ProbeDefinition {
+            target_url: format!("http://127.0.0.1:{port}/hard_drop_then_ok"),
+            timeout_ms: 1000,
+            ..def_timeout
+        };
+        let rec_recover =
+            run_latency_probe_with_warmup(&client, "n-rec", &def_recover, 3, true).await;
+        assert!(rec_recover.ok, "detail={:?}", rec_recover.detail);
+        assert_eq!(rec_recover.loss_pct, Some(0.0));
+        assert_eq!(recover_hits.load(Ordering::SeqCst), 4);
 
         server.abort();
     }

@@ -21,6 +21,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   type DesktopAppCandidate,
+  LOCAL_CHAIN_CLONES_SUB_ID,
   type ProxyNode,
   type SubscriptionUpdateMode,
   catcloudApi,
@@ -53,6 +54,10 @@ export function ProcessAttachDrawer({
 }: ProcessAttachDrawerProps) {
   const bgCapture = useAppSelector((s) => s.bgTasks.capture);
   const subscriptions = useAppSelector((s) => s.subscriptions);
+  const updatableSubscriptions = useMemo(
+    () => subscriptions.filter((s) => s.id !== LOCAL_CHAIN_CLONES_SUB_ID && !s.nodes_locked),
+    [subscriptions]
+  );
   const allStoreNodes = useAppSelector((s) => s.nodes);
   const uiLang = useAppSelector((s) => s.config.personalization.ui_language);
   const dict = useUiDict(normalizeUiLanguage(uiLang));
@@ -87,7 +92,7 @@ export function ProcessAttachDrawer({
   );
   const [captureTargetMode, setCaptureTargetMode] = useState<"new" | "existing">("new");
   const [captureTargetSubId, setCaptureTargetSubId] = useState<string>(
-    () => subscriptions[0]?.id ?? ""
+    () => updatableSubscriptions[0]?.id ?? ""
   );
   const [importingOutcome, setImportingOutcome] = useState(false);
 
@@ -107,20 +112,23 @@ export function ProcessAttachDrawer({
     }
     setSelectedOutcomeIndices(new Set(outcome.nodes.map((_, idx) => idx)));
     setCaptureTargetMode("new");
-    if (subscriptions.length > 0 && !subscriptions.some((s) => s.id === captureTargetSubId)) {
-      setCaptureTargetSubId(subscriptions[0].id);
+    if (
+      updatableSubscriptions.length > 0 &&
+      !updatableSubscriptions.some((s) => s.id === captureTargetSubId)
+    ) {
+      setCaptureTargetSubId(updatableSubscriptions[0].id);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [outcome]);
 
   useEffect(() => {
-    if (subscriptions.length === 0) {
+    if (updatableSubscriptions.length === 0) {
       if (captureTargetMode === "existing") setCaptureTargetMode("new");
       if (captureTargetSubId !== "") setCaptureTargetSubId("");
-    } else if (!subscriptions.some((s) => s.id === captureTargetSubId)) {
-      setCaptureTargetSubId(subscriptions[0].id);
+    } else if (!updatableSubscriptions.some((s) => s.id === captureTargetSubId)) {
+      setCaptureTargetSubId(updatableSubscriptions[0].id);
     }
-  }, [subscriptions, captureTargetMode, captureTargetSubId]);
+  }, [updatableSubscriptions, captureTargetMode, captureTargetSubId]);
 
   const mountedRef = useRef(true);
   const openRef = useRef(open);
@@ -1084,11 +1092,11 @@ export function ProcessAttachDrawer({
 
                     <button
                       type="button"
-                      disabled={importingOutcome || subscriptions.length === 0}
+                      disabled={importingOutcome || updatableSubscriptions.length === 0}
                       onClick={() => setCaptureTargetMode("existing")}
                       title={
-                        subscriptions.length === 0
-                          ? "当前暂无已有分组，请先保存为新分组"
+                        updatableSubscriptions.length === 0
+                          ? "当前暂无可更新的已有分组，请先保存为新分组"
                           : "将本次勾选的节点替换或去重并入已有分组"
                       }
                       className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
@@ -1126,7 +1134,7 @@ export function ProcessAttachDrawer({
                           disabled={importingOutcome}
                           value={captureTargetSubId}
                           onChange={setCaptureTargetSubId}
-                          options={subscriptions.map((sub) => ({
+                          options={updatableSubscriptions.map((sub) => ({
                             value: sub.id,
                             label: `${sub.name}（现有 ${subNodeCountMap.get(sub.id) ?? 0} 个节点）`,
                           }))}

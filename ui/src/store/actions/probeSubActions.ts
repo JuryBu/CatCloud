@@ -1,7 +1,9 @@
 import {
+  type ChainDialerTarget,
   type ProbeKind,
   type ProbeRunSummary,
   type ProbeSnapshot,
+  type ProxyNode,
   type RefreshAllSubTrafficResult,
   type RefreshSubTrafficResult,
   type SubscriptionRecord,
@@ -1055,6 +1057,82 @@ export function createProbeSubActions(core: StoreCore) {
         },
         { mascot: "thinking", celebrate: true }
       );
+    },
+
+    async setNodesChainProxy(
+      nodeIds: string[],
+      chainTarget: ChainDialerTarget | null
+    ): Promise<number> {
+      const updated = await catcloudApi.setNodesChainProxy(nodeIds, chainTarget);
+      const [nodesRes, groupsRes, rtRes] = await Promise.allSettled([
+        catcloudApi.listNodes(),
+        catcloudApi.listGroups(),
+        catcloudApi.getRuntimeInfo(),
+      ]);
+      core.setState((prev) => ({
+        ...prev,
+        nodes: nodesRes.status === "fulfilled" ? nodesRes.value : prev.nodes,
+        groups: groupsRes.status === "fulfilled" ? groupsRes.value : prev.groups,
+        runtime: rtRes.status === "fulfilled" ? rtRes.value : prev.runtime,
+      }));
+      return updated;
+    },
+
+    async cloneNodeWithChain(params: {
+      sourceNodeId: string;
+      name?: string | null;
+      chainTarget: ChainDialerTarget | null;
+      addToGroupIds?: string[] | null;
+    }): Promise<ProxyNode> {
+      const created = await catcloudApi.cloneNodeWithChain(params);
+      const [subsRes, nodesRes, groupsRes, rtRes] = await Promise.allSettled([
+        catcloudApi.listSubscriptions(),
+        catcloudApi.listNodes(),
+        catcloudApi.listGroups(),
+        catcloudApi.getRuntimeInfo(),
+      ]);
+      core.setState((prev) => ({
+        ...prev,
+        subscriptions: subsRes.status === "fulfilled" ? subsRes.value : prev.subscriptions,
+        nodes: nodesRes.status === "fulfilled" ? nodesRes.value : prev.nodes,
+        groups: groupsRes.status === "fulfilled" ? groupsRes.value : prev.groups,
+        runtime: rtRes.status === "fulfilled" ? rtRes.value : prev.runtime,
+      }));
+      return created;
+    },
+
+    async renameNode(nodeId: string, newName: string): Promise<boolean> {
+      const renamed = await catcloudApi.renameNode(nodeId, newName);
+      const [nodesRes, rtRes] = await Promise.allSettled([
+        catcloudApi.listNodes(),
+        catcloudApi.getRuntimeInfo(),
+      ]);
+      core.setState((prev) => ({
+        ...prev,
+        nodes: nodesRes.status === "fulfilled" ? nodesRes.value : prev.nodes,
+        runtime: rtRes.status === "fulfilled" ? rtRes.value : prev.runtime,
+      }));
+      return renamed;
+    },
+
+    async deleteNode(nodeId: string): Promise<number> {
+      const removed = await catcloudApi.deleteNode(nodeId);
+      const [subsRes, nodesRes, groupsRes, probesRes, rtRes] = await Promise.allSettled([
+        catcloudApi.listSubscriptions(),
+        catcloudApi.listNodes(),
+        catcloudApi.listGroups(),
+        catcloudApi.listProbeSnapshots(),
+        catcloudApi.getRuntimeInfo(),
+      ]);
+      core.setState((prev) => ({
+        ...prev,
+        subscriptions: subsRes.status === "fulfilled" ? subsRes.value : prev.subscriptions,
+        nodes: nodesRes.status === "fulfilled" ? nodesRes.value : prev.nodes,
+        groups: groupsRes.status === "fulfilled" ? groupsRes.value : prev.groups,
+        probes: probesRes.status === "fulfilled" ? probesRes.value : prev.probes,
+        runtime: rtRes.status === "fulfilled" ? rtRes.value : prev.runtime,
+      }));
+      return removed;
     },
 
     async runActiveNodeLatencyProbe(nodeId: string): Promise<void> {

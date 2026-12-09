@@ -1,4 +1,4 @@
-import type { PreAccelOverrideMode, PreAccelRelay } from "../api/types";
+import type { ChainDialerTarget, PreAccelOverrideMode, PreAccelRelay } from "../api/types";
 
 export type NodePreAccelTone = "green" | "accent" | "amber" | "red" | "muted";
 
@@ -18,6 +18,7 @@ export type PreAccelAffinityRelayRef = Pick<
 export type NodePreAccelDispositionKind =
   | "disabled"
   | "active_relayed"
+  | "skipped_chained"
   | "skipped_443_native"
   | "skipped_domestic_entry"
   | "skipped_udp_only"
@@ -52,6 +53,7 @@ export interface NodePreAccelInput {
   preaccel_eligible?: boolean | null;
   preaccel_override?: boolean | null;
   affinity_relay_ids?: readonly string[] | null;
+  chain_dialer?: ChainDialerTarget | null;
 }
 
 function segmentGraphemes(text: string): string[] {
@@ -390,6 +392,18 @@ export function resolveNodePreAccelDisposition(
       overrideToggleable: false,
     };
   }
+  if (node.chain_dialer) {
+    return {
+      kind: "skipped_chained",
+      tone: "accent",
+      badgeText: "前置接力",
+      shortTag: "",
+      detailText:
+        "当前落地节点已配置前置接力，跳过直接套用国内 443 提速（由前置节点或前置组自身按策略走国内提速）。",
+      canAccelerate: false,
+      overrideToggleable: false,
+    };
+  }
   if (node.preaccel_override === true) {
     const forcedAffinityRelay = resolvePrimaryEffectiveAffinityRelay(node, enabledRelays);
     if (forcedAffinityRelay) {
@@ -552,6 +566,9 @@ export function getNextPreAccelOverrideCycle(
   skip443Native: boolean,
   enabledRelays?: readonly PreAccelAffinityRelayRef[]
 ): { nextMode: PreAccelOverrideMode; toastLabel: string } | null {
+  if (node.chain_dialer) {
+    return null;
+  }
   if (node.preaccel_override === true || node.preaccel_override === false) {
     return { nextMode: "inherit", toastLabel: "已恢复智能默认提速策略" };
   }

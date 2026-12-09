@@ -1,7 +1,8 @@
 use super::helpers::{
-    allocate_unique_node_id, bool_to_int, load_all_node_ids_in_tx, load_foreign_node_ids_in_tx,
-    load_node_ids_for_subscription_in_tx, load_nodes_for_subscription_in_tx,
-    migrate_newer_probe_results_in_tx, normalize_server_host_key, pick_earlier_expiry,
+    allocate_unique_node_id, bool_to_int, clear_dangling_chain_dialers_in_tx,
+    load_all_node_ids_in_tx, load_foreign_node_ids_in_tx, load_node_ids_for_subscription_in_tx,
+    load_nodes_for_subscription_in_tx, migrate_newer_probe_results_in_tx,
+    normalize_server_host_key, pick_earlier_expiry, reconcile_chain_dialer_on_node_changes_in_tx,
     remap_multi_groups_in_tx, row_to_subscription, upsert_node_with_conn,
 };
 use super::{
@@ -9,7 +10,10 @@ use super::{
     SubscriptionUpdateMode,
 };
 use crate::error::{CatError, CatResult};
-use crate::models::{ProxyNode, SubscriptionKind, SubscriptionRecord};
+use crate::models::{
+    ChainDialerTarget, LOCAL_CHAIN_CLONES_SUB_ID, LOCAL_CHAIN_CLONES_SUB_NAME,
+    LOCAL_CHAIN_CLONES_SUB_URL, ProxyNode, SubscriptionKind, SubscriptionRecord,
+};
 use crate::subscription::parser::node_dedup_fingerprint;
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -104,13 +108,52 @@ impl Storage {
         Ok(list)
     }
 
+    /// Idempotently create or reuse the dedicated locked local subscription that stores
+    /// user-cloned chained proxy nodes so upstream refreshes/dedup never overwrite them.
+    pub fn ensure_local_chain_clones_subscription(&self) -> CatResult<SubscriptionRecord> {
+        if let Some(mut existing) = self.get_subscription(LOCAL_CHAIN_CLONES_SUB_ID)? {
+            let needs_repair = existing.kind != SubscriptionKind::Migrated
+                || existing.url_or_cmd != LOCAL_CHAIN_CLONES_SUB_URL
+                || !existing.nodes_locked
+                || !existing.enabled
+                || existing.name.trim().is_empty();
+            if needs_repair {
+                if existing.name.trim().is_empty() {
+                    existing.name = LOCAL_CHAIN_CLONES_SUB_NAME.to_string();
+                }
+                existing.kind = SubscriptionKind::Migrated;
+                existing.url_or_cmd = LOCAL_CHAIN_CLONES_SUB_URL.to_string();
+                existing.nodes_locked = true;
+                existing.enabled = true;
+                self.upsert_subscription(&existing)?;
+            }
+            return Ok(existing);
+        }
+
+        let record = SubscriptionRecord {
+            id: LOCAL_CHAIN_CLONES_SUB_ID.to_string(),
+            name: LOCAL_CHAIN_CLONES_SUB_NAME.to_string(),
+            kind: SubscriptionKind::Migrated,
+            url_or_cmd: LOCAL_CHAIN_CLONES_SUB_URL.to_string(),
+            refresh_interval_sec: 0,
+            enabled: true,
+            nodes_locked: true,
+            ..Default::default()
+        };
+        self.upsert_subscription(&record)?;
+        Ok(record)
+    }
+
     pub fn delete_subscription(&self, id: &str) -> CatResult<bool> {
         let tx = self.conn.unchecked_transaction()?;
         let sub_node_ids = load_node_ids_for_subscription_in_tx(&tx, id)?;
         let changed = tx.execute("DELETE FROM subscriptions WHERE id = ?1", params![id])?;
         if changed > 0 {
-            let live_node_ids = load_all_node_ids_in_tx(&tx)?;
             let empty_remap = HashMap::new();
+            if !sub_node_ids.is_empty() {
+                reconcile_chain_dialer_on_node_changes_in_tx(&tx, &empty_remap, &sub_node_ids)?;
+            }
+            let live_node_ids = load_all_node_ids_in_tx(&tx)?;
             remap_multi_groups_in_tx(
                 &tx,
                 &empty_remap,
@@ -312,6 +355,8 @@ impl Storage {
                 // node holds the same physical fingerprint, record id_remap, and delete vanished rows.
                 let mut id_remap: HashMap<String, String> = HashMap::new();
                 let mut removed_unmapped_ids: HashSet<String> = HashSet::new();
+                let mut inherited_chain_by_kept_id: HashMap<String, ChainDialerTarget> =
+                    HashMap::new();
                 let mut replaced_count = 0usize;
 
                 for old in &existing_nodes {
@@ -322,6 +367,19 @@ impl Storage {
                     let old_fp = node_dedup_fingerprint(old);
                     if let Some(kept_id) = fp_to_kept_id.get(&old_fp) {
                         if kept_id != &old.id {
+                            if !existing_by_id.contains_key(kept_id) {
+                                if let Some(ref old_chain) = old.chain_dialer {
+                                    if !matches!(
+                                        old_chain,
+                                        ChainDialerTarget::Node { node_id }
+                                            if node_id == kept_id || node_id == &old.id
+                                    ) {
+                                        inherited_chain_by_kept_id
+                                            .entry(kept_id.clone())
+                                            .or_insert_with(|| old_chain.clone());
+                                    }
+                                }
+                            }
                             migrate_newer_probe_results_in_tx(&tx, &old.id, kept_id)?;
                             id_remap.insert(old.id.clone(), kept_id.clone());
                         }
@@ -331,8 +389,8 @@ impl Storage {
                     tx.execute("DELETE FROM nodes WHERE id = ?1", params![old.id])?;
                 }
 
-                // Upsert all surviving and newly added nodes (preserving per-node preaccel_override
-                // and SQL-level `entry_is_cn` including probe-verified `2` without downgrading).
+                // Upsert all surviving and newly added nodes (preserving per-node preaccel_override,
+                // chain_dialer, and SQL-level `entry_is_cn` including probe-verified `2` without downgrading).
                 for (idx, incoming) in incoming_nodes.iter().enumerate() {
                     let Some(assigned_id) = assignments[idx].as_ref() else {
                         continue;
@@ -344,6 +402,20 @@ impl Storage {
                         if let Some(prev) = existing_by_id.get(assigned_id) {
                             node.preaccel_override = prev.preaccel_override;
                         }
+                    }
+                    if node.chain_dialer.is_none() {
+                        if let Some(prev) = existing_by_id.get(assigned_id) {
+                            node.chain_dialer = prev.chain_dialer.clone();
+                        } else if let Some(inherited) = inherited_chain_by_kept_id.get(assigned_id)
+                        {
+                            node.chain_dialer = Some(inherited.clone());
+                        }
+                    }
+                    if matches!(
+                        node.chain_dialer,
+                        Some(ChainDialerTarget::Node { ref node_id }) if node_id == &node.id
+                    ) {
+                        node.chain_dialer = None;
                     }
                     upsert_node_with_conn(&tx, &node)?;
                     if !existing_direct_hosts.is_empty() && !node.is_udp_only_transport() {
@@ -358,6 +430,11 @@ impl Storage {
                 }
 
                 if !id_remap.is_empty() || !removed_unmapped_ids.is_empty() {
+                    reconcile_chain_dialer_on_node_changes_in_tx(
+                        &tx,
+                        &id_remap,
+                        &removed_unmapped_ids,
+                    )?;
                     remap_multi_groups_in_tx(
                         &tx,
                         &id_remap,
@@ -367,6 +444,7 @@ impl Storage {
                         None,
                     )?;
                 }
+                clear_dangling_chain_dialers_in_tx(&tx)?;
 
                 let total_count = kept_count + added_count;
                 SubscriptionNodesUpdateResult {
@@ -399,6 +477,11 @@ impl Storage {
                         if node.preaccel_override.is_none() {
                             if let Some(prev) = existing_by_id.get(cid) {
                                 node.preaccel_override = prev.preaccel_override;
+                            }
+                        }
+                        if node.chain_dialer.is_none() {
+                            if let Some(prev) = existing_by_id.get(cid) {
+                                node.chain_dialer = prev.chain_dialer.clone();
                             }
                         }
                         upsert_node_with_conn(&tx, &node)?;
@@ -435,6 +518,11 @@ impl Storage {
                             if node.preaccel_override.is_none() {
                                 if let Some(prev) = existing_by_id.get(&old_id) {
                                     node.preaccel_override = prev.preaccel_override;
+                                }
+                            }
+                            if node.chain_dialer.is_none() {
+                                if let Some(prev) = existing_by_id.get(&old_id) {
+                                    node.chain_dialer = prev.chain_dialer.clone();
                                 }
                             }
                             upsert_node_with_conn(&tx, &node)?;
@@ -611,11 +699,21 @@ impl Storage {
         let target_nodes = load_nodes_for_subscription_in_tx(&tx, tgt_id)?;
         let source_nodes = load_nodes_for_subscription_in_tx(&tx, src_id)?;
 
+        let mut kept_has_chain: HashMap<String, bool> =
+            HashMap::with_capacity(target_nodes.len() + source_nodes.len());
         let mut target_fp_to_id: HashMap<String, String> =
             HashMap::with_capacity(target_nodes.len());
         for node in &target_nodes {
+            kept_has_chain.insert(node.id.clone(), node.chain_dialer.is_some());
             let fp = node_dedup_fingerprint(node);
             target_fp_to_id.entry(fp).or_insert_with(|| node.id.clone());
+        }
+        let mut source_chain_by_id: HashMap<String, ChainDialerTarget> = HashMap::new();
+        for node in &source_nodes {
+            kept_has_chain.insert(node.id.clone(), node.chain_dialer.is_some());
+            if let Some(ref chain) = node.chain_dialer {
+                source_chain_by_id.insert(node.id.clone(), chain.clone());
+            }
         }
 
         let mut nodes_to_move: Vec<String> = Vec::new();
@@ -650,13 +748,38 @@ impl Storage {
             )?;
         }
 
-        // Step 4: Migrate newer probe_results from S_dup -> T_keep, remove S_dup, and remap
+        // Step 4: Inherit chain_dialer onto kept target if missing, migrate newer probe_results
+        // from S_dup -> T_keep, remove S_dup, reconcile chain_dialer_target references, and remap
         // all multi_groups (member_node_ids, active_node_id, dynamic_filter.sub_ids).
         for (s_dup_id, t_keep_id) in &dup_pairs {
+            if !kept_has_chain.get(t_keep_id).copied().unwrap_or(false) {
+                if let Some(dup_chain) = source_chain_by_id.get(s_dup_id) {
+                    let would_self_loop = matches!(
+                        dup_chain,
+                        ChainDialerTarget::Node { node_id }
+                            if node_id == t_keep_id || node_id == s_dup_id
+                    );
+                    if !would_self_loop && dup_chain.is_valid() {
+                        tx.execute(
+                            "
+                            UPDATE nodes
+                            SET chain_dialer_target = ?2,
+                                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                            WHERE id = ?1 AND chain_dialer_target IS NULL
+                            ",
+                            params![t_keep_id, dup_chain.to_db_str()],
+                        )?;
+                        kept_has_chain.insert(t_keep_id.clone(), true);
+                    }
+                }
+            }
             migrate_newer_probe_results_in_tx(&tx, s_dup_id, t_keep_id)?;
             tx.execute("DELETE FROM nodes WHERE id = ?1", params![s_dup_id])?;
         }
         let empty_removed: HashSet<String> = HashSet::new();
+        if !id_remap.is_empty() {
+            reconcile_chain_dialer_on_node_changes_in_tx(&tx, &id_remap, &empty_removed)?;
+        }
         remap_multi_groups_in_tx(
             &tx,
             &id_remap,

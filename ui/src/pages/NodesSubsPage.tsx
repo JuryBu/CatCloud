@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  LOCAL_CHAIN_CLONES_SUB_ID,
   type ProxyNode,
   type SubscriptionRecord,
   type SubscriptionUpdateMode,
@@ -167,10 +168,17 @@ export function NodesSubsPage({ isVisible = true, onViewSubNodes }: NodesSubsPag
     });
   }, []);
 
+  const mergeableSubscriptions = useMemo(
+    () => subscriptions.filter((s) => s.id !== LOCAL_CHAIN_CLONES_SUB_ID),
+    [subscriptions]
+  );
+
   const openMergeModal = useCallback(() => {
-    const subs = appStore.getState().subscriptions;
+    const subs = appStore
+      .getState()
+      .subscriptions.filter((s) => s.id !== LOCAL_CHAIN_CLONES_SUB_ID);
     if (subs.length < 2) {
-      appActions.showToast("至少需要 2 个订阅分组才能执行合并", "info");
+      appActions.showToast("至少需要 2 个可合并订阅分组才能执行合并", "info");
       return;
     }
     const target = subs[0];
@@ -317,6 +325,10 @@ export function NodesSubsPage({ isVisible = true, onViewSubNodes }: NodesSubsPag
     sub: SubscriptionRecord,
     simulateFault = false
   ) => {
+    if (sub.id === LOCAL_CHAIN_CLONES_SUB_ID) {
+      appActions.showToast(dict.nodes.localChainClonesDesc, "info");
+      return;
+    }
     if (sub.nodes_locked) {
       appActions.showToast(dict.nodes.nodesLockedHint, "info");
       return;
@@ -339,6 +351,7 @@ export function NodesSubsPage({ isVisible = true, onViewSubNodes }: NodesSubsPag
   };
 
   const refreshSingleSubscriptionTraffic = async (sub: SubscriptionRecord) => {
+    if (sub.id === LOCAL_CHAIN_CLONES_SUB_ID) return;
     if (trafficRefreshingAll || trafficRefreshingSubIds[sub.id]) return;
     await appActions.runRefreshSingleSubscriptionTraffic(sub.id);
   };
@@ -702,6 +715,10 @@ export function NodesSubsPage({ isVisible = true, onViewSubNodes }: NodesSubsPag
   };
 
   const handleOpenEditSub = useCallback((sub: SubscriptionRecord) => {
+    if (sub.id === LOCAL_CHAIN_CLONES_SUB_ID) {
+      appActions.showToast("本地链式副本集由系统锁定管理，无需编辑订阅链接", "info");
+      return;
+    }
     setEditingSub(sub);
     setEditingError(null);
   }, []);
@@ -978,38 +995,38 @@ export function NodesSubsPage({ isVisible = true, onViewSubNodes }: NodesSubsPag
       setMergeError(null);
       let effectiveTargetId = mergeTargetSubId;
       if (nextSource === mergeTargetSubId) {
-        const altTarget = subscriptions.find((s) => s.id !== nextSource);
+        const altTarget = mergeableSubscriptions.find((s) => s.id !== nextSource);
         if (altTarget) {
           effectiveTargetId = altTarget.id;
           setMergeTargetSubId(altTarget.id);
           setMergeNewName(altTarget.name);
         }
       }
-      const nextSrcObj = subscriptions.find((s) => s.id === nextSource);
-      const nextTgtObj = subscriptions.find((s) => s.id === effectiveTargetId);
+      const nextSrcObj = mergeableSubscriptions.find((s) => s.id === nextSource);
+      const nextTgtObj = mergeableSubscriptions.find((s) => s.id === effectiveTargetId);
       setMergeTrafficPolicy(resolveDefaultMergeTrafficPolicy(nextSrcObj, nextTgtObj));
     },
-    [mergeTargetSubId, subscriptions]
+    [mergeTargetSubId, mergeableSubscriptions]
   );
 
   const handleChangeMergeTarget = useCallback(
     (nextTarget: string) => {
       setMergeTargetSubId(nextTarget);
       setMergeError(null);
-      const found = subscriptions.find((s) => s.id === nextTarget);
+      const found = mergeableSubscriptions.find((s) => s.id === nextTarget);
       if (found) setMergeNewName(found.name);
       let effectiveSourceId = mergeSourceSubId;
       if (nextTarget === mergeSourceSubId) {
-        const altSource = subscriptions.find((s) => s.id !== nextTarget);
+        const altSource = mergeableSubscriptions.find((s) => s.id !== nextTarget);
         if (altSource) {
           effectiveSourceId = altSource.id;
           setMergeSourceSubId(altSource.id);
         }
       }
-      const nextSrcObj = subscriptions.find((s) => s.id === effectiveSourceId);
+      const nextSrcObj = mergeableSubscriptions.find((s) => s.id === effectiveSourceId);
       setMergeTrafficPolicy(resolveDefaultMergeTrafficPolicy(nextSrcObj, found));
     },
-    [mergeSourceSubId, subscriptions]
+    [mergeSourceSubId, mergeableSubscriptions]
   );
 
   return (
@@ -1584,7 +1601,7 @@ export function NodesSubsPage({ isVisible = true, onViewSubNodes }: NodesSubsPag
       <MergeSubscriptionsModal
         open={mergeModalOpen}
         title={dict.nodes.mergeSubsTitle}
-        subscriptions={subscriptions}
+        subscriptions={mergeableSubscriptions}
         subNodeCountMap={subNodeCountMap}
         sourceSubId={mergeSourceSubId}
         targetSubId={mergeTargetSubId}

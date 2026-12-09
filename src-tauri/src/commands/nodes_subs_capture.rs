@@ -5,10 +5,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use catcloud_core::config;
 use catcloud_core::core_adapter::CoreAdapter;
+use catcloud_core::models::ChainDialerTarget;
+use catcloud_core::models::LOCAL_CHAIN_CLONES_SUB_ID;
+use catcloud_core::models::LOCAL_CHAIN_CLONES_SUB_NAME;
+use catcloud_core::models::LOCAL_CHAIN_CLONES_SUB_URL;
+use catcloud_core::models::MultiGroup;
+use catcloud_core::models::MultiGroupMode;
 use catcloud_core::models::ProxyNode;
 use catcloud_core::models::SubscriptionKind;
 use catcloud_core::models::SubscriptionRecord;
 use catcloud_core::models::pick_smart_default_node_id;
+use catcloud_core::models::validate_chain_dialer_bindings;
+use catcloud_core::models::validate_group_chain_safety;
 use catcloud_core::platform::SystemProxySpec;
 use catcloud_core::platform::default_platform;
 use catcloud_core::storage::MergeSubscriptionsResult;
@@ -56,6 +64,7 @@ use crate::commands::system_proxy::clear_system_proxy_if_owned_with_hint;
 use crate::commands::tray_runtime::emit_config_updated;
 use crate::commands::tray_runtime::emit_groups_updated;
 use crate::commands::tray_runtime::emit_nodes_updated;
+use crate::commands::tray_runtime::emit_runtime_snapshot;
 use crate::commands::tray_runtime::format_mihomo_error_for_user;
 use crate::commands::tray_runtime::has_enabled_nodes;
 use crate::commands::tray_runtime::refresh_tray;
@@ -63,6 +72,379 @@ use crate::commands::tray_runtime::sync_tray_and_window_side_effects;
 
 pub(in crate::commands) const LOCKED_SUBSCRIPTION_NODES_UPDATE_ERROR: &str =
     "该订阅已锁定节点，已阻止覆盖原有节点。如需同步流量请点「刷流量」，或在「编辑订阅」中取消锁定后再更新节点";
+pub(in crate::commands) const LOCAL_CHAIN_CLONES_SUB_PROTECTED_REFRESH_ERROR: &str =
+    "「链式节点副本」为本地托管订阅，始终保持锁定且无远端源，不支持刷新或覆盖节点";
+pub(in crate::commands) const LOCAL_CHAIN_CLONES_SUB_PROTECTED_TRAFFIC_ERROR: &str =
+    "「链式节点副本」为本地托管订阅，无远端流量统计信息，不支持同步流量";
+pub(in crate::commands) const LOCAL_CHAIN_CLONES_SUB_PROTECTED_UNLOCK_ERROR: &str =
+    "「链式节点副本」为本地托管订阅，不允许取消节点锁定";
+pub(in crate::commands) const LOCAL_CHAIN_CLONES_SUB_PROTECTED_URL_ERROR: &str =
+    "「链式节点副本」为本地托管订阅，不允许修改来源地址";
+pub(in crate::commands) const LOCAL_CHAIN_CLONES_SUB_PROTECTED_MERGE_ERROR: &str =
+    "「链式节点副本」为本地托管订阅，不允许参与订阅合并";
+
+pub(in crate::commands) fn is_local_chain_clones_sub(sub_id: &str) -> bool {
+    sub_id.trim() == LOCAL_CHAIN_CLONES_SUB_ID
+}
+
+fn normalize_chain_dialer_target(target: Option<ChainDialerTarget>) -> Option<ChainDialerTarget> {
+    target.map(|t| match t {
+        ChainDialerTarget::Node { node_id } => ChainDialerTarget::Node {
+            node_id: node_id.trim().to_string(),
+        },
+        ChainDialerTarget::Group { group_id } => ChainDialerTarget::Group {
+            group_id: group_id.trim().to_string(),
+        },
+    })
+}
+
+fn dedup_trimmed_ids(raw_ids: &[String]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(raw_ids.len());
+    let mut out: Vec<String> = Vec::with_capacity(raw_ids.len());
+    for raw in raw_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn format_chain_target_label(target: Option<&ChainDialerTarget>) -> String {
+    match target {
+        None => "清除链式前置（恢复直连/默认）".to_string(),
+        Some(ChainDialerTarget::Node { node_id }) => format!("前置节点 {node_id}"),
+        Some(ChainDialerTarget::Group { group_id }) => format!("前置多选组 {group_id}"),
+    }
+}
+
+pub(in crate::commands) fn set_nodes_chain_proxy_in_storage(
+    db: &Storage,
+    node_ids: &[String],
+    chain_target: Option<&ChainDialerTarget>,
+) -> Result<Vec<(String, Option<ChainDialerTarget>)>, String> {
+    let clean_ids = dedup_trimmed_ids(node_ids);
+    if clean_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let clean_target = normalize_chain_dialer_target(chain_target.cloned());
+    let all_nodes = db.list_nodes().map_err(|e| e.to_string())?;
+    let all_groups = db.list_multi_groups().map_err(|e| e.to_string())?;
+    validate_chain_dialer_bindings(&all_nodes, &all_groups, &clean_ids, clean_target.as_ref())?;
+    let updates: Vec<(String, Option<ChainDialerTarget>)> = clean_ids
+        .into_iter()
+        .map(|id| (id, clean_target.clone()))
+        .collect();
+    db.set_nodes_chain_dialer_batch(&updates)
+        .map_err(|e| e.to_string())
+}
+
+pub(in crate::commands) struct CloneNodeInStorageResult {
+    pub cloned: ProxyNode,
+    pub prev_groups: Vec<MultiGroup>,
+    pub created_local_sub: bool,
+}
+
+pub(in crate::commands) fn clone_node_with_chain_in_storage(
+    db: &Storage,
+    source_node_id: &str,
+    name: Option<&str>,
+    chain_target: Option<&ChainDialerTarget>,
+    add_to_group_ids: Option<&[String]>,
+) -> Result<CloneNodeInStorageResult, String> {
+    let src_id = source_node_id.trim();
+    if src_id.is_empty() {
+        return Err("源节点 ID 不能为空".to_string());
+    }
+    let clean_target = normalize_chain_dialer_target(chain_target.cloned());
+    let target_group_ids = add_to_group_ids
+        .map(dedup_trimmed_ids)
+        .unwrap_or_default();
+
+    let all_nodes = db.list_nodes().map_err(|e| e.to_string())?;
+    let all_groups = db.list_multi_groups().map_err(|e| e.to_string())?;
+
+    let src = all_nodes
+        .iter()
+        .find(|n| n.id == src_id)
+        .ok_or_else(|| format!("未找到源节点（{src_id}）"))?;
+
+    let existing_ids: HashSet<&str> = all_nodes.iter().map(|n| n.id.as_str()).collect();
+    let src_slug: String = src
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(16)
+        .collect();
+    let new_id = loop {
+        let rand_hex = uuid::Uuid::new_v4().simple().to_string();
+        let candidate = if src_slug.is_empty() {
+            format!("chain-{}", &rand_hex[..12])
+        } else {
+            format!("chain-{src_slug}-{}", &rand_hex[..8])
+        };
+        if !existing_ids.contains(candidate.as_str()) {
+            break candidate;
+        }
+    };
+
+    let final_name = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let base = src.name.trim();
+            if base.is_empty() {
+                format!("{} [链式]", src.id)
+            } else {
+                format!("{base} [链式]")
+            }
+        });
+
+    let mut cloned = src.clone();
+    cloned.id = new_id;
+    cloned.sub_id = LOCAL_CHAIN_CLONES_SUB_ID.to_string();
+    cloned.name = final_name.clone();
+    if let serde_json::Value::Object(ref mut map) = cloned.raw_config {
+        map.insert(
+            "name".to_string(),
+            serde_json::Value::String(final_name),
+        );
+    }
+    cloned.chain_dialer = clean_target;
+    cloned.preaccel_override = None;
+    cloned.entry_direct_verified = false;
+    cloned.affinity_relay_ids.clear();
+    cloned.enabled = true;
+
+    validate_chain_dialer_bindings(
+        &all_nodes,
+        &all_groups,
+        std::slice::from_ref(&cloned.id),
+        cloned.chain_dialer.as_ref(),
+    )?;
+
+    let mut prev_groups: Vec<MultiGroup> = Vec::with_capacity(target_group_ids.len());
+    let mut updated_groups: Vec<MultiGroup> = Vec::with_capacity(target_group_ids.len());
+    if !target_group_ids.is_empty() {
+        let mut candidate_nodes = all_nodes.clone();
+        candidate_nodes.push(cloned.clone());
+
+        let mut candidate_groups = all_groups.clone();
+        let mut modified_indices: Vec<usize> = Vec::with_capacity(target_group_ids.len());
+        for gid in &target_group_ids {
+            let Some(pos) = candidate_groups.iter().position(|g| g.id == *gid) else {
+                return Err(format!("未找到目标分组（{gid}）"));
+            };
+            let target_group = &candidate_groups[pos];
+            if target_group.member_node_ids.is_empty()
+                && (target_group.mode == MultiGroupMode::ConditionalPool
+                    || target_group.dynamic_filter.is_some())
+            {
+                return Err(format!(
+                    "分组「{}」为动态全池筛选组，克隆节点会自动参与匹配，禁止手工写入静态成员列表以免将全池收缩为单节点",
+                    target_group.name
+                ));
+            }
+            prev_groups.push(candidate_groups[pos].clone());
+            if !candidate_groups[pos]
+                .member_node_ids
+                .iter()
+                .any(|m| m == &cloned.id)
+            {
+                candidate_groups[pos].member_node_ids.push(cloned.id.clone());
+            }
+            modified_indices.push(pos);
+        }
+        for &pos in &modified_indices {
+            validate_group_chain_safety(
+                &candidate_nodes,
+                &candidate_groups,
+                &candidate_groups[pos],
+            )?;
+            updated_groups.push(candidate_groups[pos].clone());
+        }
+    }
+
+    let had_local_sub = db
+        .get_subscription(LOCAL_CHAIN_CLONES_SUB_ID)
+        .map_err(|e| e.to_string())?
+        .is_some();
+    db.ensure_local_chain_clones_subscription()
+        .map_err(|e| e.to_string())?;
+    db.upsert_node(&cloned).map_err(|e| e.to_string())?;
+    for g in &updated_groups {
+        db.upsert_multi_group(g).map_err(|e| e.to_string())?;
+    }
+
+    Ok(CloneNodeInStorageResult {
+        cloned,
+        prev_groups,
+        created_local_sub: !had_local_sub,
+    })
+}
+
+pub(in crate::commands) fn rename_local_clone_node_in_storage(
+    db: &Storage,
+    node_id: &str,
+    new_name: &str,
+) -> Result<(String, bool), String> {
+    let id = node_id.trim();
+    if id.is_empty() {
+        return Err("节点 ID 不能为空".to_string());
+    }
+    let trimmed_name = new_name.trim();
+    if trimmed_name.is_empty() {
+        return Err("节点名称不能为空".to_string());
+    }
+    let existing = db
+        .get_node(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("未找到指定节点（{id}）"))?;
+    if !is_local_chain_clones_sub(&existing.sub_id) {
+        return Err(
+            "仅支持重命名「链式节点副本」中的本地克隆节点，上游订阅节点请通过原订阅维护"
+                .to_string(),
+        );
+    }
+    let old_name = existing.name.clone();
+    if old_name == trimmed_name
+        && existing
+            .raw_config
+            .get("name")
+            .and_then(|v| v.as_str())
+            == Some(trimmed_name)
+    {
+        return Ok((old_name, false));
+    }
+    let changed = db
+        .rename_node(&existing.id, trimmed_name)
+        .map_err(|e| e.to_string())?;
+    Ok((old_name, changed))
+}
+
+pub(in crate::commands) struct DeleteLocalCloneInStorageResult {
+    pub old_node: ProxyNode,
+    pub prev_affected_groups: Vec<MultiGroup>,
+    pub affected_chain_refs: Vec<(String, Option<ChainDialerTarget>)>,
+}
+
+pub(in crate::commands) fn delete_local_clone_node_in_storage(
+    db: &Storage,
+    node_id: &str,
+) -> Result<DeleteLocalCloneInStorageResult, String> {
+    let id = node_id.trim();
+    if id.is_empty() {
+        return Err("节点 ID 不能为空".to_string());
+    }
+    let old_node = db
+        .get_node(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("未找到指定节点（{id}）"))?;
+    if !is_local_chain_clones_sub(&old_node.sub_id) {
+        return Err(
+            "仅支持删除「链式节点副本」中的本地克隆节点，上游订阅节点请通过管理对应订阅移除"
+                .to_string(),
+        );
+    }
+    let all_nodes = db.list_nodes().map_err(|e| e.to_string())?;
+    let all_groups = db.list_multi_groups().map_err(|e| e.to_string())?;
+    let prev_affected_groups: Vec<MultiGroup> = all_groups
+        .iter()
+        .filter(|g| {
+            g.member_node_ids.iter().any(|m| m == &old_node.id)
+                || g.active_node_id.as_deref() == Some(old_node.id.as_str())
+        })
+        .cloned()
+        .collect();
+    if !prev_affected_groups.is_empty() {
+        let remaining_nodes: Vec<ProxyNode> = all_nodes
+            .into_iter()
+            .filter(|n| n.id != old_node.id)
+            .map(|mut n| {
+                if matches!(
+                    n.chain_dialer.as_ref(),
+                    Some(ChainDialerTarget::Node { node_id: target_id })
+                        if target_id == &old_node.id
+                ) {
+                    n.chain_dialer = None;
+                }
+                n
+            })
+            .collect();
+        let simulated_groups: Vec<MultiGroup> = all_groups
+            .into_iter()
+            .map(|mut g| {
+                g.member_node_ids.retain(|m| m != &old_node.id);
+                if g.active_node_id.as_deref() == Some(old_node.id.as_str()) {
+                    g.active_node_id = None;
+                }
+                g
+            })
+            .collect();
+        for affected in &prev_affected_groups {
+            if let Some(sim_group) = simulated_groups.iter().find(|g| g.id == affected.id) {
+                validate_group_chain_safety(&remaining_nodes, &simulated_groups, sim_group)
+                    .map_err(|reason| {
+                        format!(
+                            "无法删除链式节点副本「{}」：删除后前置多选组「{}」将不满足链式安全约束（{reason}），请先为该前置组补充其他可用静态成员或解除相关节点的链式引用",
+                            old_node.name, sim_group.name
+                        )
+                    })?;
+            }
+        }
+    }
+    let affected_chain_refs = db
+        .delete_node_with_chain_cleanup(&old_node.id)
+        .map_err(|e| e.to_string())?;
+    Ok(DeleteLocalCloneInStorageResult {
+        old_node,
+        prev_affected_groups,
+        affected_chain_refs,
+    })
+}
+
+fn rollback_delete_local_clone_in_storage(
+    db: &Storage,
+    deleted: &DeleteLocalCloneInStorageResult,
+) {
+    let _ = db.upsert_node(&deleted.old_node);
+    for prev_group in &deleted.prev_affected_groups {
+        let _ = db.upsert_multi_group(prev_group);
+    }
+    if !deleted.affected_chain_refs.is_empty() {
+        let _ = db.set_nodes_chain_dialer_batch(&deleted.affected_chain_refs);
+    }
+}
+
+pub(in crate::commands) fn validate_subscription_settings_update_allowed(
+    sub: &SubscriptionRecord,
+    url_or_cmd: Option<&str>,
+    nodes_locked: Option<bool>,
+) -> Result<(), String> {
+    if !is_local_chain_clones_sub(&sub.id) {
+        return Ok(());
+    }
+    if nodes_locked == Some(false) {
+        return Err(LOCAL_CHAIN_CLONES_SUB_PROTECTED_UNLOCK_ERROR.to_string());
+    }
+    if let Some(raw_url) = url_or_cmd {
+        if raw_url.trim() != LOCAL_CHAIN_CLONES_SUB_URL {
+            return Err(LOCAL_CHAIN_CLONES_SUB_PROTECTED_URL_ERROR.to_string());
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::commands) fn validate_merge_subscriptions_allowed(
+    source_sub_id: &str,
+    target_sub_id: &str,
+) -> Result<(), String> {
+    if is_local_chain_clones_sub(source_sub_id) || is_local_chain_clones_sub(target_sub_id) {
+        return Err(LOCAL_CHAIN_CLONES_SUB_PROTECTED_MERGE_ERROR.to_string());
+    }
+    Ok(())
+}
 
 const SUB_TRAFFIC_REFRESH_TIMEOUT: Duration = Duration::from_secs(12);
 const SUB_TRAFFIC_COLD_START_SILENCE: Duration = Duration::from_secs(30);
@@ -75,6 +457,9 @@ pub(in crate::commands) fn emit_subscriptions_updated(app: &AppHandle) {
 }
 
 fn ensure_subscription_nodes_unlocked(sub: &SubscriptionRecord) -> Result<(), String> {
+    if is_local_chain_clones_sub(&sub.id) {
+        return Err(LOCAL_CHAIN_CLONES_SUB_PROTECTED_REFRESH_ERROR.to_string());
+    }
     if sub.nodes_locked {
         return Err(LOCKED_SUBSCRIPTION_NODES_UPDATE_ERROR.to_string());
     }
@@ -143,6 +528,221 @@ pub async fn set_nodes_preaccel_override(
         sync_tray_and_window_side_effects(&app, &state, &cfg);
     }
     Ok(count)
+}
+
+
+#[tauri::command]
+pub async fn set_nodes_chain_proxy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node_ids: Vec<String>,
+    chain_target: Option<ChainDialerTarget>,
+) -> Result<usize, String> {
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    let clean_target = normalize_chain_dialer_target(chain_target);
+    let prev_values = {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        set_nodes_chain_proxy_in_storage(&db, &node_ids, clean_target.as_ref())?
+    };
+    let updated_count = prev_values.len();
+    if updated_count == 0 {
+        return Ok(0);
+    }
+    if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
+        if outcome.rejected || (!outcome.applied && outcome.error.is_some()) {
+            if let Ok(db) = state.storage.lock() {
+                let _ = db.set_nodes_chain_dialer_batch(&prev_values);
+            }
+            let detail = outcome
+                .error
+                .as_deref()
+                .map(format_mihomo_error_for_user)
+                .unwrap_or_else(|| "未知原因".to_string());
+            return Err(format!("更新节点链式代理失败，核心配置重载未通过：{detail}"));
+        }
+    }
+    state.log_app_event(
+        "info",
+        "链式代理",
+        &format!(
+            "已更新 {updated_count} 个节点的链式前置为：{}",
+            format_chain_target_label(clean_target.as_ref())
+        ),
+    );
+    emit_nodes_updated(&app);
+    emit_runtime_snapshot(&app, &state);
+    refresh_tray(&app, &state);
+    Ok(updated_count)
+}
+
+
+#[tauri::command]
+pub async fn clone_node_with_chain(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_node_id: String,
+    name: Option<String>,
+    chain_target: Option<ChainDialerTarget>,
+    add_to_group_ids: Option<Vec<String>>,
+) -> Result<ProxyNode, String> {
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    let persisted = {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        clone_node_with_chain_in_storage(
+            &db,
+            &source_node_id,
+            name.as_deref(),
+            chain_target.as_ref(),
+            add_to_group_ids.as_deref(),
+        )?
+    };
+    if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
+        if outcome.rejected || (!outcome.applied && outcome.error.is_some()) {
+            if let Ok(db) = state.storage.lock() {
+                let _ = db.delete_node(&persisted.cloned.id);
+                for prev_group in &persisted.prev_groups {
+                    let _ = db.upsert_multi_group(prev_group);
+                }
+                if persisted.created_local_sub {
+                    let has_any_clone = db
+                        .list_nodes()
+                        .map(|list| list.iter().any(|n| n.sub_id == LOCAL_CHAIN_CLONES_SUB_ID))
+                        .unwrap_or(true);
+                    if !has_any_clone {
+                        let _ = db.delete_subscription(LOCAL_CHAIN_CLONES_SUB_ID);
+                    }
+                }
+            }
+            let detail = outcome
+                .error
+                .as_deref()
+                .map(format_mihomo_error_for_user)
+                .unwrap_or_else(|| "未知原因".to_string());
+            return Err(format!(
+                "克隆链式节点「{}」失败，核心配置重载未通过：{detail}",
+                persisted.cloned.name
+            ));
+        }
+    }
+    state.log_app_event(
+        "info",
+        "链式代理",
+        &format!(
+            "已克隆链式节点副本「{}」（{}）",
+            persisted.cloned.name,
+            format_chain_target_label(persisted.cloned.chain_dialer.as_ref())
+        ),
+    );
+    emit_subscriptions_updated(&app);
+    emit_nodes_updated(&app);
+    emit_groups_updated(&app);
+    refresh_tray(&app, &state);
+    Ok(persisted.cloned)
+}
+
+
+#[tauri::command]
+pub async fn rename_node(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node_id: String,
+    new_name: String,
+) -> Result<bool, String> {
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    let trimmed_id = node_id.trim().to_string();
+    let trimmed_name = new_name.trim().to_string();
+    let (old_name, changed) = {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        rename_local_clone_node_in_storage(&db, &trimmed_id, &trimmed_name)?
+    };
+    if changed {
+        if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
+            if outcome.rejected || (!outcome.applied && outcome.error.is_some()) {
+                if let Ok(db) = state.storage.lock() {
+                    let _ = db.rename_node(&trimmed_id, &old_name);
+                }
+                let detail = outcome
+                    .error
+                    .as_deref()
+                    .map(format_mihomo_error_for_user)
+                    .unwrap_or_else(|| "未知原因".to_string());
+                return Err(format!("重命名节点失败，核心配置重载未通过：{detail}"));
+            }
+        }
+        state.log_app_event(
+            "info",
+            "链式代理",
+            &format!("已将链式节点副本「{old_name}」重命名为「{trimmed_name}」"),
+        );
+        emit_nodes_updated(&app);
+        refresh_tray(&app, &state);
+    }
+    Ok(true)
+}
+
+
+#[tauri::command]
+pub async fn delete_node(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<usize, String> {
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    let prev_cfg = state.snapshot_config();
+    let deleted = {
+        let db = state.storage.lock().map_err(|e| e.to_string())?;
+        delete_local_clone_node_in_storage(&db, &node_id)?
+    };
+    let active_single_remapped =
+        match remap_active_single_node_id_if_needed(&state, &HashMap::new()) {
+            Ok(remapped) => remapped,
+            Err(err) => {
+                if let Ok(db) = state.storage.lock() {
+                    rollback_delete_local_clone_in_storage(&db, &deleted);
+                }
+                return Err(err);
+            }
+        };
+    if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
+        if outcome.rejected || (!outcome.applied && outcome.error.is_some()) {
+            if let Ok(db) = state.storage.lock() {
+                rollback_delete_local_clone_in_storage(&db, &deleted);
+            }
+            if active_single_remapped {
+                let _ = config::save(&state.paths, &prev_cfg);
+                if let Ok(mut guard) = state.config.write() {
+                    *guard = Arc::clone(&prev_cfg);
+                }
+                state.bump_config_generation();
+            }
+            let detail = outcome
+                .error
+                .as_deref()
+                .map(format_mihomo_error_for_user)
+                .unwrap_or_else(|| "未知原因".to_string());
+            return Err(format!(
+                "删除链式节点副本「{}」失败，核心配置重载未通过：{detail}",
+                deleted.old_node.name
+            ));
+        }
+    }
+    let cleaned_count = deleted.affected_chain_refs.len();
+    prune_node_health_pool_from_db(&state);
+    state.log_app_event(
+        "info",
+        "链式代理",
+        &format!(
+            "已删除链式节点副本「{}」（同步清理 {} 处链式前置引用）",
+            deleted.old_node.name, cleaned_count
+        ),
+    );
+    emit_nodes_updated(&app);
+    emit_groups_updated(&app);
+    if active_single_remapped {
+        emit_config_updated(&app, &state.snapshot_config());
+    }
+    refresh_tray(&app, &state);
+    Ok(cleaned_count)
 }
 
 
@@ -222,7 +822,17 @@ pub(in crate::commands) fn upsert_subscription_in_storage(
         // Explicit update of an existing subscription ID: update in place without cross-ID merging,
         // defensively preserving lock protection and traffic metadata when omitted by callers.
         record.id = requested_id;
-        record.nodes_locked = existing.nodes_locked || record.nodes_locked;
+        if is_local_chain_clones_sub(&record.id) {
+            if record.name.trim().is_empty() {
+                record.name = LOCAL_CHAIN_CLONES_SUB_NAME.to_string();
+            }
+            record.kind = SubscriptionKind::Migrated;
+            record.url_or_cmd = LOCAL_CHAIN_CLONES_SUB_URL.to_string();
+            record.nodes_locked = true;
+            record.enabled = true;
+        } else {
+            record.nodes_locked = existing.nodes_locked || record.nodes_locked;
+        }
         if record.traffic_updated_at.is_none() {
             record.traffic_updated_at = existing.traffic_updated_at;
         }
@@ -282,6 +892,15 @@ pub(in crate::commands) fn upsert_subscription_in_storage(
         record.id = format!("sub-{}", uuid::Uuid::new_v4().simple());
     } else {
         record.id = requested_id;
+        if is_local_chain_clones_sub(&record.id) {
+            if record.name.trim().is_empty() {
+                record.name = LOCAL_CHAIN_CLONES_SUB_NAME.to_string();
+            }
+            record.kind = SubscriptionKind::Migrated;
+            record.url_or_cmd = LOCAL_CHAIN_CLONES_SUB_URL.to_string();
+            record.nodes_locked = true;
+            record.enabled = true;
+        }
     }
     db.upsert_subscription(&record).map_err(|e| e.to_string())?;
     Ok(record)
@@ -479,6 +1098,9 @@ pub async fn rename_subscription(
     sub_id: String,
     new_name: String,
 ) -> Result<SubscriptionRecord, String> {
+    if is_local_chain_clones_sub(&sub_id) {
+        return Err("本地链式副本集由系统托管，不支持重命名".to_string());
+    }
     let updated = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         db.rename_subscription(&sub_id, &new_name)
@@ -516,6 +1138,11 @@ pub async fn update_subscription_settings(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("未找到指定订阅（{trimmed_id}）"))?
     };
+    validate_subscription_settings_update_allowed(
+        &existing,
+        url_or_cmd.as_deref(),
+        nodes_locked,
+    )?;
 
     let normalized_url: Option<String> = match url_or_cmd {
         Some(raw) => {
@@ -670,6 +1297,7 @@ pub async fn merge_subscriptions(
     convert_target_to_migrated: Option<bool>,
     traffic_policy: Option<String>,
 ) -> Result<MergeSubscriptionsResult, String> {
+    validate_merge_subscriptions_allowed(&source_sub_id, &target_sub_id)?;
     let clean_name = new_target_name
         .as_deref()
         .map(str::trim)
@@ -1706,6 +2334,9 @@ pub async fn refresh_subscription_traffic(
     if trimmed_id.is_empty() {
         return Err("订阅 ID 不能为空".to_string());
     }
+    if is_local_chain_clones_sub(&trimmed_id) {
+        return Err(LOCAL_CHAIN_CLONES_SUB_PROTECTED_TRAFFIC_ERROR.to_string());
+    }
     let Some(_refresh_guard) =
         SubRefreshGuard::try_acquire(&state.refreshing_sub_ids, trimmed_id.clone())
     else {
@@ -1823,7 +2454,11 @@ pub async fn refresh_all_subscription_traffic_internal(
     };
     let candidates: Vec<SubscriptionRecord> = subs
         .into_iter()
-        .filter(|s| s.enabled && s.kind == SubscriptionKind::Url)
+        .filter(|s| {
+            s.enabled
+                && !is_local_chain_clones_sub(&s.id)
+                && s.kind == SubscriptionKind::Url
+        })
         .filter(|s| {
             if only_with_quota && !force {
                 s.has_traffic_quota_or_expiry() || s.traffic_updated_at.is_none()
@@ -2225,6 +2860,10 @@ pub async fn refresh_all_subscriptions(
     let mut total_nodes = 0usize;
     let mut errors = Vec::new();
     for sub in subs.into_iter().filter(|s| s.enabled) {
+        if is_local_chain_clones_sub(&sub.id) {
+            // 本地链式节点副本订阅始终锁定且无远端源，批量刷新时静默跳过，绝不计入失败。
+            continue;
+        }
         let Some(_refresh_guard) =
             SubRefreshGuard::try_acquire(&state.refreshing_sub_ids, sub.id.clone())
         else {
@@ -2913,6 +3552,261 @@ mod tests {
         assert!(!is_subscription_traffic_fresh(&sub, 600, now));
         sub.traffic_updated_at = None;
         assert!(!is_subscription_traffic_fresh(&sub, 1800, now));
+    }
+
+    #[test]
+    fn chain_proxy_set_clone_rename_delete_and_local_clone_sub_guards() {
+        let db = Storage::open_in_memory().expect("open in-memory storage");
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-up".to_string(),
+            name: "上游订阅".to_string(),
+            kind: SubscriptionKind::Url,
+            url_or_cmd: "https://sub.example.invalid/feed".to_string(),
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let hk = make_test_node("hk-1", "sub-up", "香港中转 01", "203.0.113.11");
+        let mut tw = make_test_node("tw-1", "sub-up", "台湾落地 01", "198.51.100.22");
+        tw.preaccel_override = Some(true);
+        tw.entry_direct_verified = true;
+        tw.raw_config = serde_json::json!({
+            "name": "台湾落地 01",
+            "type": "ss",
+            "server": "198.51.100.22",
+            "port": 443
+        });
+        db.upsert_node(&hk).unwrap();
+        db.upsert_node(&tw).unwrap();
+
+        let relay_group = MultiGroup {
+            id: "g-hk".to_string(),
+            name: "香港前置组".to_string(),
+            member_node_ids: vec!["hk-1".to_string()],
+            ..Default::default()
+        };
+        let landing_group = MultiGroup {
+            id: "g-tw".to_string(),
+            name: "台湾业务组".to_string(),
+            member_node_ids: vec!["tw-1".to_string()],
+            ..Default::default()
+        };
+        db.upsert_multi_group(&relay_group).unwrap();
+        db.upsert_multi_group(&landing_group).unwrap();
+
+        // 1. set_nodes_chain_proxy_in_storage binds & rejects self-loop.
+        let prev = set_nodes_chain_proxy_in_storage(
+            &db,
+            &["tw-1".to_string()],
+            Some(&ChainDialerTarget::Node {
+                node_id: "hk-1".to_string(),
+            }),
+        )
+        .expect("bind tw-1 -> hk-1");
+        assert_eq!(prev, vec![("tw-1".to_string(), None)]);
+        assert_eq!(
+            db.get_node("tw-1").unwrap().unwrap().chain_dialer,
+            Some(ChainDialerTarget::Node {
+                node_id: "hk-1".to_string(),
+            })
+        );
+        let self_loop_err = set_nodes_chain_proxy_in_storage(
+            &db,
+            &["hk-1".to_string()],
+            Some(&ChainDialerTarget::Node {
+                node_id: "tw-1".to_string(),
+            }),
+        )
+        .expect_err("hk-1 -> tw-1 -> hk-1 must reject cycle");
+        assert!(self_loop_err.contains("循环"));
+
+        // 2. clone_node_with_chain_in_storage rejects adding cloned node into its own relay group.
+        let cycle_clone_err = clone_node_with_chain_in_storage(
+            &db,
+            "tw-1",
+            Some("台湾自环副本"),
+            Some(&ChainDialerTarget::Group {
+                group_id: "g-hk".to_string(),
+            }),
+            Some(&["g-hk".to_string()]),
+        )
+        .err()
+        .expect("cloned node must not be added to its own upstream relay group");
+        assert!(cycle_clone_err.contains("循环"));
+
+        // 3. Valid clone creates locked local subscription, clears preaccel_override & entry_direct_verified,
+        //    syncs raw_config["name"], and appends into requested landing group.
+        let cloned_res = clone_node_with_chain_in_storage(
+            &db,
+            "tw-1",
+            None,
+            Some(&ChainDialerTarget::Group {
+                group_id: "g-hk".to_string(),
+            }),
+            Some(&["g-tw".to_string()]),
+        )
+        .expect("valid chain clone");
+        assert!(cloned_res.created_local_sub);
+        assert_eq!(cloned_res.cloned.sub_id, LOCAL_CHAIN_CLONES_SUB_ID);
+        assert_eq!(cloned_res.cloned.name, "台湾落地 01 [链式]");
+        assert_eq!(
+            cloned_res.cloned.raw_config.get("name").and_then(|v| v.as_str()),
+            Some("台湾落地 01 [链式]")
+        );
+        assert_eq!(cloned_res.cloned.preaccel_override, None);
+        assert!(!cloned_res.cloned.entry_direct_verified);
+        assert_eq!(
+            cloned_res.cloned.chain_dialer,
+            Some(ChainDialerTarget::Group {
+                group_id: "g-hk".to_string(),
+            })
+        );
+        let local_sub = db
+            .get_subscription(LOCAL_CHAIN_CLONES_SUB_ID)
+            .unwrap()
+            .expect("local chain clones sub must exist");
+        assert!(local_sub.nodes_locked);
+        assert_eq!(local_sub.kind, SubscriptionKind::Migrated);
+        assert_eq!(local_sub.url_or_cmd, LOCAL_CHAIN_CLONES_SUB_URL);
+        assert!(
+            db.get_multi_group("g-tw")
+                .unwrap()
+                .unwrap()
+                .member_node_ids
+                .contains(&cloned_res.cloned.id)
+        );
+
+        // 4. Local chain clones subscription is protected against unlock, URL edit, merge, and node overwrite.
+        assert!(ensure_subscription_nodes_unlocked(&local_sub).is_err());
+        assert!(validate_subscription_settings_update_allowed(&local_sub, None, Some(false)).is_err());
+        assert!(
+            validate_subscription_settings_update_allowed(
+                &local_sub,
+                Some("https://evil.example/sub"),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_subscription_settings_update_allowed(&local_sub, None, Some(true)).is_ok()
+        );
+        assert!(validate_merge_subscriptions_allowed(LOCAL_CHAIN_CLONES_SUB_ID, "sub-up").is_err());
+        assert!(validate_merge_subscriptions_allowed("sub-up", LOCAL_CHAIN_CLONES_SUB_ID).is_err());
+
+        // 5. Rename & delete only allow LOCAL_CHAIN_CLONES_SUB_ID nodes (protect upstream nodes).
+        assert!(rename_local_clone_node_in_storage(&db, "tw-1", "改名上游").is_err());
+        assert!(delete_local_clone_node_in_storage(&db, "tw-1").is_err());
+
+        let (old_name, renamed) =
+            rename_local_clone_node_in_storage(&db, &cloned_res.cloned.id, "台湾香港三跳")
+                .expect("rename cloned node");
+        assert_eq!(old_name, "台湾落地 01 [链式]");
+        assert!(renamed);
+        let reloaded = db.get_node(&cloned_res.cloned.id).unwrap().unwrap();
+        assert_eq!(reloaded.name, "台湾香港三跳");
+        assert_eq!(
+            reloaded.raw_config.get("name").and_then(|v| v.as_str()),
+            Some("台湾香港三跳")
+        );
+
+        // Bind tw-1 -> cloned node, then delete cloned node and verify reference cleanup.
+        set_nodes_chain_proxy_in_storage(
+            &db,
+            &["tw-1".to_string()],
+            Some(&ChainDialerTarget::Node {
+                node_id: cloned_res.cloned.id.clone(),
+            }),
+        )
+        .expect("rebind tw-1 -> cloned");
+        let deleted = delete_local_clone_node_in_storage(&db, &cloned_res.cloned.id)
+            .expect("delete cloned node");
+        assert_eq!(deleted.affected_chain_refs.len(), 1);
+        assert_eq!(deleted.affected_chain_refs[0].0, "tw-1");
+        assert!(db.get_node(&cloned_res.cloned.id).unwrap().is_none());
+        assert_eq!(db.get_node("tw-1").unwrap().unwrap().chain_dialer, None);
+        assert!(
+            !db.get_multi_group("g-tw")
+                .unwrap()
+                .unwrap()
+                .member_node_ids
+                .contains(&cloned_res.cloned.id)
+        );
+
+        // 6. Cloning MUST refuse appending into an empty dynamic full-pool group (would shrink pool to 1 node).
+        let dyn_pool = MultiGroup {
+            id: "g-dyn".to_string(),
+            name: "全池动态组".to_string(),
+            mode: MultiGroupMode::ConditionalPool,
+            member_node_ids: Vec::new(),
+            ..Default::default()
+        };
+        db.upsert_multi_group(&dyn_pool).unwrap();
+        let dyn_err = clone_node_with_chain_in_storage(
+            &db,
+            "tw-1",
+            Some("动态组禁加副本"),
+            None,
+            Some(&["g-dyn".to_string()]),
+        )
+        .err()
+        .expect("must refuse adding cloned node to empty ConditionalPool group");
+        assert!(dyn_err.contains("动态全池"));
+        assert!(
+            db.get_multi_group("g-dyn")
+                .unwrap()
+                .unwrap()
+                .member_node_ids
+                .is_empty()
+        );
+
+        // 7. Deleting a local clone that is the sole static member of an active chain relay group
+        //    MUST be rejected by `validate_group_chain_safety` without mutating SQLite.
+        let sole_relay_clone = clone_node_with_chain_in_storage(
+            &db,
+            "hk-1",
+            Some("唯一前置副本"),
+            None,
+            None,
+        )
+        .expect("create local relay clone");
+        let sole_relay_group = MultiGroup {
+            id: "g-sole-relay".to_string(),
+            name: "单成员前置组".to_string(),
+            member_node_ids: vec![sole_relay_clone.cloned.id.clone()],
+            ..Default::default()
+        };
+        db.upsert_multi_group(&sole_relay_group).unwrap();
+        set_nodes_chain_proxy_in_storage(
+            &db,
+            &["tw-1".to_string()],
+            Some(&ChainDialerTarget::Group {
+                group_id: "g-sole-relay".to_string(),
+            }),
+        )
+        .expect("bind tw-1 -> g-sole-relay");
+
+        let del_sole_err = delete_local_clone_node_in_storage(&db, &sole_relay_clone.cloned.id)
+            .err()
+            .expect("must refuse deleting sole static member of an active chain relay group");
+        assert!(del_sole_err.contains("前置多选组"));
+        assert!(db.get_node(&sole_relay_clone.cloned.id).unwrap().is_some());
+
+        // Clearing the upstream chain reference allows deleting the clone cleanly, and rollback
+        // restores both the deleted node and its group membership.
+        set_nodes_chain_proxy_in_storage(&db, &["tw-1".to_string()], None).unwrap();
+        let deleted_sole = delete_local_clone_node_in_storage(&db, &sole_relay_clone.cloned.id)
+            .expect("delete unreferenced relay clone");
+        assert!(db.get_node(&sole_relay_clone.cloned.id).unwrap().is_none());
+        rollback_delete_local_clone_in_storage(&db, &deleted_sole);
+        assert!(db.get_node(&sole_relay_clone.cloned.id).unwrap().is_some());
+        assert!(
+            db.get_multi_group("g-sole-relay")
+                .unwrap()
+                .unwrap()
+                .member_node_ids
+                .contains(&sole_relay_clone.cloned.id)
+        );
     }
 }
 

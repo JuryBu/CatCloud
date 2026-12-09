@@ -1137,7 +1137,11 @@ pub(in crate::commands) fn has_preaccel_wrappable_nodes(
     }
     let relays_support_ipv6 = enabled_relays.iter().all(|r| r.supports_ipv6);
     nodes.iter().any(|n| {
-        if !n.enabled || is_info_proxy_node(n) || n.preaccel_override == Some(false) {
+        if !n.enabled
+            || is_info_proxy_node(n)
+            || n.chain_dialer.is_some()
+            || n.preaccel_override == Some(false)
+        {
             return false;
         }
         if n.preaccel_override != Some(true)
@@ -1183,7 +1187,11 @@ pub(in crate::commands) fn has_preaccel_wrappable_node_summaries(
     }
     let relays_support_ipv6 = enabled_relays.iter().all(|r| r.supports_ipv6);
     summaries.iter().any(|n| {
-        if !n.enabled || n.is_info_node() || n.preaccel_override == Some(false) {
+        if !n.enabled
+            || n.is_info_node()
+            || n.chain_dialer.is_some()
+            || n.preaccel_override == Some(false)
+        {
             return false;
         }
         if n.preaccel_override != Some(true)

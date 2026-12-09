@@ -293,8 +293,8 @@ pub(super) fn extract_url_host(raw_url: &str) -> Option<String> {
         .filter(|h| !h.is_empty())
 }
 
-pub(super) fn is_preaccel_group_name(name: &str, dialer_targets: &HashSet<String>) -> bool {
-    if is_preaccel_dialer_target(name) || dialer_targets.contains(name) {
+pub(super) fn is_preaccel_group_name(name: &str) -> bool {
+    if is_preaccel_dialer_target(name) {
         return true;
     }
     let lower = name.to_ascii_lowercase();

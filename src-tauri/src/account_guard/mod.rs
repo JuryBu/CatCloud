@@ -31,8 +31,12 @@ use policy::{
 };
 use probe_exec::{emit_guard_status, is_high_throughput_busy};
 
-pub use probe_exec::verify_candidate_clean_before_switch;
-pub(crate) use probe_exec::load_preaccel_probe_plan;
+pub use probe_exec::{
+    verify_candidate_clean_before_switch, verify_candidate_clean_before_switch_strict_live,
+};
+pub(crate) use probe_exec::{
+    load_preaccel_probe_plan, partition_probe_nodes_with_chain_affinity,
+};
 #[allow(unused_imports)]
 pub(crate) use policy::{
     aggregate_overall_guard_state, evaluate_fresh_snapshot_risk, evaluate_pre_switch_fresh_snapshot,
@@ -59,6 +63,8 @@ pub(super) const ACCOUNT_GUARD_MAX_RECENT_EVENTS: usize = 20;
 pub(super) const ACCOUNT_GUARD_HIGH_THROUGHPUT_THRESHOLD_BPS: u64 = 256 * 1024;
 pub(super) const ACCOUNT_GUARD_HIGH_THROUGHPUT_WINDOW_MS: i64 = 10_000;
 pub(super) const ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS: &[u64] = &[120, 300, 600];
+pub(super) const ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD: usize = 3;
+pub(super) const ACCOUNT_GUARD_L1_STALL_ALERT_COOLDOWN_SECS: u64 = 15 * 60;
 pub(super) const ACCOUNT_GUARD_ALL_DIRTY_BACKOFF_SECS: u64 = 300;
 pub(super) const ACCOUNT_GUARD_ANTI_PINGPONG_MIN_SECS: u64 = 300;
 pub(super) const ACCOUNT_GUARD_PRUNE_KEEP_PER_PROBE: usize = 20;

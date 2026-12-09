@@ -897,6 +897,12 @@ pub(crate) fn select_comparison_overseas_node(
                     .to_string(),
             );
         }
+        if node.chain_dialer.is_some() {
+            return Err(
+                "所选节点已配置链式前置接力，不能作为国内中转端到端对比测速的直接参考节点，请改选未绑前置的海外节点"
+                    .to_string(),
+            );
+        }
         return Ok((node, None));
     }
 
@@ -914,6 +920,7 @@ pub(crate) fn select_comparison_overseas_node(
 
     if let Some(home) = homepage_node {
         if home.enabled
+            && home.chain_dialer.is_none()
             && !home.is_udp_only_transport()
             && !is_info_placeholder_node(home)
             && !is_obscure_high_multiplier_node(home)
@@ -960,7 +967,12 @@ pub(crate) fn select_comparison_overseas_node(
 
     let tcp_enabled: Vec<&ProxyNode> = ordered
         .into_iter()
-        .filter(|n| n.enabled && !n.is_udp_only_transport() && !is_ipv6_incompatible(n))
+        .filter(|n| {
+            n.enabled
+                && n.chain_dialer.is_none()
+                && !n.is_udp_only_transport()
+                && !is_ipv6_incompatible(n)
+        })
         .collect();
 
     let is_auto_direct_skipped = |n: &ProxyNode| -> bool {
@@ -1511,6 +1523,7 @@ pub async fn benchmark_preaccel_comparison(
                 let failed_probe_ms =
                     recorded_relay_ms.filter(|&ms| ms >= RELAY_HIGH_LATENCY_DEGRADED_MS);
                 let _ = db.mark_preaccel_relay_probe_failed(&relay.id, failed_probe_ms);
+                state.reset_relay_low_down_streak(&relay.id);
             } else if has_fresh_speed {
                 let _ = db.replace_preaccel_e2e_speed_metrics(
                     &relay.id,
@@ -1519,6 +1532,7 @@ pub async fn benchmark_preaccel_comparison(
                     fresh_down_mbps,
                     Some(Some(target_node.name.as_str())),
                 );
+                state.reset_relay_low_down_streak(&relay.id);
             } else if let Some(rtt_ms) = recorded_relay_ms {
                 let _ = db.update_preaccel_probe_rtt_recovered(&relay.id, rtt_ms);
             }
@@ -2070,6 +2084,7 @@ pub async fn test_preaccel_relay_speeds(
                 let failed_probe_ms =
                     recorded_direct_ms.filter(|&ms| ms >= RELAY_HIGH_LATENCY_DEGRADED_MS);
                 let _ = db.mark_preaccel_relay_probe_failed(&relay.id, failed_probe_ms);
+                state.reset_relay_low_down_streak(&relay.id);
                 any_metrics_updated = true;
             } else if has_chain_probe && !chain_ok {
                 // Domestic single-hop mirror succeeded, yet two-hop egress via overseas reference
@@ -2087,6 +2102,7 @@ pub async fn test_preaccel_relay_speeds(
                     Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
                     Some(None),
                 );
+                state.reset_relay_low_down_streak(&relay.id);
                 any_metrics_updated = true;
             } else if has_chain_probe {
                 let _ = db.replace_preaccel_dual_speed_metrics(
@@ -2101,6 +2117,7 @@ pub async fn test_preaccel_relay_speeds(
                     recorded_down,
                     Some(reference_node_name.as_deref()),
                 );
+                state.reset_relay_low_down_streak(&relay.id);
                 any_metrics_updated = true;
             } else {
                 let clear_stale_sentinel = is_relay_failed_speed_sentinel(relay.last_up_mbps)

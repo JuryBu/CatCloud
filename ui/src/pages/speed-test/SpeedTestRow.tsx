@@ -3,17 +3,38 @@ import {
   ArrowRightLeft,
   Check,
   CheckCircle2,
+  Copy,
+  Link2,
   Loader2,
+  MoreVertical,
+  Pencil,
   Play,
   Rocket,
+  Trash2,
   XCircle,
 } from "lucide-react";
-import { type MouseEvent as ReactMouseEvent, memo } from "react";
-import type { NodeHealthHint, PreAccelRelay, ProbeSnapshot, ProxyNode } from "../../api/tauri";
+import {
+  type MouseEvent as ReactMouseEvent,
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
+import {
+  LOCAL_CHAIN_CLONES_SUB_ID,
+  type ChainDialerTarget,
+  type NodeHealthHint,
+  type PreAccelRelay,
+  type ProbeSnapshot,
+  type ProxyNode,
+} from "../../api/tauri";
 import { GroupMembershipPopover } from "../../components/GroupMembershipPopover";
-import { formatI18nTemplate, type useUiDict } from "../../i18n";
+import { type UiLanguage, formatI18nTemplate, type useUiDict } from "../../i18n";
 import {
   formatGoogleRegionTooltip,
+  formatIpPurityBadge,
   getAiBadgeToneClass,
   getNodeAiBadgeDisplays,
 } from "../../utils/aiUnlockDisplay";
@@ -26,6 +47,7 @@ import {
 } from "../../utils/latencyDisplay";
 import { formatGroupDisplayName, getLatencyColor } from "../../utils/releaseUrl";
 import { resolveNodePreAccelDisposition } from "../../utils/preaccelStatus";
+import { summarizeProbeFailureCompact } from "../../utils/probeMetricsDisplay";
 import { hasRealProbeData } from "../../utils/probeSnapshotMerge";
 import { getNodeInstabilityBadgeInfo } from "../../utils/quickNodeSort";
 
@@ -108,7 +130,8 @@ function formatSpeedTestLatencyTooltip(
   resolved: ResolvedNodeLatency,
   dict: ReturnType<typeof useUiDict>,
   hint?: NodeHealthHint | null,
-  cooldownRemainingSec = 0
+  cooldownRemainingSec = 0,
+  snap?: ProbeSnapshot | null
 ): string {
   const tipKey = getLatencyTooltipKey(resolved);
   const base =
@@ -131,11 +154,16 @@ function formatSpeedTestLatencyTooltip(
         : dict.latency.cooldownHint
     );
   }
-  if (hint?.reason?.trim()) {
-    parts.push(`${dict.latency.reasonPrefix}${hint.reason.trim()}`);
+  const hintReason = hint?.reason?.trim() || "";
+  if (hintReason) {
+    parts.push(`${dict.latency.reasonPrefix}${hintReason}`);
   }
   if (hint?.stage?.trim()) {
     parts.push(`${dict.latency.stagePrefix}${hint.stage.trim()}`);
+  }
+  const rawLatencyDetail = snap?.per_probe_detail?.builtin_latency?.trim() || "";
+  if (rawLatencyDetail && rawLatencyDetail !== hintReason) {
+    parts.push(`${dict.speedTest.probeDetailPrefix}${rawLatencyDetail}`);
   }
   return parts.join(" · ");
 }
@@ -161,6 +189,9 @@ export interface SpeedTestRowProps {
   sourceName: string;
   regionCode: string;
   regionLabel: string;
+  chainLabel: string | null;
+  sameServerCount: number;
+  uiLang: UiLanguage;
   isSelected: boolean;
   isActiveNode: boolean;
   isSingleMode: boolean;
@@ -183,6 +214,22 @@ export interface SpeedTestRowProps {
   onSwitchToNode: (node: ProxyNode) => void;
   onProbeNode: (nodeId: string, tier: "full" | "latency") => void;
   onTogglePreAccelOverride?: (node: ProxyNode) => void;
+  onOpenChainModal?: (node: ProxyNode) => void;
+  onOpenCloneModal?: (node: ProxyNode) => void;
+  onRequestRenameNode?: (node: ProxyNode) => void;
+  onRequestDeleteNode?: (node: ProxyNode) => void;
+}
+
+function areChainDialersEqual(
+  a: ChainDialerTarget | null | undefined,
+  b: ChainDialerTarget | null | undefined
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.kind !== b.kind) return false;
+  return a.kind === "node" && b.kind === "node"
+    ? a.node_id === b.node_id
+    : a.kind === "group" && b.kind === "group" && a.group_id === b.group_id;
 }
 
 function areHealthHintsEqual(
@@ -220,8 +267,13 @@ function areSpeedTestRowPropsEqual(
 ): boolean {
   return (
     prev.node === next.node &&
+    areChainDialersEqual(prev.node.chain_dialer, next.node.chain_dialer) &&
     areStringArraysEqual(prev.node.affinity_relay_ids, next.node.affinity_relay_ids) &&
     prev.snap === next.snap &&
+    prev.snap?.ip_risk_level === next.snap?.ip_risk_level &&
+    prev.snap?.ip_clean === next.snap?.ip_clean &&
+    prev.snap?.per_probe_detail?.builtin_latency ===
+      next.snap?.per_probe_detail?.builtin_latency &&
     prev.snap?.recent_instability_count === next.snap?.recent_instability_count &&
     prev.snap?.recent_storm_count === next.snap?.recent_storm_count &&
     prev.snap?.recent_6h_storm_count === next.snap?.recent_6h_storm_count &&
@@ -230,6 +282,9 @@ function areSpeedTestRowPropsEqual(
     prev.sourceName === next.sourceName &&
     prev.regionCode === next.regionCode &&
     prev.regionLabel === next.regionLabel &&
+    prev.chainLabel === next.chainLabel &&
+    prev.sameServerCount === next.sameServerCount &&
+    prev.uiLang === next.uiLang &&
     prev.isSelected === next.isSelected &&
     prev.isActiveNode === next.isActiveNode &&
     prev.isSingleMode === next.isSingleMode &&
@@ -251,7 +306,207 @@ function areSpeedTestRowPropsEqual(
     prev.onCheckboxClick === next.onCheckboxClick &&
     prev.onSwitchToNode === next.onSwitchToNode &&
     prev.onProbeNode === next.onProbeNode &&
-    prev.onTogglePreAccelOverride === next.onTogglePreAccelOverride
+    prev.onTogglePreAccelOverride === next.onTogglePreAccelOverride &&
+    prev.onOpenChainModal === next.onOpenChainModal &&
+    prev.onOpenCloneModal === next.onOpenCloneModal &&
+    prev.onRequestRenameNode === next.onRequestRenameNode &&
+    prev.onRequestDeleteNode === next.onRequestDeleteNode
+  );
+}
+
+interface RowMoreMenuProps {
+  node: ProxyNode;
+  dict: ReturnType<typeof useUiDict>;
+  onOpenChainModal?: (node: ProxyNode) => void;
+  onOpenCloneModal?: (node: ProxyNode) => void;
+  onRequestRenameNode?: (node: ProxyNode) => void;
+  onRequestDeleteNode?: (node: ProxyNode) => void;
+}
+
+function RowMoreActionsMenu({
+  node,
+  dict,
+  onOpenChainModal,
+  onOpenCloneModal,
+  onRequestRenameNode,
+  onRequestDeleteNode,
+}: RowMoreMenuProps) {
+  const [open, setOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ left: number; top?: number; bottom?: number } | null>(
+    null
+  );
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const isLocalClone = node.sub_id === LOCAL_CHAIN_CLONES_SUB_ID;
+
+  const computeMenuPos = useCallback(() => {
+    const el = triggerRef.current;
+    if (!el || !el.isConnected || typeof window === "undefined") return null;
+    const rect = el.getBoundingClientRect();
+    const menuWidth = 176;
+    const estimatedHeight = isLocalClone ? 156 : 86;
+    const pad = 8;
+    const topSafe = 44;
+    let left = rect.right - menuWidth;
+    if (left < pad) left = pad;
+    if (left + menuWidth > window.innerWidth - pad) {
+      left = Math.max(pad, window.innerWidth - pad - menuWidth);
+    }
+    const spaceBelow = window.innerHeight - rect.bottom - 6 - pad;
+    const spaceAbove = rect.top - 6 - topSafe;
+    if (spaceBelow < estimatedHeight && spaceAbove > spaceBelow) {
+      return { left, bottom: Math.max(pad, window.innerHeight - rect.top + 6) };
+    }
+    return { left, top: Math.max(topSafe, rect.bottom + 6) };
+  }, [isLocalClone]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      const target = ev.target as Node | null;
+      if (!target) return;
+      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setOpen(false);
+      }
+    };
+    const onScrollOrResize = () => {
+      setOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onScrollOrResize, true);
+    window.addEventListener("resize", onScrollOrResize);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onScrollOrResize, true);
+      window.removeEventListener("resize", onScrollOrResize);
+    };
+  }, [open]);
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        data-testid="speedtest-row-more-btn"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`${dict.speedTest.rowMoreMenuAria}：${node.name}`}
+        title={dict.speedTest.rowMoreMenuAria}
+        onMouseDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (open) {
+            setOpen(false);
+          } else {
+            const pos = computeMenuPos();
+            if (pos) {
+              setMenuPos(pos);
+              setOpen(true);
+            }
+          }
+        }}
+        className={`inline-flex shrink-0 cursor-pointer items-center justify-center rounded-lg border p-1 transition-colors ${
+          open
+            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+            : "border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+        }`}
+      >
+        <MoreVertical className="h-3 w-3 shrink-0" aria-hidden="true" />
+      </button>
+
+      {open &&
+        menuPos &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            data-testid="speedtest-row-more-menu"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-[9999] w-[176px] overflow-hidden rounded-xl border border-[var(--line-strong)] bg-[var(--surface)] p-1 text-xs text-[var(--text)]"
+            style={{
+              left: `${menuPos.left}px`,
+              top: menuPos.top !== undefined ? `${menuPos.top}px` : undefined,
+              bottom: menuPos.bottom !== undefined ? `${menuPos.bottom}px` : undefined,
+              boxShadow: "var(--shadow-popover)",
+            }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="row-menu-set-chain"
+              onClick={(e) => {
+                e.stopPropagation();
+                setOpen(false);
+                onOpenChainModal?.(node);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--card-hover)]"
+            >
+              <Link2 className="h-3.5 w-3.5 shrink-0 text-[var(--sky)]" />
+              <span className="truncate">{dict.speedTest.menuSetChain}</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="row-menu-clone-chain"
+              onClick={(e) => {
+                e.stopPropagation();
+                setOpen(false);
+                onOpenCloneModal?.(node);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--card-hover)]"
+            >
+              <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+              <span className="truncate">{dict.speedTest.menuCloneChain}</span>
+            </button>
+
+            {isLocalClone && (
+              <>
+                <div className="my-1 border-t border-[var(--line)]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="row-menu-rename-clone"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setOpen(false);
+                    onRequestRenameNode?.(node);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--card-hover)]"
+                >
+                  <Pencil className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
+                  <span className="truncate">{dict.speedTest.menuRenameClone}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="row-menu-delete-clone"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setOpen(false);
+                    onRequestDeleteNode?.(node);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] font-medium text-[var(--red)] transition-colors hover:bg-[var(--red-soft)]"
+                >
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{dict.speedTest.menuDeleteClone}</span>
+                </button>
+              </>
+            )}
+          </div>,
+          document.body
+        )}
+    </>
   );
 }
 
@@ -262,6 +517,9 @@ function SpeedTestRowInner({
   sourceName,
   regionCode,
   regionLabel,
+  chainLabel,
+  sameServerCount,
+  uiLang,
   isSelected,
   isActiveNode,
   isSingleMode,
@@ -284,6 +542,10 @@ function SpeedTestRowInner({
   onSwitchToNode,
   onProbeNode,
   onTogglePreAccelOverride,
+  onOpenChainModal,
+  onOpenCloneModal,
+  onRequestRenameNode,
+  onRequestDeleteNode,
 }: SpeedTestRowProps) {
   const resolvedLatency = resolveNodeDisplayLatency(snap, healthHint);
   const isCooldown =
@@ -331,11 +593,20 @@ function SpeedTestRowInner({
           : "",
       })
     : "";
+  const ipPurityBadge = formatIpPurityBadge(snap);
+  const showIpPurityBadge =
+    ipPurityBadge !== null &&
+    (ipPurityBadge.level === "proxy_risk" || ipPurityBadge.level === "datacenter");
+  const showNonCooldownFailureReason = !isCooldown && resolvedLatency.state === "failed";
+  const compactFailureReason = showNonCooldownFailureReason
+    ? summarizeProbeFailureCompact(snap, null, healthHint, uiLang)
+    : null;
   const latTooltip = formatSpeedTestLatencyTooltip(
     resolvedLatency,
     dict,
     healthHint,
-    cooldownRemainingSec
+    cooldownRemainingSec,
+    snap
   );
 
   return (
@@ -355,7 +626,7 @@ function SpeedTestRowInner({
     >
       {/* Checkbox with clear accent left indicator when selected */}
       <td
-        className={`w-8 px-2 py-2 text-center ${
+        className={`w-[30px] px-1 py-2 text-center ${
           isSelected
             ? "shadow-[inset_3px_0_0_var(--accent)]"
             : isFlashing
@@ -376,7 +647,7 @@ function SpeedTestRowInner({
       </td>
 
       {/* Node Name */}
-      <td className="w-[196px] min-w-[178px] px-2 py-2">
+      <td className="w-[172px] px-1.5 py-2">
         <div className="flex min-w-0 items-center gap-1">
           <span
             className="min-w-0 flex-1 truncate font-semibold text-[var(--text)]"
@@ -456,6 +727,53 @@ function SpeedTestRowInner({
               </span>
             )
           )}
+          {node.chain_dialer && chainLabel && (
+            <button
+              type="button"
+              data-testid="speedtest-row-chain-badge"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenChainModal?.(node);
+              }}
+              title={formatI18nTemplate(dict.speedTest.chainBadgeTooltip, {
+                target: chainLabel,
+              })}
+              className="max-w-[116px] shrink-0 truncate whitespace-nowrap rounded-full border border-[var(--sky)]/35 bg-[var(--sky-soft)] px-1.5 py-0.2 text-[9.5px] font-medium text-[var(--sky)] transition-opacity hover:opacity-80"
+            >
+              {formatI18nTemplate(dict.speedTest.chainBadgePrefix, {
+                target: chainLabel,
+              })}
+            </button>
+          )}
+          {sameServerCount >= 2 && (
+            <span
+              data-testid="speedtest-row-same-server-badge"
+              title={formatI18nTemplate(dict.speedTest.sameServerTooltip, {
+                count: sameServerCount,
+                host: node.server,
+              })}
+              className="shrink-0 whitespace-nowrap rounded-full border border-[var(--line)] bg-[var(--bg-elevated)] px-1.5 py-0.2 text-[9.5px] font-medium text-[var(--muted)]"
+            >
+              {formatI18nTemplate(dict.speedTest.sameServerBadge, {
+                count: sameServerCount,
+              })}
+            </span>
+          )}
+          {showIpPurityBadge && ipPurityBadge && (
+            <span
+              data-testid="speedtest-row-ip-purity-badge"
+              data-ip-risk-level={ipPurityBadge.level}
+              title={ipPurityBadge.tooltip}
+              className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.2 text-[9.5px] font-medium ${
+                ipPurityBadge.level === "proxy_risk"
+                  ? "bg-[var(--red-soft)] text-[var(--red)]"
+                  : "bg-[var(--amber-soft)] text-[var(--amber)]"
+              }`}
+            >
+              {ipPurityBadge.shortLabel}
+            </span>
+          )}
           {instabilityBadge && (
             <span
               data-testid="speedtest-row-instability-badge"
@@ -533,7 +851,7 @@ function SpeedTestRowInner({
       </td>
 
       {/* Source */}
-      <td className="w-[84px] px-1.5 py-2">
+      <td className="w-[68px] px-1 py-2">
         <span
           className="block truncate text-[11px] font-medium text-[var(--text-secondary)]"
           title={`来源分组：${sourceName}（协议：${node.protocol.toUpperCase()}）`}
@@ -543,11 +861,11 @@ function SpeedTestRowInner({
       </td>
 
       {/* Latency */}
-      <td className="w-[84px] px-1.5 py-2 cc-mono cc-tabular text-[11px]">
+      <td className="w-[80px] px-1 py-2 cc-mono cc-tabular text-[11px]">
         {resolvedLatency.state !== "untested" || hasRealProbeData(snap) || isCooldown ? (
           <div>
             <span
-              className="inline-flex items-center gap-1.5 whitespace-nowrap font-semibold"
+              className="inline-flex items-center gap-1 whitespace-nowrap font-semibold"
               style={{
                 color: getLatencyColor(effectiveLatencyMs, effectiveLatencyOk),
               }}
@@ -581,6 +899,15 @@ function SpeedTestRowInner({
                       sec: cooldownRemainingSec,
                     })
                   : dict.latency.cooldownActive}
+              </div>
+            )}
+            {!isCooldown && compactFailureReason && (
+              <div
+                data-testid="speedtest-row-failure-reason"
+                className="mt-0.5 truncate text-[9.5px] font-medium leading-tight text-[var(--red)]/85"
+                title={latTooltip}
+              >
+                {compactFailureReason}
               </div>
             )}
             {snap?.keepalive_60s_ok !== null &&
@@ -623,13 +950,13 @@ function SpeedTestRowInner({
 
       {/* Upload Speed */}
       <td
-        className="w-[72px] whitespace-nowrap px-1 py-2 cc-mono cc-tabular text-[11px]"
+        className="w-[64px] whitespace-nowrap px-1 py-2 cc-mono cc-tabular text-[10.5px]"
         title="单位 Mbps（8 Mbps ≈ 1 MB/s）"
       >
         {hasValidUpMbps(snap) ? (
           <span className="font-semibold text-[var(--coral)]">
             {snap!.up_mbps!.toFixed(1)}
-            <span className="ml-0.5 text-[9.5px] font-normal text-[var(--muted)]">
+            <span className="ml-0.5 text-[9px] font-normal text-[var(--muted)]">
               Mbps
             </span>
           </span>
@@ -640,7 +967,7 @@ function SpeedTestRowInner({
 
       {/* Download Speed */}
       <td
-        className="w-[74px] whitespace-nowrap px-1 py-2 cc-mono cc-tabular text-[11px]"
+        className="w-[64px] whitespace-nowrap px-1 py-2 cc-mono cc-tabular text-[10.5px]"
         title="单位 Mbps（8 Mbps ≈ 1 MB/s）"
       >
         {hasValidDownMbps(snap) ? (
@@ -648,7 +975,7 @@ function SpeedTestRowInner({
             {snap!.down_mbps! >= 100
               ? Math.round(snap!.down_mbps!)
               : snap!.down_mbps!.toFixed(1)}
-            <span className="ml-0.5 text-[9.5px] font-normal text-[var(--muted)]">
+            <span className="ml-0.5 text-[9px] font-normal text-[var(--muted)]">
               Mbps
             </span>
           </span>
@@ -659,7 +986,7 @@ function SpeedTestRowInner({
 
       {/* Google Region Status */}
       <td
-        className="w-[68px] whitespace-nowrap px-1 py-2"
+        className="w-[62px] whitespace-nowrap px-1 py-2"
         title={formatGoogleRegionTooltip(snap, regionCode)}
       >
         <div className="flex flex-col items-start gap-1">
@@ -697,7 +1024,7 @@ function SpeedTestRowInner({
       </td>
 
       {/* AI Unlocks (2x2 compact micro-grid with 4-state real software status & per_probe_detail hover) */}
-      <td className="w-[144px] px-1 py-2">
+      <td className="w-[126px] px-1 py-2">
         {hasUnlockData ? (
           <div className="grid w-full grid-cols-2 gap-0.5">
             {aiBadges.map((badge) => {
@@ -727,8 +1054,8 @@ function SpeedTestRowInner({
         )}
       </td>
 
-      {/* Row Actions: Primary Single-Node Use + Compact Full Probe + Lightweight Latency / +Group */}
-      <td className="w-[204px] whitespace-nowrap px-1.5 py-2 text-right">
+      {/* Row Actions: Primary Single-Node Use + Compact Full Probe + Lightweight Latency / +Group / More */}
+      <td className="w-[198px] whitespace-nowrap px-1 py-2 text-right">
         <div className="inline-flex flex-nowrap items-center justify-end gap-0.5">
           <button
             type="button"
@@ -747,7 +1074,7 @@ function SpeedTestRowInner({
                 ? `单节点在用中：${node.name}`
                 : `用它（单节点）：${node.name}`
             }
-            className={`inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap border px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+            className={`inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap border px-1 py-0.5 text-[10px] font-semibold transition-colors ${
               isSingleActiveNode
                 ? "rounded-full border-[var(--green)]/55 bg-[var(--green-soft)] text-[var(--green)]"
                 : "rounded-lg border-[var(--accent)]/60 bg-[var(--accent-soft)] text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--accent-ink)] disabled:cursor-not-allowed disabled:opacity-65"
@@ -787,7 +1114,7 @@ function SpeedTestRowInner({
             ) : (
               <Rocket className="h-2.5 w-2.5 shrink-0" />
             )}
-            <span>{isProbingThis ? "测速中" : "测全套"}</span>
+            <span>{isProbingThis ? dict.speedTest.rowActionProbingShort : dict.speedTest.rowActionFullShort}</span>
           </button>
 
           <button
@@ -806,13 +1133,23 @@ function SpeedTestRowInner({
             className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-1 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:text-[var(--muted)] disabled:opacity-65"
           >
             <Play className="h-2.5 w-2.5 shrink-0" />
-            <span>测延迟</span>
+            <span>{dict.speedTest.rowActionLatencyShort}</span>
           </button>
 
           <GroupMembershipPopover
             node={node}
             variant="icon"
             formatGroupName={formatGroupDisplayName}
+            className="!pr-0.5 !pt-0.5"
+          />
+
+          <RowMoreActionsMenu
+            node={node}
+            dict={dict}
+            onOpenChainModal={onOpenChainModal}
+            onOpenCloneModal={onOpenCloneModal}
+            onRequestRenameNode={onRequestRenameNode}
+            onRequestDeleteNode={onRequestDeleteNode}
           />
         </div>
       </td>

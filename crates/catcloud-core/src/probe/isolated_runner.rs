@@ -1,7 +1,9 @@
 use crate::core_adapter::config_compiler::sanitize_business_node_transport;
 use crate::error::{CatError, CatResult};
 use crate::models::{
-    PreAccelDispatchStrategy, PreAccelLbStrategy, PreAccelRelay, ProxyNode, is_ipv6_only_node,
+    ChainDialerTarget, MAX_EXPLICIT_CHAIN_DIALER_HOPS, MultiGroup, PreAccelDispatchStrategy,
+    PreAccelLbStrategy, PreAccelRelay, ProxyNode, is_ipv6_only_node,
+    resolve_group_chain_relay_node,
 };
 use crate::preaccel::generator::is_relay_degraded_in_pool;
 use crate::preaccel::{
@@ -154,6 +156,322 @@ pub const PROBE_RELAY_POOL_GROUP_NAME: &str = "catcloud-probe-relay-pool";
 /// Inner load-balance group name used when 2+ distinct physical cloud relays are active in probe pools.
 pub const PROBE_RELAY_LB_GROUP_NAME: &str = "catcloud-probe-relay-lb";
 
+/// Extra node and multi-group inventory supplied to isolated probe YAML builders so landing nodes
+/// carrying structured `chain_dialer` targets can resolve upstream relay nodes or relay groups
+/// (up to `MAX_EXPLICIT_CHAIN_DIALER_HOPS` explicit hops) into listener-less helper proxies inside
+/// the ephemeral probe sandbox.
+#[derive(Debug, Clone, Default)]
+pub struct IsolatedChainContext {
+    pub extra_nodes: Vec<ProxyNode>,
+    pub extra_groups: Vec<MultiGroup>,
+}
+
+fn is_mihomo_builtin_proxy_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("DIRECT")
+        || name.eq_ignore_ascii_case("REJECT")
+        || name.eq_ignore_ascii_case("PASS")
+}
+
+fn alloc_unique_aux_proxy_name(
+    node: &ProxyNode,
+    used_names: &mut HashSet<String>,
+    aux_idx: usize,
+) -> String {
+    let trimmed_name = node.name.trim();
+    let base = if !trimmed_name.is_empty() && !is_mihomo_builtin_proxy_name(trimmed_name) {
+        trimmed_name.to_string()
+    } else if !node.id.trim().is_empty() {
+        format!("chain-relay-{}", node.id.trim())
+    } else {
+        format!("chain-relay-{aux_idx}")
+    };
+
+    let mut candidate = base.clone();
+    let mut suffix = 1usize;
+    while used_names.contains(&candidate) || is_mihomo_builtin_proxy_name(&candidate) {
+        candidate = format!("{base}#{suffix}");
+        suffix += 1;
+    }
+    used_names.insert(candidate.clone());
+    candidate
+}
+
+fn compile_isolated_business_proxy_map(
+    node: &ProxyNode,
+    proxy_name: &str,
+    dialer_proxy: Option<&str>,
+) -> CatResult<YamlValue> {
+    let mut proxy_map = match serde_yaml_ng::to_value(&node.raw_config)? {
+        YamlValue::Mapping(map) => map,
+        _ => Mapping::new(),
+    };
+
+    // Always strip stale `dialer-proxy` / `dialer_proxy` first so isolated probe instances never
+    // reference groups absent from the minimal ephemeral probe configuration.
+    proxy_map.remove("dialer-proxy");
+    proxy_map.remove("dialer_proxy");
+
+    if let Some(dialer) = dialer_proxy {
+        proxy_map.insert(YamlValue::from("dialer-proxy"), YamlValue::from(dialer));
+    }
+
+    proxy_map.insert(YamlValue::from("name"), YamlValue::from(proxy_name));
+    if !proxy_map.contains_key("type") && !node.protocol.trim().is_empty() {
+        proxy_map.insert(
+            YamlValue::from("type"),
+            YamlValue::from(node.protocol.as_str()),
+        );
+    }
+    if !proxy_map.contains_key("server") && !node.server.trim().is_empty() {
+        proxy_map.insert(
+            YamlValue::from("server"),
+            YamlValue::from(node.server.as_str()),
+        );
+    }
+    if !proxy_map.contains_key("port") && node.port > 0 {
+        proxy_map.insert(YamlValue::from("port"), YamlValue::from(node.port));
+    }
+    sanitize_business_node_transport(&mut proxy_map, &node.protocol);
+
+    Ok(YamlValue::Mapping(proxy_map))
+}
+
+struct ChainSandboxState<'a> {
+    nodes_by_id: HashMap<&'a str, &'a ProxyNode>,
+    groups_by_id: HashMap<&'a str, &'a MultiGroup>,
+    binding_name_by_id: HashMap<&'a str, String>,
+    aux_name_by_id: HashMap<&'a str, String>,
+    used_names: HashSet<String>,
+    aux_proxies_seq: Vec<YamlValue>,
+    preaccel_dialer_target: Option<&'a str>,
+    preaccel_supports_ipv6: bool,
+    skip_443_native: bool,
+}
+
+impl<'a> ChainSandboxState<'a> {
+    fn preaccel_dialer_for(&self, node: &ProxyNode) -> Option<&'a str> {
+        let target = self.preaccel_dialer_target?;
+        let skip_for_ipv6 = !self.preaccel_supports_ipv6
+            && is_ipv6_only_node(node)
+            && node.preaccel_override != Some(true);
+        if node.should_apply_preaccel(self.skip_443_native) && !skip_for_ipv6 {
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_chain_target(
+        &mut self,
+        target: &ChainDialerTarget,
+        remaining_hops: usize,
+        visiting: &mut HashSet<&'a str>,
+    ) -> CatResult<Option<String>> {
+        if remaining_hops == 0 {
+            return Ok(None);
+        }
+        let relay_node: &'a ProxyNode = match target {
+            ChainDialerTarget::Node { node_id } => {
+                let tid = node_id.trim();
+                if tid.is_empty() || visiting.contains(tid) {
+                    return Ok(None);
+                }
+                let Some(&node) = self.nodes_by_id.get(tid) else {
+                    return Ok(None);
+                };
+                if !node.enabled {
+                    return Ok(None);
+                }
+                node
+            }
+            ChainDialerTarget::Group { group_id } => {
+                let gid = group_id.trim();
+                if gid.is_empty() {
+                    return Ok(None);
+                }
+                let Some(&group) = self.groups_by_id.get(gid) else {
+                    return Ok(None);
+                };
+                let Some(node) =
+                    resolve_group_chain_relay_node(group, &self.nodes_by_id, visiting)
+                else {
+                    return Ok(None);
+                };
+                node
+            }
+        };
+
+        // Validate and recursively resolve any transitive upstream chain on `relay_node` before
+        // reusing or injecting it, enforcing both cycle protection and max explicit hop depth.
+        let upstream_dialer: Option<String> = if let Some(ref next_target) = relay_node.chain_dialer
+        {
+            if remaining_hops <= 1 {
+                return Ok(None);
+            }
+            visiting.insert(relay_node.id.as_str());
+            let resolved = self.resolve_chain_target(next_target, remaining_hops - 1, visiting);
+            visiting.remove(relay_node.id.as_str());
+            let Some(up_name) = resolved? else {
+                return Ok(None);
+            };
+            Some(up_name)
+        } else {
+            None
+        };
+
+        if let Some(existing_binding_name) = self.binding_name_by_id.get(relay_node.id.as_str()) {
+            return Ok(Some(existing_binding_name.clone()));
+        }
+        if let Some(existing_aux_name) = self.aux_name_by_id.get(relay_node.id.as_str()) {
+            return Ok(Some(existing_aux_name.clone()));
+        }
+
+        let aux_idx = self.aux_proxies_seq.len();
+        let aux_name = alloc_unique_aux_proxy_name(relay_node, &mut self.used_names, aux_idx);
+        let effective_dialer = upstream_dialer
+            .as_deref()
+            .or_else(|| self.preaccel_dialer_for(relay_node));
+        let aux_yaml =
+            compile_isolated_business_proxy_map(relay_node, &aux_name, effective_dialer)?;
+        self.aux_proxies_seq.push(aux_yaml);
+        self.aux_name_by_id
+            .insert(relay_node.id.as_str(), aux_name.clone());
+        Ok(Some(aux_name))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_isolated_business_proxies_and_listeners<'a>(
+    bindings: &[(u16, &'a ProxyNode)],
+    proxy_names: &[String],
+    reserved_names: &HashSet<String>,
+    chain_ctx: Option<&'a IsolatedChainContext>,
+    preaccel_dialer_target: Option<&'a str>,
+    preaccel_supports_ipv6: bool,
+    skip_443_native: bool,
+    proxies_seq: &mut Vec<YamlValue>,
+    listeners_seq: &mut Vec<YamlValue>,
+) -> CatResult<()> {
+    let mut nodes_by_id: HashMap<&'a str, &'a ProxyNode> = HashMap::new();
+    let mut groups_by_id: HashMap<&'a str, &'a MultiGroup> = HashMap::new();
+    if let Some(ctx) = chain_ctx {
+        for node in &ctx.extra_nodes {
+            if !node.id.trim().is_empty() {
+                nodes_by_id.insert(node.id.as_str(), node);
+            }
+        }
+        for group in &ctx.extra_groups {
+            if !group.id.trim().is_empty() {
+                groups_by_id.insert(group.id.as_str(), group);
+            }
+        }
+    }
+
+    let mut binding_name_by_id: HashMap<&'a str, String> = HashMap::with_capacity(bindings.len());
+    let mut used_names: HashSet<String> =
+        HashSet::with_capacity(bindings.len() + reserved_names.len());
+    for reserved in reserved_names {
+        used_names.insert(reserved.clone());
+    }
+    for ((_, node), proxy_name) in bindings.iter().zip(proxy_names.iter()) {
+        used_names.insert(proxy_name.clone());
+        if !node.id.trim().is_empty() {
+            // Bound nodes take precedence over `extra_nodes` so per-bucket probe copies
+            // (e.g. affinity overrides) and their pre-assigned sandbox names are always reused.
+            nodes_by_id.insert(node.id.as_str(), *node);
+            binding_name_by_id
+                .entry(node.id.as_str())
+                .or_insert_with(|| proxy_name.clone());
+        }
+    }
+
+    let mut state = ChainSandboxState {
+        nodes_by_id,
+        groups_by_id,
+        binding_name_by_id,
+        aux_name_by_id: HashMap::new(),
+        used_names,
+        aux_proxies_seq: Vec::new(),
+        preaccel_dialer_target,
+        preaccel_supports_ipv6,
+        skip_443_native,
+    };
+
+    // Pass 1: resolve all explicit `chain_dialer` dependencies and materialize any needed
+    // listener-less helper relay proxies in bottom-up topological order.
+    let mut resolved_binding_chain_dialers: Vec<Option<String>> =
+        Vec::with_capacity(bindings.len());
+    for (_, node) in bindings {
+        if let Some(ref target) = node.chain_dialer {
+            let mut visiting: HashSet<&'a str> = HashSet::new();
+            if !node.id.trim().is_empty() {
+                visiting.insert(node.id.as_str());
+            }
+            let resolved =
+                state.resolve_chain_target(target, MAX_EXPLICIT_CHAIN_DIALER_HOPS, &mut visiting)?;
+            resolved_binding_chain_dialers.push(resolved);
+        } else {
+            resolved_binding_chain_dialers.push(None);
+        }
+    }
+
+    // Emit listener-less helper relay proxies ahead of bound landing proxies.
+    proxies_seq.extend(state.aux_proxies_seq.drain(..));
+
+    // Pass 2: emit bound business proxies and their dedicated loopback mixed listeners.
+    for (idx, (((listen_port, node), proxy_name), chain_dialer_name)) in bindings
+        .iter()
+        .zip(proxy_names.iter())
+        .zip(resolved_binding_chain_dialers.iter())
+        .enumerate()
+    {
+        let listener_proxy: &str = if node.chain_dialer.is_some() {
+            match chain_dialer_name.as_deref() {
+                Some(dialer) => {
+                    // Chained landing nodes NEVER fall back to direct domestic :443 wrapping.
+                    let proxy_yaml = compile_isolated_business_proxy_map(
+                        node,
+                        proxy_name.as_str(),
+                        Some(dialer),
+                    )?;
+                    proxies_seq.push(proxy_yaml);
+                    proxy_name.as_str()
+                }
+                None => {
+                    // Fail closed when an explicitly chained landing node cannot resolve its
+                    // upstream relay (missing/disabled relay, empty relay group, cycle, or depth
+                    // overflow): NEVER emit a bare direct proxy that silently bypasses the relay;
+                    // route only this listener to Mihomo's built-in `"REJECT"` outbound so it
+                    // fails fast without aborting healthy sibling nodes in the same batch.
+                    "REJECT"
+                }
+            }
+        } else {
+            let effective_dialer = state.preaccel_dialer_for(node);
+            let proxy_yaml =
+                compile_isolated_business_proxy_map(node, proxy_name.as_str(), effective_dialer)?;
+            proxies_seq.push(proxy_yaml);
+            proxy_name.as_str()
+        };
+
+        let mut listener = Mapping::new();
+        listener.insert(
+            YamlValue::from("name"),
+            YamlValue::from(format!("probe-listener-{idx}")),
+        );
+        listener.insert(YamlValue::from("type"), YamlValue::from("mixed"));
+        listener.insert(YamlValue::from("port"), YamlValue::from(*listen_port));
+        listener.insert(
+            YamlValue::from("listen"),
+            YamlValue::from(ISOLATED_BIND_HOST),
+        );
+        listener.insert(YamlValue::from("proxy"), YamlValue::from(listener_proxy));
+        listeners_seq.push(YamlValue::Mapping(listener));
+    }
+
+    Ok(())
+}
+
 /// Resolve deterministic, collision-free proxy names for a slice of bound nodes.
 pub fn resolve_unique_proxy_names(bindings: &[(u16, &ProxyNode)]) -> Vec<String> {
     resolve_unique_proxy_names_with_reserved(bindings, None)
@@ -174,7 +492,11 @@ fn resolve_unique_proxy_names_with_reserved_set(
     bindings: &[(u16, &ProxyNode)],
     reserved_names: &HashSet<String>,
 ) -> Vec<String> {
-    let mut used: HashSet<String> = HashSet::with_capacity(bindings.len() + reserved_names.len());
+    let mut used: HashSet<String> =
+        HashSet::with_capacity(bindings.len() + reserved_names.len() + 3);
+    used.insert("DIRECT".to_string());
+    used.insert("REJECT".to_string());
+    used.insert("PASS".to_string());
     for reserved in reserved_names {
         used.insert(reserved.clone());
     }
@@ -194,7 +516,7 @@ fn resolve_unique_proxy_names_with_reserved_set(
 
         let mut candidate = base.clone();
         let mut suffix = 1usize;
-        while used.contains(&candidate) {
+        while used.contains(&candidate) || is_mihomo_builtin_proxy_name(&candidate) {
             candidate = format!("{base}#{suffix}");
             suffix += 1;
         }
@@ -352,6 +674,30 @@ pub fn build_isolated_probe_yaml_with_preaccel(
     preaccel_relay: Option<&PreAccelRelay>,
     skip_443_native: bool,
 ) -> CatResult<String> {
+    build_isolated_probe_yaml_with_preaccel_and_chain(
+        controller_port,
+        secret,
+        bindings,
+        proxy_nameservers,
+        preaccel_relay,
+        skip_443_native,
+        None,
+    )
+}
+
+/// Generate a strictly isolated, zero-interference Mihomo probe configuration YAML with optional
+/// domestic `:443` pre-acceleration relay chaining AND native structured `chain_dialer` support
+/// (forming up to 3-hop chains such as `domestic :443 -> upstream relay -> landing node`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_isolated_probe_yaml_with_preaccel_and_chain(
+    controller_port: u16,
+    secret: &str,
+    bindings: &[(u16, &ProxyNode)],
+    proxy_nameservers: &[String],
+    preaccel_relay: Option<&PreAccelRelay>,
+    skip_443_native: bool,
+    chain_ctx: Option<&IsolatedChainContext>,
+) -> CatResult<String> {
     if controller_port == 0 {
         return Err(CatError::Validation(
             "isolated probe controller_port must be non-zero".into(),
@@ -398,10 +744,11 @@ pub fn build_isolated_probe_yaml_with_preaccel(
         .map(|s| YamlValue::from(*s))
         .collect();
 
-    let proxy_names = resolve_unique_proxy_names_with_reserved(
-        bindings,
-        preaccel_relay.map(|_| PROBE_RELAY_PROXY_NAME),
-    );
+    let mut reserved_names: HashSet<String> = HashSet::new();
+    if preaccel_relay.is_some() {
+        reserved_names.insert(PROBE_RELAY_PROXY_NAME.to_string());
+    }
+    let proxy_names = resolve_unique_proxy_names_with_reserved_set(bindings, &reserved_names);
 
     let mut root = Mapping::new();
     root.insert(YamlValue::from("mixed-port"), YamlValue::from(0u16));
@@ -464,73 +811,17 @@ pub fn build_isolated_probe_yaml_with_preaccel(
         proxies_seq.push(relay_yaml);
     }
 
-    for (idx, ((listen_port, node), proxy_name)) in
-        bindings.iter().zip(proxy_names.iter()).enumerate()
-    {
-        let mut proxy_map = match serde_yaml_ng::to_value(&node.raw_config)? {
-            YamlValue::Mapping(map) => map,
-            _ => Mapping::new(),
-        };
-
-        // Always strip stale `dialer-proxy` first so isolated probe instances never reference
-        // groups absent from the minimal ephemeral probe configuration.
-        proxy_map.remove("dialer-proxy");
-
-        let skip_for_ipv6 = preaccel_relay.is_some_and(|relay| {
-            !relay.supports_ipv6
-                && is_ipv6_only_node(node)
-                && node.preaccel_override != Some(true)
-        });
-        if preaccel_relay.is_some()
-            && node.should_apply_preaccel(skip_443_native)
-            && !skip_for_ipv6
-        {
-            proxy_map.insert(
-                YamlValue::from("dialer-proxy"),
-                YamlValue::from(PROBE_RELAY_PROXY_NAME),
-            );
-        }
-
-        proxy_map.insert(
-            YamlValue::from("name"),
-            YamlValue::from(proxy_name.as_str()),
-        );
-        if !proxy_map.contains_key("type") && !node.protocol.trim().is_empty() {
-            proxy_map.insert(
-                YamlValue::from("type"),
-                YamlValue::from(node.protocol.as_str()),
-            );
-        }
-        if !proxy_map.contains_key("server") && !node.server.trim().is_empty() {
-            proxy_map.insert(
-                YamlValue::from("server"),
-                YamlValue::from(node.server.as_str()),
-            );
-        }
-        if !proxy_map.contains_key("port") && node.port > 0 {
-            proxy_map.insert(YamlValue::from("port"), YamlValue::from(node.port));
-        }
-        sanitize_business_node_transport(&mut proxy_map, &node.protocol);
-
-        proxies_seq.push(YamlValue::Mapping(proxy_map));
-
-        let mut listener = Mapping::new();
-        listener.insert(
-            YamlValue::from("name"),
-            YamlValue::from(format!("probe-listener-{idx}")),
-        );
-        listener.insert(YamlValue::from("type"), YamlValue::from("mixed"));
-        listener.insert(YamlValue::from("port"), YamlValue::from(*listen_port));
-        listener.insert(
-            YamlValue::from("listen"),
-            YamlValue::from(ISOLATED_BIND_HOST),
-        );
-        listener.insert(
-            YamlValue::from("proxy"),
-            YamlValue::from(proxy_name.as_str()),
-        );
-        listeners_seq.push(YamlValue::Mapping(listener));
-    }
+    append_isolated_business_proxies_and_listeners(
+        bindings,
+        &proxy_names,
+        &reserved_names,
+        chain_ctx,
+        preaccel_relay.map(|_| PROBE_RELAY_PROXY_NAME),
+        preaccel_relay.is_some_and(|r| r.supports_ipv6),
+        skip_443_native,
+        &mut proxies_seq,
+        &mut listeners_seq,
+    )?;
 
     root.insert(YamlValue::from("proxies"), YamlValue::Sequence(proxies_seq));
     root.insert(
@@ -555,8 +846,9 @@ pub fn build_isolated_probe_yaml_with_preaccel(
 /// multi-cloud domestic `:443` pre-acceleration relay pool.
 ///
 /// Enforced invariants:
-/// - Enabled relays are sorted `(priority ASC, id ASC)` and deduplicated by physical cloud host
-///   via [`select_physical_host_relays`].
+/// - Enabled relays preserve caller-supplied precedence order (e.g. a caller-pinned
+///   `active_relay_id` placed at index 0 followed by `(priority ASC, id ASC)` backups) and are
+///   deduplicated by physical cloud host via [`select_physical_host_relays`] when LB is active.
 /// - When `distinct_host_count >= 2` and `dispatch_strategy` is `Auto | LoadBalance`:
 ///   - Inner [`PROBE_RELAY_LB_GROUP_NAME`] (`type: load-balance`, `strategy: lb_strategy.as_str()`,
 ///     `proxies: [physical-host TCP reps]`, **NEVER contains `DIRECT`**);
@@ -577,12 +869,47 @@ pub fn build_isolated_probe_yaml_with_preaccel_pool(
     lb_strategy: PreAccelLbStrategy,
     skip_443_native: bool,
 ) -> CatResult<String> {
-    let mut enabled_relays: Vec<PreAccelRelay> =
-        relays.iter().filter(|r| r.enabled).cloned().collect();
+    build_isolated_probe_yaml_with_preaccel_pool_and_chain(
+        controller_port,
+        secret,
+        bindings,
+        proxy_nameservers,
+        relays,
+        dispatch_strategy,
+        lb_strategy,
+        skip_443_native,
+        None,
+    )
+}
+
+/// Generate a strictly isolated, zero-interference Mihomo probe configuration YAML backed by a
+/// multi-cloud domestic `:443` pre-acceleration relay pool AND native structured `chain_dialer`
+/// support. When `relays` has no enabled entries, still runs the full chain-injection pipeline
+/// (omitting only the domestic `:443` layer so `local -> relay -> landing` 2-hop probes work).
+#[allow(clippy::too_many_arguments)]
+pub fn build_isolated_probe_yaml_with_preaccel_pool_and_chain(
+    controller_port: u16,
+    secret: &str,
+    bindings: &[(u16, &ProxyNode)],
+    proxy_nameservers: &[String],
+    relays: &[PreAccelRelay],
+    dispatch_strategy: PreAccelDispatchStrategy,
+    lb_strategy: PreAccelLbStrategy,
+    skip_443_native: bool,
+    chain_ctx: Option<&IsolatedChainContext>,
+) -> CatResult<String> {
+    let enabled_relays: Vec<PreAccelRelay> = relays.iter().filter(|r| r.enabled).cloned().collect();
     if enabled_relays.is_empty() {
-        return build_isolated_probe_yaml(controller_port, secret, bindings, proxy_nameservers);
+        return build_isolated_probe_yaml_with_preaccel_and_chain(
+            controller_port,
+            secret,
+            bindings,
+            proxy_nameservers,
+            None,
+            skip_443_native,
+            chain_ctx,
+        );
     }
-    enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
 
     if controller_port == 0 {
         return Err(CatError::Validation(
@@ -701,7 +1028,7 @@ pub fn build_isolated_probe_yaml_with_preaccel_pool(
     );
     root.insert(YamlValue::from("dns"), YamlValue::Mapping(dns));
 
-    // Compile all enabled relays followed by business nodes.
+    // Compile all enabled relays followed by listener-less chain helper proxies and bound nodes.
     let mut proxies_seq: Vec<YamlValue> =
         Vec::with_capacity(enabled_relays.len() + bindings.len());
     for (relay, proxy_name) in enabled_relays.iter().zip(relay_proxy_names_ordered.iter()) {
@@ -709,64 +1036,17 @@ pub fn build_isolated_probe_yaml_with_preaccel_pool(
     }
 
     let mut listeners_seq: Vec<YamlValue> = Vec::with_capacity(bindings.len());
-    for (idx, ((listen_port, node), proxy_name)) in
-        bindings.iter().zip(proxy_names.iter()).enumerate()
-    {
-        let mut proxy_map = match serde_yaml_ng::to_value(&node.raw_config)? {
-            YamlValue::Mapping(map) => map,
-            _ => Mapping::new(),
-        };
-        proxy_map.remove("dialer-proxy");
-
-        let skip_for_ipv6 =
-            !all_relays_ipv6 && is_ipv6_only_node(node) && node.preaccel_override != Some(true);
-        if node.should_apply_preaccel(skip_443_native) && !skip_for_ipv6 {
-            proxy_map.insert(
-                YamlValue::from("dialer-proxy"),
-                YamlValue::from(PROBE_RELAY_POOL_GROUP_NAME),
-            );
-        }
-
-        proxy_map.insert(
-            YamlValue::from("name"),
-            YamlValue::from(proxy_name.as_str()),
-        );
-        if !proxy_map.contains_key("type") && !node.protocol.trim().is_empty() {
-            proxy_map.insert(
-                YamlValue::from("type"),
-                YamlValue::from(node.protocol.as_str()),
-            );
-        }
-        if !proxy_map.contains_key("server") && !node.server.trim().is_empty() {
-            proxy_map.insert(
-                YamlValue::from("server"),
-                YamlValue::from(node.server.as_str()),
-            );
-        }
-        if !proxy_map.contains_key("port") && node.port > 0 {
-            proxy_map.insert(YamlValue::from("port"), YamlValue::from(node.port));
-        }
-        sanitize_business_node_transport(&mut proxy_map, &node.protocol);
-
-        proxies_seq.push(YamlValue::Mapping(proxy_map));
-
-        let mut listener = Mapping::new();
-        listener.insert(
-            YamlValue::from("name"),
-            YamlValue::from(format!("probe-listener-{idx}")),
-        );
-        listener.insert(YamlValue::from("type"), YamlValue::from("mixed"));
-        listener.insert(YamlValue::from("port"), YamlValue::from(*listen_port));
-        listener.insert(
-            YamlValue::from("listen"),
-            YamlValue::from(ISOLATED_BIND_HOST),
-        );
-        listener.insert(
-            YamlValue::from("proxy"),
-            YamlValue::from(proxy_name.as_str()),
-        );
-        listeners_seq.push(YamlValue::Mapping(listener));
-    }
+    append_isolated_business_proxies_and_listeners(
+        bindings,
+        &proxy_names,
+        &reserved_names,
+        chain_ctx,
+        Some(PROBE_RELAY_POOL_GROUP_NAME),
+        all_relays_ipv6,
+        skip_443_native,
+        &mut proxies_seq,
+        &mut listeners_seq,
+    )?;
 
     // Build pre-acceleration pool proxy-groups (two-layer nested LB or single-layer fallback),
     // skipping/demoting degraded relays (`is_relay_degraded_in_pool`) behind healthy ones while
@@ -975,8 +1255,8 @@ pub fn build_isolated_probe_yaml_with_preaccel_pool(
         proxy_groups.push(YamlValue::Mapping(fb_group));
         proxy_groups.push(YamlValue::Mapping(lb_group));
     } else {
-        // Place healthy relays strictly in `(priority ASC, id ASC)` order ahead of any degraded
-        // relays so isolated probing never stalls on a dead/degraded head relay.
+        // Place healthy relays in caller-supplied precedence order ahead of any degraded
+        // relays so pinned active relays stay first while never stalling on a dead head relay.
         let mut healthy_members: Vec<YamlValue> = Vec::with_capacity(enabled_relays.len());
         let mut degraded_members: Vec<YamlValue> = Vec::new();
         for (relay, name) in enabled_relays.iter().zip(relay_proxy_names_ordered.iter()) {
@@ -2184,7 +2464,7 @@ impl IsolatedProbeCore {
         preaccel_relay: Option<&PreAccelRelay>,
         skip_443_native: bool,
     ) -> CatResult<Self> {
-        Self::spawn_with_options_and_preaccel(
+        Self::spawn_with_options_and_preaccel_and_chain(
             mihomo_bin,
             temp_root,
             job_guard,
@@ -2193,6 +2473,32 @@ impl IsolatedProbeCore {
             DEFAULT_READY_TIMEOUT,
             preaccel_relay,
             skip_443_native,
+            None,
+        )
+        .await
+    }
+
+    /// Spawn an isolated temporary Mihomo probe core supporting both optional domestic `:443`
+    /// pre-acceleration relay chaining and native structured `chain_dialer` upstream relays.
+    pub async fn spawn_with_preaccel_and_chain(
+        mihomo_bin: &Path,
+        temp_root: &Path,
+        job_guard: &JobGuard,
+        nodes: &[ProxyNode],
+        preaccel_relay: Option<&PreAccelRelay>,
+        skip_443_native: bool,
+        chain_ctx: Option<&IsolatedChainContext>,
+    ) -> CatResult<Self> {
+        Self::spawn_with_options_and_preaccel_and_chain(
+            mihomo_bin,
+            temp_root,
+            job_guard,
+            nodes,
+            &[],
+            DEFAULT_READY_TIMEOUT,
+            preaccel_relay,
+            skip_443_native,
+            chain_ctx,
         )
         .await
     }
@@ -2207,7 +2513,7 @@ impl IsolatedProbeCore {
         proxy_nameservers: &[String],
         ready_timeout: Duration,
     ) -> CatResult<Self> {
-        Self::spawn_with_options_and_preaccel(
+        Self::spawn_with_options_and_preaccel_and_chain(
             mihomo_bin,
             temp_dir,
             job_guard,
@@ -2216,6 +2522,7 @@ impl IsolatedProbeCore {
             ready_timeout,
             None,
             true,
+            None,
         )
         .await
     }
@@ -2232,6 +2539,35 @@ impl IsolatedProbeCore {
         ready_timeout: Duration,
         preaccel_relay: Option<&PreAccelRelay>,
         skip_443_native: bool,
+    ) -> CatResult<Self> {
+        Self::spawn_with_options_and_preaccel_and_chain(
+            mihomo_bin,
+            temp_dir,
+            job_guard,
+            nodes,
+            proxy_nameservers,
+            ready_timeout,
+            preaccel_relay,
+            skip_443_native,
+            None,
+        )
+        .await
+    }
+
+    /// Full-control isolated probe core spawn supporting custom DNS, readiness timeout, optional
+    /// domestic `:443` pre-acceleration relay chaining, and native structured `chain_dialer`
+    /// upstream relays.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_with_options_and_preaccel_and_chain(
+        mihomo_bin: &Path,
+        temp_dir: &Path,
+        job_guard: &JobGuard,
+        nodes: &[ProxyNode],
+        proxy_nameservers: &[String],
+        ready_timeout: Duration,
+        preaccel_relay: Option<&PreAccelRelay>,
+        skip_443_native: bool,
+        chain_ctx: Option<&IsolatedChainContext>,
     ) -> CatResult<Self> {
         if !mihomo_bin.is_file() {
             return Err(CatError::NotFound(format!(
@@ -2259,13 +2595,14 @@ impl IsolatedProbeCore {
             &pair_refs,
             preaccel_relay.map(|_| PROBE_RELAY_PROXY_NAME),
         );
-        let yaml = build_isolated_probe_yaml_with_preaccel(
+        let yaml = build_isolated_probe_yaml_with_preaccel_and_chain(
             controller_port,
             &secret,
             &pair_refs,
             proxy_nameservers,
             preaccel_relay,
             skip_443_native,
+            chain_ctx,
         )?;
 
         let launched = launch_isolated_mihomo_with_interface_fallback(
@@ -2308,6 +2645,37 @@ impl IsolatedProbeCore {
     }
 
     /// Spawn an isolated temporary Mihomo instance backed by a multi-cloud domestic `:443`
+    /// pre-acceleration relay pool and native structured `chain_dialer` upstream relays using
+    /// default DNS nameservers and readiness timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_with_preaccel_pool_and_chain(
+        mihomo_bin: &Path,
+        temp_root: &Path,
+        job_guard: &JobGuard,
+        nodes: &[ProxyNode],
+        relays: &[PreAccelRelay],
+        dispatch_strategy: PreAccelDispatchStrategy,
+        lb_strategy: PreAccelLbStrategy,
+        skip_443_native: bool,
+        chain_ctx: Option<&IsolatedChainContext>,
+    ) -> CatResult<Self> {
+        Self::spawn_with_options_and_preaccel_pool_and_chain(
+            mihomo_bin,
+            temp_root,
+            job_guard,
+            nodes,
+            &[],
+            DEFAULT_READY_TIMEOUT,
+            relays,
+            dispatch_strategy,
+            lb_strategy,
+            skip_443_native,
+            chain_ctx,
+        )
+        .await
+    }
+
+    /// Spawn an isolated temporary Mihomo instance backed by a multi-cloud domestic `:443`
     /// pre-acceleration relay pool (two-layer nested `load-balance` + outer `fallback` when 2+
     /// physical hosts are enabled).
     #[allow(clippy::too_many_arguments)]
@@ -2323,10 +2691,44 @@ impl IsolatedProbeCore {
         lb_strategy: PreAccelLbStrategy,
         skip_443_native: bool,
     ) -> CatResult<Self> {
-        let mut enabled_relays: Vec<PreAccelRelay> =
+        Self::spawn_with_options_and_preaccel_pool_and_chain(
+            mihomo_bin,
+            temp_dir,
+            job_guard,
+            nodes,
+            proxy_nameservers,
+            ready_timeout,
+            relays,
+            dispatch_strategy,
+            lb_strategy,
+            skip_443_native,
+            None,
+        )
+        .await
+    }
+
+    /// Full-control isolated probe core spawn backed by a multi-cloud domestic `:443`
+    /// pre-acceleration relay pool AND native structured `chain_dialer` upstream relays.
+    /// When `relays` has no enabled entries, still preserves `chain_ctx` via
+    /// `spawn_with_options_and_preaccel_and_chain` so 2-hop chained probes work seamlessly.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_with_options_and_preaccel_pool_and_chain(
+        mihomo_bin: &Path,
+        temp_dir: &Path,
+        job_guard: &JobGuard,
+        nodes: &[ProxyNode],
+        proxy_nameservers: &[String],
+        ready_timeout: Duration,
+        relays: &[PreAccelRelay],
+        dispatch_strategy: PreAccelDispatchStrategy,
+        lb_strategy: PreAccelLbStrategy,
+        skip_443_native: bool,
+        chain_ctx: Option<&IsolatedChainContext>,
+    ) -> CatResult<Self> {
+        let enabled_relays: Vec<PreAccelRelay> =
             relays.iter().filter(|r| r.enabled).cloned().collect();
         if enabled_relays.is_empty() {
-            return Self::spawn_with_options_and_preaccel(
+            return Self::spawn_with_options_and_preaccel_and_chain(
                 mihomo_bin,
                 temp_dir,
                 job_guard,
@@ -2335,10 +2737,10 @@ impl IsolatedProbeCore {
                 ready_timeout,
                 None,
                 skip_443_native,
+                chain_ctx,
             )
             .await;
         }
-        enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
 
         if !mihomo_bin.is_file() {
             return Err(CatError::NotFound(format!(
@@ -2369,7 +2771,7 @@ impl IsolatedProbeCore {
             reserved_names.insert(format!("catcloud-probe-relay-{idx}"));
         }
         let proxy_names = resolve_unique_proxy_names_with_reserved_set(&pair_refs, &reserved_names);
-        let yaml = build_isolated_probe_yaml_with_preaccel_pool(
+        let yaml = build_isolated_probe_yaml_with_preaccel_pool_and_chain(
             controller_port,
             &secret,
             &pair_refs,
@@ -2378,6 +2780,7 @@ impl IsolatedProbeCore {
             dispatch_strategy,
             lb_strategy,
             skip_443_native,
+            chain_ctx,
         )?;
 
         let launched = launch_isolated_mihomo_with_interface_fallback(
@@ -2943,6 +3346,7 @@ mod tests {
             preaccel_eligible: false,
             preaccel_override: None,
             affinity_relay_ids: Vec::new(),
+            chain_dialer: None,
             tags: Vec::new(),
             enabled: true,
         }
@@ -4466,5 +4870,540 @@ mod tests {
         // Blank or None interface leaves YAML untouched.
         assert_eq!(inject_isolated_physical_interface(&yaml, None), yaml);
         assert_eq!(inject_isolated_physical_interface(&yaml, Some("   ")), yaml);
+    }
+
+    #[test]
+    fn isolated_probe_chain_single_node_and_preaccel_pool_builds_three_hop_yaml() {
+        let mut hk_relay = sample_node("n-hk-relay", "HK-AnyTLS");
+        hk_relay.protocol = "anytls".to_string();
+        hk_relay.server = "hk.example.invalid".to_string();
+        hk_relay.port = 8443;
+        hk_relay.is_443_native = false;
+        hk_relay.preaccel_eligible = true;
+        hk_relay.raw_config = serde_json::json!({
+            "name": "HK-AnyTLS",
+            "type": "anytls",
+            "server": "hk.example.invalid",
+            "port": 8443,
+            "password": "pw",
+            "tfo": true,
+            "min-idle-session": 5
+        });
+
+        let mut tw_landing = sample_node("n-tw-hinet", "TW-HiNet-01");
+        tw_landing.protocol = "vless".to_string();
+        tw_landing.server = "tw.example.invalid".to_string();
+        tw_landing.port = 443;
+        tw_landing.preaccel_eligible = true;
+        tw_landing.chain_dialer = Some(ChainDialerTarget::Node {
+            node_id: "n-hk-relay".to_string(),
+        });
+
+        let cn_relay = PreAccelRelay {
+            id: "r-cn-1".to_string(),
+            name: "CN-443".to_string(),
+            provider: "Cloud".to_string(),
+            region: "CN-East".to_string(),
+            server: "198.51.100.10".to_string(),
+            port: 443,
+            protocol: "anytls".to_string(),
+            password: "rpw".to_string(),
+            sni: None,
+            skip_cert_verify: true,
+            priority: 10,
+            expires_at: None,
+            enabled: true,
+            last_probe_ms: None,
+            last_mbps: None,
+            last_up_mbps: None,
+            last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
+            last_speed_ref_node: None,
+            supports_ipv6: false,
+        };
+
+        let ctx = IsolatedChainContext {
+            extra_nodes: vec![hk_relay],
+            extra_groups: Vec::new(),
+        };
+
+        let ports = allocate_ephemeral_ports(2).unwrap();
+        let yaml = build_isolated_probe_yaml_with_preaccel_pool_and_chain(
+            ports[0],
+            "secret-chain-three-hop-0123",
+            &[(ports[1], &tw_landing)],
+            &[],
+            &[cn_relay],
+            PreAccelDispatchStrategy::Auto,
+            PreAccelLbStrategy::ConsistentHashing,
+            true,
+            Some(&ctx),
+        )
+        .expect("build 3-hop isolated pool yaml");
+
+        let doc: YamlValue = serde_yaml_ng::from_str(&yaml).unwrap();
+        let proxies = doc["proxies"].as_sequence().unwrap();
+        let listeners = doc["listeners"].as_sequence().unwrap();
+
+        // Only the bound landing node gets a loopback listener; the helper HK relay is listener-less.
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0]["proxy"].as_str(), Some("TW-HiNet-01"));
+
+        // 3 hops: CN 443 pool -> HK helper relay -> TW landing node.
+        let hk_yaml = proxies
+            .iter()
+            .find(|p| p["name"].as_str() == Some("HK-AnyTLS"))
+            .expect("listener-less HK relay injected into proxies");
+        assert_eq!(
+            hk_yaml["dialer-proxy"].as_str(),
+            Some(PROBE_RELAY_POOL_GROUP_NAME),
+            "helper upstream relay must receive domestic :443 pre-acceleration pool"
+        );
+        // Transport sanitizer must also run on injected helper relay nodes.
+        assert_eq!(hk_yaml["tfo"].as_bool(), Some(false));
+        assert_eq!(hk_yaml["min-idle-session"].as_u64(), Some(0));
+
+        let tw_yaml = proxies
+            .iter()
+            .find(|p| p["name"].as_str() == Some("TW-HiNet-01"))
+            .expect("TW landing node present");
+        assert_eq!(
+            tw_yaml["dialer-proxy"].as_str(),
+            Some("HK-AnyTLS"),
+            "chained landing node must dial upstream HK relay, never domestic :443 directly"
+        );
+    }
+
+    #[test]
+    fn isolated_probe_chain_pool_preserves_two_hop_chain_when_no_domestic_relays_enabled() {
+        let mut hk_relay = sample_node("n-hk-relay", "HK-Front");
+        hk_relay.preaccel_eligible = true;
+
+        let mut tw_landing = sample_node("n-tw-landing", "TW-Landing");
+        tw_landing.chain_dialer = Some(ChainDialerTarget::Node {
+            node_id: "n-hk-relay".to_string(),
+        });
+
+        let ctx = IsolatedChainContext {
+            extra_nodes: vec![hk_relay],
+            extra_groups: Vec::new(),
+        };
+
+        let ports = allocate_ephemeral_ports(2).unwrap();
+        let yaml = build_isolated_probe_yaml_with_preaccel_pool_and_chain(
+            ports[0],
+            "secret-chain-no-domestic-0123",
+            &[(ports[1], &tw_landing)],
+            &[],
+            &[], // enabled_relays.is_empty() must NOT short-circuit to legacy chain-less builder!
+            PreAccelDispatchStrategy::Auto,
+            PreAccelLbStrategy::ConsistentHashing,
+            true,
+            Some(&ctx),
+        )
+        .expect("build 2-hop chain yaml without domestic relays");
+
+        let doc: YamlValue = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert!(doc.get("proxy-groups").is_none());
+        let proxies = doc["proxies"].as_sequence().unwrap();
+        let listeners = doc["listeners"].as_sequence().unwrap();
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0]["proxy"].as_str(), Some("TW-Landing"));
+
+        let hk_yaml = proxies
+            .iter()
+            .find(|p| p["name"].as_str() == Some("HK-Front"))
+            .expect("HK helper relay must still be injected when no domestic relays are enabled");
+        assert!(hk_yaml.get("dialer-proxy").is_none());
+
+        let tw_yaml = proxies
+            .iter()
+            .find(|p| p["name"].as_str() == Some("TW-Landing"))
+            .expect("TW landing node present");
+        assert_eq!(tw_yaml["dialer-proxy"].as_str(), Some("HK-Front"));
+    }
+
+    #[test]
+    fn isolated_probe_chain_group_deterministic_resolution_prefers_active_and_falls_back() {
+        let mut hk_1 = sample_node("n-hk-1", "HK-01");
+        hk_1.preaccel_eligible = true;
+        let mut hk_2 = sample_node("n-hk-2", "HK-02");
+        hk_2.preaccel_eligible = true;
+        let mut hk_disabled = sample_node("n-hk-off", "HK-Disabled");
+        hk_disabled.enabled = false;
+
+        let mut tw_landing = sample_node("n-tw-1", "TW-Landing");
+        tw_landing.chain_dialer = Some(ChainDialerTarget::Group {
+            group_id: "g-hk".to_string(),
+        });
+
+        let group_with_active = MultiGroup {
+            id: "g-hk".to_string(),
+            name: "HK-Relays".to_string(),
+            member_node_ids: vec![
+                "n-tw-1".to_string(), // self-member must be excluded to prevent self-cycle
+                "n-hk-1".to_string(),
+                "n-hk-2".to_string(),
+            ],
+            active_node_id: Some("n-hk-2".to_string()),
+            ..Default::default()
+        };
+
+        let ctx_active = IsolatedChainContext {
+            extra_nodes: vec![hk_1.clone(), hk_2.clone(), hk_disabled.clone()],
+            extra_groups: vec![group_with_active],
+        };
+        let ports = allocate_ephemeral_ports(2).unwrap();
+        let y_active = build_isolated_probe_yaml_with_preaccel_and_chain(
+            ports[0],
+            "secret-group-active-0123",
+            &[(ports[1], &tw_landing)],
+            &[],
+            None,
+            true,
+            Some(&ctx_active),
+        )
+        .unwrap();
+        let d_active: YamlValue = serde_yaml_ng::from_str(&y_active).unwrap();
+        let tw_p = d_active["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"].as_str() == Some("TW-Landing"))
+            .unwrap();
+        assert_eq!(tw_p["dialer-proxy"].as_str(), Some("HK-02"));
+
+        // When active_node_id is disabled, deterministically fall back to first enabled non-excluded member.
+        let group_fallback = MultiGroup {
+            id: "g-hk".to_string(),
+            name: "HK-Relays".to_string(),
+            member_node_ids: vec![
+                "n-tw-1".to_string(),
+                "n-hk-off".to_string(),
+                "n-hk-1".to_string(),
+                "n-hk-2".to_string(),
+            ],
+            active_node_id: Some("n-hk-off".to_string()),
+            ..Default::default()
+        };
+        let ctx_fb = IsolatedChainContext {
+            extra_nodes: vec![hk_1, hk_2, hk_disabled],
+            extra_groups: vec![group_fallback],
+        };
+        let y_fb = build_isolated_probe_yaml_with_preaccel_and_chain(
+            ports[0],
+            "secret-group-fallback-0123",
+            &[(ports[1], &tw_landing)],
+            &[],
+            None,
+            true,
+            Some(&ctx_fb),
+        )
+        .unwrap();
+        let d_fb: YamlValue = serde_yaml_ng::from_str(&y_fb).unwrap();
+        let tw_p_fb = d_fb["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"].as_str() == Some("TW-Landing"))
+            .unwrap();
+        assert_eq!(tw_p_fb["dialer-proxy"].as_str(), Some("HK-01"));
+    }
+
+    #[test]
+    fn isolated_probe_chain_two_hop_transitive_dedup_and_cycle_guard() {
+        // 1. Two-hop explicit chain (`TW -> SG -> HK`) + domestic :443 relay on bottom HK hop.
+        let mut hk = sample_node("n-hk", "HK-Root");
+        hk.preaccel_eligible = true;
+        hk.is_443_native = false;
+        let mut sg = sample_node("n-sg", "SG-Mid");
+        sg.preaccel_eligible = true;
+        sg.chain_dialer = Some(ChainDialerTarget::Node {
+            node_id: "n-hk".to_string(),
+        });
+        let mut tw = sample_node("n-tw", "TW-Leaf");
+        tw.chain_dialer = Some(ChainDialerTarget::Node {
+            node_id: "n-sg".to_string(),
+        });
+        // 3rd explicit hop exceeds MAX_EXPLICIT_CHAIN_DIALER_HOPS (2) and must NOT emit invalid chain.
+        let mut us_too_deep = sample_node("n-us-deep", "US-TooDeep");
+        us_too_deep.chain_dialer = Some(ChainDialerTarget::Node {
+            node_id: "n-tw".to_string(),
+        });
+
+        let cn_relay = PreAccelRelay {
+            id: "r-cn".to_string(),
+            name: "CN-443".to_string(),
+            provider: "Cloud".to_string(),
+            region: "CN".to_string(),
+            server: "198.51.100.20".to_string(),
+            port: 443,
+            protocol: "anytls".to_string(),
+            password: "pw".to_string(),
+            sni: None,
+            skip_cert_verify: true,
+            priority: 10,
+            expires_at: None,
+            enabled: true,
+            last_probe_ms: None,
+            last_mbps: None,
+            last_up_mbps: None,
+            last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
+            last_speed_ref_node: None,
+            supports_ipv6: false,
+        };
+
+        // Include `hk` in BOTH `bindings` AND `extra_nodes` to verify strict deduplication!
+        let ctx = IsolatedChainContext {
+            extra_nodes: vec![hk.clone(), sg, tw.clone()],
+            extra_groups: Vec::new(),
+        };
+        let ports = allocate_ephemeral_ports(4).unwrap();
+        let yaml = build_isolated_probe_yaml_with_preaccel_and_chain(
+            ports[0],
+            "secret-two-hop-dedup-0123",
+            &[(ports[1], &hk), (ports[2], &tw), (ports[3], &us_too_deep)],
+            &[],
+            Some(&cn_relay),
+            true,
+            Some(&ctx),
+        )
+        .unwrap();
+        let doc: YamlValue = serde_yaml_ng::from_str(&yaml).unwrap();
+        let proxies = doc["proxies"].as_sequence().unwrap();
+
+        // `HK-Root` appears in both bindings and extra_nodes -> must be declared ONCE only!
+        let hk_count = proxies
+            .iter()
+            .filter(|p| p["name"].as_str() == Some("HK-Root"))
+            .count();
+        assert_eq!(hk_count, 1, "bound upstream relay must be reused without duplication");
+
+        let hk_p = proxies.iter().find(|p| p["name"] == "HK-Root").unwrap();
+        assert_eq!(hk_p["dialer-proxy"].as_str(), Some(PROBE_RELAY_PROXY_NAME));
+
+        let sg_p = proxies.iter().find(|p| p["name"] == "SG-Mid").unwrap();
+        assert_eq!(sg_p["dialer-proxy"].as_str(), Some("HK-Root"));
+
+        let tw_p = proxies.iter().find(|p| p["name"] == "TW-Leaf").unwrap();
+        assert_eq!(tw_p["dialer-proxy"].as_str(), Some("SG-Mid"));
+
+        // Chain deeper than 2 explicit hops MUST fail closed to `"REJECT"` without emitting a bare
+        // direct proxy that would silently bypass the configured upstream relay.
+        assert!(
+            proxies.iter().all(|p| p["name"].as_str() != Some("US-TooDeep")),
+            "chain deeper than 2 explicit hops must not emit a bare direct proxy"
+        );
+        let listeners = doc["listeners"].as_sequence().unwrap();
+        assert_eq!(listeners.len(), 3);
+        assert_eq!(listeners[0]["proxy"].as_str(), Some("HK-Root"));
+        assert_eq!(listeners[1]["proxy"].as_str(), Some("TW-Leaf"));
+        assert_eq!(
+            listeners[2]["proxy"].as_str(),
+            Some("REJECT"),
+            "over-depth chained node listener must route to built-in REJECT"
+        );
+
+        // 2. Direct 2-node cycle (`cyc-a -> cyc-b -> cyc-a`) must fail closed to `"REJECT"` and
+        //    never emit bare direct proxies or fall back to domestic :443.
+        let mut cyc_a = sample_node("cyc-a", "Cycle-A");
+        cyc_a.chain_dialer = Some(ChainDialerTarget::Node {
+            node_id: "cyc-b".to_string(),
+        });
+        let mut cyc_b = sample_node("cyc-b", "Cycle-B");
+        cyc_b.chain_dialer = Some(ChainDialerTarget::Node {
+            node_id: "cyc-a".to_string(),
+        });
+        let cyc_ports = allocate_ephemeral_ports(3).unwrap();
+        let cyc_yaml = build_isolated_probe_yaml_with_preaccel_and_chain(
+            cyc_ports[0],
+            "secret-cycle-guard-0123",
+            &[(cyc_ports[1], &cyc_a), (cyc_ports[2], &cyc_b)],
+            &[],
+            Some(&cn_relay),
+            true,
+            None,
+        )
+        .unwrap();
+        let cyc_doc: YamlValue = serde_yaml_ng::from_str(&cyc_yaml).unwrap();
+        let cyc_proxies = cyc_doc["proxies"].as_sequence().unwrap();
+        for name in ["Cycle-A", "Cycle-B"] {
+            assert!(
+                cyc_proxies.iter().all(|p| p["name"].as_str() != Some(name)),
+                "cyclic node {name} must never emit a bare direct proxy"
+            );
+        }
+        let cyc_listeners = cyc_doc["listeners"].as_sequence().unwrap();
+        assert_eq!(cyc_listeners.len(), 2);
+        assert_eq!(cyc_listeners[0]["proxy"].as_str(), Some("REJECT"));
+        assert_eq!(cyc_listeners[1]["proxy"].as_str(), Some("REJECT"));
+    }
+
+    #[test]
+    fn isolated_probe_chain_broken_upstream_routes_to_reject_and_reserves_mihomo_builtins() {
+        let mut disabled_relay = sample_node("n-hk-off", "HK-Off");
+        disabled_relay.enabled = false;
+
+        let mut chained_disabled = sample_node("n-tw-off-relay", "TW-Via-Disabled");
+        chained_disabled.chain_dialer = Some(ChainDialerTarget::Node {
+            node_id: "n-hk-off".to_string(),
+        });
+
+        let mut chained_missing = sample_node("n-tw-missing-relay", "TW-Via-Missing");
+        chained_missing.chain_dialer = Some(ChainDialerTarget::Node {
+            node_id: "n-nonexistent".to_string(),
+        });
+
+        let empty_group = MultiGroup {
+            id: "g-empty-relay".to_string(),
+            name: "Empty-Relay-Group".to_string(),
+            member_node_ids: vec!["n-hk-off".to_string()],
+            ..Default::default()
+        };
+        let mut chained_empty_group = sample_node("n-tw-empty-grp", "TW-Via-EmptyGroup");
+        chained_empty_group.chain_dialer = Some(ChainDialerTarget::Group {
+            group_id: "g-empty-relay".to_string(),
+        });
+
+        // Healthy sibling nodes named after Mihomo built-ins (mixed case) MUST be renamed so
+        // Mihomo never rejects the config, while staying unaffected by broken chained siblings.
+        let healthy_direct = sample_node("n-direct", "DIRECT");
+        let healthy_reject_lc = sample_node("n-reject", "reject");
+        let healthy_pass_mc = sample_node("n-pass", "Pass");
+
+        let ctx = IsolatedChainContext {
+            extra_nodes: vec![disabled_relay],
+            extra_groups: vec![empty_group],
+        };
+        let ports = allocate_ephemeral_ports(7).unwrap();
+        let bindings = vec![
+            (ports[1], &chained_disabled),
+            (ports[2], &chained_missing),
+            (ports[3], &chained_empty_group),
+            (ports[4], &healthy_direct),
+            (ports[5], &healthy_reject_lc),
+            (ports[6], &healthy_pass_mc),
+        ];
+
+        let yaml = build_isolated_probe_yaml_with_preaccel_and_chain(
+            ports[0],
+            "secret-reject-and-builtins-0123",
+            &bindings,
+            &[],
+            None,
+            true,
+            Some(&ctx),
+        )
+        .expect("build isolated yaml with broken chained nodes and builtin-named siblings");
+
+        let doc: YamlValue = serde_yaml_ng::from_str(&yaml).unwrap();
+        let proxies = doc["proxies"].as_sequence().unwrap();
+        let listeners = doc["listeners"].as_sequence().unwrap();
+        assert_eq!(listeners.len(), 6);
+
+        // Broken chained nodes MUST NOT appear in `proxies` and MUST bind listeners to `"REJECT"`.
+        for forbidden in ["TW-Via-Disabled", "TW-Via-Missing", "TW-Via-EmptyGroup"] {
+            assert!(
+                proxies.iter().all(|p| p["name"].as_str() != Some(forbidden)),
+                "broken chained node `{forbidden}` must not be emitted as a bare direct proxy"
+            );
+        }
+        assert_eq!(listeners[0]["proxy"].as_str(), Some("REJECT"));
+        assert_eq!(listeners[1]["proxy"].as_str(), Some("REJECT"));
+        assert_eq!(listeners[2]["proxy"].as_str(), Some("REJECT"));
+
+        // Healthy siblings named DIRECT/reject/Pass are auto-suffixed and emitted normally.
+        assert_eq!(proxies.len(), 3);
+        let emitted_names: Vec<&str> = proxies
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        for name in &emitted_names {
+            assert!(
+                !is_mihomo_builtin_proxy_name(name),
+                "emitted proxy name `{name}` must never collide with Mihomo built-ins"
+            );
+        }
+        assert_eq!(emitted_names, vec!["DIRECT#1", "reject#1", "Pass#1"]);
+        assert_eq!(listeners[3]["proxy"].as_str(), Some("DIRECT#1"));
+        assert_eq!(listeners[4]["proxy"].as_str(), Some("reject#1"));
+        assert_eq!(listeners[5]["proxy"].as_str(), Some("Pass#1"));
+    }
+
+    #[test]
+    fn isolated_probe_pool_fallback_preserves_caller_pinned_active_relay_order() {
+        let pinned_high_prio_num = PreAccelRelay {
+            id: "r-active-pinned".to_string(),
+            name: "Pinned-Active".to_string(),
+            provider: "cloud-b".to_string(),
+            region: "CN-South".to_string(),
+            server: "198.51.100.30".to_string(),
+            port: 443,
+            protocol: "anytls".to_string(),
+            password: "pw-b".to_string(),
+            sni: None,
+            skip_cert_verify: true,
+            priority: 30,
+            expires_at: None,
+            enabled: true,
+            supports_ipv6: false,
+            last_probe_ms: None,
+            last_mbps: None,
+            last_up_mbps: None,
+            last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
+            last_speed_ref_node: None,
+        };
+        let mut lower_prio_num = pinned_high_prio_num.clone();
+        lower_prio_num.id = "r-prio-10".to_string();
+        lower_prio_num.name = "Lower-Prio-Num".to_string();
+        lower_prio_num.server = "203.0.113.10".to_string();
+        lower_prio_num.priority = 10;
+
+        let mut node_tcp = sample_node("n-fb-order", "JP-8443");
+        node_tcp.port = 8443;
+        node_tcp.is_443_native = false;
+        node_tcp.preaccel_eligible = true;
+        node_tcp.raw_config["port"] = serde_json::json!(8443);
+
+        let ports = allocate_ephemeral_ports(2).unwrap();
+        let yaml = build_isolated_probe_yaml_with_preaccel_pool_and_chain(
+            ports[0],
+            "secret-caller-order-0123",
+            &[(ports[1], &node_tcp)],
+            &[],
+            &[pinned_high_prio_num, lower_prio_num],
+            PreAccelDispatchStrategy::Fallback,
+            PreAccelLbStrategy::ConsistentHashing,
+            true,
+            None,
+        )
+        .expect("build fallback pool yaml preserving caller-pinned active relay order");
+
+        let doc: YamlValue = serde_yaml_ng::from_str(&yaml).unwrap();
+        let proxies = doc["proxies"].as_sequence().unwrap();
+        let relay0 = proxies
+            .iter()
+            .find(|p| p["name"].as_str() == Some("catcloud-probe-relay-0"))
+            .expect("relay-0 present");
+        assert_eq!(
+            relay0["server"].as_str(),
+            Some("198.51.100.30"),
+            "caller-pinned relay at index 0 must not be re-sorted behind lower numeric priority"
+        );
+        let fb_members: Vec<&str> = doc["proxy-groups"][0]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(
+            fb_members,
+            vec!["catcloud-probe-relay-0", "catcloud-probe-relay-1", "DIRECT"]
+        );
     }
 }

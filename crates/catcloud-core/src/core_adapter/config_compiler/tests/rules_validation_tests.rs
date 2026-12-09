@@ -829,3 +829,134 @@ fn stage26_composite_and_regex_rule_parsing_matches_mihomo_real_grammar() {
     assert_eq!(extract_mihomo_rule_raw_target(sub_double), None);
     assert_eq!(rewrite_mihomo_rule_target(sub_double, "AI"), None);
 }
+
+#[test]
+fn stage42_validator_detects_proxy_and_mixed_cycles_while_allowing_overseas_lb_relay_groups() {
+    // 1. Pure proxy cycle `A -> B -> A` must trigger `group_cycle` error.
+    let pure_proxy_cycle = r#"
+proxies:
+  - name: Proxy-A
+    type: trojan
+    server: a.example.test
+    port: 443
+    password: pw
+    dialer-proxy: Proxy-B
+  - name: Proxy-B
+    type: trojan
+    server: b.example.test
+    port: 443
+    password: pw
+    dialer-proxy: Proxy-A
+proxy-groups:
+  - name: Main
+    type: select
+    proxies:
+      - Proxy-A
+rules:
+  - MATCH,Main
+"#;
+    let r_proxy_cycle = validate_compiled_yaml(pure_proxy_cycle, &[]).unwrap();
+    assert!(!r_proxy_cycle.ok);
+    assert!(
+        r_proxy_cycle
+            .errors()
+            .iter()
+            .any(|i| i.code == "group_cycle"),
+        "expected group_cycle for A -> B -> A, got: {:?}",
+        r_proxy_cycle.issues
+    );
+
+    // 2. Mixed proxy-group cycle `A -> GroupG -> A` must trigger `group_cycle` error.
+    let mixed_cycle = r#"
+proxies:
+  - name: Proxy-A
+    type: trojan
+    server: a.example.test
+    port: 443
+    password: pw
+    dialer-proxy: GroupG
+proxy-groups:
+  - name: GroupG
+    type: load-balance
+    url: https://cp.cloudflare.com/generate_204
+    proxies:
+      - Proxy-A
+rules:
+  - MATCH,GroupG
+"#;
+    let r_mixed = validate_compiled_yaml(mixed_cycle, &[]).unwrap();
+    assert!(!r_mixed.ok);
+    assert!(
+        r_mixed.errors().iter().any(|i| i.code == "group_cycle"),
+        "expected group_cycle for A -> GroupG -> A, got: {:?}",
+        r_mixed.issues
+    );
+
+    // 3. Pure proxy-group cycle `G1 -> G2 -> G1` continues to trigger `group_cycle`.
+    let group_cycle = r#"
+proxies:
+  - name: Node-1
+    type: trojan
+    server: n1.example.test
+    port: 443
+    password: pw
+proxy-groups:
+  - name: G1
+    type: select
+    proxies:
+      - G2
+  - name: G2
+    type: select
+    proxies:
+      - G1
+rules:
+  - MATCH,G1
+"#;
+    let r_group = validate_compiled_yaml(group_cycle, &[]).unwrap();
+    assert!(!r_group.ok);
+    assert!(r_group.errors().iter().any(|i| i.code == "group_cycle"));
+
+    // 4. Overseas load-balance relay group using overseas probe URL and no top-level DIRECT rule
+    //    for overseas relay servers MUST pass validation (`ok == true`).
+    let overseas_lb_relay = r#"
+proxies:
+  - name: HK-1
+    type: trojan
+    server: hk1.overseas.test
+    port: 8443
+    password: pw
+  - name: HK-2
+    type: trojan
+    server: hk2.overseas.test
+    port: 8443
+    password: pw
+  - name: TW-Landing
+    type: trojan
+    server: tw.overseas.test
+    port: 8443
+    password: pw
+    dialer-proxy: HK-Relay-LB
+proxy-groups:
+  - name: HK-Relay-LB
+    type: load-balance
+    strategy: consistent-hashing
+    url: https://cp.cloudflare.com/generate_204
+    interval: 300
+    lazy: true
+    proxies:
+      - HK-1
+      - HK-2
+  - name: TW-Main
+    type: select
+    proxies:
+      - TW-Landing
+rules:
+  - MATCH,TW-Main
+"#;
+    let r_overseas = validate_compiled_yaml(overseas_lb_relay, &[]).unwrap();
+    assert!(
+        r_overseas.ok,
+        "overseas load-balance relay group must pass validation, got: {:?}",
+        r_overseas.issues
+    );
+}

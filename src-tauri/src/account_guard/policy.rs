@@ -11,10 +11,11 @@ use crate::commands::{
 
 use super::{
     ACCOUNT_GUARD_ALL_DIRTY_BACKOFF_SECS, ACCOUNT_GUARD_BG_DIRTY_RECHECK_LIMIT,
+    ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD,
     ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS, ACCOUNT_GUARD_FULL_POOL_REFRESH_AGE_SECS,
     ACCOUNT_GUARD_FULL_POOL_SWEEP_MAX, ACCOUNT_GUARD_HISTORY_DIRTY_SWEEP_AGE_SECS,
-    ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS, ACCOUNT_GUARD_MANUAL_POOL_SWEEP_MAX,
-    ACCOUNT_GUARD_MAX_RECENT_EVENTS, PreSwitchVerifyOutcome,
+    ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS, ACCOUNT_GUARD_L1_STALL_ALERT_COOLDOWN_SECS,
+    ACCOUNT_GUARD_MANUAL_POOL_SWEEP_MAX, ACCOUNT_GUARD_MAX_RECENT_EVENTS, PreSwitchVerifyOutcome,
 };
 
 #[derive(Debug, Clone)]
@@ -624,6 +625,7 @@ pub(super) struct GuardBackoffTracker {
     pub(super) inconclusive_counts: HashMap<String, usize>,
     pub(super) inconclusive_until: HashMap<String, Instant>,
     pub(super) all_dirty_group_until: HashMap<String, Instant>,
+    pub(super) last_l1_stall_alert_at: HashMap<String, Instant>,
 }
 
 impl GuardBackoffTracker {
@@ -631,11 +633,13 @@ impl GuardBackoffTracker {
         self.inconclusive_counts.clear();
         self.inconclusive_until.clear();
         self.all_dirty_group_until.clear();
+        self.last_l1_stall_alert_at.clear();
     }
 
     pub(super) fn clear_node(&mut self, node_id: &str) {
         self.inconclusive_counts.remove(node_id);
         self.inconclusive_until.remove(node_id);
+        self.last_l1_stall_alert_at.remove(node_id);
     }
 
     pub(super) fn prune_inactive(&mut self, active_node_ids: &HashSet<&str>) {
@@ -643,6 +647,29 @@ impl GuardBackoffTracker {
             .retain(|nid, _| active_node_ids.contains(nid.as_str()));
         self.inconclusive_until
             .retain(|nid, _| active_node_ids.contains(nid.as_str()));
+        self.last_l1_stall_alert_at
+            .retain(|nid, _| active_node_ids.contains(nid.as_str()));
+    }
+
+    pub(super) fn inconclusive_count(&self, node_id: &str) -> usize {
+        self.inconclusive_counts.get(node_id).copied().unwrap_or(0)
+    }
+
+    pub(super) fn can_emit_l1_stall_alert(&self, node_id: &str, now: Instant) -> bool {
+        if self.inconclusive_count(node_id)
+            < ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD
+        {
+            return false;
+        }
+        self.last_l1_stall_alert_at.get(node_id).is_none_or(|prev| {
+            now.saturating_duration_since(*prev)
+                >= Duration::from_secs(ACCOUNT_GUARD_L1_STALL_ALERT_COOLDOWN_SECS)
+        })
+    }
+
+    pub(super) fn mark_l1_stall_alert_emitted(&mut self, node_id: &str, now: Instant) {
+        self.last_l1_stall_alert_at
+            .insert(node_id.to_string(), now);
     }
 
     pub(super) fn record_inconclusive(&mut self, node_id: &str, now: Instant) -> Duration {

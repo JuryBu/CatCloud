@@ -1114,6 +1114,7 @@ mod tests {
             preaccel_eligible: true,
             preaccel_override: None,
             affinity_relay_ids: Vec::new(),
+            chain_dialer: None,
             tags: vec!["ai".to_string()],
             enabled: true,
         }

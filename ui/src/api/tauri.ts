@@ -35,6 +35,7 @@ import type {
   FullAppConfig,
   SubscriptionRecord,
   ProxyNode,
+  ChainDialerTarget,
   ProbeDefinition,
   ProbeSnapshot,
   MultiGroup,
@@ -109,6 +110,7 @@ import type {
   DomesticImBypassStatusDto,
 } from "./types";
 
+export { LOCAL_CHAIN_CLONES_SUB_ID } from "./types";
 export type * from "./types";
 export * from "./errors";
 export * from "./ipc";
@@ -354,6 +356,66 @@ export const catcloudApi = {
     if (isTauriEnv()) return tauriInvokeOrThrow<number>("set_nodes_preaccel_override", { nodeIds, overrideMode });
     const { previewApi } = await loadPreviewMock();
     return previewApi.setNodesPreAccelOverride(nodeIds, overrideMode);
+  },
+
+  async setNodesChainProxy(nodeIds: string[], chainTarget: ChainDialerTarget | null): Promise<number> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<number>("set_nodes_chain_proxy", {
+        nodeIds,
+        chainTarget,
+      });
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.setNodesChainProxy(nodeIds, chainTarget);
+  },
+
+  async cloneNodeWithChain(params: {
+    sourceNodeId: string;
+    name?: string | null;
+    chainTarget: ChainDialerTarget | null;
+    addToGroupIds?: string[] | null;
+  }): Promise<ProxyNode> {
+    const trimmedName = params.name?.trim() || null;
+    const addToGroupIds =
+      params.addToGroupIds && params.addToGroupIds.length > 0 ? params.addToGroupIds : null;
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<ProxyNode>("clone_node_with_chain", {
+        sourceNodeId: params.sourceNodeId,
+        name: trimmedName,
+        chainTarget: params.chainTarget,
+        addToGroupIds,
+      });
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.cloneNodeWithChain({
+      sourceNodeId: params.sourceNodeId,
+      name: trimmedName,
+      chainTarget: params.chainTarget,
+      addToGroupIds,
+    });
+  },
+
+  async renameNode(nodeId: string, newName: string): Promise<boolean> {
+    const trimmed = newName.trim();
+    if (!trimmed) {
+      throw new Error("节点名称不能为空");
+    }
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<boolean>("rename_node", {
+        nodeId,
+        newName: trimmed,
+      });
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.renameNode(nodeId, trimmed);
+  },
+
+  async deleteNode(nodeId: string): Promise<number> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<number>("delete_node", { nodeId });
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.deleteNode(nodeId);
   },
 
   async listProbeDefinitions(): Promise<ProbeDefinition[]> {

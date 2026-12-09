@@ -1,8 +1,70 @@
+use crate::models::group::MultiGroup;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+
+/// Reserved local locked subscription ID that stores user-created cloned chain-proxy nodes so
+/// upstream subscription refreshes and dedup fingerprints never overwrite them.
+pub const LOCAL_CHAIN_CLONES_SUB_ID: &str = "sub-local-chain-clones";
+
+/// Default display name for the local locked chain-clone subscription.
+pub const LOCAL_CHAIN_CLONES_SUB_NAME: &str = "链式节点副本";
+
+/// Synthetic non-HTTP placeholder URL for the local locked chain-clone subscription.
+pub const LOCAL_CHAIN_CLONES_SUB_URL: &str = "local://chain-clones";
+
+/// Maximum allowed explicit `chain_dialer` hop depth (excluding the outermost domestic `:443`
+/// pre-acceleration tunnel, so `domestic :443 -> HK relay -> TW landing` counts as 1 explicit hop).
+pub const MAX_EXPLICIT_CHAIN_DIALER_HOPS: usize = 2;
+
+/// Structured upstream relay target (`dialer-proxy`) bound to a landing proxy node.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChainDialerTarget {
+    Node { node_id: String },
+    Group { group_id: String },
+}
+
+impl ChainDialerTarget {
+    /// Encode as a single atomic SQLite column string (`"node:<id>"` or `"group:<id>"`).
+    pub fn to_db_str(&self) -> String {
+        match self {
+            Self::Node { node_id } => format!("node:{}", node_id.trim()),
+            Self::Group { group_id } => format!("group:{}", group_id.trim()),
+        }
+    }
+
+    /// Decode from SQLite column text (`"node:<id>"` or `"group:<id>"`).
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if let Some(id) = trimmed.strip_prefix("node:") {
+            let id = id.trim();
+            if !id.is_empty() {
+                return Some(Self::Node {
+                    node_id: id.to_string(),
+                });
+            }
+        } else if let Some(id) = trimmed.strip_prefix("group:") {
+            let id = id.trim();
+            if !id.is_empty() {
+                return Some(Self::Group {
+                    group_id: id.to_string(),
+                });
+            }
+        }
+        None
+    }
+
+    /// Return `true` when the referenced target identifier is non-empty.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Node { node_id } => !node_id.trim().is_empty(),
+            Self::Group { group_id } => !group_id.trim().is_empty(),
+        }
+    }
+}
 
 /// Source type of a subscription or node feed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -139,6 +201,11 @@ pub struct ProxyNode {
     /// Optional per-host reachable relay IDs resolved from `host_relay_affinity` at query/compile time.
     #[serde(default)]
     pub affinity_relay_ids: Vec<String>,
+    /// Optional explicit upstream relay node or multi-group (`dialer-proxy`) for native proxy chaining.
+    /// When set, this landing node skips direct domestic `:443` wrapping so its relay hop consumes
+    /// domestic pre-acceleration instead (forming a 3-hop chain cleanly).
+    #[serde(default)]
+    pub chain_dialer: Option<ChainDialerTarget>,
     pub tags: Vec<String>,
     pub enabled: bool,
 }
@@ -161,6 +228,7 @@ impl Default for ProxyNode {
             preaccel_eligible: true,
             preaccel_override: None,
             affinity_relay_ids: Vec::new(),
+            chain_dialer: None,
             tags: Vec::new(),
             enabled: true,
         }
@@ -240,6 +308,8 @@ pub struct NodeSummary {
     pub preaccel_override: Option<bool>,
     #[serde(default)]
     pub affinity_relay_ids: Vec<String>,
+    #[serde(default)]
+    pub chain_dialer: Option<ChainDialerTarget>,
     pub raw_ip_version: Option<String>,
 }
 
@@ -261,6 +331,7 @@ impl Default for NodeSummary {
             preaccel_eligible: true,
             preaccel_override: None,
             affinity_relay_ids: Vec::new(),
+            chain_dialer: None,
             raw_ip_version: None,
         }
     }
@@ -276,6 +347,7 @@ impl NodeSummary {
     /// [`ProxyNode::should_apply_preaccel`]).
     pub fn should_apply_preaccel(&self, global_skip_443_native: bool) -> bool {
         resolve_should_apply_preaccel(
+            self.chain_dialer.is_some(),
             self.preaccel_override,
             self.preaccel_eligible,
             &self.protocol,
@@ -322,6 +394,7 @@ fn is_udp_only_protocol(protocol: &str) -> bool {
 ///    relay failure + direct fallback success, SQLite `entry_is_cn = 2`). Pure GeoIP domestic IPs
 ///    (`entry_is_cn = 1`) on non-`:443` ports remain pre-accelerated to bypass ISP non-443 throttling.
 pub(crate) fn resolve_should_apply_preaccel(
+    has_chain_dialer: bool,
     preaccel_override: Option<bool>,
     preaccel_eligible: bool,
     protocol: &str,
@@ -330,6 +403,9 @@ pub(crate) fn resolve_should_apply_preaccel(
     entry_direct_verified: bool,
     global_skip_443_native: bool,
 ) -> bool {
+    if has_chain_dialer {
+        return false;
+    }
     if let Some(forced) = preaccel_override {
         return forced;
     }
@@ -354,9 +430,11 @@ impl ProxyNode {
     }
 
     /// Resolve whether domestic pre-acceleration should wrap this node.
-    /// Per-node `preaccel_override` takes precedence over automatic exclusion rules.
+    /// Explicit `chain_dialer` always skips direct domestic wrapping so the upstream relay hop
+    /// consumes domestic pre-acceleration instead.
     pub fn should_apply_preaccel(&self, global_skip_443_native: bool) -> bool {
         resolve_should_apply_preaccel(
+            self.chain_dialer.is_some(),
             self.preaccel_override,
             self.preaccel_eligible,
             &self.protocol,
@@ -366,6 +444,379 @@ impl ProxyNode {
             global_skip_443_native,
         )
     }
+}
+
+/// Validate that a multi-group is safe to act as an upstream chain relay (`ChainDialerTarget::Group`).
+///
+/// Requires at least one static, enabled, non-builtin (`DIRECT`/`REJECT`) member node so dynamic
+/// all-node `ConditionalPool` groups or empty groups can never form hidden self-cycles or silently
+/// downgrade a chained landing node to direct/reject traffic.
+pub fn validate_chain_relay_group_members(
+    group: &MultiGroup,
+    enabled_node_ids: &HashSet<&str>,
+) -> Result<Vec<String>, String> {
+    let mut static_enabled: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for raw_id in &group.member_node_ids {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("DIRECT")
+            || trimmed.eq_ignore_ascii_case("REJECT")
+        {
+            continue;
+        }
+        if enabled_node_ids.contains(trimmed) && seen.insert(trimmed) {
+            static_enabled.push(trimmed.to_string());
+        }
+    }
+    if static_enabled.is_empty() {
+        let label = if group.name.trim().is_empty() {
+            group.id.as_str()
+        } else {
+            group.name.trim()
+        };
+        return Err(format!(
+            "前置多选组「{label}」必须包含至少 1 个已启用的静态成员节点（暂不支持空组或无静态成员的动态条件池作为前置接力）"
+        ));
+    }
+    Ok(static_enabled)
+}
+
+/// Deterministically resolve the effective single upstream relay node for a `ChainDialerTarget::Group`
+/// (used by isolated probe sandboxes and per-host relay affinity bucketing).
+pub fn resolve_group_chain_relay_node<'a>(
+    group: &MultiGroup,
+    nodes_by_id: &HashMap<&str, &'a ProxyNode>,
+    exclude_node_ids: &HashSet<&str>,
+) -> Option<&'a ProxyNode> {
+    let static_members: Vec<&str> = group
+        .member_node_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| {
+            !id.is_empty()
+                && !id.eq_ignore_ascii_case("DIRECT")
+                && !id.eq_ignore_ascii_case("REJECT")
+                && !exclude_node_ids.contains(*id)
+        })
+        .collect();
+    if let Some(active_id) = group
+        .active_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if static_members.contains(&active_id) {
+            if let Some(&node) = nodes_by_id.get(active_id) {
+                if node.enabled {
+                    return Some(node);
+                }
+            }
+        }
+    }
+    for member_id in static_members {
+        if let Some(&node) = nodes_by_id.get(member_id) {
+            if node.enabled {
+                return Some(node);
+            }
+        }
+    }
+    None
+}
+
+fn validate_full_chain_graph(
+    all_nodes: &[ProxyNode],
+    all_groups: &[MultiGroup],
+    chain_overrides: &HashMap<String, Option<ChainDialerTarget>>,
+    group_override: Option<&MultiGroup>,
+) -> Result<(), String> {
+    let enabled_node_ids: HashSet<&str> = all_nodes
+        .iter()
+        .filter(|n| n.enabled)
+        .map(|n| n.id.as_str())
+        .collect();
+    let node_name_by_id: HashMap<&str, &str> = all_nodes
+        .iter()
+        .map(|n| {
+            let label = if n.name.trim().is_empty() {
+                n.id.as_str()
+            } else {
+                n.name.trim()
+            };
+            (n.id.as_str(), label)
+        })
+        .collect();
+
+    let mut groups_by_id: HashMap<&str, &MultiGroup> = HashMap::new();
+    for g in all_groups {
+        groups_by_id.insert(g.id.as_str(), g);
+    }
+    if let Some(ov) = group_override {
+        groups_by_id.insert(ov.id.as_str(), ov);
+    }
+
+    // Build effective chain bindings for every node and validate referenced targets.
+    let mut effective_chains: HashMap<&str, &ChainDialerTarget> = HashMap::new();
+    let mut static_members_by_group: HashMap<&str, Vec<String>> = HashMap::new();
+
+    for node in all_nodes {
+        let binding = match chain_overrides.get(&node.id) {
+            Some(ov) => ov.as_ref(),
+            None => node.chain_dialer.as_ref(),
+        };
+        let Some(target) = binding else {
+            continue;
+        };
+        if !target.is_valid() {
+            return Err("前置接力目标 ID 不能为空".to_string());
+        }
+        effective_chains.insert(node.id.as_str(), target);
+
+        let is_being_modified = chain_overrides.contains_key(&node.id)
+            || group_override.is_some_and(|ov| {
+                matches!(target, ChainDialerTarget::Group { group_id } if group_id == &ov.id)
+            });
+
+        match target {
+            ChainDialerTarget::Node { node_id } => {
+                if node_id == &node.id {
+                    let label = node_name_by_id.get(node.id.as_str()).copied().unwrap_or(&node.id);
+                    return Err(format!("节点「{label}」不能将自身设为前置接力"));
+                }
+                if is_being_modified && !enabled_node_ids.contains(node_id.as_str()) {
+                    return Err(format!("前置节点 `{node_id}` 不存在或已停用"));
+                }
+            }
+            ChainDialerTarget::Group { group_id } => {
+                let Some(group) = groups_by_id.get(group_id.as_str()).copied() else {
+                    if is_being_modified {
+                        return Err(format!("前置多选组 `{group_id}` 不存在"));
+                    }
+                    continue;
+                };
+                if !static_members_by_group.contains_key(group_id.as_str()) {
+                    match validate_chain_relay_group_members(group, &enabled_node_ids) {
+                        Ok(members) => {
+                            static_members_by_group.insert(group_id.as_str(), members);
+                        }
+                        Err(err) => {
+                            if is_being_modified {
+                                return Err(err);
+                            }
+                            static_members_by_group.insert(group_id.as_str(), Vec::new());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also include synthetic/new target nodes in `chain_overrides` that are not yet persisted in `all_nodes`
+    // (for example, validating a newly cloned node before insertion).
+    let mut synthetic_targets: Vec<(&str, &ChainDialerTarget)> = Vec::new();
+    for (ov_id, ov_target) in chain_overrides {
+        if node_name_by_id.contains_key(ov_id.as_str()) {
+            continue;
+        }
+        if let Some(target) = ov_target.as_ref() {
+            if !target.is_valid() {
+                return Err("前置接力目标 ID 不能为空".to_string());
+            }
+            synthetic_targets.push((ov_id.as_str(), target));
+            match target {
+                ChainDialerTarget::Node { node_id } => {
+                    if node_id == ov_id {
+                        return Err(format!("节点 `{ov_id}` 不能将自身设为前置接力"));
+                    }
+                    if !enabled_node_ids.contains(node_id.as_str()) {
+                        return Err(format!("前置节点 `{node_id}` 不存在或已停用"));
+                    }
+                }
+                ChainDialerTarget::Group { group_id } => {
+                    let Some(group) = groups_by_id.get(group_id.as_str()).copied() else {
+                        return Err(format!("前置多选组 `{group_id}` 不存在"));
+                    };
+                    if !static_members_by_group.contains_key(group_id.as_str()) {
+                        let members = validate_chain_relay_group_members(group, &enabled_node_ids)?;
+                        static_members_by_group.insert(group_id.as_str(), members);
+                    }
+                }
+            }
+        }
+    }
+    for (sid, target) in synthetic_targets {
+        effective_chains.insert(sid, target);
+    }
+
+    // DFS across explicit chain bindings (node -> node, node -> group -> static_member_nodes)
+    // to reject any direct/indirect cycle and enforce explicit chain hop depth <= MAX_EXPLICIT_CHAIN_DIALER_HOPS.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum VisitState {
+        Visiting,
+        Done(usize),
+    }
+
+    fn dfs_depth<'a>(
+        node_id: &'a str,
+        effective_chains: &HashMap<&'a str, &'a ChainDialerTarget>,
+        static_members_by_group: &HashMap<&'a str, Vec<String>>,
+        groups_by_id: &HashMap<&'a str, &'a MultiGroup>,
+        node_name_by_id: &HashMap<&'a str, &'a str>,
+        states: &mut HashMap<&'a str, VisitState>,
+        stack: &mut Vec<String>,
+    ) -> Result<usize, String> {
+        if let Some(&state) = states.get(node_id) {
+            return match state {
+                VisitState::Done(depth) => Ok(depth),
+                VisitState::Visiting => {
+                    let label = node_name_by_id.get(node_id).copied().unwrap_or(node_id);
+                    let mut path = stack.clone();
+                    path.push(label.to_string());
+                    Err(format!(
+                        "检测到链式代理循环依赖：{}，已拒绝保存",
+                        path.join(" → ")
+                    ))
+                }
+            };
+        }
+
+        let Some(target) = effective_chains.get(node_id).copied() else {
+            states.insert(node_id, VisitState::Done(0));
+            return Ok(0);
+        };
+
+        let self_label = node_name_by_id.get(node_id).copied().unwrap_or(node_id);
+        states.insert(node_id, VisitState::Visiting);
+        stack.push(self_label.to_string());
+
+        let mut max_child_depth = 0usize;
+        match target {
+            ChainDialerTarget::Node { node_id: next_id } => {
+                if let Some((&canonical_id, _)) = node_name_by_id.get_key_value(next_id.as_str()) {
+                    let d = dfs_depth(
+                        canonical_id,
+                        effective_chains,
+                        static_members_by_group,
+                        groups_by_id,
+                        node_name_by_id,
+                        states,
+                        stack,
+                    )?;
+                    max_child_depth = max_child_depth.max(d);
+                }
+            }
+            ChainDialerTarget::Group { group_id } => {
+                if let Some(members) = static_members_by_group.get(group_id.as_str()) {
+                    let group_label = groups_by_id
+                        .get(group_id.as_str())
+                        .map(|g| {
+                            if g.name.trim().is_empty() {
+                                g.id.as_str()
+                            } else {
+                                g.name.trim()
+                            }
+                        })
+                        .unwrap_or(group_id.as_str());
+                    stack.push(format!("[组:{group_label}]"));
+                    for m_id in members {
+                        if let Some((&canonical_id, _)) =
+                            node_name_by_id.get_key_value(m_id.as_str())
+                        {
+                            let d = dfs_depth(
+                                canonical_id,
+                                effective_chains,
+                                static_members_by_group,
+                                groups_by_id,
+                                node_name_by_id,
+                                states,
+                                stack,
+                            )?;
+                            max_child_depth = max_child_depth.max(d);
+                        }
+                    }
+                    stack.pop();
+                }
+            }
+        }
+
+        stack.pop();
+        let depth = 1 + max_child_depth;
+        if depth > MAX_EXPLICIT_CHAIN_DIALER_HOPS {
+            return Err(format!(
+                "节点「{self_label}」的显式前置接力层级超过上限（最多允许 {MAX_EXPLICIT_CHAIN_DIALER_HOPS} 跳显式前置，不含国内 443 提速），已拒绝保存"
+            ));
+        }
+        states.insert(node_id, VisitState::Done(depth));
+        Ok(depth)
+    }
+
+    let mut states: HashMap<&str, VisitState> = HashMap::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut sorted_ids: Vec<&str> = effective_chains.keys().copied().collect();
+    sorted_ids.sort_unstable();
+    for nid in sorted_ids {
+        dfs_depth(
+            nid,
+            &effective_chains,
+            &static_members_by_group,
+            &groups_by_id,
+            &node_name_by_id,
+            &mut states,
+            &mut stack,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Shared validator for setting or clearing `chain_dialer` on one or more nodes (used by both
+/// desktop IPC and CLI). Rejects missing/disabled relays, empty/dynamic relay groups, direct or
+/// indirect cycles, and explicit chain depths greater than [`MAX_EXPLICIT_CHAIN_DIALER_HOPS`].
+pub fn validate_chain_dialer_bindings(
+    all_nodes: &[ProxyNode],
+    all_groups: &[MultiGroup],
+    target_node_ids: &[String],
+    new_target: Option<&ChainDialerTarget>,
+) -> Result<(), String> {
+    if target_node_ids.is_empty() {
+        return Ok(());
+    }
+    let Some(target) = new_target else {
+        return Ok(());
+    };
+    let mut overrides: HashMap<String, Option<ChainDialerTarget>> =
+        HashMap::with_capacity(target_node_ids.len());
+    for nid in target_node_ids {
+        let trimmed = nid.trim();
+        if !trimmed.is_empty() {
+            overrides.insert(trimmed.to_string(), Some(target.clone()));
+        }
+    }
+    validate_full_chain_graph(all_nodes, all_groups, &overrides, None)
+}
+
+/// Shared validator for multi-group create/update/member edits: whenever any enabled node
+/// references `candidate_group.id` as its `ChainDialerTarget::Group`, verifies that the updated
+/// group still has non-empty static enabled members, introduces no cycle, and stays within the
+/// explicit chain hop limit.
+pub fn validate_group_chain_safety(
+    all_nodes: &[ProxyNode],
+    all_groups: &[MultiGroup],
+    candidate_group: &MultiGroup,
+) -> Result<(), String> {
+    let is_referenced_as_chain = all_nodes.iter().any(|n| {
+        n.enabled
+            && matches!(
+                n.chain_dialer.as_ref(),
+                Some(ChainDialerTarget::Group { group_id }) if group_id == &candidate_group.id
+            )
+    });
+    if !is_referenced_as_chain {
+        return Ok(());
+    }
+    let empty_overrides: HashMap<String, Option<ChainDialerTarget>> = HashMap::new();
+    validate_full_chain_graph(all_nodes, all_groups, &empty_overrides, Some(candidate_group))
 }
 
 fn is_info_proxy_node_name(name: &str) -> bool {
@@ -2033,6 +2484,7 @@ mod tests {
             preaccel_eligible: true,
             preaccel_override: None,
             affinity_relay_ids: Vec::new(),
+            chain_dialer: None,
             raw_ip_version: None,
         };
         assert!(summary_v6_name.is_ipv6_only());
@@ -2087,5 +2539,133 @@ mod tests {
         };
         assert!(!geo_cn_443.should_apply_preaccel(true));
         assert!(geo_cn_443.should_apply_preaccel(false));
+    }
+
+    #[test]
+    fn chain_dialer_roundtrip_preaccel_skip_and_cycle_validation() {
+        let n_target = ChainDialerTarget::Node {
+            node_id: "hk-1".to_string(),
+        };
+        assert_eq!(n_target.to_db_str(), "node:hk-1");
+        assert_eq!(ChainDialerTarget::from_db_str("node:hk-1"), Some(n_target.clone()));
+
+        let g_target = ChainDialerTarget::Group {
+            group_id: "grp-hk".to_string(),
+        };
+        assert_eq!(g_target.to_db_str(), "group:grp-hk");
+        assert_eq!(ChainDialerTarget::from_db_str("group:grp-hk"), Some(g_target.clone()));
+        assert_eq!(ChainDialerTarget::from_db_str("node:   "), None);
+        assert_eq!(ChainDialerTarget::from_db_str("unknown:1"), None);
+
+        // Chained landing node must NEVER apply direct domestic pre-acceleration even with override=Some(true).
+        let hk = ProxyNode {
+            id: "hk-1".to_string(),
+            name: "香港前置".to_string(),
+            protocol: "vless".to_string(),
+            server: "hk.example.test".to_string(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        };
+        let tw = ProxyNode {
+            id: "tw-1".to_string(),
+            name: "台湾家宽".to_string(),
+            protocol: "ss".to_string(),
+            server: "tw.example.test".to_string(),
+            port: 8388,
+            enabled: true,
+            preaccel_override: Some(true),
+            chain_dialer: Some(n_target.clone()),
+            ..Default::default()
+        };
+        assert!(!tw.should_apply_preaccel(false));
+        assert!(!tw.should_apply_preaccel(true));
+
+        let tw_summary = NodeSummary {
+            id: "tw-1".to_string(),
+            preaccel_override: Some(true),
+            chain_dialer: Some(n_target.clone()),
+            ..Default::default()
+        };
+        assert!(!tw_summary.should_apply_preaccel(false));
+
+        let relay_group = MultiGroup {
+            id: "grp-hk".to_string(),
+            name: "香港前置组".to_string(),
+            member_node_ids: vec!["hk-1".to_string()],
+            active_node_id: Some("hk-1".to_string()),
+            ..Default::default()
+        };
+        let empty_cond_group = MultiGroup {
+            id: "grp-empty".to_string(),
+            name: "空动态组".to_string(),
+            mode: crate::models::group::MultiGroupMode::ConditionalPool,
+            ..Default::default()
+        };
+
+        // Valid single-node and static-group chain bindings pass.
+        let nodes = vec![hk.clone(), tw.clone()];
+        let groups = vec![relay_group.clone(), empty_cond_group.clone()];
+        assert!(validate_chain_dialer_bindings(&nodes, &groups, &["tw-1".to_string()], Some(&n_target)).is_ok());
+        assert!(validate_chain_dialer_bindings(&nodes, &groups, &["tw-1".to_string()], Some(&g_target)).is_ok());
+
+        // Reject self-cycle, 2-node cycle, empty/dynamic relay group, and group reverse-cycle.
+        assert!(validate_chain_dialer_bindings(&nodes, &groups, &["hk-1".to_string()], Some(&n_target)).is_err());
+        assert!(
+            validate_chain_dialer_bindings(
+                &nodes,
+                &groups,
+                &["hk-1".to_string()],
+                Some(&ChainDialerTarget::Node {
+                    node_id: "tw-1".to_string()
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_chain_dialer_bindings(
+                &nodes,
+                &groups,
+                &["tw-1".to_string()],
+                Some(&ChainDialerTarget::Group {
+                    group_id: "grp-empty".to_string()
+                })
+            )
+            .is_err()
+        );
+
+        let tw_bound_to_group = ProxyNode {
+            chain_dialer: Some(g_target.clone()),
+            ..tw.clone()
+        };
+        let mut cyclic_group = relay_group.clone();
+        cyclic_group.member_node_ids.push("tw-1".to_string());
+        assert!(validate_group_chain_safety(&[hk.clone(), tw_bound_to_group], &groups, &cyclic_group).is_err());
+
+        // Reject >2 explicit chain hops (n3 -> n2 -> tw -> hk).
+        let n2 = ProxyNode {
+            id: "n2".to_string(),
+            name: "中继2".to_string(),
+            chain_dialer: Some(ChainDialerTarget::Node {
+                node_id: "tw-1".to_string(),
+            }),
+            ..Default::default()
+        };
+        let n3 = ProxyNode {
+            id: "n3".to_string(),
+            name: "落地3".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            validate_chain_dialer_bindings(
+                &[hk, tw, n2, n3],
+                &groups,
+                &["n3".to_string()],
+                Some(&ChainDialerTarget::Node {
+                    node_id: "n2".to_string()
+                })
+            )
+            .is_err()
+        );
     }
 }

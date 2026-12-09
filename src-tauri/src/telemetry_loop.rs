@@ -1030,7 +1030,15 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
                             // Storm detection ALWAYS sees 100% raw Mihomo logs before any folding.
                             st.observe_mihomo_log_for_storm(&line.level, &line.payload);
                             let now = Instant::now();
-                            if app_log::should_persist_mihomo_log(
+                            if is_benign_dot_853_race_cancel(&line.level, &line.payload) {
+                                if warn_folder
+                                    .next_flush_deadline()
+                                    .is_some_and(|d| now >= d)
+                                {
+                                    let expired = warn_folder.flush_expired(now);
+                                    write_folded_summaries(&st, expired);
+                                }
+                            } else if app_log::should_persist_mihomo_log(
                                 &line.level,
                                 &line.payload,
                                 last_info_persisted,
@@ -1087,6 +1095,49 @@ pub(crate) fn spawn_telemetry_forwarders(app: &tauri::AppHandle, state: &AppStat
             }
         });
     }
+}
+
+/// Identify benign Mihomo DoT (`:853`) racing cancellation warnings generated when parallel
+/// `default-nameserver`/`direct-nameserver` encrypted DNS queries win the race and cancel slower
+/// sibling dials (e.g. `[TCP] dial DIRECT mihomo --> 223.6.6.6:853 error: dial tcp ...: operation was canceled`).
+///
+/// Strictly requires:
+/// - non-error/non-fatal level;
+/// - word-bounded case-insensitive `dial direct` originating from Mihomo's internal resolver
+///   (`dial direct mihomo -->` or `dial direct (...) mihomo -->`), so custom proxy nodes/groups
+///   whose name starts with `DIRECT` (e.g. `DIRECT-HK`) and non-Mihomo client direct `:853`
+///   connections are never suppressed;
+/// - destination endpoint strictly after `-->` ending in `:853` (IPv4 or `[IPv6]:853`, never `:8530` or source port);
+/// - explicit cancellation marker (`operation was canceled` or `context canceled`).
+pub(crate) fn is_benign_dot_853_race_cancel(level: &str, payload: &str) -> bool {
+    let norm_level = app_log::normalize_log_level(level);
+    if matches!(norm_level, "error" | "fatal") {
+        return false;
+    }
+    let lower = payload.to_ascii_lowercase();
+    if !(lower.contains("operation was canceled") || lower.contains("context canceled")) {
+        return false;
+    }
+    let Some((before_arrow, after_arrow)) = lower.split_once("-->") else {
+        return false;
+    };
+    let before = before_arrow.trim_end();
+    let is_mihomo_internal_direct = before.ends_with("dial direct mihomo")
+        || (before.contains("dial direct (") && before.ends_with(" mihomo"));
+    if !is_mihomo_internal_direct {
+        return false;
+    }
+    let dest = after_arrow
+        .trim_start()
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(|c: char| matches!(c, ',' | ';' | ')'));
+    if !dest.ends_with(":853") {
+        return false;
+    }
+    let host_part = &dest[..dest.len() - 4];
+    !host_part.is_empty()
 }
 
 #[cfg(test)]
@@ -1411,5 +1462,62 @@ mod tests {
         let flushed = folder.flush_expired(t0 + WARN_FOLD_WINDOW + Duration::from_secs(3));
         assert_eq!(flushed.len(), 4);
         assert!(flushed.iter().any(|s| s.suppressed == 27));
+    }
+
+    #[test]
+    fn benign_dot_853_race_cancel_filters_only_direct_853_cancellations() {
+        // Positive cases: IPv4, IPv6, lowercase/uppercase DIRECT, (match ...) variant, context canceled.
+        assert!(is_benign_dot_853_race_cancel(
+            "warning",
+            "[TCP] dial DIRECT mihomo --> 223.6.6.6:853 error: dial tcp 198.51.100.10:51234->223.6.6.6:853: operation was canceled"
+        ));
+        assert!(is_benign_dot_853_race_cancel(
+            "warn",
+            "[TCP] dial direct (match Rule/) mihomo --> [2400:3200::1]:853 error: context canceled"
+        ));
+        assert!(is_benign_dot_853_race_cancel(
+            "warning",
+            "[TCP] dial DIRECT mihomo --> 120.53.53.53:853 error: operation was canceled"
+        ));
+
+        // Negative cases: error level, non-853 (:8530 or :443), source port 853, proxy dial, real timeout/TLS error.
+        assert!(!is_benign_dot_853_race_cancel(
+            "error",
+            "[TCP] dial DIRECT mihomo --> 223.6.6.6:853 error: operation was canceled"
+        ));
+        assert!(!is_benign_dot_853_race_cancel(
+            "warning",
+            "[TCP] dial DIRECT mihomo --> 223.6.6.6:8530 error: operation was canceled"
+        ));
+        assert!(!is_benign_dot_853_race_cancel(
+            "warning",
+            "[TCP] dial DIRECT 198.19.0.1:853 --> 223.5.5.5:443 error: operation was canceled"
+        ));
+        assert!(!is_benign_dot_853_race_cancel(
+            "warning",
+            "[TCP] dial 台湾多选组 (match Match/) 198.19.0.1:50000 --> 1.1.1.1:853 error: operation was canceled"
+        ));
+        assert!(!is_benign_dot_853_race_cancel(
+            "warning",
+            "[TCP] dial DIRECT mihomo --> 223.6.6.6:853 error: i/o timeout"
+        ));
+        assert!(!is_benign_dot_853_race_cancel(
+            "warning",
+            "[TCP] dial DIRECT mihomo --> 223.6.6.6:853 error: x509: certificate signed by unknown authority"
+        ));
+        // Custom proxy nodes/groups prefixed with `DIRECT` (e.g. `DIRECT-HK`) and regular client
+        // direct `:853` dials (not Mihomo internal resolver) MUST NOT be swallowed.
+        assert!(!is_benign_dot_853_race_cancel(
+            "warning",
+            "[TCP] dial DIRECT-HK mihomo --> 1.1.1.1:853 error: operation was canceled"
+        ));
+        assert!(!is_benign_dot_853_race_cancel(
+            "warning",
+            "[TCP] dial DIRECT-HK (match Rule/) mihomo --> 223.6.6.6:853 error: context canceled"
+        ));
+        assert!(!is_benign_dot_853_race_cancel(
+            "warning",
+            "[TCP] dial DIRECT 198.19.0.1:51234 --> 223.6.6.6:853 error: operation was canceled"
+        ));
     }
 }

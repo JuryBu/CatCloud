@@ -195,26 +195,35 @@ pub fn validate_compiled_yaml(
 
     let mut issues: Vec<StaticCheckIssue> = Vec::new();
 
-    // Map proxy name -> server for discovering relay servers referenced via dialer-proxy,
+    // Map proxy name -> server for discovering domestic pre-accel relay servers,
+    // record `proxy -> dialer-proxy` edges for unified cycle detection,
     // and collect every valid proxy/proxy-group target name referenced by `rules`.
     let mut valid_rule_targets: HashSet<String> = HashSet::new();
     let mut proxy_server_map: HashMap<String, String> = HashMap::new();
+    let mut proxy_dialer_map: HashMap<String, String> = HashMap::new();
     let mut dialer_targets: HashSet<String> = HashSet::new();
     if let Some(proxies) = root.get("proxies").and_then(Value::as_sequence) {
         for item in proxies {
             if let Some(map) = item.as_mapping() {
-                if let Some(name) = map.get("name").and_then(Value::as_str) {
-                    let trimmed_name = name.trim();
-                    if !trimmed_name.is_empty() {
-                        valid_rule_targets.insert(trimmed_name.to_string());
-                    }
+                let proxy_name = map
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(trimmed_name) = proxy_name {
+                    valid_rule_targets.insert(trimmed_name.to_string());
                     if let Some(server) = map.get("server").and_then(Value::as_str) {
-                        proxy_server_map.insert(name.to_string(), server.to_string());
+                        proxy_server_map.insert(trimmed_name.to_string(), server.to_string());
                     }
                 }
                 if let Some(dp) = map.get("dialer-proxy").and_then(Value::as_str) {
-                    if !dp.trim().is_empty() {
-                        dialer_targets.insert(dp.trim().to_string());
+                    let dp_trimmed = dp.trim();
+                    if !dp_trimmed.is_empty() {
+                        dialer_targets.insert(dp_trimmed.to_string());
+                        if let Some(trimmed_name) = proxy_name {
+                            proxy_dialer_map
+                                .insert(trimmed_name.to_string(), dp_trimmed.to_string());
+                        }
                     }
                 }
             }
@@ -270,7 +279,9 @@ pub fn validate_compiled_yaml(
 
             // Detect forbidden overseas probe URLs on domestic pre-acceleration groups and ensure
             // inner `load-balance` pre-acceleration groups never contain `DIRECT`.
-            if is_preaccel_group_name(&group_name, &dialer_targets) {
+            // Strictly scope to domestic pre-acceleration groups so overseas chain-relay groups
+            // (e.g. overseas `load-balance` relay pools) are never misclassified.
+            if is_preaccel_group_name(&group_name) {
                 if let Some(probe_url) = map.get("url").and_then(Value::as_str) {
                     if let Some(host) = extract_url_host(probe_url) {
                         if is_forbidden_domestic_probe_host(&host) {
@@ -304,17 +315,37 @@ pub fn validate_compiled_yaml(
         }
     }
 
-    // Cycle detection across proxy-groups.
-    for cycle in detect_group_cycles(&group_members_map) {
+    // Unified directed-graph cycle detection covering:
+    // - pure proxy-group cycles (`G1 -> G2 -> G1`)
+    // - pure proxy dialer-proxy cycles (`A -> B -> A`, `A -> A`)
+    // - mixed proxy/proxy-group cycles (`A -> GroupG -> A`)
+    let mut dependency_graph: HashMap<String, Vec<String>> =
+        HashMap::with_capacity(group_members_map.len() + proxy_dialer_map.len());
+    for (group_name, members) in &group_members_map {
+        let entry = dependency_graph.entry(group_name.clone()).or_default();
+        for member in members {
+            push_unique(entry, member.clone());
+        }
+    }
+    for (proxy_name, dialer_target) in &proxy_dialer_map {
+        let entry = dependency_graph.entry(proxy_name.clone()).or_default();
+        push_unique(entry, dialer_target.clone());
+    }
+    for cycle in detect_group_cycles(&dependency_graph) {
         issues.push(StaticCheckIssue {
             code: "group_cycle".to_string(),
             severity: StaticCheckSeverity::Error,
-            message: format!("cyclic proxy-group reference detected: {}", cycle.join(" -> ")),
+            message: format!(
+                "cyclic proxy/proxy-group reference detected: {}",
+                cycle.join(" -> ")
+            ),
         });
     }
 
-    // Gather all relay servers to verify DIRECT anti-loop rules:
-    // explicit caller list + any proxies transitively reachable from dialer-proxy targets.
+    // Gather domestic pre-acceleration relay servers to verify DIRECT anti-loop rules:
+    // explicit caller list + proxies transitively reachable from domestic pre-acceleration groups
+    // (`is_preaccel_group_name`). Never force top-level DIRECT rules onto overseas chain-proxy
+    // relays or overseas relay multi-groups.
     let mut required_relay_servers: Vec<String> = Vec::new();
     for s in relay_servers {
         let trimmed = s.trim();
@@ -323,6 +354,9 @@ pub fn validate_compiled_yaml(
         }
     }
     for dp_target in &dialer_targets {
+        if !is_preaccel_group_name(dp_target) {
+            continue;
+        }
         let reachable = collect_transitive_proxies(dp_target, &group_members_map);
         for proxy_name in reachable {
             if let Some(server) = proxy_server_map.get(&proxy_name) {

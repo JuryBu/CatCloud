@@ -5,6 +5,7 @@ use std::time::Instant;
 use catcloud_core::config;
 use catcloud_core::core_adapter::SINGLE_NODE_GROUP_NAME;
 use catcloud_core::models::AppConfig;
+use catcloud_core::models::ChainDialerTarget;
 use catcloud_core::models::MultiGroup;
 use catcloud_core::models::MultiGroupMode;
 use catcloud_core::models::ProbeSnapshot;
@@ -12,6 +13,7 @@ use catcloud_core::models::ProxyNode;
 use catcloud_core::models::RouteTargetMode;
 use catcloud_core::models::SwitchMode;
 use catcloud_core::models::node_instability_tier;
+use catcloud_core::models::validate_group_chain_safety;
 use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
 use catcloud_core::strategy::health_pool::NodeHealthPool;
 use catcloud_core::strategy::health_pool::RuntimeDualHealth;
@@ -38,6 +40,7 @@ use crate::commands::tray_runtime::SwitchingActiveGuard;
 use crate::commands::tray_runtime::build_runtime_info_dto;
 use crate::commands::tray_runtime::emit_config_updated;
 use crate::commands::tray_runtime::emit_groups_updated;
+use crate::commands::tray_runtime::emit_nodes_updated;
 use crate::commands::tray_runtime::format_mihomo_error_for_user;
 use crate::commands::tray_runtime::sync_tray_and_window_side_effects;
 
@@ -248,7 +251,10 @@ pub(in crate::commands) fn rank_switch_next_single_candidates<'a>(
             let udp_tier = u8::from(n.is_udp_only_transport());
             let instability_tier = node_instability_tier(snap);
             if let Some(rt) = health_pool.get(&n.id) {
-                if rt.is_in_cooldown(now) || rt.last_health == Some(RuntimeDualHealth::Failed) {
+                if rt.is_in_cooldown(now)
+                    || rt.is_in_l1_stall_cooldown(now)
+                    || rt.last_health == Some(RuntimeDualHealth::Failed)
+                {
                     return (2, purity_tier, udp_tier, instability_tier, f64::INFINITY, 0.0);
                 }
                 if let Some(live_ms) = health_pool.live_latency_ms_at(&n.id, now) {
@@ -261,7 +267,7 @@ pub(in crate::commands) fn rank_switch_next_single_candidates<'a>(
                         purity_tier,
                         udp_tier,
                         instability_tier,
-                        live_ms + rt.penalty_score,
+                        live_ms + rt.effective_penalty_score(now),
                         -up,
                     );
                 }
@@ -1333,7 +1339,10 @@ pub(in crate::commands) fn rank_switch_to_clean_single_candidates<'a>(
                 return None;
             }
             if let Some(rt) = health_pool.get(&n.id) {
-                if rt.is_in_cooldown(now) || rt.last_health == Some(RuntimeDualHealth::Failed) {
+                if rt.is_in_cooldown(now)
+                    || rt.is_in_l1_stall_cooldown(now)
+                    || rt.last_health == Some(RuntimeDualHealth::Failed)
+                {
                     return None;
                 }
             }
@@ -1933,9 +1942,11 @@ pub async fn upsert_multi_group(
         .filter(|g| !g.is_empty())
         .collect();
     validate_group_hard_gates(&group.hard_gates)?;
+    let _cfg_guard = state.config_transition_lock.lock().await;
     let (prev_group, prev_active_id, prev_active_name, next_active_name) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let existing_group = db.get_multi_group(&group.id).map_err(|e| e.to_string())?;
+        let all_groups = db.list_multi_groups().map_err(|e| e.to_string())?;
         let existing_prev = existing_group
             .as_ref()
             .and_then(|g| g.active_node_id.clone())
@@ -1968,6 +1979,10 @@ pub async fn upsert_multi_group(
             Some(&health_pool),
             now,
         );
+
+        // Guard upstream chain relay groups against becoming empty, losing static enabled
+        // members, or forming direct/indirect cycles with landing nodes.
+        validate_group_chain_safety(&nodes, &all_groups, &group)?;
 
         let next_name = group
             .active_node_id
@@ -2004,7 +2019,16 @@ pub async fn upsert_multi_group(
                 Some(&group.name),
             );
             if touched > 0 {
-                config::save(&state.paths, &next_cfg).map_err(|e| e.to_string())?;
+                if let Err(err) = config::save(&state.paths, &next_cfg) {
+                    if let Ok(db) = state.storage.lock() {
+                        rollback_upsert_multi_group_in_storage(
+                            &db,
+                            &group.id,
+                            prev_group.as_ref(),
+                        );
+                    }
+                    return Err(err.to_string());
+                }
                 if let Ok(mut guard) = state.config.write() {
                     *guard = Arc::new(next_cfg);
                 }
@@ -2013,16 +2037,9 @@ pub async fn upsert_multi_group(
         }
     }
     if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
-        if outcome.rejected {
+        if outcome.rejected || (!outcome.applied && outcome.error.is_some()) {
             if let Ok(db) = state.storage.lock() {
-                match prev_group {
-                    Some(ref old_group) => {
-                        let _ = db.upsert_multi_group(old_group);
-                    }
-                    None => {
-                        let _ = db.delete_multi_group(&group.id);
-                    }
-                }
+                rollback_upsert_multi_group_in_storage(&db, &group.id, prev_group.as_ref());
             }
             if cfg_rules_cascaded {
                 let _ = config::save(&state.paths, &prev_cfg_before_rename);
@@ -2079,6 +2096,42 @@ pub async fn upsert_multi_group(
 }
 
 
+fn rollback_upsert_multi_group_in_storage(
+    db: &catcloud_core::storage::Storage,
+    group_id: &str,
+    prev_group: Option<&MultiGroup>,
+) {
+    match prev_group {
+        Some(old_group) => {
+            let _ = db.upsert_multi_group(old_group);
+        }
+        None => {
+            let _ = db.delete_multi_group(group_id);
+        }
+    }
+}
+
+fn rollback_delete_multi_group_in_storage(
+    db: &catcloud_core::storage::Storage,
+    group_id: &str,
+    prev_group: Option<&MultiGroup>,
+    affected_chain_refs: &[(String, Option<ChainDialerTarget>)],
+    affected_fallback_group_ids: &[String],
+) {
+    if let Some(old_group) = prev_group {
+        let _ = db.upsert_multi_group(old_group);
+    }
+    for fid in affected_fallback_group_ids {
+        if let Ok(Some(mut other_group)) = db.get_multi_group(fid) {
+            other_group.fallback_pool_id = Some(group_id.to_string());
+            let _ = db.upsert_multi_group(&other_group);
+        }
+    }
+    if !affected_chain_refs.is_empty() {
+        let _ = db.set_nodes_chain_dialer_batch(affected_chain_refs);
+    }
+}
+
 #[tauri::command]
 pub async fn delete_multi_group(
     app: AppHandle,
@@ -2087,9 +2140,27 @@ pub async fn delete_multi_group(
 ) -> Result<bool, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
     let prev_cfg = state.snapshot_config();
-    let (prev_group, deleted, next_fallback_group_id) = {
+    let (
+        prev_group,
+        affected_chain_refs,
+        affected_fallback_group_ids,
+        deleted,
+        next_fallback_group_id,
+    ) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let prev_group = db.get_multi_group(&group_id).map_err(|e| e.to_string())?;
+        let affected_chain_refs = db
+            .list_chain_referencers_for_group(&group_id)
+            .map_err(|e| e.to_string())?;
+        let affected_fallback_group_ids: Vec<String> = db
+            .list_multi_groups()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|g| {
+                g.id != group_id && g.fallback_pool_id.as_deref() == Some(group_id.as_str())
+            })
+            .map(|g| g.id)
+            .collect();
         let deleted = db.delete_multi_group(&group_id).map_err(|e| e.to_string())?;
         let next_id = if deleted {
             db.list_multi_groups()
@@ -2099,7 +2170,13 @@ pub async fn delete_multi_group(
         } else {
             None
         };
-        (prev_group, deleted, next_id)
+        (
+            prev_group,
+            affected_chain_refs,
+            affected_fallback_group_ids,
+            deleted,
+            next_id,
+        )
     };
     if deleted {
         let mut cfg = (*prev_cfg).clone();
@@ -2116,17 +2193,32 @@ pub async fn delete_multi_group(
         });
         let cfg_mutated = active_changed || cascaded_rules > 0;
         if cfg_mutated {
-            config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
+            if let Err(err) = config::save(&state.paths, &cfg) {
+                if let Ok(db) = state.storage.lock() {
+                    rollback_delete_multi_group_in_storage(
+                        &db,
+                        &group_id,
+                        prev_group.as_ref(),
+                        &affected_chain_refs,
+                        &affected_fallback_group_ids,
+                    );
+                }
+                return Err(err.to_string());
+            }
             if let Ok(mut guard) = state.config.write() {
                 *guard = Arc::new(cfg.clone());
             }
         }
         if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
-            if outcome.rejected {
-                if let Some(ref old_group) = prev_group {
-                    if let Ok(db) = state.storage.lock() {
-                        let _ = db.upsert_multi_group(old_group);
-                    }
+            if outcome.rejected || (!outcome.applied && outcome.error.is_some()) {
+                if let Ok(db) = state.storage.lock() {
+                    rollback_delete_multi_group_in_storage(
+                        &db,
+                        &group_id,
+                        prev_group.as_ref(),
+                        &affected_chain_refs,
+                        &affected_fallback_group_ids,
+                    );
                 }
                 if cfg_mutated {
                     let _ = config::save(&state.paths, &prev_cfg);
@@ -2149,9 +2241,32 @@ pub async fn delete_multi_group(
         let latest_cfg = state.snapshot_config();
         emit_config_updated(&app, &latest_cfg);
         emit_groups_updated(&app);
+        if !affected_chain_refs.is_empty() {
+            emit_nodes_updated(&app);
+        }
         sync_tray_and_window_side_effects(&app, &state, &latest_cfg);
     }
     Ok(deleted)
+}
+
+
+/// Return `true` when any enabled proxy node references `group_id` as its upstream
+/// `ChainDialerTarget::Group` relay.
+pub(in crate::commands) fn is_group_referenced_as_chain_relay(
+    group_id: &str,
+    nodes: &[ProxyNode],
+) -> bool {
+    let trimmed = group_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    nodes.iter().any(|n| {
+        n.enabled
+            && matches!(
+                n.chain_dialer.as_ref(),
+                Some(ChainDialerTarget::Group { group_id: gid }) if gid.trim() == trimmed
+            )
+    })
 }
 
 
@@ -2168,6 +2283,19 @@ pub(in crate::commands) fn should_reload_core_for_group_member_update(
 }
 
 
+/// Chain-aware reload check for group member edits: in addition to the active primary group or an
+/// `independent_routing` group, any group referenced by an enabled node via
+/// `ChainDialerTarget::Group` MUST trigger a core hot-reload when its members change.
+pub(in crate::commands) fn should_reload_core_for_group_member_update_with_chain(
+    cfg: &AppConfig,
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+) -> bool {
+    should_reload_core_for_group_member_update(cfg, group)
+        || is_group_referenced_as_chain_relay(&group.id, nodes)
+}
+
+
 #[tauri::command]
 pub async fn update_multi_group_members(
     app: AppHandle,
@@ -2175,12 +2303,22 @@ pub async fn update_multi_group_members(
     group_id: String,
     member_node_ids: Vec<String>,
 ) -> Result<MultiGroup, String> {
-    let (updated, prev_group, prev_active_id, prev_active_name, next_active_name) = {
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    let cfg_before_reload = state.snapshot_config();
+    let (
+        updated,
+        prev_group,
+        prev_active_id,
+        prev_active_name,
+        next_active_name,
+        is_running_group,
+    ) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let mut group = db
             .get_multi_group(&group_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("未找到指定路线分组（{group_id}）"))?;
+        let all_groups = db.list_multi_groups().map_err(|e| e.to_string())?;
         let prev_group = group.clone();
         let prev_active = group.active_node_id.clone();
         let nodes = db.list_nodes().map_err(|e| e.to_string())?;
@@ -2211,6 +2349,15 @@ pub async fn update_multi_group_members(
             now,
         );
 
+        // Guard upstream chain relay groups against losing all static enabled members or forming
+        // direct/indirect cycles before persisting to SQLite.
+        validate_group_chain_safety(&nodes, &all_groups, &group)?;
+        let is_running_group = should_reload_core_for_group_member_update_with_chain(
+            &cfg_before_reload,
+            &group,
+            &nodes,
+        );
+
         let next_name = group
             .active_node_id
             .as_deref()
@@ -2233,10 +2380,15 @@ pub async fn update_multi_group_members(
             );
         }
         db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
-        (group, prev_group, prev_active, prev_name, next_name)
+        (
+            group,
+            prev_group,
+            prev_active,
+            prev_name,
+            next_name,
+            is_running_group,
+        )
     };
-    let cfg_before_reload = state.snapshot_config();
-    let is_running_group = should_reload_core_for_group_member_update(&cfg_before_reload, &updated);
     let active_changed = updated.active_node_id != prev_active_id;
     let members_changed = updated.member_node_ids != prev_group.member_node_ids;
     if is_running_group && (members_changed || active_changed) {
@@ -2577,6 +2729,235 @@ mod tests {
         .map(|n| n.id.as_str())
         .collect();
         assert_eq!(single_clean_ids, vec!["n-clean", "n-storm", "n-fail"]);
+    }
+
+    #[test]
+    fn chain_relay_group_member_update_requires_reload_and_validates_cycle_safety() {
+        let mut cfg = AppConfig::default();
+        cfg.route_mode = RouteTargetMode::Single;
+        cfg.active_group_id = Some("g-other".to_string());
+
+        let relay_group = MultiGroup {
+            id: "g-hk-relay".to_string(),
+            name: "香港前置组".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["hk-1".to_string()],
+            independent_routing: false,
+            ..Default::default()
+        };
+        let hk1 = ProxyNode {
+            id: "hk-1".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "HK 01".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let mut tw_landing = ProxyNode {
+            id: "tw-1".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW 落地".to_string(),
+            enabled: true,
+            chain_dialer: Some(ChainDialerTarget::Group {
+                group_id: "g-hk-relay".to_string(),
+            }),
+            ..Default::default()
+        };
+
+        // Inactive non-independent group normally skips reload, but MUST reload once referenced as a chain relay.
+        assert!(!should_reload_core_for_group_member_update(&cfg, &relay_group));
+        assert!(should_reload_core_for_group_member_update_with_chain(
+            &cfg,
+            &relay_group,
+            &[hk1.clone(), tw_landing.clone()],
+        ));
+
+        // Disabled referencer should not force a reload.
+        tw_landing.enabled = false;
+        assert!(!should_reload_core_for_group_member_update_with_chain(
+            &cfg,
+            &relay_group,
+            &[hk1.clone(), tw_landing.clone()],
+        ));
+
+        // Re-enable referencer and verify cycle / empty-member guard via `validate_group_chain_safety`.
+        tw_landing.enabled = true;
+        let nodes = vec![hk1, tw_landing];
+        let mut cyclic_group = relay_group.clone();
+        cyclic_group.member_node_ids.push("tw-1".to_string());
+        let cycle_err = validate_group_chain_safety(&nodes, &[relay_group.clone()], &cyclic_group)
+            .expect_err("adding landing node into its own relay group must be rejected");
+        assert!(cycle_err.contains("循环"));
+
+        let mut empty_group = relay_group.clone();
+        empty_group.member_node_ids.clear();
+        let empty_err = validate_group_chain_safety(&nodes, &[relay_group], &empty_group)
+            .expect_err("clearing members of an active chain relay group must be rejected");
+        assert!(empty_err.contains("静态成员"));
+    }
+
+    #[test]
+    fn single_node_ranking_uses_effective_penalty_score_and_demotes_l1_stall_cooldown() {
+        use catcloud_core::strategy::health_pool::L1_STALL_COOLDOWN_SECS;
+        use std::time::Duration;
+
+        let n_stall = ProxyNode {
+            id: "n-stall".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "Fast-Stall".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let n_normal = ProxyNode {
+            id: "n-normal".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "Normal-OK".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let nodes = vec![n_stall, n_normal];
+        let mut snaps = HashMap::new();
+        snaps.insert(
+            "n-stall".to_string(),
+            ProbeSnapshot {
+                node_id: "n-stall".to_string(),
+                tested_at: "2026-12-09T10:00:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(30.0),
+                up_mbps: Some(25.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "n-normal".to_string(),
+            ProbeSnapshot {
+                node_id: "n-normal".to_string(),
+                tested_at: "2026-12-09T10:00:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(90.0),
+                up_mbps: Some(12.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+
+        let t0 = Instant::now();
+        let mut pool = NodeHealthPool::new();
+        pool.record_probe_result("n-stall", RuntimeDualHealth::FullHealthy, Some(30.0), t0);
+        pool.record_probe_result("n-normal", RuntimeDualHealth::FullHealthy, Some(90.0), t0);
+        pool.record_l1_stall_cooldown("n-stall", t0);
+
+        // During active 15m L1 stall cooldown, `n-stall` MUST be demoted behind `n-normal`.
+        let during_ids: Vec<&str> = rank_switch_next_single_candidates(&nodes, &snaps, &pool, t0)
+            .into_iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(during_ids, vec!["n-normal", "n-stall"]);
+
+        // Once the 15m L1 stall cooldown expires, `effective_penalty_score(after)` drops the
+        // residual 180.0 penalty so the faster 30ms `n-stall` naturally beats 90ms `n-normal`.
+        let after_expiry = t0 + Duration::from_secs(L1_STALL_COOLDOWN_SECS + 1);
+        let after_ids: Vec<&str> =
+            rank_switch_next_single_candidates(&nodes, &snaps, &pool, after_expiry)
+                .into_iter()
+                .map(|n| n.id.as_str())
+                .collect();
+        assert_eq!(after_ids, vec!["n-stall", "n-normal"]);
+    }
+
+    #[test]
+    fn rollback_delete_multi_group_restores_group_fallback_pool_ids_and_chain_refs() {
+        let storage = Storage::open_in_memory().expect("open in-memory storage");
+        storage
+            .upsert_subscription(&SubscriptionRecord {
+                id: "sub-1".to_string(),
+                name: "Sub 1".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let hk = ProxyNode {
+            id: "hk-1".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "HK-1".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let tw = ProxyNode {
+            id: "tw-1".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW-1".to_string(),
+            enabled: true,
+            chain_dialer: Some(ChainDialerTarget::Group {
+                group_id: "g-target".to_string(),
+            }),
+            ..Default::default()
+        };
+        storage.upsert_node(&hk).unwrap();
+        storage.upsert_node(&tw).unwrap();
+
+        let target_group = MultiGroup {
+            id: "g-target".to_string(),
+            name: "被删组".to_string(),
+            member_node_ids: vec!["hk-1".to_string()],
+            ..Default::default()
+        };
+        let caller_group = MultiGroup {
+            id: "g-caller".to_string(),
+            name: "引用回退池组".to_string(),
+            member_node_ids: vec!["tw-1".to_string()],
+            fallback_pool_id: Some("g-target".to_string()),
+            ..Default::default()
+        };
+        storage.upsert_multi_group(&target_group).unwrap();
+        storage.upsert_multi_group(&caller_group).unwrap();
+
+        let prev_group = storage.get_multi_group("g-target").unwrap();
+        let affected_chain_refs = storage.list_chain_referencers_for_group("g-target").unwrap();
+        let affected_fallback_ids: Vec<String> = storage
+            .list_multi_groups()
+            .unwrap()
+            .into_iter()
+            .filter(|g| g.id != "g-target" && g.fallback_pool_id.as_deref() == Some("g-target"))
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(affected_fallback_ids, vec!["g-caller".to_string()]);
+        assert_eq!(affected_chain_refs.len(), 1);
+
+        assert!(storage.delete_multi_group("g-target").unwrap());
+        assert!(storage.get_multi_group("g-target").unwrap().is_none());
+        assert_eq!(
+            storage
+                .get_multi_group("g-caller")
+                .unwrap()
+                .unwrap()
+                .fallback_pool_id,
+            None
+        );
+        assert_eq!(storage.get_node("tw-1").unwrap().unwrap().chain_dialer, None);
+
+        rollback_delete_multi_group_in_storage(
+            &storage,
+            "g-target",
+            prev_group.as_ref(),
+            &affected_chain_refs,
+            &affected_fallback_ids,
+        );
+        assert!(storage.get_multi_group("g-target").unwrap().is_some());
+        assert_eq!(
+            storage
+                .get_multi_group("g-caller")
+                .unwrap()
+                .unwrap()
+                .fallback_pool_id
+                .as_deref(),
+            Some("g-target")
+        );
+        assert_eq!(
+            storage.get_node("tw-1").unwrap().unwrap().chain_dialer,
+            Some(ChainDialerTarget::Group {
+                group_id: "g-target".to_string()
+            })
+        );
     }
 }
 

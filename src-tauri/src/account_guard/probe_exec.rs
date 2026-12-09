@@ -4,15 +4,18 @@ use std::time::{Duration, Instant};
 
 use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary;
 use catcloud_core::models::{
-    MultiGroup, PreAccelDispatchStrategy, PreAccelRelay, ProbeDefinition, ProbeResultRecord,
-    ProbeSnapshot, ProxyNode,
+    ChainDialerTarget, HostRelayAffinity, MAX_EXPLICIT_CHAIN_DIALER_HOPS, MultiGroup,
+    PreAccelDispatchStrategy, PreAccelRelay, ProbeDefinition, ProbeResultRecord, ProbeSnapshot,
+    ProxyNode, resolve_group_chain_relay_node,
 };
 use catcloud_core::preaccel::{NodePreAccelTarget, resolve_node_preaccel_target};
 use catcloud_core::probe::account_guard::{
     AccountGuardNodeCheckReport, AccountGuardProbeConfig, AccountGuardService,
     AccountGuardVerdict, run_account_guard_probe_for_node_with_config,
 };
-use catcloud_core::probe::{DEFAULT_READY_TIMEOUT, IsolatedProbeCore, build_isolated_http_client};
+use catcloud_core::probe::{
+    DEFAULT_READY_TIMEOUT, IsolatedChainContext, IsolatedProbeCore, build_isolated_http_client,
+};
 use catcloud_core::strategy::health_pool::RuntimeDualHealth;
 use chrono::Utc;
 use tauri::{AppHandle, Emitter};
@@ -25,7 +28,8 @@ use super::policy::{
 };
 use super::{
     ACCOUNT_GUARD_HIGH_THROUGHPUT_THRESHOLD_BPS, ACCOUNT_GUARD_HIGH_THROUGHPUT_WINDOW_MS,
-    ACCOUNT_GUARD_PROBE_CONCURRENCY, ACCOUNT_GUARD_PRUNE_KEEP_PER_PROBE, PreSwitchVerifyOutcome,
+    ACCOUNT_GUARD_PER_REQ_TIMEOUT_SECS, ACCOUNT_GUARD_PROBE_CONCURRENCY,
+    ACCOUNT_GUARD_PRUNE_KEEP_PER_PROBE, PreSwitchVerifyOutcome,
 };
 
 pub(super) fn is_high_throughput_busy(st: &AppState) -> bool {
@@ -89,6 +93,228 @@ pub(crate) fn load_preaccel_probe_plan(
         cfg.preaccel.dispatch_strategy
     };
     (enabled_relays, dispatch)
+}
+
+/// Partitioned isolated-probe batch carrying its effective domestic pre-acceleration relay pool
+/// and a per-bucket [`IsolatedChainContext`] whose upstream entry-relay copies reflect any active
+/// per-host affinity override (while NEVER forcing `preaccel_override = Some(true)` on a chained
+/// landing node itself).
+pub(crate) struct PreaccelChainProbeBucket<T> {
+    pub(crate) relays: Vec<PreAccelRelay>,
+    pub(crate) strategy: PreAccelDispatchStrategy,
+    pub(crate) items: Vec<(ProxyNode, T)>,
+    pub(crate) chain_ctx: IsolatedChainContext,
+}
+
+/// Resolve the outermost non-chained upstream relay node (within `MAX_EXPLICIT_CHAIN_DIALER_HOPS`)
+/// that actually carries domestic `:443` traffic for a `chain_dialer` landing node.
+pub(crate) fn resolve_chain_entry_relay_node<'a>(
+    node: &'a ProxyNode,
+    nodes_by_id: &HashMap<&str, &'a ProxyNode>,
+    groups_by_id: &HashMap<&str, &'a MultiGroup>,
+) -> Option<&'a ProxyNode> {
+    let mut target = node.chain_dialer.as_ref()?;
+    let mut visiting: HashSet<&str> = HashSet::new();
+    if !node.id.trim().is_empty() {
+        visiting.insert(node.id.as_str());
+    }
+    for _ in 0..MAX_EXPLICIT_CHAIN_DIALER_HOPS {
+        let next_node: &'a ProxyNode = match target {
+            ChainDialerTarget::Node { node_id } => {
+                let tid = node_id.trim();
+                if tid.is_empty() || visiting.contains(tid) {
+                    return None;
+                }
+                let &n = nodes_by_id.get(tid)?;
+                if !n.enabled {
+                    return None;
+                }
+                n
+            }
+            ChainDialerTarget::Group { group_id } => {
+                let gid = group_id.trim();
+                if gid.is_empty() {
+                    return None;
+                }
+                let &g = groups_by_id.get(gid)?;
+                resolve_group_chain_relay_node(g, nodes_by_id, &visiting)?
+            }
+        };
+        if let Some(ref upstream) = next_node.chain_dialer {
+            visiting.insert(next_node.id.as_str());
+            target = upstream;
+        } else {
+            return Some(next_node);
+        }
+    }
+    None
+}
+
+/// Partition isolated-probe target nodes by the effective domestic `:443` pre-acceleration relay
+/// affinity of the node that actually exits domestic `:443`:
+/// - For non-chained nodes, inspect `node` directly and apply affinity override to `probe_node`.
+/// - For chained landing nodes (`node.chain_dialer.is_some()`), NEVER set
+///   `preaccel_override = Some(true)` or clear `entry_direct_verified` on the landing node itself;
+///   instead resolve the underlying upstream entry relay node (up to 2 explicit hops via
+///   [`resolve_group_chain_relay_node`]), bucket by that entry relay's affinity relays, and apply
+///   the affinity override to that entry relay's copy inside the bucket's `chain_ctx.extra_nodes`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn partition_probe_nodes_with_chain_affinity<'a, T: Clone>(
+    items: &'a [(ProxyNode, T)],
+    all_nodes: &'a [ProxyNode],
+    all_groups: &'a [MultiGroup],
+    preaccel_relays: &[PreAccelRelay],
+    default_strategy: PreAccelDispatchStrategy,
+    skip_443_native: bool,
+    host_affinities: Option<&HashMap<String, HostRelayAffinity>>,
+) -> Vec<PreaccelChainProbeBucket<T>> {
+    let mut nodes_by_id: HashMap<&'a str, &'a ProxyNode> =
+        HashMap::with_capacity(all_nodes.len() + items.len());
+    for n in all_nodes {
+        if !n.id.trim().is_empty() {
+            nodes_by_id.insert(n.id.as_str(), n);
+        }
+    }
+    for (n, _) in items {
+        if !n.id.trim().is_empty() {
+            nodes_by_id.entry(n.id.as_str()).or_insert(n);
+        }
+    }
+    let groups_by_id: HashMap<&'a str, &'a MultiGroup> = all_groups
+        .iter()
+        .filter(|g| !g.id.trim().is_empty())
+        .map(|g| (g.id.as_str(), g))
+        .collect();
+
+    struct RawBucket<T> {
+        key: Option<Vec<String>>,
+        relays: Vec<PreAccelRelay>,
+        strategy: PreAccelDispatchStrategy,
+        items: Vec<(ProxyNode, T)>,
+        affinity_override_node_ids: HashSet<String>,
+    }
+
+    let mut raw_buckets: Vec<RawBucket<T>> = Vec::new();
+    for (node, payload) in items {
+        if node.chain_dialer.is_some() {
+            let entry_affinity = if !preaccel_relays.is_empty() {
+                resolve_chain_entry_relay_node(node, &nodes_by_id, &groups_by_id).and_then(
+                    |entry_node| {
+                        match resolve_node_preaccel_target(
+                            entry_node,
+                            skip_443_native,
+                            preaccel_relays,
+                            host_affinities,
+                        ) {
+                            NodePreAccelTarget::AffinityRelays(aff_relays) => {
+                                Some((entry_node.id.clone(), aff_relays))
+                            }
+                            _ => None,
+                        }
+                    },
+                )
+            } else {
+                None
+            };
+
+            // NEVER mutate `preaccel_override` or `entry_direct_verified` on chained landing nodes.
+            let probe_node = node.clone();
+            if let Some((entry_id, aff_relays)) = entry_affinity {
+                let key: Option<Vec<String>> =
+                    Some(aff_relays.iter().map(|r| r.id.clone()).collect());
+                if let Some(bucket) = raw_buckets.iter_mut().find(|b| b.key == key) {
+                    bucket.affinity_override_node_ids.insert(entry_id);
+                    bucket.items.push((probe_node, payload.clone()));
+                } else {
+                    let mut override_ids = HashSet::new();
+                    override_ids.insert(entry_id);
+                    raw_buckets.push(RawBucket {
+                        key,
+                        relays: aff_relays.into_iter().cloned().collect(),
+                        strategy: PreAccelDispatchStrategy::Fallback,
+                        items: vec![(probe_node, payload.clone())],
+                        affinity_override_node_ids: override_ids,
+                    });
+                }
+            } else if let Some(bucket) = raw_buckets.iter_mut().find(|b| b.key.is_none()) {
+                bucket.items.push((probe_node, payload.clone()));
+            } else {
+                raw_buckets.push(RawBucket {
+                    key: None,
+                    relays: preaccel_relays.to_vec(),
+                    strategy: default_strategy,
+                    items: vec![(probe_node, payload.clone())],
+                    affinity_override_node_ids: HashSet::new(),
+                });
+            }
+        } else if !preaccel_relays.is_empty()
+            && let NodePreAccelTarget::AffinityRelays(aff_relays) = resolve_node_preaccel_target(
+                node,
+                skip_443_native,
+                preaccel_relays,
+                host_affinities,
+            )
+        {
+            let key: Option<Vec<String>> =
+                Some(aff_relays.iter().map(|r| r.id.clone()).collect());
+            // Clone with `entry_direct_verified = false` and `preaccel_override = Some(true)` so
+            // `IsolatedProbeCore` binds this node to its verified affinity relay pool even when
+            // `entry_is_cn = 2` is retained in SQLite as the fallback safety net.
+            let mut probe_node = node.clone();
+            probe_node.entry_direct_verified = false;
+            probe_node.preaccel_override = Some(true);
+            if let Some(bucket) = raw_buckets.iter_mut().find(|b| b.key == key) {
+                bucket.affinity_override_node_ids.insert(probe_node.id.clone());
+                bucket.items.push((probe_node, payload.clone()));
+            } else {
+                let mut override_ids = HashSet::new();
+                override_ids.insert(probe_node.id.clone());
+                raw_buckets.push(RawBucket {
+                    key,
+                    relays: aff_relays.into_iter().cloned().collect(),
+                    strategy: PreAccelDispatchStrategy::Fallback,
+                    items: vec![(probe_node, payload.clone())],
+                    affinity_override_node_ids: override_ids,
+                });
+            }
+        } else if let Some(bucket) = raw_buckets.iter_mut().find(|b| b.key.is_none()) {
+            bucket.items.push((node.clone(), payload.clone()));
+        } else {
+            raw_buckets.push(RawBucket {
+                key: None,
+                relays: preaccel_relays.to_vec(),
+                strategy: default_strategy,
+                items: vec![(node.clone(), payload.clone())],
+                affinity_override_node_ids: HashSet::new(),
+            });
+        }
+    }
+
+    raw_buckets
+        .into_iter()
+        .map(|bucket| {
+            let mut extra_nodes = all_nodes.to_vec();
+            if !bucket.affinity_override_node_ids.is_empty() {
+                for n in &mut extra_nodes {
+                    if bucket.affinity_override_node_ids.contains(&n.id)
+                        && n.chain_dialer.is_none()
+                    {
+                        n.entry_direct_verified = false;
+                        n.preaccel_override = Some(true);
+                    }
+                }
+            }
+            PreaccelChainProbeBucket {
+                relays: bucket.relays,
+                strategy: bucket.strategy,
+                items: bucket.items,
+                chain_ctx: IsolatedChainContext {
+                    extra_nodes,
+                    extra_groups: all_groups.to_vec(),
+                },
+            }
+        })
+        .collect()
 }
 
 /// Lightweight single-shot L0 connectivity probe executed alongside L1 account-guard checks
@@ -163,90 +389,65 @@ pub(super) async fn probe_nodes_batch_locked(
     std::fs::create_dir_all(&temp_root).map_err(|e| format!("创建隔离验净目录失败：{e}"))?;
 
     let (preaccel_relays, dispatch_strategy) = load_preaccel_probe_plan(st, cfg);
-    let host_affinities = if !preaccel_relays.is_empty() {
-        st.storage
-            .lock()
-            .ok()
-            .and_then(|db| db.list_host_relay_affinities().ok())
-    } else {
-        None
-    };
-
-    // Partition batch nodes by effective pre-acceleration relay plan:
-    // nodes with active enabled per-host affinity relays are probed through their affinity relays
-    // instead of blindly wrapping through the default global primary relay pool.
-    let mut buckets: Vec<(
-        Option<Vec<String>>,
-        Vec<PreAccelRelay>,
-        PreAccelDispatchStrategy,
-        Vec<(ProxyNode, Vec<AccountGuardService>, usize)>,
-    )> = Vec::new();
-    for (node, services, google_home_passes) in nodes_and_services {
-        if !preaccel_relays.is_empty()
-            && let NodePreAccelTarget::AffinityRelays(aff_relays) = resolve_node_preaccel_target(
-                node,
-                cfg.preaccel.skip_443_native,
-                &preaccel_relays,
-                host_affinities.as_ref(),
-            )
-        {
-            let key: Option<Vec<String>> =
-                Some(aff_relays.iter().map(|r| r.id.clone()).collect());
-            // Clone with `entry_direct_verified = false` and `preaccel_override = Some(true)` so
-            // `IsolatedProbeCore` binds this node to its verified affinity relay pool even when
-            // `entry_is_cn = 2` is retained in SQLite as the fallback safety net.
-            let mut probe_node = node.clone();
-            probe_node.entry_direct_verified = false;
-            probe_node.preaccel_override = Some(true);
-            if let Some(bucket) = buckets.iter_mut().find(|b| b.0 == key) {
-                bucket.3.push((probe_node, services.clone(), *google_home_passes));
+    let (all_nodes, all_groups, host_affinities) = st
+        .storage
+        .lock()
+        .ok()
+        .map(|db| {
+            let nodes = db.list_nodes().unwrap_or_default();
+            let groups = db.list_multi_groups().unwrap_or_default();
+            let aff = if !preaccel_relays.is_empty() {
+                db.list_host_relay_affinities().ok()
             } else {
-                let relays_owned: Vec<PreAccelRelay> =
-                    aff_relays.into_iter().cloned().collect();
-                buckets.push((
-                    key,
-                    relays_owned,
-                    PreAccelDispatchStrategy::Fallback,
-                    vec![(probe_node, services.clone(), *google_home_passes)],
-                ));
-            }
-        } else if let Some(bucket) = buckets.iter_mut().find(|b| b.0.is_none()) {
-            bucket.3.push((node.clone(), services.clone(), *google_home_passes));
-        } else {
-            buckets.push((
-                None,
-                preaccel_relays.clone(),
-                dispatch_strategy,
-                vec![(node.clone(), services.clone(), *google_home_passes)],
-            ));
-        }
-    }
+                None
+            };
+            (nodes, groups, aff)
+        })
+        .unwrap_or_default();
+
+    // Partition batch nodes by effective pre-acceleration relay plan (resolving up to 2 explicit
+    // `chain_dialer` hops to find the actual domestic-443 entry relay without ever forcing
+    // `preaccel_override = Some(true)` on a chained landing node).
+    let bucket_inputs: Vec<(ProxyNode, (Vec<AccountGuardService>, usize))> = nodes_and_services
+        .iter()
+        .map(|(node, services, passes)| (node.clone(), (services.clone(), *passes)))
+        .collect();
+    let buckets = partition_probe_nodes_with_chain_affinity(
+        &bucket_inputs,
+        &all_nodes,
+        &all_groups,
+        &preaccel_relays,
+        dispatch_strategy,
+        cfg.preaccel.skip_443_native,
+        host_affinities.as_ref(),
+    );
 
     let mut out: HashMap<String, AccountGuardNodeCheckReport> =
         HashMap::with_capacity(nodes_and_services.len());
 
-    for (_, bucket_relays, bucket_strategy, bucket_items) in buckets {
+    for bucket in buckets {
         if *cancel_rx.borrow() || st.shutting_down.load(Ordering::SeqCst) {
             return Err("cancelled".to_string());
         }
-        let nodes_vec: Vec<ProxyNode> = bucket_items.iter().map(|(n, _, _)| n.clone()).collect();
+        let nodes_vec: Vec<ProxyNode> = bucket.items.iter().map(|(n, _)| n.clone()).collect();
 
         let probe_core = tokio::select! {
             biased;
             _ = cancel_rx.wait_for(|&c| c) => {
                 return Err("cancelled".to_string());
             }
-            res = IsolatedProbeCore::spawn_with_options_and_preaccel_pool(
+            res = IsolatedProbeCore::spawn_with_options_and_preaccel_pool_and_chain(
                 &mihomo_bin,
                 &temp_root,
                 &st.job_guard,
                 &nodes_vec,
                 &[],
                 DEFAULT_READY_TIMEOUT,
-                &bucket_relays,
-                bucket_strategy,
+                &bucket.relays,
+                bucket.strategy,
                 cfg.preaccel.lb_strategy,
                 cfg.preaccel.skip_443_native,
+                Some(&bucket.chain_ctx),
             ) => {
                 res.map_err(|e| format!("启动保号隔离探针核失败：{e}"))?
             }
@@ -259,7 +460,7 @@ pub(super) async fn probe_nodes_batch_locked(
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(
             ACCOUNT_GUARD_PROBE_CONCURRENCY,
         ));
-        for (node, services, google_home_passes) in &bucket_items {
+        for (node, (services, google_home_passes)) in &bucket.items {
             let Some(port) = probe_core.port_for_node(&node.id) else {
                 continue;
             };
@@ -417,6 +618,13 @@ pub(super) fn persist_confirmed_reports(
             let _ = db.prune_old_probe_results(ACCOUNT_GUARD_PRUNE_KEEP_PER_PROBE);
         }
     }
+    // Any node that just completed a real live L1 `Clean` verification immediately clears its
+    // independent L1 TLS-stall cooldown (never while holding `st.storage` lock).
+    for (nid, report) in reports {
+        if matches!(report.verdict, AccountGuardVerdict::Clean { .. }) {
+            st.clear_node_l1_stall_cooldown(nid);
+        }
+    }
     if written > 0 {
         commands::emit_nodes_updated(app);
     }
@@ -453,8 +661,64 @@ pub async fn verify_candidate_clean_before_switch(
     existing_snap: Option<&ProbeSnapshot>,
     budget: Duration,
 ) -> PreSwitchVerifyOutcome {
+    verify_candidate_clean_before_switch_inner(
+        app,
+        st,
+        group,
+        candidate,
+        existing_snap,
+        budget,
+        false,
+    )
+    .await
+}
+
+/// Strict live pre-switch cleanliness gate used by `WatchdogFailoverTrigger::L1StallBlackhole`:
+/// always performs a real isolated L1 verification regardless of `cfg.account_guard.pre_switch_verify`
+/// and never returns `Clean` from a cached 0 ms snapshot (still short-circuiting known `RiskDetected`
+/// candidates immediately to save probe time).
+pub async fn verify_candidate_clean_before_switch_strict_live(
+    app: &AppHandle,
+    st: &AppState,
+    group: &MultiGroup,
+    candidate: &ProxyNode,
+    existing_snap: Option<&ProbeSnapshot>,
+    budget: Duration,
+) -> PreSwitchVerifyOutcome {
+    verify_candidate_clean_before_switch_inner(
+        app,
+        st,
+        group,
+        candidate,
+        existing_snap,
+        budget,
+        true,
+    )
+    .await
+}
+
+pub(super) fn format_pre_switch_inconclusive_reason(
+    cause: &str,
+    force_live_probe: bool,
+) -> String {
+    if force_live_probe {
+        format!("{cause}，严格实时验净未通过，拒绝切入")
+    } else {
+        format!("{cause}，放行应急切优并在切入后立即补验")
+    }
+}
+
+async fn verify_candidate_clean_before_switch_inner(
+    app: &AppHandle,
+    st: &AppState,
+    group: &MultiGroup,
+    candidate: &ProxyNode,
+    existing_snap: Option<&ProbeSnapshot>,
+    budget: Duration,
+    force_live_probe: bool,
+) -> PreSwitchVerifyOutcome {
     let cfg = st.snapshot_config();
-    if !cfg.account_guard.enabled || !cfg.account_guard.pre_switch_verify {
+    if !force_live_probe && (!cfg.account_guard.enabled || !cfg.account_guard.pre_switch_verify) {
         return PreSwitchVerifyOutcome::Clean;
     }
     let required_services = AccountGuardService::collect_from_tokens_and_gates(
@@ -476,13 +740,17 @@ pub async fn verify_candidate_clean_before_switch(
     let effective_snap = db_snap.as_ref().or(existing_snap);
 
     // Fast path (0 ms): reuse fresh L1 snapshot (enforcing 24h chronic-dirty guard).
+    // Under `force_live_probe`, still short-circuit explicit `RiskDetected` immediately while
+    // requiring a real live isolated L1 check before ever returning `Clean`.
     if let Some(outcome) = evaluate_pre_switch_fresh_snapshot(
         effective_snap,
         &required_services,
         cfg.account_guard.stale_snapshot_min,
         now_utc,
     ) {
-        return outcome;
+        if !force_live_probe || matches!(outcome, PreSwitchVerifyOutcome::RiskDetected { .. }) {
+            return outcome;
+        }
     }
 
     if st.shutting_down.load(Ordering::SeqCst)
@@ -493,7 +761,10 @@ pub async fn verify_candidate_clean_before_switch(
         return resolve_pre_switch_fallback_outcome(
             effective_snap,
             &required_services,
-            "隔离测速通道忙碌或预算不足，放行应急切优并在切入后立即补验".to_string(),
+            format_pre_switch_inconclusive_reason(
+                "隔离测速通道忙碌或预算不足",
+                force_live_probe,
+            ),
         );
     }
 
@@ -502,14 +773,18 @@ pub async fn verify_candidate_clean_before_switch(
     st.cancel_in_flight_pool_maintenance();
 
     let started = Instant::now();
-    let lock_wait = budget.min(Duration::from_millis(1200));
+    let lock_wait = if force_live_probe {
+        budget.min(Duration::from_millis(2500))
+    } else {
+        budget.min(Duration::from_millis(1200))
+    };
     let Ok(_iso_guard) = tokio::time::timeout(lock_wait, st.isolated_probe_lock.lock()).await
     else {
         st.wake_account_guard();
         return resolve_pre_switch_fallback_outcome(
             effective_snap,
             &required_services,
-            "隔离探针锁忙碌，放行应急切优并在切入后立即补验".to_string(),
+            format_pre_switch_inconclusive_reason("隔离探针锁忙碌", force_live_probe),
         );
     };
 
@@ -517,13 +792,17 @@ pub async fn verify_candidate_clean_before_switch(
         return resolve_pre_switch_fallback_outcome(
             effective_snap,
             &required_services,
-            "隔离测速已切换至其他任务，放行应急切优并在切入后立即补验".to_string(),
+            format_pre_switch_inconclusive_reason(
+                "隔离测速已切换至其他任务",
+                force_live_probe,
+            ),
         );
     }
 
     // Re-check SQLite once more after acquiring `isolated_probe_lock`: if the background guard
     // just finished probing this candidate while we waited on the lock, honor its fresh verdict
-    // immediately at 0 ms without spawning another isolated core.
+    // immediately at 0 ms without spawning another isolated core (unless `force_live_probe`
+    // requires live verification to return `Clean`).
     let post_lock_db_snap = match st.storage.lock() {
         Ok(db) => db.get_probe_snapshot(&candidate.id, None).ok().flatten(),
         Err(err) => {
@@ -538,7 +817,9 @@ pub async fn verify_candidate_clean_before_switch(
         cfg.account_guard.stale_snapshot_min,
         Utc::now(),
     ) {
-        return outcome;
+        if !force_live_probe || matches!(outcome, PreSwitchVerifyOutcome::RiskDetected { .. }) {
+            return outcome;
+        }
     }
 
     let remaining = budget.saturating_sub(started.elapsed());
@@ -547,7 +828,7 @@ pub async fn verify_candidate_clean_before_switch(
         return resolve_pre_switch_fallback_outcome(
             effective_snap,
             &required_services,
-            "切前验净剩余时间不足，放行应急切优并在切入后立即补验".to_string(),
+            format_pre_switch_inconclusive_reason("切前验净剩余时间不足", force_live_probe),
         );
     }
 
@@ -576,6 +857,8 @@ pub async fn verify_candidate_clean_before_switch(
     let home_passes = google_home_passes_for_snapshot(effective_snap);
     let per_req = if home_passes >= 3 {
         remaining.min(Duration::from_secs(10))
+    } else if force_live_probe {
+        remaining.min(Duration::from_secs(ACCOUNT_GUARD_PER_REQ_TIMEOUT_SECS))
     } else {
         remaining.min(Duration::from_secs(4))
     };
@@ -599,7 +882,10 @@ pub async fn verify_candidate_clean_before_switch(
                     resolve_pre_switch_fallback_outcome(
                         effective_snap,
                         &required_services,
-                        "切前验净结果未明，放行应急切优并在切入后立即补验".to_string(),
+                        format_pre_switch_inconclusive_reason(
+                            "切前验净结果未明",
+                            force_live_probe,
+                        ),
                     )
                 }
             }
@@ -609,7 +895,10 @@ pub async fn verify_candidate_clean_before_switch(
             resolve_pre_switch_fallback_outcome(
                 effective_snap,
                 &required_services,
-                "切前验净超时或被取消，放行应急切优并在切入后立即补验".to_string(),
+                format_pre_switch_inconclusive_reason(
+                    "切前验净超时或被取消",
+                    force_live_probe,
+                ),
             )
         }
     }

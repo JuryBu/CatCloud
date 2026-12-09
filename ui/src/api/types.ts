@@ -437,6 +437,12 @@ export interface SubscriptionRecord {
   enabled: boolean;
 }
 
+export const LOCAL_CHAIN_CLONES_SUB_ID = "sub-local-chain-clones";
+
+export type ChainDialerTarget =
+  | { kind: "node"; node_id: string }
+  | { kind: "group"; group_id: string };
+
 export interface ProxyNode {
   id: string;
   sub_id: string;
@@ -453,6 +459,7 @@ export interface ProxyNode {
   preaccel_eligible?: boolean;
   preaccel_override: boolean | null;
   affinity_relay_ids?: string[];
+  chain_dialer?: ChainDialerTarget | null;
   tags: string[];
   enabled: boolean;
 }

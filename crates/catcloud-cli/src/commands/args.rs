@@ -104,6 +104,14 @@ pub enum NodeCommand {
     Migrate(NodeMigrateArgs),
     /// Read-only list running processes or inspect a PID for config/controller attachment
     AttachProcess(NodeAttachArgs),
+    /// Bind or clear explicit upstream chain relay (`dialer-proxy`) on one or more nodes
+    SetChain(NodeSetChainArgs),
+    /// Clone a node into the local locked chain-clones subscription with optional chain relay and group membership
+    Clone(NodeCloneArgs),
+    /// Rename a local cloned chain node in place
+    Rename(NodeRenameArgs),
+    /// Delete a local cloned chain node and clean up its group and chain references
+    Delete(NodeDeleteArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -468,6 +476,54 @@ pub struct NodeAttachArgs {
     pub pid: Option<u32>,
     #[arg(long)]
     pub all: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct NodeSetChainArgs {
+    /// Target landing node ID(s) to update
+    #[arg(required = true, num_args = 1..)]
+    pub node_ids: Vec<String>,
+    /// Bind an upstream single relay node ID (`dialer-proxy`)
+    #[arg(long = "relay-node", conflicts_with_all = ["relay_group", "clear"])]
+    pub relay_node: Option<String>,
+    /// Bind an upstream static relay multi-group ID (`dialer-proxy`)
+    #[arg(long = "relay-group", conflicts_with_all = ["relay_node", "clear"])]
+    pub relay_group: Option<String>,
+    /// Clear explicit upstream chain relay binding on the target node(s)
+    #[arg(long, conflicts_with_all = ["relay_node", "relay_group"])]
+    pub clear: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct NodeCloneArgs {
+    /// Source node ID to clone
+    pub source_node_id: String,
+    /// Optional custom display name for the cloned node
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Optional upstream single relay node ID
+    #[arg(long = "relay-node", conflicts_with = "relay_group")]
+    pub relay_node: Option<String>,
+    /// Optional upstream static relay multi-group ID
+    #[arg(long = "relay-group", conflicts_with = "relay_node")]
+    pub relay_group: Option<String>,
+    /// Optional multi-group ID(s) to add the cloned node into (repeatable or comma-separated)
+    #[arg(long = "group")]
+    pub group: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct NodeRenameArgs {
+    /// Local cloned node ID to rename
+    pub node_id: String,
+    /// New display name
+    pub name: String,
+}
+
+#[derive(Args, Debug)]
+pub struct NodeDeleteArgs {
+    /// Local cloned node ID to delete
+    pub node_id: String,
 }
 
 #[derive(Subcommand, Debug)]

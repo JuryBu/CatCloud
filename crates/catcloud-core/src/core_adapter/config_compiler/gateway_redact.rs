@@ -335,6 +335,7 @@ fn is_reserved_standard_cidr(payload: &str) -> bool {
             | "::1/128"
             | "fc00::/7"
             | "fe80::/10"
+            | "ff00::/8"
     )
 }
 

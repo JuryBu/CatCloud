@@ -1,8 +1,8 @@
 use crate::error::{CatError, CatResult};
 use crate::models::{
-    DynamicFilterSpec, FallbackPolicy, MultiGroup, MultiGroupMode, MultiGroupState, NodeSummary,
-    PreAccelRelay, ProbeDefinition, ProbeKind, ProbeResultRecord, ProxyNode, SubscriptionKind,
-    SubscriptionRecord, SwitchMode, TriggerRule,
+    ChainDialerTarget, DynamicFilterSpec, FallbackPolicy, MultiGroup, MultiGroupMode,
+    MultiGroupState, NodeSummary, PreAccelRelay, ProbeDefinition, ProbeKind, ProbeResultRecord,
+    ProxyNode, SubscriptionKind, SubscriptionRecord, SwitchMode, TriggerRule,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use sha2::{Digest, Sha256};
@@ -29,15 +29,20 @@ pub(super) fn upsert_node_with_conn(conn: &Connection, node: &ProxyNode) -> CatR
     }
     let raw_json = serde_json::to_string(&node.raw_config)?;
     let tags_json = serde_json::to_string(&node.tags)?;
+    let chain_dialer_target = node
+        .chain_dialer
+        .as_ref()
+        .filter(|target| target.is_valid())
+        .map(ChainDialerTarget::to_db_str);
     conn.execute(
         "
         INSERT INTO nodes (
             id, sub_id, name, protocol, server, port, raw_json,
             region_code, multiplier, is_443_native, preaccel_eligible,
-            preaccel_override, tags_json, enabled, entry_is_cn, updated_at
+            preaccel_override, tags_json, enabled, entry_is_cn, chain_dialer_target, updated_at
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-            ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+            ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
             strftime('%Y-%m-%dT%H:%M:%fZ','now')
         )
         ON CONFLICT(id) DO UPDATE SET
@@ -66,6 +71,7 @@ pub(super) fn upsert_node_with_conn(conn: &Connection, node: &ProxyNode) -> CatR
                    THEN nodes.entry_is_cn
                 ELSE NULL
             END,
+            chain_dialer_target = excluded.chain_dialer_target,
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
         ",
         params![
@@ -88,6 +94,7 @@ pub(super) fn upsert_node_with_conn(conn: &Connection, node: &ProxyNode) -> CatR
             } else {
                 node.entry_is_cn.map(bool_to_int)
             },
+            chain_dialer_target,
         ],
     )?;
     Ok(())
@@ -586,6 +593,10 @@ pub(super) fn row_to_node(row: &Row<'_>) -> rusqlite::Result<ProxyNode> {
     let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
     let enabled: i64 = row.get(13)?;
     let entry_is_cn: Option<i64> = row.get(14)?;
+    let chain_dialer_raw: Option<String> = row.get(15)?;
+    let chain_dialer = chain_dialer_raw
+        .as_deref()
+        .and_then(ChainDialerTarget::from_db_str);
 
     Ok(ProxyNode {
         id: row.get(0)?,
@@ -603,6 +614,7 @@ pub(super) fn row_to_node(row: &Row<'_>) -> rusqlite::Result<ProxyNode> {
         preaccel_eligible: preaccel_eligible != 0,
         preaccel_override: preaccel_override.map(|v| v != 0),
         affinity_relay_ids: Vec::new(),
+        chain_dialer,
         tags,
         enabled: enabled != 0,
     })
@@ -615,6 +627,10 @@ pub(super) fn row_to_node_summary(row: &Row<'_>) -> rusqlite::Result<NodeSummary
     let preaccel_override: Option<i64> = row.get(10)?;
     let enabled: i64 = row.get(11)?;
     let entry_is_cn: Option<i64> = row.get(13)?;
+    let chain_dialer_raw: Option<String> = row.get(14)?;
+    let chain_dialer = chain_dialer_raw
+        .as_deref()
+        .and_then(ChainDialerTarget::from_db_str);
 
     Ok(NodeSummary {
         id: row.get(0)?,
@@ -631,6 +647,7 @@ pub(super) fn row_to_node_summary(row: &Row<'_>) -> rusqlite::Result<NodeSummary
         preaccel_eligible: preaccel_eligible != 0,
         preaccel_override: preaccel_override.map(|v| v != 0),
         affinity_relay_ids: Vec::new(),
+        chain_dialer,
         enabled: enabled != 0,
         raw_ip_version: row.get(12)?,
     })
@@ -801,7 +818,7 @@ pub(super) fn load_nodes_for_subscription_in_tx(
         "
         SELECT id, sub_id, name, protocol, server, port, raw_json,
                region_code, multiplier, is_443_native, preaccel_eligible,
-               preaccel_override, tags_json, enabled, entry_is_cn
+               preaccel_override, tags_json, enabled, entry_is_cn, chain_dialer_target
         FROM nodes
         WHERE sub_id = ?1
         ORDER BY id ASC
@@ -1074,6 +1091,200 @@ pub(super) fn remap_multi_groups_in_tx(
     }
 
     Ok(())
+}
+
+/// Reconcile `nodes.chain_dialer_target` references inside an active transaction after node ID
+/// remapping (`old_id -> new_id`) and/or node removals (`removed_ids`) using a single-step
+/// in-memory snapshot pass so chained (`A -> B, B -> C`) or swapped (`A <-> B`) remaps can never
+/// double-rewrite rows:
+/// - Remaps `"node:<old_id>"` to `"node:<new_id>"` in one step, clearing to `NULL` whenever the
+///   target row itself has `id = new_id` (preventing `node -> self` self-loops).
+/// - Clears `"node:<old_id>"` to `NULL` for every unmapped removed node ID.
+pub(super) fn reconcile_chain_dialer_on_node_changes_in_tx(
+    tx: &Connection,
+    id_remap: &HashMap<String, String>,
+    removed_ids: &HashSet<String>,
+) -> CatResult<usize> {
+    if id_remap.is_empty() && removed_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let normalized_remap: HashMap<&str, &str> = id_remap
+        .iter()
+        .filter_map(|(old_id, new_id)| {
+            let old_trimmed = old_id.trim();
+            let new_trimmed = new_id.trim();
+            if old_trimmed.is_empty() || new_trimmed.is_empty() {
+                None
+            } else {
+                Some((old_trimmed, new_trimmed))
+            }
+        })
+        .collect();
+    let normalized_removed: HashSet<&str> = removed_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
+    if normalized_remap.is_empty() && normalized_removed.is_empty() {
+        return Ok(0);
+    }
+
+    let mut bindings: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, chain_dialer_target FROM nodes WHERE chain_dialer_target LIKE 'node:%'",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            bindings.push(row?);
+        }
+    }
+    if bindings.is_empty() {
+        return Ok(0);
+    }
+
+    let mut updates: Vec<(String, Option<String>)> = Vec::new();
+    for (row_id, raw_target) in bindings {
+        let Some(raw_old_target) = raw_target.strip_prefix("node:") else {
+            continue;
+        };
+        let old_target_id = raw_old_target.trim();
+        if old_target_id.is_empty() {
+            continue;
+        }
+
+        let next_target: Option<Option<String>> =
+            if let Some(&new_target_id) = normalized_remap.get(old_target_id) {
+                if new_target_id == row_id.trim() {
+                    Some(None)
+                } else {
+                    let next_ref = format!("node:{new_target_id}");
+                    if next_ref == raw_target {
+                        None
+                    } else {
+                        Some(Some(next_ref))
+                    }
+                }
+            } else if normalized_removed.contains(old_target_id) {
+                Some(None)
+            } else {
+                None
+            };
+
+        if let Some(new_val) = next_target {
+            updates.push((row_id, new_val));
+        }
+    }
+
+    if updates.is_empty() {
+        return Ok(0);
+    }
+
+    let mut changed = 0usize;
+    {
+        let mut update_stmt = tx.prepare(
+            "
+            UPDATE nodes
+            SET chain_dialer_target = ?1,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE id = ?2
+            ",
+        )?;
+        for (row_id, new_val) in updates {
+            changed += update_stmt.execute(params![new_val, row_id])?;
+        }
+    }
+
+    Ok(changed)
+}
+
+/// Clear any dangling, malformed, or self-looping `nodes.chain_dialer_target` entries in place
+/// inside an active transaction (references to non-existent nodes, non-existent multi-groups,
+/// `node -> self`, or `node -> group -> node` direct membership loops).
+pub(super) fn clear_dangling_chain_dialers_in_tx(tx: &Connection) -> CatResult<usize> {
+    let mut bindings: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, chain_dialer_target FROM nodes WHERE chain_dialer_target IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            bindings.push(row?);
+        }
+    }
+    if bindings.is_empty() {
+        return Ok(0);
+    }
+
+    let mut live_node_ids: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = tx.prepare("SELECT id FROM nodes")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            live_node_ids.insert(row?);
+        }
+    }
+
+    let mut live_group_members: HashMap<String, HashSet<String>> = HashMap::new();
+    {
+        let mut stmt = tx.prepare("SELECT id, member_node_ids_json FROM multi_groups")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (gid, members_json) = row?;
+            let members: HashSet<String> = serde_json::from_str::<Vec<String>>(&members_json)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect();
+            live_group_members.insert(gid, members);
+        }
+    }
+
+    let mut to_clear: Vec<String> = Vec::new();
+    for (node_id, raw_target) in bindings {
+        let should_clear = match ChainDialerTarget::from_db_str(&raw_target) {
+            None => true,
+            Some(ChainDialerTarget::Node { node_id: target_id }) => {
+                target_id == node_id || !live_node_ids.contains(&target_id)
+            }
+            Some(ChainDialerTarget::Group { group_id }) => match live_group_members.get(&group_id) {
+                None => true,
+                Some(members) => members.contains(&node_id),
+            },
+        };
+        if should_clear {
+            to_clear.push(node_id);
+        }
+    }
+
+    if to_clear.is_empty() {
+        return Ok(0);
+    }
+
+    let mut changed = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "
+            UPDATE nodes
+            SET chain_dialer_target = NULL,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE id = ?1
+            ",
+        )?;
+        for node_id in to_clear {
+            changed += stmt.execute(params![node_id])?;
+        }
+    }
+    Ok(changed)
 }
 
 pub(super) fn make_placeholders(count: usize) -> String {

@@ -3,11 +3,16 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use catcloud_core::models::{
-    AccountGuardConfig, FallbackPolicy, ProbeDefinition, ProbeSnapshot, ProxyMode, ProxyNode,
-    RouteTargetMode,
+    AccountGuardConfig, FallbackPolicy, MultiGroup, MultiGroupMode, MultiGroupState,
+    ProbeDefinition, ProbeSnapshot, ProxyMode, ProxyNode, RouteTargetMode,
 };
-use catcloud_core::probe::account_guard::{AccountGuardService, AccountGuardVerdict};
-use catcloud_core::strategy::health_pool::WatchdogDecisionEvent;
+use catcloud_core::preaccel::DEFAULT_DOMESTIC_204_FALLBACK;
+use catcloud_core::probe::account_guard::{
+    AccountGuardNodeCheckReport, AccountGuardService, AccountGuardVerdict,
+};
+use catcloud_core::strategy::health_pool::{
+    NodeHealthPool, RuntimeDualHealth, WatchdogDecisionEvent,
+};
 use chrono::{DateTime, Utc};
 use tauri::{AppHandle, Emitter};
 
@@ -28,12 +33,152 @@ use super::probe_exec::{
     probe_nodes_batch_locked,
 };
 use super::{
-    ACCOUNT_GUARD_ANTI_PINGPONG_MIN_SECS, ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS,
-    ACCOUNT_GUARD_FAILOVER_TOTAL_BUDGET_SECS, ACCOUNT_GUARD_FULL_POOL_SWEEP_MAX,
-    ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS, ACCOUNT_GUARD_MAX_FAILOVER_CANDIDATES,
-    ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL, ACCOUNT_GUARD_PER_REQ_TIMEOUT_SECS,
-    PreSwitchVerifyOutcome,
+    ACCOUNT_GUARD_ANTI_PINGPONG_MIN_SECS, ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD,
+    ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS, ACCOUNT_GUARD_FAILOVER_TOTAL_BUDGET_SECS,
+    ACCOUNT_GUARD_FULL_POOL_SWEEP_MAX, ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS,
+    ACCOUNT_GUARD_MAX_FAILOVER_CANDIDATES, ACCOUNT_GUARD_MAX_FAILOVER_SCAN_TOTAL,
+    ACCOUNT_GUARD_PER_REQ_TIMEOUT_SECS, PreSwitchVerifyOutcome,
 };
+
+const ACCOUNT_GUARD_NON_OUTAGE_POOL_FRESH_SECS: u64 = 120;
+const ACCOUNT_GUARD_DOMESTIC_204_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Verify fast local evidence that the host is NOT experiencing a full internet outage before
+/// escalating an active node's consecutive L1 `Inconclusive` timeouts to `watchdog`:
+/// 1. At least one other node in the same probe batch succeeded on L0 (`builtin_latency` ok) or
+///    returned a conclusive L1 verdict (`Clean` / `RiskDetected`); OR
+/// 2. At least one other enabled member of the same multi-group recorded `FullHealthy` inside
+///    `NodeHealthPool` within the last 120 seconds.
+pub(super) fn has_non_outage_evidence_from_batch_or_pool(
+    group: &MultiGroup,
+    active_node_id: &str,
+    all_nodes: &[ProxyNode],
+    reports: &HashMap<String, AccountGuardNodeCheckReport>,
+    health_pool: &NodeHealthPool,
+    now_inst: Instant,
+) -> bool {
+    let other_batch_passed = reports.iter().any(|(nid, rep)| {
+        if nid == active_node_id {
+            return false;
+        }
+        let l1_passed = matches!(
+            rep.verdict,
+            AccountGuardVerdict::Clean { .. } | AccountGuardVerdict::RiskDetected { .. }
+        );
+        let l0_passed = rep
+            .records
+            .iter()
+            .any(|r| r.probe_id == "builtin_latency" && r.ok);
+        l1_passed || l0_passed
+    });
+    if other_batch_passed {
+        return true;
+    }
+
+    let fresh_window = Duration::from_secs(ACCOUNT_GUARD_NON_OUTAGE_POOL_FRESH_SECS);
+    all_nodes.iter().any(|n| {
+        if !n.enabled
+            || n.id == active_node_id
+            || !commands::is_valid_group_member(group, &n.id, all_nodes)
+        {
+            return false;
+        }
+        health_pool.get(&n.id).is_some_and(|entry| {
+            entry.last_health == Some(RuntimeDualHealth::FullHealthy)
+                && entry
+                    .last_probed_at
+                    .is_some_and(|ts| now_inst.saturating_duration_since(ts) <= fresh_window)
+        })
+    })
+}
+
+/// Direct (`no_proxy`) domestic 204 connectivity probe (`DEFAULT_DOMESTIC_204_FALLBACK`), covered
+/// by main-core `DIRECT` rules so TUN never hijacks it into a blackholed overseas proxy.
+pub(super) async fn probe_domestic_direct_connectivity(url: &str, timeout: Duration) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .build()
+    else {
+        return false;
+    };
+    match tokio::time::timeout(timeout, client.get(url).send()).await {
+        Ok(Ok(resp)) => matches!(resp.status().as_u16(), 200 | 204),
+        _ => false,
+    }
+}
+
+/// When an active node in a `StickyBest` / `ConditionalPool` group hits `>= 3` consecutive
+/// `Inconclusive` L1 timeouts outside its 15-minute alert throttle window, run the 3-way
+/// anti-full-outage check and wake `watchdog` via `push_l1_stall_alert` (deliberately WITHOUT
+/// writing `l1_stall_cooldown` prematurely in `account_guard`).
+async fn maybe_emit_l1_stall_alert_for_group(
+    st: &AppState,
+    target: &GuardTargetSpec,
+    target_label: &str,
+    all_nodes: &[ProxyNode],
+    reports: &HashMap<String, AccountGuardNodeCheckReport>,
+    backoffs: &mut GuardBackoffTracker,
+) {
+    let Some(ref group) = target.group else {
+        return;
+    };
+    if group.state == MultiGroupState::CircuitOpen
+        || !matches!(
+            group.mode,
+            MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
+        )
+    {
+        return;
+    }
+    let active_id = target.active_node.id.as_str();
+    let alert_now = Instant::now();
+    let inc_count = backoffs.inconclusive_count(active_id);
+    if inc_count < ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD
+        || !backoffs.can_emit_l1_stall_alert(active_id, alert_now)
+    {
+        return;
+    }
+
+    let health_pool = st.snapshot_node_health_pool();
+    let host_online = has_non_outage_evidence_from_batch_or_pool(
+        group,
+        active_id,
+        all_nodes,
+        reports,
+        &health_pool,
+        alert_now,
+    ) || probe_domestic_direct_connectivity(
+        DEFAULT_DOMESTIC_204_FALLBACK,
+        ACCOUNT_GUARD_DOMESTIC_204_TIMEOUT,
+    )
+    .await;
+
+    if !host_online {
+        st.log_app_event(
+            "info",
+            "保号守卫",
+            &format!(
+                "{target_label}现役节点「{}」已连续 {inc_count} 轮保号验净超时，但反全网断网校验未通过（疑似本机外网中断），暂不触发 L1 黑洞切离",
+                target.active_node.name
+            ),
+        );
+        return;
+    }
+
+    backoffs.mark_l1_stall_alert_emitted(active_id, Instant::now());
+    st.push_l1_stall_alert(&group.id, active_id);
+    st.log_app_event(
+        "warning",
+        "保号守卫",
+        &format!(
+            "{target_label}现役节点「{}」已连续 {inc_count} 轮保号慢握手超时且本机外网正常，已通知自动切优巡检验净热备安全切离",
+            target.active_node.name
+        ),
+    );
+}
 
 pub(super) fn collect_active_guard_targets(
     st: &AppState,
@@ -253,6 +398,41 @@ pub(super) async fn reconcile_live_group_active_nodes(
         commands::refresh_tray(app, st);
     }
     reconciled_any
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InRoundBackupReportAction {
+    AcceptClean,
+    NeedReprobeForMissingServices,
+    SkipRisk,
+    SkipInconclusive,
+}
+
+/// Classify a previously computed in-round `AccountGuardNodeCheckReport` when evaluating a backup
+/// candidate (both normal unflagged backups and stale-dirty rescue candidates) for a group
+/// requiring `required_services`. A `Clean` verdict may ONLY be reused when every service in
+/// `required_services` was actually verified in `checked_services`; otherwise the caller MUST fall
+/// through to probe the candidate for the full required service set.
+pub(super) fn classify_in_round_backup_report(
+    verdict: &AccountGuardVerdict,
+    required_services: &[AccountGuardService],
+) -> InRoundBackupReportAction {
+    match verdict {
+        AccountGuardVerdict::Clean {
+            checked_services, ..
+        } => {
+            let covered_all_required = required_services
+                .iter()
+                .all(|svc| checked_services.iter().any(|cs| cs == svc.as_str()));
+            if covered_all_required {
+                InRoundBackupReportAction::AcceptClean
+            } else {
+                InRoundBackupReportAction::NeedReprobeForMissingServices
+            }
+        }
+        AccountGuardVerdict::RiskDetected { .. } => InRoundBackupReportAction::SkipRisk,
+        AccountGuardVerdict::Inconclusive { .. } => InRoundBackupReportAction::SkipInconclusive,
+    }
 }
 
 /// Execute one complete runtime account-guard inspection cycle (shared by periodic rounds,
@@ -584,6 +764,15 @@ pub(super) async fn run_guard_cycle(
                 last_switched_to: None,
                 closed_connections: 0,
             });
+            maybe_emit_l1_stall_alert_for_group(
+                st,
+                target,
+                &target_label,
+                &all_nodes,
+                &reports,
+                backoffs,
+            )
+            .await;
             continue;
         };
 
@@ -664,7 +853,7 @@ pub(super) async fn run_guard_cycle(
                     AccountGuardEventDto {
                         timestamp: Utc::now().to_rfc3339(),
                         kind: "inconclusive".to_string(),
-                        target_label,
+                        target_label: target_label.clone(),
                         from_node_name: Some(target.active_node.name.clone()),
                         to_node_name: None,
                         reasons: reasons.clone(),
@@ -672,6 +861,15 @@ pub(super) async fn run_guard_cycle(
                         summary,
                     },
                 );
+                maybe_emit_l1_stall_alert_for_group(
+                    st,
+                    target,
+                    &target_label,
+                    &all_nodes,
+                    &reports,
+                    backoffs,
+                )
+                .await;
             }
             AccountGuardVerdict::RiskDetected {
                 reasons,
@@ -927,30 +1125,24 @@ pub(super) async fn run_guard_cycle(
                         continue;
                     }
                     if let Some(pre_rep) = reports.get(cid) {
-                        let covered_all_required = match &pre_rep.verdict {
-                            AccountGuardVerdict::Clean {
-                                checked_services, ..
-                            } => target
-                                .required_services
-                                .iter()
-                                .all(|svc| checked_services.iter().any(|cs| cs == svc.as_str())),
-                            _ => true,
-                        };
-                        match pre_rep.verdict {
-                            AccountGuardVerdict::Clean { .. } if covered_all_required => {
+                        match classify_in_round_backup_report(
+                            &pre_rep.verdict,
+                            &target.required_services,
+                        ) {
+                            InRoundBackupReportAction::AcceptClean => {
                                 verified_clean_candidate =
                                     Some((cnode.clone(), Some(pre_rep.verdict.clone())));
                                 break;
                             }
-                            AccountGuardVerdict::Clean { .. } => {
+                            InRoundBackupReportAction::NeedReprobeForMissingServices => {
                                 // Shared node was only probed for a subset of services in another
                                 // group -> fall through to probe all required services for this group.
                             }
-                            AccountGuardVerdict::Inconclusive { .. } => {
+                            InRoundBackupReportAction::SkipInconclusive => {
                                 backup_inconclusive_or_aborted = true;
                                 continue;
                             }
-                            AccountGuardVerdict::RiskDetected { .. } => {
+                            InRoundBackupReportAction::SkipRisk => {
                                 continue;
                             }
                         }
@@ -998,18 +1190,28 @@ pub(super) async fn run_guard_cycle(
                         true,
                     ) {
                         if let Some(pre_rep) = reports.get(&rescue_node.id) {
-                            match pre_rep.verdict {
-                                AccountGuardVerdict::Clean { .. } => {
+                            match classify_in_round_backup_report(
+                                &pre_rep.verdict,
+                                &target.required_services,
+                            ) {
+                                InRoundBackupReportAction::AcceptClean => {
                                     verified_clean_candidate =
                                         Some((rescue_node.clone(), Some(pre_rep.verdict.clone())));
                                     break;
                                 }
-                                AccountGuardVerdict::RiskDetected { .. } => {}
-                                AccountGuardVerdict::Inconclusive { .. } => {
+                                InRoundBackupReportAction::NeedReprobeForMissingServices => {
+                                    // Shared node was only probed for a subset of services in another
+                                    // group -> fall through to `candidates_to_probe` to verify all
+                                    // required services for this group.
+                                }
+                                InRoundBackupReportAction::SkipRisk => {
+                                    continue;
+                                }
+                                InRoundBackupReportAction::SkipInconclusive => {
                                     backup_inconclusive_or_aborted = true;
+                                    continue;
                                 }
                             }
-                            continue;
                         }
                         let rescue_passes =
                             google_home_passes_for_snapshot(latest_snaps.get(&rescue_node.id));

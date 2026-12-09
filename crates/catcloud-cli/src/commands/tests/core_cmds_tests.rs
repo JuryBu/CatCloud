@@ -1376,6 +1376,7 @@ async fn stage23_cli_sub_remove_syncs_active_single_node_and_signals_live_reload
                 preaccel_eligible: false,
                 preaccel_override: None,
                 affinity_relay_ids: Vec::new(),
+                chain_dialer: None,
                 tags: Vec::new(),
                 enabled: true,
             })

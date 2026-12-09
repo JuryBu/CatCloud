@@ -512,7 +512,7 @@ pub fn evaluate_group_candidates_with_runtime(
         let failed_gates = evaluate_hard_gates(&hard_gates, &ctx, snap)?;
         let passed_hard_gates = failed_gates.is_empty();
         let raw_score = score_formula.eval_f64(&ctx)?;
-        let score = apply_runtime_penalty(raw_score, runtime_health, snap);
+        let score = apply_runtime_penalty(raw_score, runtime_health, snap, now);
 
         let mut triggered_indices = Vec::new();
         for trig in &compiled_triggers {
@@ -646,13 +646,21 @@ fn apply_runtime_penalty(
     raw_score: f64,
     runtime_health: Option<&RuntimeNodeHealth>,
     snap: Option<&ProbeSnapshot>,
+    now: Instant,
 ) -> f64 {
     if !raw_score.is_finite() {
         return raw_score;
     }
     let rt_penalty = match runtime_health {
-        Some(rt) if rt.penalty_score.is_finite() && rt.penalty_score > 0.0 => rt.penalty_score,
-        _ => 0.0,
+        Some(rt) => {
+            let eff = rt.effective_penalty_score(now);
+            if eff.is_finite() && eff > 0.0 {
+                eff
+            } else {
+                0.0
+            }
+        }
+        None => 0.0,
     };
     let hist_penalty = instability_score_penalty(snap);
     raw_score - rt_penalty - hist_penalty
@@ -751,7 +759,7 @@ fn assess_active_node(
     let failed_hard_gates = evaluate_hard_gates(hard_gates, &ctx, snap)?;
     let passed_hard_gates = failed_hard_gates.is_empty();
     let raw_score = score_formula.eval_f64(&ctx)?;
-    let score = apply_runtime_penalty(raw_score, runtime_health, snap);
+    let score = apply_runtime_penalty(raw_score, runtime_health, snap, now);
     let is_disconnected = !ctx.ok;
 
     let mut triggered_rules = Vec::with_capacity(compiled_triggers.len());
@@ -811,6 +819,8 @@ fn runtime_ranking_tier(rt: Option<&RuntimeNodeHealth>, now: Instant) -> u8 {
         return 0;
     };
     if h.is_in_cooldown(now) {
+        3
+    } else if h.is_in_l1_stall_cooldown(now) {
         2
     } else if h.backoff_stage > 0 || h.last_health == Some(RuntimeDualHealth::Failed) {
         1
@@ -835,11 +845,22 @@ fn compare_candidates_with_runtime_desc(
         return a_tier.cmp(&b_tier);
     }
 
-    // When both candidates are in active cooldown (all-failed fallback), prefer whichever
-    // expires sooner before falling back to score ordering.
-    if a_tier == 2 {
+    // When both candidates are in an active cooldown tier (hard/storm cooldown = 3, L1 stall
+    // cooldown = 2), prefer whichever expires sooner before falling back to score ordering.
+    if a_tier == 3 {
         let a_rem = a_rt.map(|h| h.cooldown_remaining_sec(now)).unwrap_or(0);
         let b_rem = b_rt.map(|h| h.cooldown_remaining_sec(now)).unwrap_or(0);
+        let rem_ord = a_rem.cmp(&b_rem);
+        if rem_ord != Ordering::Equal {
+            return rem_ord;
+        }
+    } else if a_tier == 2 {
+        let a_rem = a_rt
+            .map(|h| h.l1_stall_cooldown_remaining_sec(now))
+            .unwrap_or(0);
+        let b_rem = b_rt
+            .map(|h| h.l1_stall_cooldown_remaining_sec(now))
+            .unwrap_or(0);
         let rem_ord = a_rem.cmp(&b_rem);
         if rem_ord != Ordering::Equal {
             return rem_ord;
@@ -1793,6 +1814,114 @@ mod tests {
                 .up_mbps,
             0.0,
             "failed primary upload probe must yield 0.0 instead of falling back to unrelated probe"
+        );
+    }
+
+    #[test]
+    fn l1_stall_cooldown_demotes_high_score_blackhole_below_normal_backup_and_drops_penalty_on_expiry()
+    {
+        use crate::strategy::health_pool::{L1_STALL_COOLDOWN_SECS, L1_STALL_PENALTY_BASE};
+        use std::time::Duration;
+
+        // `n-blackhole` has 20 Mbps upload (raw ~722); even minus 180 it scores ~542, which
+        // would still beat `n-normal` (12 Mbps, raw ~436) unless `runtime_ranking_tier` demotes
+        // active `l1_stall_cooldown` below healthy tier-0 backups.
+        let nodes = vec![
+            test_node("n-blackhole", "TW-Blackhole-20M", "TW"),
+            test_node("n-normal", "TW-Normal-12M", "TW"),
+        ];
+        let mut snaps = HashMap::new();
+        snaps.insert(
+            "n-blackhole".to_string(),
+            ProbeSnapshot {
+                node_id: "n-blackhole".to_string(),
+                tested_at: "2026-12-09T00:00:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(40.0),
+                up_mbps: Some(20.0),
+                down_mbps: Some(100.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "n-normal".to_string(),
+            ProbeSnapshot {
+                node_id: "n-normal".to_string(),
+                tested_at: "2026-12-09T00:00:00Z".to_string(),
+                ok: true,
+                latency_ms: Some(50.0),
+                up_mbps: Some(12.0),
+                down_mbps: Some(80.0),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+
+        let group = MultiGroup {
+            id: "grp-l1-tier".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["n-blackhole".to_string(), "n-normal".to_string()],
+            active_node_id: Some("n-blackhole".to_string()),
+            formula_expr: "up_mbps * 35 + down_mbps * 0.25 - ping_ms * 0.08".to_string(),
+            ..Default::default()
+        };
+
+        let mut pool = NodeHealthPool::new();
+        let t0 = Instant::now();
+        pool.record_l1_stall_cooldown("n-blackhole", t0);
+
+        // Baseline without runtime health for exact score comparison.
+        let rep_no_rt = evaluate_group_candidates(&group, &nodes, &snaps).unwrap();
+        let raw_blackhole_score = rep_no_rt
+            .healthy_candidates
+            .iter()
+            .find(|c| c.node_id == "n-blackhole")
+            .unwrap()
+            .score;
+
+        // 1. Inside 15-minute L1 stall cooldown: `n-blackhole` gets -180 penalty AND is demoted
+        //    to cooldown tier below `n-normal` despite higher raw score (~542 > ~436).
+        let t_active = t0 + Duration::from_secs(120);
+        let rep_active =
+            evaluate_group_candidates_with_runtime(&group, &nodes, &snaps, Some(&pool), t_active)
+                .unwrap();
+        assert_eq!(
+            rep_active.healthy_candidates[0].node_id, "n-normal",
+            "active l1_stall_cooldown must rank below normal tier-0 backup even with higher raw score"
+        );
+        assert_eq!(rep_active.healthy_candidates[1].node_id, "n-blackhole");
+        assert!(
+            (rep_active.healthy_candidates[1].score - (raw_blackhole_score - L1_STALL_PENALTY_BASE))
+                .abs()
+                < 1e-6,
+            "active l1_stall_cooldown must deduct L1_STALL_PENALTY_BASE"
+        );
+
+        // 2. Once 900s expires (even before any recovery probe runs), `apply_runtime_penalty`
+        //    MUST read `effective_penalty_score(now)` (0.0) instead of raw `penalty_score` (180.0),
+        //    and `n-blackhole` returns to tier 0 at full score (both candidate & active_assessment).
+        let t_expired = t0 + Duration::from_secs(L1_STALL_COOLDOWN_SECS + 5);
+        assert!(
+            pool.get("n-blackhole").unwrap().penalty_score >= L1_STALL_PENALTY_BASE,
+            "raw penalty_score is still 180 before recovery probes run"
+        );
+        let rep_expired =
+            evaluate_group_candidates_with_runtime(&group, &nodes, &snaps, Some(&pool), t_expired)
+                .unwrap();
+        assert_eq!(rep_expired.healthy_candidates[0].node_id, "n-blackhole");
+        assert!(
+            (rep_expired.healthy_candidates[0].score - raw_blackhole_score).abs() < 1e-6,
+            "expired pure l1_stall_cooldown must not keep deducting 180.0 in candidate score"
+        );
+        let active_score = rep_expired
+            .active_assessment
+            .as_ref()
+            .and_then(|a| a.score)
+            .expect("active assessment score");
+        assert!(
+            (active_score - raw_blackhole_score).abs() < 1e-6,
+            "expired pure l1_stall_cooldown must not keep deducting 180.0 in active_assessment"
         );
     }
 }

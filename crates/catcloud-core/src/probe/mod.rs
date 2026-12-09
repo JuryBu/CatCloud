@@ -34,14 +34,17 @@ pub use external::{
 pub use isolated_runner::{
     CMP_ACCEL_PROXY_NAME, CMP_DIRECT_PROXY_NAME, CMP_RELAY_PROXY_NAME, DEFAULT_PROBE_NAMESERVERS,
     DEFAULT_READY_TIMEOUT, ISOLATED_BIND_HOST, ISOLATED_CORE_GOGC, ISOLATED_CORE_GOMEMLIMIT,
-    IsolatedProbeCore, IsolatedProxyScheme, NodeProbeBinding, PROBE_RELAY_PROXY_NAME,
+    IsolatedChainContext, IsolatedProbeCore, IsolatedProxyScheme, NodeProbeBinding,
+    PROBE_RELAY_LB_GROUP_NAME, PROBE_RELAY_POOL_GROUP_NAME, PROBE_RELAY_PROXY_NAME,
     RelayDualSpeedPorts, allocate_ephemeral_ports, build_direct_no_proxy_client,
     build_direct_throughput_client, build_isolated_http_client,
     build_isolated_http_client_with_options, build_isolated_probe_yaml,
-    build_isolated_probe_yaml_with_preaccel, build_isolated_throughput_client,
-    generate_controller_secret,
-    generate_preaccel_comparison_yaml, generate_preaccel_relay_dual_speed_yaml,
-    generate_preaccel_relay_speed_yaml, isolated_proxy_url, resolve_unique_proxy_names,
+    build_isolated_probe_yaml_with_preaccel, build_isolated_probe_yaml_with_preaccel_and_chain,
+    build_isolated_probe_yaml_with_preaccel_pool,
+    build_isolated_probe_yaml_with_preaccel_pool_and_chain, build_isolated_throughput_client,
+    generate_controller_secret, generate_preaccel_comparison_yaml,
+    generate_preaccel_relay_dual_speed_yaml, generate_preaccel_relay_speed_yaml,
+    isolated_proxy_url, resolve_unique_proxy_names,
 };
 pub use registry::{
     DEFAULT_DOWNLOAD_PAYLOAD_BYTES, DEFAULT_UPLOAD_PAYLOAD_BYTES, FunnelTier, MAX_PAYLOAD_BYTES,
@@ -57,6 +60,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use url::Url;
+
+/// Minimum Pass-1 upload speed (Mbps) that triggers a consecutive sustained Pass-2 upload check
+/// in manual/CLI funnels to unmask burst-bucket throttling (aligned with background
+/// `POOL_MAINT_SUSTAINED_PASS2_TRIGGER_MBPS`).
+pub const MANUAL_SUSTAINED_UPLOAD_PASS2_TRIGGER_MBPS: f64 = 6.0;
+
+/// Upload speed floor (Mbps) below which manual sustained upload runs one quick confirmation
+/// recheck so momentary single-shot jitter does not under-report a healthy line (without slowing
+/// down normal `2.5..6.0 Mbps` low-speed lines).
+pub const MANUAL_LOW_UPLOAD_RECHECK_THRESHOLD_MBPS: f64 = 2.5;
 
 /// Execution options for the three-tier traffic-saving probe funnel.
 #[derive(Debug, Clone)]
@@ -80,6 +93,10 @@ pub struct FunnelOptions {
     pub short_circuit_on_l0_failure: bool,
     /// Optionally stop before L2 if L1 Google cleanliness check fails (default: `false`).
     pub short_circuit_on_google_dirty: bool,
+    /// When `true`, align manual/CLI `builtin_upload` probes with background sustained-upload
+    /// verification (Pass-2 burst unmasking when `up1 >= 6.0 Mbps`, plus one quick recheck when
+    /// `0 < up1 < 2.5 Mbps` or Pass-2 degrades). Defaults to `false` for unit-test compatibility.
+    pub sustained_upload_pass2: bool,
     /// Test-only switch allowing direct `.no_proxy()` requests strictly to loopback (`127.0.0.1`).
     /// Rejected with `CatError::Security` if any target URL is non-loopback.
     pub bypass_proxy_for_loopback_test: bool,
@@ -97,6 +114,7 @@ impl Default for FunnelOptions {
             proxy_scheme: IsolatedProxyScheme::Socks5h,
             short_circuit_on_l0_failure: true,
             short_circuit_on_google_dirty: false,
+            sustained_upload_pass2: false,
             bypass_proxy_for_loopback_test: false,
         }
     }
@@ -472,8 +490,14 @@ pub async fn run_funnel_for_node(
     let l2_defs = registry.select_funnel_tier(FunnelTier::L2ThroughputAndKeepalive);
 
     for def in &l2_defs {
-        let rec =
+        let mut rec =
             execute_or_capture_error(def, node_id, proxy_port, options, job_guard, None).await?;
+        if options.sustained_upload_pass2
+            && def.kind == ProbeKind::Upload
+            && def.id.trim() == "builtin_upload"
+        {
+            rec = refine_manual_sustained_upload(def, node_id, proxy_port, options, rec).await?;
+        }
         records.push(rec);
     }
 
@@ -487,6 +511,244 @@ pub async fn run_funnel_for_node(
         records,
         snapshot,
     })
+}
+
+fn round2_mbps(val: f64) -> f64 {
+    (val * 100.0).round() / 100.0
+}
+
+async fn run_one_sustained_upload_step(
+    def: &ProbeDefinition,
+    node_id: &str,
+    proxy_port: u16,
+    options: &FunnelOptions,
+    step_bytes: usize,
+    step_timeout_ms: u64,
+) -> CatResult<ProbeResultRecord> {
+    let mut step_def = def.clone();
+    step_def.payload_bytes = Some(step_bytes as u64);
+    step_def.timeout_ms = step_timeout_ms;
+    let timeout = Duration::from_millis(step_timeout_ms);
+    let step_cfg = ThroughputProbeConfig {
+        fuse_bytes: step_bytes,
+        fuse_min_mbps: options.throughput.fuse_min_mbps,
+        max_payload_bytes: options.throughput.max_payload_bytes,
+    };
+    let client = build_throughput_client_for_mode(proxy_port, timeout, options)?;
+    let guard_timeout = timeout.saturating_add(Duration::from_secs(2));
+    match tokio::time::timeout(
+        guard_timeout,
+        run_upload_probe_with_config(&client, node_id, &step_def, &step_cfg),
+    )
+    .await
+    {
+        Ok(rec) => Ok(rec),
+        Err(_) => Ok(ProbeResultRecord {
+            node_id: node_id.to_string(),
+            probe_id: def.id.clone(),
+            tested_at: Utc::now().to_rfc3339(),
+            ok: false,
+            up_mbps: None,
+            detail: Some(format!(
+                "sustained_upload_step_timeout({:.1}s)",
+                guard_timeout.as_secs_f64()
+            )),
+            ..Default::default()
+        }),
+    }
+}
+
+async fn refine_manual_sustained_upload(
+    def: &ProbeDefinition,
+    node_id: &str,
+    proxy_port: u16,
+    options: &FunnelOptions,
+    pass1: ProbeResultRecord,
+) -> CatResult<ProbeResultRecord> {
+    let up1 = pass1
+        .up_mbps
+        .filter(|v| pass1.ok && v.is_finite() && *v > 0.0);
+    let Some(up1) = up1 else {
+        return Ok(pass1);
+    };
+
+    let max_cap = options
+        .throughput
+        .max_payload_bytes
+        .clamp(1024, MAX_THROUGHPUT_PAYLOAD_BYTES);
+    let target_bytes = def
+        .payload_bytes
+        .unwrap_or(DEFAULT_UPLOAD_PAYLOAD_BYTES)
+        .clamp(1024, max_cap as u64) as usize;
+    let step_timeout_ms = def.timeout_ms.clamp(MIN_TIMEOUT_MS, 10_000);
+
+    // High-speed Pass-1 (>= 6.0 Mbps): execute one consecutive sustained Pass-2 upload to unmask
+    // burst-bucket throttling and adopt conservative `min(up1, up2)`. If Pass-2 fails or drops
+    // below 2.5 Mbps, run one quick confirmation recheck before settling.
+    if up1 >= MANUAL_SUSTAINED_UPLOAD_PASS2_TRIGGER_MBPS {
+        let pass2 = run_one_sustained_upload_step(
+            def,
+            node_id,
+            proxy_port,
+            options,
+            target_bytes,
+            step_timeout_ms,
+        )
+        .await?;
+        let up2 = pass2
+            .up_mbps
+            .filter(|v| pass2.ok && v.is_finite() && *v > 0.0);
+
+        if let Some(up2_val) = up2 {
+            if up2_val >= MANUAL_LOW_UPLOAD_RECHECK_THRESHOLD_MBPS {
+                let effective = round2_mbps(up1.min(up2_val));
+                return Ok(ProbeResultRecord {
+                    node_id: pass1.node_id,
+                    probe_id: pass1.probe_id,
+                    tested_at: pass2.tested_at,
+                    ok: true,
+                    latency_ms: pass2.latency_ms.or(pass1.latency_ms),
+                    up_mbps: Some(effective),
+                    detail: Some(format!(
+                        "sustained_upload_ok: pass1={up1:.2}, pass2={up2_val:.2}, effective={effective:.2}"
+                    )),
+                    ..Default::default()
+                });
+            }
+        }
+
+        let recheck_bytes = target_bytes.min(options.throughput.fuse_bytes.clamp(1024, max_cap));
+        let recheck = run_one_sustained_upload_step(
+            def,
+            node_id,
+            proxy_port,
+            options,
+            recheck_bytes,
+            step_timeout_ms.min(8_000),
+        )
+        .await?;
+        let up3 = recheck
+            .up_mbps
+            .filter(|v| recheck.ok && v.is_finite() && *v > 0.0);
+
+        return match (up2, up3) {
+            (Some(up2_val), Some(up3_val)) => {
+                let effective = round2_mbps(up1.min(up2_val.max(up3_val)));
+                Ok(ProbeResultRecord {
+                    node_id: pass1.node_id,
+                    probe_id: pass1.probe_id,
+                    tested_at: recheck.tested_at,
+                    ok: true,
+                    latency_ms: recheck.latency_ms.or(pass2.latency_ms).or(pass1.latency_ms),
+                    up_mbps: Some(effective),
+                    detail: Some(format!(
+                        "sustained_upload_recheck_ok: pass1={up1:.2}, pass2={up2_val:.2}, recheck={up3_val:.2}, effective={effective:.2}"
+                    )),
+                    ..Default::default()
+                })
+            }
+            (None, Some(up3_val)) => {
+                let effective = round2_mbps(up1.min(up3_val));
+                Ok(ProbeResultRecord {
+                    node_id: pass1.node_id,
+                    probe_id: pass1.probe_id,
+                    tested_at: recheck.tested_at,
+                    ok: true,
+                    latency_ms: recheck.latency_ms.or(pass1.latency_ms),
+                    up_mbps: Some(effective),
+                    detail: Some(format!(
+                        "sustained_upload_recheck_ok: pass1={up1:.2}, pass2=failed, recheck={up3_val:.2}, effective={effective:.2}"
+                    )),
+                    ..Default::default()
+                })
+            }
+            (Some(up2_val), None) => {
+                let effective = round2_mbps(up1.min(up2_val));
+                let recheck_err = recheck
+                    .detail
+                    .as_deref()
+                    .unwrap_or("recheck_timeout_or_error");
+                Ok(ProbeResultRecord {
+                    node_id: pass1.node_id,
+                    probe_id: pass1.probe_id,
+                    tested_at: pass2.tested_at,
+                    ok: true,
+                    latency_ms: pass2.latency_ms.or(pass1.latency_ms),
+                    up_mbps: Some(effective),
+                    detail: Some(format!(
+                        "sustained_upload_degraded: pass1={up1:.2}, pass2={up2_val:.2}, recheck_failed=({recheck_err}), effective={effective:.2}"
+                    )),
+                    ..Default::default()
+                })
+            }
+            (None, None) => {
+                let p2_err = pass2.detail.as_deref().unwrap_or("pass2_timeout_or_error");
+                let r_err = recheck
+                    .detail
+                    .as_deref()
+                    .unwrap_or("recheck_timeout_or_error");
+                Ok(ProbeResultRecord {
+                    node_id: pass1.node_id,
+                    probe_id: pass1.probe_id,
+                    tested_at: recheck.tested_at,
+                    ok: false,
+                    latency_ms: recheck.latency_ms.or(pass2.latency_ms).or(pass1.latency_ms),
+                    up_mbps: None,
+                    detail: Some(format!(
+                        "sustained_pass2_failed(pass1={up1:.2}Mbps): pass2={p2_err}; recheck={r_err}"
+                    )),
+                    ..Default::default()
+                })
+            }
+        };
+    }
+
+    // Low-speed Pass-1 (`0 < up1 < 2.5 Mbps`): run one quick recheck and adopt the better real
+    // rate without adding overhead to normal `2.5..6.0 Mbps` lines.
+    if up1 < MANUAL_LOW_UPLOAD_RECHECK_THRESHOLD_MBPS {
+        let recheck_bytes = target_bytes.min(options.throughput.fuse_bytes.clamp(1024, max_cap));
+        let recheck = run_one_sustained_upload_step(
+            def,
+            node_id,
+            proxy_port,
+            options,
+            recheck_bytes,
+            step_timeout_ms.min(8_000),
+        )
+        .await?;
+        if let Some(up_recheck) = recheck
+            .up_mbps
+            .filter(|v| recheck.ok && v.is_finite() && *v > 0.0)
+        {
+            let best = round2_mbps(up1.max(up_recheck));
+            return Ok(ProbeResultRecord {
+                node_id: pass1.node_id,
+                probe_id: pass1.probe_id,
+                tested_at: recheck.tested_at,
+                ok: true,
+                latency_ms: recheck.latency_ms.or(pass1.latency_ms),
+                up_mbps: Some(best),
+                detail: Some(format!(
+                    "low_upload_recheck_ok: pass1={up1:.2}, recheck={up_recheck:.2}, effective={best:.2}"
+                )),
+                ..Default::default()
+            });
+        }
+        let mut kept = pass1;
+        let recheck_err = recheck
+            .detail
+            .as_deref()
+            .unwrap_or("recheck_timeout_or_error");
+        let prev_detail = kept.detail.take().unwrap_or_default();
+        kept.detail = Some(if prev_detail.is_empty() {
+            format!("low_upload_recheck_failed: {recheck_err}")
+        } else {
+            format!("{prev_detail}; low_upload_recheck_failed: {recheck_err}")
+        });
+        return Ok(kept);
+    }
+
+    Ok(pass1)
 }
 
 async fn execute_or_capture_error(
@@ -1359,6 +1621,7 @@ mod tests {
             short_circuit_on_l0_failure: true,
             short_circuit_on_google_dirty: false,
             google_home_passes: 2,
+            sustained_upload_pass2: false,
             bypass_proxy_for_loopback_test: true,
         };
 
@@ -1543,5 +1806,195 @@ mod tests {
         assert!(up_rec.up_mbps.unwrap_or(0.0) > 0.2);
         assert!(report.snapshot.up_mbps.unwrap_or(0.0) > 0.2);
         assert!(counters.accepted_conns.load(Ordering::SeqCst) - conns_before >= 2);
+    }
+
+    #[tokio::test]
+    async fn sustained_upload_pass2_unmasks_burst_rechecks_low_and_preserves_default_compat() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let burst_hits = Arc::new(AtomicUsize::new(0));
+        let compat_hits = Arc::new(AtomicUsize::new(0));
+        let low_hits = Arc::new(AtomicUsize::new(0));
+        let fail_hits = Arc::new(AtomicUsize::new(0));
+
+        let c_burst = Arc::clone(&burst_hits);
+        let c_compat = Arc::clone(&compat_hits);
+        let c_low = Arc::clone(&low_hits);
+        let c_fail = Arc::clone(&fail_hits);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let c_burst = Arc::clone(&c_burst);
+                let c_compat = Arc::clone(&c_compat);
+                let c_low = Arc::clone(&c_low);
+                let c_fail = Arc::clone(&c_fail);
+                tokio::spawn(async move {
+                    if let Some(req) = read_http_request(&mut stream).await {
+                        let path = req.target.split('?').next().unwrap_or(&req.target);
+                        let resp: &[u8] = match path {
+                            "/compat_fast" => {
+                                c_compat.fetch_add(1, Ordering::SeqCst);
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            }
+                            "/burst_then_throttle" => {
+                                let idx = c_burst.fetch_add(1, Ordering::SeqCst);
+                                if idx == 0 {
+                                    // Pass-1: fast burst (> 100 Mbps)
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                                } else {
+                                    // Pass-2: sustained throttle (~7.5 Mbps for 128 KiB over 140 ms,
+                                    // safely above 2.5 Mbps even under CI load so no 3rd recheck fires)
+                                    sleep(Duration::from_millis(140)).await;
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                                }
+                            }
+                            "/low_then_recover" => {
+                                let idx = c_low.fetch_add(1, Ordering::SeqCst);
+                                if idx == 0 {
+                                    // Pass-1: 16 KiB over 120 ms (~1.09 Mbps < 2.5 Mbps)
+                                    sleep(Duration::from_millis(120)).await;
+                                }
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            }
+                            "/pass2_and_recheck_fail" => {
+                                let idx = c_fail.fetch_add(1, Ordering::SeqCst);
+                                if idx == 0 {
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                                } else {
+                                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                }
+                            }
+                            _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        };
+                        let _ = stream.write_all(resp).await;
+                    }
+                });
+            }
+        });
+
+        let make_reg = |url: String, payload_bytes: u64| {
+            let mut reg = ProbeRegistry::new();
+            reg.register(ProbeDefinition {
+                id: "builtin_upload".to_string(),
+                name: "Builtin Upload".to_string(),
+                kind: ProbeKind::Upload,
+                target_url: url,
+                method: "POST".to_string(),
+                expected_status: Some(200),
+                payload_bytes: Some(payload_bytes),
+                timeout_ms: 4000,
+                builtin: true,
+                ..Default::default()
+            })
+            .unwrap();
+            reg
+        };
+
+        // 1. Default (`sustained_upload_pass2: false`) keeps single-pass behavior and exact hit count.
+        let opts_default = FunnelOptions {
+            max_tier: FunnelTier::L2ThroughputAndKeepalive,
+            throughput: ThroughputProbeConfig {
+                fuse_bytes: 128 * 1024,
+                fuse_min_mbps: 0.2,
+                max_payload_bytes: 128 * 1024,
+            },
+            bypass_proxy_for_loopback_test: true,
+            ..Default::default()
+        };
+        assert!(!opts_default.sustained_upload_pass2);
+        let reg_compat = make_reg(format!("http://127.0.0.1:{port}/compat_fast"), 128 * 1024);
+        let rep_compat = run_funnel_for_node(&reg_compat, "n-compat", 0, &opts_default, None, None)
+            .await
+            .expect("compat upload funnel");
+        assert_eq!(rep_compat.records.len(), 1);
+        assert_eq!(compat_hits.load(Ordering::SeqCst), 1);
+        assert!(rep_compat.records[0].ok);
+
+        // 2. `sustained_upload_pass2: true` unmasks Pass-1 burst -> adopts min(up1, up2) into single record.
+        let opts_sustained = FunnelOptions {
+            sustained_upload_pass2: true,
+            ..opts_default.clone()
+        };
+        let reg_burst = make_reg(
+            format!("http://127.0.0.1:{port}/burst_then_throttle"),
+            128 * 1024,
+        );
+        let rep_burst =
+            run_funnel_for_node(&reg_burst, "n-burst", 0, &opts_sustained, None, None)
+                .await
+                .expect("sustained burst upload funnel");
+        assert_eq!(
+            rep_burst.records.len(),
+            1,
+            "sustained pass-2 must merge into the single builtin_upload record"
+        );
+        assert_eq!(rep_burst.records[0].probe_id, "builtin_upload");
+        assert!(rep_burst.records[0].ok, "detail={:?}", rep_burst.records[0].detail);
+        assert_eq!(burst_hits.load(Ordering::SeqCst), 2);
+        let eff_up = rep_burst.records[0].up_mbps.expect("effective up_mbps");
+        assert!(
+            eff_up < 20.0 && eff_up >= MANUAL_LOW_UPLOAD_RECHECK_THRESHOLD_MBPS,
+            "pass-2 throttle must deflate pass-1 burst via min(up1, up2), got {eff_up} Mbps (detail={:?})",
+            rep_burst.records[0].detail
+        );
+        assert!(
+            rep_burst.records[0]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("sustained_upload_ok")
+        );
+
+        // 3. Low Pass-1 (< 2.5 Mbps) runs 1 quick recheck and keeps the better real rate in 1 record.
+        let opts_low = FunnelOptions {
+            throughput: ThroughputProbeConfig {
+                fuse_bytes: 16 * 1024,
+                fuse_min_mbps: 0.2,
+                max_payload_bytes: 16 * 1024,
+            },
+            sustained_upload_pass2: true,
+            ..opts_default.clone()
+        };
+        let reg_low = make_reg(format!("http://127.0.0.1:{port}/low_then_recover"), 16 * 1024);
+        let rep_low = run_funnel_for_node(&reg_low, "n-low", 0, &opts_low, None, None)
+            .await
+            .expect("low recheck upload funnel");
+        assert_eq!(rep_low.records.len(), 1);
+        assert_eq!(low_hits.load(Ordering::SeqCst), 2);
+        assert!(rep_low.records[0].ok);
+        assert!(
+            rep_low.records[0].up_mbps.unwrap_or(0.0) > MANUAL_LOW_UPLOAD_RECHECK_THRESHOLD_MBPS,
+            "low-upload recheck must adopt recovered rate, detail={:?}",
+            rep_low.records[0].detail
+        );
+        assert!(
+            rep_low.records[0]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("low_upload_recheck_ok")
+        );
+
+        // 4. Pass-2 failure followed by recheck failure -> single failed record with up_mbps == None.
+        let reg_fail = make_reg(
+            format!("http://127.0.0.1:{port}/pass2_and_recheck_fail"),
+            64 * 1024,
+        );
+        let rep_fail = run_funnel_for_node(&reg_fail, "n-fail", 0, &opts_sustained, None, None)
+            .await
+            .expect("pass2 fail upload funnel");
+        assert_eq!(rep_fail.records.len(), 1);
+        assert_eq!(fail_hits.load(Ordering::SeqCst), 3);
+        assert!(!rep_fail.records[0].ok);
+        assert_eq!(rep_fail.records[0].up_mbps, None);
+        assert!(
+            rep_fail.records[0]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("sustained_pass2_failed")
+        );
+
+        server.abort();
     }
 }

@@ -14,6 +14,7 @@ import {
   Upload,
 } from "lucide-react";
 import {
+  LOCAL_CHAIN_CLONES_SUB_ID,
   type ProxyNode,
   type SubscriptionRecord,
   formatErrorMessage,
@@ -98,7 +99,15 @@ export function SubscriptionCardsSection({
   onRequestDelete,
   onViewSubNodes,
 }: SubscriptionCardsSectionProps) {
-  const hasUrlSub = subscriptions.some((s) => s.kind === "url");
+  const hasUrlSub = subscriptions.some(
+    (s) => s.kind === "url" && s.id !== LOCAL_CHAIN_CLONES_SUB_ID
+  );
+  const mergeableSubCount = subscriptions.filter(
+    (s) => s.id !== LOCAL_CHAIN_CLONES_SUB_ID
+  ).length;
+  const refreshableSubCount = subscriptions.filter(
+    (s) => s.id !== LOCAL_CHAIN_CLONES_SUB_ID
+  ).length;
 
   return (
     <section aria-label="已导入订阅卡片" className="space-y-2.5">
@@ -146,10 +155,10 @@ export function SubscriptionCardsSection({
 
           <button
             type="button"
-            disabled={subscriptions.length < 2}
+            disabled={mergeableSubCount < 2}
             onClick={onOpenMergeModal}
             title={
-              subscriptions.length < 2
+              mergeableSubCount < 2
                 ? dict.nodes.mergeSubsNeedTwoTip
                 : dict.nodes.mergeSubsTooltip
             }
@@ -178,7 +187,7 @@ export function SubscriptionCardsSection({
           <button
             type="button"
             data-testid="subs-refresh-all-nodes-btn"
-            disabled={refreshingAll || subscriptions.length === 0}
+            disabled={refreshingAll || refreshableSubCount === 0}
             onClick={onRefreshAllNodes}
             title={dict.nodes.refreshAllNodesBtn}
             className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
@@ -220,8 +229,9 @@ export function SubscriptionCardsSection({
                   : "var(--accent)";
             const expire = formatExpireInfo(sub.expires_at);
             const nodeCount = subNodeCountMap.get(sub.id) ?? 0;
-            const isUrlSub = sub.kind === "url";
-            const isLocked = Boolean(sub.nodes_locked);
+            const isLocalChainClones = sub.id === LOCAL_CHAIN_CLONES_SUB_ID;
+            const isUrlSub = sub.kind === "url" && !isLocalChainClones;
+            const isLocked = Boolean(sub.nodes_locked) || isLocalChainClones;
             const isRefreshingNodes = refreshingIdSet.has(sub.id) || refreshingAll;
             const isRefreshingTraffic =
               Boolean(trafficRefreshingSubIds[sub.id]) || trafficRefreshingAll;
@@ -267,7 +277,16 @@ export function SubscriptionCardsSection({
                         <span className="shrink-0 rounded-full bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
                           {SUB_KIND_LABELS[sub.kind]}
                         </span>
-                        {isLocked && (
+                        {isLocalChainClones ? (
+                          <span
+                            data-testid="sub-local-chain-clones-badge"
+                            title={dict.nodes.localChainClonesDesc}
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-[var(--sky)]/45 bg-[var(--sky-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--sky)]"
+                          >
+                            <Lock className="h-2.5 w-2.5 shrink-0" />
+                            <span>{dict.nodes.localChainClonesBadge}</span>
+                          </span>
+                        ) : isLocked ? (
                           <span
                             data-testid="sub-nodes-locked-badge"
                             title={dict.nodes.nodesLockedHint}
@@ -276,24 +295,26 @@ export function SubscriptionCardsSection({
                             <Lock className="h-2.5 w-2.5 shrink-0" />
                             <span>{dict.nodes.nodesLockedBadge}</span>
                           </span>
-                        )}
+                        ) : null}
                       </div>
                       <div className="mt-0.5 truncate cc-mono text-[11px] text-[var(--muted)]">
-                        {maskedSource}
+                        {isLocalChainClones ? "local://chain-clones" : maskedSource}
                       </div>
                     </button>
 
                     <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        data-testid="sub-edit-btn"
-                        onClick={() => onEditSub(sub)}
-                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                        title={dict.nodes.editSubTitle}
-                        aria-label={`${dict.nodes.editSubTitle}：${sub.name}`}
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </button>
+                      {!isLocalChainClones && (
+                        <button
+                          type="button"
+                          data-testid="sub-edit-btn"
+                          onClick={() => onEditSub(sub)}
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                          title={dict.nodes.editSubTitle}
+                          aria-label={`${dict.nodes.editSubTitle}：${sub.name}`}
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() =>
@@ -348,6 +369,10 @@ export function SubscriptionCardsSection({
                           />
                         </div>
                       </>
+                    ) : isLocalChainClones ? (
+                      <div className="rounded-lg border border-[var(--sky)]/30 bg-[var(--sky-soft)]/45 px-2.5 py-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                        {dict.nodes.localChainClonesDesc}
+                      </div>
                     ) : (
                       <div className="rounded-lg bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] text-[var(--muted)]">
                         暂未提供流量统计 · 当前共{" "}
@@ -442,27 +467,29 @@ export function SubscriptionCardsSection({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      data-testid="sub-update-nodes-btn"
-                      disabled={isRefreshingNodes || isLocked}
-                      onClick={() => onRefreshSingleNodes(sub, false)}
-                      title={
-                        isLocked
-                          ? dict.nodes.nodesLockedHint
-                          : "刷新节点列表（失败自动保留原有节点）"
-                      }
-                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
-                    >
-                      {isLocked ? (
-                        <Lock className="h-3 w-3 shrink-0 text-[var(--amber)]" />
-                      ) : (
-                        <RefreshCw
-                          className={`h-3 w-3 shrink-0 ${isRefreshingNodes ? "animate-spin" : ""}`}
-                        />
-                      )}
-                      <span>{dict.nodes.updateNodesBtn}</span>
-                    </button>
+                    {!isLocalChainClones && (
+                      <button
+                        type="button"
+                        data-testid="sub-update-nodes-btn"
+                        disabled={isRefreshingNodes || isLocked}
+                        onClick={() => onRefreshSingleNodes(sub, false)}
+                        title={
+                          isLocked
+                            ? dict.nodes.nodesLockedHint
+                            : "刷新节点列表（失败自动保留原有节点）"
+                        }
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text)] transition-colors hover:border-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        {isLocked ? (
+                          <Lock className="h-3 w-3 shrink-0 text-[var(--amber)]" />
+                        ) : (
+                          <RefreshCw
+                            className={`h-3 w-3 shrink-0 ${isRefreshingNodes ? "animate-spin" : ""}`}
+                          />
+                        )}
+                        <span>{dict.nodes.updateNodesBtn}</span>
+                      </button>
+                    )}
 
                     {onViewSubNodes && (
                       <button

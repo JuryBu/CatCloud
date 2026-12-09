@@ -1221,6 +1221,190 @@ async function main() {
       );
     }
 
+    // Check 17: v0.3.1 SpeedTest 1200px zero-clip table + right-most action button fit + chain proxy modal/clone & local-clones sub guard
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200,
+      height: 780,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    const v031ChainAndTableCheck = await cdp.evalJson(`(async () => {
+      const nodesNav = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("节点与测速")
+      );
+      if (!nodesNav) return { ok: false, reason: "nodes nav button not found" };
+      nodesNav.click();
+      await new Promise((r) => setTimeout(r, 400));
+
+      const speedTab = Array.from(document.querySelectorAll("button")).find((b) => {
+        const txt = (b.textContent || "").trim();
+        return txt.includes("节点与测速") && !b.closest("nav");
+      });
+      if (speedTab) {
+        speedTab.click();
+        await new Promise((r) => setTimeout(r, 250));
+      }
+
+      const scrollWrap = document.querySelector('[data-testid="speedtest-table-scroll"]');
+      if (!scrollWrap) return { ok: false, reason: "speedtest-table-scroll not found" };
+      const wrapRect = scrollWrap.getBoundingClientRect();
+      const tableNoHorizontalScroll = scrollWrap.scrollWidth <= scrollWrap.clientWidth + 1;
+
+      const moreBtns = Array.from(document.querySelectorAll('[data-testid="speedtest-row-more-btn"]'));
+      const rightMostBtnFit =
+        moreBtns.length > 0 &&
+        moreBtns.every((b) => b.getBoundingClientRect().right <= wrapRect.right + 1);
+      const maxMoreBtnOverflowPx = moreBtns.reduce((max, b) => {
+        const diff = b.getBoundingClientRect().right - wrapRect.right;
+        return Math.max(max, Math.round(diff * 10) / 10);
+      }, -999);
+
+      // Verify chained demo node TW-Relay-06 shows chain badge + same-server + datacenter purity badge, and NO preaccel toggle
+      const twChainRow = Array.from(document.querySelectorAll("tbody tr")).find((tr) =>
+        (tr.textContent || "").includes("TW-Relay-06")
+      );
+      const hasChainBadge = Boolean(twChainRow?.querySelector('[data-testid="speedtest-row-chain-badge"]'));
+      const chainBadgeText = (twChainRow?.querySelector('[data-testid="speedtest-row-chain-badge"]')?.textContent || "").trim();
+      const hasSameServerBadge = Boolean(
+        twChainRow?.querySelector('[data-testid="speedtest-row-same-server-badge"]')?.textContent?.includes("同源×2")
+      );
+      const hasPurityBadge = Boolean(
+        twChainRow?.querySelector('[data-testid="speedtest-row-ip-purity-badge"]')?.textContent?.includes("机房IP")
+      );
+      const chainedHasNoPreaccelToggle = Boolean(
+        twChainRow && !twChainRow.querySelector('[data-testid="speedtest-row-preaccel-toggle"]')
+      );
+
+      // Open portal more menu -> open ChainProxyModal (bind) -> switch tabs -> close
+      const firstMoreBtn = moreBtns[0];
+      let bindModalOk = false;
+      if (firstMoreBtn) {
+        firstMoreBtn.click();
+        await new Promise((r) => setTimeout(r, 150));
+        const setChainItem = document.querySelector('[data-testid="row-menu-set-chain"]');
+        if (setChainItem) {
+          setChainItem.click();
+          await new Promise((r) => setTimeout(r, 200));
+          const dlg = document.querySelector('[data-testid="chain-proxy-modal"]');
+          const groupBtn = document.querySelector('[data-testid="chain-mode-group"]');
+          const clearBtn = document.querySelector('[data-testid="chain-mode-clear"]');
+          const closeBtn = document.querySelector('[data-testid="chain-proxy-close-btn"]');
+          if (dlg && groupBtn && clearBtn && closeBtn) {
+            groupBtn.click();
+            await new Promise((r) => setTimeout(r, 100));
+            clearBtn.click();
+            await new Promise((r) => setTimeout(r, 100));
+            closeBtn.click();
+            await new Promise((r) => setTimeout(r, 180));
+            bindModalOk = !document.querySelector('[data-testid="chain-proxy-modal"]');
+          }
+        }
+      }
+
+      // Open portal more menu -> clone as chain copy -> verify local clone row & protected local-clones sub card
+      let cloneFlowOk = false;
+      let subCardProtectedOk = false;
+      const moreBtnForClone = document.querySelector('[data-testid="speedtest-row-more-btn"]');
+      if (moreBtnForClone) {
+        moreBtnForClone.click();
+        await new Promise((r) => setTimeout(r, 150));
+        const cloneItem = document.querySelector('[data-testid="row-menu-clone-chain"]');
+        if (cloneItem) {
+          cloneItem.click();
+          await new Promise((r) => setTimeout(r, 200));
+          const submitBtn = document.querySelector('[data-testid="chain-proxy-submit-btn"]');
+          if (submitBtn && !submitBtn.disabled) {
+            submitBtn.click();
+            await new Promise((r) => setTimeout(r, 300));
+            const cloneClosed = !document.querySelector('[data-testid="chain-proxy-modal"]');
+            const hasClonedRow = Array.from(document.querySelectorAll("tbody tr")).some((tr) =>
+              (tr.textContent || "").includes("[链式]")
+            );
+            cloneFlowOk = cloneClosed && hasClonedRow;
+          }
+        }
+      }
+
+      // Navigate to Subscriptions tab and check sub-local-chain-clones card hides edit/traffic/update buttons
+      const subsTabBtn = Array.from(document.querySelectorAll("button")).find((b) => {
+        const txt = (b.textContent || "").trim();
+        return txt.includes("订阅") && txt.includes("导入");
+      });
+      if (subsTabBtn) {
+        subsTabBtn.click();
+        await new Promise((r) => setTimeout(r, 300));
+        const cloneSubCard = document.querySelector('[data-testid="subscription-card"][data-sub-id="sub-local-chain-clones"]');
+        if (cloneSubCard) {
+          const hasLocalBadge = Boolean(cloneSubCard.querySelector('[data-testid="sub-local-chain-clones-badge"]'));
+          const noEditBtn = !cloneSubCard.querySelector('[data-testid="sub-edit-btn"]');
+          const noTrafficBtn = !cloneSubCard.querySelector('[data-testid="sub-refresh-traffic-btn"]');
+          const noUpdateBtn = !cloneSubCard.querySelector('[data-testid="sub-update-nodes-btn"]');
+          subCardProtectedOk = hasLocalBadge && noEditBtn && noTrafficBtn && noUpdateBtn;
+        }
+        // Switch back to SpeedTest tab for 920px narrow check
+        const backSpeedTab = Array.from(document.querySelectorAll("button")).find((b) => {
+          const txt = (b.textContent || "").trim();
+          return txt.includes("节点与测速") && !b.closest("nav");
+        });
+        if (backSpeedTab) {
+          backSpeedTab.click();
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+
+      const pageOverflow1200 = document.documentElement.scrollWidth > window.innerWidth + 1;
+      return {
+        ok:
+          tableNoHorizontalScroll &&
+          rightMostBtnFit &&
+          hasChainBadge &&
+          hasSameServerBadge &&
+          hasPurityBadge &&
+          chainedHasNoPreaccelToggle &&
+          bindModalOk &&
+          cloneFlowOk &&
+          subCardProtectedOk &&
+          !pageOverflow1200,
+        scrollWidth: scrollWrap.scrollWidth,
+        clientWidth: scrollWrap.clientWidth,
+        tableNoHorizontalScroll,
+        rightMostBtnFit,
+        maxMoreBtnOverflowPx,
+        hasChainBadge,
+        chainBadgeText,
+        hasSameServerBadge,
+        hasPurityBadge,
+        chainedHasNoPreaccelToggle,
+        bindModalOk,
+        cloneFlowOk,
+        subCardProtectedOk,
+        pageOverflow1200,
+      };
+    })()`);
+
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 920,
+      height: 620,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    const v031SpeedNarrow = await cdp.evalJson(`({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    })`);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200,
+      height: 780,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    if (!v031ChainAndTableCheck.ok || v031SpeedNarrow.scrollWidth > v031SpeedNarrow.innerWidth + 1) {
+      failures.push(
+        `v0.3.1 1200px speed-test zero-clip table & native chain proxy UI check failed: ${JSON.stringify({ v031ChainAndTableCheck, v031SpeedNarrow })}`
+      );
+    }
+
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(2);
     if (failures.length > 0) {
       console.error(`DYNAMIC UI CHECK FAILED (${failures.length} issue(s)) in ${elapsedSec}s:`);
@@ -1228,7 +1412,7 @@ async function main() {
       process.exitCode = 1;
     } else {
       console.log(
-        `DYNAMIC UI CHECK PASSED (16/16 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail, smart-443 preaccel badges & override toggle, v0.2.7 sysproxy CN warning + non-443 domestic badge + WinDivert exclusion UI, v0.2.8 runtime AI account guard shield & risk failover + settings toggle, v0.2.12 decoupled subscription traffic refresh + edit/lock modal + 920px zero-overflow + settings controls, v0.2.13 IM TUN bypass toggle/refresh + GitHub download template + 920px zero-overflow, v0.2.14 home full exit name + quick-picker sort & asc/desc flip + 920px zero-overflow) in ${elapsedSec}s`
+        `DYNAMIC UI CHECK PASSED (17/17 real-browser checks: banner dismiss, 0px rate jitter [${jitterCheck.driftPx}px], dual-viewport overflow, update Markdown, preaccel dual-speed, speed-test badges, logs header anti-squish, multi-group pro filters, multi-group probe & card semantics, home active-node ping ok/fail, smart-443 preaccel badges & override toggle, v0.2.7 sysproxy CN warning + non-443 domestic badge + WinDivert exclusion UI, v0.2.8 runtime AI account guard shield & risk failover + settings toggle, v0.2.12 decoupled subscription traffic refresh + edit/lock modal + 920px zero-overflow + settings controls, v0.2.13 IM TUN bypass toggle/refresh + GitHub download template + 920px zero-overflow, v0.2.14 home full exit name + quick-picker sort & asc/desc flip + 920px zero-overflow, v0.3.1 1200px zero-clip table + right-most action fit + native chain proxy modal/clone & local-clones sub protection + 920px zero-overflow) in ${elapsedSec}s`
       );
     }
   } finally {
