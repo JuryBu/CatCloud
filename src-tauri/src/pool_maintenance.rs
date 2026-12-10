@@ -65,8 +65,18 @@ const POOL_MAINT_MAX_NODES_PER_RUN: usize = 6;
 const POOL_MAINT_BUSY_DEFER_SECS: u64 = 180;
 /// Maximum enabled domestic pre-accel relays measured per round (with rotating cursor).
 const POOL_MAINT_RELAY_MAX_PER_RUN: usize = 6;
-/// Minimum known upload speed (Mbps) preferred when choosing a reference overseas node for relay checks.
+/// Minimum known upload speed (Mbps) preferred when choosing a non-active-group reference overseas node for relay checks.
 const POOL_MAINT_RELAY_REF_MIN_UP_MBPS: f64 = 10.0;
+/// Minimum known upload speed (Mbps) accepted for a fresh active-group reference overseas node.
+const POOL_MAINT_RELAY_REF_ACTIVE_MIN_UP_MBPS: f64 = 6.0;
+/// Minimum known download speed (Mbps) required for a reference overseas node so a half-dead
+/// download-throttled node (e.g. `0.7 Mbps`) can never serve as a relay degradation judge.
+const POOL_MAINT_RELAY_REF_MIN_DOWN_MBPS: f64 = 4.0;
+/// Freshness window (6 hours) for preferring active-group relay reference snapshots.
+const POOL_MAINT_RELAY_REF_FRESH_ACTIVE_SECS: i64 = 6 * 3600;
+/// Strict maximum age (24 hours) for selecting an outside-active-group relay reference snapshot
+/// (prevents days-old stale non-group nodes from overriding active-group candidates).
+const POOL_MAINT_RELAY_REF_MAX_OUTSIDE_AGE_SECS: i64 = 24 * 3600;
 /// Trigger a consecutive 2 MiB pass-2 upload verification whenever pass-1 looks fast (`>= 6 Mbps`)
 /// to unmask burst-bucket throttling or consecutive-upload timeouts.
 const POOL_MAINT_SUSTAINED_PASS2_TRIGGER_MBPS: f64 = 6.0;
@@ -632,16 +642,47 @@ pub(crate) fn classify_background_relay_batch(
         return Vec::new();
     }
     let any_chain_ok = observations.iter().any(|o| o.chain_ok);
-    let any_direct_rtt_ok = observations
+    let healthy_rtt_count = observations
         .iter()
-        .any(|o| o.direct_rtt_ms.is_some_and(|v| v.is_finite() && v > 0.0));
-    let reference_node_suspect = !any_chain_ok && observations.len() >= 2 && any_direct_rtt_ok;
+        .filter(|o| o.direct_rtt_ms.is_some_and(|v| v.is_finite() && v > 0.0))
+        .count();
+    let any_direct_rtt_ok = healthy_rtt_count > 0;
+    let any_up_healthy = observations.iter().any(|o| {
+        o.chain_up_mbps
+            .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS)
+    });
+    let any_down_healthy = observations.iter().any(|o| {
+        o.chain_down_mbps
+            .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS)
+    });
+    let any_up_collapsed = observations.iter().any(|o| {
+        o.chain_up_mbps
+            .is_none_or(|v| !v.is_finite() || v < RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS)
+    });
+    let any_down_collapsed = observations.iter().any(|o| {
+        o.chain_down_mbps
+            .is_none_or(|v| !v.is_finite() || v < RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS)
+    });
+    let reference_half_dead_collapse = observations.len() >= 2
+        && healthy_rtt_count >= 2
+        && ((!any_up_healthy && any_up_collapsed) || (!any_down_healthy && any_down_collapsed));
+    let reference_node_suspect =
+        (!any_chain_ok && observations.len() >= 2 && any_direct_rtt_ok)
+            || reference_half_dead_collapse;
 
     observations
         .iter()
         .map(|obs| {
             let valid_rtt = obs.direct_rtt_ms.filter(|v| v.is_finite() && *v > 0.0);
-            if obs.chain_ok {
+            if reference_node_suspect {
+                match valid_rtt {
+                    Some(rtt) => RelayMaintAction::UpdateDirectRttOnly {
+                        relay_id: obs.relay_id.clone(),
+                        direct_rtt_ms: rtt,
+                    },
+                    None => RelayMaintAction::NoOp,
+                }
+            } else if obs.chain_ok {
                 let up = obs
                     .chain_up_mbps
                     .filter(|v| v.is_finite() && *v > 0.0)
@@ -655,14 +696,6 @@ pub(crate) fn classify_background_relay_batch(
                     direct_rtt_ms: valid_rtt,
                     up_mbps: up,
                     down_mbps: down,
-                }
-            } else if reference_node_suspect {
-                match valid_rtt {
-                    Some(rtt) => RelayMaintAction::UpdateDirectRttOnly {
-                        relay_id: obs.relay_id.clone(),
-                        direct_rtt_ms: rtt,
-                    },
-                    None => RelayMaintAction::NoOp,
                 }
             } else if any_chain_ok || valid_rtt.is_none() {
                 RelayMaintAction::MarkFailed {
@@ -826,7 +859,32 @@ pub(crate) fn select_healthy_relay_reference_node(
         true
     };
 
-    // First look inside the active group (then all enabled nodes) for a proven high-upload node.
+    // First look inside the active group (then fresh dual-direction fast nodes outside the active
+    // group) for a proven bidirectional healthy node, strictly excluding half-dead download nodes
+    // (`down_mbps < 4.0`) and days-old stale non-group snapshots.
+    let now_utc = Utc::now();
+    let snapshot_age_secs = |snap: &ProbeSnapshot| -> Option<i64> {
+        let raw_ts = snap
+            .per_probe_tested_at
+            .get("builtin_upload")
+            .or_else(|| snap.per_probe_tested_at.get("builtin_download"))
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let t = snap.tested_at.trim();
+                (!t.is_empty()).then_some(t)
+            })?;
+        DateTime::parse_from_rfc3339(raw_ts)
+            .ok()
+            .map(|dt| now_utc.signed_duration_since(dt.with_timezone(&Utc)).num_seconds().max(0))
+    };
+    let is_known_half_dead_down = |snap: &ProbeSnapshot| -> bool {
+        snap.per_probe_ok.get("builtin_download") == Some(&false)
+            || snap
+                .down_mbps
+                .is_some_and(|d| !d.is_finite() || d < POOL_MAINT_RELAY_REF_MIN_DOWN_MBPS)
+    };
+
     let mut best_fast: Option<(f64, &ProxyNode)> = None;
     let active_group_members: HashSet<&str> = active_group_id
         .and_then(|aid| groups.iter().find(|g| g.id == aid))
@@ -842,23 +900,52 @@ pub(crate) fn select_healthy_relay_reference_node(
         };
         if !snap.ok
             || snap.per_probe_ok.get("builtin_upload") == Some(&false)
+            || is_known_half_dead_down(snap)
             || snap.google_clean == Some(false)
             || snap.ip_risk_level.as_deref() == Some("proxy_risk")
         {
             continue;
         }
-        let Some(up) = snap
-            .up_mbps
-            .filter(|v| v.is_finite() && *v >= POOL_MAINT_RELAY_REF_MIN_UP_MBPS)
-        else {
+        let in_active_group = active_group_members.contains(n.id.as_str());
+        let age_secs = snapshot_age_secs(snap);
+        let min_up = if in_active_group {
+            POOL_MAINT_RELAY_REF_ACTIVE_MIN_UP_MBPS
+        } else {
+            POOL_MAINT_RELAY_REF_MIN_UP_MBPS
+        };
+        let Some(up) = snap.up_mbps.filter(|v| v.is_finite() && *v >= min_up) else {
             continue;
         };
-        let bonus = if active_group_members.contains(n.id.as_str()) {
-            1000.0
+        let proven_down_ok = snap
+            .down_mbps
+            .is_some_and(|d| d.is_finite() && d >= POOL_MAINT_RELAY_REF_MIN_DOWN_MBPS);
+
+        let tier_bonus = if in_active_group {
+            let freshness = match age_secs {
+                None => 3000.0,
+                Some(age) if age <= POOL_MAINT_RELAY_REF_FRESH_ACTIVE_SECS => 3000.0,
+                Some(age) if age <= POOL_MAINT_RELAY_REF_MAX_OUTSIDE_AGE_SECS => 2000.0,
+                Some(_) => 500.0,
+            };
+            freshness + if proven_down_ok { 200.0 } else { 0.0 }
         } else {
-            0.0
+            // Outside-active-group reference candidates MUST be fresh (<= 24h) AND bidirectionally
+            // verified (`down_mbps >= 4.0`) so stale or download-broken library nodes never condemn
+            // healthy domestic relays.
+            let fresh_enough = age_secs.is_none_or(|age| age <= POOL_MAINT_RELAY_REF_MAX_OUTSIDE_AGE_SECS);
+            if !fresh_enough || !proven_down_ok {
+                continue;
+            }
+            1000.0
         };
-        let score = bonus + up;
+
+        let down_bonus = snap
+            .down_mbps
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+            .min(50.0)
+            * 0.5;
+        let score = tier_bonus + up.min(100.0) + down_bonus;
         if best_fast.is_none_or(|(best_s, _)| score > best_s) {
             best_fast = Some((score, n));
         }
@@ -868,18 +955,30 @@ pub(crate) fn select_healthy_relay_reference_node(
         return Some(fast_node.clone());
     }
 
-    let non_chain_nodes: Vec<ProxyNode> = nodes
+    let non_chain_healthy_down_nodes: Vec<ProxyNode> = nodes
         .iter()
-        .filter(|n| n.chain_dialer.is_none())
+        .filter(|n| {
+            n.chain_dialer.is_none()
+                && snaps.get(&n.id).is_none_or(|s| !is_known_half_dead_down(s))
+        })
         .cloned()
         .collect();
-    if non_chain_nodes.is_empty() {
+    let fallback_pool: Vec<ProxyNode> = if !non_chain_healthy_down_nodes.is_empty() {
+        non_chain_healthy_down_nodes
+    } else {
+        nodes
+            .iter()
+            .filter(|n| n.chain_dialer.is_none())
+            .cloned()
+            .collect()
+    };
+    if fallback_pool.is_empty() {
         return None;
     }
 
     commands::select_comparison_overseas_node(
         groups,
-        &non_chain_nodes,
+        &fallback_pool,
         route_mode,
         active_single_node_id,
         active_group_id,
@@ -2325,6 +2424,92 @@ mod tests {
         let safe = classify_background_relay_batch(&ref_down);
         assert!(matches!(safe[0], RelayMaintAction::UpdateDirectRttOnly { .. }));
         assert!(matches!(safe[1], RelayMaintAction::UpdateDirectRttOnly { .. }));
+
+        // Case 3: Half-dead reference node (both relays have healthy domestic RTT, neither reaches
+        // >= 3.0 Mbps download, and one timed out to None while the other squeezed 0.7 Mbps) MUST
+        // ALSO exempt the whole batch with UpdateDirectRttOnly rather than condemning SH with 0.0!
+        let ref_half_dead = vec![
+            RelayMaintObservation {
+                relay_id: "r-hz".into(),
+                relay_name: "HZ".into(),
+                direct_rtt_ms: Some(19.0),
+                chain_ok: true,
+                chain_up_mbps: Some(1.2),
+                chain_down_mbps: Some(0.7),
+            },
+            RelayMaintObservation {
+                relay_id: "r-sh".into(),
+                relay_name: "SH".into(),
+                direct_rtt_ms: Some(19.1),
+                chain_ok: true,
+                chain_up_mbps: Some(0.52),
+                chain_down_mbps: None,
+            },
+        ];
+        let half_dead_safe = classify_background_relay_batch(&ref_half_dead);
+        assert!(matches!(
+            half_dead_safe[0],
+            RelayMaintAction::UpdateDirectRttOnly { .. }
+        ));
+        assert!(matches!(
+            half_dead_safe[1],
+            RelayMaintAction::UpdateDirectRttOnly { .. }
+        ));
+
+        // Case 4: Real single-relay failure (HZ healthy 18M/8.5M while SH collapsed 0.52M/None)
+        // MUST NOT be exempted: SH must still receive 0.0 download sentinel for immediate failover.
+        let real_single_fail = vec![
+            RelayMaintObservation {
+                relay_id: "r-hz".into(),
+                relay_name: "HZ".into(),
+                direct_rtt_ms: Some(19.0),
+                chain_ok: true,
+                chain_up_mbps: Some(18.0),
+                chain_down_mbps: Some(8.5),
+            },
+            RelayMaintObservation {
+                relay_id: "r-sh".into(),
+                relay_name: "SH".into(),
+                direct_rtt_ms: Some(19.1),
+                chain_ok: true,
+                chain_up_mbps: Some(0.52),
+                chain_down_mbps: None,
+            },
+        ];
+        let single_fail_act = classify_background_relay_batch(&real_single_fail);
+        assert_eq!(
+            single_fail_act[1],
+            RelayMaintAction::UpdateE2eMetrics {
+                relay_id: "r-sh".into(),
+                direct_rtt_ms: Some(19.1),
+                up_mbps: Some(0.52),
+                down_mbps: Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+            }
+        );
+
+        // Case 5: Evening moderate download dip on both relays (both >= 1.0M, neither collapsed)
+        // stays in UpdateE2eMetrics so cross-round 2-strike debounce can handle it normally.
+        let moderate_both = vec![
+            RelayMaintObservation {
+                relay_id: "r-hz".into(),
+                relay_name: "HZ".into(),
+                direct_rtt_ms: Some(19.0),
+                chain_ok: true,
+                chain_up_mbps: Some(18.0),
+                chain_down_mbps: Some(2.1),
+            },
+            RelayMaintObservation {
+                relay_id: "r-sh".into(),
+                relay_name: "SH".into(),
+                direct_rtt_ms: Some(19.1),
+                chain_ok: true,
+                chain_up_mbps: Some(20.0),
+                chain_down_mbps: Some(1.8),
+            },
+        ];
+        let mod_act = classify_background_relay_batch(&moderate_both);
+        assert!(matches!(mod_act[0], RelayMaintAction::UpdateE2eMetrics { .. }));
+        assert!(matches!(mod_act[1], RelayMaintAction::UpdateE2eMetrics { .. }));
     }
 
     #[test]
@@ -2597,6 +2782,111 @@ mod tests {
                 false,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn relay_reference_node_selector_rejects_stale_and_half_dead_download_nodes() {
+        let now_utc = Utc::now();
+        let stale_5d = (now_utc - chrono::Duration::days(5)).to_rfc3339();
+        let fresh_10m = (now_utc - chrono::Duration::minutes(10)).to_rfc3339();
+
+        let mut stale_outside_half_dead = mk_node("n-stale-halfdead", "TW-Home-12");
+        stale_outside_half_dead.server = "203.0.113.12".into();
+        stale_outside_half_dead.port = 443;
+
+        let mut stale_outside_fast = mk_node("n-stale-fast", "TW-Stale-Fast");
+        stale_outside_fast.server = "203.0.113.13".into();
+        stale_outside_fast.port = 443;
+
+        let mut fresh_active = mk_node("n-fresh-active", "TW-06");
+        fresh_active.server = "198.51.100.6".into();
+        fresh_active.port = 22506;
+
+        let group = MultiGroup {
+            id: "g-tw".into(),
+            name: "TW".into(),
+            member_node_ids: vec!["n-fresh-active".into()],
+            active_node_id: Some("n-fresh-active".into()),
+            ..Default::default()
+        };
+        let nodes = vec![
+            stale_outside_half_dead.clone(),
+            stale_outside_fast.clone(),
+            fresh_active.clone(),
+        ];
+
+        let mut snaps = HashMap::new();
+        snaps.insert(
+            "n-stale-halfdead".into(),
+            ProbeSnapshot {
+                node_id: "n-stale-halfdead".into(),
+                ok: true,
+                up_mbps: Some(25.0),
+                down_mbps: Some(0.7),
+                google_clean: Some(true),
+                tested_at: stale_5d.clone(),
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "n-stale-fast".into(),
+            ProbeSnapshot {
+                node_id: "n-stale-fast".into(),
+                ok: true,
+                up_mbps: Some(30.0),
+                down_mbps: Some(28.0),
+                google_clean: Some(true),
+                tested_at: stale_5d,
+                ..Default::default()
+            },
+        );
+        snaps.insert(
+            "n-fresh-active".into(),
+            ProbeSnapshot {
+                node_id: "n-fresh-active".into(),
+                ok: true,
+                up_mbps: Some(8.4),
+                down_mbps: Some(8.8),
+                google_clean: Some(true),
+                tested_at: fresh_10m,
+                ..Default::default()
+            },
+        );
+
+        let chosen = select_healthy_relay_reference_node(
+            &[group.clone()],
+            &nodes,
+            &snaps,
+            RouteTargetMode::Group,
+            None,
+            Some("g-tw"),
+            false,
+        )
+        .expect("must choose fresh bidirectional active-group node");
+        assert_eq!(chosen.id, "n-fresh-active");
+
+        // Even when no active-group candidate qualifies, half-dead (0.7M down) or >24h stale
+        // outside nodes must NOT win fast selection; fallback must skip known half-dead down node.
+        let mut snaps_no_active = snaps.clone();
+        snaps_no_active.remove("n-fresh-active");
+        let fallback_only = select_healthy_relay_reference_node(
+            &[MultiGroup {
+                id: "g-empty".into(),
+                name: "Empty".into(),
+                ..Default::default()
+            }],
+            &[stale_outside_half_dead, stale_outside_fast],
+            &snaps_no_active,
+            RouteTargetMode::Group,
+            None,
+            Some("g-empty"),
+            false,
+        )
+        .expect("fallback should pick non-half-dead node");
+        assert_eq!(
+            fallback_only.id, "n-stale-fast",
+            "fallback must filter out known down_mbps < 4.0 half-dead reference node"
         );
     }
 
