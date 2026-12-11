@@ -1777,6 +1777,7 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
             extra_prepend_rules: extra_rules.clone(),
             extra_fake_ip_filters: extra_filters.clone(),
             extra_tun_route_exclude_cidrs: reload_im_cidrs.clone(),
+            defer_relay_route_exclude_l3: !refresh_im_bypass_snapshot,
             ..DiskReloadOptions::default()
         })
         .await;

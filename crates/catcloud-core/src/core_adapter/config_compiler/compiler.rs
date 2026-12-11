@@ -351,10 +351,16 @@ pub fn compile_mihomo_config_with_tun_excludes(
 
     if preaccel_active {
         for relay in &enabled_relays {
-            let base_name = if relay.name.trim().is_empty() {
-                format!("PreAccel-{}", relay.id)
+            let sanitized_name =
+                crate::preaccel::generator::sanitize_compiled_relay_proxy_name(&relay.name);
+            let sanitized_id =
+                crate::preaccel::generator::sanitize_compiled_relay_proxy_name(&relay.id);
+            let base_name = if !sanitized_name.is_empty() {
+                sanitized_name
+            } else if !sanitized_id.is_empty() {
+                format!("PreAccel-{sanitized_id}")
             } else {
-                relay.name.trim().to_string()
+                format!("PreAccel-{}", relay.id)
             };
             let unique_name = make_unique_name(&base_name, &mut used_proxy_names);
             let relay_yaml = build_relay_proxy_mapping(relay, &unique_name)?;
@@ -1720,7 +1726,7 @@ fn reconcile_post_override_dialer_and_tun_mtu(
     (total_dialers, effective_mtu)
 }
 
-fn override_yaml_specifies_tun_route_exclude(raw_yaml: &str) -> bool {
+pub(crate) fn override_yaml_specifies_tun_route_exclude(raw_yaml: &str) -> bool {
     let trimmed = raw_yaml.strip_prefix('\u{feff}').unwrap_or(raw_yaml).trim();
     if trimmed.is_empty() {
         return false;
@@ -1734,6 +1740,35 @@ fn override_yaml_specifies_tun_route_exclude(raw_yaml: &str) -> bool {
         .and_then(|root| root.get("tun"))
         .and_then(Value::as_mapping)
         .is_some_and(|tun| tun.contains_key("route-exclude-address"))
+}
+
+/// Returns `true` when the user's configured override merge file or inline YAML explicitly sets
+/// `tun.route-exclude-address` (so L2 relay-only route-exclude preservation must NOT bypass L3).
+pub fn config_has_explicit_tun_route_exclude_override(cfg: &crate::models::AppConfig) -> bool {
+    if let Some(inline_yaml) = cfg.rules_override.inline_override_yaml.as_deref() {
+        if override_yaml_specifies_tun_route_exclude(inline_yaml) {
+            return true;
+        }
+    }
+    if matches!(
+        cfg.rules_override.override_mode,
+        OverrideMode::MergePatch | OverrideMode::Both
+    ) {
+        if let Some(path) = cfg
+            .rules_override
+            .override_merge_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                if override_yaml_specifies_tun_route_exclude(&raw) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn override_yaml_specifies_tun_inet4_address(raw_yaml: &str) -> bool {

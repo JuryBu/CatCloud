@@ -79,7 +79,8 @@ pub use hot_reload::{
     ConfigWatcherHandle, DEFAULT_DEBOUNCE_WINDOW, DebounceDecision, DiskReloadOptions,
     DiskReloadSnapshot, HotReloadCoordinator, HotReloadDebouncer, classify_config_diff,
     compiled_tun_inet4_address, compiled_tun_route_exclude, enforce_tun_disabled_on_compiled,
-    has_core_config_changes, read_live_tun_inet4_address_from_path, read_live_tun_mtu_from_path,
+    has_core_config_changes, is_relay_only_tun_route_exclude_diff,
+    read_live_tun_inet4_address_from_path, read_live_tun_mtu_from_path,
     read_live_tun_route_exclude_from_path, read_runtime_yaml_tun_mtu, tun_config_requires_l3_diff,
 };
 pub use mihomo::{

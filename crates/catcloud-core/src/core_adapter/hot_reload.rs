@@ -1,8 +1,9 @@
 use crate::config::{load_or_default, validate_config};
 use crate::core_adapter::binary_resolver::resolve_mihomo_binary;
 use crate::core_adapter::config_compiler::{
-    CompileInput, CompiledCoreConfig, compile_mihomo_config_with_tun_excludes,
-    is_effective_domestic_im_tun_bypass_enabled,
+    CompileInput, CompiledCoreConfig, build_tun_route_exclude_addresses_with_all_extras,
+    compile_mihomo_config_with_tun_excludes, config_has_explicit_tun_route_exclude_override,
+    is_effective_domestic_im_tun_bypass_enabled, is_public_relay_host_cidr,
 };
 use crate::core_adapter::helper_service::{StopCoreRpcParams, rpc_stop_core};
 use crate::core_adapter::mihomo::{
@@ -273,6 +274,14 @@ pub struct DiskReloadOptions {
     pub extra_tun_route_exclude_cidrs: Vec<String>,
     /// Optional hard-gate filtered member lists keyed by `group.id` or `group.name`.
     pub group_filtered_members: HashMap<String, Vec<String>>,
+    /// When `true` (default), if `tun.route-exclude-address` differs from the live running core
+    /// SOLELY due to domestic pre-acceleration relay `/32` (or `/128`) host entries being added,
+    /// enabled, disabled, or removed (with no changes to `tun.enable`, MTU, `inet4-address`,
+    /// user-configured `route_exclude_addresses`, `fake-ip-range`, IM bypass, or explicit override
+    /// YAML), preserve the live core's `tun.route-exclude-address` list and apply the new relay
+    /// proxies/groups immediately via zero-downtime L2 hot reload instead of escalating to L3 core
+    /// restart or rejecting under `allow_l3_restart = false`.
+    pub defer_relay_route_exclude_l3: bool,
     /// When `true` (e.g. headless offline CLI L3 restart via `CatCloudHelperService`),
     /// detaches the newly launched helper-service core on adapter drop so the core keeps
     /// running and `runtime-controller.json` is preserved after the CLI process exits.
@@ -292,6 +301,7 @@ impl Default for DiskReloadOptions {
             extra_fake_ip_filters: Vec::new(),
             extra_tun_route_exclude_cidrs: Vec::new(),
             group_filtered_members: HashMap::new(),
+            defer_relay_route_exclude_l3: true,
             detach_on_drop: false,
         }
     }
@@ -382,6 +392,109 @@ pub fn compiled_tun_route_exclude(doc: &serde_yaml_ng::Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Returns `true` when the difference between `prev_excl` (live running core's
+/// `tun.route-exclude-address`) and `next_excl` (newly compiled `tun.route-exclude-address`) is
+/// strictly and provably limited to public single-host domestic relay CIDRs (`/32` / `/128`).
+///
+/// Any change to explicit override YAML, user-configured `tun.route_exclude_addresses`,
+/// `dns.fake_ip_range`, IM bypass settings/CIDRs, or private/LAN subnets MUST return `false` so
+/// the L3 restart gate remains fail-closed for genuine TUN routing changes.
+pub fn is_relay_only_tun_route_exclude_diff(
+    effective_cfg: &AppConfig,
+    prev_cfg: Option<&AppConfig>,
+    extra_im_cidrs: &[String],
+    prev_excl: &[String],
+    next_excl: &[String],
+) -> bool {
+    if config_has_explicit_tun_route_exclude_override(effective_cfg) {
+        return false;
+    }
+    if let Some(prev) = prev_cfg {
+        if prev.tun.route_exclude_addresses != effective_cfg.tun.route_exclude_addresses
+            || prev.dns.fake_ip_range.trim() != effective_cfg.dns.fake_ip_range.trim()
+            || prev.tun.bypass_domestic_im_tun != effective_cfg.tun.bypass_domestic_im_tun
+            || prev.rules_override.domestic_direct_enabled
+                != effective_cfg.rules_override.domestic_direct_enabled
+            || prev.rules_override.custom_rules_only
+                != effective_cfg.rules_override.custom_rules_only
+        {
+            return false;
+        }
+    }
+
+    let effective_im: &[String] = if is_effective_domestic_im_tun_bypass_enabled(effective_cfg) {
+        extra_im_cidrs
+    } else {
+        &[]
+    };
+    let base_expected_vec = build_tun_route_exclude_addresses_with_all_extras(
+        &[&effective_cfg.dns.fake_ip_range],
+        &[],
+        &effective_cfg.tun.route_exclude_addresses,
+        effective_im,
+    );
+    let base_set: std::collections::BTreeSet<&str> =
+        base_expected_vec.iter().map(|s| s.trim()).collect();
+    let prev_set: std::collections::BTreeSet<&str> =
+        prev_excl.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let next_set: std::collections::BTreeSet<&str> =
+        next_excl.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+
+    if prev_set == next_set {
+        return false;
+    }
+    // Every baseline entry (private LAN, user manual excludes, pinned IM CIDRs) must be intact
+    // on both sides so non-relay changes never slip through.
+    if !base_set.is_subset(&prev_set) || !base_set.is_subset(&next_set) {
+        return false;
+    }
+
+    // Every differing entry (either newly added or removed relative to live core) must be a
+    // strict public single-host CIDR (/32 or /128) emitted for domestic pre-accel relays.
+    prev_set
+        .symmetric_difference(&next_set)
+        .all(|entry| is_public_relay_host_cidr(entry))
+}
+
+fn preserve_live_tun_route_exclude_on_compiled(
+    compiled: &mut CompiledCoreConfig,
+    live_route_exclude: &[String],
+) -> CatResult<()> {
+    let Some(root_map) = compiled.value.as_mapping_mut() else {
+        return Err(CatError::Validation(
+            "compiled Mihomo YAML root is not a mapping".to_string(),
+        ));
+    };
+    let Some(tun_map) = root_map
+        .get_mut(serde_yaml_ng::Value::String("tun".to_string()))
+        .and_then(serde_yaml_ng::Value::as_mapping_mut)
+    else {
+        return Ok(());
+    };
+    let key = serde_yaml_ng::Value::String("route-exclude-address".to_string());
+    if live_route_exclude.is_empty() {
+        tun_map.shift_remove(&key);
+    } else {
+        let seq = serde_yaml_ng::Value::Sequence(
+            live_route_exclude
+                .iter()
+                .map(|s| serde_yaml_ng::Value::String(s.clone()))
+                .collect(),
+        );
+        tun_map.insert(key, seq);
+    }
+    let yaml = serde_yaml_ng::to_string(&compiled.value).map_err(|e| {
+        CatError::Validation(format!(
+            "failed to serialize YAML after preserving live tun.route-exclude-address: {e}"
+        ))
+    })?;
+    let mut hasher = Sha256::new();
+    hasher.update(yaml.as_bytes());
+    compiled.sha256 = hex::encode(hasher.finalize());
+    compiled.yaml = yaml;
+    Ok(())
 }
 
 /// Inspect on-disk `runtime.yaml` to recover the active `tun.route-exclude-address` list when TUN
@@ -963,7 +1076,7 @@ impl HotReloadCoordinator {
         let effective_tun_mtu_changed = compiled_tun_is_enabled
             && live_prev_tun_mtu
                 .is_some_and(|prev_mtu| prev_mtu != compiled.stats.effective_tun_mtu);
-        let effective_tun_route_exclude_changed = compiled_tun_is_enabled
+        let mut effective_tun_route_exclude_changed = compiled_tun_is_enabled
             && live_prev_tun_route_exclude.as_ref().is_some_and(|prev_excl| {
                 let prev_set: std::collections::BTreeSet<&str> =
                     prev_excl.iter().map(|s| s.trim()).collect();
@@ -975,6 +1088,35 @@ impl HotReloadCoordinator {
             && live_prev_tun_inet4_address
                 .as_ref()
                 .is_some_and(|prev_addr| prev_addr != &compiled_inet4_address);
+        let mut extra_reload_warnings: Vec<String> = Vec::new();
+        if effective_tun_route_exclude_changed
+            && !effective_tun_enable_changed
+            && !effective_tun_mtu_changed
+            && !effective_tun_inet4_address_changed
+            && level != ReloadLevel::L3CoreRestart
+            && options.defer_relay_route_exclude_l3
+            && let Some(prev_excl) = live_prev_tun_route_exclude.as_deref()
+            && is_relay_only_tun_route_exclude_diff(
+                &effective_cfg,
+                prev_cfg.as_ref(),
+                &options.extra_tun_route_exclude_cidrs,
+                prev_excl,
+                &compiled_route_exclude,
+            )
+        {
+            if let Err(err) = preserve_live_tun_route_exclude_on_compiled(&mut compiled, prev_excl) {
+                return rejected_outcome(
+                    ReloadLevel::L2HotReload,
+                    format!("failed to preserve live tun.route-exclude-address for L2 relay reload: {err}"),
+                );
+            }
+            compiled_route_exclude = prev_excl.to_vec();
+            effective_tun_route_exclude_changed = false;
+            extra_reload_warnings.push(
+                "[preaccel_l2_route_exclude_deferred] 国内中转变更已零断流生效，中转公网 IP 物理排除路由将在下次核心重启时自动补齐"
+                    .to_string(),
+            );
+        }
         if (effective_tun_enable_changed
             || effective_tun_mtu_changed
             || effective_tun_route_exclude_changed
@@ -1082,12 +1224,13 @@ impl HotReloadCoordinator {
             }
         }
 
-        let warnings: Vec<String> = compiled
+        let mut warnings: Vec<String> = compiled
             .validation
             .warnings()
             .iter()
             .map(|w| format!("[{}] {}", w.code, w.message))
             .collect();
+        warnings.extend(extra_reload_warnings);
 
         // 7. SHA-256 content deduplication unless forced or L3 restart is required.
         if !options.force
@@ -3505,5 +3648,164 @@ mod tests {
             classify_config_diff(&tun_off_old, &tun_off_new),
             ReloadLevel::L1Rest
         );
+    }
+
+    #[tokio::test]
+    async fn tun_relay_only_route_exclude_diff_applies_l2_without_l3_rejection_and_still_blocks_manual_excludes() {
+        let paths = temp_paths("tun-relay-l2-defer");
+        let mut cfg = AppConfig::default();
+        cfg.tun.enabled = true;
+        cfg.preaccel.enabled = true;
+        save(&paths, &cfg).unwrap();
+
+        let make_relay = |id: &str, name: &str, ip: &str, priority: i32| PreAccelRelay {
+            id: id.to_string(),
+            name: name.to_string(),
+            provider: "aliyun".to_string(),
+            region: "CN-HZ".to_string(),
+            protocol: "anytls".to_string(),
+            server: ip.to_string(),
+            port: 443,
+            password: "test-password".to_string(),
+            sni: None,
+            skip_cert_verify: true,
+            enabled: true,
+            priority,
+            expires_at: None,
+            last_probe_ms: None,
+            last_mbps: None,
+            last_up_mbps: None,
+            last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
+            last_speed_ref_node: None,
+            supports_ipv6: false,
+        };
+        let node = ProxyNode {
+            id: "node-1".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW-Test".to_string(),
+            protocol: "trojan".to_string(),
+            server: "203.0.113.50".to_string(),
+            port: 443,
+            region_code: "TW".to_string(),
+            multiplier: 1.0,
+            enabled: true,
+            raw_config: serde_json::json!({
+                "name": "TW-Test",
+                "type": "trojan",
+                "server": "203.0.113.50",
+                "port": 443,
+                "password": "p"
+            }),
+            ..Default::default()
+        };
+
+        let relay1 = make_relay("r1", "CN-Relay-1", "223.5.5.5", 1);
+        let relay2 = make_relay("r2", "CN-Relay-2 (¥68/yr)", "119.29.29.29", 2);
+
+        let adapter = Arc::new(MihomoAdapter::new(Arc::new(JobGuard::new().unwrap())).unwrap());
+        let coordinator = HotReloadCoordinator::new(paths.clone(), adapter);
+
+        // 1. Baseline TUN + 1 enabled domestic relay (MTU already 1400, 223.5.5.5/32 excluded).
+        let snap1 = DiskReloadSnapshot {
+            nodes: vec![node.clone()],
+            groups: Vec::new(),
+            relays: vec![relay1.clone()],
+        };
+        let out1 = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                verify_with_binary: false,
+                allow_l3_restart: true,
+                allow_tun: true,
+                snapshot_override: Some(snap1),
+                ..Default::default()
+            })
+            .await;
+        assert!(out1.applied && !out1.rejected, "baseline failed: {:?}", out1.error);
+        let baseline_excl =
+            read_live_tun_route_exclude_from_path(&coordinator.runtime_yaml_path()).unwrap();
+        assert!(baseline_excl.iter().any(|c| c == "223.5.5.5/32"));
+
+        // 2. Positive: enabling a 2nd relay under `allow_l3_restart = false` MUST succeed as
+        //    zero-downtime L2HotReload, compile the 2nd relay (with `/` -> `／`) into proxies,
+        //    and preserve live `tun.route-exclude-address` without triggering L3 rejection.
+        let snap2 = DiskReloadSnapshot {
+            nodes: vec![node.clone()],
+            groups: Vec::new(),
+            relays: vec![relay1.clone(), relay2.clone()],
+        };
+        let out2 = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                force: true,
+                verify_with_binary: false,
+                allow_l3_restart: false,
+                allow_tun: true,
+                snapshot_override: Some(snap2),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            out2.applied && !out2.rejected && out2.level == ReloadLevel::L2HotReload,
+            "adding 2nd relay must apply as L2HotReload without L3 rejection; got: {:?}",
+            out2
+        );
+        let yaml2 = std::fs::read_to_string(coordinator.runtime_yaml_path()).unwrap();
+        assert!(
+            yaml2.contains("CN-Relay-2 (¥68／yr)"),
+            "2nd relay must be compiled into runtime.yaml with sanitized name"
+        );
+        let excl2 =
+            read_live_tun_route_exclude_from_path(&coordinator.runtime_yaml_path()).unwrap();
+        assert_eq!(
+            excl2, baseline_excl,
+            "L2 deferred relay reload must preserve live tun.route-exclude-address"
+        );
+
+        // 3. Positive: disabling/removing relay1 while keeping relay2 under `allow_l3_restart = false`
+        //    must also apply as L2HotReload without deadlocking.
+        let snap3 = DiskReloadSnapshot {
+            nodes: vec![node.clone()],
+            groups: Vec::new(),
+            relays: vec![relay2.clone()],
+        };
+        let out3 = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                force: true,
+                verify_with_binary: false,
+                allow_l3_restart: false,
+                allow_tun: true,
+                snapshot_override: Some(snap3.clone()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            out3.applied && !out3.rejected && out3.level == ReloadLevel::L2HotReload,
+            "disabling relay1 while relay2 remains must stay L2HotReload; got: {:?}",
+            out3
+        );
+
+        // 4. Negative (fail-closed anti-bypass): manually adding a public /32 into user-configured
+        //    `cfg.tun.route_exclude_addresses` under `allow_l3_restart = false` MUST still be
+        //    rejected as L3CoreRestart!
+        cfg.tun.route_exclude_addresses = vec!["1.1.1.1/32".to_string()];
+        save(&paths, &cfg).unwrap();
+        let out_manual_l3 = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                force: true,
+                verify_with_binary: false,
+                allow_l3_restart: false,
+                allow_tun: true,
+                snapshot_override: Some(snap3),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            out_manual_l3.rejected && out_manual_l3.level == ReloadLevel::L3CoreRestart,
+            "manual user tun.route_exclude_addresses change must still require L3CoreRestart; got: {:?}",
+            out_manual_l3
+        );
+
+        let _ = std::fs::remove_dir_all(&paths.root_data_dir);
     }
 }

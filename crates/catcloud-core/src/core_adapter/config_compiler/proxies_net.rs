@@ -1275,6 +1275,26 @@ pub fn derive_tun_inet4_from_fake_ip_range(fake_ip_range: &str) -> String {
     "198.19.0.1/30".to_string()
 }
 
+/// Returns `true` when `entry` is a strict single-host public IP CIDR (`/32` for IPv4 or `/128`
+/// for IPv6, excluding non-routable/private/loopback/fake-IP ranges) of the exact form emitted by
+/// [`collect_public_relay_exclude_cidrs`].
+pub fn is_public_relay_host_cidr(entry: &str) -> bool {
+    let trimmed = entry.trim();
+    let Some((ip_str, prefix_str)) = trimmed.split_once('/') else {
+        return false;
+    };
+    let Ok(ip) = ip_str.parse::<IpAddr>() else {
+        return false;
+    };
+    if crate::preaccel::entry_geo::is_non_routable_or_fake_ip(ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(_) => prefix_str == "32",
+        IpAddr::V6(_) => prefix_str == "128",
+    }
+}
+
 /// Collect deduplicated public literal IP CIDRs (`/32` for IPv4, `/128` for IPv6) from enabled
 /// domestic pre-acceleration relays so host traffic to those relay servers (including co-hosted
 /// services or SSH) bypasses Wintun directly over the physical NIC (MTU 1500, zero TUN copy).

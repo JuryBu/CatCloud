@@ -1242,58 +1242,15 @@ pub(crate) fn is_preaccel_control_proxy_name(name: &str) -> bool {
         || is_preaccel_dialer_target(trimmed)
 }
 
-fn allocate_numbered_relay_name(base: &str, used: &mut HashSet<String>) -> String {
-    let mut suffix = 2usize;
-    loop {
-        let candidate = format!("{base} #{suffix}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-        suffix += 1;
-    }
-}
-
-/// Mirror `catcloud_core::preaccel::generator::allocate_unique_relay_name` so persisted
-/// `PreAccelRelay` IDs map 1-to-1 to their exact compiled Mihomo proxy names.
+/// Authoritative 1-to-1 mapping from persisted `PreAccelRelay` IDs to their exact compiled Mihomo
+/// proxy names (delegating directly to `catcloud_core::preaccel::generator` so controller URL
+/// sanitization such as `/` -> `／` always stays in lockstep with compiled `runtime.yaml`).
 pub(crate) fn build_compiled_preaccel_relay_id_to_name(
     enabled_relays_sorted: &[PreAccelRelay],
 ) -> HashMap<String, String> {
-    let mut used: HashSet<String> = [
-        "DIRECT",
-        "REJECT",
-        "PASS",
-        PREACCEL_SELECT_GROUP,
-        PREACCEL_FALLBACK_GROUP,
-        PREACCEL_LB_GROUP,
-    ]
-    .into_iter()
-    .map(ToString::to_string)
-    .collect();
-
-    let mut out: HashMap<String, String> = HashMap::with_capacity(enabled_relays_sorted.len());
-    for (idx, relay) in enabled_relays_sorted.iter().enumerate() {
-        let base = if !relay.name.trim().is_empty() {
-            relay.name.trim().to_string()
-        } else if !relay.id.trim().is_empty() {
-            relay.id.trim().to_string()
-        } else {
-            format!("preaccel-relay-{}", idx + 1)
-        };
-        let allocated = if used.insert(base.clone()) {
-            base
-        } else if !relay.id.trim().is_empty() {
-            let with_id = format!("{base} ({})", relay.id.trim());
-            if used.insert(with_id.clone()) {
-                with_id
-            } else {
-                allocate_numbered_relay_name(&base, &mut used)
-            }
-        } else {
-            allocate_numbered_relay_name(&base, &mut used)
-        };
-        out.insert(relay.id.clone(), allocated);
-    }
-    out
+    catcloud_core::preaccel::generator::build_compiled_relay_id_to_proxy_name(
+        enabled_relays_sorted,
+    )
 }
 
 /// Collect compiled Mihomo proxy names of enabled per-host affinity relays that are NOT degraded

@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.3] - 2026-12-11
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.3-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.3-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.3-windows-arm64-setup.exe` 或 `CatCloud-0.3.3-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.3-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.3-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 虚拟网卡下国内中转零断流热生效与含斜杠中转名看门狗 403 误判根修
+- **彻底解决虚拟网卡（TUN）开启时启停/新增/切换国内中转被 L3 重启保护拦截锁死的问题**：
+  - 当核心已开启虚拟网卡并运行国内提速（MTU 未发生跨界变更、用户手动排除路由与覆写配置均未变更），若 `tun.route-exclude-address` 的差异仅源于国内中转公网 IP `/32` 增减，热重载协调器与无头 CLI 现在自动锁定沿用现役排除路由表并直接走零断流 L2 热重载，使新启用/新增/调整顺位/自动熔断切备的国内中转立即编译入核生效，不再将新中转挡在内核外或踢断在途长连接；显式执行 `--allow-restart` 或下次核心重启时自动补齐新中转的物理排除路由，同时对用户手动修改 `tun.route_exclude_addresses`、覆写配置或 Fake-IP 网段继续保持严格 L3 保护。
+- **修复含斜杠（`/`）或特殊字符的国内中转名在后台服务模式下触发 Controller 403 导致看门狗误切的问题**：
+  - 在核心编译器与控制面/看门狗统一收口中转编译代理名映射真源，自动将名称中的 ASCII `/`、`\`、`#` 规范映射为全角符号（界面与配置继续完整保留用户原始命名），彻底避免 URL 编码后命中后台服务路径安全过滤器返回 `403 Forbidden` 而被看门狗误判为「实时 204 探活失败」触发误切。
+
 ## [0.3.2] - 2026-12-11
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

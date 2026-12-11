@@ -47,7 +47,7 @@ pub use proxies_net::{
     build_tun_route_exclude_addresses_with_extras, build_tun_route_exclude_addresses_with_relays,
     collect_public_relay_exclude_cidrs, derive_tun_inet4_from_fake_ip_range,
     is_effective_domestic_im_tun_bypass_enabled, is_effective_tun_lan_bypass_enabled,
-    pick_safe_tun_inet4_address, resolve_effective_tun_device_and_inet4,
+    is_public_relay_host_cidr, pick_safe_tun_inet4_address, resolve_effective_tun_device_and_inet4,
     sanitize_business_node_transport, should_emit_tun_device_name,
 };
 pub use validation::{
@@ -55,7 +55,8 @@ pub use validation::{
 };
 pub use compiler::{
     compile_mihomo_config, compile_mihomo_config_with_runtime_dir,
-    compile_mihomo_config_with_tun_excludes, redact_compiled_yaml_for_preview,
+    compile_mihomo_config_with_tun_excludes, config_has_explicit_tun_route_exclude_override,
+    redact_compiled_yaml_for_preview,
 };
 pub use gateway_export::export_gateway_yaml;
 #[cfg(test)]

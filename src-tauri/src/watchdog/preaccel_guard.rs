@@ -960,59 +960,23 @@ pub(crate) fn pick_worst_lb_member_name(
     worst.map(|(name, _, _)| name.to_string())
 }
 
-/// Mirror `catcloud_core::preaccel::generator::allocate_unique_relay_name` so compiled Mihomo
-/// proxy names resolve back to their persisted SQLite `PreAccelRelay` records accurately.
+/// Authoritative reverse lookup from compiled Mihomo proxy name back to persisted `PreAccelRelay`
+/// (delegating directly to `catcloud_core::preaccel::generator` so controller URL sanitization
+/// always stays in lockstep with compiled `runtime.yaml`).
 fn build_compiled_relay_lookup<'a>(
     enabled_relays_sorted: &'a [PreAccelRelay],
 ) -> HashMap<String, &'a PreAccelRelay> {
-    let mut used: HashSet<String> = [
-        "DIRECT",
-        "REJECT",
-        "PASS",
-        PREACCEL_SELECT_GROUP,
-        PREACCEL_FALLBACK_GROUP,
-        PREACCEL_LB_GROUP,
-    ]
-    .into_iter()
-    .map(ToString::to_string)
-    .collect();
-
+    let id_to_name = catcloud_core::preaccel::generator::build_compiled_relay_id_to_proxy_name(
+        enabled_relays_sorted,
+    );
     let mut out: HashMap<String, &'a PreAccelRelay> =
         HashMap::with_capacity(enabled_relays_sorted.len());
-    for (idx, relay) in enabled_relays_sorted.iter().enumerate() {
-        let base = if !relay.name.trim().is_empty() {
-            relay.name.trim().to_string()
-        } else if !relay.id.trim().is_empty() {
-            relay.id.trim().to_string()
-        } else {
-            format!("preaccel-relay-{}", idx + 1)
-        };
-        let allocated = if used.insert(base.clone()) {
-            base
-        } else if !relay.id.trim().is_empty() {
-            let with_id = format!("{base} ({})", relay.id.trim());
-            if used.insert(with_id.clone()) {
-                with_id
-            } else {
-                allocate_numbered_fallback(&base, &mut used)
-            }
-        } else {
-            allocate_numbered_fallback(&base, &mut used)
-        };
-        out.insert(allocated, relay);
+    for relay in enabled_relays_sorted {
+        if let Some(compiled_name) = id_to_name.get(&relay.id) {
+            out.insert(compiled_name.clone(), relay);
+        }
     }
     out
-}
-
-fn allocate_numbered_fallback(base: &str, used: &mut HashSet<String>) -> String {
-    let mut suffix = 2usize;
-    loop {
-        let candidate = format!("{base} #{suffix}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-        suffix += 1;
-    }
 }
 
 fn is_control_proxy_entry(name: &str) -> bool {

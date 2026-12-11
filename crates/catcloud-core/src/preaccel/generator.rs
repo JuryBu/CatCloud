@@ -1664,15 +1664,66 @@ fn build_load_balance_group_yaml(
     Value::Mapping(map)
 }
 
+/// Sanitize a domestic relay display name into a Mihomo proxy name that is 100% safe inside
+/// single-segment HTTP controller URLs (`/proxies/<name>/delay`) even behind strict path-traversal
+/// filters that forbid `/` (`%2f`), `\` (`%5c`), `#`, and ASCII control characters.
+///
+/// Replaces `/` with fullwidth `／` (U+FF0F) and `\` with fullwidth `＼` (U+FF3C) so human-facing
+/// names like `阿里云杭州443 AnyTLS（主力·¥68/年）` remain visually identical while never causing
+/// 403 Forbidden in helper-service controller filtering.
+pub fn sanitize_compiled_relay_proxy_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        match ch {
+            '/' => out.push('／'),
+            '\\' => out.push('＼'),
+            '#' => out.push('＃'),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Authoritative 1-to-1 mapping from persisted `PreAccelRelay.id` to the exact compiled Mihomo
+/// proxy name emitted into `runtime.yaml`.
+///
+/// Desktop control plane and runtime watchdog MUST use this single source of truth so controller
+/// queries (`/proxies/<name>/delay`) and connection draining always match the compiled YAML.
+pub fn build_compiled_relay_id_to_proxy_name(
+    enabled_relays_sorted: &[PreAccelRelay],
+) -> HashMap<String, String> {
+    let mut used: HashSet<String> = [
+        "DIRECT",
+        "REJECT",
+        "PASS",
+        PREACCEL_SELECT_GROUP,
+        PREACCEL_FALLBACK_GROUP,
+        PREACCEL_LB_GROUP,
+    ]
+    .into_iter()
+    .map(ToString::to_string)
+    .collect();
+
+    let mut out: HashMap<String, String> = HashMap::with_capacity(enabled_relays_sorted.len());
+    for (idx, relay) in enabled_relays_sorted.iter().enumerate() {
+        let allocated = allocate_unique_relay_name(relay, idx, &mut used);
+        out.insert(relay.id.clone(), allocated);
+    }
+    out
+}
+
 fn allocate_unique_relay_name(
     relay: &PreAccelRelay,
     idx: usize,
     used: &mut HashSet<String>,
 ) -> String {
-    let base = if !relay.name.trim().is_empty() {
-        relay.name.trim().to_string()
-    } else if !relay.id.trim().is_empty() {
-        relay.id.trim().to_string()
+    let sanitized_name = sanitize_compiled_relay_proxy_name(&relay.name);
+    let sanitized_id = sanitize_compiled_relay_proxy_name(&relay.id);
+    let base = if !sanitized_name.is_empty() {
+        sanitized_name
+    } else if !sanitized_id.is_empty() {
+        sanitized_id.clone()
     } else {
         format!("preaccel-relay-{}", idx + 1)
     };
@@ -1681,8 +1732,8 @@ fn allocate_unique_relay_name(
         return base;
     }
 
-    if !relay.id.trim().is_empty() {
-        let with_id = format!("{base} ({})", relay.id.trim());
+    if !sanitized_id.is_empty() {
+        let with_id = format!("{base} ({sanitized_id})");
         if used.insert(with_id.clone()) {
             return with_id;
         }
@@ -1690,7 +1741,7 @@ fn allocate_unique_relay_name(
 
     let mut suffix = 2usize;
     loop {
-        let candidate = format!("{base} #{suffix}");
+        let candidate = format!("{base} ({suffix})");
         if used.insert(candidate.clone()) {
             return candidate;
         }
@@ -2258,6 +2309,68 @@ mod degradation_tests {
         assert_eq!(
             plan_fallback.dialer_for_node("shark-1"),
             Some(PREACCEL_SELECT_GROUP)
+        );
+    }
+
+    #[test]
+    fn compiled_relay_proxy_name_sanitizes_slashes_and_matches_lookup_map() {
+        assert_eq!(
+            sanitize_compiled_relay_proxy_name("  🚀 Relay-A（主力·¥68/年） "),
+            "🚀 Relay-A（主力·¥68／年）"
+        );
+        assert_eq!(
+            sanitize_compiled_relay_proxy_name("Relay\\B#1\r\n"),
+            "Relay＼B＃1"
+        );
+
+        let r1 = PreAccelRelay {
+            id: "relay-a".to_string(),
+            name: "🚀 阿里云杭州443 AnyTLS（主力·¥68/年）".to_string(),
+            provider: "aliyun".to_string(),
+            region: "CN-HZ".to_string(),
+            protocol: "anytls".to_string(),
+            server: "198.51.100.10".to_string(),
+            port: 443,
+            password: "pw".to_string(),
+            sni: None,
+            skip_cert_verify: true,
+            enabled: true,
+            priority: 1,
+            expires_at: None,
+            last_probe_ms: None,
+            last_mbps: None,
+            last_up_mbps: None,
+            last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
+            last_speed_ref_node: None,
+            supports_ipv6: false,
+        };
+        let lookup = build_compiled_relay_id_to_proxy_name(std::slice::from_ref(&r1));
+        let mapped = lookup.get("relay-a").expect("mapped name");
+        assert_eq!(mapped, "🚀 阿里云杭州443 AnyTLS（主力·¥68／年）");
+        assert!(!mapped.contains('/'));
+        assert!(!mapped.contains('\\'));
+        assert!(!mapped.contains('#'));
+
+        let mut cfg = crate::models::AppConfig::default();
+        cfg.preaccel.enabled = true;
+        let plan = build_preaccel_compile_plan(&cfg.preaccel, &[r1], &[]).expect("compile plan");
+        let fb_group = plan
+            .proxy_groups
+            .iter()
+            .find(|g| g["name"].as_str() == Some(PREACCEL_FALLBACK_GROUP))
+            .expect("fallback proxy group");
+        let members: Vec<&str> = fb_group["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            members.contains(&mapped.as_str()),
+            "compiled fallback group must contain sanitized relay name; got: {:?}",
+            members
         );
     }
 }

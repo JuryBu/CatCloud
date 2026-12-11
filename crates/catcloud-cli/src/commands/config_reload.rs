@@ -1638,18 +1638,28 @@ pub(super) async fn run_config_reload_inner_with_options(
                 let next_set: std::collections::BTreeSet<&str> =
                     next_route_exclude.iter().map(|s| s.trim()).collect();
                 if live_set != next_set {
-                    classified_level = ReloadLevel::L3CoreRestart;
-                    requires_l3_restart = true;
-                    let reason = format!(
-                        "tun.route-exclude-address ({} -> {} entries)",
-                        live_route_exclude.len(),
-                        next_route_exclude.len()
-                    );
-                    if !diff_reasons
-                        .iter()
-                        .any(|r| r.contains("tun.route-exclude-address"))
-                    {
-                        diff_reasons.push(reason);
+                    let relay_only_deferred = !effective_allow_l3_restart
+                        && catcloud_core::core_adapter::is_relay_only_tun_route_exclude_diff(
+                            &effective_cfg,
+                            None,
+                            &dry_run_im_cidrs,
+                            &live_route_exclude,
+                            &next_route_exclude,
+                        );
+                    if !relay_only_deferred {
+                        classified_level = ReloadLevel::L3CoreRestart;
+                        requires_l3_restart = true;
+                        let reason = format!(
+                            "tun.route-exclude-address ({} -> {} entries)",
+                            live_route_exclude.len(),
+                            next_route_exclude.len()
+                        );
+                        if !diff_reasons
+                            .iter()
+                            .any(|r| r.contains("tun.route-exclude-address"))
+                        {
+                            diff_reasons.push(reason);
+                        }
                     }
                 }
             }
@@ -1955,6 +1965,7 @@ pub(super) async fn run_config_reload_inner_with_options(
         allow_tun,
         detach_on_drop,
         extra_tun_route_exclude_cidrs: reload_im_cidrs,
+        defer_relay_route_exclude_l3: !effective_allow_l3_restart,
         ..DiskReloadOptions::default()
     }))
     .await;
