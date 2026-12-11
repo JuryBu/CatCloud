@@ -1208,7 +1208,10 @@ class AppViewModel(private val appContext: Context) {
                     pendingZipBytesById.remove(pending.pendingId)
                     _state.update { it.copy(busy = false, pendingImportBundle = null, toastMessage = msg) }
                     if (_state.value.vpnStatus.running) {
-                        reloadRunningTunnelWithCurrentState(reloadedToast = "$msg（已热重载）")
+                        reloadOrStopAfterInventoryMutation(
+                            stoppedToast = msg,
+                            reloadedToast = "$msg（已热重载）",
+                        )
                     }
                 },
                 onFailure = { err ->

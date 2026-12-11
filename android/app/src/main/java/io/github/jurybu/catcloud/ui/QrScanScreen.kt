@@ -121,12 +121,13 @@ fun QrScanScreen(
     val providerRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
     val activeSurfaceReleaseRef = remember { AtomicReference<(() -> Unit)?>(null) }
 
-    val openAppSettings = {
+    val openAppSettings: () -> Unit = {
         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", context.packageName, null)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching { context.startActivity(intent) }
+        Unit
     }
 
     val permLauncher = rememberLauncherForActivityResult(

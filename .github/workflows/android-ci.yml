@@ -293,7 +293,7 @@ jobs:
           KEY_PASSWORD: ${{ steps.signing.outputs.signing_mode == 'release-secrets' && secrets.ANDROID_KEY_PASSWORD || 'android' }}
         run: gradle :app:assembleRelease --stacktrace
 
-      - name: Gate 7 - Verify APK signature, enforce <= 20 MiB limit and print breakdown report
+      - name: Gate 7 - Verify APK signature, enforce <= 24 MiB limit (with gVisor) and print breakdown report
         id: apk_report
         shell: bash
         run: |
@@ -329,7 +329,8 @@ jobs:
           import zipfile
 
           apk_path, signing_mode, summary_path = sys.argv[1], sys.argv[2], sys.argv[3]
-          max_bytes = 20 * 1024 * 1024
+          # 24 MiB hard budget includes full cmfa+with_gvisor userspace TUN stack (libmihomo.so ~61 MiB raw)
+          max_bytes = 24 * 1024 * 1024
           apk_bytes = os.path.getsize(apk_path)
 
           buckets = {
@@ -361,7 +362,7 @@ jobs:
               "",
               f"- **APK**: `{os.path.basename(apk_path)}`",
               f"- **Signing Mode**: `{signing_mode}`",
-              f"- **Total APK Size**: **{apk_bytes / (1024 * 1024):.2f} MiB** ({apk_bytes:,} bytes; hard limit `20.00 MiB`)",
+              f"- **Total APK Size**: **{apk_bytes / (1024 * 1024):.2f} MiB** ({apk_bytes:,} bytes; hard limit `24.00 MiB`)",
               "",
               "| Component | Files | Compressed (MiB) | Uncompressed (MiB) | Share of APK |",
               "|---|---:|---:|---:|---:|",
@@ -381,9 +382,9 @@ jobs:
 
           if apk_bytes > max_bytes:
               sys.exit(
-                  f"ERROR: Release APK exceeds 20 MiB hard budget: {apk_bytes / (1024 * 1024):.2f} MiB > 20.00 MiB"
+                  f"ERROR: Release APK exceeds 24 MiB hard budget: {apk_bytes / (1024 * 1024):.2f} MiB > 24.00 MiB"
               )
-          print("PASS: Release APK is within the 20 MiB budget.")
+          print("PASS: Release APK is within the 24 MiB budget (cmfa+with_gvisor).")
           PY
 
           STAGE_DIR="${RUNNER_TEMP}/android-apk-artifact"
