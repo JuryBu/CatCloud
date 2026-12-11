@@ -21,9 +21,10 @@ use catcloud_core::models::{
     AppConfig, PreAccelRelay, ProxyNode, RouteTargetMode, is_ipv6_only_node,
 };
 use catcloud_core::preaccel::generator::{
-    DEFAULT_DOMESTIC_204_PRIMARY, PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_FALLBACK_GROUP,
-    PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, is_preaccel_dialer_target,
-    is_relay_throughput_degraded, validate_domestic_probe_url,
+    DEFAULT_DOMESTIC_204_PRIMARY, PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_DEGRADED_DIRECT_TOKEN,
+    PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP,
+    format_preaccel_drain_target_label, is_preaccel_degraded_direct_chain,
+    is_preaccel_dialer_target, is_relay_throughput_degraded, validate_domestic_probe_url,
 };
 use catcloud_core::probe::{
     DEFAULT_READY_TIMEOUT, IsolatedProbeCore, build_isolated_http_client,
@@ -988,6 +989,11 @@ fn is_control_proxy_entry(name: &str) -> bool {
         || is_preaccel_dialer_target(trimmed)
 }
 
+fn is_drainable_faulty_relay_target(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed == PREACCEL_DEGRADED_DIRECT_TOKEN || !is_control_proxy_entry(trimmed)
+}
+
 /// Collect compiled relay names currently backing per-host affinity groups that are live-healthy
 /// (or unprobed this tick and therefore not proven faulty), so global primary-relay switches never
 /// sever healthy per-host affinity connections.
@@ -1021,9 +1027,14 @@ pub(crate) fn collect_healthy_affinity_relay_names(
 }
 
 /// Deterministically select active Mihomo connection IDs traversing `faulty_relay_names` while
-/// strictly protecting `DIRECT`, control/affinity group names, `keep_relay_name`, AND any live
-/// connection routed through a per-host affinity group (`PREACCEL_AFFINITY_GROUP_PREFIX`) over a
-/// currently healthy affinity relay.
+/// strictly protecting bare `DIRECT`, control/affinity group names, `keep_relay_name`, AND any
+/// live connection routed through a per-host affinity group (`PREACCEL_AFFINITY_GROUP_PREFIX`)
+/// over a currently healthy affinity relay.
+///
+/// When `faulty_relay_names` explicitly includes [`PREACCEL_DEGRADED_DIRECT_TOKEN`], also selects
+/// overseas tunnels trapped on degraded `DIRECT` fallback through `PREACCEL_SELECT_GROUP` or
+/// `PREACCEL_FALLBACK_GROUP` (`is_preaccel_degraded_direct_chain`) while NEVER matching ordinary
+/// domestic `DIRECT` rules.
 pub(crate) fn select_guard_zombie_connection_ids(
     connections: &[ActiveConnection],
     faulty_relay_names: &[String],
@@ -1033,13 +1044,20 @@ pub(crate) fn select_guard_zombie_connection_ids(
     let keep = keep_relay_name
         .map(str::trim)
         .filter(|s| !is_control_proxy_entry(s));
+    let drain_degraded_direct = faulty_relay_names
+        .iter()
+        .any(|name| name.trim() == PREACCEL_DEGRADED_DIRECT_TOKEN);
     let faulty_set: HashSet<&str> = faulty_relay_names
         .iter()
         .map(String::as_str)
         .map(str::trim)
-        .filter(|name| !is_control_proxy_entry(name) && Some(*name) != keep)
+        .filter(|name| {
+            *name != PREACCEL_DEGRADED_DIRECT_TOKEN
+                && !is_control_proxy_entry(name)
+                && Some(*name) != keep
+        })
         .collect();
-    if faulty_set.is_empty() {
+    if faulty_set.is_empty() && !drain_degraded_direct {
         return Vec::new();
     }
 
@@ -1067,12 +1085,14 @@ pub(crate) fn select_guard_zombie_connection_ids(
         {
             continue;
         }
-        if conn
-            .chains
-            .iter()
-            .any(|c| faulty_set.contains(c.trim()))
-            && seen_ids.insert(id)
-        {
+        let matches_faulty_relay = !faulty_set.is_empty()
+            && conn
+                .chains
+                .iter()
+                .any(|c| faulty_set.contains(c.trim()));
+        let matches_degraded_direct =
+            drain_degraded_direct && is_preaccel_degraded_direct_chain(&conn.chains);
+        if (matches_faulty_relay || matches_degraded_direct) && seen_ids.insert(id) {
             ids.push(id.to_string());
         }
     }
@@ -1168,7 +1188,7 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
     let effective_faulty: Vec<String> = faulty_relay_names
         .iter()
         .map(|s| s.trim())
-        .filter(|s| !is_control_proxy_entry(s) && Some(*s) != keep)
+        .filter(|s| is_drainable_faulty_relay_target(s) && Some(*s) != keep)
         .filter(|s| seen_names.insert((*s).to_string()))
         .map(ToString::to_string)
         .collect();
@@ -1207,14 +1227,32 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
     let closed = first_pass + second_pass;
 
     if closed > 0 {
-        st.log_app_event(
-            "warning",
-            "国内提速",
-            &format!(
-                "{context_label}（旧故障中转：{}），已断开旧故障中转残留连接 {closed} 条",
-                effective_faulty.join("、")
-            ),
-        );
+        let only_degraded_direct = effective_faulty
+            .iter()
+            .all(|name| name == PREACCEL_DEGRADED_DIRECT_TOKEN);
+        let labels: Vec<&str> = effective_faulty
+            .iter()
+            .map(|name| format_preaccel_drain_target_label(name))
+            .collect();
+        if only_degraded_direct {
+            st.log_app_event(
+                "info",
+                "国内提速",
+                &format!(
+                    "{context_label}（旧通道：{}），已清理临时降级直连残留隧道 {closed} 条",
+                    labels.join("、")
+                ),
+            );
+        } else {
+            st.log_app_event(
+                "warning",
+                "国内提速",
+                &format!(
+                    "{context_label}（旧故障中转：{}），已断开旧故障中转残留连接 {closed} 条",
+                    labels.join("、")
+                ),
+            );
+        }
     }
     closed
 }
@@ -1299,10 +1337,11 @@ pub(crate) fn filter_hold_drain_targets_for_anti_pingpong(
     targets
         .into_iter()
         .filter(|name| {
-            samples
-                .iter()
-                .find(|s| s.proxy_name == *name)
-                .is_some_and(|s| s.live_delay_ms.is_none() || s.e2e_blackhole)
+            name == PREACCEL_DEGRADED_DIRECT_TOKEN
+                || samples
+                    .iter()
+                    .find(|s| s.proxy_name == *name)
+                    .is_some_and(|s| s.live_delay_ms.is_none() || s.e2e_blackhole)
         })
         .collect()
 }
@@ -1311,7 +1350,11 @@ pub(crate) fn filter_hold_drain_targets_for_anti_pingpong(
 /// connection teardown after a watchdog guard tick, returning `(faulty_relays_to_drain, keep_relay)`.
 ///
 /// Key safety invariants:
-/// - Smooth recovery (`RestoreAutoFallback`) or switching from `DIRECT` NEVER drains connections.
+/// - Smooth recovery (`RestoreAutoFallback`) from a healthy pinned backup relay NEVER drains connections.
+/// - Recovering away from temporary degraded `DIRECT` (via `RestoreAutoFallback`, `SwitchToBackup`,
+///   or Mihomo-internal fallback self-heal under `Hold`) emits [`PREACCEL_DEGRADED_DIRECT_TOKEN`] so
+///   trapped overseas tunnels carrying BOTH `DIRECT` and `PREACCEL_SELECT_GROUP`/`PREACCEL_FALLBACK_GROUP`
+///   re-dial through the recovered domestic relay while ordinary domestic `DIRECT` rules stay 100% intact.
 /// - Switching away from a healthy relay (e.g. normal fallback recovery) NEVER drains connections.
 /// - Detects BOTH guard-initiated failovers (`SwitchToBackup` / `DegradeToDirect`) AND
 ///   Mihomo-internal `fallback` switches (`last_observed_actual_relay: A -> B` or `A -> DIRECT`)
@@ -1356,19 +1399,48 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick_with_context(
             drained_degraded_relays.remove(&sample.proxy_name);
         }
     }
+    // Whenever we observe the pre-acceleration selector/fallback degraded to `DIRECT` (no active
+    // healthy relay), re-arm degraded-DIRECT tunnel cleanup for the subsequent recovery tick.
+    if snapshot.select_target.trim().eq_ignore_ascii_case("DIRECT")
+        || snapshot.effective_relay_name.is_none()
+    {
+        drained_degraded_relays.remove(PREACCEL_DEGRADED_DIRECT_TOKEN);
+    }
 
     let mut targets: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut push_target = |name: &str| {
         let trimmed = name.trim();
-        if !is_control_proxy_entry(trimmed) && seen.insert(trimmed.to_string()) {
+        if is_drainable_faulty_relay_target(trimmed) && seen.insert(trimmed.to_string()) {
             targets.push(trimmed.to_string());
         }
     };
 
     match decision {
-        PreAccelGuardDecision::RestoreAutoFallback { .. } => {
-            // Healthy smooth recovery back to `PREACCEL_FALLBACK_GROUP` must never sever active connections.
+        PreAccelGuardDecision::RestoreAutoFallback {
+            from_target,
+            recovered_relay,
+            ..
+        } => {
+            if from_target.trim().eq_ignore_ascii_case("DIRECT") {
+                let keep = snapshot
+                    .fallback_group_now
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !is_control_proxy_entry(n))
+                    .or_else(|| {
+                        let r = recovered_relay.trim();
+                        (!is_control_proxy_entry(r)).then_some(r)
+                    })
+                    .map(ToString::to_string);
+                if keep.is_some() {
+                    push_target(PREACCEL_DEGRADED_DIRECT_TOKEN);
+                    drained_degraded_relays.insert(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+                    return (targets, keep);
+                }
+            }
+            // Healthy smooth recovery back to `PREACCEL_FALLBACK_GROUP` from a healthy pinned
+            // backup relay must never sever active connections.
             (Vec::new(), None)
         }
         PreAccelGuardDecision::SwitchToBackup {
@@ -1377,7 +1449,16 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick_with_context(
             ..
         } => {
             let keep = (!is_control_proxy_entry(to_relay)).then(|| to_relay.clone());
-            // Recovering from temporary `DIRECT` to a healthy backup is not departing a faulty relay.
+            let from_degraded_direct = from_target.trim().eq_ignore_ascii_case("DIRECT")
+                || (from_target.trim() == PREACCEL_FALLBACK_GROUP
+                    && snapshot.effective_relay_name.is_none());
+            if from_degraded_direct {
+                if keep.is_some() {
+                    push_target(PREACCEL_DEGRADED_DIRECT_TOKEN);
+                    drained_degraded_relays.insert(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+                }
+                return (targets, keep);
+            }
             if is_control_proxy_entry(from_target) {
                 return (Vec::new(), keep);
             }
@@ -1420,6 +1501,7 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick_with_context(
             (targets, keep)
         }
         PreAccelGuardDecision::DegradeToDirect { .. } => {
+            drained_degraded_relays.remove(PREACCEL_DEGRADED_DIRECT_TOKEN);
             for sample in &snapshot.samples {
                 if is_live_sample_faulty(sample) {
                     push_target(&sample.proxy_name);
@@ -1457,6 +1539,27 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick_with_context(
                     .is_some_and(is_live_sample_faulty)
             {
                 push_target(prev);
+            }
+
+            // 1b. Detect Mihomo-internal fallback recovery (or cold-start sweep) from degraded
+            //     `DIRECT` (`prev_observed_actual_relay` was `None` or `"DIRECT"`) back onto a
+            //     healthy concrete relay: drain overseas tunnels still trapped on degraded
+            //     `DIRECT` inside `PREACCEL_SELECT_GROUP`/`PREACCEL_FALLBACK_GROUP`.
+            let prev_was_direct_or_unknown = prev_observed_actual_relay
+                .map(str::trim)
+                .is_none_or(|n| n.is_empty() || n.eq_ignore_ascii_case("DIRECT"));
+            let curr_actual_healthy = curr_actual.is_some_and(|active_name| {
+                !snapshot
+                    .samples
+                    .iter()
+                    .find(|s| s.proxy_name == active_name)
+                    .is_some_and(is_live_sample_faulty)
+            });
+            if prev_was_direct_or_unknown
+                && curr_actual_healthy
+                && !drained_degraded_relays.contains(PREACCEL_DEGRADED_DIRECT_TOKEN)
+            {
+                push_target(PREACCEL_DEGRADED_DIRECT_TOKEN);
             }
 
             // 2. First-observation safety net:
@@ -2377,14 +2480,30 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                 );
                 guard_state.last_observed_actual_relay = snapshot.effective_relay_name.clone();
                 if !faulty_relays.is_empty() {
-                    if is_global_relay_scope {
+                    let has_concrete_faulty = faulty_relays
+                        .iter()
+                        .any(|r| r != PREACCEL_DEGRADED_DIRECT_TOKEN);
+                    let only_degraded_direct = !has_concrete_faulty
+                        && faulty_relays
+                            .iter()
+                            .any(|r| r == PREACCEL_DEGRADED_DIRECT_TOKEN);
+                    if is_global_relay_scope && has_concrete_faulty {
                         observed_global_faulty_relay = true;
+                    }
+                    if is_global_relay_scope || only_degraded_direct {
                         // Pre-arm storm grace before the first DELETE when draining global relay
-                        // zombies (avoid wiping unrelated groups when only sweeping dead affinity
-                        // relays in user-fixed single-relay mode).
+                        // or degraded-DIRECT zombies (avoid wiping unrelated groups when only
+                        // sweeping dead affinity relays in user-fixed single-relay mode).
                         st.reset_all_session_storms_after_relay_failover();
                     }
-                    let context_label = if snapshot.select_target == PREACCEL_FALLBACK_GROUP {
+                    let context_label = if only_degraded_direct {
+                        match snapshot.effective_relay_name.as_deref() {
+                            Some(curr) => format!(
+                                "检测到国内提速已恢复健康中转「{curr}」，清理降级直连遗留隧道"
+                            ),
+                            None => "检测到国内提速已恢复健康中转，清理降级直连遗留隧道".to_string(),
+                        }
+                    } else if snapshot.select_target == PREACCEL_FALLBACK_GROUP {
                         match snapshot.effective_relay_name.as_deref() {
                             Some(curr) => format!(
                                 "检测到「{PREACCEL_FALLBACK_GROUP}」已切至「{curr}」且旧中转已故障/劣化"
@@ -2400,21 +2519,25 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         keep_relay.as_deref(),
                         &healthy_affinity_relays,
                         &context_label,
-                        false,
+                        only_degraded_direct,
                     )
                     .await;
                     if closed > 0 {
                         drained_any = true;
-                        guard_state.last_hold_drain_at = Some(Instant::now());
-                        if is_global_relay_scope {
+                        if has_concrete_faulty {
+                            guard_state.last_hold_drain_at = Some(Instant::now());
+                        }
+                        if is_global_relay_scope || only_degraded_direct {
                             st.reset_all_session_storms_after_relay_failover();
                         }
                         commands::emit_runtime_snapshot(app_h, st);
                     }
                 }
             }
-            if drained_any && is_global_relay_scope {
+            if drained_any && observed_global_faulty_relay && is_global_relay_scope {
                 PreAccelGuardTickOutcome::MitigatedFaultyRelay
+            } else if drained_any {
+                PreAccelGuardTickOutcome::SmoothRestored
             } else if observed_global_faulty_relay {
                 PreAccelGuardTickOutcome::FaultyRelayObserved
             } else {
@@ -2428,13 +2551,16 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             reason,
         } => {
             let from_faulty_relay = !is_control_proxy_entry(from_target);
+            let from_degraded_direct = from_target.trim().eq_ignore_ascii_case("DIRECT")
+                || (from_target.trim() == PREACCEL_FALLBACK_GROUP
+                    && snapshot.effective_relay_name.is_none());
             match st
                 .adapter
                 .select_group_proxy(PREACCEL_SELECT_GROUP, to_relay)
                 .await
             {
                 Ok(()) => {
-                    if from_faulty_relay {
+                    if from_faulty_relay || from_degraded_direct {
                         // Arm 12s storm grace BEFORE draining zombies so Mihomo teardown logs
                         // never race with the watchdog runner.
                         st.reset_all_session_storms_after_relay_failover();
@@ -2451,17 +2577,24 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         );
                     guard_state.last_observed_actual_relay = Some(to_relay.clone());
                     if !faulty_relays.is_empty() {
+                        let drain_label = if from_degraded_direct {
+                            format!("国内提速已从临时降级 DIRECT 恢复并切至「{to_relay}」")
+                        } else {
+                            format!("运行时看门狗熔断切备至「{to_relay}」")
+                        };
                         let closed = drain_guard_zombie_connections_for_faulty_relays(
                             st,
                             &faulty_relays,
                             keep_relay.as_deref(),
                             &healthy_affinity_relays,
-                            &format!("运行时看门狗熔断切备至「{to_relay}」"),
-                            from_faulty_relay,
+                            &drain_label,
+                            from_faulty_relay || from_degraded_direct,
                         )
                         .await;
-                        if closed > 0 && from_faulty_relay {
-                            guard_state.last_hold_drain_at = Some(Instant::now());
+                        if closed > 0 && (from_faulty_relay || from_degraded_direct) {
+                            if from_faulty_relay {
+                                guard_state.last_hold_drain_at = Some(Instant::now());
+                            }
                             st.reset_all_session_storms_after_relay_failover();
                         }
                     }
@@ -2608,20 +2741,41 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                 .await
             {
                 Ok(()) => {
-                    // Smooth recovery back to auto-fallback NEVER severs healthy connections.
-                    let _ = detect_zombie_relays_to_drain_after_tick_with_context(
-                        prev_observed_actual_relay.as_deref(),
-                        &mut guard_state.drained_degraded_relays,
-                        &snapshot,
-                        &decision,
-                        &lb_members,
-                        &healthy_affinity_relays,
-                        false,
-                    );
+                    // Smooth recovery from a healthy pinned backup relay never severs connections,
+                    // whereas recovering from temporary degraded `DIRECT` MUST drain trapped
+                    // overseas tunnels (`DIRECT` + `PREACCEL_SELECT_GROUP`/`PREACCEL_FALLBACK_GROUP`)
+                    // so H2 pools immediately move back onto the recovered domestic relay.
+                    let (faulty_relays, keep_relay) =
+                        detect_zombie_relays_to_drain_after_tick_with_context(
+                            prev_observed_actual_relay.as_deref(),
+                            &mut guard_state.drained_degraded_relays,
+                            &snapshot,
+                            &decision,
+                            &lb_members,
+                            &healthy_affinity_relays,
+                            false,
+                        );
                     guard_state.last_observed_actual_relay = snapshot
                         .fallback_group_now
                         .clone()
                         .or_else(|| Some(recovered_relay.clone()));
+                    if !faulty_relays.is_empty() {
+                        st.reset_all_session_storms_after_relay_failover();
+                        let closed = drain_guard_zombie_connections_for_faulty_relays(
+                            st,
+                            &faulty_relays,
+                            keep_relay.as_deref(),
+                            &healthy_affinity_relays,
+                            &format!(
+                                "国内提速中转已恢复（{recovered_relay}）并切回「{PREACCEL_FALLBACK_GROUP}」"
+                            ),
+                            true,
+                        )
+                        .await;
+                        if closed > 0 {
+                            st.reset_all_session_storms_after_relay_failover();
+                        }
+                    }
                     st.log_app_event(
                         "info",
                         "国内提速",
@@ -3099,7 +3253,10 @@ mod tests {
         );
         assert!(targets_restore.is_empty());
 
-        // 2. Recovering from `DIRECT` to a clean backup via `SwitchToBackup` must NOT drain `DIRECT`.
+        // 2. Recovering from `DIRECT` to a clean backup via `SwitchToBackup` MUST emit the scoped
+        //    `PREACCEL_DEGRADED_DIRECT_TOKEN` (never bare `"DIRECT"`) so trapped overseas tunnels
+        //    under `PREACCEL_SELECT_GROUP`/`PREACCEL_FALLBACK_GROUP` drain while ordinary domestic
+        //    `DIRECT` rules remain 100% untouched.
         let snap_from_direct = PreAccelGuardSnapshot {
             select_target: "DIRECT".to_string(),
             effective_relay_name: None,
@@ -3122,8 +3279,154 @@ mod tests {
             &from_direct_dec,
             &[],
         );
-        assert!(targets_direct.is_empty());
+        assert_eq!(targets_direct, vec![PREACCEL_DEGRADED_DIRECT_TOKEN.to_string()]);
         assert_eq!(keep_direct.as_deref(), Some("Ali-SH-AnyTLS"));
+
+        let mk_conn = |id: &str, chains: &[&str]| ActiveConnection {
+            id: id.to_string(),
+            conn_type: "Inner".to_string(),
+            chains: chains.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        };
+        let conns = vec![
+            mk_conn("c-trapped-select", &["DIRECT", PREACCEL_SELECT_GROUP]),
+            mk_conn(
+                "c-trapped-fallback",
+                &["DIRECT", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP],
+            ),
+            mk_conn("c-plain-direct", &["DIRECT"]),
+            mk_conn("c-domestic-rule", &["DIRECT", "Match"]),
+            mk_conn(
+                "c-already-recovered",
+                &["Ali-SH-AnyTLS", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP],
+            ),
+        ];
+        let empty_aff = HashSet::new();
+        assert_eq!(
+            select_guard_zombie_connection_ids(&conns, &targets_direct, keep_direct.as_deref(), &empty_aff),
+            vec!["c-trapped-select", "c-trapped-fallback"]
+        );
+        // Bare `"DIRECT"` passed directly must still select ZERO connections.
+        assert!(
+            select_guard_zombie_connection_ids(
+                &conns,
+                &["DIRECT".to_string()],
+                keep_direct.as_deref(),
+                &empty_aff,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn guard_restore_from_direct_and_hold_fallback_self_heal_drain_only_preaccel_degraded_direct_tunnels()
+    {
+        let mut drained = HashSet::new();
+        let empty_aff = HashSet::new();
+        let mk_conn = |id: &str, chains: &[&str]| ActiveConnection {
+            id: id.to_string(),
+            conn_type: "Inner".to_string(),
+            chains: chains.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        };
+        let conns = vec![
+            mk_conn("c-h2-direct-pool", &["DIRECT", PREACCEL_SELECT_GROUP]),
+            mk_conn(
+                "c-h2-fallback-direct",
+                &["DIRECT", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP],
+            ),
+            mk_conn("c-qq-direct", &["DIRECT"]),
+            mk_conn("c-cn-site", &["DIRECT", "国内直连"]),
+            mk_conn(
+                "c-new-sh",
+                &["TX-SH-AnyTLS", PREACCEL_FALLBACK_GROUP, PREACCEL_SELECT_GROUP],
+            ),
+        ];
+
+        // Case 1: 03:56 DegradeToDirect -> 03:58 RestoreAutoFallback { from_target: "DIRECT" }.
+        let snap_restore_from_direct = PreAccelGuardSnapshot {
+            select_target: "DIRECT".to_string(),
+            effective_relay_name: None,
+            fallback_group_now: Some("TX-SH-AnyTLS".to_string()),
+            samples: vec![sample("TX-SH-AnyTLS", Some(18), false)],
+        };
+        let restore_from_direct_dec = PreAccelGuardDecision::RestoreAutoFallback {
+            from_target: "DIRECT".to_string(),
+            recovered_relay: "TX-SH-AnyTLS".to_string(),
+            recovered_delay_ms: 18,
+            reason: "recovered from DIRECT".to_string(),
+        };
+        let (targets_r, keep_r) = detect_zombie_relays_to_drain_after_tick(
+            None,
+            &mut drained,
+            &snap_restore_from_direct,
+            &restore_from_direct_dec,
+            &[],
+        );
+        assert_eq!(targets_r, vec![PREACCEL_DEGRADED_DIRECT_TOKEN.to_string()]);
+        assert_eq!(keep_r.as_deref(), Some("TX-SH-AnyTLS"));
+        assert_eq!(
+            select_guard_zombie_connection_ids(&conns, &targets_r, keep_r.as_deref(), &empty_aff),
+            vec!["c-h2-direct-pool", "c-h2-fallback-direct"]
+        );
+
+        // Case 2: Mihomo-internal fallback degrades to DIRECT (`effective_relay_name == None`),
+        // which re-arms degraded-DIRECT cleanup, then self-heals to `TX-SH-AnyTLS` under `Hold`.
+        let snap_fb_degraded = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: None,
+            fallback_group_now: None,
+            samples: vec![sample("TX-SH-AnyTLS", None, false)],
+        };
+        let (targets_deg, _) = detect_zombie_relays_to_drain_after_tick(
+            Some("TX-SH-AnyTLS"),
+            &mut drained,
+            &snap_fb_degraded,
+            &PreAccelGuardDecision::Hold,
+            &[],
+        );
+        // Drains the newly dead concrete relay `TX-SH-AnyTLS`, while NEVER draining `DIRECT` itself
+        // while degraded on `DIRECT`, and re-arms `PREACCEL_DEGRADED_DIRECT_TOKEN` for recovery.
+        assert_eq!(targets_deg, vec!["TX-SH-AnyTLS".to_string()]);
+        assert!(!targets_deg.iter().any(|t| t == PREACCEL_DEGRADED_DIRECT_TOKEN));
+        assert!(!drained.contains(PREACCEL_DEGRADED_DIRECT_TOKEN));
+
+        let snap_fb_healed = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("TX-SH-AnyTLS".to_string()),
+            fallback_group_now: Some("TX-SH-AnyTLS".to_string()),
+            samples: vec![sample("TX-SH-AnyTLS", Some(19), false)],
+        };
+        let (targets_heal, keep_heal) = detect_zombie_relays_to_drain_after_tick(
+            None,
+            &mut drained,
+            &snap_fb_healed,
+            &PreAccelGuardDecision::Hold,
+            &[],
+        );
+        assert_eq!(targets_heal, vec![PREACCEL_DEGRADED_DIRECT_TOKEN.to_string()]);
+        assert_eq!(keep_heal.as_deref(), Some("TX-SH-AnyTLS"));
+
+        // Must bypass the 120s Hold anti-ping-pong cooldown so degraded DIRECT tunnels never linger.
+        let t0 = Instant::now();
+        let kept_in_cooldown = apply_hold_anti_pingpong_filter_and_reconcile_drained(
+            targets_heal.clone(),
+            &snap_fb_healed.samples,
+            &mut drained,
+            Some(t0),
+            t0 + Duration::from_secs(30),
+        );
+        assert_eq!(kept_in_cooldown, vec![PREACCEL_DEGRADED_DIRECT_TOKEN.to_string()]);
+
+        // Subsequent Hold tick while steady on `TX-SH-AnyTLS` must NOT re-emit the token.
+        let (targets_steady, _) = detect_zombie_relays_to_drain_after_tick(
+            Some("TX-SH-AnyTLS"),
+            &mut drained,
+            &snap_fb_healed,
+            &PreAccelGuardDecision::Hold,
+            &[],
+        );
+        assert!(targets_steady.is_empty());
     }
 
     #[test]

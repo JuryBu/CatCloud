@@ -26,6 +26,15 @@ pub const PREACCEL_LB_GROUP: &str = PREACCEL_LB_GROUP_NAME;
 /// Intentionally contains `"预加速"` so existing prefix/substring classifiers recognize it.
 pub const PREACCEL_AFFINITY_GROUP_PREFIX: &str = "🎯 预加速亲和 · ";
 
+/// Internal sentinel token representing overseas tunnels trapped on temporary degraded `DIRECT`
+/// fallback inside `PREACCEL_SELECT_GROUP` / `PREACCEL_FALLBACK_GROUP`.
+///
+/// Kept distinct from bare `"DIRECT"` so control-entry guards (`is_control_proxy_entry` /
+/// `is_preaccel_control_proxy_name`) continue rejecting bare `"DIRECT"` everywhere, guaranteeing
+/// ordinary domestic `DIRECT` connections (QQ/WeChat, local services, domestic sites) can NEVER
+/// be torn down accidentally.
+pub const PREACCEL_DEGRADED_DIRECT_TOKEN: &str = "__catcloud_preaccel_degraded_direct__";
+
 /// Return `true` when `name` refers to any CatCloud-managed pre-acceleration `dialer-proxy`
 /// target group (global entry, fallback, load-balance, or per-host affinity group).
 pub fn is_preaccel_dialer_target(name: &str) -> bool {
@@ -34,6 +43,33 @@ pub fn is_preaccel_dialer_target(name: &str) -> bool {
         || trimmed == PREACCEL_FALLBACK_GROUP
         || trimmed == PREACCEL_LB_GROUP
         || trimmed.starts_with(PREACCEL_AFFINITY_GROUP_PREFIX)
+}
+
+/// Return `true` when an active Mihomo connection's `chains` represents an overseas exit tunnel
+/// stuck on degraded `DIRECT` fallback through the global pre-acceleration selector/fallback group.
+///
+/// Ordinary domestic `DIRECT` rules (e.g. `["DIRECT"]`, `["DIRECT", "Match"]`) NEVER traverse
+/// `PREACCEL_SELECT_GROUP` or `PREACCEL_FALLBACK_GROUP`, so this predicate strictly isolates
+/// degraded pre-acceleration tunnels.
+pub fn is_preaccel_degraded_direct_chain(chains: &[String]) -> bool {
+    let has_direct = chains.iter().any(|c| c.trim().eq_ignore_ascii_case("DIRECT"));
+    if !has_direct {
+        return false;
+    }
+    chains.iter().any(|c| {
+        let trimmed = c.trim();
+        trimmed == PREACCEL_SELECT_GROUP || trimmed == PREACCEL_FALLBACK_GROUP
+    })
+}
+
+/// Human-readable display label for drained relay tokens in user-facing `[国内提速]` event logs.
+pub fn format_preaccel_drain_target_label(name: &str) -> &str {
+    let trimmed = name.trim();
+    if trimmed == PREACCEL_DEGRADED_DIRECT_TOKEN {
+        "临时降级 DIRECT"
+    } else {
+        trimmed
+    }
 }
 
 /// Unified pre-acceleration target decision for a single business proxy node.
@@ -2371,6 +2407,43 @@ mod degradation_tests {
             members.contains(&mapped.as_str()),
             "compiled fallback group must contain sanitized relay name; got: {:?}",
             members
+        );
+    }
+
+    #[test]
+    fn degraded_direct_chain_predicate_matches_only_preaccel_fallback_tunnels() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert!(is_preaccel_degraded_direct_chain(&s(&[
+            "DIRECT",
+            PREACCEL_SELECT_GROUP
+        ])));
+        assert!(is_preaccel_degraded_direct_chain(&s(&[
+            "direct",
+            PREACCEL_FALLBACK_GROUP,
+            PREACCEL_SELECT_GROUP
+        ])));
+        assert!(is_preaccel_degraded_direct_chain(&s(&[
+            "DIRECT",
+            PREACCEL_SELECT_GROUP,
+            "TW-05"
+        ])));
+
+        // Negative cases: ordinary domestic DIRECT rules & healthy relay chains MUST NOT match.
+        assert!(!is_preaccel_degraded_direct_chain(&s(&["DIRECT"])));
+        assert!(!is_preaccel_degraded_direct_chain(&s(&["DIRECT", "Match"])));
+        assert!(!is_preaccel_degraded_direct_chain(&s(&["DIRECT", "国内直连"])));
+        assert!(!is_preaccel_degraded_direct_chain(&s(&[
+            "Ali-SH-AnyTLS",
+            PREACCEL_FALLBACK_GROUP,
+            PREACCEL_SELECT_GROUP
+        ])));
+        assert_eq!(
+            format_preaccel_drain_target_label(PREACCEL_DEGRADED_DIRECT_TOKEN),
+            "临时降级 DIRECT"
+        );
+        assert_eq!(
+            format_preaccel_drain_target_label("Ali-SH-AnyTLS"),
+            "Ali-SH-AnyTLS"
         );
     }
 }

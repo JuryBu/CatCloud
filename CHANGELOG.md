@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.4] - 2026-12-12
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.4-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.4-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.4-windows-arm64-setup.exe` 或 `CatCloud-0.3.4-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.4-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.4-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 国内提速自临时降级 DIRECT 恢复时精准清理残留直连僵尸隧道
+- **修复国内提速短暂降级至 `DIRECT` 后恢复健康中转时，复用 HTTP/2 连接池仍死锁在低速裸直连上的问题**：
+  - 在核心预加速模块新增唯一真源识别规则 `is_preaccel_degraded_direct_chain` 与专用内部令牌 `PREACCEL_DEGRADED_DIRECT_TOKEN`：仅精准识别连接链同时经过 `DIRECT` 与 `⚡ 国内预加速入口` / `🔄 预加速自动双活` 的降级跨境隧道，同时保持原有对裸 `DIRECT` 的严格拦截不变量，100% 保护普通国内直连（IM、国内站点与本地服务）永不被误断。
+  - 全面打通运行时看门狗恢复链路（从 `DIRECT` 切回自动双活、从 `DIRECT` 切至健康备线、以及内核内部 `fallback` 自愈且自动穿透 120s 冷却防抖）与控制面切换链路（恢复自动调度、手动指定中转、顺位重排与测速自动切备），并在清理前后提前开启风暴宽限窗防误杀海外出口节点。
+
 ## [0.3.3] - 2026-12-11
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
