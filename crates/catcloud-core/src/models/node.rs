@@ -1458,18 +1458,104 @@ pub struct ProbeSnapshot {
     pub last_instability_at: Option<String>,
 }
 
+/// Minimum elapsed observation time (30 minutes) after a single isolated 6h session storm
+/// before a freshly re-verified healthy node can rehabilitate back to `instability_tier == 0`.
+pub const SINGLE_STORM_REHAB_MIN_AGE_SECS: i64 = 30 * 60;
+
+/// Minimum sustained upload speed (Mbps) required when a node carries upload measurements
+/// in order to rehabilitate from a single isolated 6h session storm back to `instability_tier == 0`.
+pub const SINGLE_STORM_REHAB_MIN_UP_MBPS: f64 = 6.0;
+
+/// Minimum download speed (Mbps) required when a node carries download measurements in order
+/// to rehabilitate from a single isolated 6h session storm back to `instability_tier == 0`.
+pub const SINGLE_STORM_REHAB_MIN_DOWN_MBPS: f64 = 2.0;
+
 /// Shared instability ranking tier derived from persisted 24-hour runtime watchdog events:
-/// - `0`: stable (no recent 6h session storm and < 2 instability events in 24h)
-/// - `1`: unstable observation tier (at least 1 `session_storm` in the last 6h, OR >= 2 total
-///   confirmed `session_storm` / `total_outage` events in the last 24h)
+/// - `0`: stable (no recent 6h session storm and < 2 instability events in 24h; OR a single
+///   isolated 24h/6h storm whose recovery window `>= 30m` has elapsed AND that passed a fresh
+///   healthy probe strictly after `last_instability_at` without throughput degradation)
+/// - `1`: unstable observation tier (repeat offender `>= 2` instability events in 24h, `>= 2`
+///   storms in 6h, or an unrehabilitated recent 6h session storm)
 pub fn node_instability_tier(snap: Option<&ProbeSnapshot>) -> u8 {
+    node_instability_tier_at(snap, Utc::now())
+}
+
+/// Deterministic timestamp-parameterized implementation of [`node_instability_tier`].
+pub fn node_instability_tier_at(snap: Option<&ProbeSnapshot>, now_utc: DateTime<Utc>) -> u8 {
     let Some(s) = snap else {
         return 0;
     };
-    if s.recent_6h_storm_count > 0 || s.recent_instability_count >= 2 {
-        1
-    } else {
+    // Chronic / repeat offenders (>= 2 events in 24h or >= 2 storms in 6h) always remain Tier 1.
+    if s.recent_instability_count >= 2 || s.recent_6h_storm_count >= 2 {
+        return 1;
+    }
+    if s.recent_6h_storm_count == 0 {
+        return 0;
+    }
+    // Single isolated 6h storm (`recent_instability_count <= 1 && recent_6h_storm_count == 1`):
+    // allow rehabilitation back to Tier 0 only after the 30-minute observation window AND a fresh
+    // post-storm healthy probe proves the node has genuinely recovered (eliminating survivor bias
+    // against high-traffic primary nodes that encountered one upstream redial).
+    if is_single_storm_rehabilitated(s, now_utc) {
         0
+    } else {
+        1
+    }
+}
+
+fn is_single_storm_rehabilitated(s: &ProbeSnapshot, now_utc: DateTime<Utc>) -> bool {
+    if !s.ok {
+        return false;
+    }
+    let Some(last_inst_utc) = s.last_instability_at.as_deref().and_then(parse_tested_at_utc) else {
+        return false;
+    };
+    let rehab_ready_at =
+        last_inst_utc + chrono::Duration::seconds(SINGLE_STORM_REHAB_MIN_AGE_SECS);
+    if now_utc < rehab_ready_at {
+        return false;
+    }
+    if s.per_probe_ok.get("builtin_upload") == Some(&false)
+        || s.per_probe_ok.get("builtin_download") == Some(&false)
+        || s.per_probe_ok.get("builtin_latency") == Some(&false)
+        || s.per_probe_ok.get("builtin_keepalive_60s") == Some(&false)
+    {
+        return false;
+    }
+    if let Some(up) = s.up_mbps {
+        if !up.is_finite() || up < SINGLE_STORM_REHAB_MIN_UP_MBPS {
+            return false;
+        }
+    }
+    if let Some(down) = s.down_mbps {
+        if !down.is_finite() || down < SINGLE_STORM_REHAB_MIN_DOWN_MBPS {
+            return false;
+        }
+    }
+    let probe_tested_after_cooldown = |pid: &str| -> bool {
+        s.per_probe_ok.get(pid) == Some(&true)
+            && s.per_probe_tested_at
+                .get(pid)
+                .and_then(|ts| parse_tested_at_utc(ts))
+                .is_some_and(|ts| ts >= rehab_ready_at)
+    };
+    let has_upload_record =
+        s.up_mbps.is_some() || s.per_probe_tested_at.contains_key("builtin_upload");
+    if has_upload_record {
+        // Require a fresh passing upload probe taken AFTER the 30-minute cooldown with valid >= 6 Mbps speed.
+        s.up_mbps
+            .is_some_and(|u| u.is_finite() && u >= SINGLE_STORM_REHAB_MIN_UP_MBPS)
+            && probe_tested_after_cooldown("builtin_upload")
+    } else {
+        // Without upload records, never rehabilitate on lightweight 204 latency alone (half-dead
+        // nodes frequently flash green on 204): require a post-cooldown passing download (>= 2 Mbps)
+        // or 60s keepalive probe.
+        let dl_ok = probe_tested_after_cooldown("builtin_download")
+            && s.down_mbps
+                .is_some_and(|d| d.is_finite() && d >= SINGLE_STORM_REHAB_MIN_DOWN_MBPS);
+        let ka_ok = probe_tested_after_cooldown("builtin_keepalive_60s")
+            && s.keepalive_60s_ok != Some(false);
+        dl_ok || ka_ok
     }
 }
 
@@ -2667,5 +2753,116 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn single_isolated_storm_rehabilitates_only_after_30m_and_fresh_healthy_probe() {
+        let now = Utc::now();
+        let storm_at_90m = (now - chrono::Duration::minutes(90)).to_rfc3339();
+        let storm_at_15m = (now - chrono::Duration::minutes(15)).to_rfc3339();
+        let probe_after_storm = (now - chrono::Duration::minutes(10)).to_rfc3339();
+        let probe_before_storm = (now - chrono::Duration::minutes(120)).to_rfc3339();
+
+        // Case 1: Single isolated storm 90m ago + fresh passing upload (>= 6 Mbps) strictly after storm -> Tier 0.
+        let mut rehab = ProbeSnapshot {
+            node_id: "hi-net".to_string(),
+            ok: true,
+            up_mbps: Some(36.2),
+            down_mbps: Some(28.0),
+            recent_instability_count: 1,
+            recent_storm_count: 1,
+            recent_6h_storm_count: 1,
+            last_instability_at: Some(storm_at_90m.clone()),
+            ..Default::default()
+        };
+        rehab.per_probe_ok.insert("builtin_upload".to_string(), true);
+        rehab
+            .per_probe_tested_at
+            .insert("builtin_upload".to_string(), probe_after_storm.clone());
+        assert_eq!(node_instability_tier_at(Some(&rehab), now), 0);
+
+        // Case 2: Same single storm only 15m ago (< 30m observation window) -> stays Tier 1.
+        let mut too_soon = rehab.clone();
+        too_soon.last_instability_at = Some(storm_at_15m);
+        assert_eq!(node_instability_tier_at(Some(&too_soon), now), 1);
+
+        // Case 3: Probe timestamp predates the storm -> stays Tier 1.
+        let mut stale_probe = rehab.clone();
+        stale_probe
+            .per_probe_tested_at
+            .insert("builtin_upload".to_string(), probe_before_storm);
+        assert_eq!(node_instability_tier_at(Some(&stale_probe), now), 1);
+
+        // Case 4: Repeat offender (>= 2 events in 24h) NEVER rehabilitates even after fresh probe -> stays Tier 1.
+        let mut repeat = rehab.clone();
+        repeat.recent_instability_count = 2;
+        assert_eq!(node_instability_tier_at(Some(&repeat), now), 1);
+
+        // Case 5: Post-storm upload degraded (< 6 Mbps) -> stays Tier 1.
+        let mut slow_up = rehab.clone();
+        slow_up.up_mbps = Some(3.1);
+        assert_eq!(node_instability_tier_at(Some(&slow_up), now), 1);
+
+        // Case 6: Post-storm download failed -> stays Tier 1.
+        let mut bad_dl = rehab.clone();
+        bad_dl
+            .per_probe_ok
+            .insert("builtin_download".to_string(), false);
+        assert_eq!(node_instability_tier_at(Some(&bad_dl), now), 1);
+
+        // Case 7 (counterexample): Probe ran 1m after storm (inside 30m cooldown) -> MUST stay
+        // Tier 1 even after 90m have elapsed without a post-cooldown re-probe.
+        let probe_1m_after_storm = (now - chrono::Duration::minutes(89)).to_rfc3339();
+        let mut early_probe = rehab.clone();
+        early_probe
+            .per_probe_tested_at
+            .insert("builtin_upload".to_string(), probe_1m_after_storm);
+        assert_eq!(node_instability_tier_at(Some(&early_probe), now), 1);
+
+        // Case 8 (counterexample): `builtin_upload` ok=true with missing `up_mbps` -> MUST stay Tier 1.
+        let mut missing_up = rehab.clone();
+        missing_up.up_mbps = None;
+        assert_eq!(node_instability_tier_at(Some(&missing_up), now), 1);
+
+        // Case 9 (counterexample): Latency-only 204 probe MUST NOT rehabilitate a storm node.
+        let mut lat_only = ProbeSnapshot {
+            node_id: "lat-only".to_string(),
+            ok: true,
+            latency_ms: Some(95.0),
+            recent_instability_count: 1,
+            recent_storm_count: 1,
+            recent_6h_storm_count: 1,
+            last_instability_at: Some(storm_at_90m.clone()),
+            ..Default::default()
+        };
+        lat_only
+            .per_probe_ok
+            .insert("builtin_latency".to_string(), true);
+        lat_only
+            .per_probe_tested_at
+            .insert("builtin_latency".to_string(), probe_after_storm.clone());
+        assert_eq!(node_instability_tier_at(Some(&lat_only), now), 1);
+
+        // Case 10: Without upload probes, a post-cooldown passing download (>= 2 Mbps) or 60s
+        // keepalive probe DOES rehabilitate back to Tier 0.
+        let mut dl_rehab = lat_only.clone();
+        dl_rehab.down_mbps = Some(18.5);
+        dl_rehab
+            .per_probe_ok
+            .insert("builtin_download".to_string(), true);
+        dl_rehab
+            .per_probe_tested_at
+            .insert("builtin_download".to_string(), probe_after_storm.clone());
+        assert_eq!(node_instability_tier_at(Some(&dl_rehab), now), 0);
+
+        let mut ka_rehab = lat_only;
+        ka_rehab.keepalive_60s_ok = Some(true);
+        ka_rehab
+            .per_probe_ok
+            .insert("builtin_keepalive_60s".to_string(), true);
+        ka_rehab
+            .per_probe_tested_at
+            .insert("builtin_keepalive_60s".to_string(), probe_after_storm);
+        assert_eq!(node_instability_tier_at(Some(&ka_rehab), now), 0);
     }
 }

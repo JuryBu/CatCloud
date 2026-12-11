@@ -493,6 +493,7 @@ pub(super) fn has_verified_fast_clean_standby(
         };
         if !snap.ok
             || commands::google_purity_tier(Some(snap)) != 0
+            || snap.recent_instability_count > 0
             || node_instability_tier(Some(snap)) != 0
             || sustained_upload_tier(Some(snap)) != 0
         {

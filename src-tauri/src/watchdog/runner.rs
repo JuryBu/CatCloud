@@ -27,6 +27,7 @@ use super::policy::{
 };
 use super::preaccel_guard::{
     PreAccelGuardState, PreAccelGuardTickOutcome, maybe_run_preaccel_guard_tick,
+    sync_enabled_relay_endpoints_from_db,
 };
 use super::probes::{
     maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput,
@@ -111,6 +112,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
         let mut storm_strikes: HashMap<(String, String), VecDeque<Instant>> = HashMap::new();
         let mut last_ht_recovery_refresh_at: HashMap<String, Instant> = HashMap::new();
         let mut preaccel_guard_state = PreAccelGuardState::default();
+        if let Some(st) = app_h.try_state::<AppState>() {
+            sync_enabled_relay_endpoints_from_db(&st);
+        }
 
         loop {
             let wake_notify = app_h
@@ -148,6 +152,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             if cfg.proxy_mode == ProxyMode::Direct {
                 let _ = st.drain_session_storm_alerts();
                 let _ = st.drain_l1_stall_alerts();
+                let _ = st.drain_relay_dial_alerts();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 preaccel_guard_state.reset();
@@ -157,6 +162,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             if !st.adapter.has_live_controller().await {
                 let _ = st.drain_session_storm_alerts();
                 let _ = st.drain_l1_stall_alerts();
+                let _ = st.drain_relay_dial_alerts();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 preaccel_guard_state.reset();
@@ -166,6 +172,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             if !rt.running {
                 let _ = st.drain_session_storm_alerts();
                 let _ = st.drain_l1_stall_alerts();
+                let _ = st.drain_relay_dial_alerts();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 preaccel_guard_state.reset();
@@ -174,10 +181,15 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
 
             let mut pending_storms = st.drain_session_storm_alerts();
             let mut pending_l1_stalls = st.drain_l1_stall_alerts();
+            let pending_relay_dial_alerts = st.drain_relay_dial_alerts();
             let high_throughput = is_watchdog_high_throughput(&st);
             let mut has_pending_storms = !pending_storms.is_empty();
             let has_pending_l1_stalls = !pending_l1_stalls.is_empty();
+            let has_relay_dial_alerts = !pending_relay_dial_alerts.is_empty();
+            // Keep overseas urgent alerts strictly decoupled from domestic relay-dial alerts so
+            // a one-off relay dial timeout never bypasses Guard #1 for overseas probing.
             let mut has_urgent_alerts = has_pending_storms || has_pending_l1_stalls;
+            let has_any_wake_reason = has_urgent_alerts || has_relay_dial_alerts;
 
             let secret = st.adapter.controller_secret().await;
             let ctrl_host = match rt.controller_host.trim() {
@@ -187,10 +199,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             };
 
             // Domestic pre-acceleration runtime health guard: runs at most once every 45s (or
-            // promptly during confirmed session storms) when `preaccel.enabled && auto_failover`,
-            // failing over broken/high-latency/degraded relays before overseas node checks run.
+            // promptly during confirmed session storms / live relay dial failures) when
+            // `preaccel.enabled && auto_failover`, failing over broken/E2E-blackhole/degraded
+            // relays before overseas node checks run.
             let mut relay_guard_outcome = PreAccelGuardTickOutcome::Noop;
-            if !(woken_by_signal && !has_urgent_alerts) {
+            if !(woken_by_signal && !has_any_wake_reason) {
                 relay_guard_outcome = maybe_run_preaccel_guard_tick(
                     &app_h,
                     &st,
@@ -200,6 +213,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     rt.controller_port,
                     &secret,
                     has_pending_storms,
+                    &pending_relay_dial_alerts,
                     high_throughput,
                     &mut preaccel_guard_state,
                 )

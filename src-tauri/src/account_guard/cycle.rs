@@ -445,6 +445,7 @@ pub(super) async fn run_guard_cycle(
     mode: GuardCycleMode,
     last_periodic_run_at: Option<Instant>,
     backoffs: &mut GuardBackoffTracker,
+    bypass_busy_active_only: bool,
 ) -> Result<GuardCycleOutcome, String> {
     let manual = matches!(mode, GuardCycleMode::Manual);
     let cfg = st.snapshot_config();
@@ -478,7 +479,7 @@ pub(super) async fn run_guard_cycle(
     if st.probe_running.load(Ordering::SeqCst) {
         return Err("当前正在进行批量测速，请稍后再试".to_string());
     }
-    if !manual && is_high_throughput_busy(st) {
+    if !manual && !bypass_busy_active_only && is_high_throughput_busy(st) {
         tracing::debug!("runtime account guard deferred: active high-throughput transfer");
         return Err("deferred_high_throughput".to_string());
     }
@@ -541,14 +542,16 @@ pub(super) async fn run_guard_cycle(
         for &s in &target.required_services {
             push_unique_service(entry, s);
         }
-        for pre in &target.prewarm_candidates {
-            if !manual && backoffs.is_node_in_inconclusive_backoff(&pre.id, select_now_inst) {
-                continue;
-            }
-            node_map.entry(pre.id.clone()).or_insert_with(|| pre.clone());
-            let pentry = svc_union.entry(pre.id.clone()).or_default();
-            for &s in &target.required_services {
-                push_unique_service(pentry, s);
+        if !bypass_busy_active_only {
+            for pre in &target.prewarm_candidates {
+                if !manual && backoffs.is_node_in_inconclusive_backoff(&pre.id, select_now_inst) {
+                    continue;
+                }
+                node_map.entry(pre.id.clone()).or_insert_with(|| pre.clone());
+                let pentry = svc_union.entry(pre.id.clone()).or_default();
+                for &s in &target.required_services {
+                    push_unique_service(pentry, s);
+                }
             }
         }
     }
@@ -643,50 +646,61 @@ pub(super) async fn run_guard_cycle(
     persist_confirmed_reports(app, st, &reports);
 
     // Log a concise per-group standby sweep summary when background candidate pool checks ran.
-    for &idx in &selected_indices {
-        let target = &targets[idx];
-        let Some(ref group) = target.group else {
-            continue;
-        };
-        if target.prewarm_candidates.is_empty() {
-            continue;
-        }
-        let mut clean_n = 0usize;
-        let mut risk_n = 0usize;
-        let mut inc_n = 0usize;
-        let mut risk_names: Vec<&str> = Vec::new();
-        for cand in &target.prewarm_candidates {
-            match reports.get(&cand.id).map(|r| &r.verdict) {
-                Some(AccountGuardVerdict::Clean { .. }) => clean_n += 1,
-                Some(AccountGuardVerdict::RiskDetected { .. }) => {
-                    risk_n += 1;
-                    risk_names.push(cand.name.as_str());
+    if !bypass_busy_active_only {
+        for &idx in &selected_indices {
+            let target = &targets[idx];
+            let Some(ref group) = target.group else {
+                continue;
+            };
+            if target.prewarm_candidates.is_empty() {
+                continue;
+            }
+            let mut clean_n = 0usize;
+            let mut risk_n = 0usize;
+            let mut inc_n = 0usize;
+            let mut risk_names: Vec<&str> = Vec::new();
+            for cand in &target.prewarm_candidates {
+                match reports.get(&cand.id).map(|r| &r.verdict) {
+                    Some(AccountGuardVerdict::Clean { .. }) => clean_n += 1,
+                    Some(AccountGuardVerdict::RiskDetected { .. }) => {
+                        risk_n += 1;
+                        risk_names.push(cand.name.as_str());
+                    }
+                    _ => inc_n += 1,
                 }
-                _ => inc_n += 1,
+            }
+            let total = target.prewarm_candidates.len();
+            if risk_n > 0 {
+                st.log_app_event(
+                    "warning",
+                    "保号守卫",
+                    &format!(
+                        "分组「{}」后台候选池巡检完成（{total} 个备用）：纯净热备 {clean_n}、检出送中/受限 {risk_n}（{}）、待复核 {inc_n}",
+                        group.name,
+                        risk_names.join("、")
+                    ),
+                );
+            } else if matches!(mode, GuardCycleMode::FullPeriodic | GuardCycleMode::Manual) {
+                st.log_app_event(
+                    "info",
+                    "保号守卫",
+                    &format!(
+                        "分组「{}」后台候选池巡检完成（{total} 个备用）：纯净热备 {clean_n}、待复核 {inc_n}",
+                        group.name
+                    ),
+                );
             }
         }
-        let total = target.prewarm_candidates.len();
-        if risk_n > 0 {
-            st.log_app_event(
-                "warning",
-                "保号守卫",
-                &format!(
-                    "分组「{}」后台候选池巡检完成（{total} 个备用）：纯净热备 {clean_n}、检出送中/受限 {risk_n}（{}）、待复核 {inc_n}",
-                    group.name,
-                    risk_names.join("、")
-                ),
-            );
-        } else if matches!(mode, GuardCycleMode::FullPeriodic | GuardCycleMode::Manual) {
-            st.log_app_event(
-                "info",
-                "保号守卫",
-                &format!(
-                    "分组「{}」后台候选池巡检完成（{total} 个备用）：纯净热备 {clean_n}、待复核 {inc_n}",
-                    group.name
-                ),
-            );
-        }
     }
+
+    // Snapshot active targets that were in inconclusive retry backoff BEFORE clearing backoffs,
+    // so an automatic retry returning `Clean` emits a clear `[info]` recovery log line instead of
+    // leaving a silent observability gap after an earlier "（120 秒后再试）" entry.
+    let recovered_from_inconclusive: HashSet<String> = probed_active_node_ids
+        .iter()
+        .filter(|nid| backoffs.inconclusive_count(nid) > 0)
+        .cloned()
+        .collect();
 
     // Advance tiered backoff (120s -> 300s -> 600s) once per actually probed active target node
     // whose verdict is neither `Clean` nor `RiskDetected` (including `Inconclusive` or missing
@@ -809,6 +823,26 @@ pub(super) async fn run_guard_cycle(
                         target.active_node.name
                     );
                     last_action_summary = Some(summary.clone());
+                    push_recent_event(
+                        &mut prev_status.recent_events,
+                        AccountGuardEventDto {
+                            timestamp: Utc::now().to_rfc3339(),
+                            kind: "protected".to_string(),
+                            target_label,
+                            from_node_name: Some(target.active_node.name.clone()),
+                            to_node_name: None,
+                            reasons: Vec::new(),
+                            closed_connections: 0,
+                            summary,
+                        },
+                    );
+                } else if recovered_from_inconclusive.contains(&target.active_node.id) {
+                    let summary = format!(
+                        "{target_label}节点「{}」退避复核已复绿通过（出口 {loc}，IP 评级 {risk}）",
+                        target.active_node.name
+                    );
+                    last_action_summary = Some(summary.clone());
+                    st.log_app_event("info", "保号守卫", &summary);
                     push_recent_event(
                         &mut prev_status.recent_events,
                         AccountGuardEventDto {

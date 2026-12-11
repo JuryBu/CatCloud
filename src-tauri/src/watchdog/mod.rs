@@ -15,8 +15,9 @@ mod storm;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use preaccel_guard::sync_enabled_relay_endpoints_from_db;
 pub(crate) use runner::spawn_group_strategy_watchdog;
-pub use storm::{SessionStormAlert, SessionStormTracker};
+pub use storm::{RelayDialAlert, SessionStormAlert, SessionStormTracker};
 
 pub(super) const WATCHDOG_PROBE_PRIMARY_URL: &str = "https://www.gstatic.com/generate_204";
 pub(super) const WATCHDOG_PROBE_SECONDARY_URL: &str = "https://cp.cloudflare.com/generate_204";
@@ -43,3 +44,7 @@ pub(super) const WATCHDOG_STORM_STRIKE_THRESHOLD: u32 = 2;
 pub(super) const WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP: usize = 64;
 pub(super) const WATCHDOG_STORM_MAX_TRACKED_GROUPS: usize = 32;
 pub(super) const WATCHDOG_STORM_WAKE_DEBOUNCE_MS: u64 = 1200;
+pub(super) const WATCHDOG_RELAY_DIAL_WINDOW: Duration = Duration::from_secs(120);
+pub(super) const WATCHDOG_RELAY_DIAL_ALERT_TTL: Duration = Duration::from_secs(60);
+pub(super) const WATCHDOG_RELAY_DIAL_MAX_ENDPOINTS: usize = 32;
+pub(super) const WATCHDOG_RELAY_DIAL_MAX_TIMESTAMPS: usize = 32;

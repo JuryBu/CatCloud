@@ -60,8 +60,11 @@ pub(super) const ACCOUNT_GUARD_FULL_POOL_REFRESH_AGE_SECS: i64 = 15 * 60;
 pub(super) const ACCOUNT_GUARD_HISTORY_DIRTY_SWEEP_AGE_SECS: i64 = 10 * 60;
 pub(super) const ACCOUNT_GUARD_BG_DIRTY_RECHECK_LIMIT: usize = 2;
 pub(super) const ACCOUNT_GUARD_MAX_RECENT_EVENTS: usize = 20;
-pub(super) const ACCOUNT_GUARD_HIGH_THROUGHPUT_THRESHOLD_BPS: u64 = 256 * 1024;
+pub(super) const ACCOUNT_GUARD_HIGH_THROUGHPUT_THRESHOLD_BPS: u64 = 1024 * 1024;
 pub(super) const ACCOUNT_GUARD_HIGH_THROUGHPUT_WINDOW_MS: i64 = 10_000;
+/// Maximum cumulative duration that continuous high-throughput traffic may defer a due
+/// account-guard check before a lightweight active-node-only check (no standby prewarm) runs.
+pub(super) const ACCOUNT_GUARD_MAX_BUSY_DEFER_SECS: u64 = 10 * 60;
 pub(super) const ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS: &[u64] = &[120, 300, 600];
 pub(super) const ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD: usize = 3;
 pub(super) const ACCOUNT_GUARD_L1_STALL_ALERT_COOLDOWN_SECS: u64 = 15 * 60;
@@ -75,6 +78,54 @@ pub enum PreSwitchVerifyOutcome {
     Clean,
     RiskDetected { reasons: Vec<String> },
     Inconclusive { reason: String },
+}
+
+pub(crate) fn should_force_active_only_after_busy_defer(
+    busy_deferred_since: Option<Instant>,
+    now: Instant,
+) -> bool {
+    busy_deferred_since.is_some_and(|since| {
+        now.saturating_duration_since(since) >= Duration::from_secs(ACCOUNT_GUARD_MAX_BUSY_DEFER_SECS)
+    })
+}
+
+/// Update `busy_deferred_since` after a guard cycle finishes:
+/// - On `Err(_)` (e.g. `busy` or `cancelled`), preserve the existing defer start timestamp so a
+///   brief lock contention never restarts the 10-minute deferral clock from scratch.
+/// - On `Ok(_)` under `bypass_busy_active_only` while high throughput is still active, re-anchor
+///   to `Some(now)` so active-only verification runs at most once per 10 minutes without busy-looping,
+///   while leaving `last_periodic_run_at` unadvanced so the full standby sweep runs immediately once
+///   traffic settles.
+pub(crate) fn resolve_busy_defer_after_cycle(
+    prev: Option<Instant>,
+    bypass_busy_active_only: bool,
+    cycle_ok: bool,
+    still_high_throughput: bool,
+    now: Instant,
+) -> Option<Instant> {
+    if !cycle_ok {
+        return prev;
+    }
+    if bypass_busy_active_only && still_high_throughput {
+        Some(now)
+    } else {
+        None
+    }
+}
+
+/// Decide whether `last_periodic_run_at` should advance after an `Ok` cycle: an active-only
+/// high-throughput override skipped standby prewarm, so it MUST NOT consume the periodic full sweep.
+pub(crate) fn should_advance_periodic_after_cycle(
+    cycle_mode: GuardCycleMode,
+    last_periodic_run_at: Option<Instant>,
+    covered_all_targets: bool,
+    bypass_busy_active_only: bool,
+) -> bool {
+    if bypass_busy_active_only {
+        return false;
+    }
+    cycle_mode == GuardCycleMode::FullPeriodic
+        || (last_periodic_run_at.is_none() && covered_all_targets)
 }
 
 /// Spawn the background runtime AI account-protection guard loop.
@@ -109,6 +160,7 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
         let mut last_periodic_run_at: Option<Instant> = None;
         let mut last_active_sig: Vec<(String, String)> = Vec::new();
         let mut pending_switch_debounce_until: Option<Instant> = None;
+        let mut busy_deferred_since: Option<Instant> = None;
         let mut backoffs = GuardBackoffTracker::default();
 
         loop {
@@ -126,12 +178,14 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
             if manual_requested {
                 backoffs.clear_all();
                 pending_switch_debounce_until = None;
+                busy_deferred_since = None;
                 let res = run_guard_cycle(
                     &app_h,
                     &st,
                     GuardCycleMode::Manual,
                     last_periodic_run_at,
                     &mut backoffs,
+                    false,
                 )
                 .await;
                 if res.is_ok() {
@@ -158,6 +212,7 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
             if !guard_cfg.enabled {
                 last_periodic_run_at = None;
                 pending_switch_debounce_until = None;
+                busy_deferred_since = None;
                 let prev = st.snapshot_account_guard_status();
                 if prev.enabled || prev.state != "disabled" {
                     let mut disabled = AccountGuardStatusDto::initial_for_config(&guard_cfg);
@@ -174,6 +229,7 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
             if !core_live {
                 last_active_sig.clear();
                 pending_switch_debounce_until = None;
+                busy_deferred_since = None;
                 let prev = st.snapshot_account_guard_status();
                 if prev.state != "idle" || prev.running {
                     let mut idle = prev;
@@ -302,7 +358,7 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                     || (last_periodic_run_at.is_none() && any_target_stale));
 
             if should_run_now {
-                if st.probe_running.load(Ordering::SeqCst) || is_high_throughput_busy(&st) {
+                if st.probe_running.load(Ordering::SeqCst) {
                     let notify = std::sync::Arc::clone(&st.account_guard_wake_notify);
                     let _ = tokio::time::timeout(
                         Duration::from_secs(ACCOUNT_GUARD_BUSY_RETRY_SECS),
@@ -310,6 +366,22 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                     )
                     .await;
                     continue;
+                }
+                let mut bypass_busy_active_only = false;
+                if is_high_throughput_busy(&st) {
+                    let first_defer = *busy_deferred_since.get_or_insert(now_inst);
+                    if !should_force_active_only_after_busy_defer(Some(first_defer), now_inst) {
+                        let notify = std::sync::Arc::clone(&st.account_guard_wake_notify);
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(ACCOUNT_GUARD_BUSY_RETRY_SECS),
+                            notify.notified(),
+                        )
+                        .await;
+                        continue;
+                    }
+                    bypass_busy_active_only = true;
+                } else {
+                    busy_deferred_since = None;
                 }
                 pending_switch_debounce_until = None;
                 let cycle_mode = if periodic_due {
@@ -323,14 +395,26 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                     cycle_mode,
                     last_periodic_run_at,
                     &mut backoffs,
+                    bypass_busy_active_only,
                 )
                 .await;
                 let is_err = res.is_err();
+                let post_cycle_now = Instant::now();
+                busy_deferred_since = resolve_busy_defer_after_cycle(
+                    busy_deferred_since,
+                    bypass_busy_active_only,
+                    !is_err,
+                    is_high_throughput_busy(&st),
+                    post_cycle_now,
+                );
                 if let Ok(ref outcome) = res {
-                    if cycle_mode == GuardCycleMode::FullPeriodic
-                        || (last_periodic_run_at.is_none() && outcome.covered_all_targets)
-                    {
-                        last_periodic_run_at = Some(Instant::now());
+                    if should_advance_periodic_after_cycle(
+                        cycle_mode,
+                        last_periodic_run_at,
+                        outcome.covered_all_targets,
+                        bypass_busy_active_only,
+                    ) {
+                        last_periodic_run_at = Some(post_cycle_now);
                     }
                 }
                 // Sync `last_active_sig` to the post-cycle active nodes so an automatic
@@ -359,6 +443,9 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                     let _ = tokio::time::timeout(retry_wait, notify.notified()).await;
                 }
                 continue;
+            }
+            if !debounce_waiting {
+                busy_deferred_since = None;
             }
 
             // Compute exact sleep until the next interesting event (debounce deadline,

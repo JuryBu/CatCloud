@@ -803,19 +803,38 @@ impl AppState {
         write_watchdog_state_snapshot(&self.paths.root_data_dir, snap).map_err(|e| e.to_string())
     }
 
-    /// Feed a live Mihomo log line into the session-storm tracker and wake the multi-group
-    /// watchdog immediately when a proxy group hits a sustained dial-failure burst (immune to
-    /// local physical internet outages via concurrent `DIRECT` error suppression).
+    /// Feed a live Mihomo log line into the session-storm & relay-dial tracker and wake the
+    /// multi-group watchdog immediately when a proxy group hits a sustained dial-failure burst
+    /// OR a configured enabled domestic pre-acceleration relay emits a direct dial timeout/error.
     pub fn observe_mihomo_log_for_storm(&self, level: &str, payload: &str) {
         let should_wake = self
             .session_storm_tracker
             .lock()
             .ok()
-            .and_then(|mut tracker| tracker.observe_log(level, payload, Instant::now()))
-            .is_some();
+            .map(|mut tracker| {
+                let (storm, relay) = tracker.observe_log_with_relay(level, payload, Instant::now());
+                storm.is_some() || relay.is_some()
+            })
+            .unwrap_or(false);
         if should_wake {
             self.watchdog_wake_notify.notify_one();
         }
+    }
+
+    /// Synchronize the set of enabled domestic pre-acceleration relay `host:port` endpoints tracked
+    /// by the real-time Mihomo log observer.
+    pub fn sync_known_relay_endpoints(&self, endpoints: HashSet<String>) {
+        if let Ok(mut tracker) = self.session_storm_tracker.lock() {
+            tracker.set_known_relay_endpoints(endpoints);
+        }
+    }
+
+    /// Drain unexpired per-endpoint domestic relay dial-failure alerts for preaccel guard consumption.
+    pub fn drain_relay_dial_alerts(&self) -> HashMap<String, crate::watchdog::RelayDialAlert> {
+        self.session_storm_tracker
+            .lock()
+            .map(|mut tracker| tracker.drain_pending_relay_dial_alerts(Instant::now()))
+            .unwrap_or_default()
     }
 
     /// Drain unexpired per-group session-storm alerts for consumption by the watchdog loop.

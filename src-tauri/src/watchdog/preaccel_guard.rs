@@ -16,14 +16,23 @@ use std::time::{Duration, Instant};
 
 use catcloud_core::CatError;
 use catcloud_core::core_adapter::ActiveConnection;
-use catcloud_core::models::{AppConfig, PreAccelRelay};
+use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary;
+use catcloud_core::models::{
+    AppConfig, PreAccelRelay, ProxyNode, RouteTargetMode, is_ipv6_only_node,
+};
 use catcloud_core::preaccel::generator::{
     DEFAULT_DOMESTIC_204_PRIMARY, PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_FALLBACK_GROUP,
     PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, is_preaccel_dialer_target,
     is_relay_throughput_degraded, validate_domestic_probe_url,
 };
+use catcloud_core::probe::{
+    DEFAULT_READY_TIMEOUT, IsolatedProbeCore, build_isolated_http_client,
+};
+use catcloud_core::storage::RELAY_FAILED_SPEED_SENTINEL_MBPS;
 
 use crate::commands::{self, AppState};
+
+use super::storm::{RelayDialAlert, normalize_relay_endpoint};
 
 /// Routine check cadence for domestic pre-acceleration relays (zero excess overhead).
 pub(crate) const PREACCEL_GUARD_CHECK_INTERVAL: Duration = Duration::from_secs(45);
@@ -65,6 +74,25 @@ const PREACCEL_GUARD_ACTIVE_RETRY_DELAY: Duration = Duration::from_millis(800);
 /// active session storm yet its single-shot 204 probe briefly flashed green.
 const PREACCEL_GUARD_DEMOTED_REPROBE_DELAY: Duration = Duration::from_millis(500);
 
+/// Periodic lightweight end-to-end 204 verification interval (6 minutes) closing the 30-minute
+/// blind window when a half-dead domestic relay keeps flashing green on single-hop domestic 204.
+pub(crate) const PREACCEL_GUARD_E2E_VERIFY_INTERVAL: Duration = Duration::from_secs(360);
+
+/// Timeout (ms) for lightweight overseas E2E 204 verification probes.
+const PREACCEL_GUARD_E2E_PROBE_TIMEOUT_MS: u64 = 3500;
+
+/// Retry spacing before invoking isolated A/B verification when live E2E 204 fails once.
+const PREACCEL_GUARD_E2E_RETRY_DELAY: Duration = Duration::from_millis(600);
+
+/// Lightweight zero-byte overseas endpoint used to verify true end-to-end forwarding through
+/// domestic pre-acceleration relays.
+const PREACCEL_GUARD_E2E_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+
+/// In-memory quarantine TTL (10 minutes) for a domestic relay confirmed as an E2E blackhole while
+/// still flashing green on single-hop domestic 204, preventing `RestoreAutoFallback` from bouncing
+/// back to a still-broken relay right after the 120s switch cooldown expires.
+pub(crate) const PREACCEL_GUARD_E2E_BLACKHOLE_TTL: Duration = Duration::from_secs(600);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreAccelGuardTickOutcome {
     /// No failover switch, faulty-relay drain, or active relay fault occurred.
@@ -88,6 +116,10 @@ pub(crate) struct RelayLiveSample {
     pub live_delay_ms: Option<u64>,
     /// True when persisted throughput metrics classify this relay as throughput-degraded.
     pub throughput_degraded: bool,
+    /// True when live single-hop domestic 204 still flashed green, yet isolated A/B E2E
+    /// verification against the same overseas exit proved this relay is blackholing traffic
+    /// while a healthy backup relay forwarded cleanly.
+    pub e2e_blackhole: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +162,9 @@ pub(crate) struct PreAccelGuardState {
     /// Timestamp of the last completed storm-triggered (10s min-interval) guard probe, kept
     /// separate from `last_check_at` so a storm arriving < 10s after a routine probe is never blind.
     pub last_storm_check_at: Option<Instant>,
+    /// Independent timestamp for live relay-dial-triggered probes so non-active/one-off relay
+    /// timeouts never consume the 10s storm cadence slot.
+    pub last_relay_dial_check_at: Option<Instant>,
     pub last_switch_at: Option<Instant>,
     /// Concrete relay name most recently departed due to a fault/degradation failover, used so the
     /// 120s anti-ping-pong cooldown blocks bouncing back to the broken relay without blocking
@@ -150,12 +185,22 @@ pub(crate) struct PreAccelGuardState {
     /// Degraded/dead relays whose lingering zombie connections have already been drained while
     /// traffic remains away from them; cleared automatically once a relay probes healthy again.
     pub drained_degraded_relays: HashSet<String>,
+    /// Timestamp of the last completed lightweight overseas E2E verification check.
+    pub last_e2e_verify_at: Option<Instant>,
+    /// Relays confirmed as single-hop-204-green E2E blackholes (`proxy_name -> confirmed_at`),
+    /// quarantined across ticks (and paired with persisted 0.0 Mbps sentinels) so `RestoreAutoFallback`
+    /// never bounces back to a still-broken relay after 120s cooldown.
+    pub e2e_blackholed_relays: HashMap<String, Instant>,
+    /// Timestamp of the last `Hold`-path Mihomo fallback zombie drain, guarding against rapid
+    /// back-and-forth teardown churn (e.g. 54s ping-pong between two live relays).
+    pub last_hold_drain_at: Option<Instant>,
 }
 
 impl PreAccelGuardState {
     pub(crate) fn reset(&mut self) {
         self.last_check_at = None;
         self.last_storm_check_at = None;
+        self.last_relay_dial_check_at = None;
         self.last_switch_at = None;
         self.last_departed_relay = None;
         self.last_switch_was_restore = false;
@@ -166,6 +211,23 @@ impl PreAccelGuardState {
         self.consecutive_recovery_rounds = 0;
         self.last_observed_actual_relay = None;
         self.drained_degraded_relays.clear();
+        self.last_e2e_verify_at = None;
+        self.e2e_blackholed_relays.clear();
+        self.last_hold_drain_at = None;
+    }
+
+    pub(crate) fn prune_expired_e2e_blackholes(&mut self, now: Instant) {
+        self.e2e_blackholed_relays.retain(|_, confirmed_at| {
+            now.saturating_duration_since(*confirmed_at) < PREACCEL_GUARD_E2E_BLACKHOLE_TTL
+        });
+    }
+
+    pub(crate) fn is_relay_e2e_blackholed(&self, proxy_name: &str, now: Instant) -> bool {
+        self.e2e_blackholed_relays
+            .get(proxy_name)
+            .is_some_and(|confirmed_at| {
+                now.saturating_duration_since(*confirmed_at) < PREACCEL_GUARD_E2E_BLACKHOLE_TTL
+            })
     }
 
     fn is_cooldown_elapsed(&self, now: Instant) -> bool {
@@ -211,6 +273,7 @@ impl PreAccelGuardState {
         if snapshot.samples.is_empty() {
             return PreAccelGuardDecision::Hold;
         }
+        self.prune_expired_e2e_blackholes(now);
 
         // Reconcile manual user changes to `PREACCEL_SELECT_GROUP`.
         if self.degraded_to_direct_by_guard
@@ -400,6 +463,59 @@ impl PreAccelGuardState {
             };
         };
 
+        // Subcase 3a-e2e: Active relay flashed green on single-hop domestic 204, yet isolated A/B
+        // E2E verification confirmed it is blackholing traffic while a healthy backup forwards.
+        if active_sample
+            .is_some_and(|s| s.e2e_blackhole || self.is_relay_e2e_blackholed(&s.proxy_name, now))
+        {
+            self.e2e_blackholed_relays
+                .insert(active_name.to_string(), now);
+            self.consecutive_high_latency_rounds = 0;
+            self.consecutive_recovery_rounds = 0;
+            let emergency_third_relay_only = !cooldown_elapsed && !self.last_switch_was_restore;
+            let target = if emergency_third_relay_only {
+                let avoid_departed = self.last_departed_relay.as_deref();
+                pick_fastest_backup_excluding_two(
+                    &snapshot.samples,
+                    Some(active_name),
+                    avoid_departed,
+                    None,
+                    true,
+                )
+                .or_else(|| {
+                    pick_fastest_backup_excluding_two(
+                        &snapshot.samples,
+                        Some(active_name),
+                        avoid_departed,
+                        None,
+                        false,
+                    )
+                })
+            } else {
+                pick_fastest_backup(&snapshot.samples, Some(active_name), None, true).or_else(
+                    || pick_fastest_backup(&snapshot.samples, Some(active_name), None, false),
+                )
+            };
+            let Some(target) = target else {
+                return PreAccelGuardDecision::Hold;
+            };
+            let to_name = target.proxy_name.clone();
+            let to_ms = target.live_delay_ms.unwrap_or(1);
+            self.pinned_backup_by_guard = Some(to_name.clone());
+            self.degraded_to_direct_by_guard = false;
+            self.last_switch_at = Some(now);
+            self.last_departed_relay = Some(active_name.to_string());
+            self.last_switch_was_restore = false;
+            return PreAccelGuardDecision::SwitchToBackup {
+                from_target: active_name.to_string(),
+                to_relay: to_name,
+                to_relay_delay_ms: to_ms,
+                reason: format!(
+                    "当前在用中转「{active_name}」单跳 204 假绿（{active_ms} ms）但经现役出口实时 E2E 探活黑洞，对照备线 E2E 正常，立即熔断切备"
+                ),
+            };
+        }
+
         // Subcase 3b: Active relay live latency >= 120ms for 2 consecutive rounds while a healthy
         // non-degraded backup measures < 60ms.
         if active_ms >= PREACCEL_GUARD_HIGH_LATENCY_MS {
@@ -558,7 +674,28 @@ impl PreAccelGuardState {
             }
             let pinned_name = snapshot.select_target.as_str();
             let higher_priority_still_faulty = !fallback_is_lb
-                && has_higher_priority_faulty_relay(snapshot, fallback_order, pinned_name);
+                && (has_higher_priority_faulty_relay(snapshot, fallback_order, pinned_name)
+                    || fallback_priority_index(snapshot, fallback_order, pinned_name).is_some_and(
+                        |idx| {
+                            let higher: Vec<&str> = if !fallback_order.is_empty() {
+                                fallback_order
+                                    .iter()
+                                    .take(idx)
+                                    .map(String::as_str)
+                                    .collect()
+                            } else {
+                                snapshot
+                                    .samples
+                                    .iter()
+                                    .take(idx)
+                                    .map(|s| s.proxy_name.as_str())
+                                    .collect()
+                            };
+                            higher
+                                .into_iter()
+                                .any(|name| self.is_relay_e2e_blackholed(name, now))
+                        },
+                    ));
             let fb_healthy = snapshot
                 .fallback_group_now
                 .as_deref()
@@ -566,7 +703,11 @@ impl PreAccelGuardState {
                 .and_then(|fb_name| snapshot.samples.iter().find(|s| s.proxy_name == fb_name))
                 .and_then(|s| {
                     let ms = s.live_delay_ms?;
-                    if !s.throughput_degraded && ms < PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS {
+                    if !s.throughput_degraded
+                        && !s.e2e_blackhole
+                        && !self.is_relay_e2e_blackholed(&s.proxy_name, now)
+                        && ms < PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS
+                    {
                         Some((s.proxy_name.clone(), ms))
                     } else {
                         None
@@ -679,6 +820,9 @@ fn pick_fastest_backup_excluding_two<'a>(
             {
                 return false;
             }
+            if s.e2e_blackhole {
+                return false;
+            }
             if require_not_throughput_degraded && s.throughput_degraded {
                 return false;
             }
@@ -695,22 +839,20 @@ fn pick_fastest_backup_excluding_two<'a>(
         })
 }
 
-/// Pure cadence gate deciding whether the domestic pre-acceleration guard should run on this tick.
-///
-/// - Disabled (`!preaccel_enabled || !auto_failover`) => always `false` (zero overhead).
-/// - Active session storm (`has_pending_storms`) => allowed once `>= 10s` since last storm check
-///   (never blocked by a recent routine 45s check).
-/// - High throughput without storm => suppressed unless currently degraded to `DIRECT` waiting
-///   to detect relay recovery.
-/// - Routine tick => allowed once `>= 45s` since last routine check.
-pub(crate) fn should_run_preaccel_guard_check_split(
+/// Pure cadence gate deciding whether the domestic pre-acceleration guard should run on this tick,
+/// keeping routine (45s), storm (10s), and live relay-dial (10s) cadences independently throttled so
+/// a non-active relay dial warning can never starve a genuine group session storm.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_run_preaccel_guard_check_with_relay_dial(
     preaccel_enabled: bool,
     auto_failover: bool,
     has_pending_storms: bool,
+    has_relay_dial_alerts: bool,
     high_throughput: bool,
     degraded_to_direct: bool,
     last_routine_check_at: Option<Instant>,
     last_storm_check_at: Option<Instant>,
+    last_relay_dial_check_at: Option<Instant>,
     now: Instant,
 ) -> bool {
     if !preaccel_enabled || !auto_failover {
@@ -721,12 +863,44 @@ pub(crate) fn should_run_preaccel_guard_check_split(
             now.saturating_duration_since(prev) >= PREACCEL_GUARD_STORM_MIN_INTERVAL
         });
     }
+    if has_relay_dial_alerts {
+        return last_relay_dial_check_at.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= PREACCEL_GUARD_STORM_MIN_INTERVAL
+        });
+    }
     if high_throughput && !degraded_to_direct {
         return false;
     }
     last_routine_check_at.is_none_or(|prev| {
         now.saturating_duration_since(prev) >= PREACCEL_GUARD_CHECK_INTERVAL
     })
+}
+
+/// Backward-compatible cadence gate delegating to [`should_run_preaccel_guard_check_with_relay_dial`].
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn should_run_preaccel_guard_check_split(
+    preaccel_enabled: bool,
+    auto_failover: bool,
+    has_pending_storms: bool,
+    high_throughput: bool,
+    degraded_to_direct: bool,
+    last_routine_check_at: Option<Instant>,
+    last_storm_check_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    should_run_preaccel_guard_check_with_relay_dial(
+        preaccel_enabled,
+        auto_failover,
+        has_pending_storms,
+        false,
+        high_throughput,
+        degraded_to_direct,
+        last_routine_check_at,
+        last_storm_check_at,
+        None,
+        now,
+    )
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -762,12 +936,16 @@ pub(crate) fn pick_worst_lb_member_name(
         let Some(sample) = samples.iter().find(|s| &s.proxy_name == member) else {
             continue;
         };
-        // Higher severity rank wins: 3 = dead, 2 = high-latency, 1 = throughput-degraded, 0 = healthy.
-        let (rank, delay) = match sample.live_delay_ms {
-            None => (3u8, u64::MAX),
-            Some(ms) if ms >= PREACCEL_GUARD_HIGH_LATENCY_MS => (2u8, ms),
-            Some(ms) if sample.throughput_degraded => (1u8, ms),
-            Some(ms) => (0u8, ms),
+        // Higher severity rank wins: 3 = dead/e2e-blackhole, 2 = high-latency, 1 = throughput-degraded, 0 = healthy.
+        let (rank, delay) = if sample.e2e_blackhole {
+            (3u8, u64::MAX)
+        } else {
+            match sample.live_delay_ms {
+                None => (3u8, u64::MAX),
+                Some(ms) if ms >= PREACCEL_GUARD_HIGH_LATENCY_MS => (2u8, ms),
+                Some(ms) if sample.throughput_degraded => (1u8, ms),
+                Some(ms) => (0u8, ms),
+            }
         };
         let is_worse = match worst {
             None => true,
@@ -1077,14 +1255,92 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
     closed
 }
 
-/// Return `true` when a relay's live probe sample indicates outage (timeout/0ms), sustained
-/// high-latency degradation (`>= 120ms`), or persisted throughput degradation.
+/// Return `true` when a relay's live probe sample indicates outage (timeout/0ms), confirmed
+/// end-to-end blackhole, sustained high-latency degradation (`>= 120ms`), or persisted throughput
+/// degradation.
 pub(crate) fn is_live_sample_faulty(sample: &RelayLiveSample) -> bool {
     sample.live_delay_ms.is_none()
+        || sample.e2e_blackhole
         || sample.throughput_degraded
         || sample
             .live_delay_ms
             .is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS)
+}
+
+/// Pure cadence/trigger gate deciding whether to run lightweight overseas E2E verification on an
+/// active relay that still flashed green on single-hop domestic 204.
+pub(crate) fn should_run_active_relay_e2e_check(
+    active_relay_endpoint_hit: bool,
+    has_pending_storms: bool,
+    high_throughput: bool,
+    last_e2e_verify_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if active_relay_endpoint_hit || has_pending_storms {
+        return true;
+    }
+    if high_throughput {
+        return false;
+    }
+    last_e2e_verify_at.is_none_or(|prev| {
+        now.saturating_duration_since(prev) >= PREACCEL_GUARD_E2E_VERIFY_INTERVAL
+    })
+}
+
+/// Strict A/B adjudication preventing false blame on healthy domestic relays: an active relay is
+/// classified as an E2E blackhole ONLY when the SAME overseas reference node fails over the active
+/// relay while succeeding over the healthy backup relay.
+pub(crate) fn classify_relay_e2e_ab_probe(active_e2e_ok: bool, backup_e2e_ok: bool) -> bool {
+    !active_e2e_ok && backup_e2e_ok
+}
+
+/// Anti-ping-pong filter for `Hold`-path Mihomo internal fallback zombie drains: within
+/// `PREACCEL_GUARD_SWITCH_COOLDOWN` (120s) after a prior drain, only strictly dead or E2E-blackhole
+/// relays may be drained immediately; any suppressed relay is immediately removed from
+/// `drained_degraded_relays` so it is never permanently skipped once cooldown expires or it dies.
+pub(crate) fn apply_hold_anti_pingpong_filter_and_reconcile_drained(
+    raw_targets: Vec<String>,
+    samples: &[RelayLiveSample],
+    drained_degraded_relays: &mut HashSet<String>,
+    last_hold_drain_at: Option<Instant>,
+    now: Instant,
+) -> Vec<String> {
+    let kept = filter_hold_drain_targets_for_anti_pingpong(
+        raw_targets.clone(),
+        samples,
+        last_hold_drain_at,
+        now,
+    );
+    let kept_set: HashSet<&str> = kept.iter().map(String::as_str).collect();
+    for raw in &raw_targets {
+        if !kept_set.contains(raw.as_str()) {
+            drained_degraded_relays.remove(raw);
+        }
+    }
+    kept
+}
+
+/// Filter candidate `Hold`-path drain targets during the 120s anti-ping-pong window.
+pub(crate) fn filter_hold_drain_targets_for_anti_pingpong(
+    targets: Vec<String>,
+    samples: &[RelayLiveSample],
+    last_hold_drain_at: Option<Instant>,
+    now: Instant,
+) -> Vec<String> {
+    let in_cooldown = last_hold_drain_at
+        .is_some_and(|prev| now.saturating_duration_since(prev) < PREACCEL_GUARD_SWITCH_COOLDOWN);
+    if !in_cooldown {
+        return targets;
+    }
+    targets
+        .into_iter()
+        .filter(|name| {
+            samples
+                .iter()
+                .find(|s| s.proxy_name == *name)
+                .is_some_and(|s| s.live_delay_ms.is_none() || s.e2e_blackhole)
+        })
+        .collect()
 }
 
 /// Determine which departed faulty/degraded concrete domestic relay names require zombie
@@ -1379,6 +1635,290 @@ async fn probe_relay_domestic_delay_ms(
     }
 }
 
+/// Synchronize the enabled domestic pre-acceleration relay `host:port` endpoints from SQLite into
+/// `AppState`'s real-time Mihomo log observer (zero blind window right after cold start or CRUD).
+pub(crate) fn sync_enabled_relay_endpoints_from_db(st: &AppState) {
+    let relays: Vec<PreAccelRelay> = st
+        .storage
+        .lock()
+        .ok()
+        .and_then(|db| db.list_preaccel_relays(true).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| !r.server.trim().is_empty() && r.port > 0)
+        .collect();
+    let endpoints: HashSet<String> = relays
+        .iter()
+        .map(|r| normalize_relay_endpoint(&r.server, r.port))
+        .collect();
+    st.sync_known_relay_endpoints(endpoints);
+}
+
+/// Resolve both literal `host:port` and (for domain-based relays) bounded DNS-resolved `ip:port`
+/// endpoints so Mihomo's `dial tcp <resolved_ip>:443: i/o timeout` logs match domain relays too.
+async fn collect_relay_endpoints_with_dns(relays: &[PreAccelRelay]) -> (HashSet<String>, HashMap<String, Vec<String>>) {
+    let mut all_eps: HashSet<String> = HashSet::new();
+    let mut by_relay_id: HashMap<String, Vec<String>> = HashMap::with_capacity(relays.len());
+    for relay in relays {
+        let srv = relay.server.trim();
+        if srv.is_empty() || relay.port == 0 {
+            continue;
+        }
+        let mut eps = Vec::new();
+        let literal = normalize_relay_endpoint(srv, relay.port);
+        all_eps.insert(literal.clone());
+        eps.push(literal);
+
+        let bare = srv.trim_start_matches('[').trim_end_matches(']');
+        if bare.parse::<std::net::IpAddr>().is_err() {
+            if let Ok(Ok(addrs)) = tokio::time::timeout(
+                Duration::from_millis(600),
+                tokio::net::lookup_host((bare, relay.port)),
+            )
+            .await
+            {
+                for addr in addrs.take(4) {
+                    let ip_ep = normalize_relay_endpoint(&addr.ip().to_string(), addr.port());
+                    all_eps.insert(ip_ep.clone());
+                    if !eps.contains(&ip_ep) {
+                        eps.push(ip_ep);
+                    }
+                }
+            }
+        }
+        by_relay_id.insert(relay.id.clone(), eps);
+    }
+    (all_eps, by_relay_id)
+}
+
+fn select_e2e_verification_ref_node(
+    st: &AppState,
+    cfg: &AppConfig,
+    active_relay: &PreAccelRelay,
+    backup_relay: &PreAccelRelay,
+) -> Option<(ProxyNode, Option<String>)> {
+    let (all_nodes, groups, snaps, host_affinities) = st
+        .storage
+        .lock()
+        .ok()
+        .map(|db| {
+            let nodes = db.list_nodes().unwrap_or_default();
+            let groups = db.list_multi_groups().unwrap_or_default();
+            let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+            let snaps = db.get_probe_snapshots_batch(&ids, None).unwrap_or_default();
+            let affinities = db.list_host_relay_affinities().unwrap_or_default();
+            (nodes, groups, snaps, affinities)
+        })
+        .unwrap_or_default();
+    let skip_443 = cfg.preaccel.skip_443_native;
+    let both_support_ipv6 = active_relay.supports_ipv6 && backup_relay.supports_ipv6;
+    let is_eligible_ref = |n: &ProxyNode| -> bool {
+        if !n.enabled
+            || n.chain_dialer.is_some()
+            || n.is_udp_only_transport()
+            || !n.should_apply_preaccel(skip_443)
+        {
+            return false;
+        }
+        if is_ipv6_only_node(n) && !both_support_ipv6 {
+            return false;
+        }
+        // Exclude nodes bound to an independent per-host affinity relay group so Step 1 never
+        // tests a healthy affinity relay instead of the suspect global primary relay.
+        let host_key = n.server.trim().to_ascii_lowercase();
+        if let Some(aff) = host_affinities.get(&host_key)
+            && !aff.relay_ids.is_empty()
+        {
+            return false;
+        }
+        true
+    };
+    let name_map = st
+        .node_proxy_name_map
+        .read()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    // 1. Prefer the active overseas exit node if it rides directly on domestic pre-acceleration.
+    let active_node_id: Option<String> = match cfg.route_mode {
+        RouteTargetMode::Single => cfg.active_single_node_id.clone(),
+        RouteTargetMode::Group => cfg.active_group_id.as_deref().and_then(|gid| {
+            groups
+                .iter()
+                .find(|g| g.id == gid)
+                .and_then(|g| g.active_node_id.clone())
+        }),
+    };
+    if let Some(ref aid) = active_node_id
+        && let Some(active_node) = all_nodes.iter().find(|n| n.id == *aid && is_eligible_ref(n))
+    {
+        let compiled = name_map.get(&active_node.id).cloned();
+        return Some((active_node.clone(), compiled));
+    }
+
+    // 2. Fallback (e.g. when active node is chained): pick a healthy, non-chained, preaccel-riding
+    //    peer from the active group (or pool) with the best known upload/freshness.
+    let active_group_members: HashSet<&str> = cfg
+        .active_group_id
+        .as_deref()
+        .and_then(|gid| groups.iter().find(|g| g.id == gid))
+        .map(|g| g.member_node_ids.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let mut candidates: Vec<&ProxyNode> = all_nodes
+        .iter()
+        .filter(|n| is_eligible_ref(n))
+        .filter(|n| active_group_members.is_empty() || active_group_members.contains(n.id.as_str()))
+        .collect();
+    if candidates.is_empty() {
+        candidates = all_nodes.iter().filter(|n| is_eligible_ref(n)).collect();
+    }
+    candidates.sort_by(|a, b| {
+        let sa = snaps.get(&a.id);
+        let sb = snaps.get(&b.id);
+        let ok_a = sa.is_some_and(|s| s.ok);
+        let ok_b = sb.is_some_and(|s| s.ok);
+        let up_a = sa.and_then(|s| s.up_mbps).unwrap_or(0.0);
+        let up_b = sb.and_then(|s| s.up_mbps).unwrap_or(0.0);
+        ok_b.cmp(&ok_a)
+            .then_with(|| up_b.total_cmp(&up_a))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    candidates.first().map(|&n| {
+        let compiled = name_map.get(&n.id).cloned();
+        (n.clone(), compiled)
+    })
+}
+
+async fn probe_isolated_chain_204_ok(port: u16) -> bool {
+    let Ok(client) = build_isolated_http_client(
+        port,
+        Duration::from_millis(PREACCEL_GUARD_E2E_PROBE_TIMEOUT_MS),
+    ) else {
+        return false;
+    };
+    match client
+        .get(PREACCEL_GUARD_E2E_PROBE_URL)
+        .timeout(Duration::from_millis(PREACCEL_GUARD_E2E_PROBE_TIMEOUT_MS))
+        .send()
+        .await
+    {
+        Ok(resp) => resp.status().as_u16() == 204 || resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+/// Two-step low-overhead E2E verification catching half-dead relays that still flash green on
+/// single-hop domestic 204:
+/// 1. Zero-isolation Controller 204 check through a preaccel-riding overseas exit (with 600ms retry;
+///    skipped when `skip_controller_fast_path` is true, e.g. under multi-cloud LB where a live
+///    Controller probe can hash onto a healthy sibling relay).
+/// 2. Only if both live E2E checks fail (or fast path skipped), spawn a 2-relay isolated A/B core
+///    against the same overseas reference node and confirm blackhole strictly when active fails AND
+///    backup passes. Returns `(is_blackhole, ref_node_name)` on completion, or `None` if skipped/busy.
+#[allow(clippy::too_many_arguments)]
+async fn verify_active_relay_e2e_blackhole(
+    st: &AppState,
+    cfg: &AppConfig,
+    http_client: &reqwest::Client,
+    ctrl_host: &str,
+    controller_port: u16,
+    secret: &str,
+    active_relay: &PreAccelRelay,
+    backup_relay: &PreAccelRelay,
+    skip_controller_fast_path: bool,
+    force_ab_without_controller_name: bool,
+) -> Option<(bool, String)> {
+    let (ref_node, compiled_exit_name) =
+        select_e2e_verification_ref_node(st, cfg, active_relay, backup_relay)?;
+
+    // Step 1: Fast zero-isolation E2E check via live Controller (0 extra processes/memory).
+    if !skip_controller_fast_path {
+        if let Some(exit_proxy_name) = compiled_exit_name.as_deref() {
+            if probe_relay_domestic_delay_ms(
+                http_client,
+                ctrl_host,
+                controller_port,
+                secret,
+                exit_proxy_name,
+                PREACCEL_GUARD_E2E_PROBE_URL,
+                PREACCEL_GUARD_E2E_PROBE_TIMEOUT_MS,
+            )
+            .await
+            .is_some()
+            {
+                return Some((false, ref_node.name));
+            }
+            tokio::time::sleep(PREACCEL_GUARD_E2E_RETRY_DELAY).await;
+            if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
+                return None;
+            }
+            if probe_relay_domestic_delay_ms(
+                http_client,
+                ctrl_host,
+                controller_port,
+                secret,
+                exit_proxy_name,
+                PREACCEL_GUARD_E2E_PROBE_URL,
+                PREACCEL_GUARD_E2E_PROBE_TIMEOUT_MS,
+            )
+            .await
+            .is_some()
+            {
+                return Some((false, ref_node.name));
+            }
+        } else if !force_ab_without_controller_name {
+            return None;
+        }
+    }
+
+    // Step 2: Controlled isolated A/B verification comparing `[active_relay, backup_relay]` over
+    // the exact same overseas reference node (non-blocking `try_lock` so batch probes/account guard
+    // are never delayed).
+    let Ok(_iso_guard) = st.isolated_probe_lock.try_lock() else {
+        return None;
+    };
+    if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
+        return None;
+    }
+    let extra_candidates = st.extra_binary_candidates();
+    let mihomo_bin = resolve_mihomo_binary(cfg, &st.paths, &extra_candidates, false)
+        .ok()
+        .and_then(|r| r.path)?;
+    let temp_root = st.paths.runtime_dir.join("probe_sandbox");
+    if std::fs::create_dir_all(&temp_root).is_err() {
+        return None;
+    }
+
+    let pair = [active_relay.clone(), backup_relay.clone()];
+    let (_probe_core, dual_ports) = IsolatedProbeCore::spawn_for_preaccel_relay_dual_speeds(
+        &mihomo_bin,
+        &temp_root,
+        &st.job_guard,
+        &pair,
+        Some(&ref_node),
+        &[],
+        DEFAULT_READY_TIMEOUT,
+    )
+    .await
+    .ok()?;
+
+    let active_chain_port = dual_ports
+        .iter()
+        .find(|p| p.relay_id == active_relay.id)
+        .and_then(|p| p.chain_port)?;
+    let backup_chain_port = dual_ports
+        .iter()
+        .find(|p| p.relay_id == backup_relay.id)
+        .and_then(|p| p.chain_port)?;
+
+    let (active_ok, backup_ok) = tokio::join!(
+        probe_isolated_chain_204_ok(active_chain_port),
+        probe_isolated_chain_204_ok(backup_chain_port),
+    );
+    Some((classify_relay_e2e_ab_probe(active_ok, backup_ok), ref_node.name))
+}
+
 /// Low-overhead runtime domestic pre-acceleration health check executed inside the strategy
 /// watchdog loop. Returns a [`PreAccelGuardTickOutcome`] indicating whether a faulty relay was
 /// mitigated (so the watchdog can clear same-tick storm alerts and avoid blaming overseas nodes).
@@ -1392,6 +1932,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     controller_port: u16,
     secret: &str,
     has_pending_storms: bool,
+    relay_dial_alerts: &HashMap<String, RelayDialAlert>,
     high_throughput: bool,
     guard_state: &mut PreAccelGuardState,
 ) -> PreAccelGuardTickOutcome {
@@ -1400,15 +1941,19 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         return PreAccelGuardTickOutcome::Noop;
     }
 
+    let has_relay_dial_alerts = !relay_dial_alerts.is_empty();
+
     let now = Instant::now();
-    if !should_run_preaccel_guard_check_split(
+    if !should_run_preaccel_guard_check_with_relay_dial(
         cfg.preaccel.enabled,
         cfg.preaccel.auto_failover,
         has_pending_storms,
+        has_relay_dial_alerts,
         high_throughput,
         guard_state.degraded_to_direct_by_guard,
         guard_state.last_check_at,
         guard_state.last_storm_check_at,
+        guard_state.last_relay_dial_check_at,
         now,
     ) {
         return PreAccelGuardTickOutcome::Noop;
@@ -1430,9 +1975,13 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         })
         .unwrap_or_default();
     if enabled_relays.is_empty() {
+        st.sync_known_relay_endpoints(HashSet::new());
         return PreAccelGuardTickOutcome::Noop;
     }
     enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    let (resolved_endpoints, relay_endpoints_by_id) =
+        collect_relay_endpoints_with_dns(&enabled_relays).await;
+    st.sync_known_relay_endpoints(resolved_endpoints);
 
     let Some(select_info) = fetch_controller_proxy_group(
         http_client,
@@ -1569,6 +2118,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                 proxy_name,
                 live_delay_ms,
                 throughput_degraded: matched.is_some_and(is_relay_throughput_degraded),
+                e2e_blackhole: false,
             });
         }
     }
@@ -1671,15 +2221,115 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         }
     }
 
+    // Backfill cross-tick E2E blackhole quarantine flags onto current samples so a relay that
+    // previously failed E2E A/B verification cannot silently bounce back via `RestoreAutoFallback`
+    // once the 120s switch cooldown elapses while its single-hop 204 still flashes green.
+    let pre_e2e_now = Instant::now();
+    guard_state.prune_expired_e2e_blackholes(pre_e2e_now);
+    for s in &mut samples {
+        if guard_state.is_relay_e2e_blackholed(&s.proxy_name, pre_e2e_now) {
+            s.e2e_blackhole = true;
+        }
+    }
+
+    // Lightweight overseas E2E verification catching half-dead relays that still flash green on
+    // single-hop domestic 204 (triggered immediately on live `dial tcp <active_relay>:port` error
+    // or session storms, or periodically every 6 minutes when idle).
+    let mut e2e_ab_skipped_busy = false;
+    if let Some(active_name) = provisional_active_name.as_deref()
+        && let Some(active_relay_rec) = relay_lookup.get(active_name).copied()
+        && samples
+            .iter()
+            .find(|s| s.proxy_name == active_name)
+            .is_some_and(|s| s.live_delay_ms.is_some() && !s.throughput_degraded && !s.e2e_blackhole)
+        && let Some(best_backup_sample) = pick_fastest_backup(
+            &samples,
+            Some(active_name),
+            Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
+            true,
+        )
+        .or_else(|| pick_fastest_backup(&samples, Some(active_name), None, true))
+        .or_else(|| pick_fastest_backup(&samples, Some(active_name), None, false))
+        && let Some(backup_relay_rec) = relay_lookup.get(&best_backup_sample.proxy_name).copied()
+    {
+        let active_relay_endpoint_hit = relay_endpoints_by_id
+            .get(&active_relay_rec.id)
+            .is_some_and(|eps| eps.iter().any(|ep| relay_dial_alerts.contains_key(ep)));
+        if should_run_active_relay_e2e_check(
+            active_relay_endpoint_hit,
+            has_pending_storms,
+            high_throughput,
+            guard_state.last_e2e_verify_at,
+            Instant::now(),
+        ) {
+            let skip_fast_path = fallback_is_lb && active_relay_endpoint_hit;
+            match verify_active_relay_e2e_blackhole(
+                st,
+                cfg,
+                http_client,
+                ctrl_host,
+                controller_port,
+                secret,
+                active_relay_rec,
+                backup_relay_rec,
+                skip_fast_path,
+                active_relay_endpoint_hit,
+            )
+            .await
+            {
+                Some((is_blackhole, ref_node_name)) => {
+                    let verified_at = Instant::now();
+                    guard_state.last_e2e_verify_at = Some(verified_at);
+                    if is_blackhole {
+                        guard_state
+                            .e2e_blackholed_relays
+                            .insert(active_name.to_string(), verified_at);
+                        let active_rtt = samples
+                            .iter()
+                            .find(|s| s.proxy_name == active_name)
+                            .and_then(|s| s.live_delay_ms)
+                            .map(|ms| ms as f64);
+                        if let Some(active_sample) =
+                            samples.iter_mut().find(|s| s.proxy_name == active_name)
+                        {
+                            active_sample.e2e_blackhole = true;
+                        }
+                        // Persist 0.0 Mbps E2E failed sentinel so UI reflects degradation honestly
+                        // and cold restarts / `RestoreAutoFallback` never bounce back until
+                        // background maintenance confirms real E2E recovery.
+                        if let Ok(db) = st.storage.lock() {
+                            let _ = db.replace_preaccel_e2e_speed_metrics(
+                                &active_relay_rec.id,
+                                active_rtt,
+                                Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+                                Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+                                Some(Some(ref_node_name.as_str())),
+                            );
+                        }
+                        commands::emit_relays_updated(app_h);
+                    }
+                }
+                None if active_relay_endpoint_hit => {
+                    e2e_ab_skipped_busy = true;
+                }
+                None => {}
+            }
+        }
+    }
+
     if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
         return PreAccelGuardTickOutcome::Noop;
     }
 
-    // Record check completion timestamp only after probing succeeded (so transient controller
-    // errors or `probe_running` aborts never lock out the next 10s/45s window).
+    // Record check completion timestamp strictly in the matching cadence bucket so non-active
+    // relay dial alerts never consume the storm slot and busy `try_lock` skips retry promptly.
     let probe_done_at = Instant::now();
     if has_pending_storms {
         guard_state.last_storm_check_at = Some(probe_done_at);
+    } else if has_relay_dial_alerts {
+        if !e2e_ab_skipped_busy {
+            guard_state.last_relay_dial_check_at = Some(probe_done_at);
+        }
     } else {
         guard_state.last_check_at = Some(probe_done_at);
     }
@@ -1740,11 +2390,11 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                 .effective_relay_name
                 .as_deref()
                 .and_then(|name| snapshot.samples.iter().find(|s| s.proxy_name == name))
-                .is_some_and(|s| s.live_delay_ms.is_none());
+                .is_some_and(|s| s.live_delay_ms.is_none() || s.e2e_blackhole);
             let mut drained_any = false;
             let mut observed_global_faulty_relay = active_relay_confirmed_dead;
             if fallback_state_known {
-                let (faulty_relays, keep_relay) =
+                let (raw_faulty_relays, keep_relay) =
                     detect_zombie_relays_to_drain_after_tick_with_context(
                         prev_observed_actual_relay.as_deref(),
                         &mut guard_state.drained_degraded_relays,
@@ -1754,6 +2404,13 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         &healthy_affinity_relays,
                         is_guard_pinned,
                     );
+                let faulty_relays = apply_hold_anti_pingpong_filter_and_reconcile_drained(
+                    raw_faulty_relays,
+                    &snapshot.samples,
+                    &mut guard_state.drained_degraded_relays,
+                    guard_state.last_hold_drain_at,
+                    eval_now,
+                );
                 guard_state.last_observed_actual_relay = snapshot.effective_relay_name.clone();
                 if !faulty_relays.is_empty() {
                     if is_global_relay_scope {
@@ -1784,6 +2441,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     .await;
                     if closed > 0 {
                         drained_any = true;
+                        guard_state.last_hold_drain_at = Some(Instant::now());
                         if is_global_relay_scope {
                             st.reset_all_session_storms_after_relay_failover();
                         }
@@ -1839,6 +2497,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         )
                         .await;
                         if closed > 0 && from_faulty_relay {
+                            guard_state.last_hold_drain_at = Some(Instant::now());
                             st.reset_all_session_storms_after_relay_failover();
                         }
                     }
@@ -2038,6 +2697,7 @@ mod tests {
             proxy_name: name.to_string(),
             live_delay_ms,
             throughput_degraded,
+            e2e_blackhole: false,
         }
     }
 
@@ -3299,5 +3959,185 @@ mod tests {
             ),
             "second storm within 10s of a prior storm check must still be rate-limited"
         );
+    }
+
+    #[test]
+    fn e2e_blackhole_breaks_false_green_204_and_hold_anti_pingpong_prevents_54s_churn() {
+        let t0 = Instant::now();
+
+        // 1. E2E A/B classification strictly requires active failure AND backup success.
+        assert!(classify_relay_e2e_ab_probe(false, true));
+        assert!(!classify_relay_e2e_ab_probe(false, false)); // overseas exit dead -> never blame relay
+        assert!(!classify_relay_e2e_ab_probe(true, true));
+        assert!(!classify_relay_e2e_ab_probe(true, false));
+
+        // 2. E2E trigger gate: immediate on relay dial error or storm (even under high throughput);
+        //    otherwise 6-minute idle cadence.
+        assert!(should_run_active_relay_e2e_check(true, false, true, Some(t0), t0 + Duration::from_secs(5)));
+        assert!(should_run_active_relay_e2e_check(false, true, true, Some(t0), t0 + Duration::from_secs(5)));
+        assert!(!should_run_active_relay_e2e_check(false, false, true, None, t0));
+        assert!(!should_run_active_relay_e2e_check(
+            false,
+            false,
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(300)
+        ));
+        assert!(should_run_active_relay_e2e_check(
+            false,
+            false,
+            false,
+            Some(t0),
+            t0 + PREACCEL_GUARD_E2E_VERIFY_INTERVAL
+        ));
+
+        // 3. Subcase 3a-e2e: SH flashes green 44ms on single-hop 204 but is confirmed E2E blackhole ->
+        //    immediately fails over to healthy HZ (48ms) and pins with 120s cooldown.
+        let mut st = PreAccelGuardState::default();
+        let mut sh_blackhole = sample("Ali-SH-AnyTLS", Some(44), false);
+        sh_blackhole.e2e_blackhole = true;
+        let hz_healthy = sample("Ali-HZ-AnyTLS", Some(48), false);
+        let snap_bh = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-SH-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-SH-AnyTLS".to_string()),
+            samples: vec![sh_blackhole.clone(), hz_healthy.clone()],
+        };
+        let dec = st.evaluate_with_fallback_context(&snap_bh, &[], false, t0);
+        assert!(
+            matches!(
+                dec,
+                PreAccelGuardDecision::SwitchToBackup {
+                    ref from_target,
+                    ref to_relay,
+                    ref reason,
+                    ..
+                } if from_target == "Ali-SH-AnyTLS"
+                    && to_relay == "Ali-HZ-AnyTLS"
+                    && reason.contains("单跳 204 假绿")
+            ),
+            "expected immediate E2E blackhole switch to HZ, got {dec:?}"
+        );
+        assert!(is_live_sample_faulty(&sh_blackhole));
+
+        // 3b (P0-1 regression counterexample): 125s later after cooldown expires, SH STILL flashes
+        // green 44ms on single-hop 204 (and local tick sample has `e2e_blackhole = false`). Because
+        // `st.e2e_blackholed_relays` persists across ticks for 10m, `RestoreAutoFallback` MUST NOT
+        // bounce back onto broken SH!
+        let snap_after_125s = PreAccelGuardSnapshot {
+            select_target: "Ali-HZ-AnyTLS".to_string(),
+            effective_relay_name: Some("Ali-HZ-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-SH-AnyTLS".to_string()),
+            samples: vec![
+                sample("Ali-SH-AnyTLS", Some(44), false),
+                sample("Ali-HZ-AnyTLS", Some(48), false),
+            ],
+        };
+        assert_eq!(
+            st.evaluate_with_fallback_context(
+                &snap_after_125s,
+                &[],
+                false,
+                t0 + Duration::from_secs(125)
+            ),
+            PreAccelGuardDecision::Hold
+        );
+        assert_eq!(
+            st.evaluate_with_fallback_context(
+                &snap_after_125s,
+                &[],
+                false,
+                t0 + Duration::from_secs(170)
+            ),
+            PreAccelGuardDecision::Hold,
+            "blackholed SH flashing green 204 must NOT trigger RestoreAutoFallback inside 10m TTL"
+        );
+        // After 10m TTL expires and SH stays healthy for 2 rounds, smooth restore resumes normally.
+        assert_eq!(
+            st.evaluate_with_fallback_context(
+                &snap_after_125s,
+                &[],
+                false,
+                t0 + PREACCEL_GUARD_E2E_BLACKHOLE_TTL + Duration::from_secs(10)
+            ),
+            PreAccelGuardDecision::Hold
+        );
+        assert!(matches!(
+            st.evaluate_with_fallback_context(
+                &snap_after_125s,
+                &[],
+                false,
+                t0 + PREACCEL_GUARD_E2E_BLACKHOLE_TTL + Duration::from_secs(55)
+            ),
+            PreAccelGuardDecision::RestoreAutoFallback { .. }
+        ));
+
+        // 4 (P0-2 regression counterexample): Chained Hold-path detection + anti-ping-pong filter:
+        //    54s after a prior Hold drain, a mildly degraded live relay is suppressed AND removed
+        //    from `drained_degraded_relays`, so once cooldown expires (or it later dies completely)
+        //    it is properly drained rather than permanently skipped!
+        let hz_mild_dip = sample("Ali-HZ-AnyTLS", Some(135), false);
+        let sh_ok = sample("Ali-SH-AnyTLS", Some(38), false);
+        let snap_hold_54s = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-SH-AnyTLS".to_string()),
+            fallback_group_now: Some("Ali-SH-AnyTLS".to_string()),
+            samples: vec![sh_ok.clone(), hz_mild_dip.clone()],
+        };
+        let mut drained_set: HashSet<String> = HashSet::new();
+        let (raw_54s, _) = detect_zombie_relays_to_drain_after_tick_with_context(
+            Some("Ali-HZ-AnyTLS"),
+            &mut drained_set,
+            &snap_hold_54s,
+            &PreAccelGuardDecision::Hold,
+            &[],
+            &HashSet::new(),
+            false,
+        );
+        assert_eq!(raw_54s, vec!["Ali-HZ-AnyTLS".to_string()]);
+        let kept_54s = apply_hold_anti_pingpong_filter_and_reconcile_drained(
+            raw_54s,
+            &snap_hold_54s.samples,
+            &mut drained_set,
+            Some(t0),
+            t0 + Duration::from_secs(54),
+        );
+        assert!(kept_54s.is_empty(), "mild dip at 54s must not churn-drain");
+        assert!(
+            !drained_set.contains("Ali-HZ-AnyTLS"),
+            "suppressed relay MUST be cleared from drained_degraded_relays"
+        );
+        // Later at 130s (cooldown elapsed) with HZ still faulty, sweep MUST now include HZ!
+        let (raw_130s, _) = detect_zombie_relays_to_drain_after_tick_with_context(
+            Some("Ali-SH-AnyTLS"),
+            &mut drained_set,
+            &snap_hold_54s,
+            &PreAccelGuardDecision::Hold,
+            &[],
+            &HashSet::new(),
+            false,
+        );
+        let kept_130s = apply_hold_anti_pingpong_filter_and_reconcile_drained(
+            raw_130s,
+            &snap_hold_54s.samples,
+            &mut drained_set,
+            Some(t0),
+            t0 + Duration::from_secs(130),
+        );
+        assert_eq!(kept_130s, vec!["Ali-HZ-AnyTLS".to_string()]);
+
+        // 5. Independent cadence isolation: a relay-dial alert check MUST NOT block a storm arriving 3s later.
+        assert!(should_run_preaccel_guard_check_with_relay_dial(
+            true,
+            true,
+            true,
+            false,
+            true,
+            false,
+            Some(t0),
+            None,
+            Some(t0 + Duration::from_secs(2)),
+            t0 + Duration::from_secs(5),
+        ));
     }
 }

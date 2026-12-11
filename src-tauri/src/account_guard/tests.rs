@@ -1116,3 +1116,49 @@ fn stale_dirty_rescue_in_round_report_requires_full_service_coverage_and_strict_
     assert!(emergency_msg.contains("放行应急切优并在切入后立即补验"));
     assert!(!emergency_msg.contains("拒绝切入"));
 }
+
+#[test]
+fn busy_defer_cap_enforces_ten_minute_limit_before_active_only_override() {
+    let t0 = Instant::now();
+    assert!(!super::should_force_active_only_after_busy_defer(None, t0));
+    assert!(!super::should_force_active_only_after_busy_defer(
+        Some(t0),
+        t0 + Duration::from_secs(super::ACCOUNT_GUARD_MAX_BUSY_DEFER_SECS - 1),
+    ));
+    assert!(super::should_force_active_only_after_busy_defer(
+        Some(t0),
+        t0 + Duration::from_secs(super::ACCOUNT_GUARD_MAX_BUSY_DEFER_SECS),
+    ));
+    assert_eq!(super::ACCOUNT_GUARD_HIGH_THROUGHPUT_THRESHOLD_BPS, 1024 * 1024);
+
+    // Counterexample 1: Err("busy") / Err("cancelled") MUST preserve prior `busy_deferred_since`
+    // rather than resetting the 10-minute deferral clock to zero.
+    let t_later = t0 + Duration::from_secs(super::ACCOUNT_GUARD_MAX_BUSY_DEFER_SECS + 5);
+    assert_eq!(
+        super::resolve_busy_defer_after_cycle(Some(t0), true, false, true, t_later),
+        Some(t0)
+    );
+    // Counterexample 2: Ok under active-only override while traffic remains high re-anchors to
+    // `Some(t_later)` to prevent hot-looping, yet does NOT advance `last_periodic_run_at`.
+    assert_eq!(
+        super::resolve_busy_defer_after_cycle(Some(t0), true, true, true, t_later),
+        Some(t_later)
+    );
+    assert!(!super::should_advance_periodic_after_cycle(
+        GuardCycleMode::FullPeriodic,
+        Some(t0),
+        true,
+        true
+    ));
+    // Once high throughput ends, normal FullPeriodic advances `last_periodic_run_at` and clears defer.
+    assert_eq!(
+        super::resolve_busy_defer_after_cycle(Some(t0), false, true, false, t_later),
+        None
+    );
+    assert!(super::should_advance_periodic_after_cycle(
+        GuardCycleMode::FullPeriodic,
+        Some(t0),
+        true,
+        false
+    ));
+}

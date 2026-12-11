@@ -1591,6 +1591,9 @@ pub fn emit_groups_updated(app: &AppHandle) {
 
 
 pub fn emit_relays_updated(app: &AppHandle) {
+    if let Some(st) = app.try_state::<AppState>() {
+        crate::watchdog::sync_enabled_relay_endpoints_from_db(&st);
+    }
     let _ = app.emit(EVENT_RELAYS_UPDATED, ());
 }
 

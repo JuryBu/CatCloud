@@ -1704,3 +1704,86 @@ fn l1_stall_blackhole_enforces_strict_clean_gate_never_rejects_and_is_never_skip
     );
     assert_eq!(filtered, vec![("n-good".to_string(), 0)]);
 }
+
+#[test]
+fn relay_dial_failure_extractor_and_tracker_catch_real_mihomo_timeout_and_ignore_noise() {
+    use super::storm::{extract_dial_failure_endpoint, normalize_relay_endpoint};
+
+    // 1. Exact real-world Mihomo log shape from 2026-12-11 19:19:33 / 19:22:38 (sanitized RFC 5737 IPs).
+    let real_log = "[TCP] dial 台湾多选组 (match Match/) 198.19.0.1:64659(CatCloud.exe) --> 203.0.113.10:443 error: 2xp.example.test:22507 connect error: failed to create session: dial tcp 198.51.100.47:443: i/o timeout";
+    assert_eq!(
+        extract_dial_failure_endpoint("warning", real_log).as_deref(),
+        Some("198.51.100.47:443")
+    );
+
+    // 2. Go net.OpError `local->remote` form and IPv6 bracketed form.
+    let op_err = "dial tcp 192.168.2.10:53124->203.0.113.88:443: context deadline exceeded";
+    assert_eq!(
+        extract_dial_failure_endpoint("warn", op_err).as_deref(),
+        Some("203.0.113.88:443")
+    );
+    let ipv6_err = "failed to create session: dial tcp [2001:db8::42]:443: i/o timeout";
+    assert_eq!(
+        extract_dial_failure_endpoint("warning", ipv6_err).as_deref(),
+        Some("[2001:db8::42]:443")
+    );
+    assert_eq!(normalize_relay_endpoint("2001:DB8::42", 443), "[2001:db8::42]:443");
+
+    // 3. Negative cases: canceled, info level, local/private addr, non-error text.
+    assert_eq!(
+        extract_dial_failure_endpoint(
+            "warning",
+            "dial tcp 198.51.100.47:443: operation was canceled"
+        ),
+        None
+    );
+    assert_eq!(
+        extract_dial_failure_endpoint("info", real_log),
+        None
+    );
+    assert_eq!(
+        extract_dial_failure_endpoint("warning", "dial tcp 127.0.0.1:27890: connection refused"),
+        None
+    );
+
+    // 4. Tracker triggers ONLY on known configured enabled relay endpoints, suppresses during
+    //    post-failover grace and local DIRECT internet outage.
+    let t0 = Instant::now();
+    let mut tracker = SessionStormTracker::new();
+    let mut known = HashSet::new();
+    known.insert(normalize_relay_endpoint("198.51.100.47", 443));
+    tracker.set_known_relay_endpoints(known);
+
+    // Unknown external host must NOT trigger relay dial alert.
+    let (_, unknown_alert) = tracker.observe_log_with_relay("warning", op_err, t0);
+    assert!(unknown_alert.is_none());
+
+    // Known relay endpoint triggers immediately on first real timeout log!
+    let (storm_alert, relay_alert) = tracker.observe_log_with_relay("warning", real_log, t0);
+    assert!(storm_alert.is_none());
+    let alert = relay_alert.expect("known relay timeout must emit RelayDialAlert");
+    assert_eq!(alert.endpoint, "198.51.100.47:443");
+    assert_eq!(alert.error_count, 1);
+    let drained = tracker.drain_pending_relay_dial_alerts(t0 + Duration::from_secs(2));
+    assert!(drained.contains_key("198.51.100.47:443"));
+
+    // After relay failover grace starts, residual logs are suppressed cleanly.
+    tracker.reset_all_groups_after_relay_failover(t0 + Duration::from_secs(3));
+    let (_, during_grace) =
+        tracker.observe_log_with_relay("warning", real_log, t0 + Duration::from_secs(5));
+    assert!(during_grace.is_none());
+
+    // Counterexample (P2-1): The 3rd DIRECT network error triggering local ISP outage suppression
+    // MUST NOT return a spurious `Some(relay_alert)` even if its payload mentions a known relay IP.
+    let mut direct_tracker = SessionStormTracker::new();
+    let mut known2 = HashSet::new();
+    known2.insert(normalize_relay_endpoint("198.51.100.47", 443));
+    direct_tracker.set_known_relay_endpoints(known2);
+    let direct_err_1 = "[TCP] dial DIRECT 198.19.0.1:50001 --> 198.51.100.47:443 error: dial tcp 198.51.100.47:443: i/o timeout";
+    let _ = direct_tracker.observe_log_with_relay("warning", direct_err_1, t0);
+    let _ = direct_tracker.observe_log_with_relay("warning", direct_err_1, t0 + Duration::from_secs(1));
+    let (s3, r3) = direct_tracker.observe_log_with_relay("warning", direct_err_1, t0 + Duration::from_secs(2));
+    assert!(s3.is_none());
+    assert!(r3.is_none(), "3rd DIRECT error triggering ISP outage suppression must NOT wake relay guard");
+    assert!(direct_tracker.drain_pending_relay_dial_alerts(t0 + Duration::from_secs(3)).is_empty());
+}
