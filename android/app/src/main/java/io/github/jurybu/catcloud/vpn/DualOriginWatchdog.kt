@@ -67,6 +67,73 @@ data class WatchdogDecision(
     val enteredAllDeadBackoff: Boolean = false,
 )
 
+data class ActiveConnectionInfo(
+    val id: String,
+    val chains: List<String>,
+)
+
+/**
+ * Return `true` when an active Mihomo connection's `chains` represents an overseas exit tunnel
+ * stuck on degraded `DIRECT` fallback through the global pre-acceleration selector/fallback group.
+ *
+ * Strictly aligned 1:1 with desktop `v0.3.4` (`preaccel/generator.rs::is_preaccel_degraded_direct_chain`):
+ * ordinary domestic `DIRECT` rules (e.g. `["DIRECT"]`, `["DIRECT", "Match"]`) NEVER traverse
+ * [ConfigCompiler.PREACCEL_SELECT_GROUP] or [ConfigCompiler.PREACCEL_FALLBACK_GROUP], so they
+ * are strictly protected and never matched.
+ */
+fun isPreaccelDegradedDirectChain(chains: List<String>): Boolean {
+    val hasDirect = chains.any { it.trim().equals("DIRECT", ignoreCase = true) }
+    if (!hasDirect) return false
+    return chains.any { c ->
+        val trimmed = c.trim()
+        trimmed == ConfigCompiler.PREACCEL_SELECT_GROUP ||
+            trimmed == ConfigCompiler.PREACCEL_FALLBACK_GROUP
+    }
+}
+
+/**
+ * Select active connection IDs strictly bound to [oldNodeName] while protecting ordinary domestic
+ * `DIRECT` traffic and connections already routed through [keepNodeName].
+ */
+fun selectConnectionIdsMatchingNode(
+    connections: List<ActiveConnectionInfo>,
+    oldNodeName: String,
+    keepNodeName: String? = null,
+): List<String> {
+    val target = oldNodeName.trim()
+    if (target.isEmpty() || target.equals("DIRECT", ignoreCase = true) || target.equals("REJECT", ignoreCase = true)) {
+        return emptyList()
+    }
+    val keep = keepNodeName?.trim()?.takeIf { it.isNotEmpty() && it != target }
+    val seen = LinkedHashSet<String>()
+    for (conn in connections) {
+        val id = conn.id.trim()
+        if (id.isEmpty()) continue
+        if (keep != null && conn.chains.any { it.trim() == keep }) continue
+        if (conn.chains.any { it.trim() == target }) {
+            seen.add(id)
+        }
+    }
+    return seen.toList()
+}
+
+/**
+ * Select active connection IDs trapped on degraded pre-acceleration `DIRECT` fallback chains.
+ */
+fun selectDegradedPreaccelDirectConnectionIds(
+    connections: List<ActiveConnectionInfo>,
+): List<String> {
+    val seen = LinkedHashSet<String>()
+    for (conn in connections) {
+        val id = conn.id.trim()
+        if (id.isEmpty()) continue
+        if (isPreaccelDegradedDirectChain(conn.chains)) {
+            seen.add(id)
+        }
+    }
+    return seen.toList()
+}
+
 /**
  * Pure JVM-testable dual-origin anti-half-dead watchdog state machine aligned 1:1 with desktop
  * `strategy/health_pool.rs` and Stage 18 Section 3.5:
@@ -370,6 +437,9 @@ class DualOriginWatchdogEngine {
             val idx = (stage - 1).coerceIn(0, BACKOFF_COOLDOWN_SECS.lastIndex)
             return BACKOFF_COOLDOWN_SECS[idx]
         }
+
+        fun isPreaccelDegradedDirectChain(chains: List<String>): Boolean =
+            io.github.jurybu.catcloud.vpn.isPreaccelDegradedDirectChain(chains)
     }
 }
 
@@ -379,9 +449,15 @@ class DualOriginWatchdogEngine {
 class DualOriginWatchdogRunner(
     private val scope: CoroutineScope,
     private val onStatusUpdate: (String) -> Unit,
+    private val onActiveNodeSwitched: (String) -> Unit = {},
+    private val onLog: (tag: String, message: String) -> Unit = { _, _ -> },
 ) {
     val engine = DualOriginWatchdogEngine()
     private var job: Job? = null
+    @Volatile
+    private var observedPreaccelDegradedDirect = false
+    @Volatile
+    private var preaccelFirstCycleChecked = false
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(3500, TimeUnit.MILLISECONDS)
@@ -395,6 +471,8 @@ class DualOriginWatchdogRunner(
         routeModeProvider: () -> String = { "group" },
     ) {
         stop()
+        observedPreaccelDegradedDirect = false
+        preaccelFirstCycleChecked = false
         job = scope.launch(Dispatchers.IO) {
             onStatusUpdate("active_25s")
             while (isActive) {
@@ -421,6 +499,8 @@ class DualOriginWatchdogRunner(
     fun stop() {
         job?.cancel()
         job = null
+        observedPreaccelDegradedDirect = false
+        preaccelFirstCycleChecked = false
         onStatusUpdate("idle")
     }
 
@@ -436,6 +516,12 @@ class DualOriginWatchdogRunner(
             onStatusUpdate("paused")
             return
         }
+
+        // Desktop v0.3.4 parity: drain degraded DIRECT pre-accel zombie tunnels once healthy relay recovers
+        runCatching {
+            checkAndDrainPreaccelDegradedDirect(restPort, restSecret)
+        }
+
         val (resolvedGroupName, groupInfo) = resolveControllerGroup(restPort, restSecret, groupName) ?: return
         val activeNode = groupInfo.first.takeIf { it.isNotBlank() && it != "DIRECT" && it != "REJECT" } ?: return
         val allCandidates = groupInfo.second.filter { it != "DIRECT" && it != "REJECT" }
@@ -461,7 +547,7 @@ class DualOriginWatchdogRunner(
         val candidateResults = if (!isSingleMode && health != DualHealth.FULL_HEALTHY) {
             allCandidates
                 .filter { it != activeNode }
-                .take(4)
+                .take(MAX_CANDIDATE_PROBES)
                 .map { cand ->
                     val (ch, cl) = probeDualOrigin(restPort, restSecret, cand)
                     Triple(cand, ch, cl)
@@ -488,7 +574,17 @@ class DualOriginWatchdogRunner(
             WatchdogSwitchMode.FORCE_CLOSE_OLD -> {
                 decision.targetNode?.let { target ->
                     switchGroupNode(restPort, restSecret, resolvedGroupName, target)
-                    closeAllConnections(restPort, restSecret)
+                    val closed = closeConnectionsMatchingNode(
+                        restPort = restPort,
+                        restSecret = restSecret,
+                        oldNodeName = activeNode,
+                        keepNodeName = target,
+                    )
+                    onLog(
+                        "WATCHDOG",
+                        "Force switched [$resolvedGroupName]: $activeNode -> $target (closed $closed stale connection(s))",
+                    )
+                    onActiveNodeSwitched(target)
                     onStatusUpdate("switched_force:$target")
                 }
             }
@@ -496,6 +592,8 @@ class DualOriginWatchdogRunner(
                 decision.targetNode?.let { target ->
                     switchGroupNode(restPort, restSecret, resolvedGroupName, target)
                     // Intentionally keep existing connections alive for graceful half-dead migration
+                    onLog("WATCHDOG", "Graceful switched [$resolvedGroupName]: $activeNode -> $target")
+                    onActiveNodeSwitched(target)
                     onStatusUpdate("switched_graceful:$target")
                 }
             }
@@ -503,6 +601,55 @@ class DualOriginWatchdogRunner(
                 val periodLabel = if (engine.currentIntervalMs() == DualOriginWatchdogEngine.SCREEN_OFF_INTERVAL_MS) "120s" else "25s"
                 onStatusUpdate("${decision.reason} ($periodLabel)")
             }
+        }
+    }
+
+    /**
+     * Check domestic pre-acceleration selector/fallback groups (`⚡ 国内预加速入口` / `🔄 预加速自动双活`).
+     * When pre-accel was previously degraded on `DIRECT` (or on the very first observed cycle when
+     * already back on a healthy relay) and is now routing via a healthy relay, selectively close
+     * only active connections satisfying [isPreaccelDegradedDirectChain] without touching ordinary
+     * domestic `DIRECT` traffic (WeChat/QQ/etc.).
+     */
+    private fun checkAndDrainPreaccelDegradedDirect(restPort: Int, restSecret: String) {
+        val selectInfo = fetchProxyGroup(restPort, restSecret, ConfigCompiler.PREACCEL_SELECT_GROUP) ?: return
+        val selectNow = selectInfo.first.trim()
+        if (selectNow.isEmpty()) return
+
+        val effectiveNow = if (selectNow == ConfigCompiler.PREACCEL_FALLBACK_GROUP) {
+            fetchProxyGroup(restPort, restSecret, ConfigCompiler.PREACCEL_FALLBACK_GROUP)?.first?.trim().orEmpty()
+        } else {
+            selectNow
+        }
+        if (effectiveNow.isEmpty()) return
+
+        if (effectiveNow.equals("DIRECT", ignoreCase = true)) {
+            if (!observedPreaccelDegradedDirect) {
+                onLog("WATCHDOG", "PreAccel degraded to DIRECT fallback; monitoring for relay recovery")
+            }
+            observedPreaccelDegradedDirect = true
+            preaccelFirstCycleChecked = true
+            return
+        }
+
+        // Always scan active connections when pre-accel is currently on a healthy relay,
+        // so brief degrade->recover flaps between watchdog intervals still drain trapped
+        // degraded DIRECT tunnels without ever touching ordinary domestic DIRECT traffic.
+        preaccelFirstCycleChecked = true
+        val conns = fetchActiveConnections(restPort, restSecret)
+        val zombieIds = selectDegradedPreaccelDirectConnectionIds(conns)
+        var closed = 0
+        for (id in zombieIds) {
+            if (closeConnectionById(restPort, restSecret, id)) {
+                closed++
+            }
+        }
+        observedPreaccelDegradedDirect = false
+        if (closed > 0) {
+            onLog(
+                "WATCHDOG",
+                "PreAccel recovered to [$effectiveNow]; drained $closed degraded DIRECT tunnel(s)",
+            )
         }
     }
 
@@ -609,12 +756,67 @@ class DualOriginWatchdogRunner(
         runCatching { client.newCall(req).execute().close() }
     }
 
-    private fun closeAllConnections(restPort: Int, restSecret: String) {
+    private fun fetchActiveConnections(restPort: Int, restSecret: String): List<ActiveConnectionInfo> {
         val req = Request.Builder()
             .url("http://127.0.0.1:$restPort/connections")
             .header("Authorization", "Bearer $restSecret")
+            .get()
+            .build()
+        return runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use emptyList()
+                val root = JSONObject(resp.body?.string().orEmpty())
+                val arr = root.optJSONArray("connections") ?: return@use emptyList()
+                val out = ArrayList<ActiveConnectionInfo>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val id = item.optString("id", "").trim()
+                    if (id.isEmpty()) continue
+                    val chainsArr = item.optJSONArray("chains")
+                    val chains = ArrayList<String>()
+                    if (chainsArr != null) {
+                        for (j in 0 until chainsArr.length()) {
+                            val c = chainsArr.optString(j, "").trim()
+                            if (c.isNotEmpty()) chains.add(c)
+                        }
+                    }
+                    out.add(ActiveConnectionInfo(id = id, chains = chains))
+                }
+                out
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun closeConnectionById(restPort: Int, restSecret: String, connId: String): Boolean {
+        val encId = URLEncoder.encode(connId, "UTF-8").replace("+", "%20")
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$restPort/connections/$encId")
+            .header("Authorization", "Bearer $restSecret")
             .delete()
             .build()
-        runCatching { client.newCall(req).execute().close() }
+        return runCatching {
+            client.newCall(req).execute().use { resp -> resp.isSuccessful }
+        }.getOrDefault(false)
+    }
+
+    private fun closeConnectionsMatchingNode(
+        restPort: Int,
+        restSecret: String,
+        oldNodeName: String,
+        keepNodeName: String? = null,
+    ): Int {
+        val conns = fetchActiveConnections(restPort, restSecret)
+        val ids = selectConnectionIdsMatchingNode(conns, oldNodeName, keepNodeName)
+        var closed = 0
+        for (id in ids) {
+            if (closeConnectionById(restPort, restSecret, id)) {
+                closed++
+            }
+        }
+        return closed
+    }
+
+    companion object {
+        const val MAX_CANDIDATE_PROBES = 12
     }
 }

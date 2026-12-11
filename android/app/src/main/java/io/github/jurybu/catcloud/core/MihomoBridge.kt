@@ -73,4 +73,10 @@ object MihomoBridge {
     external fun nativeResetNetwork()
 
     external fun nativeForceGc()
+
+    /**
+     * Select the desired sing-tun stack (`"gvisor"`, `"mixed"`, or `"system"`, default `"gvisor"`).
+     * Takes effect on the next [nativeAttachTun] call.
+     */
+    external fun nativeSetTunStack(stack: String)
 }

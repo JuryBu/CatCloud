@@ -35,6 +35,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.jurybu.catcloud.data.NodeFingerprint
 import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
+import io.github.jurybu.catcloud.data.PreAccelRelayRecord
 import io.github.jurybu.catcloud.data.ProxyNodeRecord
 import io.github.jurybu.catcloud.data.RouteMode
 import io.github.jurybu.catcloud.ui.theme.LocalCatPalette
@@ -59,7 +61,8 @@ import java.util.Locale
 @Composable
 fun NodesTab(
     state: CatCloudUiState,
-    initialSubTab: Int = 0,
+    initialSubTab: Int? = null,
+    onConsumeInitialSubTab: () -> Unit = {},
     onSelectSingleNode: (String) -> Unit,
     onSelectGroup: (String) -> Unit,
     onDeleteNode: (String) -> Unit,
@@ -72,19 +75,22 @@ fun NodesTab(
     onTogglePreAccelAutoFailover: (Boolean) -> Unit,
     onDeleteRelay: (String) -> Unit,
     onProbeRelaysLatency: () -> Unit,
-    onOpenQrScan: () -> Unit,
-    onOpenPinDialog: () -> Unit,
-    onImportClipboard: () -> Unit,
-    onPickFile: () -> Unit,
+    onOpenImportSheet: () -> Unit,
 ) {
     val palette = LocalCatPalette.current
-    var subTab by remember(initialSubTab) { mutableIntStateOf(initialSubTab) }
+    var subTab by remember { mutableIntStateOf(initialSubTab ?: 0) }
+    LaunchedEffect(initialSubTab) {
+        if (initialSubTab != null) {
+            subTab = initialSubTab
+            onConsumeInitialSubTab()
+        }
+    }
     var selectedRegion by remember { mutableStateOf("ALL") }
     var multiSelectMode by remember { mutableStateOf(false) }
     var checkedIds by remember { mutableStateOf(setOf<String>()) }
     var throughputWithPreAccel by remember { mutableStateOf(state.settings.preaccelEnabled) }
-    var showImportSheet by remember { mutableStateOf(false) }
     var pendingDeleteNode by remember { mutableStateOf<ProxyNodeRecord?>(null) }
+    var pendingDeleteRelay by remember { mutableStateOf<PreAccelRelayRecord?>(null) }
 
     val regions = remember(state.nodes) {
         listOf("ALL") + state.nodes.map { it.regionCode }.distinct().sorted()
@@ -131,7 +137,7 @@ fun NodesTab(
                         Text(if (state.speedTestProgress.running) "停止" else "测延迟")
                     }
                 }
-                IconButton(onClick = { showImportSheet = true }) {
+                IconButton(onClick = onOpenImportSheet) {
                     Icon(CatIcons.Add, contentDescription = "导入与同步", tint = palette.accentStarBlue)
                 }
             }
@@ -277,7 +283,7 @@ fun NodesTab(
 
                 if (filteredNodes.isEmpty()) {
                     EmptyPlaceholder("暂无节点，点击右上角「+」扫码同步或导入") {
-                        showImportSheet = true
+                        onOpenImportSheet()
                     }
                 } else {
                     LazyColumn(
@@ -451,7 +457,7 @@ fun NodesTab(
                 Spacer(Modifier.height(10.dp))
                 if (state.relays.isEmpty()) {
                     EmptyPlaceholder("暂无国内 :443 提速中转，支持扫码或粘贴 mmrelay://v1 导入") {
-                        showImportSheet = true
+                        onOpenImportSheet()
                     }
                 } else {
                     LazyColumn(
@@ -554,7 +560,7 @@ fun NodesTab(
                                         )
                                     }
                                     Spacer(Modifier.width(4.dp))
-                                    IconButton(onClick = { onDeleteRelay(relay.id) }) {
+                                    IconButton(onClick = { pendingDeleteRelay = relay }) {
                                         Icon(CatIcons.Delete, contentDescription = "删除中转", tint = palette.textSecondary, modifier = Modifier.size(18.dp))
                                     }
                                 }
@@ -568,7 +574,7 @@ fun NodesTab(
                 // Smart multi-select groups
                 if (state.groups.isEmpty()) {
                     EmptyPlaceholder("暂无智能多选组，从桌面端扫码同步即可自动增量合并") {
-                        showImportSheet = true
+                        onOpenImportSheet()
                     }
                 } else {
                     LazyColumn(
@@ -666,75 +672,102 @@ fun NodesTab(
         )
     }
 
-    if (showImportSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showImportSheet = false },
-            containerColor = palette.surface,
+    pendingDeleteRelay?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteRelay = null },
+            title = { Text("确认删除国内中转？") },
+            text = { Text("将从本地移除中转线路「${target.name}」。") },
+            confirmButton = {
+                Button(onClick = {
+                    val id = target.id
+                    pendingDeleteRelay = null
+                    onDeleteRelay(id)
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteRelay = null }) { Text("取消") }
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ImportSyncBottomSheet(
+    onDismiss: () -> Unit,
+    onOpenQrScan: () -> Unit,
+    onOpenPinDialog: () -> Unit,
+    onImportClipboard: () -> Unit,
+    onPickFile: () -> Unit,
+) {
+    val palette = LocalCatPalette.current
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+            Text("导入与多端扫码同步", color = palette.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text(
+                "端到端加密直传，仅按需读取剪贴板，绝不静默偷读。",
+                color = palette.textSecondary,
+                fontSize = 12.sp,
+            )
+            Button(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                onClick = {
+                    onDismiss()
+                    onOpenQrScan()
+                },
             ) {
-                Text("导入与多端扫码同步", color = palette.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Text(
-                    "端到端加密直传，仅按需读取剪贴板，绝不静默偷读。",
-                    color = palette.textSecondary,
-                    fontSize = 12.sp,
-                )
-                Button(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    onClick = {
-                        showImportSheet = false
-                        onOpenQrScan()
-                    },
-                ) {
-                    Icon(CatIcons.QrScan, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("扫二维码同步（局域网 / 接力 / 票据）")
-                }
-                OutlinedButton(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    onClick = {
-                        showImportSheet = false
-                        onOpenPinDialog()
-                    },
-                ) {
-                    Text("输入 6 位一次性配对码拉取")
-                }
-                OutlinedButton(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    onClick = {
-                        showImportSheet = false
-                        onImportClipboard()
-                    },
-                ) {
-                    Text("从剪贴板识别（节点 / 订阅链接 / 中转码）")
-                }
-                OutlinedButton(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    onClick = {
-                        showImportSheet = false
-                        onPickFile()
-                    },
-                ) {
-                    Text("选择本地文件（.zip / .ccsync / .yaml）")
-                }
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = "安卓系统安全沙盒下不支持强行读取其他代理软件的加密数据；推荐电脑扫码同步、粘贴订阅链接，或直接系统分享 .zip / .yaml 文件导入。",
-                    color = palette.textSecondary,
-                    fontSize = 11.sp,
-                    lineHeight = 16.sp,
-                )
+                Icon(CatIcons.QrScan, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("扫二维码同步（局域网 / 接力 / 票据）")
             }
+            OutlinedButton(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                onClick = {
+                    onDismiss()
+                    onOpenPinDialog()
+                },
+            ) {
+                Text("输入 6 位一次性配对码拉取")
+            }
+            OutlinedButton(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                onClick = {
+                    onDismiss()
+                    onImportClipboard()
+                },
+            ) {
+                Text("从剪贴板识别（节点 / 订阅链接 / 中转码）")
+            }
+            OutlinedButton(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                onClick = {
+                    onDismiss()
+                    onPickFile()
+                },
+            ) {
+                Text("选择本地文件（.zip / .ccsync / .yaml）")
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "安卓系统安全沙盒下不支持强行读取其他代理软件的加密数据；推荐电脑扫码同步、粘贴订阅链接，或直接系统分享 .zip / .yaml 文件导入。",
+                color = palette.textSecondary,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+            )
         }
     }
 }

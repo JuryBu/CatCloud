@@ -1,7 +1,10 @@
 package io.github.jurybu.catcloud.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -10,15 +13,19 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.net.Uri
+import android.provider.Settings
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -39,31 +46,47 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
+import io.github.jurybu.catcloud.R
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+private const val MAX_GALLERY_EDGE_PX = 1600
 
 /**
  * Zero-`camera-view` lightweight QR scanner built directly on `CameraX camera-core/camera2/lifecycle`,
@@ -75,38 +98,99 @@ fun QrScanScreen(
     onResult: (String) -> Unit,
     onClose: () -> Unit,
 ) {
+    BackHandler { onClose() }
+
     val context = LocalContext.current
-    val lifecycleOwner = context as? LifecycleOwner
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val coroutineScope = rememberCoroutineScope()
+
     var hasCameraPerm by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    var cameraPermRequested by remember { mutableStateOf(false) }
+    var permanentlyDenied by remember { mutableStateOf(false) }
+    var decodingGallery by remember { mutableStateOf(false) }
     var scanError by remember { mutableStateOf<String?>(null) }
+
+    val isDisposed = remember { AtomicBoolean(false) }
     val delivered = remember { AtomicBoolean(false) }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
-    var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
-    var activeSurface by remember { mutableStateOf<Surface?>(null) }
+    val providerRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
+    val activeSurfaceReleaseRef = remember { AtomicReference<(() -> Unit)?>(null) }
+
+    val openAppSettings = {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+    }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        cameraPermRequested = true
         hasCameraPerm = granted
-        if (!granted) scanError = "未获得相机权限，仍可从相册选图识别二维码"
+        if (granted) {
+            permanentlyDenied = false
+            scanError = null
+        } else {
+            val activity = context.findActivity()
+            permanentlyDenied = activity != null &&
+                !ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.CAMERA)
+            scanError = if (permanentlyDenied) {
+                "相机权限已被拒绝，请前往系统设置开启，或从相册选图识别"
+            } else {
+                "未获得相机权限，仍可从相册选图识别二维码"
+            }
+        }
     }
 
     val galleryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        val decoded = runCatching { decodeGalleryImage(context, uri) }.getOrNull()
-        if (!decoded.isNullOrBlank()) {
-            if (delivered.compareAndSet(false, true)) {
-                onResult(decoded)
+        if (uri == null || isDisposed.get()) return@rememberLauncherForActivityResult
+        decodingGallery = true
+        scanError = null
+        coroutineScope.launch {
+            val decoded = withContext(Dispatchers.IO) {
+                runCatching { decodeGalleryImage(context, uri) }.getOrNull()
             }
-        } else {
-            scanError = "图片中未识别到有效二维码，请换一张清晰截图"
+            if (isDisposed.get()) return@launch
+            decodingGallery = false
+            if (!decoded.isNullOrBlank()) {
+                if (delivered.compareAndSet(false, true)) {
+                    onResult(decoded)
+                }
+            } else {
+                scanError = "图片中未识别到有效二维码，请换一张清晰截图"
+            }
+        }
+    }
+
+    // Re-check camera permission when returning from system app settings.
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val grantedNow = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (grantedNow != hasCameraPerm) {
+                    hasCameraPerm = grantedNow
+                    if (grantedNow) {
+                        permanentlyDenied = false
+                        scanError = null
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -118,9 +202,14 @@ fun QrScanScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            runCatching { boundProvider?.unbindAll() }
-            runCatching { activeSurface?.release() }
-            activeSurface = null
+            // Ordered teardown:
+            // 1. Trip disposal gate so pending async CameraProvider callbacks cannot bind or use executor.
+            // 2. Unbind camera before releasing surface so CameraX stops writing frames.
+            // 3. Idempotently release any remaining surface (single-release guarded).
+            // 4. Shut down analyzer executor last to avoid RejectedExecutionException.
+            isDisposed.set(true)
+            runCatching { providerRef.getAndSet(null)?.unbindAll() }
+            activeSurfaceReleaseRef.getAndSet(null)?.invoke()
             analysisExecutor.shutdownNow()
         }
     }
@@ -131,13 +220,14 @@ fun QrScanScreen(
             .background(Color.Black)
             .safeDrawingPadding()
     ) {
-        if (hasCameraPerm && lifecycleOwner != null) {
+        if (hasCameraPerm) {
             val zxingReader = remember {
                 MultiFormatReader().apply {
                     setHints(
                         mapOf(
                             DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
                             DecodeHintType.CHARACTER_SET to "UTF-8",
+                            DecodeHintType.TRY_HARDER to true,
                         )
                     )
                 }
@@ -147,46 +237,64 @@ fun QrScanScreen(
                 factory = { ctx ->
                     val sensorOrientation = resolveBackCameraSensorOrientation(ctx)
                     var latestBufferSize: Size? = null
+                    val surfaceTextureValid = AtomicBoolean(false)
                     TextureView(ctx).apply {
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                             override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                surfaceTextureValid.set(true)
                                 bindCameraToTexture(
                                     context = ctx,
                                     lifecycleOwner = lifecycleOwner,
                                     surfaceTexture = st,
+                                    surfaceTextureValid = surfaceTextureValid,
+                                    isDisposed = isDisposed,
                                     analysisExecutor = analysisExecutor,
                                     reader = zxingReader,
                                     delivered = delivered,
-                                    onProviderReady = { boundProvider = it },
-                                    onSurfaceCreated = { s ->
-                                        activeSurface?.release()
-                                        activeSurface = s
-                                    },
+                                    providerRef = providerRef,
+                                    activeSurfaceReleaseRef = activeSurfaceReleaseRef,
                                     onBufferResolutionReady = { res ->
                                         latestBufferSize = res
-                                        post { applyTextureTransform(this@apply, res, sensorOrientation) }
+                                        post {
+                                            if (!isDisposed.get() && surfaceTextureValid.get()) {
+                                                applyTextureTransform(this@apply, res, sensorOrientation)
+                                            }
+                                        }
                                     },
                                     onDecoded = { text ->
-                                        post { onResult(text) }
+                                        post {
+                                            if (!isDisposed.get()) {
+                                                onResult(text)
+                                            }
+                                        }
                                     },
                                     onError = { msg ->
-                                        post { scanError = msg }
+                                        post {
+                                            if (!isDisposed.get()) {
+                                                scanError = msg
+                                            }
+                                        }
                                     },
                                 )
                             }
 
                             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
                                 latestBufferSize?.let { res ->
-                                    post { applyTextureTransform(this@apply, res, sensorOrientation) }
+                                    post {
+                                        if (!isDisposed.get() && surfaceTextureValid.get()) {
+                                            applyTextureTransform(this@apply, res, sensorOrientation)
+                                        }
+                                    }
                                 }
                             }
 
                             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                runCatching { boundProvider?.unbindAll() }
-                                activeSurface?.release()
-                                activeSurface = null
+                                surfaceTextureValid.set(false)
+                                runCatching { providerRef.getAndSet(null)?.unbindAll() }
+                                activeSurfaceReleaseRef.getAndSet(null)?.invoke()
                                 return true
                             }
+
                             override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                         }
                     }
@@ -194,11 +302,39 @@ fun QrScanScreen(
             )
         } else {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
-                    Text("需要相机权限以实时扫码", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-                    Spacer(Modifier.height(12.dp))
-                    Button(onClick = { permLauncher.launch(Manifest.permission.CAMERA) }) {
-                        Text("授权相机")
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(24.dp),
+                ) {
+                    Text(
+                        text = if (permanentlyDenied) {
+                            "相机权限已被系统拒绝，请在应用设置中开启"
+                        } else {
+                            "需要相机权限以实时扫码"
+                        },
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    if (permanentlyDenied) {
+                        Button(onClick = openAppSettings) {
+                            Text(stringResource(R.string.qr_open_app_settings))
+                        }
+                    } else {
+                        Button(onClick = { permLauncher.launch(Manifest.permission.CAMERA) }) {
+                            Text("授权相机")
+                        }
+                        if (cameraPermRequested) {
+                            Spacer(Modifier.height(8.dp))
+                            TextButton(onClick = openAppSettings) {
+                                Text(
+                                    text = stringResource(R.string.qr_open_app_settings),
+                                    color = Color(0xFF8AB4FF),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -224,13 +360,15 @@ fun QrScanScreen(
             }
         }
 
-        // Center scan reticle
-        Box(
-            modifier = Modifier
-                .size(240.dp)
-                .align(Alignment.Center)
-                .border(2.dp, Color(0xFF4CE0B3), RoundedCornerShape(20.dp))
-        )
+        // Center scan reticle (only when live camera viewfinder is active)
+        if (hasCameraPerm) {
+            Box(
+                modifier = Modifier
+                    .size(240.dp)
+                    .align(Alignment.Center)
+                    .border(2.dp, Color(0xFF4CE0B3), RoundedCornerShape(20.dp))
+            )
+        }
 
         // Bottom hint & gallery picker
         Column(
@@ -245,6 +383,7 @@ fun QrScanScreen(
                     text = scanError!!,
                     color = Color(0xFFFF8A95),
                     fontSize = 13.sp,
+                    textAlign = TextAlign.Center,
                     modifier = Modifier.padding(bottom = 10.dp),
                 )
             }
@@ -252,16 +391,27 @@ fun QrScanScreen(
                 text = "支持猫云同步码、中转码、订阅链接及标准节点二维码",
                 color = Color.White.copy(alpha = 0.85f),
                 fontSize = 13.sp,
+                textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(14.dp))
             OutlinedButton(
+                enabled = !decodingGallery,
                 onClick = { galleryLauncher.launch("image/*") },
                 shape = RoundedCornerShape(14.dp),
             ) {
-                Text("从相册选图识别", color = Color.White)
+                Text(
+                    text = if (decodingGallery) "正在识别图片…" else "从相册选图识别",
+                    color = Color.White,
+                )
             }
         }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }
 
 private fun resolveBackCameraSensorOrientation(context: Context): Int {
@@ -331,42 +481,75 @@ private fun bindCameraToTexture(
     context: Context,
     lifecycleOwner: LifecycleOwner,
     surfaceTexture: SurfaceTexture,
-    analysisExecutor: java.util.concurrent.ExecutorService,
+    surfaceTextureValid: AtomicBoolean,
+    isDisposed: AtomicBoolean,
+    analysisExecutor: ExecutorService,
     reader: MultiFormatReader,
     delivered: AtomicBoolean,
-    onProviderReady: (ProcessCameraProvider) -> Unit,
-    onSurfaceCreated: (Surface) -> Unit,
+    providerRef: AtomicReference<ProcessCameraProvider?>,
+    activeSurfaceReleaseRef: AtomicReference<(() -> Unit)?>,
     onBufferResolutionReady: (Size) -> Unit,
     onDecoded: (String) -> Unit,
     onError: (String) -> Unit,
 ) {
+    if (isDisposed.get() || !surfaceTextureValid.get() || analysisExecutor.isShutdown) return
     val mainExecutor = ContextCompat.getMainExecutor(context)
     val future = ProcessCameraProvider.getInstance(context)
     future.addListener({
+        if (isDisposed.get() || !surfaceTextureValid.get() || analysisExecutor.isShutdown) {
+            return@addListener
+        }
         try {
             val provider = future.get()
-            onProviderReady(provider)
+            if (isDisposed.get() || !surfaceTextureValid.get() || analysisExecutor.isShutdown) {
+                runCatching { provider.unbindAll() }
+                return@addListener
+            }
+            providerRef.set(provider)
 
             val preview = Preview.Builder().build()
             preview.setSurfaceProvider { request ->
+                if (isDisposed.get() || !surfaceTextureValid.get()) {
+                    request.willNotProvideSurface()
+                    return@setSurfaceProvider
+                }
                 val res = request.resolution
                 surfaceTexture.setDefaultBufferSize(res.width, res.height)
                 onBufferResolutionReady(res)
                 val surface = Surface(surfaceTexture)
-                onSurfaceCreated(surface)
+                val released = AtomicBoolean(false)
+                val releaseOnce: () -> Unit = {
+                    if (released.compareAndSet(false, true)) {
+                        runCatching { surface.release() }
+                    }
+                }
+                activeSurfaceReleaseRef.set(releaseOnce)
                 request.provideSurface(surface, mainExecutor) {
-                    runCatching { surface.release() }
+                    activeSurfaceReleaseRef.compareAndSet(releaseOnce, null)
+                    releaseOnce()
                 }
             }
 
+            val resolutionSelector = ResolutionSelector.Builder()
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        Size(1280, 720),
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                    )
+                )
+                .build()
             val analysis = ImageAnalysis.Builder()
+                .setResolutionSelector(resolutionSelector)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
             analysis.setAnalyzer(analysisExecutor) { imageProxy ->
-                decodeCameraFrame(imageProxy, reader, delivered, onDecoded)
+                decodeCameraFrame(imageProxy, reader, delivered, isDisposed, onDecoded)
             }
 
             provider.unbindAll()
+            if (isDisposed.get() || !surfaceTextureValid.get() || analysisExecutor.isShutdown) {
+                return@addListener
+            }
             provider.bindToLifecycle(
                 lifecycleOwner,
                 CameraSelector.DEFAULT_BACK_CAMERA,
@@ -374,7 +557,9 @@ private fun bindCameraToTexture(
                 analysis,
             )
         } catch (t: Throwable) {
-            onError("启动相机失败：${t.message ?: "请检查相机权限"}")
+            if (!isDisposed.get()) {
+                onError("启动相机失败：${t.message ?: "请检查相机权限"}")
+            }
         }
     }, mainExecutor)
 }
@@ -383,10 +568,11 @@ private fun decodeCameraFrame(
     imageProxy: ImageProxy,
     reader: MultiFormatReader,
     delivered: AtomicBoolean,
+    isDisposed: AtomicBoolean,
     onDecoded: (String) -> Unit,
 ) {
     try {
-        if (delivered.get()) return
+        if (delivered.get() || isDisposed.get()) return
         val yPlane = imageProxy.planes.firstOrNull() ?: return
         val buf = yPlane.buffer
         val rowStride = yPlane.rowStride
@@ -408,7 +594,7 @@ private fun decodeCameraFrame(
         val bitmap = BinaryBitmap(HybridBinarizer(source))
         val text = runCatching { reader.decodeWithState(bitmap).text }.getOrNull()
         reader.reset()
-        if (!text.isNullOrBlank() && delivered.compareAndSet(false, true)) {
+        if (!text.isNullOrBlank() && !isDisposed.get() && delivered.compareAndSet(false, true)) {
             onDecoded(text)
         }
     } finally {
@@ -416,30 +602,52 @@ private fun decodeCameraFrame(
     }
 }
 
-private fun decodeGalleryImage(context: android.content.Context, uri: Uri): String? {
-    val rawBitmap = context.contentResolver.openInputStream(uri)?.use { ins ->
-        BitmapFactory.decodeStream(ins)
+private fun decodeGalleryImage(context: Context, uri: Uri): String? {
+    val boundsOpts = BitmapFactory.Options().apply {
+        inJustDecodeBounds = true
+    }
+    context.contentResolver.openInputStream(uri)?.use { ins ->
+        BitmapFactory.decodeStream(ins, null, boundsOpts)
     } ?: return null
 
-    val scaled = if (maxOf(rawBitmap.width, rawBitmap.height) > 1280) {
-        val ratio = 1280f / maxOf(rawBitmap.width, rawBitmap.height)
+    val rawW = boundsOpts.outWidth
+    val rawH = boundsOpts.outHeight
+    if (rawW <= 0 || rawH <= 0) return null
+
+    var sampleSize = 1
+    while (maxOf(rawW / sampleSize, rawH / sampleSize) > MAX_GALLERY_EDGE_PX) {
+        sampleSize *= 2
+    }
+
+    val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    val sampledBitmap = context.contentResolver.openInputStream(uri)?.use { ins ->
+        BitmapFactory.decodeStream(ins, null, decodeOpts)
+    } ?: return null
+
+    val finalBitmap = if (maxOf(sampledBitmap.width, sampledBitmap.height) > MAX_GALLERY_EDGE_PX) {
+        val ratio = MAX_GALLERY_EDGE_PX.toFloat() / maxOf(sampledBitmap.width, sampledBitmap.height)
         Bitmap.createScaledBitmap(
-            rawBitmap,
-            (rawBitmap.width * ratio).toInt().coerceAtLeast(1),
-            (rawBitmap.height * ratio).toInt().coerceAtLeast(1),
+            sampledBitmap,
+            (sampledBitmap.width * ratio).toInt().coerceAtLeast(1),
+            (sampledBitmap.height * ratio).toInt().coerceAtLeast(1),
             true,
-        ).also { rawBitmap.recycle() }
+        ).also { scaled ->
+            if (scaled !== sampledBitmap) sampledBitmap.recycle()
+        }
     } else {
-        rawBitmap
+        sampledBitmap
     }
 
     return try {
-        val w = scaled.width
-        val h = scaled.height
+        val w = finalBitmap.width
+        val h = finalBitmap.height
         val pixels = IntArray(w * h)
-        scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+        finalBitmap.getPixels(pixels, 0, w, 0, 0, w, h)
         QrBitmapGenerator.decodeFromRgbPixels(pixels, w, h)
     } finally {
-        scaled.recycle()
+        finalBitmap.recycle()
     }
 }

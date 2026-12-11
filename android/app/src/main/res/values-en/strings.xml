@@ -6,4 +6,13 @@
     <string name="vpn_notification_title_running">CatCloud Connected</string>
     <string name="vpn_notification_title_starting">Starting CatCloud…</string>
     <string name="vpn_notification_action_stop">Disconnect</string>
+    <string name="diag_share_chooser_title">Share Sanitized Diagnostics</string>
+    <string name="diag_share_subject">CatCloud Android Sanitized Diagnostic Report</string>
+    <string name="about_title">About CatCloud</string>
+    <string name="about_core_info">Embedded Core: Mihomo v1.19.34</string>
+    <string name="about_arch_info">Architecture: Lightweight dual-process isolation (:ui + :vpn), zero idle drain when disconnected</string>
+    <string name="about_adb_hint">Developer Diagnostics:\nadb shell dumpsys activity service io.github.jurybu.catcloud/.vpn.CatCloudVpnService\nadb pull /sdcard/Android/data/io.github.jurybu.catcloud/files/diag/</string>
+    <string name="qr_open_app_settings">Open System Settings to Enable Camera</string>
+    <string name="pin_port_placeholder">Port shown on desktop</string>
+    <string name="per_app_allow_empty_error">Allowlist mode requires at least 1 selected app</string>
 </resources>

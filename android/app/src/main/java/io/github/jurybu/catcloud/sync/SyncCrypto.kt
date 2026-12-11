@@ -578,22 +578,37 @@ object SyncCrypto {
     }
 
     fun isPrivateLanOrLoopbackHost(host: String): Boolean {
-        val h = host.trim().removePrefix("[").removeSuffix("]").lowercase()
-        if (h == "localhost" || h.endsWith(".local") || h.endsWith(".lan")) return true
+        val h = host.trim().removePrefix("[").removeSuffix("]").lowercase().trimEnd('.')
+        if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".lan")) return true
         val ip = parseLiteralIpOrNull(h) ?: return false
+        return isPrivateLanOrLoopbackIp(ip)
+    }
+
+    private fun isPrivateLanOrLoopbackIp(ip: InetAddress): Boolean {
         if (ip is Inet4Address) {
             val b = ip.address
             val o0 = b[0].toInt() and 0xFF
             val o1 = b[1].toInt() and 0xFF
             return o0 == 127 ||
                 o0 == 10 ||
+                (o0 == 169 && o1 == 254) ||
                 (o0 == 172 && o1 in 16..31) ||
                 (o0 == 192 && o1 == 168) ||
                 (o0 == 100 && o1 in 64..127)
         }
         if (ip is Inet6Address) {
-            val b0 = ip.address[0].toInt() and 0xFF
-            return ip.isLoopbackAddress || ip.isLinkLocalAddress || (b0 and 0xFE) == 0xFC
+            val b = ip.address
+            if (b.size != 16) return false
+            val b0 = b[0].toInt() and 0xFF
+            if (ip.isLoopbackAddress || ip.isLinkLocalAddress || (b0 and 0xFE) == 0xFC) return true
+            // Handle IPv4-mapped IPv6 (e.g. ::ffff:192.168.x.x)
+            if ((0..9).all { b[it] == 0.toByte() } &&
+                (b[10].toInt() and 0xFF) == 0xFF &&
+                (b[11].toInt() and 0xFF) == 0xFF
+            ) {
+                val mappedV4 = runCatching { InetAddress.getByAddress(b.copyOfRange(12, 16)) }.getOrNull()
+                return mappedV4 != null && isPrivateLanOrLoopbackIp(mappedV4)
+            }
         }
         return false
     }

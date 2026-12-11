@@ -2,6 +2,7 @@ package io.github.jurybu.catcloud
 
 import android.app.Application
 import android.os.Build
+import io.github.jurybu.catcloud.data.LogRingStore
 import java.io.File
 
 /**
@@ -21,6 +22,18 @@ class CatCloudApp : Application() {
             return
         }
         // `:ui` defers DB/Log creation lazily until MainActivity needs them for fast cold start.
+        installUiCrashReporter()
+    }
+
+    private fun installUiCrashReporter() {
+        val logDir = File(filesDir, "logs")
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                LogRingStore.writeCrashReport(logDir, "ui", throwable)
+            }
+            previousHandler?.uncaughtException(thread, throwable)
+        }
     }
 
     private fun currentProcessName(): String {

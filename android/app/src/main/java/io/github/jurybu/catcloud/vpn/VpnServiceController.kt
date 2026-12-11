@@ -26,27 +26,61 @@ typealias VpnStatusSnapshot = VpnRuntimeStatus
  */
 class VpnServiceController(private val appContext: Context) {
 
+    private val bindLock = Any()
     @Volatile
     private var service: ICatCloudVpnControl? = null
     @Volatile
     private var bound = false
-    @Volatile
     private var pendingConnect: CompletableDeferred<ICatCloudVpnControl?>? = null
+    private var pendingCreateIfNeeded = false
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val stub = ICatCloudVpnControl.Stub.asInterface(binder)
-            service = stub
-            bound = true
-            pendingConnect?.complete(stub)
-            pendingConnect = null
+            val deferred = synchronized(bindLock) {
+                service = stub
+                bound = true
+                pendingCreateIfNeeded = false
+                val d = pendingConnect
+                pendingConnect = null
+                d
+            }
+            deferred?.complete(stub)
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            service = null
-            bound = false
-            pendingConnect?.complete(null)
-            pendingConnect = null
+            val deferred = synchronized(bindLock) {
+                service = null
+                pendingCreateIfNeeded = false
+                val d = pendingConnect
+                pendingConnect = null
+                d
+            }
+            deferred?.complete(null)
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            val deferred = synchronized(bindLock) {
+                service = null
+                pendingCreateIfNeeded = false
+                val d = pendingConnect
+                pendingConnect = null
+                d
+            }
+            deferred?.complete(null)
+            unbindSafely()
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            val deferred = synchronized(bindLock) {
+                service = null
+                pendingCreateIfNeeded = false
+                val d = pendingConnect
+                pendingConnect = null
+                d
+            }
+            deferred?.complete(null)
+            unbindSafely()
         }
     }
 
@@ -84,8 +118,11 @@ class VpnServiceController(private val appContext: Context) {
     ): String = withContext(Dispatchers.IO) {
         val intent = Intent(appContext, CatCloudVpnService::class.java)
         ContextCompat.startForegroundService(appContext, intent)
-        val stub = ensureBound(createIfNeeded = true) ?: return@withContext "ERR:BIND_TIMEOUT"
-        runCatching {
+        val stub = ensureBound(createIfNeeded = true) ?: run {
+            unbindSafely()
+            return@withContext "ERR:BIND_TIMEOUT"
+        }
+        val result = runCatching {
             stub.startVpn(
                 configPath,
                 perAppMode,
@@ -97,6 +134,10 @@ class VpnServiceController(private val appContext: Context) {
                 routeMode,
             )
         }.getOrElse { "ERR:IPC:${it.message}" }
+        if (result.startsWith("ERR:")) {
+            unbindSafely()
+        }
+        result
     }
 
     suspend fun reloadVpn(
@@ -150,28 +191,83 @@ class VpnServiceController(private val appContext: Context) {
     }
 
     fun unbindSafely() {
-        if (bound) {
+        val (wasBound, deferred) = synchronized(bindLock) {
+            val b = bound
+            bound = false
+            service = null
+            pendingCreateIfNeeded = false
+            val d = pendingConnect
+            pendingConnect = null
+            b to d
+        }
+        deferred?.complete(null)
+        if (wasBound) {
             runCatching { appContext.unbindService(connection) }
         }
-        bound = false
-        service = null
     }
 
     private suspend fun bindExistingOnly(): ICatCloudVpnControl? = ensureBound(createIfNeeded = false)
 
     private suspend fun ensureBound(createIfNeeded: Boolean): ICatCloudVpnControl? {
-        service?.let { return it }
-        val deferred = CompletableDeferred<ICatCloudVpnControl?>()
-        pendingConnect = deferred
-        val intent = Intent(appContext, CatCloudVpnService::class.java)
-            .setAction(ACTION_CONTROL_BIND)
-        val flags = if (createIfNeeded) Context.BIND_AUTO_CREATE else 0
-        val ok = runCatching { appContext.bindService(intent, connection, flags) }.getOrDefault(false)
-        if (!ok) {
-            pendingConnect = null
-            return null
+        var deferredToAwait: CompletableDeferred<ICatCloudVpnControl?>? = null
+        var needBindService = false
+
+        synchronized(bindLock) {
+            service?.let { return it }
+            val existing = pendingConnect
+            if (existing != null && !existing.isCompleted) {
+                deferredToAwait = existing
+                if (createIfNeeded && !pendingCreateIfNeeded) {
+                    pendingCreateIfNeeded = true
+                    needBindService = true
+                }
+            } else {
+                val created = CompletableDeferred<ICatCloudVpnControl?>()
+                pendingConnect = created
+                pendingCreateIfNeeded = createIfNeeded
+                deferredToAwait = created
+                needBindService = true
+            }
         }
-        return withTimeoutOrNull(4000L) { deferred.await() }
+
+        val deferred = deferredToAwait ?: return null
+        if (needBindService) {
+            val intent = Intent(appContext, CatCloudVpnService::class.java)
+                .setAction(ACTION_CONTROL_BIND)
+            val flags = if (createIfNeeded) Context.BIND_AUTO_CREATE else 0
+            val ok = runCatching { appContext.bindService(intent, connection, flags) }.getOrDefault(false)
+            if (ok) {
+                synchronized(bindLock) {
+                    bound = true
+                }
+            } else {
+                val toCancel = synchronized(bindLock) {
+                    if (pendingConnect === deferred) {
+                        pendingConnect = null
+                        pendingCreateIfNeeded = false
+                        deferred
+                    } else {
+                        null
+                    }
+                }
+                toCancel?.complete(null)
+                return null
+            }
+        }
+
+        val result = withTimeoutOrNull(4000L) { deferred.await() }
+        if (result == null) {
+            synchronized(bindLock) {
+                if (pendingConnect === deferred && !deferred.isCompleted) {
+                    pendingConnect = null
+                    pendingCreateIfNeeded = false
+                }
+            }
+            if (!createIfNeeded) {
+                unbindSafely()
+            }
+        }
+        return result
     }
 
     private fun readStatusFromStub(stub: ICatCloudVpnControl): VpnRuntimeStatus {
@@ -191,6 +287,7 @@ class VpnServiceController(private val appContext: Context) {
             mixedPort = o.optInt("mixed_port", 0),
             mixedSecret = o.optString("mixed_secret", ""),
             tunMtu = o.optInt("tun_mtu", 1500),
+            tunStack = o.optString("tun_stack", "gvisor"),
             routeMode = o.optString("route_mode", "single"),
         )
     }

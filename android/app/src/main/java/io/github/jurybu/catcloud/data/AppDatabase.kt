@@ -414,6 +414,25 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
         ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
         if (jsonStr.isNullOrBlank()) return AppSettings()
         val o = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return AppSettings()
+        val defaults = AppSettings()
+        val rawProbe = o.optString("preaccel_probe_url", "").trim()
+        val resolvedProbe = when {
+            rawProbe.isEmpty() -> defaults.preaccelProbeUrl
+            rawProbe.equals("http://connectivitycheck.platform.hicloud.com/generate_204", ignoreCase = true) ->
+                defaults.preaccelProbeUrl
+            else -> rawProbe
+        }
+        val rawFallbackProbe = o.optString("preaccel_fallback_probe_url", "").trim()
+        val resolvedFallbackProbe = when {
+            rawFallbackProbe.isEmpty() -> defaults.preaccelFallbackProbeUrl
+            rawFallbackProbe.equals("http://connect.rom.miui.com/generate_204", ignoreCase = true) ->
+                defaults.preaccelFallbackProbeUrl
+            else -> rawFallbackProbe
+        }
+        val rawTunStack = o.optString("tun_stack", defaults.tunStack).trim().lowercase()
+        val resolvedTunStack = if (rawTunStack in setOf("gvisor", "mixed", "system")) rawTunStack else defaults.tunStack
+        val rawLogLevel = o.optString("log_level", defaults.logLevel).trim().lowercase()
+        val resolvedLogLevel = if (rawLogLevel in setOf("debug", "info", "warning", "error")) rawLogLevel else defaults.logLevel
         return AppSettings(
             proxyMode = ProxyMode.fromWire(o.optString("proxy_mode", "rule")),
             routeMode = RouteMode.fromWire(o.optString("route_mode", "single")),
@@ -423,8 +442,8 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
             preaccelAutoFailover = o.optBoolean("preaccel_auto_failover", true),
             preaccelSkip443Native = o.optBoolean("preaccel_skip_443_native", true),
             preaccelActiveRelayId = o.optString("preaccel_active_relay_id", "").takeIf { it.isNotBlank() },
-            preaccelProbeUrl = o.optString("preaccel_probe_url", AppSettings().preaccelProbeUrl),
-            preaccelFallbackProbeUrl = o.optString("preaccel_fallback_probe_url", AppSettings().preaccelFallbackProbeUrl),
+            preaccelProbeUrl = resolvedProbe,
+            preaccelFallbackProbeUrl = resolvedFallbackProbe,
             preaccelProbeIntervalSec = o.optInt("preaccel_probe_interval_sec", 30),
             domesticDirectEnabled = o.optBoolean("domestic_direct_enabled", true),
             blockQuicUdp443 = o.optBoolean("block_quic_udp_443", true),
@@ -440,6 +459,9 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
             customRulesOnly = o.optBoolean("custom_rules_only", false),
             globalPrependRules = parseJsonStringList(o.optString("global_prepend_rules", "[]")),
             globalAppendRules = parseJsonStringList(o.optString("global_append_rules", "[]")),
+            protectCatLinkDirect = o.optBoolean("protect_catlink_direct", defaults.protectCatLinkDirect),
+            tunStack = resolvedTunStack,
+            logLevel = resolvedLogLevel,
         )
     }
 
@@ -470,6 +492,9 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
             put("custom_rules_only", s.customRulesOnly)
             put("global_prepend_rules", JSONArray(s.globalPrependRules).toString())
             put("global_append_rules", JSONArray(s.globalAppendRules).toString())
+            put("protect_catlink_direct", s.protectCatLinkDirect)
+            put("tun_stack", s.tunStack)
+            put("log_level", s.logLevel)
         }
         val cv = ContentValues().apply {
             put("k", SETTINGS_KEY)

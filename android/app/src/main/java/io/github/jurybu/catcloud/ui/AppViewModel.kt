@@ -88,6 +88,7 @@ data class CatCloudUiState(
     val vpnStatus: VpnRuntimeStatus = VpnRuntimeStatus(),
     val speedTestProgress: SpeedTestProgress = SpeedTestProgress(),
     val installedApps: List<InstalledAppInfo> = emptyList(),
+    val loadingInstalledApps: Boolean = false,
     val recentLogs: List<String> = emptyList(),
     val busy: Boolean = false,
     val toastMessage: String? = null,
@@ -493,17 +494,175 @@ class AppViewModel(private val appContext: Context) {
         }
     }
 
+    fun setProtectCatLinkDirect(enabled: Boolean) {
+        updateSettingsAndMaybeReload(
+            successToast = if (enabled) "已开启猫猫连线直连保护并热重载生效" else "已关闭猫猫连线直连保护并热重载生效",
+        ) { it.copy(protectCatLinkDirect = enabled) }
+    }
+
+    fun setTunStack(stack: String) {
+        val normalized = when (stack.trim().lowercase()) {
+            "mixed" -> "mixed"
+            "system" -> "system"
+            else -> "gvisor"
+        }
+        val label = when (normalized) {
+            "mixed" -> "Mixed"
+            "system" -> "System"
+            else -> "gVisor"
+        }
+        updateSettingsAndMaybeReload(
+            successToast = "TUN 协议栈已切换为 $label 并热重载生效",
+        ) { it.copy(tunStack = normalized) }
+    }
+
+    fun setLogLevel(level: String) {
+        val normalized = when (level.trim().lowercase()) {
+            "warning", "warn" -> "warning"
+            "debug" -> "debug"
+            else -> "info"
+        }
+        val label = when (normalized) {
+            "warning" -> "Warning"
+            "debug" -> "Debug"
+            else -> "Info"
+        }
+        updateSettingsAndMaybeReload(
+            successToast = "核心日志级别已切换为 $label",
+        ) { it.copy(logLevel = normalized) }
+    }
+
     fun deleteNode(nodeId: String) {
         scope.launch {
+            val prev = _state.value
+            val wasRunning = prev.vpnStatus.running
+            val wasActiveSingle = prev.settings.routeMode == RouteMode.SINGLE &&
+                prev.settings.activeSingleNodeId == nodeId
+            val wasInActiveGroup = prev.settings.routeMode == RouteMode.GROUP &&
+                prev.groups.firstOrNull { it.id == prev.settings.activeGroupId }?.let { g ->
+                    g.activeNodeId == nodeId || g.memberNodeIds.contains(nodeId)
+                } == true
+
             withContext(Dispatchers.IO) { db.deleteNode(nodeId) }
             reloadInventoryFromDb()
+
+            if (wasRunning) {
+                val after = _state.value
+                if (after.nodes.none { it.enabled } || wasActiveSingle || wasInActiveGroup) {
+                    reloadOrStopAfterInventoryMutation(
+                        stoppedToast = "已删除最后一个可用节点，隧道已自动断开",
+                        reloadedToast = "活跃节点已删除，已自动切换路线并重载",
+                    )
+                }
+            }
         }
     }
 
     fun deleteRelay(relayId: String) {
         scope.launch {
+            val prev = _state.value
+            val wasRunning = prev.vpnStatus.running
+            val wasPreAccelEnabled = prev.settings.preaccelEnabled
+            val wasActiveRelay = prev.settings.preaccelActiveRelayId == relayId
+            val wasEnabledRelay = prev.relays.any { it.id == relayId && it.enabled }
+
             withContext(Dispatchers.IO) { db.deleteRelay(relayId) }
             reloadInventoryFromDb()
+
+            val after = _state.value
+            val noEnabledRelaysLeft = after.relays.none { it.enabled }
+            if (wasRunning && wasPreAccelEnabled && (noEnabledRelaysLeft || wasActiveRelay || wasEnabledRelay)) {
+                val toast = if (noEnabledRelaysLeft) {
+                    "已删除最后一个国内中转，国内提速已自动关闭并重载"
+                } else {
+                    "国内中转已更新，隧道已自动重载"
+                }
+                reloadOrStopAfterInventoryMutation(
+                    stoppedToast = "当前无可用节点，隧道已自动断开",
+                    reloadedToast = toast,
+                )
+            } else if (wasPreAccelEnabled && noEnabledRelaysLeft) {
+                showToast("已删除最后一个国内中转，已自动关闭国内提速")
+            }
+        }
+    }
+
+    private suspend fun reloadOrStopAfterInventoryMutation(
+        stoppedToast: String,
+        reloadedToast: String?,
+    ) {
+        val cur = _state.value
+        if (!cur.vpnStatus.running) return
+
+        if (cur.nodes.none { it.enabled }) {
+            activeMixedPort = 0
+            activeMixedSecret = ""
+            val stoppedSettings = cur.settings.copy(
+                activeSingleNodeId = null,
+                lastVpnWasRunning = false,
+            )
+            withContext(Dispatchers.IO) {
+                db.clearBootSnapshotAndRuntimeConfig()
+                db.saveSettings(stoppedSettings)
+            }
+            vpnController.stopVpn()
+            logStore.append("UI", "Stopped VPN after deleting last available node")
+            _state.update {
+                it.copy(
+                    settings = stoppedSettings,
+                    vpnStatus = VpnRuntimeStatus(running = false, state = "stopped"),
+                    toastMessage = stoppedToast,
+                )
+            }
+            return
+        }
+
+        val reloadMsg = withContext(Dispatchers.IO) {
+            runCatching {
+                val (mixedPort, mixedSecret) = resolveLocalMixedCredentials(cur.vpnStatus, forceNew = false)
+                val compiled = ConfigCompiler.compile(
+                    settings = cur.settings,
+                    nodes = cur.nodes,
+                    groups = cur.groups,
+                    relays = cur.relays,
+                    localMixedPort = mixedPort,
+                    localMixedSecret = mixedSecret,
+                )
+                activeMixedPort = compiled.localMixedPort
+                activeMixedSecret = compiled.localMixedSecret
+                val cfgFile = db.writeRuntimeConfigAtomically(compiled.yaml)
+                db.writeBootSnapshotAtomically(
+                    configPath = cfgFile.absolutePath,
+                    settings = cur.settings,
+                    activeNodeName = compiled.activeGroupOrNodeName,
+                    activeNodeCount = compiled.activeNodeCount,
+                    wasRunning = true,
+                    controllerGroupName = compiled.controllerGroupName,
+                    tunMtu = compiled.effectiveTunMtu,
+                    routeMode = cur.settings.routeMode.wireValue,
+                )
+                vpnController.reloadVpn(
+                    configPath = cfgFile.absolutePath,
+                    activeNodeName = compiled.activeGroupOrNodeName,
+                    activeNodeCount = compiled.activeNodeCount,
+                    controllerGroupName = compiled.controllerGroupName,
+                    tunMtu = compiled.effectiveTunMtu,
+                    routeMode = cur.settings.routeMode.wireValue,
+                )
+            }.getOrElse { "ERR:${it.message}" }
+        }
+
+        if (reloadMsg == "OK") {
+            val st = vpnController.pollStatusIfRunning()
+            syncCachedMixedFromStatus(st)
+            _state.update {
+                it.copy(
+                    vpnStatus = st,
+                    toastMessage = reloadedToast ?: it.toastMessage,
+                )
+            }
+        } else if (reloadMsg != "OK_NOT_RUNNING") {
+            showToast("状态同步提示：$reloadMsg")
         }
     }
 
@@ -529,14 +688,46 @@ class AppViewModel(private val appContext: Context) {
         }
     }
 
-    private fun updateSettingsAndMaybeReload(transform: (AppSettings) -> AppSettings) {
+    private fun updateSettingsAndMaybeReload(
+        successToast: String? = null,
+        transform: (AppSettings) -> AppSettings,
+    ) {
         scope.launch {
             val cur = _state.value
             val next = transform(cur.settings)
             _state.update { it.copy(settings = next) }
             val reloadMsg = withContext(Dispatchers.IO) {
                 db.saveSettings(next)
-                if (!cur.vpnStatus.running || cur.nodes.none { it.enabled }) return@withContext null
+                if (!cur.vpnStatus.running) {
+                    if (cur.nodes.any { it.enabled }) {
+                        runCatching {
+                            val (mixedPort, mixedSecret) = resolveLocalMixedCredentials(cur.vpnStatus, forceNew = false)
+                            val compiled = ConfigCompiler.compile(
+                                settings = next,
+                                nodes = cur.nodes,
+                                groups = cur.groups,
+                                relays = cur.relays,
+                                localMixedPort = mixedPort,
+                                localMixedSecret = mixedSecret,
+                            )
+                            activeMixedPort = compiled.localMixedPort
+                            activeMixedSecret = compiled.localMixedSecret
+                            val cfgFile = db.writeRuntimeConfigAtomically(compiled.yaml)
+                            db.writeBootSnapshotAtomically(
+                                configPath = cfgFile.absolutePath,
+                                settings = next,
+                                activeNodeName = compiled.activeGroupOrNodeName,
+                                activeNodeCount = compiled.activeNodeCount,
+                                wasRunning = false,
+                                controllerGroupName = compiled.controllerGroupName,
+                                tunMtu = compiled.effectiveTunMtu,
+                                routeMode = next.routeMode.wireValue,
+                            )
+                        }
+                    }
+                    return@withContext null
+                }
+                if (cur.nodes.none { it.enabled }) return@withContext null
                 runCatching {
                     val (mixedPort, mixedSecret) = resolveLocalMixedCredentials(cur.vpnStatus, forceNew = false)
                     val compiled = ConfigCompiler.compile(
@@ -575,7 +766,14 @@ class AppViewModel(private val appContext: Context) {
             } else if (reloadMsg == "OK") {
                 val st = vpnController.pollStatusIfRunning()
                 syncCachedMixedFromStatus(st)
-                _state.update { it.copy(vpnStatus = st) }
+                _state.update {
+                    it.copy(
+                        vpnStatus = st,
+                        toastMessage = successToast ?: it.toastMessage,
+                    )
+                }
+            } else if (!cur.vpnStatus.running && !successToast.isNullOrBlank()) {
+                showToast("$successToast（下次连接生效）")
             }
         }
     }
@@ -678,26 +876,41 @@ class AppViewModel(private val appContext: Context) {
                 runCatching {
                     val status = vpnController.pollStatusIfRunning()
                     syncCachedMixedFromStatus(status)
-                    val directAttempt = runCatching { fetchSubscriptionBytes(cleanUrl) }
-                    val (rawBytes, viaProxy) = if (directAttempt.isSuccess) {
-                        directAttempt.getOrThrow() to false
-                    } else {
-                        val fallbackPort = status.mixedPort.takeIf { it > 0 } ?: activeMixedPort
-                        val fallbackSecret = status.mixedSecret.ifBlank { activeMixedSecret }
-                        if (status.running && fallbackPort > 0) {
-                            fetchSubscriptionBytes(
+                    val subId = "sub-${parsedHttpUrl.host.lowercase()}"
+
+                    val (primaryBytes, primaryViaProxy) = fetchSubscriptionWithProxyFallback(
+                        url = cleanUrl,
+                        status = status,
+                        userAgent = PRIMARY_SUBSCRIPTION_UA,
+                    )
+                    var viaProxy = primaryViaProxy
+                    var parsedNodes = ShareBundleCodec.parseTextImport(
+                        primaryBytes.toString(Charsets.UTF_8),
+                        subId = subId,
+                    )
+
+                    if (parsedNodes.isEmpty()) {
+                        logStore.append("SUB", "Primary UA returned 0 nodes for ${parsedHttpUrl.host}; retrying with fallback UA")
+                        val fallbackAttempt = runCatching {
+                            fetchSubscriptionWithProxyFallback(
                                 url = cleanUrl,
-                                proxyPort = fallbackPort,
-                                proxySecret = fallbackSecret,
-                            ) to true
-                        } else {
-                            throw directAttempt.exceptionOrNull() ?: IOException("订阅拉取失败")
+                                status = status,
+                                userAgent = FALLBACK_SUBSCRIPTION_UA,
+                            )
+                        }.getOrNull()
+                        if (fallbackAttempt != null) {
+                            val (fallbackBytes, fallbackViaProxy) = fallbackAttempt
+                            val fallbackNodes = ShareBundleCodec.parseTextImport(
+                                fallbackBytes.toString(Charsets.UTF_8),
+                                subId = subId,
+                            )
+                            if (fallbackNodes.isNotEmpty()) {
+                                parsedNodes = fallbackNodes
+                                viaProxy = fallbackViaProxy
+                            }
                         }
                     }
 
-                    val bodyText = rawBytes.toString(Charsets.UTF_8)
-                    val subId = "sub-${parsedHttpUrl.host.lowercase()}"
-                    val parsedNodes = ShareBundleCodec.parseTextImport(bodyText, subId = subId)
                     require(parsedNodes.isNotEmpty()) { "订阅拉取成功，但未识别到有效节点" }
                     val count = db.upsertNodesDedup(parsedNodes).first
                     Pair(count, viaProxy)
@@ -724,10 +937,35 @@ class AppViewModel(private val appContext: Context) {
         }
     }
 
+    private fun fetchSubscriptionWithProxyFallback(
+        url: String,
+        status: VpnRuntimeStatus,
+        userAgent: String,
+    ): Pair<ByteArray, Boolean> {
+        val directAttempt = runCatching {
+            fetchSubscriptionBytes(url = url, userAgent = userAgent)
+        }
+        if (directAttempt.isSuccess) {
+            return directAttempt.getOrThrow() to false
+        }
+        val fallbackPort = status.mixedPort.takeIf { it > 0 } ?: activeMixedPort
+        val fallbackSecret = status.mixedSecret.ifBlank { activeMixedSecret }
+        if (status.running && fallbackPort > 0) {
+            return fetchSubscriptionBytes(
+                url = url,
+                proxyPort = fallbackPort,
+                proxySecret = fallbackSecret,
+                userAgent = userAgent,
+            ) to true
+        }
+        throw directAttempt.exceptionOrNull() ?: IOException("订阅拉取失败")
+    }
+
     private fun fetchSubscriptionBytes(
         url: String,
         proxyPort: Int = 0,
         proxySecret: String = "",
+        userAgent: String = PRIMARY_SUBSCRIPTION_UA,
     ): ByteArray {
         val builder = OkHttpClient.Builder()
             .connectTimeout(SUBSCRIPTION_TIMEOUT_SEC, TimeUnit.SECONDS)
@@ -752,7 +990,7 @@ class AppViewModel(private val appContext: Context) {
         val client = builder.build()
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "CatCloud/${BuildConfig.VERSION_NAME} clash.meta mihomo")
+            .header("User-Agent", userAgent)
             .header("Accept", "*/*")
             .get()
             .build()
@@ -969,6 +1207,9 @@ class AppViewModel(private val appContext: Context) {
                 onSuccess = { (msg, _) ->
                     pendingZipBytesById.remove(pending.pendingId)
                     _state.update { it.copy(busy = false, pendingImportBundle = null, toastMessage = msg) }
+                    if (_state.value.vpnStatus.running) {
+                        reloadRunningTunnelWithCurrentState(reloadedToast = "$msg（已热重载）")
+                    }
                 },
                 onFailure = { err ->
                     _state.update { it.copy(busy = false, toastMessage = "写入失败：${err.message}") }
@@ -1117,6 +1358,7 @@ class AppViewModel(private val appContext: Context) {
                 )
             }
             val done = AtomicInteger(0)
+            val notInCoreIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
             try {
                 speedTester.testLatencies(
                     nodes = targets,
@@ -1124,18 +1366,34 @@ class AppViewModel(private val appContext: Context) {
                     restSecret = cur.vpnStatus.restSecret,
                     onNodeDone = { nodeId, ms ->
                         val completed = done.incrementAndGet()
-                        db.updateNodeMetrics(nodeId, latencyMs = ms)
+                        val wasNotInCore = notInCoreIds.contains(nodeId)
+                        if (!wasNotInCore) {
+                            db.updateNodeMetrics(nodeId, latencyMs = ms)
+                        }
                         _state.update { st ->
                             st.copy(
-                                nodes = st.nodes.map { n ->
-                                    if (n.id == nodeId) n.copy(lastLatencyMs = ms) else n
+                                nodes = if (wasNotInCore) {
+                                    st.nodes
+                                } else {
+                                    st.nodes.map { n ->
+                                        if (n.id == nodeId) n.copy(lastLatencyMs = ms) else n
+                                    }
                                 },
                                 speedTestProgress = st.speedTestProgress.copy(completed = completed),
                             )
                         }
                     },
+                    onNodeNotInCore = { nodeId ->
+                        notInCoreIds.add(nodeId)
+                    },
                 )
-                showToast("延迟测速完成")
+                val skipped = notInCoreIds.size
+                if (skipped > 0) {
+                    val tested = (targets.size - skipped).coerceAtLeast(0)
+                    showToast("已测 $tested 个入核节点；其余 $skipped 个未入核节点已保留原延迟（断开连接或切全局后可全测）")
+                } else {
+                    showToast("延迟测速完成")
+                }
             } finally {
                 _state.update { it.copy(speedTestProgress = SpeedTestProgress(running = false)) }
             }
@@ -1170,9 +1428,13 @@ class AppViewModel(private val appContext: Context) {
                         targets.map { relay ->
                             async {
                                 sem.withPermit {
-                                    val ms = speedTester.testRelayTcpLatencyMs(
+                                    val ms = speedTester.testRelayLatencyMs(
+                                        relayName = relay.name,
                                         host = relay.server,
                                         port = relay.port,
+                                        restPort = cur.vpnStatus.restPort,
+                                        restSecret = cur.vpnStatus.restSecret,
+                                        probeUrl = cur.settings.preaccelProbeUrl,
                                         timeoutMs = SpeedTester.PING_TIMEOUT_MS,
                                     )
                                     db.updateRelayLatency(relay.id, ms)
@@ -1645,8 +1907,10 @@ class AppViewModel(private val appContext: Context) {
         if (lbActive || cur.settings.preaccelAutoFailover) {
             return ConfigCompiler.PREACCEL_FALLBACK_GROUP
         }
-        return activeRelay?.name
+        val rawTarget = activeRelay?.name
             ?: enabledRelays.firstOrNull()?.name
+        return rawTarget?.let { ConfigCompiler.sanitizeCompiledRelayProxyName(it) }
+            ?.takeIf { it.isNotEmpty() }
             ?: ConfigCompiler.PREACCEL_FALLBACK_GROUP
     }
 
@@ -1665,28 +1929,35 @@ class AppViewModel(private val appContext: Context) {
     // ---- Installed Apps & Sanitized Diagnostics ----
 
     fun loadInstalledAppsIfNeeded() {
-        if (_state.value.installedApps.isNotEmpty()) return
+        val cur = _state.value
+        if (cur.installedApps.isNotEmpty() || cur.loadingInstalledApps) return
         scope.launch {
-            val apps = withContext(Dispatchers.IO) {
-                val pm = appContext.packageManager
-                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0))
-                } else {
-                    @Suppress("DEPRECATION")
-                    pm.getInstalledApplications(0)
-                }
-                list.filter { it.packageName != appContext.packageName }
-                    .map { info ->
-                        InstalledAppInfo(
-                            packageName = info.packageName,
-                            label = runCatching { pm.getApplicationLabel(info).toString() }
-                                .getOrDefault(info.packageName),
-                            isSystemApp = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
-                        )
+            _state.update { it.copy(loadingInstalledApps = true) }
+            try {
+                val apps = withContext(Dispatchers.IO) {
+                    val pm = appContext.packageManager
+                    val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getInstalledApplications(0)
                     }
-                    .sortedWith(compareBy<InstalledAppInfo> { it.isSystemApp }.thenBy { it.label.lowercase() })
+                    list.filter { it.packageName != appContext.packageName }
+                        .map { info ->
+                            InstalledAppInfo(
+                                packageName = info.packageName,
+                                label = runCatching { pm.getApplicationLabel(info).toString() }
+                                    .getOrDefault(info.packageName),
+                                isSystemApp = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
+                            )
+                        }
+                        .sortedWith(compareBy<InstalledAppInfo> { it.isSystemApp }.thenBy { it.label.lowercase() })
+                }
+                _state.update { it.copy(installedApps = apps, loadingInstalledApps = false) }
+            } catch (err: Throwable) {
+                logStore.append("UI", "loadInstalledApps failed: ${err.message}")
+                _state.update { it.copy(loadingInstalledApps = false) }
             }
-            _state.update { it.copy(installedApps = apps) }
         }
     }
 
@@ -1699,27 +1970,99 @@ class AppViewModel(private val appContext: Context) {
         }
     }
 
-    fun copyDiagnosticsToClipboard() {
-        val cur = _state.value
-        val summary = logStore.buildDiagnosticSummary(
-            appVersion = BuildConfig.VERSION_NAME,
-            deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}",
-            androidSdk = Build.VERSION.SDK_INT,
-            vpnStatus = cur.vpnStatus,
-            nodeCount = cur.nodes.size,
-            relayCount = cur.relays.size,
-            groupCount = cur.groups.size,
+    private fun buildDiagnosticSummaryText(cur: CatCloudUiState): String {
+        val sb = StringBuilder()
+        sb.appendLine("=== CatCloud Android Diagnostics ===")
+        sb.appendLine(
+            "Version: ${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) | " +
+                "Core: Mihomo v1.19.34 | Device: ${Build.MANUFACTURER} ${Build.MODEL} | API: ${Build.VERSION.SDK_INT}"
         )
-        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        cm?.setPrimaryClip(ClipData.newPlainText("CatCloud Diagnostics", summary))
-        showToast("已复制脱敏诊断摘要")
+        sb.appendLine(
+            "VPN: running=${cur.vpnStatus.running}, state=${cur.vpnStatus.state}, " +
+                "uptime=${cur.vpnStatus.uptimeSec}s, watchdog=${cur.vpnStatus.watchdogStatus}, " +
+                "routeMode=${cur.vpnStatus.routeMode}, mtu=${cur.vpnStatus.tunMtu}"
+        )
+        sb.appendLine(
+            "Settings: proxyMode=${cur.settings.proxyMode.wireValue}, preaccel=${cur.settings.preaccelEnabled}, " +
+                "perApp=${cur.settings.perAppMode.wireValue}(${cur.settings.perAppPackages.size}), " +
+                "protectCatLinkDirect=${cur.settings.protectCatLinkDirect}, " +
+                "tunStack=${cur.settings.tunStack}, logLevel=${cur.settings.logLevel}"
+        )
+        sb.appendLine(
+            "Inventory: nodes=${cur.nodes.size}, relays=${cur.relays.size}, " +
+                "groups=${cur.groups.size}, activeNodes=${cur.vpnStatus.activeNodeCount}"
+        )
+        if (!cur.vpnStatus.lastError.isNullOrBlank()) {
+            sb.appendLine("LastError: ${LogRingStore.sanitizeLine(cur.vpnStatus.lastError)}")
+        }
+        sb.appendLine("--- Crash Reports ---")
+        val crashReports = runCatching { LogRingStore.readLastCrashReports(logDir).trim() }.getOrDefault("")
+        if (crashReports.isNotEmpty()) {
+            sb.appendLine(crashReports)
+        } else {
+            sb.appendLine("(none)")
+        }
+        sb.appendLine("--- Recent Logs (up to 200 merged lines) ---")
+        val merged = LogRingStore.readMergedRecentLines(logDir, maxLines = 200)
+        val lines = if (merged.isNotEmpty()) merged else logStore.readRecentLines(200)
+        for (line in lines) {
+            sb.appendLine(LogRingStore.sanitizeLine(line))
+        }
+        return sb.toString()
+    }
+
+    fun copyDiagnosticsToClipboard() {
+        scope.launch {
+            val cur = _state.value
+            val summary = withContext(Dispatchers.IO) {
+                buildDiagnosticSummaryText(cur)
+            }
+            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("CatCloud Diagnostics", summary))
+            showToast("已复制脱敏诊断摘要")
+        }
+    }
+
+    fun exportDiagnosticReport(onExported: (File) -> Unit) {
+        scope.launch {
+            val cur = _state.value
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val diagDir = appContext.getExternalFilesDir("diag")
+                        ?: throw IllegalStateException("外部存储诊断目录不可用")
+                    val summary = buildDiagnosticSummaryText(cur)
+                    val file = LogRingStore.exportDiagnosticReport(diagDir, summary)
+                    logStore.append("DIAG", "Exported diagnostic report: ${file.name} (${file.length()} bytes)")
+                    file
+                }
+            }
+            res.fold(
+                onSuccess = { file ->
+                    showToast("诊断包已保存：${file.absolutePath}")
+                    onExported(file)
+                },
+                onFailure = { err ->
+                    logStore.append("DIAG", "Export diagnostic report failed: ${err.message}")
+                    showToast("导出诊断包失败：${err.message ?: "未知错误"}")
+                },
+            )
+        }
     }
 
     private suspend fun reloadInventoryFromDb() {
         val (nodes, relays, groups, boxItems) = withContext(Dispatchers.IO) {
             Tuple4(db.listNodes(), db.listRelays(), db.listGroups(), db.listRelayBoxItems())
         }
-        val fixedSettings = ensureValidActiveRoute(_state.value.settings, nodes, groups)
+        val enabledRelays = relays.filter { it.enabled }
+        var fixedSettings = ensureValidActiveRoute(_state.value.settings, nodes, groups)
+        if (fixedSettings.preaccelActiveRelayId != null &&
+            enabledRelays.none { it.id == fixedSettings.preaccelActiveRelayId }
+        ) {
+            fixedSettings = fixedSettings.copy(preaccelActiveRelayId = enabledRelays.firstOrNull()?.id)
+        }
+        if (fixedSettings.preaccelEnabled && enabledRelays.isEmpty()) {
+            fixedSettings = fixedSettings.copy(preaccelEnabled = false, preaccelActiveRelayId = null)
+        }
         if (fixedSettings != _state.value.settings) {
             withContext(Dispatchers.IO) { db.saveSettings(fixedSettings) }
         }
@@ -1744,7 +2087,7 @@ class AppViewModel(private val appContext: Context) {
         var next = settings
         if (next.routeMode == RouteMode.SINGLE) {
             val valid = next.activeSingleNodeId?.let { id -> enabledNodes.any { it.id == id } } == true
-            if (!valid && smartDefaultId != null) {
+            if (!valid) {
                 next = next.copy(activeSingleNodeId = smartDefaultId)
             }
         } else {
@@ -1777,6 +2120,8 @@ class AppViewModel(private val appContext: Context) {
         private const val MAX_SUBSCRIPTION_BYTES = 16 * 1024 * 1024
         private const val SUBSCRIPTION_TIMEOUT_SEC = 15L
         private const val LOCAL_MIXED_AUTH_USER = "catcloud"
+        private val PRIMARY_SUBSCRIPTION_UA = "CatCloud/${BuildConfig.VERSION_NAME} clash-verge/v2.2.3 mihomo"
+        private const val FALLBACK_SUBSCRIPTION_UA = "clash-verge/v2.2.3"
         private val URL_PARAM_RE = Regex("(?i)(?:^|&)url=")
 
         private fun isSingleLineHttpUrl(text: String): Boolean {

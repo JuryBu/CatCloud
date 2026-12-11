@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"net/netip"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -23,7 +24,37 @@ const (
 var (
 	tunMu     sync.Mutex
 	activeTun *sing_tun.Listener
+
+	desiredTunStackMu sync.RWMutex
+	desiredTunStack   = constant.TunGvisor
 )
+
+func normalizeTunStack(raw string) constant.TUNStack {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "system":
+		return constant.TunSystem
+	case "mixed":
+		return constant.TunMixed
+	case "gvisor", "":
+		return constant.TunGvisor
+	default:
+		return constant.TunGvisor
+	}
+}
+
+func setDesiredTunStack(raw string) {
+	stack := normalizeTunStack(raw)
+	desiredTunStackMu.Lock()
+	desiredTunStack = stack
+	desiredTunStackMu.Unlock()
+}
+
+func getDesiredTunStack() constant.TUNStack {
+	desiredTunStackMu.RLock()
+	stack := desiredTunStack
+	desiredTunStackMu.RUnlock()
+	return stack
+}
 
 func attachTun(tunFd int, mtu int) error {
 	tunMu.Lock()
@@ -54,14 +85,16 @@ func attachTun(tunFd int, mtu int) error {
 		activeTun = nil
 	}
 
+	stack := getDesiredTunStack()
 	tunCfg := LC.Tun{
 		Enable:              true,
 		Device:              "catcloud",
-		Stack:               constant.TunSystem,
+		Stack:               stack,
 		DNSHijack:           []string{"any:53", "tcp://any:53"},
 		AutoRoute:           false,
 		AutoDetectInterface: false,
 		Inet4Address:        []netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")},
+		Inet6Address:        []netip.Prefix{netip.MustParsePrefix("fdfe:dcba:9876::1/126")},
 		MTU:                 uint32(mtu),
 		FileDescriptor:      tunFd,
 	}
@@ -75,10 +108,12 @@ func attachTun(tunFd int, mtu int) error {
 	//   duplicate defer syscall.Close(tunFd) here to prevent double-close / fdsan SIGABRT.
 	listener, err := sing_tun.New(tunCfg, tunnel.Tunnel)
 	if err != nil {
+		emitCoreLog(androidLogError, "error", fmt.Sprintf("[TUN] sing_tun.New failed (stack=%s mtu=%d): %v", stack.String(), mtu, err))
 		return fmt.Errorf("sing_tun.New failed: %w", err)
 	}
 
 	activeTun = listener
+	emitCoreLog(androidLogInfo, "info", fmt.Sprintf("[TUN] attached stack=%s mtu=%d inet4=172.19.0.1/30 inet6=fdfe:dcba:9876::1/126", stack.String(), mtu))
 	return nil
 }
 

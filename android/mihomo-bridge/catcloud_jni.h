@@ -12,6 +12,13 @@ extern "C" {
  */
 int catcloud_protect_socket(int fd);
 
+/*
+ * Write a pre-sanitized log message from the Go Mihomo core to Android logcat
+ * under the "CatCloudCore" tag. prio maps to Android log priority values
+ * (3=DEBUG, 4=INFO, 5=WARN, 6=ERROR).
+ */
+void catcloud_android_log_write(int prio, const char *msg);
+
 #ifdef CATCLOUD_JNI_IMPL
 /*
  * Go-exported C entry points (implemented in bridge.go via //export).
@@ -31,6 +38,7 @@ extern void catcloud_go_stop_tun(void);
 extern void catcloud_go_update_system_dns(char* dnsCsv);
 extern void catcloud_go_reset_network(void);
 extern void catcloud_go_force_gc(void);
+extern void catcloud_go_set_tun_stack(char* stack);
 #endif
 
 #ifdef __cplusplus

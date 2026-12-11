@@ -127,29 +127,47 @@ class SpeedTester(
         inFlightCalls.clear()
     }
 
+    private sealed class ControllerProbeOutcome {
+        data class Delay(val ms: Int) : ControllerProbeOutcome()
+        data object NotFound404 : ControllerProbeOutcome()
+        data object TimeoutOrError : ControllerProbeOutcome()
+    }
+
     /**
      * Lightweight latency test across nodes (max concurrency = 6, timeout = 3500ms).
      * Uses Mihomo local controller `/proxies/<name>/delay` (`unified-delay: true`) with a single
-     * probe by default, retrying once only on timeout or >600ms spikes. Falls back to bounded
-     * multi-sample TCP connect RTT when disconnected.
+     * probe by default, retrying once only on timeout or >600ms spikes.
+     *
+     * When VPN is running and a pruned/unloaded node returns HTTP 404 from the controller,
+     * invokes [onNodeNotInCore] and reports `null` instead of silently falling back to a direct
+     * TCP connect RTT that would masquerade as an end-to-end 204 proxy delay.
+     * Falls back to bounded multi-sample TCP connect RTT only when VPN is disconnected.
      */
     suspend fun testLatencies(
         nodes: List<ProxyNodeRecord>,
         restPort: Int,
         restSecret: String,
         onNodeDone: (nodeId: String, latencyMs: Int?) -> Unit,
+        onNodeNotInCore: ((nodeId: String) -> Unit)? = null,
     ) = withContext(Dispatchers.IO) {
         cancelled.set(false)
         val sem = Semaphore(MAX_PING_CONCURRENCY)
+        val vpnRunning = restPort in 1..65535 && restSecret.isNotBlank()
         coroutineScope {
             nodes.map { node ->
                 async {
                     if (cancelled.get()) return@async
                     sem.withPermit {
                         if (cancelled.get()) return@withPermit
-                        val delay = if (restPort > 0 && restSecret.isNotBlank()) {
-                            probeViaControllerSmart(node.name, restPort, restSecret)
-                                ?: probeTcpConnectRtt(node.server, node.port)
+                        val delay = if (vpnRunning) {
+                            when (val outcome = probeViaControllerSmartDetailed(node.name, restPort, restSecret)) {
+                                is ControllerProbeOutcome.Delay -> outcome.ms
+                                is ControllerProbeOutcome.NotFound404 -> {
+                                    onNodeNotInCore?.invoke(node.id)
+                                    null
+                                }
+                                is ControllerProbeOutcome.TimeoutOrError -> null
+                            }
                         } else {
                             probeTcpConnectRtt(node.server, node.port)
                         }
@@ -158,6 +176,37 @@ class SpeedTester(
                 }
             }.awaitAll()
         }
+    }
+
+    /**
+     * Probe domestic pre-acceleration relay latency.
+     * When the VPN core is active, queries the sanitized compiled relay proxy name via Mihomo
+     * controller (`/proxies/<sanitizedName>/delay`) first so relay names containing `/` or `#`
+     * match compiled YAML 1:1; falls back to bounded TCP handshake RTT when disconnected or 404.
+     */
+    suspend fun testRelayLatencyMs(
+        relayName: String,
+        host: String,
+        port: Int,
+        restPort: Int = 0,
+        restSecret: String = "",
+        probeUrl: String = ConfigCompiler.DEFAULT_DOMESTIC_204_PRIMARY,
+        timeoutMs: Int = PING_TIMEOUT_MS,
+    ): Int? = withContext(Dispatchers.IO) {
+        if (restPort in 1..65535 && restSecret.isNotBlank() && relayName.isNotBlank()) {
+            val sanitizedName = ConfigCompiler.sanitizeCompiledRelayProxyName(relayName)
+            if (sanitizedName.isNotEmpty()) {
+                when (val outcome = probeViaControllerDetailed(sanitizedName, restPort, restSecret, probeUrl, timeoutMs)) {
+                    is ControllerProbeOutcome.Delay -> return@withContext outcome.ms
+                    is ControllerProbeOutcome.NotFound404 -> {
+                        // Relay not compiled into active core (e.g. pre-accel toggled off): probe TCP handshake instead
+                        return@withContext probeTcpConnectRtt(host, port, timeoutMs)
+                    }
+                    is ControllerProbeOutcome.TimeoutOrError -> return@withContext null
+                }
+            }
+        }
+        probeTcpConnectRtt(host, port, timeoutMs)
     }
 
     /**
@@ -687,37 +736,62 @@ class SpeedTester(
         }.getOrNull()
     }
 
-    private fun probeViaControllerSmart(proxyName: String, restPort: Int, restSecret: String): Int? {
-        val first = probeViaController(proxyName, restPort, restSecret)
-        if (cancelled.get()) return first
-        // Default single probe; only retry once on timeout (null) or spike (>600ms) and keep the smaller RTT
-        if (first == null || first > LATENCY_SPIKE_RETRY_MS) {
-            val second = probeViaController(proxyName, restPort, restSecret)
+    private fun probeViaControllerSmartDetailed(
+        proxyName: String,
+        restPort: Int,
+        restSecret: String,
+        probeUrl: String = LATENCY_PROBE_URL,
+        timeoutMs: Int = PING_TIMEOUT_MS,
+    ): ControllerProbeOutcome {
+        val first = probeViaControllerDetailed(proxyName, restPort, restSecret, probeUrl, timeoutMs)
+        if (cancelled.get() || first is ControllerProbeOutcome.NotFound404) return first
+        // Default single probe; only retry once on timeout/error or spike (>600ms) and keep the smaller RTT
+        if (first is ControllerProbeOutcome.TimeoutOrError ||
+            (first is ControllerProbeOutcome.Delay && first.ms > LATENCY_SPIKE_RETRY_MS)
+        ) {
+            val second = probeViaControllerDetailed(proxyName, restPort, restSecret, probeUrl, timeoutMs)
             return when {
-                first != null && second != null -> minOf(first, second)
-                second != null -> second
+                first is ControllerProbeOutcome.Delay && second is ControllerProbeOutcome.Delay ->
+                    ControllerProbeOutcome.Delay(minOf(first.ms, second.ms))
+                second is ControllerProbeOutcome.Delay -> second
+                second is ControllerProbeOutcome.NotFound404 -> second
                 else -> first
             }
         }
         return first
     }
 
-    private fun probeViaController(proxyName: String, restPort: Int, restSecret: String): Int? {
+    private fun probeViaController(
+        proxyName: String,
+        restPort: Int,
+        restSecret: String,
+        probeUrl: String = LATENCY_PROBE_URL,
+        timeoutMs: Int = PING_TIMEOUT_MS,
+    ): Int? = (probeViaControllerDetailed(proxyName, restPort, restSecret, probeUrl, timeoutMs) as? ControllerProbeOutcome.Delay)?.ms
+
+    private fun probeViaControllerDetailed(
+        proxyName: String,
+        restPort: Int,
+        restSecret: String,
+        probeUrl: String = LATENCY_PROBE_URL,
+        timeoutMs: Int = PING_TIMEOUT_MS,
+    ): ControllerProbeOutcome {
         val encName = URLEncoder.encode(proxyName, "UTF-8").replace("+", "%20")
-        val encUrl = URLEncoder.encode(LATENCY_PROBE_URL, "UTF-8")
+        val encUrl = URLEncoder.encode(probeUrl, "UTF-8")
         val req = Request.Builder()
-            .url("http://127.0.0.1:$restPort/proxies/$encName/delay?url=$encUrl&timeout=$PING_TIMEOUT_MS")
+            .url("http://127.0.0.1:$restPort/proxies/$encName/delay?url=$encUrl&timeout=$timeoutMs")
             .header("Authorization", "Bearer $restSecret")
             .get()
             .build()
         return runCatching {
             httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
+                if (resp.code == 404) return@use ControllerProbeOutcome.NotFound404
+                if (!resp.isSuccessful) return@use ControllerProbeOutcome.TimeoutOrError
                 val body = resp.body?.string().orEmpty()
                 val delay = JSONObject(body).optInt("delay", -1)
-                if (delay > 0) delay else null
+                if (delay > 0) ControllerProbeOutcome.Delay(delay) else ControllerProbeOutcome.TimeoutOrError
             }
-        }.getOrNull()
+        }.getOrDefault(ControllerProbeOutcome.TimeoutOrError)
     }
 
     private fun selectProxyViaController(groupName: String, proxyName: String, restPort: Int, restSecret: String): Boolean {

@@ -2,6 +2,8 @@ package io.github.jurybu.catcloud
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -21,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -44,23 +47,37 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import io.github.jurybu.catcloud.oem.RefreshRateHelper
 import io.github.jurybu.catcloud.ui.AppViewModel
 import io.github.jurybu.catcloud.ui.CatIcons
 import io.github.jurybu.catcloud.ui.HomeTab
+import io.github.jurybu.catcloud.ui.ImportSyncBottomSheet
 import io.github.jurybu.catcloud.ui.NodesTab
 import io.github.jurybu.catcloud.ui.QrScanScreen
 import io.github.jurybu.catcloud.ui.SettingsTab
 import io.github.jurybu.catcloud.ui.theme.CatCloudTheme
 import io.github.jurybu.catcloud.ui.theme.LocalCatPalette
+import java.io.File
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var viewModel: AppViewModel
     private var requestedPostNotifOnce = false
+    private var pendingAfterNotifGrant: (() -> Unit)? = null
+
+    private val postNotifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        val next = pendingAfterNotifGrant
+        pendingAfterNotifGrant = null
+        next?.invoke()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,6 +106,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        pendingAfterNotifGrant = null
         viewModel.close()
         super.onDestroy()
     }
@@ -101,7 +119,9 @@ class MainActivity : ComponentActivity() {
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
                 requestedPostNotifOnce = true
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2033)
+                pendingAfterNotifGrant = launchVpnPrepare
+                postNotifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
             }
         }
         launchVpnPrepare()
@@ -170,9 +190,10 @@ private fun CatCloudRootScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     var currentTab by remember { mutableIntStateOf(0) }
-    var nodesInitialSubTab by remember { mutableIntStateOf(0) }
+    var nodesInitialSubTab by remember { mutableStateOf<Int?>(null) }
     var showQrScanner by remember { mutableStateOf(false) }
     var showPinDialog by remember { mutableStateOf(false) }
+    var showImportSheet by remember { mutableStateOf(false) }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -195,6 +216,8 @@ private fun CatCloudRootScreen(
     val triggerVpnToggle = {
         if (state.vpnStatus.running) {
             viewModel.disconnectVpn()
+        } else if (state.nodes.none { it.enabled }) {
+            viewModel.connectVpn()
         } else {
             onRequestConnect {
                 val prep = VpnService.prepare(context)
@@ -266,6 +289,7 @@ private fun CatCloudRootScreen(
                         viewModel.preparePushFromRelayBox(null)
                         showQrScanner = true
                     },
+                    onOpenImportSheet = { showImportSheet = true },
                     onSelectSingleNode = viewModel::selectSingleNode,
                     onSelectGroup = viewModel::selectMultiGroup,
                     onSetProxyMode = viewModel::setProxyMode,
@@ -279,6 +303,7 @@ private fun CatCloudRootScreen(
                 1 -> NodesTab(
                     state = state,
                     initialSubTab = nodesInitialSubTab,
+                    onConsumeInitialSubTab = { nodesInitialSubTab = null },
                     onSelectSingleNode = viewModel::selectSingleNode,
                     onSelectGroup = viewModel::selectMultiGroup,
                     onDeleteNode = viewModel::deleteNode,
@@ -291,13 +316,7 @@ private fun CatCloudRootScreen(
                     onTogglePreAccelAutoFailover = viewModel::togglePreAccelAutoFailover,
                     onDeleteRelay = viewModel::deleteRelay,
                     onProbeRelaysLatency = viewModel::probeAllRelaysLatency,
-                    onOpenQrScan = {
-                        viewModel.preparePushFromRelayBox(null)
-                        showQrScanner = true
-                    },
-                    onOpenPinDialog = { showPinDialog = true },
-                    onImportClipboard = viewModel::importFromClipboardOnDemand,
-                    onPickFile = { filePickerLauncher.launch(arrayOf("*/*")) },
+                    onOpenImportSheet = { showImportSheet = true },
                 )
                 2 -> SettingsTab(
                     state = state,
@@ -318,9 +337,19 @@ private fun CatCloudRootScreen(
                     onUpdatePerApp = viewModel::updatePerAppControl,
                     onSetTheme = viewModel::setTheme,
                     onSetAutoStartOnBoot = viewModel::setAutoStartOnBoot,
+                    onSetProtectCatLinkDirect = viewModel::setProtectCatLinkDirect,
+                    onSetTunStack = viewModel::setTunStack,
+                    onSetLogLevel = viewModel::setLogLevel,
                     onForceRestartCore = viewModel::forceRestartCore,
                     onRefreshLogs = viewModel::refreshLogs,
                     onCopyDiagnostics = viewModel::copyDiagnosticsToClipboard,
+                    onExportAndShareDiagnostics = {
+                        viewModel.exportDiagnosticReport { exportedFile ->
+                            shareDiagnosticFile(context, exportedFile) { errMsg ->
+                                viewModel.showToast("已保存至 ${exportedFile.absolutePath}（分享面板启动失败：$errMsg）")
+                            }
+                        }
+                    },
                     onSetPreAccelDispatchStrategy = viewModel::setPreAccelDispatchStrategy,
                     onSetPreAccelLbStrategy = viewModel::setPreAccelLbStrategy,
                     onTogglePreAccelSkip443Native = viewModel::togglePreAccelSkip443Native,
@@ -333,11 +362,25 @@ private fun CatCloudRootScreen(
         }
     }
 
+    if (showImportSheet) {
+        ImportSyncBottomSheet(
+            onDismiss = { showImportSheet = false },
+            onOpenQrScan = {
+                viewModel.preparePushFromRelayBox(null)
+                showQrScanner = true
+            },
+            onOpenPinDialog = { showPinDialog = true },
+            onImportClipboard = viewModel::importFromClipboardOnDemand,
+            onPickFile = { filePickerLauncher.launch(arrayOf("*/*")) },
+        )
+    }
+
     // 6-digit PIN LAN sync dialog
     if (showPinDialog) {
         var hostText by remember { mutableStateOf("") }
-        var portText by remember { mutableStateOf("27999") }
+        var portText by remember { mutableStateOf("") }
         var pinText by remember { mutableStateOf("") }
+        var pinInputError by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { showPinDialog = false },
             title = { Text("输入 6 位配对码拉取") },
@@ -345,7 +388,10 @@ private fun CatCloudRootScreen(
                 Column {
                     OutlinedTextField(
                         value = hostText,
-                        onValueChange = { hostText = it },
+                        onValueChange = {
+                            hostText = it
+                            pinInputError = null
+                        },
                         label = { Text("电脑局域网 IP 或自定义地址") },
                         placeholder = { Text("例如 192.168.1.10") },
                         singleLine = true,
@@ -354,26 +400,59 @@ private fun CatCloudRootScreen(
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = portText,
-                        onValueChange = { portText = it },
+                        onValueChange = {
+                            portText = it.filter { ch -> ch.isDigit() }
+                            pinInputError = null
+                        },
                         label = { Text("端口") },
+                        placeholder = { Text(stringResource(R.string.pin_port_placeholder)) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = pinText,
-                        onValueChange = { pinText = it },
+                        onValueChange = {
+                            pinText = it
+                            pinInputError = null
+                        },
                         label = { Text("6 位一次性配对码") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (!pinInputError.isNullOrBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = pinInputError!!,
+                            color = palette.danger,
+                            fontSize = 12.sp,
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    val port = portText.trim().toIntOrNull() ?: 27999
-                    showPinDialog = false
-                    viewModel.pullWithSixDigitPin(hostText.trim(), port, pinText.trim())
+                    val host = hostText.trim()
+                    val isExplicitUrl = host.startsWith("http://", ignoreCase = true) ||
+                        host.startsWith("https://", ignoreCase = true)
+                    val parsedPort = portText.trim().toIntOrNull()
+                    val effectivePort = when {
+                        parsedPort != null -> parsedPort
+                        isExplicitUrl && portText.isBlank() -> if (host.startsWith("https://", ignoreCase = true)) 443 else 80
+                        else -> null
+                    }
+                    val pin = pinText.trim()
+                    when {
+                        host.isEmpty() -> pinInputError = "请输入电脑端局域网 IP 或地址"
+                        effectivePort == null || effectivePort !in 1..65535 -> pinInputError = "请输入电脑端显示的端口号 (1-65535)"
+                        pin.isEmpty() -> pinInputError = "请输入 6 位一次性配对码"
+                        else -> {
+                            showPinDialog = false
+                            viewModel.pullWithSixDigitPin(host, effectivePort, pin)
+                        }
+                    }
                 }) { Text("拉取并预览") }
             },
             dismissButton = {
@@ -447,5 +526,38 @@ private fun CatCloudRootScreen(
                 TextButton(onClick = viewModel::dismissPendingCcsync) { Text("取消") }
             },
         )
+    }
+}
+
+private fun shareDiagnosticFile(
+    context: Context,
+    file: File,
+    onError: (String) -> Unit,
+) {
+    runCatching {
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${BuildConfig.APPLICATION_ID}.fileprovider",
+            file,
+        )
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, context.getString(R.string.diag_share_subject))
+            clipData = ClipData.newUri(context.contentResolver, file.name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(
+            shareIntent,
+            context.getString(R.string.diag_share_chooser_title),
+        ).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        if (context !is Activity) {
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(chooser)
+    }.onFailure { err ->
+        onError(err.message ?: "未找到可分享应用")
     }
 }

@@ -3,6 +3,7 @@
 package main
 
 /*
+#cgo android LDFLAGS: -llog
 #include <stdlib.h>
 #include "catcloud_jni.h"
 */
@@ -14,12 +15,15 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
+	"unsafe"
 
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/iface"
@@ -36,6 +40,16 @@ import (
 
 type socketProtectFunc func(fd int) bool
 
+const (
+	androidLogDebug = 3
+	androidLogInfo  = 4
+	androidLogWarn  = 5
+	androidLogError = 6
+
+	coreLogMaxSlotBytes    int64 = 256 * 1024
+	coreLogMaxPayloadBytes int   = 2048
+)
+
 var (
 	bridgeMu sync.Mutex
 
@@ -48,7 +62,157 @@ var (
 	controllerStarted    bool
 	lastControllerAddr   string
 	lastControllerSecret string
+
+	coreLogSubOnce sync.Once
+	coreLogDir     atomic.Value
+	coreLogFileCh  = make(chan string, 256)
+
+	coreLogNewlineReplacer = strings.NewReplacer("\r", " ", "\n", " ", "\x00", "")
+	coreLogBearerRe        = regexp.MustCompile(`(?i)(Bearer\s+)[^\s"',;&]+`)
+	coreLogSecretKVRe      = regexp.MustCompile(`(?i)((?:password|secret|token|uuid|auth-str|obfs-password|private-key|sub|subscribe|key|auth|pwd)\s*[:=]\s*["']?)([^"',\s}&]+)`)
+	coreLogKeyFragRe       = regexp.MustCompile(`(#(?:[^\s]*&)?k=)[^\s&#"']+`)
+	coreLogMmrelayRe       = regexp.MustCompile(`(?i)mmrelay://v1/[^\s"'&]+`)
+	coreLogProxyURIRe      = regexp.MustCompile(`(?i)\b(vless|vmess|trojan|ss|ssr|hy2|hysteria2|hysteria|tuic|anytls|wireguard|wg|socks5|socks)://[^\s"']+`)
+	coreLogURLUserInfoRe   = regexp.MustCompile(`(?i)(https?://)([^\s/@"']+:[^\s/@"']+@)`)
+	coreLogBareUUIDRe      = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	coreLogIPv4Re          = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`)
 )
+
+func isAllowedDiagnosticIPv4(ip string) bool {
+	return ip == "127.0.0.1" ||
+		ip == "0.0.0.0" ||
+		strings.HasPrefix(ip, "172.19.0.") ||
+		strings.HasPrefix(ip, "192.168.") ||
+		strings.HasPrefix(ip, "10.")
+}
+
+func mapMihomoLogPriority(lv log.LogLevel) int {
+	switch lv {
+	case log.DEBUG:
+		return androidLogDebug
+	case log.INFO:
+		return androidLogInfo
+	case log.WARNING:
+		return androidLogWarn
+	case log.ERROR:
+		return androidLogError
+	default:
+		return androidLogInfo
+	}
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
+}
+
+func sanitizeCoreLogPayload(raw string) string {
+	s := strings.TrimSpace(coreLogNewlineReplacer.Replace(raw))
+	if s == "" {
+		return ""
+	}
+	s = coreLogBearerRe.ReplaceAllString(s, "${1}<REDACTED>")
+	s = coreLogSecretKVRe.ReplaceAllString(s, "${1}<REDACTED>")
+	s = coreLogKeyFragRe.ReplaceAllString(s, "${1}<REDACTED>")
+	s = coreLogMmrelayRe.ReplaceAllString(s, "mmrelay://v1/<REDACTED>")
+	s = coreLogProxyURIRe.ReplaceAllString(s, "${1}://<REDACTED>")
+	s = coreLogURLUserInfoRe.ReplaceAllString(s, "${1}<REDACTED>@")
+	s = coreLogBareUUIDRe.ReplaceAllString(s, "<UUID>")
+	s = coreLogIPv4Re.ReplaceAllStringFunc(s, func(ip string) string {
+		if isAllowedDiagnosticIPv4(ip) {
+			return ip
+		}
+		return "<IP>"
+	})
+	return truncateUTF8(s, coreLogMaxPayloadBytes)
+}
+
+func appendCoreLogLine(logDir, line string) {
+	defer func() {
+		_ = recover()
+	}()
+	if logDir == "" || line == "" {
+		return
+	}
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		return
+	}
+	slot0 := filepath.Join(logDir, "catcloud-core.0.txt")
+	slot1 := filepath.Join(logDir, "catcloud-core.1.txt")
+	if info, err := os.Stat(slot0); err == nil && info.Size()+int64(len(line)) > coreLogMaxSlotBytes {
+		_ = os.Remove(slot1)
+		_ = os.Rename(slot0, slot1)
+	}
+	f, err := os.OpenFile(slot0, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(line)
+	_ = f.Close()
+}
+
+func emitCoreLog(prio int, levelName, rawPayload string) {
+	sanitized := sanitizeCoreLogPayload(rawPayload)
+	if sanitized == "" {
+		return
+	}
+
+	cMsg := C.CString(sanitized)
+	C.catcloud_android_log_write(C.int(prio), cMsg)
+	C.free(unsafe.Pointer(cMsg))
+
+	line := fmt.Sprintf("[%s][CORE] [%s] %s\n", time.Now().Format("2006-01-02 15:04:05.000"), levelName, sanitized)
+	select {
+	case coreLogFileCh <- line:
+	default:
+		// Never block log.Subscribe() consumption under disk I/O backpressure.
+	}
+}
+
+func safeEmitCoreLog(prio int, levelName, rawPayload string) {
+	defer func() {
+		_ = recover()
+	}()
+	emitCoreLog(prio, levelName, rawPayload)
+}
+
+func startCoreLogBridge(homeDir string) {
+	cleanHome := filepath.Clean(homeDir)
+	logDir := filepath.Join(filepath.Dir(cleanHome), "logs")
+	coreLogDir.Store(logDir)
+
+	coreLogSubOnce.Do(func() {
+		go func() {
+			for line := range coreLogFileCh {
+				dir, _ := coreLogDir.Load().(string)
+				appendCoreLogLine(dir, line)
+			}
+		}()
+
+		sub := log.Subscribe()
+		go func() {
+			defer func() {
+				_ = recover()
+				log.UnSubscribe(sub)
+			}()
+			for event := range sub {
+				if event.LogLevel == log.SILENT || event.LogLevel < log.Level() {
+					continue
+				}
+				safeEmitCoreLog(mapMihomoLogPriority(event.LogLevel), event.LogLevel.String(), event.Payload)
+			}
+		}()
+	})
+}
 
 func init() {
 	dialer.DefaultSocketHook = catcloudSocketHook
@@ -174,6 +338,11 @@ func stopControllerLocked() {
 	waitLoopbackClosed(prevAddr, 500*time.Millisecond)
 }
 
+func isTunLoopbackDNSAddr(addr string) bool {
+	return addr == "172.19.0.1" || addr == "172.19.0.2" ||
+		addr == "fdfe:dcba:9876::1" || addr == "fdfe:dcba:9876::2"
+}
+
 func parseSystemDNSCSV(dnsCsv string) []string {
 	parts := strings.FieldsFunc(dnsCsv, func(r rune) bool {
 		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
@@ -189,7 +358,7 @@ func parseSystemDNSCSV(dnsCsv string) []string {
 		if host, port, err := net.SplitHostPort(token); err == nil && host != "" && port != "" {
 			if ip, ipErr := netip.ParseAddr(strings.Trim(host, "[]")); ipErr == nil {
 				unmapped := ip.Unmap()
-				if unmapped.String() == "172.19.0.1" || unmapped.String() == "172.19.0.2" {
+				if isTunLoopbackDNSAddr(unmapped.String()) {
 					continue
 				}
 				normalized = net.JoinHostPort(unmapped.String(), port)
@@ -203,7 +372,7 @@ func parseSystemDNSCSV(dnsCsv string) []string {
 				continue
 			}
 			unmapped := ip.Unmap()
-			if unmapped.String() == "172.19.0.1" || unmapped.String() == "172.19.0.2" {
+			if isTunLoopbackDNSAddr(unmapped.String()) {
 				continue
 			}
 			// dns/client.go newClient expects host:port for net.SplitHostPort.
@@ -234,6 +403,7 @@ func catcloud_go_init(homeDir *C.char) *C.char {
 	constant.SetHomeDir(dir)
 	constant.SetConfig(filepath.Join(dir, "runtime_config.yaml"))
 	applyDefaultMemoryPolicy()
+	startCoreLogBridge(dir)
 
 	var protect socketProtectFunc = func(fd int) bool {
 		return C.catcloud_protect_socket(C.int(fd)) != 0
@@ -367,6 +537,11 @@ func catcloud_go_reset_network() {
 //export catcloud_go_force_gc
 func catcloud_go_force_gc() {
 	triggerForceGcAsync()
+}
+
+//export catcloud_go_set_tun_stack
+func catcloud_go_set_tun_stack(stack *C.char) {
+	setDesiredTunStack(C.GoString(stack))
 }
 
 func main() {}

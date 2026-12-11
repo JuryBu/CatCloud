@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,12 +24,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -41,16 +44,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.jurybu.catcloud.BuildConfig
+import io.github.jurybu.catcloud.R
 import io.github.jurybu.catcloud.data.PerAppMode
 import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
 import io.github.jurybu.catcloud.data.PreAccelLbStrategy
 import io.github.jurybu.catcloud.data.ThemePreference
 import io.github.jurybu.catcloud.oem.OemKeepAliveHelper
 import io.github.jurybu.catcloud.ui.theme.LocalCatPalette
+import io.github.jurybu.catcloud.vpn.CatCloudVpnService
 
 @Composable
 fun SettingsTab(
@@ -66,9 +72,13 @@ fun SettingsTab(
     onUpdatePerApp: (PerAppMode, List<String>) -> Unit,
     onSetTheme: (ThemePreference) -> Unit,
     onSetAutoStartOnBoot: (Boolean) -> Unit,
+    onSetProtectCatLinkDirect: (Boolean) -> Unit,
+    onSetTunStack: (String) -> Unit,
+    onSetLogLevel: (String) -> Unit,
     onForceRestartCore: () -> Unit,
     onRefreshLogs: () -> Unit,
     onCopyDiagnostics: () -> Unit,
+    onExportAndShareDiagnostics: () -> Unit,
     onSetPreAccelDispatchStrategy: (PreAccelDispatchStrategy) -> Unit,
     onSetPreAccelLbStrategy: (PreAccelLbStrategy) -> Unit,
     onTogglePreAccelSkip443Native: (Boolean) -> Unit,
@@ -84,6 +94,9 @@ fun SettingsTab(
     var showKeepAliveDialog by remember { mutableStateOf(false) }
     var showPerAppDialog by remember { mutableStateOf(false) }
     var showLogsDialog by remember { mutableStateOf(false) }
+    var showAboutDialog by remember { mutableStateOf(false) }
+    var showTunStackDialog by remember { mutableStateOf(false) }
+    var showLogLevelDialog by remember { mutableStateOf(false) }
     var advancedExpanded by remember { mutableStateOf(false) }
     var showClearNodesConfirm by remember { mutableStateOf(false) }
 
@@ -244,13 +257,32 @@ fun SettingsTab(
             }
         }
 
-        // Section 4: Maintenance, Force Restart Core & Diagnostics
+        // Section 4: Maintenance, Lifeboat Controls, Force Restart Core & Diagnostics
         item {
-            SettingsGroupCard(title = "维护与诊断") {
+            SettingsGroupCard(title = "维护与自救") {
+                AdvancedToggleRow(
+                    title = "保护猫猫连线直连",
+                    subtitle = "开 VPN 时自动绕过猫猫连线与局域网无线调试",
+                    checked = state.settings.protectCatLinkDirect,
+                    onCheckedChange = onSetProtectCatLinkDirect,
+                )
+                HorizontalDivider(color = palette.border)
                 SettingsRowItem(
-                    title = "强制重启核心",
-                    subtitle = "清理僵死隧道连接并重新拉起内置 Mihomo 内核",
-                    onClick = { showRestartConfirm = true },
+                    title = "TUN 协议栈",
+                    subtitle = "当前：${friendlyTunStackLabel(state.settings.tunStack)}",
+                    onClick = { showTunStackDialog = true },
+                )
+                HorizontalDivider(color = palette.border)
+                SettingsRowItem(
+                    title = "核心日志级别",
+                    subtitle = "当前：${friendlyLogLevelLabel(state.settings.logLevel)}",
+                    onClick = { showLogLevelDialog = true },
+                )
+                HorizontalDivider(color = palette.border)
+                SettingsRowItem(
+                    title = "导出并分享脱敏诊断包",
+                    subtitle = "写入外部 diag 目录并拉起系统分享（含最近 200 行合并日志与崩溃报告）",
+                    onClick = onExportAndShareDiagnostics,
                 )
                 HorizontalDivider(color = palette.border)
                 SettingsRowItem(
@@ -263,9 +295,15 @@ fun SettingsTab(
                 )
                 HorizontalDivider(color = palette.border)
                 SettingsRowItem(
+                    title = "强制重启核心",
+                    subtitle = "清理僵死隧道连接并重新拉起内置 Mihomo 内核",
+                    onClick = { showRestartConfirm = true },
+                )
+                HorizontalDivider(color = palette.border)
+                SettingsRowItem(
                     title = "关于猫猫云梯",
                     subtitle = "v${BuildConfig.VERSION_NAME} · Mihomo v1.19.34 · 轻量双进程架构",
-                    onClick = {},
+                    onClick = { showAboutDialog = true },
                 )
             }
         }
@@ -490,6 +528,12 @@ fun SettingsTab(
                 q.isEmpty() || it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q)
             }
         }
+        val effectiveAllowPkgs = if (state.settings.protectCatLinkDirect) {
+            selectedPkgs.filter { it != CatCloudVpnService.CATLINK_PACKAGE_NAME }
+        } else {
+            selectedPkgs.toList()
+        }
+        val allowEmptyInvalid = mode == PerAppMode.ALLOW && effectiveAllowPkgs.isEmpty()
 
         AlertDialog(
             onDismissRequest = { showPerAppDialog = false },
@@ -509,6 +553,15 @@ fun SettingsTab(
                             )
                         }
                     }
+                    if (allowEmptyInvalid) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = stringResource(R.string.per_app_allow_empty_error),
+                            color = palette.danger,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
                     if (mode != PerAppMode.ALL) {
                         Spacer(Modifier.height(6.dp))
                         OutlinedTextField(
@@ -519,27 +572,66 @@ fun SettingsTab(
                             modifier = Modifier.fillMaxWidth(),
                         )
                         Spacer(Modifier.height(6.dp))
-                        LazyColumn(modifier = Modifier.height(240.dp)) {
-                            items(filtered, key = { it.packageName }) { app ->
-                                val checked = selectedPkgs.contains(app.packageName)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            selectedPkgs = if (checked) selectedPkgs - app.packageName else selectedPkgs + app.packageName
+                        if (state.loadingInstalledApps) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(240.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                                    Spacer(Modifier.height(10.dp))
+                                    Text("正在加载已安装应用…", fontSize = 12.sp, color = palette.textSecondary)
+                                }
+                            }
+                        } else if (filtered.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(240.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("未找到匹配的应用", fontSize = 12.sp, color = palette.textSecondary)
+                            }
+                        } else {
+                            LazyColumn(modifier = Modifier.height(240.dp)) {
+                                items(filtered, key = { it.packageName }) { app ->
+                                    val isProtectedCatLink = state.settings.protectCatLinkDirect &&
+                                        app.packageName == CatCloudVpnService.CATLINK_PACKAGE_NAME
+                                    val blockedInAllow = mode == PerAppMode.ALLOW && isProtectedCatLink
+                                    val checked = !blockedInAllow && selectedPkgs.contains(app.packageName)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable(enabled = !blockedInAllow) {
+                                                selectedPkgs = if (checked) selectedPkgs - app.packageName else selectedPkgs + app.packageName
+                                            }
+                                            .padding(vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Checkbox(
+                                            checked = checked,
+                                            enabled = !blockedInAllow,
+                                            onCheckedChange = { c ->
+                                                if (!blockedInAllow) {
+                                                    selectedPkgs = if (c) selectedPkgs + app.packageName else selectedPkgs - app.packageName
+                                                }
+                                            },
+                                        )
+                                        Column {
+                                            Text(app.label, fontSize = 13.sp, maxLines = 1)
+                                            Text(
+                                                text = when {
+                                                    blockedInAllow -> "${app.packageName} · 直连保护中（关闭保护后才可代理）"
+                                                    isProtectedCatLink -> "${app.packageName} · 直连保护中"
+                                                    else -> app.packageName
+                                                },
+                                                fontSize = 10.sp,
+                                                color = if (isProtectedCatLink) palette.mintSingle else palette.textSecondary,
+                                                maxLines = 1,
+                                            )
                                         }
-                                        .padding(vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Checkbox(
-                                        checked = checked,
-                                        onCheckedChange = { c ->
-                                            selectedPkgs = if (c) selectedPkgs + app.packageName else selectedPkgs - app.packageName
-                                        },
-                                    )
-                                    Column {
-                                        Text(app.label, fontSize = 13.sp, maxLines = 1)
-                                        Text(app.packageName, fontSize = 10.sp, color = palette.textSecondary, maxLines = 1)
                                     }
                                 }
                             }
@@ -548,10 +640,18 @@ fun SettingsTab(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    onUpdatePerApp(mode, selectedPkgs.toList())
-                    showPerAppDialog = false
-                }) { Text("保存") }
+                Button(
+                    enabled = !allowEmptyInvalid,
+                    onClick = {
+                        val toSave = if (mode == PerAppMode.ALLOW && state.settings.protectCatLinkDirect) {
+                            selectedPkgs.filter { it != CatCloudVpnService.CATLINK_PACKAGE_NAME }
+                        } else {
+                            selectedPkgs.toList()
+                        }
+                        onUpdatePerApp(mode, toSave)
+                        showPerAppDialog = false
+                    },
+                ) { Text("保存") }
             },
             dismissButton = {
                 TextButton(onClick = { showPerAppDialog = false }) { Text("取消") }
@@ -559,7 +659,135 @@ fun SettingsTab(
         )
     }
 
-    // Sanitized logs & copy diagnostics dialog
+    // TUN stack picker dialog
+    if (showTunStackDialog) {
+        val options = listOf(
+            Triple("gvisor", "gVisor (推荐)", "纯用户态网络栈，兼容性最稳、不易受系统内核差异影响"),
+            Triple("mixed", "Mixed", "TCP 走系统栈、UDP 走 gVisor，兼顾吞吐与兼容"),
+            Triple("system", "System", "纯系统协议栈，CPU 开销更低，部分机型需实测"),
+        )
+        val current = state.settings.tunStack.trim().lowercase().ifEmpty { "gvisor" }
+        AlertDialog(
+            onDismissRequest = { showTunStackDialog = false },
+            title = { Text("选择 TUN 协议栈") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    options.forEach { (value, title, desc) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onSetTunStack(value)
+                                    showTunStackDialog = false
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = current == value,
+                                onClick = {
+                                    onSetTunStack(value)
+                                    showTunStackDialog = false
+                                },
+                            )
+                            Column {
+                                Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text(desc, fontSize = 11.sp, color = palette.textSecondary)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showTunStackDialog = false }) { Text("关闭") }
+            },
+        )
+    }
+
+    // Core log level picker dialog
+    if (showLogLevelDialog) {
+        val options = listOf(
+            Triple("info", "Info (联调推荐)", "记录关键连接与规则命中，方便首测排障"),
+            Triple("warning", "Warning (日常省电)", "仅记录告警与错误，日常长期使用更省电"),
+            Triple("debug", "Debug", "输出详细调试日志，仅在深排疑难问题时临时开启"),
+        )
+        val current = state.settings.logLevel.trim().lowercase().ifEmpty { "info" }
+        AlertDialog(
+            onDismissRequest = { showLogLevelDialog = false },
+            title = { Text("选择核心日志级别") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    options.forEach { (value, title, desc) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onSetLogLevel(value)
+                                    showLogLevelDialog = false
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = current == value,
+                                onClick = {
+                                    onSetLogLevel(value)
+                                    showLogLevelDialog = false
+                                },
+                            )
+                            Column {
+                                Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text(desc, fontSize = 11.sp, color = palette.textSecondary)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showLogLevelDialog = false }) { Text("关闭") }
+            },
+        )
+    }
+
+    // About CatCloud dialog
+    if (showAboutDialog) {
+        AlertDialog(
+            onDismissRequest = { showAboutDialog = false },
+            title = { Text(stringResource(R.string.about_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "CatCloud Android v${BuildConfig.VERSION_NAME}",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary,
+                    )
+                    Text(
+                        text = stringResource(R.string.about_core_info),
+                        fontSize = 13.sp,
+                        color = palette.textPrimary,
+                    )
+                    Text(
+                        text = stringResource(R.string.about_arch_info),
+                        fontSize = 12.sp,
+                        color = palette.textSecondary,
+                    )
+                    HorizontalDivider(color = palette.border)
+                    Text(
+                        text = stringResource(R.string.about_adb_hint),
+                        fontSize = 11.sp,
+                        color = palette.textSecondary,
+                        lineHeight = 16.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAboutDialog = false }) { Text("关闭") }
+            },
+        )
+    }
+
+    // Sanitized logs & copy/share diagnostics dialog
     if (showLogsDialog) {
         AlertDialog(
             onDismissRequest = { showLogsDialog = false },
@@ -576,13 +804,21 @@ fun SettingsTab(
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    onCopyDiagnostics()
-                    showLogsDialog = false
-                }) {
-                    Icon(CatIcons.Copy, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("复制诊断摘要")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        showLogsDialog = false
+                        onExportAndShareDiagnostics()
+                    }) {
+                        Text("导出分享")
+                    }
+                    Button(onClick = {
+                        onCopyDiagnostics()
+                        showLogsDialog = false
+                    }) {
+                        Icon(CatIcons.Copy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("复制摘要")
+                    }
                 }
             },
             dismissButton = {
@@ -590,6 +826,18 @@ fun SettingsTab(
             },
         )
     }
+}
+
+private fun friendlyTunStackLabel(raw: String): String = when (raw.trim().lowercase()) {
+    "mixed" -> "Mixed"
+    "system" -> "System"
+    else -> "gVisor (推荐)"
+}
+
+private fun friendlyLogLevelLabel(raw: String): String = when (raw.trim().lowercase()) {
+    "warning", "warn" -> "Warning (日常省电)"
+    "debug" -> "Debug"
+    else -> "Info (联调推荐)"
 }
 
 @Composable

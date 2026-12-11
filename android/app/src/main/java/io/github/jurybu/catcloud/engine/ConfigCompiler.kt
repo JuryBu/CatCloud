@@ -54,9 +54,42 @@ object ConfigCompiler {
     const val DEFAULT_FALLBACK_GROUP = "🐱 猫猫云梯"
     const val SINGLE_NODE_GROUP = "单节点直选"
 
-    const val DEFAULT_DOMESTIC_204_PRIMARY = "http://connectivitycheck.platform.hicloud.com/generate_204"
-    const val DEFAULT_DOMESTIC_204_FALLBACK = "http://connect.rom.miui.com/generate_204"
+    const val DEFAULT_DOMESTIC_204_PRIMARY = "https://connectivitycheck.platform.hicloud.com/generate_204"
+    const val DEFAULT_DOMESTIC_204_FALLBACK = "https://connect.rom.miui.com/generate_204"
+    const val LEGACY_DOMESTIC_204_PRIMARY = "http://connectivitycheck.platform.hicloud.com/generate_204"
+    const val LEGACY_DOMESTIC_204_FALLBACK = "http://connect.rom.miui.com/generate_204"
     const val DEFAULT_LOAD_BALANCE_URL = "https://cp.cloudflare.com/generate_204"
+    const val ANYTLS_DEFAULT_IDLE_CHECK_INTERVAL_SEC = 10
+    const val ANYTLS_DEFAULT_IDLE_TIMEOUT_SEC = 15
+
+    /**
+     * Sanitize a domestic relay display name into a Mihomo proxy name safe for single-segment
+     * HTTP controller URLs (`/proxies/<name>/delay`), aligned 1:1 with desktop `v0.3.4`:
+     * `/` -> `／`, `\` -> `＼`, `#` -> `＃`, and ASCII/ISO control characters stripped.
+     */
+    fun sanitizeCompiledRelayProxyName(raw: String): String {
+        val out = StringBuilder(raw.length)
+        for (ch in raw.trim()) {
+            when {
+                ch == '/' -> out.append('／')
+                ch == '\\' -> out.append('＼')
+                ch == '#' -> out.append('＃')
+                ch.isISOControl() -> Unit
+                else -> out.append(ch)
+            }
+        }
+        return out.toString().trim()
+    }
+
+    fun normalizeLogLevel(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        "debug", "info", "warning", "error" -> raw.trim().lowercase()
+        else -> "info"
+    }
+
+    fun normalizeTunStack(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        "gvisor", "mixed", "system" -> raw.trim().lowercase()
+        else -> "gvisor"
+    }
 
     val DEFAULT_PURE_IP_DOH_DOMESTIC = listOf(
         "https://223.5.5.5/dns-query",
@@ -294,7 +327,7 @@ object ConfigCompiler {
             root["authentication"] = listOf("catcloud:$effectiveMixedSecret")
         }
         root["mode"] = settings.proxyMode.wireValue
-        root["log-level"] = "warning"
+        root["log-level"] = normalizeLogLevel(settings.logLevel)
         root["ipv6"] = false
         root["unified-delay"] = true
         root["tcp-concurrent"] = true
@@ -310,9 +343,10 @@ object ConfigCompiler {
         )
         root["tun"] = mapOf("enable" to false)
 
-        // Sniffer: preserve QUIC SNI extraction for domestic IM direct rules without GeoIP
+        // Sniffer: preserve QUIC SNI extraction for domestic IM direct rules without GeoIP;
+        // keep HTTP override-destination=false to align with desktop v0.3.4 (prevents QQ :80 protocol rewrite).
         val sniffMap = LinkedHashMap<String, Any>()
-        sniffMap["HTTP"] = mapOf("ports" to listOf(80, "8080-8880"), "override-destination" to true)
+        sniffMap["HTTP"] = mapOf("ports" to listOf(80, "8080-8880"), "override-destination" to false)
         sniffMap["TLS"] = mapOf("ports" to listOf(443, 8443))
         if (!settings.blockQuicUdp443 || settings.domesticDirectEnabled) {
             sniffMap["QUIC"] = mapOf("ports" to listOf(443, 8443))
@@ -388,8 +422,12 @@ object ConfigCompiler {
         val relayNamesOrdered = ArrayList<String>()
 
         if (preaccelActive) {
-            for (relay in enabledRelays) {
-                val baseName = relay.name.trim().ifEmpty { "PreAccel-${relay.id}" }
+            for ((idx, relay) in enabledRelays.withIndex()) {
+                val sanitizedName = sanitizeCompiledRelayProxyName(relay.name)
+                val sanitizedId = sanitizeCompiledRelayProxyName(relay.id)
+                val baseName = sanitizedName.ifEmpty {
+                    sanitizedId.ifEmpty { "PreAccel-${idx + 1}" }
+                }
                 val uniqueName = makeUniqueName(baseName, usedNames)
                 compiledProxies.add(buildRelayProxyMap(relay, uniqueName).toMutableMap())
                 relayIdToName[relay.id] = uniqueName
@@ -753,7 +791,12 @@ object ConfigCompiler {
             setPrettyFlow(true)
             setAllowUnicode(true)
         }
-        val yamlStr = Yaml(opts).dump(root)
+        val effectiveTunStack = normalizeTunStack(settings.tunStack)
+        val headerComments = buildString {
+            append("# catcloud-tun-stack: ").append(effectiveTunStack).append('\n')
+            append("# catcloud-protect-catlink: ").append(settings.protectCatLinkDirect).append('\n')
+        }
+        val yamlStr = headerComments + Yaml(opts).dump(root)
 
         val activeLabel = resolvedSingleProxy ?: matchTarget
         return CompiledAndroidConfig(
@@ -1012,8 +1055,8 @@ object ConfigCompiler {
                 map["password"] = relay.password
                 map["udp"] = true
                 map["tfo"] = false
-                map["idle-session-check-interval"] = 30
-                map["idle-session-timeout"] = 30
+                map["idle-session-check-interval"] = ANYTLS_DEFAULT_IDLE_CHECK_INTERVAL_SEC
+                map["idle-session-timeout"] = ANYTLS_DEFAULT_IDLE_TIMEOUT_SEC
                 map["min-idle-session"] = 0
                 map["skip-cert-verify"] = skipCert
                 maybeInsertNon443Sni(map, relay)
@@ -1036,9 +1079,8 @@ object ConfigCompiler {
                 map["servername"] = if (relay.port == 443) "" else (relay.sni?.trim() ?: "")
             }
             "hysteria2" -> {
+                // Omit hardcoded `up`/`down` bandwidth caps so Mihomo enables Hysteria2 BBR congestion control
                 map["password"] = relay.password
-                map["up"] = "100 Mbps"
-                map["down"] = "200 Mbps"
                 map["skip-cert-verify"] = skipCert
                 maybeInsertNon443Sni(map, relay)
             }
@@ -1073,11 +1115,11 @@ object ConfigCompiler {
             map["min-idle-session"] = 0
             val hasCheck = (map["idle-session-check-interval"] as? Number)?.toLong()?.let { it > 0L } == true
             if (!hasCheck) {
-                map["idle-session-check-interval"] = 30
+                map["idle-session-check-interval"] = ANYTLS_DEFAULT_IDLE_CHECK_INTERVAL_SEC
             }
             val hasTimeout = (map["idle-session-timeout"] as? Number)?.toLong()?.let { it > 0L } == true
             if (!hasTimeout) {
-                map["idle-session-timeout"] = 30
+                map["idle-session-timeout"] = ANYTLS_DEFAULT_IDLE_TIMEOUT_SEC
             }
         }
     }

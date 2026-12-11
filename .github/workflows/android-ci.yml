@@ -117,16 +117,21 @@ jobs:
           done
           go list -mod=readonly -m all >/dev/null
 
-          echo "=== mihomo v1.19.34 API diagnostic (go doc, GOOS=android GOARCH=arm64 GOFLAGS=-tags=cmfa) ==="
+          echo "=== mihomo v1.19.34 API diagnostic (go doc, GOOS=android GOARCH=arm64 GOFLAGS=-tags=cmfa,with_gvisor) ==="
           export GOOS=android
           export GOARCH=arm64
           export CGO_ENABLED=1
           export CC="$ANDROID_ARM64_CC"
-          export GOFLAGS="-tags=cmfa -mod=readonly"
+          export GOFLAGS="-tags=cmfa,with_gvisor -mod=readonly"
           for sym in \
             github.com/metacubex/mihomo/component/dialer.DefaultSocketHook \
+            github.com/metacubex/mihomo/constant.TunGvisor \
+            github.com/metacubex/mihomo/constant.TunMixed \
+            github.com/metacubex/mihomo/constant.TunSystem \
             github.com/metacubex/mihomo/listener/config.Tun \
             github.com/metacubex/mihomo/listener/sing_tun.New \
+            github.com/metacubex/mihomo/log.Subscribe \
+            github.com/metacubex/sing-tun.WithGVisor \
             github.com/metacubex/mihomo/hub/executor.ApplyConfig \
             github.com/metacubex/mihomo/hub/route.ReCreateServer \
             github.com/metacubex/mihomo/dns.UpdateSystemDNS \
@@ -138,7 +143,7 @@ jobs:
           done
           unset GOFLAGS
 
-      - name: Gate 4 - Build libmihomo.so (arm64-v8a, cmfa) and enforce 16KB ELF alignment + JNI symbols
+      - name: Gate 4 - Build libmihomo.so (arm64-v8a, cmfa+with_gvisor) and enforce 16KB ELF alignment + JNI symbols
         working-directory: android/mihomo-bridge
         shell: bash
         run: |
@@ -152,9 +157,9 @@ jobs:
           export CGO_ENABLED=1
           export CC="$ANDROID_ARM64_CC"
           export CGO_CFLAGS="-O2"
-          export CGO_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+          export CGO_LDFLAGS="-llog -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
 
-          go build -v -mod=readonly -trimpath -tags "cmfa" -buildmode=c-shared \
+          go build -v -mod=readonly -trimpath -tags "cmfa,with_gvisor" -buildmode=c-shared \
             -ldflags="-s -w -buildid= -extldflags '-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384'" \
             -o "$OUT_SO" \
             .
@@ -210,6 +215,7 @@ jobs:
             Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeUpdateSystemDns
             Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeResetNetwork
             Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeForceGc
+            Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeSetTunStack
           )
           for sym in "${REQUIRED_SYMS[@]}"; do
             if ! grep -Eq "[[:space:]]${sym}$" <<< "$DYNSYMS"; then
@@ -234,20 +240,25 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
-            KS_FILE="${RUNNER_TEMP}/catcloud-release.keystore"
-            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "$KS_FILE"
+            KS_FILE="${RUNNER_TEMP}/catcloud-release.p12"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 -d > "$KS_FILE"
             chmod 600 "$KS_FILE"
+            echo "Verifying persistent PKCS12 release keystore via keytool..."
+            keytool -list -keystore "$KS_FILE" -storetype PKCS12 -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null
             {
-              echo "KEYSTORE_PATH=$KS_FILE"
-              echo "KEYSTORE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD}"
-              echo "KEY_ALIAS=${ANDROID_KEY_ALIAS}"
-              echo "KEY_PASSWORD=${ANDROID_KEY_PASSWORD}"
-              echo "SIGNING_MODE=release-secrets"
-            } >> "$GITHUB_ENV"
-            echo "Configured release signing from repository Secrets."
+              echo "keystore_path=$KS_FILE"
+              echo "keystore_type=PKCS12"
+              echo "signing_mode=release-secrets"
+            } >> "$GITHUB_OUTPUT"
+            echo "SIGNING_MODE=release-secrets" >> "$GITHUB_ENV"
+            echo "Configured & verified persistent PKCS12 release signing from repository Secrets."
           else
-            KS_FILE="${RUNNER_TEMP}/catcloud-ephemeral-debug.keystore"
+            if [[ "${GITHUB_REF:-}" == "refs/heads/main" ]]; then
+              echo "::warning::Repository signing Secrets are incomplete on main; falling back to ephemeral debug keystore!"
+            fi
+            KS_FILE="${RUNNER_TEMP}/catcloud-ephemeral-debug.p12"
             keytool -genkeypair -noprompt -v \
+              -storetype PKCS12 \
               -keystore "$KS_FILE" \
               -storepass "android" \
               -alias "androiddebugkey" \
@@ -258,12 +269,11 @@ jobs:
               -dname "CN=CatCloud Ephemeral CI,O=CatCloud,C=CN" >/dev/null 2>&1
             chmod 600 "$KS_FILE"
             {
-              echo "KEYSTORE_PATH=$KS_FILE"
-              echo "KEYSTORE_PASSWORD=android"
-              echo "KEY_ALIAS=androiddebugkey"
-              echo "KEY_PASSWORD=android"
-              echo "SIGNING_MODE=ephemeral-debug"
-            } >> "$GITHUB_ENV"
+              echo "keystore_path=$KS_FILE"
+              echo "keystore_type=PKCS12"
+              echo "signing_mode=ephemeral-debug"
+            } >> "$GITHUB_OUTPUT"
+            echo "SIGNING_MODE=ephemeral-debug" >> "$GITHUB_ENV"
             echo "Secrets not configured; generated one-shot temporary debug keystore for installable CI APK."
             {
               echo "### Signing Notice"
@@ -275,6 +285,12 @@ jobs:
 
       - name: Gate 6 - Build signed Release APK (arm64-v8a)
         working-directory: android
+        env:
+          KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          KEYSTORE_TYPE: ${{ steps.signing.outputs.keystore_type }}
+          KEYSTORE_PASSWORD: ${{ steps.signing.outputs.signing_mode == 'release-secrets' && secrets.ANDROID_KEYSTORE_PASSWORD || 'android' }}
+          KEY_ALIAS: ${{ steps.signing.outputs.signing_mode == 'release-secrets' && secrets.ANDROID_KEY_ALIAS || 'androiddebugkey' }}
+          KEY_PASSWORD: ${{ steps.signing.outputs.signing_mode == 'release-secrets' && secrets.ANDROID_KEY_PASSWORD || 'android' }}
         run: gradle :app:assembleRelease --stacktrace
 
       - name: Gate 7 - Verify APK signature, enforce <= 20 MiB limit and print breakdown report
@@ -294,13 +310,15 @@ jobs:
             exit 1
           fi
 
-          # Verify APK signature with Android build-tools apksigner when present
+          # Strictly verify APK signature with Android build-tools apksigner
           SDK_BASE="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           APKSIGNER="$(find "$SDK_BASE/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [[ -n "$APKSIGNER" && -x "$APKSIGNER" ]]; then
-            echo "=== apksigner verify ==="
-            "$APKSIGNER" verify --print-certs "$APK_PATH"
+          if [[ -z "$APKSIGNER" || ! -x "$APKSIGNER" ]]; then
+            echo "ERROR: apksigner not found in Android SDK build-tools ($SDK_BASE/build-tools); refusing unverified APK." >&2
+            exit 1
           fi
+          echo "=== apksigner verify ==="
+          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
 
           echo "=== unzip -l (raw listing) ==="
           unzip -l "$APK_PATH"

@@ -8,8 +8,6 @@ import org.yaml.snakeyaml.Yaml
 import org.yaml.snakeyaml.constructor.SafeConstructor
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
-import java.net.URI
-import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.time.Instant
@@ -543,8 +541,8 @@ object ShareBundleCodec {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return emptyList()
 
-        // 1. Clash / Mihomo YAML with `proxies:`
-        if (trimmed.contains("proxies:")) {
+        // 1. Clash / Mihomo YAML with `proxies:` or legacy `Proxy:`
+        if (trimmed.contains("proxies:") || trimmed.contains("Proxy:")) {
             val yamlNodes = runCatching { parseClashYamlNodes(trimmed, subId) }.getOrNull()
             if (!yamlNodes.isNullOrEmpty()) return yamlNodes
         }
@@ -557,7 +555,7 @@ object ShareBundleCodec {
         val compact = trimmed.filterNot { it.isWhitespace() }
         val decoded = decodeFlexibleBase64(compact)?.toString(Charsets.UTF_8)
         if (!decoded.isNullOrBlank()) {
-            if (decoded.contains("proxies:")) {
+            if (decoded.contains("proxies:") || decoded.contains("Proxy:")) {
                 val yamlNodes = runCatching { parseClashYamlNodes(decoded, subId) }.getOrNull()
                 if (!yamlNodes.isNullOrEmpty()) return yamlNodes
             }
@@ -573,11 +571,11 @@ object ShareBundleCodec {
         val loaderOpts = LoaderOptions().apply {
             setCodePointLimit(MAX_ZIP_UNCOMPRESSED_BYTES)
             setMaxAliasesForCollections(50)
-            setAllowDuplicateKeys(false)
+            isAllowDuplicateKeys = true
         }
         val yaml = Yaml(SafeConstructor(loaderOpts))
         val doc = yaml.load<Any>(yamlText) as? Map<*, *> ?: return emptyList()
-        val proxies = doc["proxies"] as? List<*> ?: return emptyList()
+        val proxies = (doc["proxies"] as? List<*>) ?: (doc["Proxy"] as? List<*>) ?: return emptyList()
         val result = ArrayList<ProxyNodeRecord>(proxies.size)
         for ((idx, item) in proxies.withIndex()) {
             val map = item as? Map<*, *> ?: continue
@@ -660,13 +658,99 @@ object ShareBundleCodec {
         )
     }
 
+    private data class LooseUriParts(
+        val userInfo: String?,
+        val host: String,
+        val port: Int?,
+        val path: String,
+        val rawQuery: String?,
+        val rawFragment: String?,
+    )
+
+    /**
+     * Tolerant proxy URI splitter that strips `#remark` FIRST before inspecting authority and query.
+     * Prevents `java.net.URI` from silently dropping real-world airport nodes whose `#remark` or query
+     * contains unencoded spaces, `|`, Emoji, `[`/`]`, or bare `%`.
+     */
+    private fun parseLooseProxyUri(raw: String): LooseUriParts? {
+        val schemeIdx = raw.indexOf("://")
+        if (schemeIdx <= 0) return null
+        val afterScheme = raw.substring(schemeIdx + 3)
+
+        val hashIdx = afterScheme.indexOf('#')
+        val beforeHash = if (hashIdx >= 0) afterScheme.substring(0, hashIdx) else afterScheme
+        val rawFragment = if (hashIdx >= 0) afterScheme.substring(hashIdx + 1) else null
+
+        val queryIdx = beforeHash.indexOf('?')
+        val beforeQuery = if (queryIdx >= 0) beforeHash.substring(0, queryIdx) else beforeHash
+        val rawQuery = if (queryIdx >= 0) beforeHash.substring(queryIdx + 1) else null
+
+        val slashIdx = beforeQuery.indexOf('/')
+        val authority = if (slashIdx >= 0) beforeQuery.substring(0, slashIdx) else beforeQuery
+        val path = if (slashIdx >= 0) beforeQuery.substring(slashIdx) else ""
+        if (authority.isBlank()) return null
+
+        val atIdx = authority.lastIndexOf('@')
+        val userInfo = if (atIdx >= 0) authority.substring(0, atIdx) else null
+        val hostPortRaw = (if (atIdx >= 0) authority.substring(atIdx + 1) else authority).trim()
+        if (hostPortRaw.isEmpty()) return null
+
+        val (host, port) = splitHostOptionalPort(hostPortRaw) ?: return null
+        if (host.isEmpty()) return null
+        return LooseUriParts(
+            userInfo = userInfo,
+            host = host,
+            port = port,
+            path = path,
+            rawQuery = rawQuery,
+            rawFragment = rawFragment,
+        )
+    }
+
+    private fun splitHostOptionalPort(hostPort: String): Pair<String, Int?>? {
+        val t = hostPort.trim()
+        if (t.isEmpty()) return null
+        if (t.startsWith("[")) {
+            val end = t.indexOf(']')
+            if (end <= 1) return null
+            val host = t.substring(1, end).trim()
+            if (host.isEmpty()) return null
+            if (end == t.lastIndex) return host to null
+            if (t[end + 1] != ':') return null
+            val portStr = t.substring(end + 2).trim()
+            if (portStr.isEmpty()) return host to null
+            val port = portStr.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+            return host to port
+        }
+        val colon = t.lastIndexOf(':')
+        if (colon < 0) return t to null
+        val host = t.substring(0, colon).trim()
+        val portStr = t.substring(colon + 1).trim()
+        if (host.isEmpty()) return null
+        if (portStr.isEmpty()) return host to null
+        val port = portStr.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        return host to port
+    }
+
+    private fun isTruthyParam(v: String?): Boolean {
+        val clean = v?.trim()?.lowercase() ?: return false
+        return clean == "1" || clean == "true" || clean == "yes"
+    }
+
+    private fun parseAlpnArray(raw: String?): JSONArray? {
+        if (raw.isNullOrBlank()) return null
+        val items = raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        if (items.isEmpty()) return null
+        return JSONArray().apply { items.forEach { put(it) } }
+    }
+
     private fun parseVlessUri(raw: String): JSONObject? {
-        val u = runCatching { URI(raw) }.getOrNull() ?: return null
-        val uuid = u.userInfo?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val host = u.host?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val port = u.port.takeIf { it in 1..65535 } ?: 443
+        val u = parseLooseProxyUri(raw) ?: return null
+        val uuid = u.userInfo?.let { urlDecode(it, plusAsSpace = false) }?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val host = u.host
+        val port = u.port ?: 443
         val q = parseQueryParams(u.rawQuery)
-        val name = urlDecode(u.rawFragment ?: "").ifBlank { "VLESS-$host" }
+        val name = urlDecode(u.rawFragment ?: "", plusAsSpace = false).trim().ifBlank { "VLESS-$host" }
         val security = q["security"]?.lowercase() ?: ""
         return JSONObject().apply {
             put("name", name)
@@ -676,21 +760,37 @@ object ShareBundleCodec {
             put("uuid", uuid)
             put("udp", true)
             put("tls", security == "tls" || security == "reality")
-            q["sni"]?.takeIf { it.isNotBlank() }?.let { put("servername", it) }
+            (q["sni"] ?: q["peer"])?.takeIf { it.isNotBlank() }?.let { put("servername", it) }
             q["flow"]?.takeIf { it.isNotBlank() }?.let { put("flow", it) }
             q["fp"]?.takeIf { it.isNotBlank() }?.let { put("client-fingerprint", it) }
+            parseAlpnArray(q["alpn"])?.let { put("alpn", it) }
+            if (isTruthyParam(q["allowInsecure"]) || isTruthyParam(q["insecure"])) {
+                put("skip-cert-verify", true)
+            }
             val net = q["type"]?.lowercase()?.takeIf { it.isNotBlank() } ?: "tcp"
             put("network", net)
-            if (net == "ws") {
-                put("ws-opts", JSONObject().apply {
-                    put("path", q["path"] ?: "/")
-                    q["host"]?.takeIf { it.isNotBlank() }?.let { h ->
-                        put("headers", JSONObject().put("Host", h))
+            when (net) {
+                "ws" -> {
+                    put("ws-opts", JSONObject().apply {
+                        put("path", q["path"]?.takeIf { it.isNotBlank() } ?: "/")
+                        q["host"]?.takeIf { it.isNotBlank() }?.let { h ->
+                            put("headers", JSONObject().put("Host", h))
+                        }
+                    })
+                }
+                "grpc" -> {
+                    val sn = (q["serviceName"] ?: q["service_name"] ?: q["path"])?.trim()?.removePrefix("/")
+                    if (!sn.isNullOrBlank()) {
+                        put("grpc-opts", JSONObject().put("grpc-service-name", sn))
                     }
-                })
-            } else if (net == "grpc") {
-                q["serviceName"]?.takeIf { it.isNotBlank() }?.let { sn ->
-                    put("grpc-opts", JSONObject().put("grpc-service-name", sn))
+                }
+                "h2" -> {
+                    put("h2-opts", JSONObject().apply {
+                        put("path", q["path"]?.takeIf { it.isNotBlank() } ?: "/")
+                        q["host"]?.takeIf { it.isNotBlank() }?.let { h ->
+                            put("host", JSONArray().put(h))
+                        }
+                    })
                 }
             }
             if (security == "reality") {
@@ -703,12 +803,12 @@ object ShareBundleCodec {
     }
 
     private fun parseTrojanUri(raw: String): JSONObject? {
-        val u = runCatching { URI(raw) }.getOrNull() ?: return null
-        val pw = u.userInfo?.let { urlDecode(it) }?.takeIf { it.isNotEmpty() } ?: return null
-        val host = u.host?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val port = u.port.takeIf { it in 1..65535 } ?: 443
+        val u = parseLooseProxyUri(raw) ?: return null
+        val pw = u.userInfo?.let { urlDecode(it, plusAsSpace = false) }?.takeIf { it.isNotEmpty() } ?: return null
+        val host = u.host
+        val port = u.port ?: 443
         val q = parseQueryParams(u.rawQuery)
-        val name = urlDecode(u.rawFragment ?: "").ifBlank { "Trojan-$host" }
+        val name = urlDecode(u.rawFragment ?: "", plusAsSpace = false).trim().ifBlank { "Trojan-$host" }
         return JSONObject().apply {
             put("name", name)
             put("type", "trojan")
@@ -716,18 +816,38 @@ object ShareBundleCodec {
             put("port", port)
             put("password", pw)
             put("udp", true)
-            q["sni"]?.takeIf { it.isNotBlank() }?.let { put("sni", it) }
-            if (q["allowInsecure"] == "1" || q["insecure"] == "1") put("skip-cert-verify", true)
+            (q["sni"] ?: q["peer"])?.takeIf { it.isNotBlank() }?.let { put("sni", it) }
+            q["fp"]?.takeIf { it.isNotBlank() }?.let { put("client-fingerprint", it) }
+            parseAlpnArray(q["alpn"])?.let { put("alpn", it) }
+            if (isTruthyParam(q["allowInsecure"]) || isTruthyParam(q["insecure"])) {
+                put("skip-cert-verify", true)
+            }
+            val net = q["type"]?.lowercase()?.takeIf { it.isNotBlank() }
+            if (net == "ws") {
+                put("network", "ws")
+                put("ws-opts", JSONObject().apply {
+                    put("path", q["path"]?.takeIf { it.isNotBlank() } ?: "/")
+                    q["host"]?.takeIf { it.isNotBlank() }?.let { h ->
+                        put("headers", JSONObject().put("Host", h))
+                    }
+                })
+            } else if (net == "grpc") {
+                put("network", "grpc")
+                val sn = (q["serviceName"] ?: q["service_name"] ?: q["path"])?.trim()?.removePrefix("/")
+                if (!sn.isNullOrBlank()) {
+                    put("grpc-opts", JSONObject().put("grpc-service-name", sn))
+                }
+            }
         }
     }
 
     private fun parseHysteria2Uri(raw: String): JSONObject? {
-        val u = runCatching { URI(raw) }.getOrNull() ?: return null
-        val pw = u.userInfo?.let { urlDecode(it) }?.takeIf { it.isNotEmpty() } ?: return null
-        val host = u.host?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val port = u.port.takeIf { it in 1..65535 } ?: 443
+        val u = parseLooseProxyUri(raw) ?: return null
+        val pw = u.userInfo?.let { urlDecode(it, plusAsSpace = false) }?.takeIf { it.isNotEmpty() } ?: return null
+        val host = u.host
+        val port = u.port ?: 443
         val q = parseQueryParams(u.rawQuery)
-        val name = urlDecode(u.rawFragment ?: "").ifBlank { "HY2-$host" }
+        val name = urlDecode(u.rawFragment ?: "", plusAsSpace = false).trim().ifBlank { "HY2-$host" }
         return JSONObject().apply {
             put("name", name)
             put("type", "hysteria2")
@@ -737,17 +857,23 @@ object ShareBundleCodec {
             q["sni"]?.takeIf { it.isNotBlank() }?.let { put("sni", it) }
             q["obfs"]?.takeIf { it.isNotBlank() }?.let { put("obfs", it) }
             q["obfs-password"]?.takeIf { it.isNotBlank() }?.let { put("obfs-password", it) }
-            if (q["insecure"] == "1") put("skip-cert-verify", true)
+            parseAlpnArray(q["alpn"])?.let { put("alpn", it) }
+            q["pinSHA256"]?.takeIf { it.isNotBlank() }?.let { put("fingerprint", it) }
+            q["fp"]?.takeIf { it.isNotBlank() }?.let { put("client-fingerprint", it) }
+            (q["mport"] ?: q["ports"])?.takeIf { it.isNotBlank() }?.let { put("ports", it) }
+            if (isTruthyParam(q["insecure"]) || isTruthyParam(q["allowInsecure"])) {
+                put("skip-cert-verify", true)
+            }
         }
     }
 
     private fun parseTuicUri(raw: String): JSONObject? {
-        val u = runCatching { URI(raw) }.getOrNull() ?: return null
-        val userInfo = u.userInfo ?: return null
-        val host = u.host?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val port = u.port.takeIf { it in 1..65535 } ?: 443
+        val u = parseLooseProxyUri(raw) ?: return null
+        val userInfo = u.userInfo?.takeIf { it.isNotEmpty() } ?: return null
+        val host = u.host
+        val port = u.port ?: 443
         val q = parseQueryParams(u.rawQuery)
-        val name = urlDecode(u.rawFragment ?: "").ifBlank { "TUIC-$host" }
+        val name = urlDecode(u.rawFragment ?: "", plusAsSpace = false).trim().ifBlank { "TUIC-$host" }
         return JSONObject().apply {
             put("name", name)
             put("type", "tuic")
@@ -755,24 +881,35 @@ object ShareBundleCodec {
             put("port", port)
             val parts = userInfo.split(":", limit = 2)
             if (parts.size == 2) {
-                put("uuid", urlDecode(parts[0]))
-                put("password", urlDecode(parts[1]))
+                put("uuid", urlDecode(parts[0], plusAsSpace = false))
+                put("password", urlDecode(parts[1], plusAsSpace = false))
             } else {
-                put("token", urlDecode(userInfo))
+                put("token", urlDecode(userInfo, plusAsSpace = false))
             }
             q["sni"]?.takeIf { it.isNotBlank() }?.let { put("sni", it) }
-            q["congestion_control"]?.takeIf { it.isNotBlank() }?.let { put("congestion-controller", it) }
-            q["udp_relay_mode"]?.takeIf { it.isNotBlank() }?.let { put("udp-relay-mode", it) }
+            parseAlpnArray(q["alpn"])?.let { put("alpn", it) }
+            (q["congestion_control"] ?: q["congestion-controller"])?.takeIf { it.isNotBlank() }?.let {
+                put("congestion-controller", it)
+            }
+            (q["udp_relay_mode"] ?: q["udp-relay-mode"])?.takeIf { it.isNotBlank() }?.let {
+                put("udp-relay-mode", it)
+            }
+            if (isTruthyParam(q["allow_insecure"]) || isTruthyParam(q["allowInsecure"]) || isTruthyParam(q["insecure"])) {
+                put("skip-cert-verify", true)
+            }
+            if (isTruthyParam(q["disable_sni"])) {
+                put("disable-sni", true)
+            }
         }
     }
 
     private fun parseAnyTlsUri(raw: String): JSONObject? {
-        val u = runCatching { URI(raw) }.getOrNull() ?: return null
-        val pw = u.userInfo?.let { urlDecode(it) }?.takeIf { it.isNotEmpty() } ?: return null
-        val host = u.host?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val port = u.port.takeIf { it in 1..65535 } ?: 443
+        val u = parseLooseProxyUri(raw) ?: return null
+        val pw = u.userInfo?.let { urlDecode(it, plusAsSpace = false) }?.takeIf { it.isNotEmpty() } ?: return null
+        val host = u.host
+        val port = u.port ?: 443
         val q = parseQueryParams(u.rawQuery)
-        val name = urlDecode(u.rawFragment ?: "").ifBlank { "AnyTLS-$host" }
+        val name = urlDecode(u.rawFragment ?: "", plusAsSpace = false).trim().ifBlank { "AnyTLS-$host" }
         return JSONObject().apply {
             put("name", name)
             put("type", "anytls")
@@ -781,19 +918,30 @@ object ShareBundleCodec {
             put("password", pw)
             put("udp", true)
             q["sni"]?.takeIf { it.isNotBlank() }?.let { put("sni", it) }
-            if (q["insecure"] == "1") put("skip-cert-verify", true)
+            parseAlpnArray(q["alpn"])?.let { put("alpn", it) }
+            q["fp"]?.takeIf { it.isNotBlank() }?.let { put("client-fingerprint", it) }
+            if (isTruthyParam(q["insecure"]) || isTruthyParam(q["allowInsecure"])) {
+                put("skip-cert-verify", true)
+            }
         }
     }
 
     private fun parseShadowsocksUri(raw: String): JSONObject? {
         val withoutScheme = raw.substring("ss://".length)
-        val fragSplit = withoutScheme.split("#", limit = 2)
-        val name = if (fragSplit.size == 2) urlDecode(fragSplit[1]) else ""
-        val mainPart = fragSplit[0].substringBefore("?")
+        val hashIdx = withoutScheme.indexOf('#')
+        val beforeHash = if (hashIdx >= 0) withoutScheme.substring(0, hashIdx) else withoutScheme
+        val name = if (hashIdx >= 0) urlDecode(withoutScheme.substring(hashIdx + 1), plusAsSpace = false).trim() else ""
+        val qIdx = beforeHash.indexOf('?')
+        val mainPart = (if (qIdx >= 0) beforeHash.substring(0, qIdx) else beforeHash).trimEnd('/')
+        val rawQuery = if (qIdx >= 0) beforeHash.substring(qIdx + 1) else null
+        val q = parseQueryParams(rawQuery)
+
         val (method, password, host, port) = if (mainPart.contains("@")) {
-            val (userPart, hostPort) = mainPart.split("@", limit = 2)
+            val atIdx = mainPart.lastIndexOf('@')
+            val userPart = mainPart.substring(0, atIdx)
+            val hostPort = mainPart.substring(atIdx + 1)
             val decodedUser = if (userPart.contains(":")) {
-                urlDecode(userPart)
+                urlDecode(userPart, plusAsSpace = false)
             } else {
                 decodeFlexibleBase64(userPart)?.toString(Charsets.UTF_8) ?: return null
             }
@@ -802,7 +950,10 @@ object ShareBundleCodec {
             Quad(m, p, h, pt)
         } else {
             val decoded = decodeFlexibleBase64(mainPart)?.toString(Charsets.UTF_8) ?: return null
-            val (userPart, hostPort) = decoded.split("@", limit = 2).takeIf { it.size == 2 } ?: return null
+            val atIdx = decoded.lastIndexOf('@')
+            if (atIdx <= 0) return null
+            val userPart = decoded.substring(0, atIdx)
+            val hostPort = decoded.substring(atIdx + 1)
             val (m, p) = userPart.split(":", limit = 2).takeIf { it.size == 2 } ?: return null
             val (h, pt) = splitHostPort(hostPort) ?: return null
             Quad(m, p, h, pt)
@@ -815,20 +966,68 @@ object ShareBundleCodec {
             put("cipher", method)
             put("password", password)
             put("udp", true)
+            q["plugin"]?.trim()?.takeIf { it.isNotEmpty() }?.let { rawPlugin ->
+                applySsPluginSpec(this, rawPlugin)
+            }
+        }
+    }
+
+    private fun applySsPluginSpec(target: JSONObject, rawPlugin: String) {
+        val parts = rawPlugin.split(';').map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return
+        val rawName = parts[0].lowercase()
+        val pluginName = when (rawName) {
+            "obfs-local", "simple-obfs", "obfs" -> "obfs"
+            else -> parts[0]
+        }
+        target.put("plugin", pluginName)
+        if (parts.size <= 1) return
+
+        val opts = JSONObject()
+        for (i in 1 until parts.size) {
+            val item = parts[i]
+            val eq = item.indexOf('=')
+            if (eq > 0) {
+                val rawKey = item.substring(0, eq).trim()
+                val rawVal = item.substring(eq + 1).trim()
+                val mappedKey = if (pluginName == "obfs") {
+                    when (rawKey.lowercase()) {
+                        "obfs" -> "mode"
+                        "obfs-host" -> "host"
+                        "obfs-uri" -> "path"
+                        else -> rawKey
+                    }
+                } else {
+                    rawKey
+                }
+                when (rawVal.lowercase()) {
+                    "true" -> opts.put(mappedKey, true)
+                    "false" -> opts.put(mappedKey, false)
+                    else -> opts.put(mappedKey, rawVal)
+                }
+            } else if (item.isNotEmpty()) {
+                opts.put(item, true)
+            }
+        }
+        if (opts.length() > 0) {
+            target.put("plugin-opts", opts)
         }
     }
 
     private fun parseVmessUri(raw: String): JSONObject? {
-        val b64 = raw.substring("vmess://".length).trim()
+        val afterScheme = raw.substring("vmess://".length)
+        val hashIdx = afterScheme.indexOf('#')
+        val b64 = (if (hashIdx >= 0) afterScheme.substring(0, hashIdx) else afterScheme).trim()
+        val remarkFallback = if (hashIdx >= 0) urlDecode(afterScheme.substring(hashIdx + 1), plusAsSpace = false).trim() else ""
         val decoded = decodeFlexibleBase64(b64)?.toString(Charsets.UTF_8) ?: return null
         val src = runCatching { JSONObject(decoded) }.getOrNull() ?: return null
         val host = src.optString("add", "").trim().takeIf { it.isNotEmpty() } ?: return null
         val port = src.optInt("port", src.optString("port", "0").toIntOrNull() ?: 0)
         if (port !in 1..65535) return null
         val uuid = src.optString("id", "").trim().takeIf { it.isNotEmpty() } ?: return null
-        val name = src.optString("ps", "VMess-$host").trim().ifEmpty { "VMess-$host" }
+        val name = src.optString("ps", "").trim().ifEmpty { remarkFallback.ifEmpty { "VMess-$host" } }
         val net = src.optString("net", "tcp").lowercase()
-        val tls = src.optString("tls", "").equals("tls", ignoreCase = true)
+        val tls = src.optString("tls", "").equals("tls", ignoreCase = true) || src.optBoolean("tls", false)
         return JSONObject().apply {
             put("name", name)
             put("type", "vmess")
@@ -840,14 +1039,41 @@ object ShareBundleCodec {
             put("udp", true)
             put("tls", tls)
             src.optString("sni", "").takeIf { it.isNotBlank() }?.let { put("servername", it) }
+            src.optString("fp", "").takeIf { it.isNotBlank() }?.let { put("client-fingerprint", it) }
+            parseAlpnArray(src.optString("alpn", ""))?.let { put("alpn", it) }
+            val skipCert = src.optBoolean("skip-cert-verify", false) ||
+                isTruthyParam(src.optString("skip-cert-verify", "")) ||
+                isTruthyParam(src.optString("allowInsecure", "")) ||
+                isTruthyParam(src.optString("insecure", ""))
+            if (skipCert) {
+                put("skip-cert-verify", true)
+            }
             put("network", net)
-            if (net == "ws") {
-                put("ws-opts", JSONObject().apply {
-                    put("path", src.optString("path", "/").ifBlank { "/" })
-                    src.optString("host", "").takeIf { it.isNotBlank() }?.let { h ->
-                        put("headers", JSONObject().put("Host", h))
+            when (net) {
+                "ws" -> {
+                    put("ws-opts", JSONObject().apply {
+                        put("path", src.optString("path", "/").ifBlank { "/" })
+                        src.optString("host", "").takeIf { it.isNotBlank() }?.let { h ->
+                            put("headers", JSONObject().put("Host", h))
+                        }
+                    })
+                }
+                "grpc" -> {
+                    val sn = src.optString("path", "").trim()
+                        .ifEmpty { src.optString("serviceName", "").trim() }
+                        .removePrefix("/")
+                    if (sn.isNotEmpty()) {
+                        put("grpc-opts", JSONObject().put("grpc-service-name", sn))
                     }
-                })
+                }
+                "h2" -> {
+                    put("h2-opts", JSONObject().apply {
+                        put("path", src.optString("path", "/").ifBlank { "/" })
+                        src.optString("host", "").takeIf { it.isNotBlank() }?.let { h ->
+                            put("host", JSONArray().put(h))
+                        }
+                    })
+                }
             }
         }
     }
@@ -1159,18 +1385,54 @@ object ShareBundleCodec {
         if (rawQuery.isNullOrBlank()) return emptyMap()
         val out = LinkedHashMap<String, String>()
         for (pair in rawQuery.split('&')) {
+            if (pair.isEmpty()) continue
             val eq = pair.indexOf('=')
             if (eq > 0) {
-                val k = urlDecode(pair.substring(0, eq))
-                val v = urlDecode(pair.substring(eq + 1))
+                val k = urlDecode(pair.substring(0, eq), plusAsSpace = true)
+                val v = urlDecode(pair.substring(eq + 1), plusAsSpace = true)
                 out[k] = v
             }
         }
         return out
     }
 
-    private fun urlDecode(raw: String): String =
-        runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+    /**
+     * Tolerant percent-decoder that decodes valid `%HH` UTF-8 byte runs while passing through
+     * stray `%` characters, spaces, `|`, Emoji, and `[`/`]` untouched without throwing.
+     */
+    private fun urlDecode(raw: String, plusAsSpace: Boolean = false): String {
+        if (raw.isEmpty()) return raw
+        val out = StringBuilder(raw.length)
+        val byteBuf = ByteArrayOutputStream()
+        fun flushBytes() {
+            if (byteBuf.size() > 0) {
+                out.append(byteBuf.toByteArray().toString(Charsets.UTF_8))
+                byteBuf.reset()
+            }
+        }
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == '%' && i + 2 < raw.length) {
+                val hi = Character.digit(raw[i + 1], 16)
+                val lo = Character.digit(raw[i + 2], 16)
+                if (hi >= 0 && lo >= 0) {
+                    byteBuf.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            }
+            flushBytes()
+            if (ch == '+' && plusAsSpace) {
+                out.append(' ')
+            } else {
+                out.append(ch)
+            }
+            i++
+        }
+        flushBytes()
+        return out.toString()
+    }
 
     private fun decodeFlexibleBase64(input: String): ByteArray? {
         val cleaned = input.trim().filterNot { it.isWhitespace() }

@@ -180,8 +180,8 @@ data class AppSettings(
     val preaccelAutoFailover: Boolean = true,
     val preaccelSkip443Native: Boolean = true,
     val preaccelActiveRelayId: String? = null,
-    val preaccelProbeUrl: String = "http://connectivitycheck.platform.hicloud.com/generate_204",
-    val preaccelFallbackProbeUrl: String = "http://connect.rom.miui.com/generate_204",
+    val preaccelProbeUrl: String = "https://connectivitycheck.platform.hicloud.com/generate_204",
+    val preaccelFallbackProbeUrl: String = "https://connect.rom.miui.com/generate_204",
     val preaccelProbeIntervalSec: Int = 30,
     val domesticDirectEnabled: Boolean = true,
     val blockQuicUdp443: Boolean = true,
@@ -197,6 +197,9 @@ data class AppSettings(
     val customRulesOnly: Boolean = false,
     val globalPrependRules: List<String> = emptyList(),
     val globalAppendRules: List<String> = emptyList(),
+    val protectCatLinkDirect: Boolean = true,
+    val tunStack: String = "gvisor",
+    val logLevel: String = "info",
 )
 
 @Immutable
@@ -227,6 +230,7 @@ data class VpnRuntimeStatus(
     val mixedPort: Int = 0,
     val mixedSecret: String = "",
     val tunMtu: Int = 1500,
+    val tunStack: String = "gvisor",
     val routeMode: String = "single",
 )
 

@@ -1,8 +1,13 @@
 package io.github.jurybu.catcloud
 
+import io.github.jurybu.catcloud.engine.ConfigCompiler
+import io.github.jurybu.catcloud.vpn.ActiveConnectionInfo
 import io.github.jurybu.catcloud.vpn.DualHealth
 import io.github.jurybu.catcloud.vpn.DualOriginWatchdogEngine
 import io.github.jurybu.catcloud.vpn.WatchdogSwitchMode
+import io.github.jurybu.catcloud.vpn.isPreaccelDegradedDirectChain
+import io.github.jurybu.catcloud.vpn.selectConnectionIdsMatchingNode
+import io.github.jurybu.catcloud.vpn.selectDegradedPreaccelDirectConnectionIds
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -274,5 +279,60 @@ class DualOriginWatchdogTest {
         )
         assertEquals(WatchdogSwitchMode.FORCE_CLOSE_OLD, dFallback.switchMode)
         assertEquals("n1", dFallback.targetNode)
+    }
+
+    @Test
+    fun preaccelDegradedDirectChainAndSelectiveConnectionDrainingProtectOrdinaryDirect() {
+        // Positive cases: overseas tunnels trapped on degraded DIRECT via global pre-accel groups
+        assertTrue(
+            isPreaccelDegradedDirectChain(
+                listOf("DIRECT", ConfigCompiler.PREACCEL_FALLBACK_GROUP, ConfigCompiler.PREACCEL_SELECT_GROUP, "JP-01")
+            )
+        )
+        assertTrue(
+            isPreaccelDegradedDirectChain(
+                listOf("direct", ConfigCompiler.PREACCEL_SELECT_GROUP)
+            )
+        )
+        assertTrue(
+            DualOriginWatchdogEngine.isPreaccelDegradedDirectChain(
+                listOf("DIRECT", ConfigCompiler.PREACCEL_FALLBACK_GROUP)
+            )
+        )
+
+        // Negative cases: ordinary domestic DIRECT & healthy relay tunnels MUST NEVER match
+        assertFalse(isPreaccelDegradedDirectChain(listOf("DIRECT")))
+        assertFalse(isPreaccelDegradedDirectChain(listOf("DIRECT", "Match")))
+        assertFalse(isPreaccelDegradedDirectChain(listOf("DIRECT", "国内直连")))
+        assertFalse(
+            isPreaccelDegradedDirectChain(
+                listOf("DemoRelay-A", ConfigCompiler.PREACCEL_FALLBACK_GROUP, ConfigCompiler.PREACCEL_SELECT_GROUP, "JP-01")
+            )
+        )
+        assertFalse(isPreaccelDegradedDirectChain(emptyList()))
+
+        // Selective connection draining only closes stale failed-node tunnels, preserving WeChat/QQ DIRECT & new node
+        val activeConns = listOf(
+            ActiveConnectionInfo("c-wechat", listOf("DIRECT")),
+            ActiveConnectionInfo("c-qq", listOf("DIRECT", "Match")),
+            ActiveConnectionInfo("c-old-node", listOf("Node-Old", "MainGroup")),
+            ActiveConnectionInfo("c-new-node", listOf("Node-New", "MainGroup")),
+            ActiveConnectionInfo(
+                "c-degraded-preaccel",
+                listOf("DIRECT", ConfigCompiler.PREACCEL_FALLBACK_GROUP, ConfigCompiler.PREACCEL_SELECT_GROUP, "Node-New"),
+            ),
+        )
+        assertEquals(
+            listOf("c-old-node"),
+            selectConnectionIdsMatchingNode(activeConns, oldNodeName = "Node-Old", keepNodeName = "Node-New"),
+        )
+        assertEquals(
+            emptyList<String>(),
+            selectConnectionIdsMatchingNode(activeConns, oldNodeName = "DIRECT"),
+        )
+        assertEquals(
+            listOf("c-degraded-preaccel"),
+            selectDegradedPreaccelDirectConnectionIds(activeConns),
+        )
     }
 }

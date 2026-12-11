@@ -58,6 +58,8 @@ node_modules/
 *.aab
 *.keystore
 *.jks
+*.p12
+*.pfx
 *.ccsync
 
 # OS & IDE junk

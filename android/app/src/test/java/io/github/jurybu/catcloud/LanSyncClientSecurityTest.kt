@@ -2,6 +2,8 @@ package io.github.jurybu.catcloud
 
 import io.github.jurybu.catcloud.data.LogRingStore
 import io.github.jurybu.catcloud.data.ProxyNodeRecord
+import io.github.jurybu.catcloud.data.VpnRuntimeStatus
+import io.github.jurybu.catcloud.engine.ConfigCompiler
 import io.github.jurybu.catcloud.engine.SpeedTester
 import io.github.jurybu.catcloud.engine.ThroughputResult
 import io.github.jurybu.catcloud.sync.LanSyncClient
@@ -16,12 +18,14 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.BufferedInputStream
+import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -198,6 +202,151 @@ class LanSyncClientSecurityTest {
         } finally {
             tmpDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun logRingStoreSanitizesIpsMergesThreeProcessesSortsTimestampsAndBoundsCrashAndExportFiles() {
+        // 1. Diagnostic private/TUN IPv4 addresses are preserved while public IPv4 & secrets are redacted
+        val sanitized = LogRingStore.sanitizeLine(
+            "tun 172.19.0.1 dns 172.19.0.2 lan 192.168.1.25 net 10.0.0.8 lo 127.0.0.1 any 0.0.0.0 pub 203.0.113.50 pub2 172.16.5.9"
+        )
+        assertTrue(sanitized.contains("172.19.0.1"))
+        assertTrue(sanitized.contains("172.19.0.2"))
+        assertTrue(sanitized.contains("192.168.1.25"))
+        assertTrue(sanitized.contains("10.0.0.8"))
+        assertTrue(sanitized.contains("127.0.0.1"))
+        assertTrue(sanitized.contains("0.0.0.0"))
+        assertFalse(sanitized.contains("203.0.113.50"))
+        assertFalse(sanitized.contains("172.16.5.9"))
+
+        val tmpDir = Files.createTempDirectory("catcloud-logs-v2-test").toFile()
+        try {
+            // 2. Three-process merge (`ui`, `vpn`, `core`) with mixed legacy [MM-dd HH:mm:ss] & new [yyyy-MM-dd HH:mm:ss.SSS]
+            File(tmpDir, "catcloud-ui.0.txt").writeText(
+                "[12-11 21:00:00][UI] legacy-line\n[2026-12-11 21:00:01.300][UI] ui-third\n",
+                Charsets.UTF_8,
+            )
+            File(tmpDir, "catcloud-vpn.0.txt").writeText(
+                "[2026-12-11 21:00:01.100][VPN] vpn-first\n",
+                Charsets.UTF_8,
+            )
+            val coreRawLine = "[2026-12-11 21:00:01.200][CORE] core-second dial 203.0.113.77 " +
+                "uuid=123e4567-e89b-12d3-a456-426614174000 " +
+                "wireguard://privkey@203.0.113.77:51820 " +
+                "query?" + "sub=" + "demoSubValue88\n"
+            File(tmpDir, "catcloud-core.0.txt").writeText(
+                coreRawLine,
+                Charsets.UTF_8,
+            )
+
+            val merged = LogRingStore.readMergedRecentLines(tmpDir, maxLines = 200)
+            assertEquals(4, merged.size)
+            assertTrue(merged[0].contains("legacy-line"))
+            assertTrue(merged[1].contains("vpn-first"))
+            assertTrue(merged[2].contains("core-second"))
+            assertTrue(merged[3].contains("ui-third"))
+
+            // 3. Crash reports are redacted, capped at 64 KiB, and included in buildDiagnosticSummary
+            LogRingStore.writeCrashReport(
+                tmpDir,
+                "vpn",
+                IllegalStateException("boom Bearer secretToken999999 on 203.0.113.88"),
+            )
+            val crashes = LogRingStore.readLastCrashReports(tmpDir)
+            assertTrue(crashes.contains("crash-vpn.txt"))
+            assertTrue(crashes.contains("Bearer <REDACTED>"))
+            assertFalse(crashes.contains("secretToken999999"))
+            assertFalse(crashes.contains("203.0.113.88"))
+            assertTrue(File(tmpDir, "crash-vpn.txt").length() <= LogRingStore.MAX_CRASH_REPORT_BYTES)
+
+            val summary = LogRingStore(tmpDir, "catcloud-ui").buildDiagnosticSummary(
+                appVersion = "0.2.0",
+                deviceModel = "DemoPhone",
+                androidSdk = 34,
+                vpnStatus = VpnRuntimeStatus(running = true, state = "running"),
+                nodeCount = 2,
+                relayCount = 1,
+                groupCount = 1,
+            )
+            assertTrue(summary.contains("Last Crash Reports"))
+            assertTrue(summary.contains("core-second"))
+            assertFalse(summary.contains("203.0.113.77"))
+            assertFalse(summary.contains("123e4567-e89b-12d3-a456-426614174000"))
+            assertFalse(summary.contains("privkey"))
+            assertFalse(summary.contains("demoSubValue88"))
+
+            // 4. exportDiagnosticReport keeps at most 5 newest files
+            val exportDir = File(tmpDir, "exports")
+            repeat(7) { idx ->
+                val f = LogRingStore.exportDiagnosticReport(exportDir, "diag-$idx")
+                assertTrue(f.name.startsWith("catcloud-diag-"))
+                assertTrue(f.isFile)
+            }
+            val kept = exportDir.listFiles { f -> f.name.startsWith("catcloud-diag-") && f.name.endsWith(".txt") }
+                ?.toList()
+                .orEmpty()
+            assertEquals(5, kept.size)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun speedTesterUsesSanitizedRelayNameAndDoesNotConfuse404PrunedNodeWith204Delay() = runBlocking {
+        val capturedUrls = ArrayList<String>()
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                capturedUrls.add(url)
+                val (code, body) = when {
+                    url.contains("DemoRelay") -> 200 to """{"delay":28}"""
+                    url.contains("PrunedNode") -> 404 to """{"message":"not found"}"""
+                    url.contains("ActiveNode") -> 200 to """{"delay":95}"""
+                    else -> 504 to """{"message":"timeout"}"""
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message("Mock")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val tester = SpeedTester(httpClient = mockClient)
+
+        // 1. Relay latency query sanitizes `/` -> `／` (never sends `%2F`)
+        val relayMs = tester.testRelayLatencyMs(
+            relayName = "DemoRelay/443#A",
+            host = "198.51.100.10",
+            port = 443,
+            restPort = 29090,
+            restSecret = "demo-secret",
+        )
+        assertEquals(28, relayMs)
+        val relayUrl = capturedUrls.last()
+        val expectedSanitized = ConfigCompiler.sanitizeCompiledRelayProxyName("DemoRelay/443#A")
+        assertEquals("DemoRelay／443＃A", expectedSanitized)
+        assertFalse("Relay controller URL must not contain raw encoded slash", relayUrl.contains("%2F", ignoreCase = true))
+        assertFalse("Relay controller URL must not contain raw encoded hash", relayUrl.contains("%23", ignoreCase = true))
+        assertTrue(relayUrl.contains("DemoRelay"))
+
+        // 2. When VPN is active, HTTP 404 node triggers onNodeNotInCore & reports null (no silent TCP RTT confusion)
+        val activeNode = ProxyNodeRecord("n-act", name = "ActiveNode", protocol = "trojan", server = "127.0.0.1", port = 1, rawConfigJson = "{}")
+        val prunedNode = ProxyNodeRecord("n-pruned", name = "PrunedNode", protocol = "trojan", server = "127.0.0.1", port = 1, rawConfigJson = "{}")
+        val results = HashMap<String, Int?>()
+        val notInCore = ArrayList<String>()
+        tester.testLatencies(
+            nodes = listOf(activeNode, prunedNode),
+            restPort = 29090,
+            restSecret = "demo-secret",
+            onNodeDone = { id, ms -> results[id] = ms },
+            onNodeNotInCore = { id -> notInCore.add(id) },
+        )
+        assertEquals(95, results["n-act"])
+        assertNull(results["n-pruned"])
+        assertEquals(listOf("n-pruned"), notInCore)
     }
 
     @Test

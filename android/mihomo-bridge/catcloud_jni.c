@@ -3,6 +3,7 @@
 #define CATCLOUD_JNI_IMPL
 #include "catcloud_jni.h"
 
+#include <android/log.h>
 #include <jni.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -137,6 +138,31 @@ int catcloud_protect_socket(int fd) {
         (*vm)->DetachCurrentThread(vm);
     }
     return (protected_ok == JNI_TRUE) ? 1 : 0;
+}
+
+void catcloud_android_log_write(int prio, const char *msg) {
+    if (msg == NULL || msg[0] == '\0') {
+        return;
+    }
+    int android_prio;
+    switch (prio) {
+        case ANDROID_LOG_DEBUG:
+            android_prio = ANDROID_LOG_DEBUG;
+            break;
+        case ANDROID_LOG_INFO:
+            android_prio = ANDROID_LOG_INFO;
+            break;
+        case ANDROID_LOG_WARN:
+            android_prio = ANDROID_LOG_WARN;
+            break;
+        case ANDROID_LOG_ERROR:
+            android_prio = ANDROID_LOG_ERROR;
+            break;
+        default:
+            android_prio = ANDROID_LOG_INFO;
+            break;
+    }
+    __android_log_write(android_prio, "CatCloudCore", msg);
 }
 
 JNIEXPORT jstring JNICALL
@@ -343,4 +369,26 @@ Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeForceGc(
     (void)env;
     (void)thiz;
     catcloud_go_force_gc();
+}
+
+JNIEXPORT void JNICALL
+Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeSetTunStack(
+    JNIEnv *env,
+    jobject thiz,
+    jstring stack
+) {
+    (void)thiz;
+    if (stack == NULL) {
+        catcloud_go_set_tun_stack((char *)"");
+        return;
+    }
+    const char *stack_utf = (*env)->GetStringUTFChars(env, stack, NULL);
+    if (stack_utf == NULL) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        return;
+    }
+    catcloud_go_set_tun_stack((char *)stack_utf);
+    (*env)->ReleaseStringUTFChars(env, stack, stack_utf);
 }

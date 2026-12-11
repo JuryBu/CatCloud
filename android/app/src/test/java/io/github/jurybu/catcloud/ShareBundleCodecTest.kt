@@ -361,6 +361,103 @@ class ShareBundleCodecTest {
         assertFalse(parsedLegacy[0].supportsIpv6)
     }
 
+    @Test
+    fun parsesUnencodedRemarksSpecialCharsProtocolOptionsAndDuplicateKeyYaml() {
+        // 1. Real-world airport URIs with unencoded spaces, `|`, Emoji, `[`/`]`, stray `%`, and extended params
+        val vlessRaw = "vless://00000000-0000-4000-8000-000000000010@203.0.113.20:443" +
+            "?security=tls&sni=demo.example.invalid&alpn=h2,http/1.1&fp=chrome&allowInsecure=1&type=grpc&serviceName=demo-grpc" +
+            "#🇯🇵 东京 | [0.5x] 100% 稳定"
+        val trojanRaw = "trojan://demo-trojan-pass@203.0.113.21:443" +
+            "?sni=demo.example.invalid&alpn=h2&fp=safari&insecure=1&type=ws&path=/ws-demo&host=cdn.example.invalid" +
+            "#🇸🇬 新加坡 | [1x] 专线"
+        val hy2Raw = "hy2://demo-hy2-pass@203.0.113.22:443" +
+            "?sni=demo.example.invalid&mport=20000-30000&alpn=h3&insecure=1&obfs=salamander&obfs-password=demo-obfs" +
+            "#🇺🇸 美国 | [HY2] 跳跃"
+        val tuicRaw = "tuic://00000000-0000-4000-8000-000000000011:demo-tuic-pass@203.0.113.23:8443" +
+            "?sni=demo.example.invalid&alpn=h3&congestion_control=bbr&udp_relay_mode=native&allow_insecure=1" +
+            "#🇭🇰 香港 | TUIC v5"
+        val anyTlsRaw = "anytls://demo-anytls-pass@203.0.113.24:443?sni=demo.example.invalid&fp=chrome&insecure=1#🇹🇼 台湾 | AnyTLS"
+        val ssRaw = "ss://demo-aes:test-ss-pass@203.0.113.25:8388" +
+            "?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Ddemo.example.invalid#🇰🇷 韩国 | [SS-Obfs]"
+        val vmessPayload = JSONObject().apply {
+            put("v", "2")
+            put("ps", "")
+            put("add", "203.0.113.26")
+            put("port", "443")
+            put("id", "00000000-0000-4000-8000-000000000012")
+            put("aid", "0")
+            put("net", "grpc")
+            put("path", "demo-vmess-grpc")
+            put("tls", "tls")
+            put("sni", "demo.example.invalid")
+            put("fp", "chrome")
+            put("skip-cert-verify", true)
+        }.toString()
+        val vmessB64 = java.util.Base64.getEncoder().encodeToString(vmessPayload.toByteArray(Charsets.UTF_8))
+        val vmessRaw = "vmess://$vmessB64#🇪🇺 德国 | [VMess gRPC]"
+
+        val nodes = ShareBundleCodec.parseTextImport(
+            listOf(vlessRaw, trojanRaw, hy2Raw, tuicRaw, anyTlsRaw, ssRaw, vmessRaw).joinToString("\n"),
+            subId = "test-loose",
+        )
+        assertEquals(7, nodes.size)
+
+        val vlessJson = JSONObject(nodes[0].rawConfigJson)
+        assertEquals("🇯🇵 东京 | [0.5x] 100% 稳定", nodes[0].name)
+        assertEquals("chrome", vlessJson.optString("client-fingerprint"))
+        assertEquals(true, vlessJson.optBoolean("skip-cert-verify"))
+        assertEquals("h2", vlessJson.optJSONArray("alpn")?.optString(0))
+        assertEquals("demo-grpc", vlessJson.optJSONObject("grpc-opts")?.optString("grpc-service-name"))
+
+        val trojanJson = JSONObject(nodes[1].rawConfigJson)
+        assertEquals("🇸🇬 新加坡 | [1x] 专线", nodes[1].name)
+        assertEquals("ws", trojanJson.optString("network"))
+        assertEquals("/ws-demo", trojanJson.optJSONObject("ws-opts")?.optString("path"))
+        assertEquals("cdn.example.invalid", trojanJson.optJSONObject("ws-opts")?.optJSONObject("headers")?.optString("Host"))
+
+        val hy2Json = JSONObject(nodes[2].rawConfigJson)
+        assertEquals("🇺🇸 美国 | [HY2] 跳跃", nodes[2].name)
+        assertEquals("20000-30000", hy2Json.optString("ports"))
+        assertEquals("salamander", hy2Json.optString("obfs"))
+
+        val tuicJson = JSONObject(nodes[3].rawConfigJson)
+        assertEquals("bbr", tuicJson.optString("congestion-controller"))
+        assertEquals(true, tuicJson.optBoolean("skip-cert-verify"))
+
+        val anyTlsJson = JSONObject(nodes[4].rawConfigJson)
+        assertEquals("🇹🇼 台湾 | AnyTLS", nodes[4].name)
+        assertEquals("chrome", anyTlsJson.optString("client-fingerprint"))
+
+        val ssJson = JSONObject(nodes[5].rawConfigJson)
+        assertEquals("obfs", ssJson.optString("plugin"))
+        assertEquals("http", ssJson.optJSONObject("plugin-opts")?.optString("mode"))
+        assertEquals("demo.example.invalid", ssJson.optJSONObject("plugin-opts")?.optString("host"))
+
+        val vmessJson = JSONObject(nodes[6].rawConfigJson)
+        assertEquals("🇪🇺 德国 | [VMess gRPC]", nodes[6].name)
+        assertEquals("demo-vmess-grpc", vmessJson.optJSONObject("grpc-opts")?.optString("grpc-service-name"))
+        assertEquals("chrome", vmessJson.optString("client-fingerprint"))
+        assertEquals(true, vmessJson.optBoolean("skip-cert-verify"))
+
+        // 2. Duplicate-key Clash YAML and legacy `Proxy:` key both parse cleanly
+        val dupKeyYaml = """
+            port: 7890
+            port: 7891
+            Proxy:
+              - name: "Demo-Dup-Key"
+                type: trojan
+                server: 203.0.113.30
+                port: 443
+                password: demo-password
+                udp: true
+                udp: true
+        """.trimIndent()
+        val yamlNodes = ShareBundleCodec.parseTextImport(dupKeyYaml, subId = "test-dup")
+        assertEquals(1, yamlNodes.size)
+        assertEquals("Demo-Dup-Key", yamlNodes[0].name)
+        assertEquals("trojan", yamlNodes[0].protocol)
+    }
+
     private fun findEocdOffset(zipBytes: ByteArray): Int {
         for (i in (zipBytes.size - 22) downTo maxOf(0, zipBytes.size - 65557)) {
             if (zipBytes[i] == 0x50.toByte() &&

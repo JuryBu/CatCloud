@@ -6,4 +6,13 @@
     <string name="vpn_notification_title_running">猫猫云梯已连接</string>
     <string name="vpn_notification_title_starting">正在启动猫猫云梯…</string>
     <string name="vpn_notification_action_stop">断开连接</string>
+    <string name="diag_share_chooser_title">分享脱敏诊断包</string>
+    <string name="diag_share_subject">猫猫云梯 Android 脱敏诊断报告</string>
+    <string name="about_title">关于猫猫云梯</string>
+    <string name="about_core_info">内置内核：Mihomo v1.19.34</string>
+    <string name="about_arch_info">架构：轻量双进程隔离（:ui + :vpn），未连接时零后台耗电</string>
+    <string name="about_adb_hint">开发者诊断参考：\nadb shell dumpsys activity service io.github.jurybu.catcloud/.vpn.CatCloudVpnService\nadb pull /sdcard/Android/data/io.github.jurybu.catcloud/files/diag/</string>
+    <string name="qr_open_app_settings">前往系统设置开启相机权限</string>
+    <string name="pin_port_placeholder">电脑端显示的端口</string>
+    <string name="per_app_allow_empty_error">仅代理模式至少勾选 1 个应用</string>
 </resources>

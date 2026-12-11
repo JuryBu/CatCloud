@@ -190,10 +190,20 @@ class SyncCryptoTest {
             }
         }
 
-        // Public cleartext endpoint must be rejected, while RFC1918 LAN HTTP is allowed
+        // Public cleartext endpoint must be rejected, while RFC1918 / link-local / mapped-v6 / *.localhost LAN HTTP is allowed
         assertThrowsAny { SyncCrypto.validateLanOrHttpsEndpoint("http://sync.example.org:8080") }
         SyncCrypto.validateLanOrHttpsEndpoint("http://192.168.1.25:43210")
+        SyncCrypto.validateLanOrHttpsEndpoint("http://169.254.12.34:43210")
+        SyncCrypto.validateLanOrHttpsEndpoint("http://[::ffff:192.168.1.25]:43210")
+        SyncCrypto.validateLanOrHttpsEndpoint("http://demo.localhost:43210")
         SyncCrypto.validateLanOrHttpsEndpoint("https://sync.example.org:8443")
+
+        assertTrue(SyncCrypto.isPrivateLanOrLoopbackHost("169.254.10.20"))
+        assertTrue(SyncCrypto.isPrivateLanOrLoopbackHost("::ffff:192.168.1.20"))
+        assertTrue(SyncCrypto.isPrivateLanOrLoopbackHost("demo.localhost"))
+        assertTrue(SyncCrypto.isPrivateLanOrLoopbackHost("sub.demo.localhost."))
+        assertFalse(SyncCrypto.isPrivateLanOrLoopbackHost("203.0.113.50"))
+        assertFalse(SyncCrypto.isPrivateLanOrLoopbackHost("::ffff:1.1.1.1"))
     }
 
     @Test

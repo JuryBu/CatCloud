@@ -157,6 +157,8 @@ class ConfigCompilerTest {
         val proxies = doc["proxies"] as List<Map<String, Any?>>
         val anyTlsProxy = proxies.first { it["name"] == "Relay-AnyTLS" }
         assertEquals(0, anyTlsProxy["min-idle-session"])
+        assertEquals(10, anyTlsProxy["idle-session-check-interval"])
+        assertEquals(15, anyTlsProxy["idle-session-timeout"])
         assertEquals(false, anyTlsProxy["tfo"])
         assertEquals(true, anyTlsProxy["skip-cert-verify"])
         assertFalse(anyTlsProxy.containsKey("sni"))
@@ -167,8 +169,8 @@ class ConfigCompilerTest {
         assertEquals(true, vlessProxy["skip-cert-verify"])
 
         val hy2Proxy = proxies.first { it["name"] == "Relay-HY2" }
-        assertEquals("100 Mbps", hy2Proxy["up"])
-        assertEquals("200 Mbps", hy2Proxy["down"])
+        assertFalse("Hy2 relay must omit hardcoded up cap to enable BBR", hy2Proxy.containsKey("up"))
+        assertFalse("Hy2 relay must omit hardcoded down cap to enable BBR", hy2Proxy.containsKey("down"))
         assertFalse(hy2Proxy.containsKey("sni"))
 
         @Suppress("UNCHECKED_CAST")
@@ -450,8 +452,8 @@ class ConfigCompilerTest {
         val bizAny = proxies.first { it["name"] == "Biz-AnyTLS" }
         assertEquals(false, bizAny["tfo"])
         assertEquals(0, bizAny["min-idle-session"])
-        assertEquals(30, bizAny["idle-session-check-interval"])
-        assertEquals(30, bizAny["idle-session-timeout"])
+        assertEquals(10, bizAny["idle-session-check-interval"])
+        assertEquals(15, bizAny["idle-session-timeout"])
         assertEquals(ConfigCompiler.PREACCEL_SELECT_GROUP, bizAny["dialer-proxy"])
 
         val bizHy2 = proxies.first { it["name"] == "Biz-HY2" }
@@ -580,5 +582,117 @@ class ConfigCompilerTest {
         assertFalse(customRules.contains("DOMAIN-SUFFIX,cn,DIRECT"))
         assertFalse(customRules.contains("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"))
         assertFalse(customRules.contains("DOMAIN-SUFFIX,codeiumdata.com,MainGroup"))
+    }
+
+    @Test
+    fun alignsDesktopV034RelayNameSanitizationHttps204SnifferLogLevelAndHeaderComments() {
+        // 1. Relay proxy name sanitization replaces `/`, `\`, `#` and strips control chars
+        assertEquals(
+            "🚀 DemoRelay（主力·¥68／年）",
+            ConfigCompiler.sanitizeCompiledRelayProxyName("  🚀 DemoRelay（主力·¥68/年） "),
+        )
+        assertEquals(
+            "Relay＼B＃1",
+            ConfigCompiler.sanitizeCompiledRelayProxyName("Relay\\B#1\r\n\t"),
+        )
+
+        // 2. Default domestic 204 URLs are HTTPS and legacy HTTP remains accepted
+        val defaultSettings = AppSettings()
+        assertEquals("https://connectivitycheck.platform.hicloud.com/generate_204", defaultSettings.preaccelProbeUrl)
+        assertEquals("https://connect.rom.miui.com/generate_204", defaultSettings.preaccelFallbackProbeUrl)
+        assertEquals(
+            "http://connectivitycheck.platform.hicloud.com/generate_204",
+            ConfigCompiler.validateDomesticProbeUrl("http://connectivitycheck.platform.hicloud.com/generate_204"),
+        )
+
+        // 3. Compile with slash-containing relay name, custom logLevel, tunStack, protectCatLinkDirect=false
+        val relayWithSlash = sampleRelay("r-slash", "DemoRelay/443#Main", "hysteria2", "198.51.100.15")
+        val anyTlsRelay = sampleRelay("r-any", "DemoRelay\\AnyTLS", "anytls", "198.51.100.16")
+        val node = sampleNode("n1", "DemoNode", port = 8443)
+        val settings = AppSettings(
+            activeSingleNodeId = "n1",
+            preaccelEnabled = true,
+            logLevel = "debug",
+            tunStack = "mixed",
+            protectCatLinkDirect = false,
+        )
+        val compiled = ConfigCompiler.compile(settings, listOf(node), emptyList(), listOf(relayWithSlash, anyTlsRelay))
+
+        // Header comments present at top of YAML and parsed accurately by CatCloudVpnService
+        val firstLines = compiled.yaml.lines().take(2)
+        assertEquals("# catcloud-tun-stack: mixed", firstLines[0])
+        assertEquals("# catcloud-protect-catlink: false", firstLines[1])
+        val meta = CatCloudVpnService.extractYamlHeaderMeta(compiled.yaml)
+        assertEquals("mixed", meta.tunStack)
+        assertFalse(meta.protectCatLink)
+
+        // Default header meta when comments are absent
+        val defaultMeta = CatCloudVpnService.extractYamlHeaderMeta("mode: rule\n")
+        assertEquals("gvisor", defaultMeta.tunStack)
+        assertTrue(defaultMeta.protectCatLink)
+
+        // Private CIDR exclusions never include 172.16.0.0/12 (preserves IPv4 TUN 172.19.0.1/30 & DNS 172.19.0.2)
+        // and never include fc00::/7 (preserves IPv6 TUN fdfe:dcba:9876::1/126 & DNS fdfe:dcba:9876::2).
+        assertTrue(CatCloudVpnService.EXCLUDED_PRIVATE_CIDRS.contains("10.0.0.0/8"))
+        assertTrue(CatCloudVpnService.EXCLUDED_PRIVATE_CIDRS.contains("192.168.0.0/16"))
+        assertTrue(CatCloudVpnService.EXCLUDED_PRIVATE_CIDRS.contains("fe80::/10"))
+        assertFalse(CatCloudVpnService.EXCLUDED_PRIVATE_CIDRS.any { it.startsWith("172.") })
+        assertFalse(CatCloudVpnService.EXCLUDED_PRIVATE_CIDRS.any { it.lowercase().startsWith("fc00:") || it.lowercase().startsWith("fd") })
+        assertEquals("io.github.jurybu.catlink", CatCloudVpnService.CATLINK_PACKAGE_NAME)
+
+        val doc = parseYaml(compiled.yaml)
+        assertEquals("debug", doc["log-level"])
+
+        // Invalid log-level falls back cleanly to "info"
+        val invalidLevelDoc = parseYaml(
+            ConfigCompiler.compile(settings.copy(logLevel = "verbose"), listOf(node), emptyList(), emptyList()).yaml
+        )
+        assertEquals("info", invalidLevelDoc["log-level"])
+
+        // Sniffer HTTP override-destination must be false
+        @Suppress("UNCHECKED_CAST")
+        val sniffer = doc["sniffer"] as Map<String, Any?>
+        @Suppress("UNCHECKED_CAST")
+        val sniffMap = sniffer["sniff"] as Map<String, Any?>
+        @Suppress("UNCHECKED_CAST")
+        val httpSniff = sniffMap["HTTP"] as Map<String, Any?>
+        assertEquals(false, httpSniff["override-destination"])
+
+        // Compiled relay names are sanitized and Hy2 omits up/down while AnyTLS uses 10/15
+        @Suppress("UNCHECKED_CAST")
+        val proxies = doc["proxies"] as List<Map<String, Any?>>
+        val hy2 = proxies.first { it["name"] == "DemoRelay／443＃Main" }
+        assertFalse(hy2.containsKey("up"))
+        assertFalse(hy2.containsKey("down"))
+        val anyTls = proxies.first { it["name"] == "DemoRelay＼AnyTLS" }
+        assertEquals(10, anyTls["idle-session-check-interval"])
+        assertEquals(15, anyTls["idle-session-timeout"])
+
+        // Dump report formatter never leaks secrets or public IPs
+        val dumpText = CatCloudVpnService.formatSanitizedDumpReport(
+            version = "0.2.0",
+            running = true,
+            state = "running",
+            uptimeSec = 120L,
+            tunMtu = 1400,
+            tunStack = "gvisor",
+            perAppMode = "bypass",
+            protectCatLinkDirect = true,
+            activeNodeName = "DemoNode",
+            controllerGroupName = ConfigCompiler.SINGLE_NODE_GROUP,
+            activeNodeCount = 1,
+            watchdogStatus = "healthy_2_of_2 (25s)",
+            lastError = "dial 203.0.113.50 Bearer supersecret123456",
+            heapUsedMiB = 12L,
+            heapMaxMiB = 256L,
+            totalPssKiB = 24576,
+            crashReports = "",
+            recentLogs = listOf("[2026-12-11 21:00:00.000][VPN] password=demo-secret-value"),
+        )
+        assertTrue(dumpText.contains("tunStack=gvisor"))
+        assertTrue(dumpText.contains("protectCatLinkDirect=true"))
+        assertFalse(dumpText.contains("supersecret123456"))
+        assertFalse(dumpText.contains("demo-secret-value"))
+        assertFalse(dumpText.contains("203.0.113.50"))
     }
 }
