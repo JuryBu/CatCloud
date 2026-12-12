@@ -10,9 +10,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -88,6 +91,8 @@ fun NodesTab(
     onOpenImportSheet: () -> Unit,
 ) {
     val palette = LocalCatPalette.current
+    val bottomBarClearance = FloatingNavBarBottomClearance +
+        WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     var subTab by remember { mutableIntStateOf(initialSubTab ?: 0) }
     LaunchedEffect(initialSubTab) {
         if (initialSubTab != null) {
@@ -434,7 +439,7 @@ fun NodesTab(
                 } else {
                     LazyColumn(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(bottom = FloatingNavBarBottomClearance),
+                        contentPadding = PaddingValues(bottom = bottomBarClearance),
                     ) {
                         items(filteredNodes, key = { it.id }) { node ->
                             val isActive = state.settings.routeMode == RouteMode.SINGLE &&
@@ -479,8 +484,9 @@ fun NodesTab(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         Spacer(Modifier.height(3.dp))
+                                        val effRegion = RegionMeta.effectiveCodeOf(node)
                                         val speedTag = buildString {
-                                            append("${RegionMeta.flagOf(node.regionCode)} ${RegionMeta.zhNameOf(node.regionCode)}")
+                                            append("${RegionMeta.flagOf(effRegion)} ${RegionMeta.zhNameOf(effRegion)}")
                                             append(" · ${node.protocol.uppercase()}")
                                             if (node.lastDownMbps != null || node.lastUpMbps != null) {
                                                 append(" · ")
@@ -601,7 +607,7 @@ fun NodesTab(
                 } else {
                     LazyColumn(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(bottom = FloatingNavBarBottomClearance),
+                        contentPadding = PaddingValues(bottom = bottomBarClearance),
                     ) {
                         items(state.relays, key = { it.id }) { relay ->
                             val isPinnedPrimary = !multiCloudLbActive && (
@@ -725,7 +731,7 @@ fun NodesTab(
                 } else {
                     LazyColumn(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(bottom = FloatingNavBarBottomClearance),
+                        contentPadding = PaddingValues(bottom = bottomBarClearance),
                     ) {
                         items(orderedGroups, key = { it.id }) { group ->
                             val isActive = state.settings.routeMode == RouteMode.GROUP &&
@@ -895,8 +901,9 @@ fun NodesTab(
                                                                 maxLines = 2,
                                                                 overflow = TextOverflow.Ellipsis,
                                                             )
+                                                            val memberRegion = RegionMeta.effectiveCodeOf(member)
                                                             Text(
-                                                                text = "${RegionMeta.flagOf(member.regionCode)} ${RegionMeta.zhNameOf(member.regionCode)} · ${member.protocol.uppercase()}",
+                                                                text = "${RegionMeta.flagOf(memberRegion)} ${RegionMeta.zhNameOf(memberRegion)} · ${member.protocol.uppercase()}",
                                                                 color = palette.textSecondary,
                                                                 fontSize = 11.sp,
                                                             )
@@ -1089,6 +1096,7 @@ private fun EmptyPlaceholder(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .navigationBarsPadding()
             .padding(bottom = FloatingNavBarBottomClearance),
         contentAlignment = Alignment.Center,
     ) {

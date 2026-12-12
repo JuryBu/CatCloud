@@ -900,13 +900,16 @@ class AppViewModel(private val appContext: Context) {
                     manifest = manifest,
                     proxyPort = proxyPort,
                     proxySecret = proxySecret,
-                    onProgress = { downloaded, total ->
+                    onProgress = { _, _ -> },
+                    onChannelProgress = { downloaded, total, channelLabel, speedBps ->
                         _state.update { st ->
                             st.copy(
                                 updateState = UpdateUiState.Downloading(
                                     manifest = manifest,
                                     downloadedBytes = downloaded,
                                     totalBytes = total,
+                                    channelLabel = channelLabel,
+                                    speedBytesPerSec = speedBps,
                                 ),
                             )
                         }

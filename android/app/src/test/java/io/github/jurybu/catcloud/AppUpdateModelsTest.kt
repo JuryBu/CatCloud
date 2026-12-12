@@ -234,6 +234,82 @@ class AppUpdateModelsTest {
         assertEquals("23.50 MB", AppUpdateValidator.formatFileSize((23.5 * 1024.0 * 1024.0).toLong()))
     }
 
+    @Test
+    fun multiChannelTransportUrlsAllowTrustedAcceleratorsWhileKeepingManifestUrlGitHubOnly() {
+        val expanded = AppUpdateValidator.buildCandidateTransportUrls(
+            officialUrl = AppUpdateValidator.DEFAULT_MANIFEST_URL,
+            cacheBustToken = "29999999",
+        )
+        // 5 trusted gh-proxy accelerators + 1 official GitHub URL
+        assertEquals(AppUpdateValidator.TRUSTED_ACCELERATOR_PREFIXES.size + 1, expanded.size)
+        assertTrue(expanded.first().startsWith("https://cdn.gh-proxy.org/https://github.com/"))
+        assertTrue(expanded.first().endsWith("?_t=29999999"))
+        assertEquals("${AppUpdateValidator.DEFAULT_MANIFEST_URL}?_t=29999999", expanded.last())
+
+        // Every generated URL passes validateTransportUrl; accelerator URLs MUST STILL be rejected by
+        // validateDownloadUrl so manifests can never point apk_url outside official GitHub hosts.
+        for (url in expanded) {
+            assertTrue("Expected transport URL allowed: $url", AppUpdateValidator.validateTransportUrl(url))
+        }
+        for (accelUrl in expanded.dropLast(1)) {
+            assertFalse(
+                "Manifest validateDownloadUrl must reject mirror host: $accelUrl",
+                AppUpdateValidator.validateDownloadUrl(accelUrl),
+            )
+        }
+
+        // APK URL without cache bust expands cleanly too
+        val apkCandidates = AppUpdateValidator.buildCandidateTransportUrls(validApkUrl)
+        assertEquals(AppUpdateValidator.TRUSTED_ACCELERATOR_PREFIXES.size + 1, apkCandidates.size)
+        assertEquals(validApkUrl, apkCandidates.last())
+
+        // Signed release-assets CDN URL is kept official-only (not double-wrapped by gh-proxy)
+        val signedAssetUrl = "https://release-assets.githubusercontent.com/github-production-release-asset/demo.apk?sig=abc"
+        assertEquals(listOf(signedAssetUrl), AppUpdateValidator.buildCandidateTransportUrls(signedAssetUrl))
+
+        // Untrusted input produces empty candidate list
+        assertTrue(AppUpdateValidator.buildCandidateTransportUrls("https://evil.example.com/a.apk").isEmpty())
+
+        // Hardened transport URL checks reject HTTP / non-443 / userinfo / spoofed accelerator hosts
+        val badTransportUrls = listOf(
+            "http://cdn.gh-proxy.org/$validApkUrl",
+            "https://cdn.gh-proxy.org:8443/$validApkUrl",
+            "https://user:pass@cdn.gh-proxy.org/$validApkUrl",
+            "https://evil.gh-proxy.org/$validApkUrl",
+            "https://cdn.gh-proxy.org.evil.com/$validApkUrl",
+            "https://cdn.gh-proxy.org./$validApkUrl",
+        )
+        for (bad in badTransportUrls) {
+            assertFalse("Expected rejected transport URL: $bad", AppUpdateValidator.validateTransportUrl(bad))
+        }
+
+        // Channel labels & speed formatter
+        assertEquals(
+            "本机代理 · GitHub 官方",
+            AppUpdateValidator.describeChannelLabel(validApkUrl, viaLocalProxy = true),
+        )
+        assertEquals(
+            "优选加速 · CDN",
+            AppUpdateValidator.describeChannelLabel("https://cdn.gh-proxy.org/$validApkUrl"),
+        )
+        assertEquals(
+            "优选加速 · EdgeOne",
+            AppUpdateValidator.describeChannelLabel("https://edgeone.gh-proxy.com/$validApkUrl"),
+        )
+        assertEquals(
+            "优选加速 · 香港",
+            AppUpdateValidator.describeChannelLabel("https://hk.gh-proxy.com/$validApkUrl"),
+        )
+        assertEquals(
+            "GitHub 官方直连",
+            AppUpdateValidator.describeChannelLabel(validApkUrl, viaLocalProxy = false),
+        )
+        assertEquals("", AppUpdateValidator.formatSpeed(0L))
+        assertEquals("512 B/s", AppUpdateValidator.formatSpeed(512L))
+        assertEquals("512.0 KB/s", AppUpdateValidator.formatSpeed(512L * 1024L))
+        assertEquals("3.50 MB/s", AppUpdateValidator.formatSpeed((3.5 * 1024.0 * 1024.0).toLong()))
+    }
+
     private fun assertThrowsIllegalArgument(message: String, block: () -> Unit) {
         try {
             block()

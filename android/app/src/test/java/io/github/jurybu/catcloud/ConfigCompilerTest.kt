@@ -813,7 +813,7 @@ class ConfigCompilerTest {
         )
 
         for (dom in listOf(
-            "ztems.com", "nubia.com", "sogou.com", "getui.com",
+            "ztems.com", "nubia.com", "weatherol.com", "sogou.com", "getui.com",
             "weixin.com", "kuiniuca.com", "onethingpcs.com", "zhuanzfx.com",
             "qzone.qq.com", "weixinbridge.com", "servicewechat.com", "myapp.com",
             "qcloudcdn.com", "smtcdns.com", "bytefcdn.com", "xhscdn.net",
@@ -821,6 +821,18 @@ class ConfigCompilerTest {
         )) {
             assertTrue("Missing domestic direct domain rule for $dom", rules.contains("DOMAIN-SUFFIX,$dom,DIRECT"))
         }
+
+        // Virtual TUN DNS :853 Private-DNS probe fast-reject must precede private LAN DIRECT rules
+        val v4DotReject = "AND,((DST-PORT,853),(IP-CIDR,172.19.0.2/32,no-resolve)),REJECT"
+        val v6DotReject = "AND,((DST-PORT,853),(IP-CIDR6,fdfe:dcba:9876::2/128,no-resolve)),REJECT"
+        val idxV4Reject = rules.indexOf(v4DotReject)
+        val idxV6Reject = rules.indexOf(v6DotReject)
+        val idxLan172 = rules.indexOf("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve")
+        val idxLanFc00 = rules.indexOf("IP-CIDR6,fc00::/7,DIRECT,no-resolve")
+        assertTrue("Missing IPv4 TUN DNS 853 REJECT rule", idxV4Reject >= 0)
+        assertTrue("Missing IPv6 TUN DNS 853 REJECT rule", idxV6Reject >= 0)
+        assertTrue("IPv4 TUN DNS 853 REJECT must precede 172.16.0.0/12 DIRECT", idxV4Reject < idxLan172)
+        assertTrue("IPv6 TUN DNS 853 REJECT must precede fc00::/7 DIRECT", idxV6Reject < idxLanFc00)
         for (quicDom in listOf("qcloudcdn.com", "byteimg.com", "douyinvod.com", "xhscdn.com", "xhscdn.net", "alicdn.com")) {
             assertTrue(
                 "Missing domestic QUIC direct rule for $quicDom",
@@ -828,7 +840,8 @@ class ConfigCompilerTest {
             )
         }
 
-        // Disabling domesticDirectEnabled omits domestic IPv6 CIDRs & domestic domain list
+        // Disabling domesticDirectEnabled omits domestic IPv6 CIDRs & domestic domain list,
+        // while retaining TUN virtual DNS 853 fast-reject safety rules.
         val noDomestic = ConfigCompiler.compile(
             settings = AppSettings(activeSingleNodeId = "n1", domesticDirectEnabled = false),
             nodes = listOf(node),
@@ -839,6 +852,9 @@ class ConfigCompilerTest {
         val noDomRules = parseYaml(noDomestic.yaml)["rules"] as List<String>
         assertFalse(noDomRules.contains("IP-CIDR6,2408:8000::/20,DIRECT,no-resolve"))
         assertFalse(noDomRules.contains("DOMAIN-SUFFIX,ztems.com,DIRECT"))
+        assertFalse(noDomRules.contains("DOMAIN-SUFFIX,weatherol.com,DIRECT"))
+        assertTrue(noDomRules.contains(v4DotReject))
+        assertTrue(noDomRules.contains(v6DotReject))
     }
 
     @Test

@@ -883,8 +883,9 @@ private fun RouteNodeCard(
     onClick: () -> Unit,
 ) {
     val palette = LocalCatPalette.current
-    val flag = RegionMeta.flagOf(node.regionCode)
-    val regionName = RegionMeta.zhNameOf(node.regionCode)
+    val effRegion = RegionMeta.effectiveCodeOf(node)
+    val flag = RegionMeta.flagOf(effRegion)
+    val regionName = RegionMeta.zhNameOf(effRegion)
     Surface(
         modifier = Modifier
             .fillMaxWidth()

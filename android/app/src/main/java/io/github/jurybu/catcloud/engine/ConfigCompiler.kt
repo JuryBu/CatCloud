@@ -182,7 +182,7 @@ object ConfigCompiler {
         "oppo.com", "vivo.com.cn", "heytapimage.com", "redmagic.gg",
         "10086.cn", "189.cn", "10010.com",
         "sf-express.com", "cainiao.com", "edu.cn",
-        "ztems.com", "nubia.com", "sogou.com", "getui.com",
+        "ztems.com", "nubia.com", "weatherol.com", "sogou.com", "getui.com",
         "weixin.com", "kuiniuca.com", "onethingpcs.com", "zhuanzfx.com",
     )
 
@@ -208,6 +208,17 @@ object ConfigCompiler {
 
     private val CAMPUS_INTRANET_DNS_DOMAINS = listOf(
         "+.edu.cn", "+.lan", "+.local", "+.localdomain", "+.internal", "+.home.arpa",
+    )
+
+    /**
+     * Fast-reject Android Private DNS (Automatic) probes sent to Mihomo's TUN virtual DNS
+     * addresses on port 853. Mihomo TUN `dns-hijack` handles port 53 only; without these
+     * rules ahead of `172.16.0.0/12` and `fc00::/7`, probes fall through to `DIRECT` and log
+     * repeated `i/o timeout` warnings.
+     */
+    private val TUN_VIRTUAL_DNS_DOT_REJECT_RULES = listOf(
+        "AND,((DST-PORT,853),(IP-CIDR,172.19.0.2/32,no-resolve)),REJECT",
+        "AND,((DST-PORT,853),(IP-CIDR6,fdfe:dcba:9876::2/128,no-resolve)),REJECT",
     )
 
     private val PRIVATE_LAN_DIRECT_RULES = listOf(
@@ -787,6 +798,7 @@ object ConfigCompiler {
         // Ordered rules chain (strictly stripping all desktop PROCESS-NAME* / PROCESS-PATH* rules)
         val rules = ArrayList<String>()
         antiLoopRules.forEach { pushUnique(rules, it) }
+        TUN_VIRTUAL_DNS_DOT_REJECT_RULES.forEach { pushUnique(rules, it) }
         PRIVATE_LAN_DIRECT_RULES.forEach { pushUnique(rules, it) }
         DOMESTIC_PUBLIC_DNS_DIRECT_RULES.forEach { pushUnique(rules, it) }
 

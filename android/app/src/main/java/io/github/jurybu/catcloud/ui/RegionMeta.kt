@@ -1,5 +1,6 @@
 package io.github.jurybu.catcloud.ui
 
+import io.github.jurybu.catcloud.data.NodeFingerprint
 import io.github.jurybu.catcloud.data.ProxyNodeRecord
 
 /**
@@ -85,6 +86,14 @@ object RegionMeta {
         return if (code == "GB") "UK" else code
     }
 
+    /**
+     * Resolve effective display & filter region code, correcting legacy DB rows whose
+     * `regionCode` was stored as `CN` or `UNK` despite carrying explicit region names
+     * (e.g. `🇨🇳 台湾 06 | 2x` -> `TW`, `🇨🇳 香港 01` -> `HK`).
+     */
+    fun effectiveCodeOf(node: ProxyNodeRecord): String =
+        normalizeCode(NodeFingerprint.effectiveRegionCode(node))
+
     fun flagOf(rawCode: String?): String {
         val norm = normalizeCode(rawCode)
         REGION_TABLE[norm]?.let { return it.flag }
@@ -116,7 +125,7 @@ object RegionMeta {
         val counts = HashMap<String, Int>()
         for (n in nodes) {
             if (enabledOnly && !n.enabled) continue
-            val code = normalizeCode(n.regionCode)
+            val code = effectiveCodeOf(n)
             counts[code] = (counts[code] ?: 0) + 1
         }
         return counts.entries
@@ -138,7 +147,7 @@ object RegionMeta {
 
     fun matchesRegion(node: ProxyNodeRecord, selectedRegion: String): Boolean {
         if (selectedRegion == ALL_CODE) return true
-        return normalizeCode(node.regionCode) == normalizeCode(selectedRegion)
+        return effectiveCodeOf(node) == normalizeCode(selectedRegion)
     }
 
     fun matchesSearch(node: ProxyNodeRecord, rawQuery: String): Boolean {
@@ -146,7 +155,7 @@ object RegionMeta {
         if (q.isEmpty()) return true
         if (node.name.lowercase().contains(q)) return true
         if (node.protocol.lowercase().contains(q)) return true
-        val norm = normalizeCode(node.regionCode)
+        val norm = effectiveCodeOf(node)
         if (norm.lowercase().contains(q)) return true
         val info = REGION_TABLE[norm]
         if (info != null) {

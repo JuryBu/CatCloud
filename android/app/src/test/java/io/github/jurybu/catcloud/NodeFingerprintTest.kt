@@ -131,6 +131,10 @@ class NodeFingerprintTest {
 
         assertEquals("JP", NodeFingerprint.detectRegionCode("🇯🇵 东京 0.5x"))
         assertEquals("SG", NodeFingerprint.detectRegionCode("新加坡狮城 2x"))
+        assertEquals("TW", NodeFingerprint.detectRegionCode("🇨🇳 台湾 06 | 2x"))
+        assertEquals("HK", NodeFingerprint.detectRegionCode("🇨🇳 香港 02"))
+        assertEquals("MO", NodeFingerprint.detectRegionCode("🇨🇳 澳门 01"))
+        assertEquals("CN", NodeFingerprint.detectRegionCode("🇨🇳 上海直连"))
         assertEquals(0.5, NodeFingerprint.extractMultiplier("🇯🇵 东京 0.5x"), 1e-6)
         assertEquals(2.0, NodeFingerprint.extractMultiplier("HK 2倍"), 1e-6)
     }

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -107,8 +108,10 @@ fun HomeTab(
     val routeSubLine = when {
         !hasAnyNode -> null
         isGroupMode && activeSingleNode != null -> "当前成员：${activeSingleNode.name}"
-        !isGroupMode && activeSingleNode != null ->
-            "${RegionMeta.flagOf(activeSingleNode.regionCode)} ${RegionMeta.zhNameOf(activeSingleNode.regionCode)} · ${activeSingleNode.protocol.uppercase()}"
+        !isGroupMode && activeSingleNode != null -> {
+            val effRegion = RegionMeta.effectiveCodeOf(activeSingleNode)
+            "${RegionMeta.flagOf(effRegion)} ${RegionMeta.zhNameOf(effRegion)} · ${activeSingleNode.protocol.uppercase()}"
+        }
         else -> null
     }
     val routeAccent = if (isGroupMode && hasAnyNode) palette.warmGoldGroup else palette.mintSingle
@@ -157,6 +160,7 @@ fun HomeTab(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = minBodyHeight)
+                    .navigationBarsPadding()
                     .padding(bottom = FloatingNavBarBottomClearance),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween,

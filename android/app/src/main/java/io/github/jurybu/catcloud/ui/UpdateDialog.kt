@@ -506,6 +506,34 @@ private fun DownloadingContent(
                 )
             }
 
+            if (state.channelLabel.isNotBlank() || state.speedBytesPerSec > 0L) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = state.channelLabel.ifBlank { "优选加速通道" },
+                        color = palette.textSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    val speedText = AppUpdateValidator.formatSpeed(state.speedBytesPerSec)
+                    if (speedText.isNotEmpty()) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = speedText,
+                            color = palette.mintSingle,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+
             if (hasDeterminate) {
                 LinearProgressIndicator(
                     progress = { fraction },

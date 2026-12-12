@@ -17,9 +17,15 @@ import io.github.jurybu.catcloud.sync.PublicOnlyDns
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Credentials
 import okhttp3.OkHttpClient
@@ -55,9 +61,31 @@ class AppUpdateManager(
 ) {
 
     private val directClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(10_000, TimeUnit.MILLISECONDS)
-        .readTimeout(30_000, TimeUnit.MILLISECONDS)
+        .connectTimeout(8_000, TimeUnit.MILLISECONDS)
+        .readTimeout(25_000, TimeUnit.MILLISECONDS)
         .writeTimeout(15_000, TimeUnit.MILLISECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .proxy(Proxy.NO_PROXY)
+        .dns(PublicOnlyDns())
+        .build()
+
+    private val fastDirectClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(4_500, TimeUnit.MILLISECONDS)
+        .readTimeout(7_500, TimeUnit.MILLISECONDS)
+        .writeTimeout(6_000, TimeUnit.MILLISECONDS)
+        .callTimeout(10_000, TimeUnit.MILLISECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .proxy(Proxy.NO_PROXY)
+        .dns(PublicOnlyDns())
+        .build()
+
+    private val probeDirectClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(2_500, TimeUnit.MILLISECONDS)
+        .readTimeout(2_500, TimeUnit.MILLISECONDS)
+        .writeTimeout(2_500, TimeUnit.MILLISECONDS)
+        .callTimeout(3_500, TimeUnit.MILLISECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
         .proxy(Proxy.NO_PROXY)
@@ -117,8 +145,13 @@ class AppUpdateManager(
             if (!AppUpdateValidator.validateDownloadUrl(manifestUrl)) {
                 throw SecurityException("更新清单地址不在允许的 HTTPS 白名单内")
             }
-            val rawJson = fetchManifestWithFallback(manifestUrl, proxyPort, proxySecret)
-            val manifest = AppUpdateValidator.parseManifestJson(rawJson)
+            val manifest = fetchManifestMultiChannelRace(
+                manifestUrl = manifestUrl,
+                currentVersion = currentVersion,
+                currentVersionCode = currentVersionCode,
+                proxyPort = proxyPort,
+                proxySecret = proxySecret,
+            )
             val result = if (AppUpdateValidator.isNewerUpdate(manifest, currentVersion, currentVersionCode)) {
                 manifest
             } else {
@@ -148,6 +181,7 @@ class AppUpdateManager(
         proxyPort: Int = 0,
         proxySecret: String = "",
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+        onChannelProgress: ((downloadedBytes: Long, totalBytes: Long, channelLabel: String, speedBytesPerSec: Long) -> Unit)? = null,
     ): Result<File> = withContext(Dispatchers.IO) {
         downloadCancelled.set(false)
         var partFile: File? = null
@@ -179,6 +213,7 @@ class AppUpdateManager(
                 if (verifyExistingApk(targetApk, manifest)) {
                     val total = targetApk.length()
                     onProgress(total, total)
+                    onChannelProgress?.invoke(total, total, "已验证本地缓存", 0L)
                     succeeded = true
                     return@withContext Result.success(targetApk)
                 } else {
@@ -198,41 +233,67 @@ class AppUpdateManager(
             runCatching { if (tmpPart.exists()) tmpPart.delete() }
             runCatching { if (tmpStaging.exists()) tmpStaging.delete() }
 
-            val directAttempt = try {
-                downloadAndVerifyPart(directClient, manifest, tmpPart, onProgress)
-                null
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (se: SecurityException) {
-                throw se
-            } catch (err: Throwable) {
-                runCatching { tmpPart.delete() }
-                err
+            val hasProxy = proxyPort in 1..65535
+            val proxyDownloadClient = if (hasProxy) buildProxyClient(proxyPort, proxySecret) else null
+            val proxyProbeClient = if (hasProxy) buildProbeProxyClient(proxyPort, proxySecret) else null
+
+            val transportUrls = AppUpdateValidator.buildCandidateTransportUrls(manifest.apkUrl)
+            val rawChannels = buildList {
+                if (hasProxy) {
+                    add(
+                        TransportChannel(
+                            url = manifest.apkUrl,
+                            viaProxy = true,
+                            isOfficial = true,
+                            label = AppUpdateValidator.describeChannelLabel(manifest.apkUrl, viaLocalProxy = true),
+                        ),
+                    )
+                }
+                for (u in transportUrls) {
+                    val isOfficial = AppUpdateValidator.validateDownloadUrl(u)
+                    add(
+                        TransportChannel(
+                            url = u,
+                            viaProxy = false,
+                            isOfficial = isOfficial,
+                            label = AppUpdateValidator.describeChannelLabel(u, viaLocalProxy = false),
+                        ),
+                    )
+                }
             }
 
-            if (directAttempt != null) {
+            onChannelProgress?.invoke(0L, manifest.sizeBytes, "正在多通道测速择优…", 0L)
+            val rankedChannels = probeFastestApkChannels(rawChannels, proxyProbeClient)
+
+            var lastError: Throwable? = null
+            var downloadedOk = false
+            for (channel in rankedChannels) {
                 if (downloadCancelled.get()) {
                     throw CancellationException("已取消下载")
                 }
-                if (proxyPort in 1..65535) {
-                    val proxyClient = buildProxyClient(proxyPort, proxySecret)
-                    try {
-                        downloadAndVerifyPart(proxyClient, manifest, tmpPart, onProgress)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (se: SecurityException) {
-                        runCatching { tmpPart.delete() }
-                        throw se
-                    } catch (proxyErr: Throwable) {
-                        runCatching { tmpPart.delete() }
-                        throw IOException(
-                            "直连下载失败（${directAttempt.message}），通过本地代理回退也失败（${proxyErr.message}）",
-                            proxyErr,
-                        )
-                    }
-                } else {
-                    throw directAttempt
+                runCatching { if (tmpPart.exists()) tmpPart.delete() }
+                val client = if (channel.viaProxy) proxyDownloadClient!! else directClient
+                try {
+                    downloadAndVerifyPart(
+                        client = client,
+                        downloadUrl = channel.url,
+                        channelLabel = channel.label,
+                        manifest = manifest,
+                        partFile = tmpPart,
+                        onProgress = onProgress,
+                        onChannelProgress = onChannelProgress,
+                    )
+                    downloadedOk = true
+                    break
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    runCatching { if (tmpPart.exists()) tmpPart.delete() }
+                    lastError = err
                 }
+            }
+            if (!downloadedOk) {
+                throw lastError ?: IOException("所有下载通道均不可用，请稍后重试")
             }
 
             // PackageManager.getPackageArchiveInfo requires a `.apk` filename suffix on Android
@@ -290,64 +351,275 @@ class AppUpdateManager(
         }
     }
 
-    private suspend fun fetchManifestWithFallback(
+    private data class TransportChannel(
+        val url: String,
+        val viaProxy: Boolean,
+        val isOfficial: Boolean,
+        val label: String,
+    )
+
+    private data class ManifestRaceOutcome(
+        val channel: TransportChannel,
+        val manifest: AndroidUpdateManifest?,
+        val error: Throwable?,
+    )
+
+    private data class ApkProbeSample(
+        val channel: TransportChannel,
+        val originalIndex: Int,
+        val reachable: Boolean,
+        val throughputBps: Long,
+        val ttfbMs: Long,
+    )
+
+    private suspend fun fetchManifestMultiChannelRace(
         manifestUrl: String,
+        currentVersion: String,
+        currentVersionCode: Int,
         proxyPort: Int,
         proxySecret: String,
-    ): String {
-        val directError = try {
-            return executeWithManualRedirects(
-                client = directClient,
-                initialUrl = manifestUrl,
-                acceptHeader = "application/json",
-                trackAsActiveDownload = false,
-            ) { resp ->
-                readBoundedUtf8(resp, AppUpdateValidator.MAX_MANIFEST_BYTES)
+    ): AndroidUpdateManifest {
+        val cacheBust = (System.currentTimeMillis() / 60_000L).toString()
+        val hasProxy = proxyPort in 1..65535
+        val proxyClient = if (hasProxy) buildFastProxyClient(proxyPort, proxySecret) else null
+
+        val expandedUrls = AppUpdateValidator.buildCandidateTransportUrls(manifestUrl, cacheBustToken = cacheBust)
+        val channels = buildList {
+            if (hasProxy) {
+                add(
+                    TransportChannel(
+                        url = manifestUrl,
+                        viaProxy = true,
+                        isOfficial = true,
+                        label = AppUpdateValidator.describeChannelLabel(manifestUrl, viaLocalProxy = true),
+                    ),
+                )
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (se: SecurityException) {
-            throw se
-        } catch (err: Throwable) {
-            err
+            for (u in expandedUrls) {
+                val isOfficial = AppUpdateValidator.validateDownloadUrl(u)
+                add(
+                    TransportChannel(
+                        url = u,
+                        viaProxy = false,
+                        isOfficial = isOfficial,
+                        label = AppUpdateValidator.describeChannelLabel(u, viaLocalProxy = false),
+                    ),
+                )
+            }
+        }
+        if (channels.isEmpty()) {
+            throw SecurityException("没有可用的受信任更新通道")
         }
 
-        if (proxyPort !in 1..65535) {
-            throw directError
-        }
-
-        val proxyClient = buildProxyClient(proxyPort, proxySecret)
-        return try {
-            executeWithManualRedirects(
-                client = proxyClient,
-                initialUrl = manifestUrl,
-                acceptHeader = "application/json",
-                trackAsActiveDownload = false,
-            ) { resp ->
-                readBoundedUtf8(resp, AppUpdateValidator.MAX_MANIFEST_BYTES)
+        return coroutineScope {
+            val raceJob = SupervisorJob(coroutineContext[Job])
+            val outcomeCh = Channel<ManifestRaceOutcome>(capacity = channels.size)
+            for (ch in channels) {
+                launch(Dispatchers.IO + raceJob) {
+                    val outcome = try {
+                        val client = if (ch.viaProxy) proxyClient!! else fastDirectClient
+                        val rawJson = executeWithManualRedirects(
+                            client = client,
+                            initialUrl = ch.url,
+                            acceptHeader = "application/json",
+                            trackAsActiveDownload = false,
+                        ) { resp ->
+                            readBoundedUtf8(resp, AppUpdateValidator.MAX_MANIFEST_BYTES)
+                        }
+                        val parsed = AppUpdateValidator.parseManifestJson(rawJson)
+                        ManifestRaceOutcome(ch, parsed, null)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        ManifestRaceOutcome(ch, null, t)
+                    }
+                    outcomeCh.trySend(outcome)
+                }
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (se: SecurityException) {
-            throw se
-        } catch (proxyErr: Throwable) {
-            throw IOException(
-                "检查更新直连失败（${directError.message}），代理回退也失败（${proxyErr.message}）",
-                proxyErr,
+
+            var bestManifest: AndroidUpdateManifest? = null
+            var lastError: Throwable? = null
+            var remaining = channels.size
+
+            try {
+                while (remaining > 0) {
+                    val outcome = if (bestManifest != null) {
+                        // Already have a valid up-to-date manifest from a mirror; allow a short
+                        // 1.5s grace window for official/proxy channels to overtake stale mirrors.
+                        withTimeoutOrNull(MANIFEST_STALE_GRACE_MS) { outcomeCh.receive() } ?: break
+                    } else {
+                        outcomeCh.receive()
+                    }
+                    remaining--
+                    val m = outcome.manifest
+                    if (m != null) {
+                        val isBetter = bestManifest == null ||
+                            AppUpdateValidator.isNewerUpdate(m, bestManifest.version, bestManifest.versionCode)
+                        if (isBetter) {
+                            bestManifest = m
+                        }
+                        if (outcome.channel.isOfficial ||
+                            AppUpdateValidator.isNewerUpdate(m, currentVersion, currentVersionCode)
+                        ) {
+                            break
+                        }
+                    } else if (outcome.error != null) {
+                        lastError = outcome.error
+                    }
+                }
+            } finally {
+                raceJob.cancelChildren()
+                raceJob.cancel()
+                outcomeCh.close()
+            }
+
+            bestManifest ?: throw IOException(
+                "已并行尝试 ${channels.size} 条更新通道均未成功（${lastError?.message ?: "网络超时"}）",
+                lastError,
             )
         }
     }
 
+    private suspend fun probeFastestApkChannels(
+        channels: List<TransportChannel>,
+        proxyProbeClient: OkHttpClient?,
+    ): List<TransportChannel> {
+        if (channels.size <= 1) return channels
+        return coroutineScope {
+            val probeJob = SupervisorJob(coroutineContext[Job])
+            val ch = Channel<ApkProbeSample>(capacity = channels.size)
+            channels.forEachIndexed { idx, channel ->
+                launch(Dispatchers.IO + probeJob) {
+                    val sample = probeSingleApkChannel(
+                        channel = channel,
+                        originalIndex = idx,
+                        client = if (channel.viaProxy) proxyProbeClient!! else probeDirectClient,
+                    )
+                    ch.trySend(sample)
+                }
+            }
+
+            val samplesByIndex = HashMap<Int, ApkProbeSample>(channels.size)
+            try {
+                withTimeoutOrNull(APK_PROBE_BUDGET_MS) {
+                    repeat(channels.size) {
+                        val s = ch.receive()
+                        samplesByIndex[s.originalIndex] = s
+                    }
+                }
+            } finally {
+                probeJob.cancelChildren()
+                probeJob.cancel()
+                ch.close()
+            }
+
+            val allSamples = channels.mapIndexed { idx, channel ->
+                samplesByIndex[idx] ?: ApkProbeSample(
+                    channel = channel,
+                    originalIndex = idx,
+                    reachable = false,
+                    throughputBps = 0L,
+                    ttfbMs = Long.MAX_VALUE,
+                )
+            }
+            allSamples.sortedWith(
+                compareByDescending<ApkProbeSample> { it.reachable }
+                    .thenByDescending { it.throughputBps }
+                    .thenBy { it.ttfbMs }
+                    .thenBy { it.originalIndex },
+            ).map { it.channel }
+        }
+    }
+
+    private suspend fun probeSingleApkChannel(
+        channel: TransportChannel,
+        originalIndex: Int,
+        client: OkHttpClient,
+    ): ApkProbeSample {
+        val startedMs = SystemClock.elapsedRealtime()
+        return try {
+            executeWithManualRedirects(
+                client = client,
+                initialUrl = channel.url,
+                acceptHeader = "application/octet-stream",
+                trackAsActiveDownload = false,
+                extraHeaders = mapOf(
+                    "Range" to "bytes=0-${APK_PROBE_BYTES - 1}",
+                    "Accept-Encoding" to "identity",
+                ),
+            ) { resp ->
+                val body = resp.body ?: throw IOException("empty probe body")
+                val buf = ByteArray(8 * 1024)
+                val magic = ByteArray(4)
+                var magicFilled = 0
+                var readTotal = 0L
+                var ttfbMs = -1L
+                body.byteStream().use { input ->
+                    while (readTotal < APK_PROBE_BYTES.toLong()) {
+                        val want = minOf(buf.size, (APK_PROBE_BYTES.toLong() - readTotal).toInt())
+                        val n = input.read(buf, 0, want)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        if (ttfbMs < 0L) {
+                            ttfbMs = (SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(1L)
+                        }
+                        if (magicFilled < 4) {
+                            val take = minOf(4 - magicFilled, n)
+                            System.arraycopy(buf, 0, magic, magicFilled, take)
+                            magicFilled += take
+                            if (magicFilled == 4 && !isZipMagic(magic)) {
+                                throw IOException("non-APK probe header")
+                            }
+                        }
+                        readTotal += n.toLong()
+                    }
+                }
+                if (magicFilled < 4 || !isZipMagic(magic) || readTotal <= 0L) {
+                    throw IOException("incomplete APK probe")
+                }
+                val elapsedMs = (SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(1L)
+                val bps = (readTotal * 1000L) / elapsedMs
+                ApkProbeSample(
+                    channel = channel,
+                    originalIndex = originalIndex,
+                    reachable = true,
+                    throughputBps = bps,
+                    ttfbMs = if (ttfbMs > 0L) ttfbMs else elapsedMs,
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            ApkProbeSample(
+                channel = channel,
+                originalIndex = originalIndex,
+                reachable = false,
+                throughputBps = 0L,
+                ttfbMs = Long.MAX_VALUE,
+            )
+        }
+    }
+
+    private fun isZipMagic(header: ByteArray): Boolean =
+        header.size >= 4 &&
+            header[0] == 0x50.toByte() &&
+            header[1] == 0x4B.toByte() &&
+            header[2] == 0x03.toByte() &&
+            header[3] == 0x04.toByte()
+
     private suspend fun downloadAndVerifyPart(
         client: OkHttpClient,
+        downloadUrl: String,
+        channelLabel: String,
         manifest: AndroidUpdateManifest,
         partFile: File,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+        onChannelProgress: ((downloadedBytes: Long, totalBytes: Long, channelLabel: String, speedBytesPerSec: Long) -> Unit)? = null,
     ) {
         val ctx = currentCoroutineContext()
         executeWithManualRedirects(
             client = client,
-            initialUrl = manifest.apkUrl,
+            initialUrl = downloadUrl,
             acceptHeader = "application/octet-stream",
             trackAsActiveDownload = true,
         ) { resp ->
@@ -367,8 +639,10 @@ class AppUpdateManager(
             var downloaded = 0L
             var lastNotifyBytes = 0L
             var lastNotifyMs = 0L
+            val startedMs = SystemClock.elapsedRealtime()
 
             onProgress(0L, totalForUi)
+            onChannelProgress?.invoke(0L, totalForUi, channelLabel, 0L)
 
             body.byteStream().use { input ->
                 FileOutputStream(partFile).use { fos ->
@@ -392,9 +666,12 @@ class AppUpdateManager(
                         if (downloaded - lastNotifyBytes >= PROGRESS_NOTIFY_STEP_BYTES ||
                             nowMs - lastNotifyMs >= PROGRESS_NOTIFY_INTERVAL_MS
                         ) {
+                            val elapsedMs = (nowMs - startedMs).coerceAtLeast(1L)
+                            val speedBps = (downloaded * 1000L) / elapsedMs
                             lastNotifyBytes = downloaded
                             lastNotifyMs = nowMs
                             onProgress(downloaded, totalForUi)
+                            onChannelProgress?.invoke(downloaded, totalForUi, channelLabel, speedBps)
                         }
                     }
                     fos.flush()
@@ -402,7 +679,11 @@ class AppUpdateManager(
                 }
             }
 
-            onProgress(downloaded, if (totalForUi > 0L) totalForUi else downloaded)
+            val finalElapsedMs = (SystemClock.elapsedRealtime() - startedMs).coerceAtLeast(1L)
+            val finalSpeed = (downloaded * 1000L) / finalElapsedMs
+            val uiTotal = if (totalForUi > 0L) totalForUi else downloaded
+            onProgress(downloaded, uiTotal)
+            onChannelProgress?.invoke(downloaded, uiTotal, channelLabel, finalSpeed)
 
             if (downloaded <= 0L) {
                 throw IOException("下载的安装包为空")
@@ -425,6 +706,7 @@ class AppUpdateManager(
         initialUrl: String,
         acceptHeader: String,
         trackAsActiveDownload: Boolean,
+        extraHeaders: Map<String, String> = emptyMap(),
         handler: (Response) -> T,
     ): T {
         val ctx = currentCoroutineContext()
@@ -437,16 +719,19 @@ class AppUpdateManager(
             }
             ctx.ensureActive()
 
-            if (!AppUpdateValidator.validateDownloadUrl(currentUrl)) {
+            if (!AppUpdateValidator.validateTransportUrl(currentUrl)) {
                 throw SecurityException("更新请求地址不在受信任的 HTTPS 白名单内")
             }
 
-            val request = Request.Builder()
+            val reqBuilder = Request.Builder()
                 .url(currentUrl)
                 .header("User-Agent", "CatCloud-Android/${BuildConfig.VERSION_NAME}")
                 .header("Accept", acceptHeader)
                 .get()
-                .build()
+            for ((k, v) in extraHeaders) {
+                reqBuilder.header(k, v)
+            }
+            val request = reqBuilder.build()
 
             val call = client.newCall(request)
             if (trackAsActiveDownload) {
@@ -476,7 +761,7 @@ class AppUpdateManager(
                         val resolved = runCatching { URI(currentUrl).resolve(location).toString() }.getOrElse {
                             throw SecurityException("无效的重定向目标地址")
                         }
-                        if (!AppUpdateValidator.validateDownloadUrl(resolved)) {
+                        if (!AppUpdateValidator.validateTransportUrl(resolved)) {
                             throw SecurityException("重定向目标不在允许的 HTTPS 更新白名单内")
                         }
                         currentUrl = resolved
@@ -503,15 +788,32 @@ class AppUpdateManager(
         }
     }
 
-    private fun buildProxyClient(proxyPort: Int, proxySecret: String): OkHttpClient {
+    private fun buildProxyClient(proxyPort: Int, proxySecret: String): OkHttpClient =
+        buildConfiguredProxyClient(proxyPort, proxySecret, connectMs = 10_000, readMs = 35_000, callMs = 0)
+
+    private fun buildFastProxyClient(proxyPort: Int, proxySecret: String): OkHttpClient =
+        buildConfiguredProxyClient(proxyPort, proxySecret, connectMs = 4_500, readMs = 7_500, callMs = 10_000)
+
+    private fun buildProbeProxyClient(proxyPort: Int, proxySecret: String): OkHttpClient =
+        buildConfiguredProxyClient(proxyPort, proxySecret, connectMs = 2_500, readMs = 2_500, callMs = 3_500)
+
+    private fun buildConfiguredProxyClient(
+        proxyPort: Int,
+        proxySecret: String,
+        connectMs: Long,
+        readMs: Long,
+        callMs: Long,
+    ): OkHttpClient {
         val builder = OkHttpClient.Builder()
-            .connectTimeout(12_000, TimeUnit.MILLISECONDS)
-            .readTimeout(45_000, TimeUnit.MILLISECONDS)
+            .connectTimeout(connectMs, TimeUnit.MILLISECONDS)
+            .readTimeout(readMs, TimeUnit.MILLISECONDS)
             .writeTimeout(15_000, TimeUnit.MILLISECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
-
+        if (callMs > 0L) {
+            builder.callTimeout(callMs, TimeUnit.MILLISECONDS)
+        }
         if (proxySecret.isNotBlank()) {
             val basicCred = Credentials.basic("catcloud", proxySecret)
             builder.proxyAuthenticator { _, response ->
@@ -665,6 +967,9 @@ class AppUpdateManager(
         private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
         private const val PROGRESS_NOTIFY_STEP_BYTES = 64L * 1024L
         private const val PROGRESS_NOTIFY_INTERVAL_MS = 80L
+        private const val MANIFEST_STALE_GRACE_MS = 1_500L
+        private const val APK_PROBE_BUDGET_MS = 3_500L
+        private const val APK_PROBE_BYTES = 64 * 1024
         private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
     }
 }

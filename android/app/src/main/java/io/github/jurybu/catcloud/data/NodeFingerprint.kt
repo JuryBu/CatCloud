@@ -319,7 +319,7 @@ object NodeFingerprint {
 
         val cmp = compareBy<ProxyNodeRecord>(
             { n ->
-                val code = n.regionCode.trim().uppercase()
+                val code = effectiveRegionCode(n)
                 when {
                     code in PREFERRED_REGION_RANK -> 0
                     code in SECONDARY_MAINSTREAM_REGIONS -> 1
@@ -336,7 +336,7 @@ object NodeFingerprint {
                 }
             },
             { n -> if (n.lastLatencyMs != null && n.lastLatencyMs > 0) 0 else 1 },
-            { n -> PREFERRED_REGION_RANK[n.regionCode.trim().uppercase()] ?: Int.MAX_VALUE },
+            { n -> PREFERRED_REGION_RANK[effectiveRegionCode(n)] ?: Int.MAX_VALUE },
             { n -> n.lastLatencyMs?.takeIf { it > 0 } ?: Int.MAX_VALUE },
             { n ->
                 if (n.multiplier.isFinite() && n.multiplier >= 0.0) {
@@ -520,11 +520,33 @@ object NodeFingerprint {
         return 1.0
     }
 
+    /**
+     * Resolve effective region code for both newly parsed nodes and legacy DB rows where
+     * `🇨🇳 台湾 06` / `🇨🇳 香港 01` were previously stored as `CN` or `UNK`.
+     */
+    fun effectiveRegionCode(node: ProxyNodeRecord): String {
+        val stored = node.regionCode.trim().uppercase().let { if (it == "GB") "UK" else it }
+        if (stored.isNotEmpty() && stored != "UNK" && stored != "CN") {
+            return stored
+        }
+        val inferred = detectRegionCode(node.name)
+        return when {
+            inferred != "UNK" -> inferred
+            stored.isNotEmpty() -> stored
+            else -> "UNK"
+        }
+    }
+
     fun detectRegionCode(name: String): String {
-        extractFlagRegionCode(name)?.let { return it }
+        val flagCode = extractFlagRegionCode(name)
+        // Subscription providers frequently prefix TW/HK/MO nodes with 🇨🇳 (e.g., "🇨🇳 台湾 06 | 2x");
+        // check explicit region phrases/tokens before falling back to CN.
+        if (flagCode != null && flagCode != "CN") {
+            return flagCode
+        }
         val upper = name.uppercase()
         val phraseRules: List<Pair<List<String>, String>> = listOf(
-            listOf("台湾", "台灣", "台北", "臺北", "新北", "高雄", "TAIWAN", "TAIPEI") to "TW",
+            listOf("台湾", "台灣", "台北", "臺北", "新北", "高雄", "彰化", "HINET", "中华电信", "中華電信", "TAIWAN", "TAIPEI") to "TW",
             listOf("香港", "HONG KONG", "HONGKONG") to "HK",
             listOf("澳门", "澳門", "MACAU", "MACAO") to "MO",
             listOf("日本", "东京", "東京", "大阪", "JAPAN", "TOKYO", "OSAKA") to "JP",
@@ -555,7 +577,7 @@ object NodeFingerprint {
             if (patterns.any { name.contains(it) || upper.contains(it) }) return code
         }
         val tokenRules = listOf(
-            "TW" to "TW", "TWN" to "TW", "HK" to "HK", "HKG" to "HK",
+            "TW" to "TW", "TWN" to "TW", "HK" to "HK", "HKG" to "HK", "MO" to "MO", "MAC" to "MO",
             "JP" to "JP", "JPN" to "JP", "SG" to "SG", "SGP" to "SG",
             "KR" to "KR", "KOR" to "KR", "US" to "US", "USA" to "US",
             "UK" to "UK", "GB" to "UK", "DE" to "DE", "FR" to "FR",
@@ -567,7 +589,7 @@ object NodeFingerprint {
         for ((tok, code) in tokenRules) {
             if (containsAsciiToken(upper, tok)) return code
         }
-        return "UNK"
+        return flagCode ?: "UNK"
     }
 
     private fun extractFlagRegionCode(name: String): String? {

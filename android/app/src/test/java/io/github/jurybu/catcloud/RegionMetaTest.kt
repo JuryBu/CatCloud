@@ -64,4 +64,38 @@ class RegionMetaTest {
         assertTrue(RegionMeta.matchesSearch(nodes[2], "英国"))
         assertFalse(RegionMeta.matchesSearch(nodes[0], "新加坡"))
     }
+
+    @Test
+    fun correctsLegacyCnAndUnkRegionCodesFromNodeNamesForDisplayBucketingAndSearch() {
+        val twWithCnFlag = sampleNode("n-tw-legacy", "🇨🇳 台湾 06 | 2x", "CN")
+        val hkWithCnFlag = sampleNode("n-hk-legacy", "🇨🇳 香港 02", "CN")
+        val moWithCnFlag = sampleNode("n-mo-legacy", "🇨🇳 澳门 01", "CN")
+        val realCn = sampleNode("n-cn-real", "🇨🇳 上海回国直连", "CN")
+        val twUnk = sampleNode("n-tw-unk", "HiNet 家宽 01", "UNK")
+
+        assertEquals("TW", RegionMeta.effectiveCodeOf(twWithCnFlag))
+        assertEquals("🇹🇼", RegionMeta.flagOf(RegionMeta.effectiveCodeOf(twWithCnFlag)))
+        assertEquals("台湾", RegionMeta.zhNameOf(RegionMeta.effectiveCodeOf(twWithCnFlag)))
+        assertEquals("HK", RegionMeta.effectiveCodeOf(hkWithCnFlag))
+        assertEquals("MO", RegionMeta.effectiveCodeOf(moWithCnFlag))
+        assertEquals("CN", RegionMeta.effectiveCodeOf(realCn))
+        assertEquals("TW", RegionMeta.effectiveCodeOf(twUnk))
+
+        val all = listOf(twWithCnFlag, hkWithCnFlag, moWithCnFlag, realCn, twUnk)
+        val buckets = RegionMeta.buildBuckets(all, enabledOnly = true)
+        assertEquals(listOf("TW", "HK", "MO", "CN"), buckets.map { it.code })
+        assertEquals(2, buckets.first { it.code == "TW" }.count)
+        assertEquals(1, buckets.first { it.code == "CN" }.count)
+
+        assertEquals(
+            listOf("n-tw-legacy", "n-tw-unk"),
+            RegionMeta.filterNodes(all, selectedRegion = "TW").map { it.id },
+        )
+        assertEquals(
+            listOf("n-cn-real"),
+            RegionMeta.filterNodes(all, selectedRegion = "CN").map { it.id },
+        )
+        assertTrue(RegionMeta.matchesSearch(twWithCnFlag, "TW"))
+        assertTrue(RegionMeta.matchesSearch(twUnk, "台湾"))
+    }
 }
