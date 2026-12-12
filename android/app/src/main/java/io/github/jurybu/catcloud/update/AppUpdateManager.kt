@@ -46,7 +46,7 @@ import java.util.concurrent.atomic.AtomicReference
  *   and `AppUpdateValidator.ALLOWED_UPDATE_HOSTS`
  * - Direct connections use [PublicOnlyDns]; falls back to loopback HTTP proxy (`127.0.0.1:proxyPort`)
  *   with Basic auth (`catcloud` / `proxySecret`) only when direct transport fails
- * - Streaming APK download into `cacheDir/updates/*.apk.part` capped at 40 MiB with live SHA-256
+ * - Streaming APK download into `cacheDir/updates/<name>.apk.part` capped at 40 MiB with live SHA-256
  *   hashing, size verification, package archive validation (same package + no downgrade), and
  *   atomic rename
  */
