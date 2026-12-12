@@ -1144,7 +1144,7 @@ class ConfigCompilerTest {
 
         // Inside 3500ms startup grace window: NEVER schedule nativeResetNetwork even if handle changes
         assertEquals(
-            CatCloudVpnService.NetworkTransitionAction.IGNORE,
+            CatCloudVpnService.Companion.NetworkTransitionAction.IGNORE,
             CatCloudVpnService.evaluatePrimaryNetworkTransition(
                 previousHandle = 100L,
                 newHandle = 200L,
@@ -1154,7 +1154,7 @@ class ConfigCompilerTest {
             ),
         )
         assertEquals(
-            CatCloudVpnService.NetworkTransitionAction.UPDATE_DNS_ONLY,
+            CatCloudVpnService.Companion.NetworkTransitionAction.UPDATE_DNS_ONLY,
             CatCloudVpnService.evaluatePrimaryNetworkTransition(
                 previousHandle = 100L,
                 newHandle = 200L,
@@ -1166,7 +1166,7 @@ class ConfigCompilerTest {
 
         // After 3500ms grace window: same primary handle + same DNS -> IGNORE
         assertEquals(
-            CatCloudVpnService.NetworkTransitionAction.IGNORE,
+            CatCloudVpnService.Companion.NetworkTransitionAction.IGNORE,
             CatCloudVpnService.evaluatePrimaryNetworkTransition(
                 previousHandle = 100L,
                 newHandle = 100L,
@@ -1178,7 +1178,7 @@ class ConfigCompilerTest {
 
         // After grace window: same primary handle + DNS changed -> UPDATE_DNS_ONLY (never drops sockets!)
         assertEquals(
-            CatCloudVpnService.NetworkTransitionAction.UPDATE_DNS_ONLY,
+            CatCloudVpnService.Companion.NetworkTransitionAction.UPDATE_DNS_ONLY,
             CatCloudVpnService.evaluatePrimaryNetworkTransition(
                 previousHandle = 100L,
                 newHandle = 100L,
@@ -1190,7 +1190,7 @@ class ConfigCompilerTest {
 
         // After grace window: primary handle truly changed -> SCHEDULE_RESET_AND_UPDATE_DNS
         assertEquals(
-            CatCloudVpnService.NetworkTransitionAction.SCHEDULE_RESET_AND_UPDATE_DNS,
+            CatCloudVpnService.Companion.NetworkTransitionAction.SCHEDULE_RESET_AND_UPDATE_DNS,
             CatCloudVpnService.evaluatePrimaryNetworkTransition(
                 previousHandle = 100L,
                 newHandle = 200L,
@@ -1202,7 +1202,7 @@ class ConfigCompilerTest {
 
         // Started offline (OFFLINE_NETWORK_HANDLE = -1L) -> first physical network after grace window triggers reset
         assertEquals(
-            CatCloudVpnService.NetworkTransitionAction.SCHEDULE_RESET_AND_UPDATE_DNS,
+            CatCloudVpnService.Companion.NetworkTransitionAction.SCHEDULE_RESET_AND_UPDATE_DNS,
             CatCloudVpnService.evaluatePrimaryNetworkTransition(
                 previousHandle = CatCloudVpnService.OFFLINE_NETWORK_HANDLE,
                 newHandle = 100L,
@@ -1212,7 +1212,7 @@ class ConfigCompilerTest {
             ),
         )
         assertEquals(
-            CatCloudVpnService.NetworkTransitionAction.UPDATE_DNS_ONLY,
+            CatCloudVpnService.Companion.NetworkTransitionAction.UPDATE_DNS_ONLY,
             CatCloudVpnService.evaluatePrimaryNetworkTransition(
                 previousHandle = CatCloudVpnService.OFFLINE_NETWORK_HANDLE,
                 newHandle = 100L,
