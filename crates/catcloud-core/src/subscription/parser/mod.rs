@@ -417,6 +417,16 @@ pub fn apply_parsed_subscription(
     sub: &SubscriptionRecord,
     parsed: &ParsedSubscription,
 ) -> CatResult<usize> {
+    apply_parsed_subscription_with_report(storage, sub, parsed).map(|r| r.node_count)
+}
+
+/// Apply a freshly parsed subscription into SQLite while preserving broken single-node chain
+/// upstream references (`node:<old_id>`) so landing nodes never silently downgrade to direct.
+pub fn apply_parsed_subscription_with_report(
+    storage: &mut Storage,
+    sub: &SubscriptionRecord,
+    parsed: &ParsedSubscription,
+) -> CatResult<crate::storage::ReplaceSubscriptionNodesReport> {
     if parsed.nodes.is_empty() {
         return Err(CatError::Validation(
             "未解析到有效节点，已取消更新以保留原有节点数据".to_string(),
@@ -427,7 +437,7 @@ pub fn apply_parsed_subscription(
         storage.upsert_subscription(sub)?;
     }
 
-    let count = storage.replace_subscription_nodes(&sub.id, &parsed.nodes)?;
+    let report = storage.replace_subscription_nodes_with_chain_policy(&sub.id, &parsed.nodes, true)?;
     let now = Utc::now().to_rfc3339();
     let has_userinfo = parsed.userinfo.is_some();
     let used = parsed.userinfo.as_ref().map(SubscriptionUserInfo::used_bytes);
@@ -452,5 +462,5 @@ pub fn apply_parsed_subscription(
         has_userinfo,
     )?;
 
-    Ok(count)
+    Ok(report)
 }

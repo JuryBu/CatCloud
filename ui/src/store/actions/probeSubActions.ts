@@ -11,7 +11,7 @@ import {
   formatErrorMessage,
   isTauriEnv,
 } from "../../api/tauri";
-import { normalizeUiLanguage } from "../../i18n";
+import { formatI18nTemplate, getUiDictSync, normalizeUiLanguage } from "../../i18n";
 import {
   classifyProbeFailureReason,
   formatJitterLabel,
@@ -38,6 +38,54 @@ export function createProbeSubActions(core: StoreCore) {
       window.clearTimeout(previewProbeTimer);
       previewProbeTimer = null;
     }
+  }
+
+  function notifyBrokenChainsIfAny(
+    brokenCount?: number,
+    brokenNames?: string[]
+  ): void {
+    const cleanNames = Array.isArray(brokenNames)
+      ? Array.from(
+          new Set(
+            brokenNames
+              .filter((name): name is string => typeof name === "string")
+              .map((name) => name.trim())
+              .filter(Boolean)
+          )
+        )
+      : [];
+    const rawCount = Number(brokenCount ?? 0);
+    const count =
+      Number.isFinite(rawCount) && rawCount > 0
+        ? Math.floor(rawCount)
+        : brokenCount == null
+          ? cleanNames.length
+          : 0;
+    if (count <= 0) return;
+    const lang = normalizeUiLanguage(core.getState().config.personalization.ui_language);
+    const dict = getUiDictSync(lang);
+    if (cleanNames.length > 0) {
+      const sep = lang === "zh-CN" || lang === "ja" ? "、" : ", ";
+      const previewItems = cleanNames
+        .slice(0, 2)
+        .map((name) => (name.length > 28 ? `${name.slice(0, 27)}…` : name));
+      const hasMore = cleanNames.length > 2 || count > cleanNames.length;
+      const preview = hasMore ? `${previewItems.join(sep)}…` : previewItems.join(sep);
+      core.pushToast(
+        formatI18nTemplate(dict.nodes.refreshBrokenChainToastWithNames, {
+          count,
+          names: preview,
+        }),
+        "warn",
+        6800
+      );
+      return;
+    }
+    core.pushToast(
+      formatI18nTemplate(dict.nodes.refreshBrokenChainToast, { count }),
+      "warn",
+      6800
+    );
   }
 
   async function refreshSingleSubscriptionTraffic(
@@ -715,6 +763,7 @@ export function createProbeSubActions(core: StoreCore) {
                   "ok"
                 );
               }
+              notifyBrokenChainsIfAny(res.broken_chain_count, res.broken_chain_node_names);
             } else {
               await new Promise<void>((r) => window.setTimeout(r, 260));
               const res = await catcloudApi.refreshAllSubscriptions();
@@ -725,6 +774,7 @@ export function createProbeSubActions(core: StoreCore) {
                   ? `（${res.traffic_only_locked} 个已锁节点订阅仅同步流量）`
                   : "";
               core.pushToast(`已更新 ${res.refreshed} 个已启用的订阅${lockedNote}`, "ok");
+              notifyBrokenChainsIfAny(res.broken_chain_count, res.broken_chain_node_names);
             }
           } catch (err) {
             core.pushToast(`批量刷新订阅失败：${formatErrorMessage(err)}`, "warn");
@@ -794,6 +844,7 @@ export function createProbeSubActions(core: StoreCore) {
                 `${resolveSubName()} 已刷新，当前 ${res.node_count} 个节点${warnNote}`,
                 res.warnings.length > 0 ? "warn" : "ok"
               );
+              notifyBrokenChainsIfAny(res.broken_chain_count, res.broken_chain_node_names);
               return;
             }
 
@@ -813,6 +864,7 @@ export function createProbeSubActions(core: StoreCore) {
                 "warn"
               );
             } else {
+              const previewRes = await catcloudApi.refreshSubscription(subId);
               core.setState((prev) => ({
                 ...prev,
                 subscriptions: prev.subscriptions.map((item) =>
@@ -820,6 +872,10 @@ export function createProbeSubActions(core: StoreCore) {
                 ),
               }));
               core.pushToast(`${resolveSubName()} 已安全刷新`, "ok");
+              notifyBrokenChainsIfAny(
+                previewRes.broken_chain_count,
+                previewRes.broken_chain_node_names
+              );
             }
           } catch (err) {
             const errMsg = formatErrorMessage(err);

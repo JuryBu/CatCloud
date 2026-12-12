@@ -78,6 +78,11 @@ import { formatGroupDisplayName } from "../utils/releaseUrl";
 import { getNextPreAccelOverrideCycle } from "../utils/preaccelStatus";
 import { hasRealProbeData } from "../utils/probeSnapshotMerge";
 import {
+  buildUnavailableSubMap,
+  isChainDialerBroken,
+  resolveEffectiveNodeSubAvailability,
+} from "../utils/subscriptionAvailability";
+import {
   isBoolPref,
   oneOfPref,
   readUiPref,
@@ -1133,6 +1138,14 @@ export function SpeedTestPage({
     return map;
   }, [nodes]);
 
+  const nodeById = useMemo(() => {
+    const map = new Map<string, ProxyNode>();
+    for (const n of nodes) {
+      map.set(n.id, n);
+    }
+    return map;
+  }, [nodes]);
+
   const groupNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const g of groups) {
@@ -1140,6 +1153,61 @@ export function SpeedTestPage({
     }
     return map;
   }, [groups]);
+
+  const groupById = useMemo(() => {
+    const map = new Map<string, MultiGroup>();
+    for (const g of groups) {
+      map.set(g.id, g);
+    }
+    return map;
+  }, [groups]);
+
+  const hasExpiringSub = useMemo(
+    () =>
+      subscriptions.some(
+        (s) => typeof s.expires_at === "string" && s.expires_at.trim().length > 0
+      ),
+    [subscriptions]
+  );
+
+  const [availabilityNowMs, setAvailabilityNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!hasExpiringSub || typeof window === "undefined") return;
+    setAvailabilityNowMs(Date.now());
+    let timerId: number | null = null;
+    const stop = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
+    const start = () => {
+      if (timerId !== null) return;
+      timerId = window.setInterval(() => setAvailabilityNowMs(Date.now()), 60_000);
+    };
+    if (typeof document === "undefined" || document.visibilityState === "visible") {
+      start();
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        setAvailabilityNowMs(Date.now());
+        start();
+      } else {
+        stop();
+      }
+    };
+    document?.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document?.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [hasExpiringSub]);
+
+  const unavailableSubMap = useMemo(
+    () => buildUnavailableSubMap(subscriptions, availabilityNowMs),
+    [subscriptions, availabilityNowMs]
+  );
 
   const sameServerCountByHost = useMemo(() => {
     const counts = new Map<string, number>();
@@ -3354,6 +3422,14 @@ export function SpeedTestPage({
                       ? (nodeNameById.get(node.chain_dialer.node_id) ?? node.chain_dialer.node_id)
                       : (groupNameById.get(node.chain_dialer.group_id) ?? node.chain_dialer.group_id)
                     : null;
+                  const subAvailability =
+                    resolveEffectiveNodeSubAvailability(
+                      node,
+                      unavailableSubMap,
+                      nodeById,
+                      groupById
+                    ) ?? "healthy";
+                  const chainBroken = isChainDialerBroken(node, nodeById, groupById);
                   return (
                     <SpeedTestRow
                       key={node.id}
@@ -3364,6 +3440,8 @@ export function SpeedTestPage({
                       regionCode={regionCode}
                       regionLabel={regionLabel}
                       chainLabel={chainLabel}
+                      subAvailability={subAvailability}
+                      isChainDialerBroken={chainBroken}
                       sameServerCount={sameServerCount}
                       uiLang={uiLang}
                       isSelected={validSelectedIds.has(node.id)}

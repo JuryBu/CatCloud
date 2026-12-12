@@ -67,6 +67,7 @@ use crate::commands::state::routing::{
     AppliedRouting, RoutingUpdate, apply_routing_disk_reload, runtime_yaml_hash,
 };
 use crate::commands::state::summarize_connections;
+use crate::commands::strategy_rank::effective_nodes_for_group_selection;
 use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime;
 use crate::commands::strategy_rank::sanitize_group_active_node_with_runtime;
 use crate::commands::system_proxy::apply_system_proxy_if_still_enabled;
@@ -400,8 +401,18 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
 
             let health_pool = state.snapshot_node_health_pool();
             let now = Instant::now();
+            let subs = db.list_subscriptions().unwrap_or_default();
+            let all_groups_snap = groups.clone();
+            let now_utc = chrono::Utc::now();
             let mut startup_switches: Vec<(String, String, String, String)> = Vec::new();
             for group in &mut groups {
+                let (effective_nodes, _) = effective_nodes_for_group_selection(
+                    group,
+                    &nodes,
+                    &subs,
+                    &all_groups_snap,
+                    now_utc,
+                );
                 let prev_active = group.active_node_id.clone();
                 let is_target =
                     primary_gid.as_deref() == Some(group.id.as_str()) || group.independent_routing;
@@ -413,7 +424,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                     if is_target {
                         if let Some(decision) = reconcile_group_best_node_in_memory_with_runtime(
                             group,
-                            &nodes,
+                            &effective_nodes,
                             &group_snaps,
                             Some(&health_pool),
                             now,
@@ -423,7 +434,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                     } else {
                         let _ = sanitize_group_active_node_with_runtime(
                             group,
-                            &nodes,
+                            &effective_nodes,
                             &group_snaps,
                             Some(&health_pool),
                             now,
@@ -432,7 +443,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                 } else if is_target {
                     if let Some(decision) = reconcile_group_best_node_in_memory_with_runtime(
                         group,
-                        &nodes,
+                        &effective_nodes,
                         &default_snaps,
                         Some(&health_pool),
                         now,
@@ -442,7 +453,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                 } else {
                     let _ = sanitize_group_active_node_with_runtime(
                         group,
-                        &nodes,
+                        &effective_nodes,
                         &default_snaps,
                         Some(&health_pool),
                         now,

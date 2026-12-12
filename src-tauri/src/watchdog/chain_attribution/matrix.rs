@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology;
-use catcloud_core::models::{PreAccelRelay, ProxyNode, is_ipv6_only_node};
+use catcloud_core::models::{
+    PreAccelRelay, ProxyNode, collect_unavailable_subscription_ids, is_ipv6_only_node,
+};
 use catcloud_core::preaccel::generator::{
     DEFAULT_DOMESTIC_204_FALLBACK, DEFAULT_DOMESTIC_204_PRIMARY,
 };
@@ -26,6 +28,13 @@ const MAX_PATHS: usize = 16;
 
 pub(super) fn filter_candidates(st: &AppState, routes: &mut Routes) {
     let now = Instant::now();
+    let unavailable_subs = st
+        .storage
+        .lock()
+        .ok()
+        .and_then(|db| db.list_subscriptions().ok())
+        .map(|subs| collect_unavailable_subscription_ids(&subs, chrono::Utc::now()))
+        .unwrap_or_default();
     if let Some(current) = &routes.current.front {
         let recent = routes
             .current
@@ -36,7 +45,8 @@ pub(super) fn filter_candidates(st: &AppState, routes: &mut Routes) {
         let mut selected = Vec::new();
         for route in routes.fronts.drain(..) {
             let Some(front) = &route.front else { continue };
-            if !distinct_endpoint(front, current)
+            if unavailable_subs.contains_key(&front.sub_id)
+                || !distinct_endpoint(front, current)
                 || !distinct_endpoint(front, &routes.current.landing)
                 || route
                     .cloud()

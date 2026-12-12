@@ -1,5 +1,5 @@
 use super::helpers::{
-    clear_dangling_chain_dialers_in_tx, delete_ids_not_in_tx, ensure_column_exists,
+    clear_dangling_chain_dialers_with_policy_in_tx, delete_ids_not_in_tx, ensure_column_exists,
     seed_builtin_probes_in_tx, upsert_multi_group_with_conn, upsert_preaccel_relay_with_conn,
     upsert_probe_definition_with_conn,
 };
@@ -359,7 +359,7 @@ impl Storage {
                 }
             }
 
-            clear_dangling_chain_dialers_in_tx(tx)?;
+            clear_dangling_chain_dialers_with_policy_in_tx(tx, true)?;
             Ok(())
         })
     }

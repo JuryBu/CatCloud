@@ -7,6 +7,7 @@ import {
   type SubscriptionRecord,
   type SubscriptionUpdateMode,
 } from "../../api/tauri";
+import { parseRfc3339TimestampMs } from "../../utils/subscriptionAvailability";
 
 /* ============================================================================
  * Domain Types & Constants
@@ -469,23 +470,30 @@ export function formatTimeShort(iso: string | null): string {
   return `${mm}-${dd} ${hh}:${mi}`;
 }
 
-export function formatExpireInfo(expiresAt: string | null): {
+export function formatExpireInfo(
+  expiresAt: string | null,
+  nowMs = Date.now()
+): {
   label: string;
   tone: "normal" | "warn" | "danger";
 } {
   if (!expiresAt) return { label: "不限期", tone: "normal" };
-  const target = new Date(expiresAt);
-  if (Number.isNaN(target.getTime())) {
-    return { label: expiresAt, tone: "normal" };
+  const trimmed = expiresAt.trim();
+  if (!trimmed) return { label: "不限期", tone: "normal" };
+  const targetTs = parseRfc3339TimestampMs(trimmed);
+  if (targetTs === null) {
+    return { label: trimmed, tone: "normal" };
   }
-  const diffDays = Math.ceil((target.getTime() - Date.now()) / 86_400_000);
-  if (diffDays < 0) {
-    return { label: `已过期 (${expiresAt.slice(0, 10)})`, tone: "danger" };
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const diffMs = targetTs - safeNowMs;
+  if (diffMs <= 0) {
+    return { label: `已过期 (${trimmed.slice(0, 10)})`, tone: "danger" };
   }
+  const diffDays = Math.ceil(diffMs / 86_400_000);
   if (diffDays <= 14) {
-    return { label: `剩 ${diffDays} 天 (${expiresAt.slice(0, 10)})`, tone: "warn" };
+    return { label: `剩 ${diffDays} 天 (${trimmed.slice(0, 10)})`, tone: "warn" };
   }
-  return { label: `${expiresAt.slice(0, 10)} (剩 ${diffDays} 天)`, tone: "normal" };
+  return { label: `${trimmed.slice(0, 10)} (剩 ${diffDays} 天)`, tone: "normal" };
 }
 
 /* ============================================================================

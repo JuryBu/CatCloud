@@ -1148,12 +1148,13 @@ async fn run_pool_maintenance_pass(
     let now_inst = Instant::now();
     let health_pool = st.snapshot_node_health_pool();
 
-    let (active_group_specs, all_nodes, all_groups, all_snaps, probe_defs, host_affinities) = {
+    let (active_group_specs, all_nodes, all_groups, all_subs, all_snaps, probe_defs, host_affinities) = {
         let Ok(db) = st.storage.lock() else {
             return false;
         };
         let nodes = db.list_nodes().unwrap_or_default();
         let groups = db.list_multi_groups().unwrap_or_default();
+        let subs = db.list_subscriptions().unwrap_or_default();
         let defs = db.list_probe_definitions().unwrap_or_default();
         let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         let snaps = db
@@ -1188,7 +1189,7 @@ async fn run_pool_maintenance_pass(
                 specs.push((g.clone(), active.clone(), req_svcs));
             }
         }
-        (specs, nodes, groups, snaps, defs, affinities)
+        (specs, nodes, groups, subs, snaps, defs, affinities)
     };
 
     let active_node_ids_set: HashSet<String> = active_group_specs
@@ -1199,9 +1200,17 @@ async fn run_pool_maintenance_pass(
         .iter()
         .map(|(g, a, req)| (g, a, req.clone()))
         .collect();
+    // Exclude nodes belonging to exhausted/expired subscriptions or broken chains from wasting
+    // background L2 maintenance traffic while keeping `all_nodes` intact for chain affinity lookup.
+    let maint_nodes = commands::effective_nodes_for_single_selection(
+        &all_nodes,
+        &all_subs,
+        &all_groups,
+        now_utc,
+    );
     let target_nodes = select_l2_maintenance_candidates(
         &active_refs,
-        &all_nodes,
+        &maint_nodes,
         &all_snaps,
         Some(&health_pool),
         now_inst,
@@ -1505,10 +1514,17 @@ async fn run_pool_maintenance_pass(
             }
             let switch_cooldowns =
                 st.active_recently_switched_out_for_group(&group.id, now_switch_inst);
+            let (effective_switch_nodes, _) = commands::effective_nodes_for_group_selection(
+                group,
+                &all_nodes,
+                &all_subs,
+                &all_groups,
+                now_switch_utc,
+            );
             let Some(decision) = decide_slow_active_smooth_switch(
                 group,
                 active_node,
-                &all_nodes,
+                &effective_switch_nodes,
                 &latest_snaps,
                 &fresh_samples,
                 Some(&latest_pool),

@@ -37,6 +37,8 @@ use crate::commands::strategy_rank::is_explicitly_google_or_gemini_restricted;
 use crate::commands::strategy_rank::is_softly_google_or_gemini_restricted;
 use crate::commands::strategy_rank::is_valid_group_member;
 use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime;
+use crate::commands::strategy_rank::effective_nodes_for_group_selection;
+use crate::commands::strategy_rank::effective_nodes_for_single_selection;
 use crate::commands::strategy_rank::sanitize_group_active_node_with_runtime;
 use crate::commands::strategy_rank::validate_group_hard_gates;
 use crate::commands::tray_runtime::SwitchingActiveGuard;
@@ -107,11 +109,19 @@ pub async fn switch_next_best_internal(
     {
         let (nodes, snaps) = {
             let db = state.storage.lock().map_err(|e| e.to_string())?;
-            let nodes = db.list_nodes().map_err(|e| e.to_string())?;
-            if nodes.is_empty() {
+            let raw_nodes = db.list_nodes().map_err(|e| e.to_string())?;
+            if raw_nodes.is_empty() {
                 return Err("暂无可用节点，请先导入订阅".to_string());
             }
-            let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+            let subs = db.list_subscriptions().unwrap_or_default();
+            let groups = db.list_multi_groups().unwrap_or_default();
+            let nodes = effective_nodes_for_single_selection(
+                &raw_nodes,
+                &subs,
+                &groups,
+                chrono::Utc::now(),
+            );
+            let ids: Vec<String> = raw_nodes.iter().map(|n| n.id.clone()).collect();
             let snaps = db
                 .get_probe_snapshots_batch(&ids, None)
                 .map_err(|e| e.to_string())?;
@@ -166,6 +176,7 @@ pub async fn switch_next_best_internal(
             return Err("暂无可用节点，请先导入订阅".to_string());
         }
         let groups = db.list_multi_groups().map_err(|e| e.to_string())?;
+        let subs = db.list_subscriptions().unwrap_or_default();
         let stored_chain_only =
             catcloud_core::storage::Storage::chain_only_group_ids(&groups, &nodes, Some(&cfg));
         let business_group = |group: &&MultiGroup| {
@@ -187,16 +198,27 @@ pub async fn switch_next_best_internal(
             return Err("暂无可切换的路线分组，请先创建分组".to_string());
         };
         let chain_only = group_is_chain_only(group, &topology, &stored_chain_only);
+        // Filter exhausted/expired/broken-chain nodes on the FULL node list BEFORE retaining group members.
+        let (mut effective_nodes, _) = effective_nodes_for_group_selection(
+            group,
+            &nodes,
+            &subs,
+            &groups,
+            chrono::Utc::now(),
+        );
         if topology.group_members.contains_key(group.id.trim()) {
             nodes.retain(|node| chain_switch::has_effective_member(&topology, group.id.trim(), &node.id));
+            effective_nodes
+                .retain(|node| chain_switch::has_effective_member(&topology, group.id.trim(), &node.id));
         } else if chain_only {
             nodes.retain(|node| group.member_node_ids.contains(&node.id));
+            effective_nodes.retain(|node| group.member_node_ids.contains(&node.id));
         }
         let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         let snaps = db
             .get_probe_snapshots_batch(&ids, group.primary_probe_id.as_deref())
             .map_err(|e| e.to_string())?;
-        (group.clone(), nodes, snaps, chain_only)
+        (group.clone(), effective_nodes, snaps, chain_only)
     };
 
     if group.member_node_ids.is_empty()
@@ -1842,10 +1864,46 @@ pub async fn reconcile_group_best_node_internal(
 ) -> Result<Option<SwitchResultDto>, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
     let sync_live_core = sync_live_core || state.adapter.has_live_controller().await;
-    reconcile_group_best_node_locked(app, state, group_id, sync_live_core, emit_notification, None)
-        .await
+    reconcile_group_best_node_locked(
+        app,
+        state,
+        group_id,
+        sync_live_core,
+        emit_notification,
+        None,
+        None,
+        false,
+    )
+    .await
 }
 
+/// Subscription/broken-chain guard variant of [`reconcile_group_best_node_internal`]:
+/// uses an explicit human-readable `reason_zh` (preventing misleading "disabled/removed" toast text
+/// and duplicate log entries) and allows rotating an unavailable active front inside a shared
+/// `select` relay pool onto a healthy backup front.
+pub async fn reconcile_group_best_node_for_subscription_guard_internal(
+    app: &AppHandle,
+    state: &AppState,
+    group_id: &str,
+    reason_zh: &str,
+    emit_notification: bool,
+) -> Result<Option<SwitchResultDto>, String> {
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    let sync_live_core = state.adapter.has_live_controller().await;
+    reconcile_group_best_node_locked(
+        app,
+        state,
+        group_id,
+        sync_live_core,
+        emit_notification,
+        None,
+        Some(reason_zh),
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_group_best_node_locked(
     app: &AppHandle,
     state: &AppState,
@@ -1853,12 +1911,18 @@ async fn reconcile_group_best_node_locked(
     sync_live_core: bool,
     emit_notification: bool,
     close_old: Option<bool>,
+    reason_override: Option<&str>,
+    allow_unavailable_shared_front: bool,
 ) -> Result<Option<SwitchResultDto>, String> {
     let live = sync_live_core && state.adapter.has_live_controller().await;
     let (_, topology) = state.routing_snapshot();
     if live
         && (!topology.select_group_ids.contains(group_id)
-            || topology.chain_group_dependents.get(group_id).is_some_and(|ids| ids.len() > 1))
+            || (!allow_unavailable_shared_front
+                && topology
+                    .chain_group_dependents
+                    .get(group_id)
+                    .is_some_and(|ids| ids.len() > 1)))
     {
         return Ok(None);
     }
@@ -1875,16 +1939,29 @@ async fn reconcile_group_best_node_locked(
         };
         let mut nodes = db.list_nodes().map_err(|e| e.to_string())?;
         let groups = db.list_multi_groups().map_err(|e| e.to_string())?;
+        let subs = db.list_subscriptions().unwrap_or_default();
         let stored_chain_only =
             catcloud_core::storage::Storage::chain_only_group_ids(&groups, &nodes, Some(&cfg));
         let chain_only = group_is_chain_only(&group, &topology, &stored_chain_only);
+        // Compute subscription/chain exclusions on the FULL node set before retaining group members
+        // so cross-group chain upstreams are never misclassified as missing.
+        let (mut effective_nodes, _) = effective_nodes_for_group_selection(
+            &group,
+            &nodes,
+            &subs,
+            &groups,
+            chrono::Utc::now(),
+        );
         if live {
             if chain_only && !chain_switch::has_live_dependents(&topology, group_id) {
                 return Ok(None);
             }
             nodes.retain(|node| chain_switch::has_effective_member(&topology, group_id, &node.id));
+            effective_nodes
+                .retain(|node| chain_switch::has_effective_member(&topology, group_id, &node.id));
         } else if chain_only {
             nodes.retain(|node| group.member_node_ids.contains(&node.id));
+            effective_nodes.retain(|node| group.member_node_ids.contains(&node.id));
         }
         let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         let snaps = db
@@ -1894,7 +1971,7 @@ async fn reconcile_group_best_node_locked(
         let prev_active = group.active_node_id.clone();
         let decision = reconcile_group_best_node_in_memory_with_runtime(
             &mut group,
-            &nodes,
+            &effective_nodes,
             &snaps,
             Some(&health_pool),
             now,
@@ -1951,18 +2028,34 @@ async fn reconcile_group_best_node_locked(
     let closed_connections = result.closed_connections;
 
     state.record_group_auto_switch(group_id);
-    state.log_app_event(
-        "info",
-        "策略择优",
-        &format!(
-            "分组「{}」自动择优切换：{} -> {}（{}，断开旧连接 {} 条）",
-            group_name,
-            decision.from_node_name,
-            decision.to_node_name,
-            decision.reason,
-            closed_connections
-        ),
-    );
+    let display_reason = reason_override.unwrap_or(decision.reason.as_str());
+    if reason_override.is_some() {
+        state.log_app_event(
+            "info",
+            "订阅守护",
+            &format!(
+                "分组「{}」原节点「{}」{}，已优雅切至健康候选「{}」（断开旧连接 {} 条；原节点保留在组内，额度恢复后将自动回归）",
+                group_name,
+                decision.from_node_name,
+                display_reason,
+                decision.to_node_name,
+                closed_connections
+            ),
+        );
+    } else {
+        state.log_app_event(
+            "info",
+            "策略择优",
+            &format!(
+                "分组「{}」自动择优切换：{} -> {}（{}，断开旧连接 {} 条）",
+                group_name,
+                decision.from_node_name,
+                decision.to_node_name,
+                display_reason,
+                closed_connections
+            ),
+        );
+    }
 
     if emit_notification && live {
         let _ = app.emit(
@@ -1971,7 +2064,7 @@ async fn reconcile_group_best_node_locked(
                 "group_name": group_name,
                 "from_node": decision.from_node_name,
                 "to_node": decision.to_node_name,
-                "reason": decision.reason,
+                "reason": display_reason,
             }),
         );
     }
@@ -2090,7 +2183,7 @@ pub async fn set_active_group(
     let reconciled = if chain_switch::has_live_dependents(&topology, &trimmed) {
         None
     } else {
-        reconcile_group_best_node_locked(&app, &state, &trimmed, !changed, false, Some(false)).await?
+        reconcile_group_best_node_locked(&app, &state, &trimmed, !changed, false, Some(false), None, false).await?
     };
 
     let (prev_main_route, target_active_node_id) = {
@@ -2190,6 +2283,9 @@ pub fn list_multi_groups(state: State<'_, AppState>) -> Result<Vec<MultiGroup>, 
     let db = state.storage.lock().map_err(|e| e.to_string())?;
     let mut groups = db.list_multi_groups().map_err(|e| e.to_string())?;
     if let Ok(nodes) = db.list_nodes() {
+        let subs = db.list_subscriptions().unwrap_or_default();
+        let all_groups_snap = groups.clone();
+        let now_utc = chrono::Utc::now();
         let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         for g in &mut groups {
             let needs_sanitize = match g.active_node_id.as_deref() {
@@ -2197,12 +2293,19 @@ pub fn list_multi_groups(state: State<'_, AppState>) -> Result<Vec<MultiGroup>, 
                 None => !g.member_node_ids.is_empty(),
             };
             if needs_sanitize {
+                let (effective_nodes, _) = effective_nodes_for_group_selection(
+                    g,
+                    &nodes,
+                    &subs,
+                    &all_groups_snap,
+                    now_utc,
+                );
                 let snaps = db
                     .get_probe_snapshots_batch(&node_ids, g.primary_probe_id.as_deref())
                     .unwrap_or_default();
                 let _ = sanitize_group_active_node_with_runtime(
                     g,
-                    &nodes,
+                    &effective_nodes,
                     &snaps,
                     Some(&health_pool),
                     now,
@@ -2254,18 +2357,26 @@ pub async fn upsert_multi_group(
 
         // Sanitize ghost active_node_id and re-pick best healthy candidate if current violates
         // updated hard gates/membership while preserving healthy in-group selection.
+        let subs = db.list_subscriptions().unwrap_or_default();
+        let (effective_nodes, _) = effective_nodes_for_group_selection(
+            &group,
+            &nodes,
+            &subs,
+            &all_groups,
+            chrono::Utc::now(),
+        );
         let health_pool = state.snapshot_node_health_pool();
         let now = Instant::now();
         let _ = sanitize_group_active_node_with_runtime(
             &mut group,
-            &nodes,
+            &effective_nodes,
             &snaps,
             Some(&health_pool),
             now,
         );
         let reconcile_decision = reconcile_group_best_node_in_memory_with_runtime(
             &mut group,
-            &nodes,
+            &effective_nodes,
             &snaps,
             Some(&health_pool),
             now,
@@ -2640,18 +2751,26 @@ pub async fn update_multi_group_members(
             .map(|n| n.name.clone());
 
         group.member_node_ids = member_node_ids;
+        let subs = db.list_subscriptions().unwrap_or_default();
+        let (effective_nodes, _) = effective_nodes_for_group_selection(
+            &group,
+            &nodes,
+            &subs,
+            &all_groups,
+            chrono::Utc::now(),
+        );
         let health_pool = state.snapshot_node_health_pool();
         let now = Instant::now();
         let _ = sanitize_group_active_node_with_runtime(
             &mut group,
-            &nodes,
+            &effective_nodes,
             &snaps,
             Some(&health_pool),
             now,
         );
         let reconcile_decision = reconcile_group_best_node_in_memory_with_runtime(
             &mut group,
-            &nodes,
+            &effective_nodes,
             &snaps,
             Some(&health_pool),
             now,
@@ -2787,13 +2906,28 @@ pub fn evaluate_multi_group(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("未找到指定路线分组（{group_id}）"))?;
     let nodes = db.list_nodes().map_err(|e| e.to_string())?;
+    let subs = db.list_subscriptions().unwrap_or_default();
+    let all_groups = db.list_multi_groups().unwrap_or_default();
+    let (effective_nodes, _) = effective_nodes_for_group_selection(
+        &group,
+        &nodes,
+        &subs,
+        &all_groups,
+        chrono::Utc::now(),
+    );
     let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
     let snaps = db
         .get_probe_snapshots_batch(&ids, group.primary_probe_id.as_deref())
         .map_err(|e| e.to_string())?;
     let health_pool = state.snapshot_node_health_pool();
-    evaluate_group_candidates_with_runtime(&group, &nodes, &snaps, Some(&health_pool), Instant::now())
-        .map_err(|e| e.to_string())
+    evaluate_group_candidates_with_runtime(
+        &group,
+        &effective_nodes,
+        &snaps,
+        Some(&health_pool),
+        Instant::now(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

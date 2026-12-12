@@ -4556,3 +4556,101 @@ fn reconcile_chain_dialer_single_step_remap_prevents_chained_and_swapped_double_
     assert_eq!(storage.get_node("land-d").unwrap().unwrap().chain_dialer, None);
     assert_eq!(storage.get_node("B").unwrap().unwrap().chain_dialer, None);
 }
+
+#[test]
+fn replace_subscription_nodes_preserve_broken_chain_refs_keeps_intent_and_reports_landings() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    storage
+        .upsert_subscription(&sample_sub("sub-front", "FrontSub"))
+        .unwrap();
+    storage
+        .upsert_subscription(&sample_sub("sub-land", "LandSub"))
+        .unwrap();
+
+    // Front nodes in `sub-front`:
+    // - `hk-drop`: will vanish on refresh
+    // - `hk-rename-old`: will change ID to `hk-rename-new` with identical fingerprint
+    // - `hk-self-target`: will remap to same ID as a same-sub node that pointed to it (self-loop test)
+    let hk_drop = sample_vless_node("hk-drop", "sub-front", "HK-Drop", "drop.example.invalid", 443, "u-drop", "/drop");
+    let hk_rename_old = sample_vless_node("hk-rename-old", "sub-front", "HK-Rename", "ren.example.invalid", 443, "u-ren", "/ren");
+    let mut same_sub_land = sample_vless_node("same-land", "sub-front", "TW-SameSub", "same.example.invalid", 443, "u-same", "/same");
+    same_sub_land.chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "hk-drop".into(),
+    });
+    storage.upsert_node(&hk_drop).unwrap();
+    storage.upsert_node(&hk_rename_old).unwrap();
+    storage.upsert_node(&same_sub_land).unwrap();
+
+    // Cross-sub landing nodes in `sub-land`:
+    // - `land-broken` points to `hk-drop` (vanishes -> MUST preserve chain intent, NOT downgrade to None!)
+    // - `land-remapped` points to `hk-rename-old` (remaps to `hk-rename-new` -> NOT reported as broken!)
+    let mut land_broken = sample_vless_node("land-broken", "sub-land", "TW-HiNet", "tw1.example.invalid", 443, "u-tw1", "/tw1");
+    land_broken.chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "hk-drop".into(),
+    });
+    let mut land_remapped = sample_vless_node("land-remapped", "sub-land", "JP-Home", "jp1.example.invalid", 443, "u-jp1", "/jp1");
+    land_remapped.chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "hk-rename-old".into(),
+    });
+    storage.upsert_node(&land_broken).unwrap();
+    storage.upsert_node(&land_remapped).unwrap();
+
+    // Refresh `sub-front` with `preserve_broken_chain_refs = true`: `hk-drop` is removed, `hk-rename-old` -> `hk-rename-new`, `same-land` survives.
+    let hk_rename_new = sample_vless_node("hk-rename-new", "sub-front", "HK-Rename-v2", "ren.example.invalid", 443, "u-ren", "/ren");
+    let same_land_fresh = sample_vless_node("same-land", "sub-front", "TW-SameSub-v2", "same.example.invalid", 443, "u-same", "/same");
+    let report = storage
+        .replace_subscription_nodes_with_chain_policy(
+            "sub-front",
+            &[hk_rename_new, same_land_fresh],
+            true,
+        )
+        .expect("replace_subscription_nodes_with_chain_policy(true)");
+
+    assert_eq!(report.node_count, 2);
+    // Both cross-sub `land-broken` and same-sub `same-land` MUST preserve their chain_dialer target
+    // and appear in `preserved_broken_chain_landing_ids` instead of silently downgrading to direct!
+    assert_eq!(
+        storage.get_node("land-broken").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "hk-drop".into(),
+        })
+    );
+    assert_eq!(
+        storage.get_node("same-land").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "hk-drop".into(),
+        })
+    );
+    assert!(
+        report
+            .preserved_broken_chain_landing_ids
+            .contains(&"land-broken".to_string())
+    );
+    assert!(
+        report
+            .preserved_broken_chain_landing_ids
+            .contains(&"same-land".to_string())
+    );
+    assert!(
+        !report
+            .preserved_broken_chain_landing_ids
+            .contains(&"land-remapped".to_string())
+    );
+
+    // Remapped upstream still resolves seamlessly to the new ID.
+    assert_eq!(
+        storage.get_node("land-remapped").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "hk-rename-new".into(),
+        })
+    );
+
+    // Verify `collect_broken_chain_node_ids` immediately recognizes both preserved broken landings
+    // so group selection & watchdog will automatically exclude them until re-bound.
+    let all_nodes = storage.list_nodes().unwrap();
+    let all_groups = storage.list_multi_groups().unwrap();
+    let broken = crate::models::collect_broken_chain_node_ids(&all_nodes, &all_groups);
+    assert!(broken.contains("land-broken"));
+    assert!(broken.contains("same-land"));
+    assert!(!broken.contains("land-remapped"));
+}

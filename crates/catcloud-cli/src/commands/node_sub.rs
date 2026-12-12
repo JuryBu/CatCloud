@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use catcloud_core::config;
 use catcloud_core::models::{
     ChainDialerTarget, LOCAL_CHAIN_CLONES_SUB_ID, LOCAL_CHAIN_CLONES_SUB_URL, MultiGroup,
-    NodeFilter, ProxyNode, SubscriptionKind, SubscriptionRecord, validate_chain_dialer_bindings,
-    validate_group_chain_safety,
+    NodeFilter, ProxyNode, SubscriptionKind, SubscriptionRecord, SubscriptionUnavailableReason,
+    validate_chain_dialer_bindings, validate_group_chain_safety,
 };
 use catcloud_core::probe::generate_controller_secret;
 use catcloud_core::process_guard::signal_config_reload_for_data_dir;
@@ -19,8 +19,9 @@ use catcloud_core::subscription::migrator::{
 };
 use catcloud_core::subscription::parser::{
     FetchOptions, SubscriptionUserInfo, TrafficFetchError, apply_parsed_subscription,
-    fetch_and_parse_subscription_with_fallback, fetch_subscription_traffic_only_with_fallback,
-    normalize_subscription_input_url, parse_subscription_payload,
+    apply_parsed_subscription_with_report, fetch_and_parse_subscription_with_fallback,
+    fetch_subscription_traffic_only_with_fallback, normalize_subscription_input_url,
+    parse_subscription_payload,
 };
 use catcloud_core::subscription::process_attach::{
     ProcessCandidate, inspect_process_source, list_process_candidates,
@@ -674,14 +675,21 @@ pub(super) async fn handle_sub(paths: &AppPaths, as_json: bool, action: SubComma
             for n in &all_nodes {
                 *counts_by_sub.entry(n.sub_id.clone()).or_insert(0) += 1;
             }
+            let now_utc = Utc::now();
             let items: Vec<Value> = subs
                 .iter()
                 .map(|s| {
                     let redacted = redact_subscription_for_readonly(s);
                     let node_count = counts_by_sub.get(&s.id).copied().unwrap_or(0);
+                    let availability = match s.unavailable_reason_at(now_utc) {
+                        Some(SubscriptionUnavailableReason::Expired) => "expired",
+                        Some(SubscriptionUnavailableReason::Exhausted) => "exhausted",
+                        None => "healthy",
+                    };
                     let mut val = serde_json::to_value(&redacted).unwrap_or_else(|_| json!({}));
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("node_count".to_string(), json!(node_count));
+                        obj.insert("availability".to_string(), json!(availability));
                     }
                     val
                 })
@@ -698,14 +706,20 @@ pub(super) async fn handle_sub(paths: &AppPaths, as_json: bool, action: SubComma
                 subs.iter()
                     .map(|s| {
                         let n = counts_by_sub.get(&s.id).copied().unwrap_or(0);
+                        let avail_tag = match s.unavailable_reason_at(now_utc) {
+                            Some(SubscriptionUnavailableReason::Expired) => " | status=EXPIRED(auto-avoid)",
+                            Some(SubscriptionUnavailableReason::Exhausted) => " | status=EXHAUSTED(auto-avoid)",
+                            None => "",
+                        };
                         format!(
-                            "- {} ({}) | kind={} | nodes={} | enabled={} | locked={}",
+                            "- {} ({}) | kind={} | nodes={} | enabled={} | locked={}{}",
                             s.id,
                             s.name,
                             s.kind.as_str(),
                             n,
                             s.enabled,
-                            s.nodes_locked
+                            s.nodes_locked,
+                            avail_tag
                         )
                     })
                     .collect::<Vec<_>>()
@@ -888,6 +902,8 @@ fn build_subscription_proxy_candidates(paths: &AppPaths) -> Vec<Option<String>> 
 struct SubscriptionRefreshInfo {
     node_count: usize,
     format: String,
+    broken_chain_count: usize,
+    broken_chain_node_names: Vec<String>,
 }
 
 async fn refresh_single_subscription(
@@ -927,10 +943,26 @@ async fn refresh_single_subscription(
 
     match parsed_res {
         Ok(parsed) => {
-            let count = apply_parsed_subscription(db, sub, &parsed)?;
+            let report = apply_parsed_subscription_with_report(db, sub, &parsed)?;
+            let broken_chain_node_names = if report.preserved_broken_chain_landing_ids.is_empty() {
+                Vec::new()
+            } else {
+                let all_nodes = db.list_nodes().unwrap_or_default();
+                let by_id: HashMap<&str, &str> = all_nodes
+                    .iter()
+                    .map(|n| (n.id.as_str(), n.name.as_str()))
+                    .collect();
+                report
+                    .preserved_broken_chain_landing_ids
+                    .iter()
+                    .map(|id| by_id.get(id.as_str()).copied().unwrap_or(id.as_str()).to_string())
+                    .collect()
+            };
             Ok(SubscriptionRefreshInfo {
-                node_count: count,
+                node_count: report.node_count,
                 format: format!("{:?}", parsed.format),
+                broken_chain_count: broken_chain_node_names.len(),
+                broken_chain_node_names,
             })
         }
         Err(err) => {
@@ -1276,12 +1308,24 @@ pub(super) async fn execute_sub_refresh_with_candidates(
             "format": res.format,
             "nodes_locked": sub.nodes_locked,
             "forced": force,
+            "broken_chain_count": res.broken_chain_count,
+            "broken_chain_node_names": res.broken_chain_node_names,
             "live_reload_signaled": live_reload_signaled,
         });
-        let human = format!(
-            "Refreshed subscription `{}` ({} node(s)).",
-            sub.id, res.node_count
-        );
+        let human = if res.broken_chain_count > 0 {
+            format!(
+                "Refreshed subscription `{}` ({} node(s)); WARNING: {} chained landing node(s) kept their chain intent after upstream removal (auto-avoided, please rebind front hop): {}.",
+                sub.id,
+                res.node_count,
+                res.broken_chain_count,
+                res.broken_chain_node_names.join(", ")
+            )
+        } else {
+            format!(
+                "Refreshed subscription `{}` ({} node(s)).",
+                sub.id, res.node_count
+            )
+        };
         Ok((true, out, human))
     } else {
         if force {
@@ -1297,6 +1341,8 @@ pub(super) async fn execute_sub_refresh_with_candidates(
         let mut traffic_failed = 0usize;
         let mut skipped = 0usize;
         let mut failed = 0usize;
+        let mut broken_chain_seen: HashSet<String> = HashSet::new();
+        let mut broken_chain_node_names: Vec<String> = Vec::new();
         let mut results = Vec::with_capacity(enabled_subs.len());
 
         for sub in &enabled_subs {
@@ -1382,6 +1428,11 @@ pub(super) async fn execute_sub_refresh_with_candidates(
             match refresh_single_subscription(&mut db, sub, proxy_candidates).await {
                 Ok(info) => {
                     refreshed += 1;
+                    for name in &info.broken_chain_node_names {
+                        if broken_chain_seen.insert(name.clone()) {
+                            broken_chain_node_names.push(name.clone());
+                        }
+                    }
                     results.push(json!({
                         "sub_id": sub.id,
                         "name": sub.name,
@@ -1389,6 +1440,8 @@ pub(super) async fn execute_sub_refresh_with_candidates(
                         "status": "ok",
                         "imported_nodes": info.node_count,
                         "format": info.format,
+                        "broken_chain_count": info.broken_chain_count,
+                        "broken_chain_node_names": info.broken_chain_node_names,
                     }));
                 }
                 Err(err) => {
@@ -1420,6 +1473,8 @@ pub(super) async fn execute_sub_refresh_with_candidates(
             "traffic_failed": traffic_failed,
             "skipped": skipped,
             "failed": failed,
+            "broken_chain_count": broken_chain_node_names.len(),
+            "broken_chain_node_names": broken_chain_node_names,
             "results": results,
             "live_reload_signaled": live_reload_signaled,
         });

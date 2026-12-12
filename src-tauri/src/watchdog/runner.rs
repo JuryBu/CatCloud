@@ -210,7 +210,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             let requested = st.chain_runtime.take_cross_cloud_request(start_version)
                 .or_else(|| deferred_target.take().filter(|_| retry.is_some()));
             let force_cross_cloud = requested.is_some() || retry.is_some();
-            let has_any_wake_reason = has_urgent_alerts || has_relay_dial_alerts || force_cross_cloud;
+            let has_sub_reconcile = st
+                .watchdog_sub_reconcile_pending
+                .swap(false, Ordering::AcqRel);
+            let has_any_wake_reason =
+                has_urgent_alerts || has_relay_dial_alerts || force_cross_cloud || has_sub_reconcile;
 
             let secret = st.adapter.controller_secret().await;
             let ctrl_host = match rt.controller_host.trim() {
@@ -282,12 +286,15 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             // Skip overseas probing on this tick if we were only woken by a signal whose alerts
             // have already cleared, or if the domestic relay just switched/degraded (give the
             // newly selected relay / DIRECT path one tick to settle before judging exits).
-            if should_skip_tick_after_wake(
-                woken_by_signal,
-                has_pending_storms,
-                has_pending_l1_stalls,
-                relay_guard_outcome == PreAccelGuardTickOutcome::MitigatedFaultyRelay && !has_urgent_alerts,
-            ) {
+            if !has_sub_reconcile
+                && should_skip_tick_after_wake(
+                    woken_by_signal,
+                    has_pending_storms,
+                    has_pending_l1_stalls,
+                    relay_guard_outcome == PreAccelGuardTickOutcome::MitigatedFaultyRelay
+                        && !has_urgent_alerts,
+                )
+            {
                 requeue_pending_l1_stalls(&st, std::mem::take(&mut pending_l1_stalls));
                 continue;
             }
@@ -297,7 +304,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             // no urgent alert (session storm or L1 stall blackhole) is pending. Still allow a
             // throttled read-only recovery probe for active nodes stuck in Failed/Degraded so
             // post-outage red badges self-clear.
-            if should_suppress_watchdog_for_high_throughput(high_throughput, has_urgent_alerts) {
+            if !has_sub_reconcile
+                && should_suppress_watchdog_for_high_throughput(high_throughput, has_urgent_alerts)
+            {
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput(
@@ -566,10 +575,10 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 if has_urgent_for_group {
                     handled_any_urgent_group = true;
                 }
-                if urgent_only_round && !has_urgent_for_group {
+                if urgent_only_round && !has_urgent_for_group && !has_sub_reconcile {
                     continue;
                 }
-                if !has_urgent_for_group && is_watchdog_high_throughput(&st) {
+                if !has_urgent_for_group && !has_sub_reconcile && is_watchdog_high_throughput(&st) {
                     if pending_storms.is_empty() && pending_l1_stalls.is_empty() {
                         consecutive_fail_counts.clear();
                         consecutive_degraded_counts.clear();
@@ -594,9 +603,66 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     last_checked_node.insert(group.id.clone(), active_node.id.clone());
                 }
 
+                if !st.is_routing_version(round_version) {
+                    continue;
+                }
+
+                // Step 0 (v0.3.6): Proactive graceful avoidance when the active node belongs to
+                // a definitively exhausted/expired subscription (or has a broken/missing chain
+                // upstream) while healthy alternatives exist in the same group — runs BEFORE
+                // `route_guard::usable` so broken/Unresolved chains are immediately rotated out,
+                // and also covers `pure_front` relay pools when their active front exhausts.
+                let proactive_reason = st.storage.lock().ok().and_then(|db| {
+                    let latest_nodes = db.list_nodes().ok()?;
+                    let latest_subs = db.list_subscriptions().ok()?;
+                    let now_utc = chrono::Utc::now();
+                    let reason = commands::active_node_unavailable_reason_zh(
+                        &active_node.id,
+                        &latest_nodes,
+                        &latest_subs,
+                        &groups,
+                        now_utc,
+                    )?;
+                    let (_, excl) = commands::effective_nodes_for_group_selection(
+                        &group,
+                        &latest_nodes,
+                        &latest_subs,
+                        &groups,
+                        now_utc,
+                    );
+                    (!excl.all_excluded_fallback).then_some(reason)
+                });
+                if let Some(reason_zh) = proactive_reason {
+                    if let Ok(Some(_switched)) =
+                        commands::reconcile_group_best_node_for_subscription_guard_internal(
+                            &app_h,
+                            &st,
+                            &group.id,
+                            &reason_zh,
+                            true,
+                        )
+                        .await
+                    {
+                        last_auto_switch_at.insert(group.id.clone(), Instant::now());
+                        consecutive_fail_counts.remove(&group.id);
+                        consecutive_degraded_counts.remove(&group.id);
+                        should_emit_runtime = true;
+                        continue;
+                    }
+                }
+
+                // When this tick only penetrated Guard #1 / `urgent_only_round` for a Step 0
+                // subscription/chain reconcile check, do not run routine 204 probing on this group.
+                if (urgent_only_round && !has_urgent_for_group)
+                    || (!has_urgent_for_group && is_watchdog_high_throughput(&st))
+                {
+                    continue;
+                }
+
                 if !route_guard::usable(&topology, &active_node.id) || !st.is_routing_version(round_version) {
                     continue;
                 }
+
                 let mut effective_active_id = active_node.id.clone();
                 let mut probed_this_round: HashSet<String> = HashSet::new();
                 let in_group_backoff = failed_group_backoff_until
@@ -769,6 +835,16 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         let latest_group =
                                             db.get_multi_group(&group.id).ok().flatten()?;
                                         let latest_nodes = db.list_nodes().ok()?;
+                                        let latest_subs = db.list_subscriptions().unwrap_or_default();
+                                        let now_utc = chrono::Utc::now();
+                                        let (effective_nodes, _) =
+                                            commands::effective_nodes_for_group_selection(
+                                                &latest_group,
+                                                &latest_nodes,
+                                                &latest_subs,
+                                                &groups,
+                                                now_utc,
+                                            );
                                         let node_ids: Vec<String> =
                                             latest_nodes.iter().map(|n| n.id.clone()).collect();
                                         let snaps = db
@@ -780,14 +856,14 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         Some(has_verified_fast_clean_standby(
                                             &latest_group,
                                             &active_node.id,
-                                            &latest_nodes,
+                                            &effective_nodes,
                                             &snaps,
                                             &cfg.account_guard.protected_services,
                                             cfg.account_guard.stale_snapshot_min,
                                             &switch_out_cd,
                                             &pool_snap,
                                             check_now,
-                                            chrono::Utc::now(),
+                                            now_utc,
                                         ))
                                     })
                                     .unwrap_or(false)
@@ -875,6 +951,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         let candidate_plan = st.storage.lock().ok().and_then(|db| {
                             let latest_group = db.get_multi_group(&group.id).ok().flatten()?;
                             let latest_nodes = db.list_nodes().ok()?;
+                            let latest_subs = db.list_subscriptions().unwrap_or_default();
                             let latest_active = commands::resolve_valid_group_active_node(
                                 &latest_group,
                                 &latest_nodes,
@@ -882,6 +959,14 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             if latest_active.id != active_node.id {
                                 return None;
                             }
+                            let (effective_nodes, _) =
+                                commands::effective_nodes_for_group_selection(
+                                    &latest_group,
+                                    &latest_nodes,
+                                    &latest_subs,
+                                    &groups,
+                                    chrono::Utc::now(),
+                                );
                             let node_ids: Vec<String> =
                                 latest_nodes.iter().map(|n| n.id.clone()).collect();
                             let snaps = db
@@ -899,13 +984,13 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             let mut full_ranked_bucketed =
                                 commands::pick_group_candidates_with_buckets_and_runtime(
                                     &latest_group,
-                                    &latest_nodes,
+                                    &effective_nodes,
                                     &snaps,
                                     Some(&active_node.id),
                                     &switch_out_cooldowns,
                                     Some(&health_pool_snap),
                                     rank_now,
-                                    latest_nodes.len().max(WATCHDOG_MAX_FAILOVER_CANDIDATES),
+                                    effective_nodes.len().max(WATCHDOG_MAX_FAILOVER_CANDIDATES),
                                 );
                             if matches!(trigger, WatchdogFailoverTrigger::L1StallBlackhole) {
                                 full_ranked_bucketed = filter_l1_stall_failover_candidates(

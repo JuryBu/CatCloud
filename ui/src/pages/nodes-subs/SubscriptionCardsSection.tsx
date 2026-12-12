@@ -13,6 +13,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import {
   LOCAL_CHAIN_CLONES_SUB_ID,
   type ProxyNode,
@@ -22,6 +23,7 @@ import {
 import type { ShareBundleTransport } from "../../components/ShareBundleModal";
 import type { useUiDict } from "../../i18n";
 import { appActions } from "../../store/appStore";
+import { getSubscriptionAvailability } from "../../utils/subscriptionAvailability";
 import {
   SUB_KIND_LABELS,
   formatExpireInfo,
@@ -102,6 +104,50 @@ export function SubscriptionCardsSection({
   const hasUrlSub = subscriptions.some(
     (s) => s.kind === "url" && s.id !== LOCAL_CHAIN_CLONES_SUB_ID
   );
+  const hasExpiringSub = useMemo(
+    () =>
+      subscriptions.some(
+        (s) =>
+          s.id !== LOCAL_CHAIN_CLONES_SUB_ID &&
+          typeof s.expires_at === "string" &&
+          s.expires_at.trim().length > 0
+      ),
+    [subscriptions]
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!hasExpiringSub || typeof window === "undefined") return;
+    setNowMs(Date.now());
+    let timerId: number | null = null;
+    const stop = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
+    const start = () => {
+      if (timerId !== null) return;
+      timerId = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    };
+    if (typeof document === "undefined" || document.visibilityState === "visible") {
+      start();
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        setNowMs(Date.now());
+        start();
+      } else {
+        stop();
+      }
+    };
+    document?.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document?.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [hasExpiringSub]);
+
   const mergeableSubCount = subscriptions.filter(
     (s) => s.id !== LOCAL_CHAIN_CLONES_SUB_ID
   ).length;
@@ -227,9 +273,12 @@ export function SubscriptionCardsSection({
                 : usagePct >= 75
                   ? "var(--amber)"
                   : "var(--accent)";
-            const expire = formatExpireInfo(sub.expires_at);
+            const expire = formatExpireInfo(sub.expires_at, nowMs);
             const nodeCount = subNodeCountMap.get(sub.id) ?? 0;
             const isLocalChainClones = sub.id === LOCAL_CHAIN_CLONES_SUB_ID;
+            const availability = isLocalChainClones
+              ? "healthy"
+              : getSubscriptionAvailability(sub, nowMs);
             const isUrlSub = sub.kind === "url" && !isLocalChainClones;
             const isLocked = Boolean(sub.nodes_locked) || isLocalChainClones;
             const isRefreshingNodes = refreshingIdSet.has(sub.id) || refreshingAll;
@@ -296,6 +345,29 @@ export function SubscriptionCardsSection({
                             <span>{dict.nodes.nodesLockedBadge}</span>
                           </span>
                         ) : null}
+                        {availability !== "healthy" && (
+                          <span
+                            data-testid="sub-availability-badge"
+                            data-availability={availability}
+                            title={
+                              availability === "expired"
+                                ? dict.nodes.subExpiredHint
+                                : dict.nodes.subExhaustedHint
+                            }
+                            className={`inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${
+                              availability === "expired"
+                                ? "border-[var(--red)]/40 bg-[var(--red-soft)] text-[var(--red)]"
+                                : "border-[var(--amber)]/45 bg-[var(--amber-soft)] text-[var(--amber)]"
+                            }`}
+                          >
+                            <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                            <span>
+                              {availability === "expired"
+                                ? dict.nodes.subExpiredBadge
+                                : dict.nodes.subExhaustedBadge}
+                            </span>
+                          </span>
+                        )}
                       </div>
                       <div className="mt-0.5 truncate cc-mono text-[11px] text-[var(--muted)]">
                         {isLocalChainClones ? "local://chain-clones" : maskedSource}
@@ -378,6 +450,18 @@ export function SubscriptionCardsSection({
                         暂未提供流量统计 · 当前共{" "}
                         <span className="cc-mono text-[var(--text)]">{nodeCount}</span>{" "}
                         个节点
+                      </div>
+                    )}
+                    {availability !== "healthy" && (
+                      <div
+                        data-testid="sub-availability-note"
+                        className={`mt-1.5 min-w-0 break-words rounded-lg border px-2 py-1 text-[10px] leading-snug ${
+                          availability === "expired"
+                            ? "border-[var(--red)]/30 bg-[var(--red-soft)]/55 text-[var(--red)]"
+                            : "border-[var(--amber)]/30 bg-[var(--amber-soft)]/55 text-[var(--amber)]"
+                        }`}
+                      >
+                        {dict.nodes.subUnavailableAutoRecoverNote}
                       </div>
                     )}
                   </div>

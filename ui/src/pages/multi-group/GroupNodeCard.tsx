@@ -1,4 +1,4 @@
-import { Activity, Check, Link2, Loader2, Play, Star } from "lucide-react";
+import { Activity, AlertTriangle, Check, Link2, Loader2, Play, Star } from "lucide-react";
 import { type KeyboardEvent, memo, useMemo } from "react";
 import type { NodeHealthHint, PreAccelRelay, ProbeSnapshot, ProxyNode } from "../../api/tauri";
 import { type UiLanguage, formatI18nTemplate, type useUiDict } from "../../i18n";
@@ -25,6 +25,7 @@ import {
 import { getRegionLabel, resolveNodeRegionCode } from "../../utils/regions";
 import { resolveNodePreAccelDisposition } from "../../utils/preaccelStatus";
 import { getNodeInstabilityBadgeInfo } from "../../utils/quickNodeSort";
+import type { SubscriptionAvailability } from "../../utils/subscriptionAvailability";
 
 export function formatLatencyTone(ms: number): string {
   if (ms <= 140) return "var(--green)";
@@ -128,6 +129,8 @@ export interface GroupNodeCardProps {
   isTogglingPreAccel?: boolean;
   chainTargetLabel?: string | null;
   chainTargetTooltip?: string | null;
+  subAvailability?: SubscriptionAvailability;
+  chainDialerBroken?: boolean;
   nowMs?: number;
   lang: UiLanguage;
   dict: ReturnType<typeof useUiDict>;
@@ -158,6 +161,8 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   isTogglingPreAccel = false,
   chainTargetLabel,
   chainTargetTooltip,
+  subAvailability = "healthy",
+  chainDialerBroken = false,
   nowMs,
   lang,
   dict,
@@ -313,6 +318,27 @@ export const GroupNodeCard = memo(function GroupNodeCard({
           {subName}
         </span>
 
+        {(subAvailability === "exhausted" || subAvailability === "expired") && (
+          <span
+            data-testid="group-card-sub-unavailable-badge"
+            data-sub-availability={subAvailability}
+            title={
+              subAvailability === "expired"
+                ? dict.nodes.subExpiredHint
+                : dict.nodes.subExhaustedHint
+            }
+            className={`shrink-0 whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${
+              subAvailability === "expired"
+                ? "border-[var(--red)]/35 bg-[var(--red-soft)]/75 text-[var(--red)]"
+                : "border-[var(--amber)]/40 bg-[var(--amber-soft)]/75 text-[var(--amber)]"
+            }`}
+          >
+            {subAvailability === "expired"
+              ? dict.groups.cardSubExpiredBadge
+              : dict.groups.cardSubExhaustedBadge}
+          </span>
+        )}
+
         {isLowMult ? (
           <span className="cc-mono rounded-md bg-[var(--green-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--green)]">
             {formatMultiplierLabel(node.multiplier)}
@@ -360,23 +386,37 @@ export const GroupNodeCard = memo(function GroupNodeCard({
           </span>
         )}
 
-        {node.chain_dialer && (
-          <span
-            data-testid="group-card-chain-badge"
-            title={
-              chainTargetTooltip ||
-              (chainTargetLabel ? `链式前置：${chainTargetLabel}` : "链式前置目标未解析")
-            }
-            className={`inline-flex max-w-[160px] items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${
-              !chainTargetLabel || chainTargetLabel === "未解析"
-                ? "border-[var(--amber)]/50 bg-[var(--amber-soft)] text-[var(--amber)]"
-                : "border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)]"
-            }`}
-          >
-            <Link2 className="h-2.5 w-2.5 shrink-0" />
-            <span className="truncate">链式 · {chainTargetLabel || "未解析"}</span>
-          </span>
-        )}
+        {node.chain_dialer && (() => {
+          const isBrokenChain =
+            chainDialerBroken || !chainTargetLabel || chainTargetLabel === "未解析";
+          return (
+            <span
+              data-testid="group-card-chain-badge"
+              data-chain-broken={isBrokenChain ? "true" : "false"}
+              title={
+                isBrokenChain
+                  ? chainTargetTooltip || dict.groups.cardChainBrokenTooltip
+                  : chainTargetTooltip || `链式前置：${chainTargetLabel}`
+              }
+              className={`inline-flex min-w-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] ${
+                isBrokenChain
+                  ? "max-w-full border-[var(--red)]/45 bg-[var(--red-soft)]/80 font-semibold text-[var(--red)]"
+                  : "max-w-[160px] border-[var(--accent)]/40 bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+              }`}
+            >
+              {isBrokenChain ? (
+                <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+              ) : (
+                <Link2 className="h-2.5 w-2.5 shrink-0" />
+              )}
+              <span className="truncate">
+                {isBrokenChain
+                  ? dict.groups.cardChainBrokenBadge
+                  : `链式 · ${chainTargetLabel}`}
+              </span>
+            </span>
+          );
+        })()}
 
         {preaccelDisp && preaccelDisp.shortTag && (
           preaccelDisp.overrideToggleable && onTogglePreAccelOverride ? (

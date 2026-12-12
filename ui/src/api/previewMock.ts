@@ -2529,6 +2529,8 @@ export const previewApi = {
           node_count: mockNodes.filter((n) => n.sub_id === subId).length,
           updated_at: nowIso,
           warnings: [],
+          broken_chain_count: 0,
+          broken_chain_node_names: [],
         };
   },
 
@@ -2558,6 +2560,8 @@ export const previewApi = {
       total_nodes: mockNodes.length,
       traffic_only_locked: trafficOnlyLocked,
       errors: [],
+      broken_chain_count: 0,
+      broken_chain_node_names: [],
     };
   },
 

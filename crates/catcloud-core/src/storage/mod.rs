@@ -24,6 +24,16 @@ pub use probes::is_confirmed_google_dirty_record;
 /// Current SQLite schema version tracked via `PRAGMA user_version`.
 pub const CURRENT_SCHEMA_VERSION: u32 = 11;
 
+/// Summary returned by `Storage::replace_subscription_nodes_with_chain_policy`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplaceSubscriptionNodesReport {
+    /// Number of incoming nodes saved for the refreshed subscription.
+    pub node_count: usize,
+    /// Surviving chain landing node IDs whose `node:<old_id>` upstream relay disappeared during
+    /// subscription refresh and had their chain intent preserved (not silently cleared to direct).
+    pub preserved_broken_chain_landing_ids: Vec<String>,
+}
+
 /// Strategy used by `Storage::update_subscription_nodes_with_mode` when updating an existing
 /// subscription group with newly fetched, captured, or imported nodes.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

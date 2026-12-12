@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.6] - 2026-12-13
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.6-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.6-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.6-windows-arm64-setup.exe` 或 `CatCloud-0.3.6-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.6-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.6-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 订阅额度耗尽/到期自动避让与订阅刷新链式前置保护
+- **已耗尽/已到期订阅自动识别、优雅避让与额度恢复自动回归**：
+  - 核心选池层统一识别明确流量耗尽（`traffic_total_bytes > 0 && traffic_used_bytes >= traffic_total_bytes`）或已过有效期（合法 RFC3339 `expires_at <= now`）的订阅，并覆盖单前置节点及前置池全员均属不可用订阅的链式落地节点；未提供总量、日期非法或网络暂态错误绝不误判。
+  - 全链路接入智能多选组启动对齐、实时看门狗主动避让（支持纯前置池及事件驱动穿透唤醒，不依赖断流风暴、不扣 24 小时失稳记录）、保号守卫风险切离与预热、后台错峰双向体检与慢速平滑切备、以及单节点/多选组「切换下一最优节点」与组评估。全过程保留原订阅与多选组成员不删除；一旦订阅重置流量或续费恢复，其节点自动重新回归健康选池，全员不可用时优先回退非断链成员防空池。
+- **订阅刷新保留链式前置意图，杜绝静默降级直连**：
+  - 订阅常规刷新改为启用断链保护策略：当单前置节点被上游订阅下线时，不再将落地节点的 `chain_dialer` 静默清空为直连，而是完整保留链式意图、在核心重载前及看门狗 Step 0 立即将其切离并排除出自动选池，同步阻断其他订阅覆写或快照恢复跨订阅误清已保留断链意图。
+  - 刷新接口（含批量刷新与无头 CLI `sub refresh` / `sub list`）统一回传受影响断链节点计数与名称列表并记录 `[订阅保护]` 日志；前端订阅卡、智能多选组卡片与分组汇总横幅、测速列表及首页链式拓扑条全面同步展示「流量已用尽 / 已到期 · 自动避让」「前置已下线 · 请重选前置（已防直连）」及跨到期时刻实时刷新，四语界面完整对齐。
+
 ## [0.3.5] - 2026-12-13
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

@@ -77,6 +77,11 @@ import { GroupNodeCard } from "./multi-group/GroupNodeCard";
 import { GroupSidebarList } from "./multi-group/GroupSidebarList";
 import { getNextPreAccelOverrideCycle } from "../utils/preaccelStatus";
 import {
+  buildUnavailableSubMap,
+  isChainDialerBroken,
+  resolveEffectiveNodeSubAvailability,
+} from "../utils/subscriptionAvailability";
+import {
   type AiFilterTier,
   type PreAccelNodeFilter,
   countActiveAdvancedMetricFilters,
@@ -630,6 +635,11 @@ export function MultiGroupPage() {
     return map;
   }, [subscriptions]);
 
+  const unavailableSubMap = useMemo(
+    () => buildUnavailableSubMap(subscriptions, relativeNowMs),
+    [subscriptions, relativeNowMs]
+  );
+
   const providerTabs = useMemo(() => {
     const counts = new Map<string, number>();
     for (const n of nodes) {
@@ -780,6 +790,43 @@ export function MultiGroupPage() {
     () => enabledGroupMemberIds.filter((id) => !probes[id]),
     [enabledGroupMemberIds, probes]
   );
+
+  const groupAvailabilitySummary = useMemo(() => {
+    if (!selectedGroup) return { unavailableCount: 0, brokenChainCount: 0 };
+    const memberIds =
+      effectiveSelectedMemberIds.length > 0
+        ? effectiveSelectedMemberIds
+        : enabledGroupMemberIds;
+    let unavailableCount = 0;
+    let brokenChainCount = 0;
+    const seen = new Set<string>();
+    for (const rawId of memberIds) {
+      const id = rawId.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const node = nodeById.get(id);
+      if (!node || !node.enabled) continue;
+      if (
+        resolveEffectiveNodeSubAvailability(
+          node,
+          unavailableSubMap,
+          nodeById,
+          groupById
+        ) !== null
+      ) {
+        unavailableCount += 1;
+      }
+      if (isChainDialerBroken(node, nodeById, groupById)) brokenChainCount += 1;
+    }
+    return { unavailableCount, brokenChainCount };
+  }, [
+    selectedGroup,
+    effectiveSelectedMemberIds,
+    enabledGroupMemberIds,
+    nodeById,
+    groupById,
+    unavailableSubMap,
+  ]);
 
   const isProbingCurrentGroup = Boolean(
     selectedGroup && probeProgress.running && probingGroupId === selectedGroup.id
@@ -2144,6 +2191,47 @@ export function MultiGroupPage() {
                 <span>{measuredMemberNotice}</span>
               </div>
             )}
+
+            {(groupAvailabilitySummary.unavailableCount > 0 ||
+              groupAvailabilitySummary.brokenChainCount > 0) && (
+              <div
+                data-testid="multigroup-availability-notice"
+                className={`mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-[11px] ${
+                  groupAvailabilitySummary.brokenChainCount > 0
+                    ? "border-[var(--red)]/35 bg-[var(--red-soft)]/65 text-[var(--red)]"
+                    : "border-[var(--amber)]/35 bg-[var(--amber-soft)]/70 text-[var(--amber)]"
+                }`}
+              >
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  {groupAvailabilitySummary.unavailableCount > 0 && (
+                    <span className="min-w-0 break-words">
+                      {formatI18nTemplate(dict.groups.unavailableMembersNotice, {
+                        count: groupAvailabilitySummary.unavailableCount,
+                      })}
+                    </span>
+                  )}
+                  {groupAvailabilitySummary.brokenChainCount > 0 && (
+                    <span className="min-w-0 break-words font-medium">
+                      {formatI18nTemplate(dict.groups.brokenChainMembersNotice, {
+                        count: groupAvailabilitySummary.brokenChainCount,
+                      })}
+                    </span>
+                  )}
+                </div>
+                {groupAvailabilitySummary.brokenChainCount > 0 && (
+                  <button
+                    type="button"
+                    data-testid="multigroup-reselect-chain-btn"
+                    onClick={() => appActions.openNodesWorkspace("nodes")}
+                    className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--red)]/40 bg-[var(--card)]/90 px-2 py-0.5 text-[10.5px] font-semibold text-[var(--red)] transition-colors hover:bg-[var(--red)] hover:text-[var(--accent-ink)]"
+                  >
+                    <Link2 className="h-3 w-3 shrink-0" />
+                    <span>{dict.groups.reselectChainBtn}</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Clean Compact Filter Bar with Collapsible More Filters Drawer */}
@@ -2233,17 +2321,25 @@ export function MultiGroupPage() {
               >
                 {pagedFilteredNodes.map((node) => {
                   const isActive = selectedGroup.active_node_id === node.id;
+                  const subAvailability =
+                    resolveEffectiveNodeSubAvailability(
+                      node,
+                      unavailableSubMap,
+                      nodeById,
+                      groupById
+                    ) ?? "healthy";
+                  const chainDialerBroken = isChainDialerBroken(node, nodeById, groupById);
                   let chainTargetLabel: string | null = null;
                   let chainTargetTooltip: string | null = null;
                   if (node.chain_dialer) {
-                    if (node.chain_dialer.kind === "node") {
+                    if (chainDialerBroken) {
+                      chainTargetLabel = "未解析";
+                      chainTargetTooltip = dict.groups.cardChainBrokenTooltip;
+                    } else if (node.chain_dialer.kind === "node") {
                       const frontNode = nodeById.get(node.chain_dialer.node_id);
                       if (frontNode) {
                         chainTargetLabel = frontNode.name;
-                        chainTargetTooltip = `链式路径：前置节点「${frontNode.name}${frontNode.enabled ? "" : "（已停用）"}」→ 落地「${node.name}」`;
-                      } else {
-                        chainTargetLabel = "未解析";
-                        chainTargetTooltip = `链式前置节点已移除或不可用 → 落地「${node.name}」`;
+                        chainTargetTooltip = `链式路径：前置节点「${frontNode.name}」→ 落地「${node.name}」`;
                       }
                     } else {
                       const frontGroup = groupById.get(node.chain_dialer.group_id);
@@ -2254,9 +2350,6 @@ export function MultiGroupPage() {
                           : null;
                         chainTargetLabel = grpDisplayName;
                         chainTargetTooltip = `链式路径：前置池「${grpDisplayName}」${activeFront ? `（当前：${activeFront.name}）` : ""} → 落地「${node.name}」`;
-                      } else {
-                        chainTargetLabel = "未解析";
-                        chainTargetTooltip = `链式前置池已移除或不可用 → 落地「${node.name}」`;
                       }
                     }
                   }
@@ -2278,6 +2371,8 @@ export function MultiGroupPage() {
                       isTogglingPreAccel={togglingPreAccelNodeId === node.id}
                       chainTargetLabel={chainTargetLabel}
                       chainTargetTooltip={chainTargetTooltip}
+                      subAvailability={subAvailability}
+                      chainDialerBroken={chainDialerBroken}
                       isMember={memberIdSet.has(node.id)}
                       isProbing={
                         probingNodeIdSet.has(node.id) || probeActiveNodeIdSet.has(node.id)

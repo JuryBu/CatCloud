@@ -234,6 +234,9 @@ pub struct AppState {
     pub l1_stall_alerts: Mutex<HashMap<String, String>>,
     /// Event-driven wakeup signal allowing `telemetry_loop` and `account_guard` to alert `watchdog` immediately.
     pub watchdog_wake_notify: Arc<tokio::sync::Notify>,
+    /// Coalesced flag signaling `watchdog` that subscription availability or chain-ref state changed
+    /// so its next wake executes Step 0 proactive avoidance even without a dial storm.
+    pub watchdog_sub_reconcile_pending: AtomicBool,
     /// Atomic re-entrancy guard preventing overlapping background `:443` entry-IP geo refreshes.
     pub entry_geo_refreshing: Arc<AtomicBool>,
     /// Coalesced follow-up flag so concurrent subscription refreshes never drop newly added `:443` nodes.
@@ -539,6 +542,7 @@ impl AppState {
             relay_low_down_streaks: Mutex::new(HashMap::new()),
             l1_stall_alerts: Mutex::new(HashMap::new()),
             watchdog_wake_notify: Arc::new(tokio::sync::Notify::new()),
+            watchdog_sub_reconcile_pending: AtomicBool::new(false),
             entry_geo_refreshing: Arc::new(AtomicBool::new(false)),
             entry_geo_pending: Arc::new(AtomicBool::new(false)),
             entry_geo_pending_force: Arc::new(AtomicBool::new(false)),
@@ -570,6 +574,15 @@ impl AppState {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *guard = cidrs;
+    }
+
+    /// Signal the multi-group watchdog to immediately run its Step 0 subscription / broken-chain
+    /// avoidance pass (without relying on dial-storm alerts, so `should_skip_tick_after_wake`
+    /// never swallows the wakeup).
+    pub fn request_watchdog_subscription_reconcile(&self) {
+        self.watchdog_sub_reconcile_pending
+            .store(true, Ordering::Release);
+        self.watchdog_wake_notify.notify_one();
     }
 
     /// Abort any in-flight low-priority background `pool_maintenance` L2 probe immediately so

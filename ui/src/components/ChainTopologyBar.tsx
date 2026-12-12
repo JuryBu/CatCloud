@@ -25,8 +25,14 @@ import {
   catcloudApi,
   formatErrorMessage,
 } from "../api/tauri";
-import { appActions } from "../store/appStore";
+import { normalizeUiLanguage, useUiDict } from "../i18n";
+import { appActions, useAppSelector } from "../store/appStore";
 import { formatGroupDisplayName } from "../utils/releaseUrl";
+import {
+  buildUnavailableSubMap,
+  isChainDialerBroken,
+  resolveChainFrontSubAvailability,
+} from "../utils/subscriptionAvailability";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
 
 export interface ChainTopologyBarProps {
@@ -152,6 +158,12 @@ export function ChainTopologyBar({
   groups,
   relays,
 }: ChainTopologyBarProps) {
+  const uiLang = useAppSelector((s) =>
+    normalizeUiLanguage(s.config.personalization.ui_language)
+  );
+  const subscriptions = useAppSelector((s) => s.subscriptions);
+  const dict = useUiDict(uiLang);
+  const [availabilityNowMs, setAvailabilityNowMs] = useState(() => Date.now());
   const [fetchedTopology, setFetchedTopology] = useState<ActiveChainTopologyDto | null>(null);
   const [diagnosing, setDiagnosing] = useState(false);
   const [diagError, setDiagError] = useState<string | null>(null);
@@ -216,6 +228,76 @@ export function ChainTopologyBar({
     topology &&
       (topology.front_id || topology.relay_group_id || topology.unresolved)
   ) || hasChainDialer;
+
+  const hasExpiringSub = useMemo(
+    () =>
+      subscriptions.some(
+        (s) => typeof s.expires_at === "string" && s.expires_at.trim().length > 0
+      ),
+    [subscriptions]
+  );
+
+  useEffect(() => {
+    if (!isChained || !hasExpiringSub || typeof window === "undefined") return;
+    setAvailabilityNowMs(Date.now());
+    let timerId: number | null = null;
+    const stop = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
+    const start = () => {
+      if (timerId !== null) return;
+      timerId = window.setInterval(() => setAvailabilityNowMs(Date.now()), 60_000);
+    };
+    if (typeof document === "undefined" || document.visibilityState === "visible") {
+      start();
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        setAvailabilityNowMs(Date.now());
+        start();
+      } else {
+        stop();
+      }
+    };
+    document?.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document?.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [isChained, hasExpiringSub]);
+
+  const unavailableSubMap = useMemo(
+    () => buildUnavailableSubMap(subscriptions, availabilityNowMs),
+    [subscriptions, availabilityNowMs]
+  );
+
+  const frontSubUnavailableStatus = useMemo(() => {
+    if (!activeNode) return null;
+    const effectiveDialer =
+      activeNode.chain_dialer ??
+      (topology?.relay_group_id
+        ? ({ kind: "group", group_id: topology.relay_group_id } as const)
+        : topology?.front_id
+          ? ({ kind: "node", node_id: topology.front_id } as const)
+          : null);
+    if (!effectiveDialer) return null;
+    return resolveChainFrontSubAvailability(
+      { id: activeNode.id, chain_dialer: effectiveDialer },
+      unavailableSubMap,
+      nodeById,
+      groupById
+    );
+  }, [
+    activeNode,
+    topology?.relay_group_id,
+    topology?.front_id,
+    unavailableSubMap,
+    nodeById,
+    groupById,
+  ]);
 
   const relayGroupId =
     topology?.relay_group_id ??
@@ -328,14 +410,24 @@ export function ChainTopologyBar({
     }
   }, [activeNodeId, diagnosing]);
 
+  const handleReselectFront = useCallback(() => {
+    appActions.openNodesWorkspace("nodes", activeNode?.sub_id || null);
+  }, [activeNode]);
+
   if (!isChained) return null;
 
-  const isUnresolved = Boolean(topology?.unresolved);
+  const isBrokenLocally = Boolean(
+    activeNode && isChainDialerBroken(activeNode, nodeById, groupById)
+  );
+  const isUnresolved = Boolean(topology?.unresolved || isBrokenLocally);
+  const frontSubStatus = isUnresolved ? null : frontSubUnavailableStatus;
+  const isFrontSubExpired = frontSubStatus === "expired";
+  const isFrontSubUnavailable = frontSubStatus !== null;
   const sharedOtherCount = topology?.other_landing_count ?? 0;
   const entryLabel = resolveEntryLabel(effectiveEntryKind, runtime, diagCloudName);
   const landingLabel = activeNode?.name || runtime.active_node_name || "当前落地节点";
   const frontTitle = isUnresolved
-    ? "前置暂不可用（请检查前置池）"
+    ? dict.speedTest.chainTopologyFrontOfflineBtn
     : relayGroup
       ? formatGroupDisplayName(relayGroup.name)
       : displayFrontNode?.name || "未解析前置";
@@ -377,7 +469,11 @@ export function ChainTopologyBar({
       className={`rounded-xl border px-3 py-2 text-[11px] transition-colors ${
         isUnresolved
           ? "border-[var(--red)]/55 bg-[var(--red-soft)]/45"
-          : "border-[var(--accent)]/35 bg-[var(--accent-soft)]/30"
+          : isFrontSubExpired
+            ? "border-[var(--red)]/40 bg-[var(--red-soft)]/35"
+            : isFrontSubUnavailable
+              ? "border-[var(--amber)]/45 bg-[var(--amber-soft)]/40"
+              : "border-[var(--accent)]/35 bg-[var(--accent-soft)]/30"
       }`}
     >
       {/* Header row: Title + shared badge + diagnose button */}
@@ -385,16 +481,47 @@ export function ChainTopologyBar({
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <Link2
             className={`h-3.5 w-3.5 shrink-0 ${
-              isUnresolved ? "text-[var(--red)]" : "text-[var(--accent)]"
+              isUnresolved || isFrontSubExpired
+                ? "text-[var(--red)]"
+                : isFrontSubUnavailable
+                  ? "text-[var(--amber)]"
+                  : "text-[var(--accent)]"
             }`}
           />
           <span className="shrink-0 whitespace-nowrap font-semibold text-[var(--text)]">
             链式三跳路径
           </span>
           {isUnresolved && (
-            <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--red)]/45 bg-[var(--red-soft)] px-1.5 py-[1px] text-[10px] font-semibold text-[var(--red)]">
+            <span
+              data-testid="chain-unresolved-badge"
+              title={dict.speedTest.chainTopologyUnresolvedNotice}
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--red)]/45 bg-[var(--red-soft)] px-1.5 py-[1px] text-[10px] font-semibold text-[var(--red)]"
+            >
               <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
-              <span>前置目标暂不可用</span>
+              <span>{dict.speedTest.chainTopologyOfflineBadge}</span>
+            </span>
+          )}
+          {!isUnresolved && isFrontSubUnavailable && (
+            <span
+              data-testid="chain-front-sub-unavailable-badge"
+              data-front-sub-status={frontSubStatus}
+              title={
+                isFrontSubExpired
+                  ? dict.speedTest.chainTopologyFrontSubExpiredNotice
+                  : dict.speedTest.chainTopologyFrontSubExhaustedNotice
+              }
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-1.5 py-[1px] text-[10px] font-semibold ${
+                isFrontSubExpired
+                  ? "border-[var(--red)]/40 bg-[var(--red-soft)] text-[var(--red)]"
+                  : "border-[var(--amber)]/45 bg-[var(--amber-soft)] text-[var(--amber)]"
+              }`}
+            >
+              <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+              <span>
+                {isFrontSubExpired
+                  ? dict.speedTest.chainTopologyFrontSubExpiredBadge
+                  : dict.speedTest.chainTopologyFrontSubExhaustedBadge}
+              </span>
             </span>
           )}
           {!isUnresolved && sharedOtherCount > 0 && (
@@ -468,48 +595,67 @@ export function ChainTopologyBar({
         <ArrowRight className="h-3 w-3 shrink-0 text-[var(--muted)]" />
 
         {/* Hop 2: Front-hop node or group (+ optional quick switch for select group) */}
-        <div
-          className={`inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[10.5px] ${
-            isUnresolved
-              ? "border-[var(--red)]/50 bg-[var(--red-soft)]/50 text-[var(--red)]"
-              : "border-[var(--line-strong)] bg-[var(--card)] text-[var(--text)]"
-          }`}
-        >
-          <Layers
-            className={`h-3 w-3 shrink-0 ${
-              isUnresolved ? "text-[var(--red)]" : "text-[var(--accent)]"
+        {isUnresolved ? (
+          <button
+            type="button"
+            data-testid="chain-reselect-front-btn"
+            onClick={handleReselectFront}
+            title={dict.speedTest.chainTopologyUnresolvedNotice}
+            className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--red)]/55 bg-[var(--red-soft)]/70 px-2 py-0.5 text-[10.5px] font-semibold text-[var(--red)] transition-colors hover:bg-[var(--red)] hover:text-[var(--accent-ink)]"
+          >
+            <AlertTriangle className="h-3 w-3 shrink-0" />
+            <span className="max-w-[200px] truncate">{frontTitle}</span>
+          </button>
+        ) : (
+          <div
+            className={`inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg border bg-[var(--card)] px-2 py-0.5 text-[10.5px] text-[var(--text)] ${
+              isFrontSubExpired
+                ? "border-[var(--red)]/45"
+                : isFrontSubUnavailable
+                  ? "border-[var(--amber)]/50"
+                  : "border-[var(--line-strong)]"
             }`}
-          />
-          <span className="max-w-[165px] truncate font-medium" title={frontTitle}>
-            {frontTitle}
-          </span>
-          {!isUnresolved && relayGroup && displayFrontNode && frontSwitchOptions.length <= 1 && (
-            <span
-              className="max-w-[130px] truncate text-[10px] text-[var(--muted)]"
-              title={
-                diagVerifiedFrontId || topology?.selection_verified_live
-                  ? `当前前置：${displayFrontNode.name}`
-                  : `已保存前置（未实时核对）：${displayFrontNode.name}`
-              }
-            >
-              ({displayFrontNode.name})
+          >
+            <Layers
+              className={`h-3 w-3 shrink-0 ${
+                isFrontSubExpired
+                  ? "text-[var(--red)]"
+                  : isFrontSubUnavailable
+                    ? "text-[var(--amber)]"
+                    : "text-[var(--accent)]"
+              }`}
+            />
+            <span className="max-w-[165px] truncate font-medium" title={frontTitle}>
+              {frontTitle}
             </span>
-          )}
-          {!isUnresolved && relayGroupId && frontSwitchOptions.length > 1 && (
-            <div className="w-[136px] shrink-0">
-              <AppSelect
-                size="xs"
-                value={displayFrontId ?? ""}
-                disabled={switchingFront}
-                onChange={(val) => void handleQuickSwitchFront(val)}
-                options={frontSwitchOptions}
-                placeholder="切换前置"
-                aria-label="快速切换前置节点"
-                title="原地切换前置多选组当前节点（主路由保持不变）"
-              />
-            </div>
-          )}
-        </div>
+            {relayGroup && displayFrontNode && frontSwitchOptions.length <= 1 && (
+              <span
+                className="max-w-[130px] truncate text-[10px] text-[var(--muted)]"
+                title={
+                  diagVerifiedFrontId || topology?.selection_verified_live
+                    ? `当前前置：${displayFrontNode.name}`
+                    : `已保存前置（未实时核对）：${displayFrontNode.name}`
+                }
+              >
+                ({displayFrontNode.name})
+              </span>
+            )}
+            {relayGroupId && frontSwitchOptions.length > 1 && (
+              <div className="w-[136px] shrink-0">
+                <AppSelect
+                  size="xs"
+                  value={displayFrontId ?? ""}
+                  disabled={switchingFront}
+                  onChange={(val) => void handleQuickSwitchFront(val)}
+                  options={frontSwitchOptions}
+                  placeholder="切换前置"
+                  aria-label="快速切换前置节点"
+                  title="原地切换前置多选组当前节点（主路由保持不变）"
+                />
+              </div>
+            )}
+          </div>
+        )}
 
         <ArrowRight className="h-3 w-3 shrink-0 text-[var(--muted)]" />
 
@@ -522,6 +668,43 @@ export function ChainTopologyBar({
           <span className="max-w-[170px] truncate">{landingLabel}</span>
         </span>
       </div>
+
+      {/* Prominent clickable notice when upstream relay is offline (never falls back to direct) */}
+      {isUnresolved && (
+        <button
+          type="button"
+          data-testid="chain-unresolved-notice"
+          onClick={handleReselectFront}
+          className="mt-1.5 flex w-full cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--red)]/40 bg-[var(--red-soft)]/70 px-2.5 py-1 text-left text-[10.5px] font-medium text-[var(--red)] transition-colors hover:border-[var(--red)]/70 hover:bg-[var(--red-soft)]"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 break-words">
+            {dict.speedTest.chainTopologyUnresolvedNotice}
+          </span>
+        </button>
+      )}
+
+      {/* Soft actionable notice when front relay or all enabled front pool members belong to expired/exhausted subscriptions */}
+      {!isUnresolved && isFrontSubUnavailable && (
+        <button
+          type="button"
+          data-testid="chain-front-sub-unavailable-notice"
+          data-front-sub-status={frontSubStatus}
+          onClick={handleReselectFront}
+          className={`mt-1.5 flex w-full cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-left text-[10.5px] font-medium transition-colors ${
+            isFrontSubExpired
+              ? "border-[var(--red)]/35 bg-[var(--red-soft)]/55 text-[var(--red)] hover:border-[var(--red)]/60 hover:bg-[var(--red-soft)]"
+              : "border-[var(--amber)]/40 bg-[var(--amber-soft)]/60 text-[var(--amber)] hover:border-[var(--amber)]/65 hover:bg-[var(--amber-soft)]"
+          }`}
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 break-words">
+            {isFrontSubExpired
+              ? dict.speedTest.chainTopologyFrontSubExpiredNotice
+              : dict.speedTest.chainTopologyFrontSubExhaustedNotice}
+          </span>
+        </button>
+      )}
 
       {/* Error feedback */}
       {diagError && (

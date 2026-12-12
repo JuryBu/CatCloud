@@ -1,5 +1,5 @@
 use super::helpers::{
-    allocate_unique_node_id, bool_to_int, clear_dangling_chain_dialers_in_tx,
+    allocate_unique_node_id, bool_to_int, clear_dangling_chain_dialers_with_policy_in_tx,
     load_all_node_ids_in_tx, load_foreign_node_ids_in_tx, load_node_ids_for_subscription_in_tx,
     load_nodes_for_subscription_in_tx, migrate_newer_probe_results_in_tx,
     normalize_server_host_key, pick_earlier_expiry, reconcile_chain_dialer_on_node_changes_in_tx,
@@ -444,7 +444,7 @@ impl Storage {
                         None,
                     )?;
                 }
-                clear_dangling_chain_dialers_in_tx(&tx)?;
+                clear_dangling_chain_dialers_with_policy_in_tx(&tx, true)?;
 
                 let total_count = kept_count + added_count;
                 SubscriptionNodesUpdateResult {

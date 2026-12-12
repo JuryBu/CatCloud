@@ -14,6 +14,7 @@ use catcloud_core::models::MultiGroupMode;
 use catcloud_core::models::ProxyNode;
 use catcloud_core::models::SubscriptionKind;
 use catcloud_core::models::SubscriptionRecord;
+use catcloud_core::models::SubscriptionUnavailableReason;
 use catcloud_core::models::pick_smart_default_node_id;
 use catcloud_core::models::validate_chain_dialer_bindings;
 use catcloud_core::models::validate_group_chain_safety;
@@ -36,7 +37,7 @@ use catcloud_core::subscription::FetchedSubscriptionTraffic;
 use catcloud_core::subscription::ParsedSubscription;
 use catcloud_core::subscription::SubscriptionPayloadFormat;
 use catcloud_core::subscription::TrafficFetchError;
-use catcloud_core::subscription::apply_parsed_subscription;
+use catcloud_core::subscription::apply_parsed_subscription_with_report;
 use catcloud_core::subscription::fetch_subscription_traffic_only_with_fallback;
 use catcloud_core::subscription::inspect_process_source as core_inspect_process_source;
 use catcloud_core::subscription::invoke_external_adapter;
@@ -56,6 +57,9 @@ use crate::commands::core_lifecycle::stop_core_for_rollback_internal;
 use crate::commands::core_lifecycle::trigger_reload_if_running;
 use crate::commands::groups_strategy::ensure_default_group_if_empty;
 use crate::commands::preaccel::spawn_refresh_443_entry_geo;
+use crate::commands::strategy_rank::active_node_unavailable_reason_zh;
+use crate::commands::strategy_rank::effective_nodes_for_group_selection;
+use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime;
 use crate::commands::state::AppState;
 use crate::commands::state::EVENT_SUBSCRIPTIONS_UPDATED;
 use crate::commands::state::SubRefreshGuard;
@@ -1890,6 +1894,10 @@ pub struct RefreshAllResult {
     pub succeeded: usize,
     pub failed: usize,
     pub traffic_only_locked: usize,
+    #[serde(default)]
+    pub broken_chain_count: usize,
+    #[serde(default)]
+    pub broken_chain_node_names: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -2085,6 +2093,49 @@ fn apply_subscription_traffic_fetch_outcome(
             match db_res {
                 Ok((true, persisted)) => {
                     state.clear_sub_traffic_backoff_for_sub(&sub.id);
+                    let now_utc = Utc::now();
+                    let prev_unavail = sub.unavailable_reason_at(now_utc);
+                    let next_unavail = persisted
+                        .as_ref()
+                        .and_then(|s| s.unavailable_reason_at(now_utc));
+                    if prev_unavail != next_unavail {
+                        match next_unavail {
+                            Some(SubscriptionUnavailableReason::Exhausted) => {
+                                state.log_app_event(
+                                    "warn",
+                                    "订阅守护",
+                                    &format!(
+                                        "检测到订阅「{}」流量已耗尽，已通知守护引擎优先避开该订阅节点并平滑切换健康备线（保留原订阅与多选组成员）",
+                                        sub.name
+                                    ),
+                                );
+                                state.request_watchdog_subscription_reconcile();
+                            }
+                            Some(SubscriptionUnavailableReason::Expired) => {
+                                state.log_app_event(
+                                    "warn",
+                                    "订阅守护",
+                                    &format!(
+                                        "检测到订阅「{}」已到期，已通知守护引擎优先避开该订阅节点并平滑切换健康备线（保留原订阅与多选组成员）",
+                                        sub.name
+                                    ),
+                                );
+                                state.request_watchdog_subscription_reconcile();
+                            }
+                            None if prev_unavail.is_some() => {
+                                state.log_app_event(
+                                    "info",
+                                    "订阅守护",
+                                    &format!(
+                                        "订阅「{}」流量/有效期已恢复正常，其节点已自动重新纳入健康选池",
+                                        sub.name
+                                    ),
+                                );
+                                state.request_watchdog_subscription_reconcile();
+                            }
+                            None => {}
+                        }
+                    }
                     let res = RefreshSubTrafficResult {
                         sub_id: sub.id.clone(),
                         updated: true,
@@ -2734,13 +2785,34 @@ async fn refresh_single_subscription_inner(
     };
 
     let has_userinfo = parsed.userinfo.is_some();
-    let node_count = {
+    let (node_count, broken_chain_node_names) = {
         let mut db = state.storage.lock().map_err(|e| {
             tracing::warn!(error = %app_log::sanitize_log_line(&e.to_string()), "锁定订阅数据库失败");
             "本地数据库繁忙，请稍后重试".to_string()
         })?;
-        apply_parsed_subscription(&mut db, sub, &parsed)
-            .map_err(|e| format_subscription_error_zh(&e.to_string()))?
+        let report = apply_parsed_subscription_with_report(&mut db, sub, &parsed)
+            .map_err(|e| format_subscription_error_zh(&e.to_string()))?;
+        let broken_names: Vec<String> = if report.preserved_broken_chain_landing_ids.is_empty() {
+            Vec::new()
+        } else {
+            let all_nodes = db.list_nodes().unwrap_or_default();
+            let by_id: HashMap<&str, &str> = all_nodes
+                .iter()
+                .map(|n| (n.id.as_str(), n.name.as_str()))
+                .collect();
+            report
+                .preserved_broken_chain_landing_ids
+                .iter()
+                .map(|id| {
+                    by_id
+                        .get(id.as_str())
+                        .copied()
+                        .unwrap_or(id.as_str())
+                        .to_string()
+                })
+                .collect()
+        };
+        (report.node_count, broken_names)
     };
     if has_userinfo {
         state.clear_sub_traffic_backoff_for_sub(&sub.id);
@@ -2750,7 +2822,9 @@ async fn refresh_single_subscription_inner(
         "sub_id": sub.id,
         "node_count": node_count,
         "updated_at": Utc::now().to_rfc3339(),
-        "warnings": parsed.warnings
+        "warnings": parsed.warnings,
+        "broken_chain_count": broken_chain_node_names.len(),
+        "broken_chain_node_names": broken_chain_node_names,
     }))
 }
 
@@ -2826,9 +2900,37 @@ pub async fn refresh_subscription(
                     sub.name, new_count, change_desc
                 ),
             );
+            let broken_chain_count = val
+                .get("broken_chain_count")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(0);
+            if broken_chain_count > 0 {
+                let names_preview = val
+                    .get("broken_chain_node_names")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str())
+                            .take(5)
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    })
+                    .unwrap_or_default();
+                state.log_app_event(
+                    "warn",
+                    "订阅保护",
+                    &format!(
+                        "刷新订阅「{}」时有 {} 个链式落地节点的原前置已下线，已保留链式意图并自动避让直连（{}），请重新绑定前置节点",
+                        sub.name, broken_chain_count, names_preview
+                    ),
+                );
+            }
             let _ = remap_active_single_node_id_if_needed(&state, &HashMap::new());
+            reconcile_groups_off_unavailable_active_before_reload(&state);
             prune_node_health_pool_from_db(&state);
             let _ = trigger_reload_if_running(&app, &state, false).await;
+            state.request_watchdog_subscription_reconcile();
             let cfg = state.snapshot_config();
             emit_groups_updated(&app);
             emit_nodes_updated(&app);
@@ -2858,6 +2960,8 @@ pub async fn refresh_all_subscriptions(
     let mut nodes_updated_subs = 0usize;
     let mut any_sub_meta_mutated = false;
     let mut total_nodes = 0usize;
+    let mut broken_chain_names_seen: HashSet<String> = HashSet::new();
+    let mut broken_chain_node_names: Vec<String> = Vec::new();
     let mut errors = Vec::new();
     for sub in subs.into_iter().filter(|s| s.enabled) {
         if is_local_chain_clones_sub(&sub.id) {
@@ -2917,6 +3021,41 @@ pub async fn refresh_all_subscriptions(
                 nodes_updated_subs += 1;
                 any_sub_meta_mutated = true;
                 total_nodes += v.get("node_count").and_then(|c| c.as_u64()).unwrap_or(0) as usize;
+                let sub_broken = v
+                    .get("broken_chain_count")
+                    .and_then(|c| c.as_u64())
+                    .unwrap_or(0) as usize;
+                if sub_broken > 0 {
+                    let sub_broken_names: Vec<String> = v
+                        .get("broken_chain_node_names")
+                        .and_then(|arr| arr.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.as_str())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for name in &sub_broken_names {
+                        if broken_chain_names_seen.insert(name.clone()) {
+                            broken_chain_node_names.push(name.clone());
+                        }
+                    }
+                    let names_preview = sub_broken_names
+                        .iter()
+                        .take(5)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    state.log_app_event(
+                        "warn",
+                        "订阅保护",
+                        &format!(
+                            "批量刷新订阅「{}」时有 {} 个链式落地节点的原前置已下线，已保留链式意图并自动避让直连（{}），请重新绑定前置节点",
+                            sub.name, sub_broken, names_preview
+                        ),
+                    );
+                }
             }
             Err(err) => {
                 failed += 1;
@@ -2944,8 +3083,10 @@ pub async fn refresh_all_subscriptions(
     }
     if nodes_updated_subs > 0 {
         let _ = remap_active_single_node_id_if_needed(&state, &HashMap::new());
+        reconcile_groups_off_unavailable_active_before_reload(&state);
         prune_node_health_pool_from_db(&state);
         let _ = trigger_reload_if_running(&app, &state, false).await;
+        state.request_watchdog_subscription_reconcile();
         let cfg = state.snapshot_config();
         emit_groups_updated(&app);
         emit_nodes_updated(&app);
@@ -2959,14 +3100,106 @@ pub async fn refresh_all_subscriptions(
         emit_subscriptions_updated(&app);
         refresh_tray(&app, &state);
     }
+    let broken_chain_count = broken_chain_node_names.len();
     Ok(RefreshAllResult {
         refreshed,
         total_nodes,
         succeeded,
         failed,
         traffic_only_locked,
+        broken_chain_count,
+        broken_chain_node_names,
         errors,
     })
+}
+
+/// Immediately rotate any group whose persisted `active_node_id` just became broken-chain or
+/// belongs to an exhausted/expired subscription onto a healthy in-group backup BEFORE compiling
+/// and reloading Mihomo, closing any reload-time direct-egress leak window.
+fn reconcile_groups_off_unavailable_active_before_reload(state: &AppState) {
+    let health_pool = state.snapshot_node_health_pool();
+    let now_inst = std::time::Instant::now();
+    let now_utc = Utc::now();
+    let rotated: Vec<(String, String, String, String)> = {
+        let Ok(db) = state.storage.lock() else {
+            return;
+        };
+        let Ok(nodes) = db.list_nodes() else {
+            return;
+        };
+        let Ok(subs) = db.list_subscriptions() else {
+            return;
+        };
+        let Ok(mut groups) = db.list_multi_groups() else {
+            return;
+        };
+        let all_groups_snap = groups.clone();
+        let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let mut rotated = Vec::new();
+        for group in &mut groups {
+            let Some(active_id) = group.active_node_id.clone() else {
+                continue;
+            };
+            let Some(reason_zh) = active_node_unavailable_reason_zh(
+                &active_id,
+                &nodes,
+                &subs,
+                &all_groups_snap,
+                now_utc,
+            ) else {
+                continue;
+            };
+            let (effective_nodes, excl) = effective_nodes_for_group_selection(
+                group,
+                &nodes,
+                &subs,
+                &all_groups_snap,
+                now_utc,
+            );
+            if excl.all_excluded_fallback {
+                continue;
+            }
+            let snaps = db
+                .get_probe_snapshots_batch(&node_ids, group.primary_probe_id.as_deref())
+                .unwrap_or_default();
+            let prev_active = group.active_node_id.clone();
+            if let Some(dec) = reconcile_group_best_node_in_memory_with_runtime(
+                group,
+                &effective_nodes,
+                &snaps,
+                Some(&health_pool),
+                now_inst,
+            ) {
+                if group.active_node_id != prev_active
+                    && db
+                        .update_multi_group_runtime(
+                            &group.id,
+                            group.active_node_id.as_deref(),
+                            &group.state,
+                            group.escalated_since.as_deref(),
+                        )
+                        .is_ok()
+                {
+                    rotated.push((
+                        group.name.clone(),
+                        dec.from_node_name,
+                        dec.to_node_name,
+                        reason_zh,
+                    ));
+                }
+            }
+        }
+        rotated
+    };
+    for (gname, from_name, to_name, reason_zh) in rotated {
+        state.log_app_event(
+            "info",
+            "订阅守护",
+            &format!(
+                "订阅刷新重载前，分组「{gname}」原节点「{from_name}」{reason_zh}，已提前切离至健康候选「{to_name}」（原节点保留在组内）"
+            ),
+        );
+    }
 }
 
 

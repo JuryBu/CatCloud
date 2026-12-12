@@ -7,7 +7,13 @@ use catcloud_core::models::MultiGroupMode;
 use catcloud_core::models::NodeSummary;
 use catcloud_core::models::ProbeSnapshot;
 use catcloud_core::models::ProxyNode;
+use catcloud_core::models::SubscriptionRecord;
+use catcloud_core::models::SubscriptionUnavailableReason;
+use catcloud_core::models::collect_broken_chain_node_ids;
+use catcloud_core::models::collect_chain_nodes_blocked_by_unavailable_subs;
+use catcloud_core::models::collect_unavailable_subscription_ids;
 use catcloud_core::models::node_instability_tier;
+use chrono::{DateTime, Utc};
 use catcloud_core::strategy::evaluator::TriggerRuleHit;
 use catcloud_core::strategy::evaluator::build_eval_context_for_probe;
 use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
@@ -1084,6 +1090,199 @@ pub(crate) fn pick_group_candidates_with_cooldown(
     )
 }
 
+
+/// Summary of nodes gracefully excluded from healthy auto-selection / guard sweeps because
+/// their subscription is exhausted/expired or their explicit chain upstream is missing/broken.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SelectionExclusionSummary {
+    pub(crate) exhausted_sub_nodes: usize,
+    pub(crate) expired_sub_nodes: usize,
+    pub(crate) broken_chain_nodes: usize,
+    pub(crate) all_excluded_fallback: bool,
+}
+
+/// Produce a selection-time node view for `group` that gracefully excludes nodes whose owning
+/// subscription (or sole chain upstream) is definitively exhausted/expired, or whose explicit
+/// `chain_dialer` target is broken/missing, WITHOUT deleting subscriptions or group members.
+///
+/// Safety net: if every enabled candidate in `group` would be excluded, falls back to the
+/// original `nodes` slice (setting `all_excluded_fallback = true`) so the group never degrades
+/// into an empty pool.
+pub(crate) fn effective_nodes_for_group_selection(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    subs: &[SubscriptionRecord],
+    all_groups: &[MultiGroup],
+    now_utc: DateTime<Utc>,
+) -> (Vec<ProxyNode>, SelectionExclusionSummary) {
+    let unavailable_subs = collect_unavailable_subscription_ids(subs, now_utc);
+    let broken_chain_ids = collect_broken_chain_node_ids(nodes, all_groups);
+    let chain_blocked_by_sub =
+        collect_chain_nodes_blocked_by_unavailable_subs(nodes, all_groups, &unavailable_subs);
+
+    if unavailable_subs.is_empty() && broken_chain_ids.is_empty() {
+        return (nodes.to_vec(), SelectionExclusionSummary::default());
+    }
+
+    let mut summary = SelectionExclusionSummary::default();
+    let mut broken_excluded_ids: HashSet<&str> = HashSet::new();
+    let mut sub_excluded_ids: HashSet<&str> = HashSet::new();
+    let mut healthy_candidate_count = 0usize;
+
+    for node in nodes {
+        if !node.enabled || !is_valid_group_member(group, &node.id, nodes) {
+            continue;
+        }
+        if broken_chain_ids.contains(&node.id) {
+            summary.broken_chain_nodes += 1;
+            broken_excluded_ids.insert(node.id.as_str());
+        } else if let Some(&reason) = unavailable_subs
+            .get(&node.sub_id)
+            .or_else(|| chain_blocked_by_sub.get(&node.id))
+        {
+            match reason {
+                SubscriptionUnavailableReason::Exhausted => summary.exhausted_sub_nodes += 1,
+                SubscriptionUnavailableReason::Expired => summary.expired_sub_nodes += 1,
+            }
+            sub_excluded_ids.insert(node.id.as_str());
+        } else {
+            healthy_candidate_count += 1;
+        }
+    }
+
+    if broken_excluded_ids.is_empty() && sub_excluded_ids.is_empty() {
+        return (nodes.to_vec(), summary);
+    }
+
+    if healthy_candidate_count == 0 {
+        summary.all_excluded_fallback = true;
+        // Safety net: if non-broken members exist (even from exhausted/expired subs), keep
+        // broken-chain landing nodes excluded so they NEVER silently fall back to direct egress!
+        if !sub_excluded_ids.is_empty() && !broken_excluded_ids.is_empty() {
+            let filtered = nodes
+                .iter()
+                .map(|node| {
+                    if broken_excluded_ids.contains(node.id.as_str()) {
+                        let mut cloned = node.clone();
+                        cloned.enabled = false;
+                        cloned
+                    } else {
+                        node.clone()
+                    }
+                })
+                .collect();
+            return (filtered, summary);
+        }
+        return (nodes.to_vec(), summary);
+    }
+
+    let filtered = nodes
+        .iter()
+        .map(|node| {
+            if broken_excluded_ids.contains(node.id.as_str())
+                || sub_excluded_ids.contains(node.id.as_str())
+            {
+                let mut cloned = node.clone();
+                cloned.enabled = false;
+                cloned
+            } else {
+                node.clone()
+            }
+        })
+        .collect();
+    (filtered, summary)
+}
+
+/// Filter `nodes` for single-node "switch next best" selection, avoiding nodes whose subscription
+/// (or sole chain upstream) is exhausted/expired or whose chain dialer is broken. Falls back to
+/// non-broken nodes first (then original list) if every enabled node is unavailable.
+pub(crate) fn effective_nodes_for_single_selection(
+    nodes: &[ProxyNode],
+    subs: &[SubscriptionRecord],
+    all_groups: &[MultiGroup],
+    now_utc: DateTime<Utc>,
+) -> Vec<ProxyNode> {
+    let unavailable_subs = collect_unavailable_subscription_ids(subs, now_utc);
+    let broken_chain_ids = collect_broken_chain_node_ids(nodes, all_groups);
+    let chain_blocked_by_sub =
+        collect_chain_nodes_blocked_by_unavailable_subs(nodes, all_groups, &unavailable_subs);
+    if unavailable_subs.is_empty() && broken_chain_ids.is_empty() {
+        return nodes.to_vec();
+    }
+    let mut broken_ids: HashSet<&str> = HashSet::new();
+    let mut sub_ids: HashSet<&str> = HashSet::new();
+    let mut healthy_count = 0usize;
+    for node in nodes.iter().filter(|n| n.enabled) {
+        if broken_chain_ids.contains(&node.id) {
+            broken_ids.insert(node.id.as_str());
+        } else if unavailable_subs.contains_key(&node.sub_id)
+            || chain_blocked_by_sub.contains_key(&node.id)
+        {
+            sub_ids.insert(node.id.as_str());
+        } else {
+            healthy_count += 1;
+        }
+    }
+    if healthy_count == 0 {
+        if !sub_ids.is_empty() && !broken_ids.is_empty() {
+            return nodes
+                .iter()
+                .map(|n| {
+                    let mut c = n.clone();
+                    if broken_ids.contains(n.id.as_str()) {
+                        c.enabled = false;
+                    }
+                    c
+                })
+                .collect();
+        }
+        return nodes.to_vec();
+    }
+    nodes
+        .iter()
+        .map(|n| {
+            let mut c = n.clone();
+            if broken_ids.contains(n.id.as_str()) || sub_ids.contains(n.id.as_str()) {
+                c.enabled = false;
+            }
+            c
+        })
+        .collect()
+}
+
+/// Explain why a specific active node should be gracefully rotated out when healthy alternatives
+/// exist in the same group (returns `None` if the node's subscription and chain upstream are healthy).
+pub(crate) fn active_node_unavailable_reason_zh(
+    active_node_id: &str,
+    nodes: &[ProxyNode],
+    subs: &[SubscriptionRecord],
+    all_groups: &[MultiGroup],
+    now_utc: DateTime<Utc>,
+) -> Option<String> {
+    let node = nodes.iter().find(|n| n.id == active_node_id)?;
+    let unavailable_subs = collect_unavailable_subscription_ids(subs, now_utc);
+    let broken_chain_ids = collect_broken_chain_node_ids(nodes, all_groups);
+    if broken_chain_ids.contains(&node.id) {
+        return Some("链式前置节点已下线或失效（已保留链式意图，自动避让直连）".to_string());
+    }
+    if let Some(&reason) = unavailable_subs.get(&node.sub_id) {
+        let sub_name = subs
+            .iter()
+            .find(|s| s.id == node.sub_id)
+            .map(|s| s.name.as_str())
+            .unwrap_or("所属订阅");
+        return Some(format!("订阅「{sub_name}」{}，已自动避让", reason.label_zh()));
+    }
+    let chain_blocked =
+        collect_chain_nodes_blocked_by_unavailable_subs(nodes, all_groups, &unavailable_subs);
+    if let Some(&reason) = chain_blocked.get(&node.id) {
+        return Some(format!(
+            "链式前置所属订阅{}，已自动避让",
+            reason.label_zh()
+        ));
+    }
+    None
+}
 
 /// Sanitize a group's `active_node_id`: when `!group.member_node_ids.is_empty()` and
 /// `group.active_node_id` is missing, removed from `member_node_ids`, or disabled, replace it
@@ -2456,6 +2655,241 @@ mod tests {
         )
         .expect("failed active node should switch to healthy backup");
         assert_eq!(dec.to_node_id, "n-healthy");
+    }
+
+    #[test]
+    fn subscription_unavailability_and_broken_chain_selection_guard() {
+        use catcloud_core::models::ChainDialerTarget;
+
+        let now_utc = chrono::DateTime::parse_from_rfc3339("2026-12-13T06:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let mk_sub = |id: &str, name: &str, used: u64, total: u64, exp: Option<&str>| {
+            SubscriptionRecord {
+                id: id.to_string(),
+                name: name.to_string(),
+                kind: catcloud_core::models::SubscriptionKind::Url,
+                url_or_cmd: "https://example.invalid/sub".to_string(),
+                enabled: true,
+                traffic_used_bytes: used,
+                traffic_total_bytes: total,
+                expires_at: exp.map(str::to_string),
+                ..Default::default()
+            }
+        };
+
+        let mut sub_exhausted = mk_sub("sub-exh", "耗尽订阅", 288_010_000, 288_000_000, Some("2027-01-03T00:00:00Z"));
+        let sub_expired = mk_sub("sub-exp", "到期订阅", 10_000, 100_000_000, Some("2026-12-13T01:03:00Z"));
+        let sub_unknown_total = mk_sub("sub-unk", "无总量订阅", 999_999, 0, Some("not-a-timestamp"));
+        let sub_healthy = mk_sub("sub-ok", "健康订阅", 10_000, 500_000_000, Some("2027-03-07T00:00:00Z"));
+
+        assert_eq!(
+            sub_exhausted.unavailable_reason_at(now_utc),
+            Some(SubscriptionUnavailableReason::Exhausted)
+        );
+        assert_eq!(
+            sub_expired.unavailable_reason_at(now_utc),
+            Some(SubscriptionUnavailableReason::Expired)
+        );
+        // Zero total or malformed expiry MUST NEVER trigger false exclusion.
+        assert_eq!(sub_unknown_total.unavailable_reason_at(now_utc), None);
+        assert_eq!(sub_healthy.unavailable_reason_at(now_utc), None);
+
+        let mk_sub_node = |id: &str, sub_id: &str, name: &str, chain: Option<ChainDialerTarget>| {
+            let mut n = mk_node(id, name);
+            n.sub_id = sub_id.to_string();
+            n.chain_dialer = chain;
+            n
+        };
+
+        let n_exhausted = mk_sub_node("n-exh", "sub-exh", "耗尽高速节点", None);
+        let n_expired = mk_sub_node("n-exp", "sub-exp", "到期节点", None);
+        let n_healthy = mk_sub_node("n-ok", "sub-ok", "健康节点", None);
+        let n_broken_chain = mk_sub_node(
+            "n-broken",
+            "sub-ok",
+            "断链家宽",
+            Some(ChainDialerTarget::Node {
+                node_id: "vanished-front".to_string(),
+            }),
+        );
+        let n_chain_exh_single = mk_sub_node(
+            "n-chain-exh-single",
+            "sub-ok",
+            "单前置耗尽家宽",
+            Some(ChainDialerTarget::Node {
+                node_id: "front-exh".to_string(),
+            }),
+        );
+        let n_front_exh = mk_sub_node("front-exh", "sub-exh", "耗尽香港前置", None);
+        let n_front_ok = mk_sub_node("front-ok", "sub-ok", "健康香港前置", None);
+        let n_chain_all_exh_grp = mk_sub_node(
+            "n-chain-exh-grp",
+            "sub-ok",
+            "全耗尽前置池家宽",
+            Some(ChainDialerTarget::Group {
+                group_id: "g-front-exh".to_string(),
+            }),
+        );
+        let n_chain_mixed_grp = mk_sub_node(
+            "n-chain-mixed-grp",
+            "sub-ok",
+            "跨家前置池家宽",
+            Some(ChainDialerTarget::Group {
+                group_id: "g-front-mixed".to_string(),
+            }),
+        );
+
+        let g_front_exh = MultiGroup {
+            id: "g-front-exh".to_string(),
+            name: "全耗尽前置池".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["front-exh".to_string()],
+            active_node_id: Some("front-exh".to_string()),
+            ..Default::default()
+        };
+        let g_front_mixed = MultiGroup {
+            id: "g-front-mixed".to_string(),
+            name: "跨家前置池".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["front-exh".to_string(), "front-ok".to_string()],
+            active_node_id: Some("front-ok".to_string()),
+            ..Default::default()
+        };
+        let mut g_main = MultiGroup {
+            id: "g-main".to_string(),
+            name: "台湾多选组".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec![
+                "n-exh".to_string(),
+                "n-exp".to_string(),
+                "n-broken".to_string(),
+                "n-chain-exh-single".to_string(),
+                "n-chain-exh-grp".to_string(),
+                "n-chain-mixed-grp".to_string(),
+                "n-ok".to_string(),
+            ],
+            active_node_id: Some("n-exh".to_string()),
+            ..Default::default()
+        };
+
+        let nodes = vec![
+            n_exhausted,
+            n_expired,
+            n_healthy,
+            n_broken_chain,
+            n_chain_exh_single,
+            n_front_exh,
+            n_front_ok,
+            n_chain_all_exh_grp,
+            n_chain_mixed_grp,
+        ];
+        let all_groups = vec![g_front_exh.clone(), g_front_mixed.clone(), g_main.clone()];
+        let subs = vec![
+            sub_exhausted.clone(),
+            sub_expired.clone(),
+            sub_unknown_total.clone(),
+            sub_healthy.clone(),
+        ];
+
+        // Even when exhausted node has the highest historical speed, selection excludes it cleanly.
+        let mut snaps = HashMap::new();
+        for (id, up) in [
+            ("n-exh", 50.0),
+            ("n-exp", 45.0),
+            ("n-broken", 40.0),
+            ("n-chain-exh-single", 38.0),
+            ("n-chain-exh-grp", 36.0),
+            ("n-chain-mixed-grp", 20.0),
+            ("n-ok", 15.0),
+        ] {
+            snaps.insert(
+                id.to_string(),
+                ProbeSnapshot {
+                    node_id: id.to_string(),
+                    tested_at: "2026-12-13T05:00:00Z".to_string(),
+                    ok: true,
+                    latency_ms: Some(50.0),
+                    up_mbps: Some(up),
+                    down_mbps: Some(100.0),
+                    google_clean: Some(true),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let (eff, summary) =
+            effective_nodes_for_group_selection(&g_main, &nodes, &subs, &all_groups, now_utc);
+        assert!(!summary.all_excluded_fallback);
+        assert_eq!(summary.broken_chain_nodes, 1);
+        assert_eq!(summary.exhausted_sub_nodes, 3); // n-exh + n-chain-exh-single + n-chain-exh-grp
+        assert_eq!(summary.expired_sub_nodes, 1); // n-exp
+        // Cross-vendor chain landing still has `front-ok`, so it stays enabled!
+        assert!(eff.iter().find(|n| n.id == "n-chain-mixed-grp").unwrap().enabled);
+        assert!(eff.iter().find(|n| n.id == "n-ok").unwrap().enabled);
+        assert!(!eff.iter().find(|n| n.id == "n-exh").unwrap().enabled);
+        assert!(!eff.iter().find(|n| n.id == "n-broken").unwrap().enabled);
+
+        // Reconcile smoothly rotates active node off exhausted subscription onto healthy candidate
+        // WITHOUT mutating `g_main.member_node_ids`.
+        let orig_members = g_main.member_node_ids.clone();
+        let dec = reconcile_group_best_node_in_memory(&mut g_main, &eff, &snaps)
+            .expect("exhausted active node must gracefully rotate to healthy peer");
+        assert_eq!(dec.to_node_id, "n-chain-mixed-grp");
+        assert_eq!(g_main.member_node_ids, orig_members);
+
+        // Human-readable active unavailable reason checks.
+        assert!(active_node_unavailable_reason_zh("n-exh", &nodes, &subs, &all_groups, now_utc)
+            .unwrap()
+            .contains("流量已用尽"));
+        assert!(active_node_unavailable_reason_zh("n-exp", &nodes, &subs, &all_groups, now_utc)
+            .unwrap()
+            .contains("已到期"));
+        assert!(active_node_unavailable_reason_zh("n-broken", &nodes, &subs, &all_groups, now_utc)
+            .unwrap()
+            .contains("链式前置"));
+        assert!(active_node_unavailable_reason_zh("n-chain-exh-single", &nodes, &subs, &all_groups, now_utc)
+            .unwrap()
+            .contains("流量已用尽"));
+        assert!(active_node_unavailable_reason_zh("n-chain-mixed-grp", &nodes, &subs, &all_groups, now_utc).is_none());
+        assert!(active_node_unavailable_reason_zh("n-ok", &nodes, &subs, &all_groups, now_utc).is_none());
+
+        // Resetting quota automatically restores the subscription's nodes to healthy selection!
+        sub_exhausted.traffic_used_bytes = 0;
+        let subs_reset = vec![
+            sub_exhausted,
+            sub_expired,
+            sub_unknown_total,
+            sub_healthy,
+        ];
+        let (eff_after_reset, summary_reset) =
+            effective_nodes_for_group_selection(&g_main, &nodes, &subs_reset, &all_groups, now_utc);
+        assert_eq!(summary_reset.exhausted_sub_nodes, 0);
+        assert!(eff_after_reset.iter().find(|n| n.id == "n-exh").unwrap().enabled);
+        assert_eq!(
+            pick_best_group_candidate(&g_main, &eff_after_reset, &snaps, None).as_deref(),
+            Some("n-exh")
+        );
+
+        // Safety fallback: if ALL members are unavailable, restore non-broken members FIRST while
+        // keeping broken-chain nodes excluded so they never silently downgrade to direct egress.
+        let g_all_bad = MultiGroup {
+            id: "g-all-bad".to_string(),
+            name: "全失效组".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec!["n-exp".to_string(), "n-broken".to_string()],
+            active_node_id: Some("n-exp".to_string()),
+            ..Default::default()
+        };
+        let (eff_fallback, summary_fb) =
+            effective_nodes_for_group_selection(&g_all_bad, &nodes, &subs_reset, &all_groups, now_utc);
+        assert!(summary_fb.all_excluded_fallback);
+        assert!(eff_fallback.iter().find(|n| n.id == "n-exp").unwrap().enabled);
+        assert!(
+            !eff_fallback.iter().find(|n| n.id == "n-broken").unwrap().enabled,
+            "all-excluded fallback must keep broken-chain node disabled when non-broken member exists"
+        );
     }
 }
 

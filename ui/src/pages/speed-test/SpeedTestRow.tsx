@@ -50,6 +50,7 @@ import { resolveNodePreAccelDisposition } from "../../utils/preaccelStatus";
 import { summarizeProbeFailureCompact } from "../../utils/probeMetricsDisplay";
 import { hasRealProbeData } from "../../utils/probeSnapshotMerge";
 import { getNodeInstabilityBadgeInfo } from "../../utils/quickNodeSort";
+import type { SubscriptionAvailability } from "../../utils/subscriptionAvailability";
 
 export interface ProbeTimestampIdSets {
   latencyIds: ReadonlySet<string>;
@@ -190,6 +191,8 @@ export interface SpeedTestRowProps {
   regionCode: string;
   regionLabel: string;
   chainLabel: string | null;
+  subAvailability?: SubscriptionAvailability;
+  isChainDialerBroken?: boolean;
   sameServerCount: number;
   uiLang: UiLanguage;
   isSelected: boolean;
@@ -283,6 +286,8 @@ function areSpeedTestRowPropsEqual(
     prev.regionCode === next.regionCode &&
     prev.regionLabel === next.regionLabel &&
     prev.chainLabel === next.chainLabel &&
+    prev.subAvailability === next.subAvailability &&
+    prev.isChainDialerBroken === next.isChainDialerBroken &&
     prev.sameServerCount === next.sameServerCount &&
     prev.uiLang === next.uiLang &&
     prev.isSelected === next.isSelected &&
@@ -518,6 +523,8 @@ function SpeedTestRowInner({
   regionCode,
   regionLabel,
   chainLabel,
+  subAvailability = "healthy",
+  isChainDialerBroken = false,
   sameServerCount,
   uiLang,
   isSelected,
@@ -727,24 +734,55 @@ function SpeedTestRowInner({
               </span>
             )
           )}
-          {node.chain_dialer && chainLabel && (
+          {node.chain_dialer && (isChainDialerBroken || chainLabel) && (
             <button
               type="button"
               data-testid="speedtest-row-chain-badge"
+              data-chain-broken={isChainDialerBroken ? "true" : "false"}
               onMouseDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
                 onOpenChainModal?.(node);
               }}
-              title={formatI18nTemplate(dict.speedTest.chainBadgeTooltip, {
-                target: chainLabel,
-              })}
-              className="max-w-[116px] shrink-0 truncate whitespace-nowrap rounded-full border border-[var(--sky)]/35 bg-[var(--sky-soft)] px-1.5 py-0.2 text-[9.5px] font-medium text-[var(--sky)] transition-opacity hover:opacity-80"
+              title={
+                isChainDialerBroken
+                  ? dict.speedTest.chainBrokenTooltip
+                  : formatI18nTemplate(dict.speedTest.chainBadgeTooltip, {
+                      target: chainLabel ?? "",
+                    })
+              }
+              className={
+                isChainDialerBroken
+                  ? "max-w-[132px] shrink-0 truncate whitespace-nowrap rounded-full border border-[var(--red)]/45 bg-[var(--red-soft)] px-1.5 py-0.2 text-[9.5px] font-semibold text-[var(--red)] transition-opacity hover:opacity-85"
+                  : "max-w-[116px] shrink-0 truncate whitespace-nowrap rounded-full border border-[var(--sky)]/35 bg-[var(--sky-soft)] px-1.5 py-0.2 text-[9.5px] font-medium text-[var(--sky)] transition-opacity hover:opacity-80"
+              }
             >
-              {formatI18nTemplate(dict.speedTest.chainBadgePrefix, {
-                target: chainLabel,
-              })}
+              {isChainDialerBroken
+                ? dict.speedTest.chainBrokenBadge
+                : formatI18nTemplate(dict.speedTest.chainBadgePrefix, {
+                    target: chainLabel ?? "",
+                  })}
             </button>
+          )}
+          {(subAvailability === "exhausted" || subAvailability === "expired") && (
+            <span
+              data-testid="speedtest-row-sub-unavailable-badge"
+              data-sub-availability={subAvailability}
+              title={
+                subAvailability === "expired"
+                  ? dict.nodes.subExpiredHint
+                  : dict.nodes.subExhaustedHint
+              }
+              className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.2 text-[9.5px] font-medium ${
+                subAvailability === "expired"
+                  ? "bg-[var(--red-soft)] text-[var(--red)]"
+                  : "bg-[var(--amber-soft)] text-[var(--amber)]"
+              }`}
+            >
+              {subAvailability === "expired"
+                ? dict.speedTest.subExpiredShortBadge
+                : dict.speedTest.subExhaustedShortBadge}
+            </span>
           )}
           {sameServerCount >= 2 && (
             <span

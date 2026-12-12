@@ -806,6 +806,8 @@ export interface RefreshSubscriptionResult {
   node_count: number;
   updated_at: string;
   warnings: string[];
+  broken_chain_count?: number;
+  broken_chain_node_names?: string[];
 }
 
 export interface RefreshAllSubscriptionsResult {
@@ -813,6 +815,8 @@ export interface RefreshAllSubscriptionsResult {
   total_nodes: number;
   traffic_only_locked?: number;
   errors: string[];
+  broken_chain_count?: number;
+  broken_chain_node_names?: string[];
 }
 
 export type RefreshAllResult = RefreshAllSubscriptionsResult;

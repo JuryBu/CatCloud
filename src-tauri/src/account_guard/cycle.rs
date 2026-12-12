@@ -230,6 +230,7 @@ pub(super) fn collect_active_guard_targets(
     if groups.is_empty() {
         return (targets, nodes, snaps, probe_defs);
     }
+    let subs = db.list_subscriptions().unwrap_or_default();
 
     let primary_gid = cfg
         .active_group_id
@@ -251,12 +252,14 @@ pub(super) fn collect_active_guard_targets(
         let Some(active_node) = commands::resolve_valid_group_active_node(g, &nodes) else {
             continue;
         };
+        let (effective_nodes, _) =
+            commands::effective_nodes_for_group_selection(g, &nodes, &subs, &groups, now_utc);
         let required_services =
             AccountGuardService::collect_from_tokens_and_gates(&guard_cfg.protected_services, &g.hard_gates);
         let cooldowns = st.active_recently_switched_out_for_group(&g.id, now_inst);
         let ranked_ids = commands::pick_group_candidates_with_cooldown_and_runtime(
             g,
-            &nodes,
+            &effective_nodes,
             &snaps,
             Some(&active_node.id),
             &cooldowns,
@@ -266,7 +269,7 @@ pub(super) fn collect_active_guard_targets(
         );
         let prewarm_candidates = select_pool_sweep_candidates(
             g,
-            &nodes,
+            &effective_nodes,
             &snaps,
             &required_services,
             &active_node.id,
@@ -1112,16 +1115,27 @@ pub(super) async fn run_guard_cycle(
                 // a cluster of 4 newly-dirty top backups never prevents discovering clean backups
                 // ranked #5+. If all unflagged backups fail, also recheck up to 4 stale-dirty
                 // high-upload members (>30 min old) to rescue recovered fast nodes.
-                let latest_snaps = st
+                let (latest_snaps, failover_nodes) = st
                     .storage
                     .lock()
                     .ok()
-                    .and_then(|db| {
+                    .map(|db| {
                         let ids: Vec<String> = all_nodes.iter().map(|n| n.id.clone()).collect();
-                        db.get_probe_snapshots_batch(&ids, group.primary_probe_id.as_deref())
-                            .ok()
+                        let snaps = db
+                            .get_probe_snapshots_batch(&ids, group.primary_probe_id.as_deref())
+                            .unwrap_or_else(|_| all_snaps.clone());
+                        let subs = db.list_subscriptions().unwrap_or_default();
+                        let groups_snap = db.list_multi_groups().unwrap_or_default();
+                        let (eff, _) = commands::effective_nodes_for_group_selection(
+                            group,
+                            &all_nodes,
+                            &subs,
+                            &groups_snap,
+                            Utc::now(),
+                        );
+                        (snaps, eff)
                     })
-                    .unwrap_or_else(|| all_snaps.clone());
+                    .unwrap_or_else(|| (all_snaps.clone(), all_nodes.clone()));
                 let health_pool = st.snapshot_node_health_pool();
                 let switch_cooldowns =
                     st.active_recently_switched_out_for_group(&group.id, Instant::now());
@@ -1130,7 +1144,7 @@ pub(super) async fn run_guard_cycle(
                 // if untested unflagged backups remain beyond the scan cap or in cooldown).
                 let mut candidate_ids = commands::pick_strictly_clean_group_candidates_with_runtime(
                     group,
-                    &all_nodes,
+                    &failover_nodes,
                     &latest_snaps,
                     Some(&target.active_node.id),
                     &switch_cooldowns,
@@ -1226,7 +1240,7 @@ pub(super) async fn run_guard_cycle(
                         .max(ACCOUNT_GUARD_DIRTY_RECHECK_MIN_AGE_SECS);
                     for rescue_node in pick_stale_dirty_recheck_candidates(
                         group,
-                        &all_nodes,
+                        &failover_nodes,
                         &latest_snaps,
                         &target.required_services,
                         &probed_or_seen_ids,

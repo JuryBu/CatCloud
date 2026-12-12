@@ -1105,8 +1105,25 @@ pub(super) fn reconcile_chain_dialer_on_node_changes_in_tx(
     id_remap: &HashMap<String, String>,
     removed_ids: &HashSet<String>,
 ) -> CatResult<usize> {
+    reconcile_chain_dialer_on_node_changes_with_policy_in_tx(tx, id_remap, removed_ids, false)
+        .map(|(changed, _)| changed)
+}
+
+/// Policy-aware variant of [`reconcile_chain_dialer_on_node_changes_in_tx`].
+///
+/// When `preserve_broken_node_refs` is `true`, surviving landing nodes referencing a removed
+/// single-node upstream (`node:<old_id>`) keep their `chain_dialer_target` intact instead of
+/// silently falling back to `NULL` (direct), and their node IDs are returned so callers can alert
+/// the user to re-select a relay hop. Fingerprint remaps (`id_remap`) still auto-heal seamlessly
+/// and self-loops are still cleared.
+pub(super) fn reconcile_chain_dialer_on_node_changes_with_policy_in_tx(
+    tx: &Connection,
+    id_remap: &HashMap<String, String>,
+    removed_ids: &HashSet<String>,
+    preserve_broken_node_refs: bool,
+) -> CatResult<(usize, Vec<String>)> {
     if id_remap.is_empty() && removed_ids.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
 
     let normalized_remap: HashMap<&str, &str> = id_remap
@@ -1128,7 +1145,7 @@ pub(super) fn reconcile_chain_dialer_on_node_changes_in_tx(
         .filter(|id| !id.is_empty())
         .collect();
     if normalized_remap.is_empty() && normalized_removed.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
 
     let mut bindings: Vec<(String, String)> = Vec::new();
@@ -1144,10 +1161,11 @@ pub(super) fn reconcile_chain_dialer_on_node_changes_in_tx(
         }
     }
     if bindings.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
 
     let mut updates: Vec<(String, Option<String>)> = Vec::new();
+    let mut preserved_broken_landings: Vec<String> = Vec::new();
     for (row_id, raw_target) in bindings {
         let Some(raw_old_target) = raw_target.strip_prefix("node:") else {
             continue;
@@ -1170,7 +1188,12 @@ pub(super) fn reconcile_chain_dialer_on_node_changes_in_tx(
                     }
                 }
             } else if normalized_removed.contains(old_target_id) {
-                Some(None)
+                if preserve_broken_node_refs {
+                    preserved_broken_landings.push(row_id.clone());
+                    None
+                } else {
+                    Some(None)
+                }
             } else {
                 None
             };
@@ -1180,8 +1203,11 @@ pub(super) fn reconcile_chain_dialer_on_node_changes_in_tx(
         }
     }
 
+    preserved_broken_landings.sort();
+    preserved_broken_landings.dedup();
+
     if updates.is_empty() {
-        return Ok(0);
+        return Ok((0, preserved_broken_landings));
     }
 
     let mut changed = 0usize;
@@ -1199,13 +1225,27 @@ pub(super) fn reconcile_chain_dialer_on_node_changes_in_tx(
         }
     }
 
-    Ok(changed)
+    Ok((changed, preserved_broken_landings))
 }
 
 /// Clear any dangling, malformed, or self-looping `nodes.chain_dialer_target` entries in place
 /// inside an active transaction (references to non-existent nodes, non-existent multi-groups,
 /// `node -> self`, or `node -> group -> node` direct membership loops).
+#[allow(dead_code)]
 pub(super) fn clear_dangling_chain_dialers_in_tx(tx: &Connection) -> CatResult<usize> {
+    clear_dangling_chain_dialers_with_policy_in_tx(tx, false)
+}
+
+/// Policy-aware variant of [`clear_dangling_chain_dialers_in_tx`].
+///
+/// Always clears malformed targets, `node -> self` self-loops, missing groups, and
+/// `node -> group -> node` membership loops. When `preserve_dangling_node_refs` is `true`,
+/// dangling `node:<missing_id>` targets are preserved intact so user chain intent is never
+/// silently degraded to direct connections during upstream subscription refreshes.
+pub(super) fn clear_dangling_chain_dialers_with_policy_in_tx(
+    tx: &Connection,
+    preserve_dangling_node_refs: bool,
+) -> CatResult<usize> {
     let mut bindings: Vec<(String, String)> = Vec::new();
     {
         let mut stmt = tx.prepare(
@@ -1254,7 +1294,8 @@ pub(super) fn clear_dangling_chain_dialers_in_tx(tx: &Connection) -> CatResult<u
         let should_clear = match ChainDialerTarget::from_db_str(&raw_target) {
             None => true,
             Some(ChainDialerTarget::Node { node_id: target_id }) => {
-                target_id == node_id || !live_node_ids.contains(&target_id)
+                target_id == node_id
+                    || (!preserve_dangling_node_refs && !live_node_ids.contains(&target_id))
             }
             Some(ChainDialerTarget::Group { group_id }) => match live_group_members.get(&group_id) {
                 None => true,

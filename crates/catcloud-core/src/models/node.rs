@@ -148,11 +148,69 @@ impl Default for SubscriptionRecord {
     }
 }
 
+/// Structured reason why a subscription's nodes should be gracefully excluded from healthy
+/// auto-selection and account-guard sweeps without deleting user subscriptions or group members.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionUnavailableReason {
+    /// Subscription traffic quota has been exhausted (`traffic_total_bytes > 0 && used >= total`).
+    Exhausted,
+    /// Subscription expiry timestamp (`expires_at`) is validly parsed and `<= now`.
+    Expired,
+}
+
+impl SubscriptionUnavailableReason {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Exhausted => "流量已用尽",
+            Self::Expired => "订阅已到期",
+        }
+    }
+}
+
 impl SubscriptionRecord {
     /// Remaining traffic in bytes, saturating at zero when used exceeds total.
     pub fn remaining_bytes(&self) -> u64 {
         self.traffic_total_bytes
             .saturating_sub(self.traffic_used_bytes)
+    }
+
+    /// Return `true` strictly when the subscription reports a positive total quota and usage has
+    /// reached or exceeded that quota. Subscriptions without quota (`traffic_total_bytes == 0`)
+    /// or with transient `traffic_error` are never misclassified as exhausted.
+    pub fn is_quota_exhausted(&self) -> bool {
+        self.traffic_total_bytes > 0 && self.traffic_used_bytes >= self.traffic_total_bytes
+    }
+
+    /// Return `true` strictly when `expires_at` parses as a valid RFC 3339 timestamp and is
+    /// `<= now`. Missing or malformed expiry strings are never misclassified as expired.
+    pub fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|exp| exp.with_timezone(&Utc) <= now)
+    }
+
+    /// Determine whether this subscription is currently unavailable (expired or quota exhausted)
+    /// at `now`. Returns `None` once traffic is reset (`used < total`) and expiry is in the future.
+    pub fn unavailable_reason_at(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Option<SubscriptionUnavailableReason> {
+        if self.is_expired_at(now) {
+            Some(SubscriptionUnavailableReason::Expired)
+        } else if self.is_quota_exhausted() {
+            Some(SubscriptionUnavailableReason::Exhausted)
+        } else {
+            None
+        }
+    }
+
+    /// Convenience wrapper using `Utc::now()`.
+    pub fn unavailable_reason_now(&self) -> Option<SubscriptionUnavailableReason> {
+        self.unavailable_reason_at(Utc::now())
     }
 
     /// Return `true` when this subscription currently tracks traffic quota or expiry metadata.
@@ -165,6 +223,141 @@ impl SubscriptionRecord {
                 .map(str::trim)
                 .is_some_and(|s| !s.is_empty())
     }
+}
+
+/// Collect subscription IDs that are definitively expired or quota-exhausted at `now`.
+pub fn collect_unavailable_subscription_ids(
+    subs: &[SubscriptionRecord],
+    now: DateTime<Utc>,
+) -> HashMap<String, SubscriptionUnavailableReason> {
+    let mut out = HashMap::new();
+    for sub in subs {
+        if let Some(reason) = sub.unavailable_reason_at(now) {
+            out.insert(sub.id.clone(), reason);
+        }
+    }
+    out
+}
+
+/// Collect landing node IDs whose explicit `chain_dialer` target is broken/unavailable:
+/// - `Node { node_id }`: target node ID is blank, self-looping, missing/disabled, or forms a 2-hop cycle.
+/// - `Group { group_id }`: target group ID is blank, missing, `CircuitOpen`, or has no enabled non-self member.
+pub fn collect_broken_chain_node_ids(
+    nodes: &[ProxyNode],
+    groups: &[MultiGroup],
+) -> HashSet<String> {
+    let enabled_nodes_by_id: HashMap<&str, &ProxyNode> = nodes
+        .iter()
+        .filter(|n| n.enabled)
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    let groups_by_id: HashMap<&str, &MultiGroup> =
+        groups.iter().map(|g| (g.id.as_str(), g)).collect();
+
+    let mut broken = HashSet::new();
+    for node in nodes {
+        let Some(target) = node.chain_dialer.as_ref() else {
+            continue;
+        };
+        let is_broken = match target {
+            ChainDialerTarget::Node { node_id } => {
+                let tid = node_id.trim();
+                if tid.is_empty() || tid == node.id.trim() {
+                    true
+                } else if let Some(front) = enabled_nodes_by_id.get(tid) {
+                    // Guard direct 2-hop cycle (`A -> B -> A`).
+                    matches!(
+                        front.chain_dialer.as_ref(),
+                        Some(ChainDialerTarget::Node { node_id: back }) if back.trim() == node.id.trim()
+                    )
+                } else {
+                    true
+                }
+            }
+            ChainDialerTarget::Group { group_id } => {
+                let gid = group_id.trim();
+                if gid.is_empty() {
+                    true
+                } else if let Some(group) = groups_by_id.get(gid) {
+                    if group.state == crate::models::group::MultiGroupState::CircuitOpen
+                        || group.member_node_ids.is_empty()
+                    {
+                        true
+                    } else {
+                        !group.member_node_ids.iter().any(|mid| {
+                            let m = mid.trim();
+                            m != node.id.trim() && enabled_nodes_by_id.contains_key(m)
+                        })
+                    }
+                } else {
+                    true
+                }
+            }
+        };
+        if is_broken {
+            broken.insert(node.id.clone());
+        }
+    }
+    broken
+}
+
+/// Identify landing nodes whose direct chain upstream (single front node, or every enabled member
+/// of its front relay group) belongs to an exhausted/expired subscription.
+pub fn collect_chain_nodes_blocked_by_unavailable_subs(
+    nodes: &[ProxyNode],
+    groups: &[MultiGroup],
+    unavailable_sub_ids: &HashMap<String, SubscriptionUnavailableReason>,
+) -> HashMap<String, SubscriptionUnavailableReason> {
+    if unavailable_sub_ids.is_empty() {
+        return HashMap::new();
+    }
+    let enabled_nodes_by_id: HashMap<&str, &ProxyNode> = nodes
+        .iter()
+        .filter(|n| n.enabled)
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    let groups_by_id: HashMap<&str, &MultiGroup> =
+        groups.iter().map(|g| (g.id.as_str(), g)).collect();
+
+    let mut blocked = HashMap::new();
+    for node in nodes {
+        let Some(target) = node.chain_dialer.as_ref() else {
+            continue;
+        };
+        match target {
+            ChainDialerTarget::Node { node_id } => {
+                if let Some(front) = enabled_nodes_by_id.get(node_id.trim()) {
+                    if let Some(&reason) = unavailable_sub_ids.get(&front.sub_id) {
+                        blocked.insert(node.id.clone(), reason);
+                    }
+                }
+            }
+            ChainDialerTarget::Group { group_id } => {
+                if let Some(group) = groups_by_id.get(group_id.trim()) {
+                    if !group.member_node_ids.is_empty() {
+                        let enabled_members: Vec<&ProxyNode> = group
+                            .member_node_ids
+                            .iter()
+                            .filter(|mid| mid.trim() != node.id.trim())
+                            .filter_map(|mid| enabled_nodes_by_id.get(mid.trim()).copied())
+                            .collect();
+                        if !enabled_members.is_empty()
+                            && enabled_members
+                                .iter()
+                                .all(|m| unavailable_sub_ids.contains_key(&m.sub_id))
+                        {
+                            let reason = enabled_members
+                                .iter()
+                                .find_map(|m| unavailable_sub_ids.get(&m.sub_id).copied())
+                                .unwrap_or(SubscriptionUnavailableReason::Exhausted);
+                            blocked.insert(node.id.clone(), reason);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    blocked
 }
 
 /// Normalized proxy node record stored in SQLite and fed into compilers/probes.

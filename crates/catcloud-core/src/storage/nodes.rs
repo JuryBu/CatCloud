@@ -1,9 +1,10 @@
-use super::Storage;
+use super::{ReplaceSubscriptionNodesReport, Storage};
 use super::helpers::{
-    bool_to_int, clear_dangling_chain_dialers_in_tx, load_all_node_ids_in_tx,
+    bool_to_int, clear_dangling_chain_dialers_with_policy_in_tx, load_all_node_ids_in_tx,
     load_nodes_for_subscription_in_tx, make_placeholders, normalize_server_host_key,
-    reconcile_chain_dialer_on_node_changes_in_tx, remap_multi_groups_in_tx, row_to_node,
-    row_to_node_summary, upsert_node_with_conn,
+    reconcile_chain_dialer_on_node_changes_in_tx,
+    reconcile_chain_dialer_on_node_changes_with_policy_in_tx, remap_multi_groups_in_tx,
+    row_to_node, row_to_node_summary, upsert_node_with_conn,
 };
 use crate::error::{CatError, CatResult};
 use crate::models::{ChainDialerTarget, NodeFilter, NodeSummary, ProxyNode};
@@ -42,6 +43,22 @@ impl Storage {
         sub_id: &str,
         new_nodes: &[ProxyNode],
     ) -> CatResult<usize> {
+        self.replace_subscription_nodes_with_chain_policy(sub_id, new_nodes, false)
+            .map(|r| r.node_count)
+    }
+
+    /// Policy-aware variant of [`Self::replace_subscription_nodes`].
+    ///
+    /// When `preserve_broken_chain_refs` is `true` (used by live subscription refreshes), surviving
+    /// chain landing nodes referencing a disappeared single-node upstream (`node:<old_id>`) retain
+    /// their `chain_dialer_target` instead of silently downgrading to direct connections, and their
+    /// IDs are returned in [`ReplaceSubscriptionNodesReport::preserved_broken_chain_landing_ids`].
+    pub fn replace_subscription_nodes_with_chain_policy(
+        &mut self,
+        sub_id: &str,
+        new_nodes: &[ProxyNode],
+        preserve_broken_chain_refs: bool,
+    ) -> CatResult<ReplaceSubscriptionNodesReport> {
         if new_nodes.is_empty() {
             return Err(CatError::Validation(
                 "refusing to replace subscription nodes with an empty node list".into(),
@@ -131,8 +148,15 @@ impl Storage {
                 upsert_node_with_conn(tx, &node)?;
             }
 
+            let mut preserved_broken_chain_landing_ids = Vec::new();
             if !id_remap.is_empty() || !removed_ids.is_empty() {
-                reconcile_chain_dialer_on_node_changes_in_tx(tx, &id_remap, &removed_ids)?;
+                let (_, preserved) = reconcile_chain_dialer_on_node_changes_with_policy_in_tx(
+                    tx,
+                    &id_remap,
+                    &removed_ids,
+                    preserve_broken_chain_refs,
+                )?;
+                preserved_broken_chain_landing_ids = preserved;
                 let live_node_ids = load_all_node_ids_in_tx(tx)?;
                 remap_multi_groups_in_tx(
                     tx,
@@ -143,9 +167,12 @@ impl Storage {
                     Some(&live_node_ids),
                 )?;
             }
-            clear_dangling_chain_dialers_in_tx(tx)?;
+            clear_dangling_chain_dialers_with_policy_in_tx(tx, preserve_broken_chain_refs)?;
 
-            Ok(new_nodes.len())
+            Ok(ReplaceSubscriptionNodesReport {
+                node_count: new_nodes.len(),
+                preserved_broken_chain_landing_ids,
+            })
         })
     }
 
