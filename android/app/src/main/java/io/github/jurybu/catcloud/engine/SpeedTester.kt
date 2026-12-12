@@ -149,6 +149,7 @@ class SpeedTester(
         restSecret: String,
         onNodeDone: (nodeId: String, latencyMs: Int?) -> Unit,
         onNodeNotInCore: ((nodeId: String) -> Unit)? = null,
+        compiledNameById: Map<String, String> = emptyMap(),
     ) = withContext(Dispatchers.IO) {
         cancelled.set(false)
         val sem = Semaphore(MAX_PING_CONCURRENCY)
@@ -160,7 +161,9 @@ class SpeedTester(
                     sem.withPermit {
                         if (cancelled.get()) return@withPermit
                         val delay = if (vpnRunning) {
-                            when (val outcome = probeViaControllerSmartDetailed(node.name, restPort, restSecret)) {
+                            val queryName = compiledNameById[node.id]?.trim()?.takeIf { it.isNotEmpty() }
+                                ?: node.name
+                            when (val outcome = probeViaControllerSmartDetailed(queryName, restPort, restSecret)) {
                                 is ControllerProbeOutcome.Delay -> outcome.ms
                                 is ControllerProbeOutcome.NotFound404 -> {
                                     onNodeNotInCore?.invoke(node.id)
@@ -176,6 +179,37 @@ class SpeedTester(
                 }
             }.awaitAll()
         }
+    }
+
+    /**
+     * Query the currently active selection (`now`) of a Mihomo proxy group via loopback REST API.
+     */
+    suspend fun queryGroupCurrentSelection(
+        restPort: Int,
+        restSecret: String,
+        groupName: String,
+    ): String? = withContext(Dispatchers.IO) {
+        if (restPort !in 1..65535 || restSecret.isBlank() || groupName.isBlank()) {
+            return@withContext null
+        }
+        queryCurrentProxyNow(groupName, restPort, restSecret)
+    }
+
+    /**
+     * Select a specific proxy inside a Mihomo `select` proxy group via loopback REST API.
+     */
+    suspend fun selectProxyInGroup(
+        restPort: Int,
+        restSecret: String,
+        groupName: String,
+        proxyName: String,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (restPort !in 1..65535 || restSecret.isBlank() || groupName.isBlank() || proxyName.isBlank()) {
+            return@withContext false
+        }
+        runCatching {
+            selectProxyViaController(groupName, proxyName, restPort, restSecret)
+        }.getOrDefault(false)
     }
 
     /**

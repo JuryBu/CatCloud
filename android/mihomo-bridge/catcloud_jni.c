@@ -7,6 +7,7 @@
 #include <jni.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <time.h>
 
 static pthread_mutex_t g_jni_lock = PTHREAD_MUTEX_INITIALIZER;
 static JavaVM *g_jvm = NULL;
@@ -165,6 +166,25 @@ void catcloud_android_log_write(int prio, const char *msg) {
     __android_log_write(android_prio, "CatCloudCore", msg);
 }
 
+int catcloud_local_tz_offset_sec(void) {
+    tzset();
+    time_t now = time(NULL);
+    if (now == (time_t)-1) {
+        return 0;
+    }
+    struct tm local_tm;
+    if (localtime_r(&now, &local_tm) == NULL) {
+        return 0;
+    }
+    long offset = local_tm.tm_gmtoff;
+    if (offset < -43200L) {
+        offset = -43200L;
+    } else if (offset > 50400L) {
+        offset = 50400L;
+    }
+    return (int)offset;
+}
+
 JNIEXPORT jstring JNICALL
 Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeInit(
     JNIEnv *env,
@@ -222,6 +242,9 @@ Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeInit(
 
     const char *home_utf = (*env)->GetStringUTFChars(env, homeDir, NULL);
     if (home_utf == NULL) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return (*env)->NewStringUTF(env, "GetStringUTFChars failed for homeDir");
     }
     char *go_err = catcloud_go_init((char *)home_utf);
@@ -259,10 +282,16 @@ Java_io_github_jurybu_catcloud_core_MihomoBridge_nativePrepareConfig(
 
     const char *yaml_utf = (*env)->GetStringUTFChars(env, configYaml, NULL);
     if (yaml_utf == NULL) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return (*env)->NewStringUTF(env, "GetStringUTFChars failed for configYaml");
     }
     const char *addr_utf = (*env)->GetStringUTFChars(env, controllerAddr, NULL);
     if (addr_utf == NULL) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         (*env)->ReleaseStringUTFChars(env, configYaml, yaml_utf);
         return (*env)->NewStringUTF(env, "GetStringUTFChars failed for controllerAddr");
     }
@@ -271,6 +300,9 @@ Java_io_github_jurybu_catcloud_core_MihomoBridge_nativePrepareConfig(
     if (controllerSecret != NULL) {
         secret_utf = (*env)->GetStringUTFChars(env, controllerSecret, NULL);
         if (secret_utf == NULL) {
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            }
             (*env)->ReleaseStringUTFChars(env, controllerAddr, addr_utf);
             (*env)->ReleaseStringUTFChars(env, configYaml, yaml_utf);
             return (*env)->NewStringUTF(env, "GetStringUTFChars failed for controllerSecret");
@@ -315,6 +347,9 @@ Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeReloadConfig(
     }
     const char *yaml_utf = (*env)->GetStringUTFChars(env, configYaml, NULL);
     if (yaml_utf == NULL) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return (*env)->NewStringUTF(env, "GetStringUTFChars failed for configYaml");
     }
     char *go_err = catcloud_go_reload_config((char *)yaml_utf);
@@ -345,6 +380,9 @@ Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeUpdateSystemDns(
     }
     const char *dns_utf = (*env)->GetStringUTFChars(env, dnsCsv, NULL);
     if (dns_utf == NULL) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return;
     }
     catcloud_go_update_system_dns((char *)dns_utf);

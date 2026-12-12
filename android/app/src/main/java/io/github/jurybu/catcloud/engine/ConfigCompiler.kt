@@ -30,6 +30,7 @@ data class CompiledAndroidConfig(
     val effectiveTunMtu: Int = 1500,
     val multiCloudLbActive: Boolean = false,
     val distinctRelayHosts: Int = 0,
+    val compiledNodeNameById: Map<String, String> = emptyMap(),
 )
 
 /** Alias matching cross-module contract naming. */
@@ -61,6 +62,9 @@ object ConfigCompiler {
     const val DEFAULT_LOAD_BALANCE_URL = "https://cp.cloudflare.com/generate_204"
     const val ANYTLS_DEFAULT_IDLE_CHECK_INTERVAL_SEC = 10
     const val ANYTLS_DEFAULT_IDLE_TIMEOUT_SEC = 15
+    const val MAX_DYNAMIC_EXCLUDE_CIDRS = 16
+    const val DOUBLE_HOP_TUN_MTU = 1320
+    const val DEFAULT_TUN_MTU = 1500
 
     /**
      * Sanitize a domestic relay display name into a Mihomo proxy name safe for single-segment
@@ -95,15 +99,22 @@ object ConfigCompiler {
         "https://223.5.5.5/dns-query",
         "https://1.12.12.12/dns-query",
     )
-    val DEFAULT_DOMESTIC_ENCRYPTED_DNS = listOf(
-        "https://223.5.5.5/dns-query",
-        "https://1.12.12.12/dns-query",
-        "tls://223.6.6.6:853",
-        "tls://120.53.53.53:853",
-    )
+    val DEFAULT_DOMESTIC_ENCRYPTED_DNS = DEFAULT_PURE_IP_DOH_DOMESTIC
     val DEFAULT_OVERSEAS_DOH = listOf(
         "https://1.1.1.1/dns-query",
         "https://8.8.8.8/dns-query",
+    )
+
+    /** Mainstream domestic ISP & cloud IPv6 prefixes routed DIRECT without GeoIP files. */
+    val DOMESTIC_IPV6_DIRECT_CIDRS = listOf(
+        "2408:8000::/20",
+        "2409:8000::/20",
+        "240e::/18",
+        "240c::/20",
+        "2402:4e00::/32",
+        "2400:3200::/32",
+        "2407:c080::/32",
+        "2404:c800::/32",
     )
 
     /** 11 overseas probe domain suffixes strictly forbidden on domestic pre-accel health checks. */
@@ -124,8 +135,9 @@ object ConfigCompiler {
     val DOMESTIC_QUIC_DIRECT_DOMAINS = listOf(
         "cn", "qq.com", "qpic.cn", "qlogo.cn", "gtimg.cn", "gtimg.com",
         "weixin.qq.com", "wechat.com", "tencent.com",
-        "qcloud.com", "myqcloud.com", "qcloudimg.com", "tencentcs.com", "tencent-cloud.net",
+        "qcloud.com", "myqcloud.com", "qcloudimg.com", "qcloudcdn.com", "tencentcs.com", "tencent-cloud.net",
         "bilibili.com", "bilivideo.com", "bilivideo.cn",
+        "byteimg.com", "douyinvod.com", "xhscdn.com", "xhscdn.net", "alicdn.com",
     )
 
     val ALWAYS_DOMESTIC_AND_SYSTEM_CDN_DOMAINS = listOf(
@@ -142,24 +154,36 @@ object ConfigCompiler {
 
     /** Conservative strictly-domestic sites & core CDNs (no GeoSite/GeoIP files needed). */
     val CONSERVATIVE_DOMESTIC_DIRECT_DOMAINS = listOf(
-        "qq.com", "weixin.qq.com", "gtimg.cn", "gtimg.com", "qpic.cn", "qlogo.cn", "wechat.com",
-        "wechatpay.com", "tenpay.com", "tencent.com", "myqcloud.com", "qcloud.com",
-        "qcloudimg.com", "tencentcs.com", "tencent-cloud.net",
-        "taobao.com", "tmall.com", "alicdn.com", "aliyuncs.com", "aliyun.com",
+        "qq.com", "qzone.qq.com", "weixin.qq.com", "weixinbridge.com", "servicewechat.com",
+        "gtimg.cn", "gtimg.com", "qpic.cn", "qlogo.cn", "wechat.com",
+        "wechatpay.com", "tenpay.com", "tencent.com", "myapp.com", "myqcloud.com", "qcloud.com",
+        "qcloudimg.com", "qcloudcdn.com", "tencentcs.com", "tencent-cloud.net",
+        "cdntips.com", "cdntips.net", "dnsv1.com", "tcdnvod.com",
+        "smtcdns.com", "smtcdns.net", "ovscdns.com", "ovscdns.net",
+        "taobao.com", "tmall.com", "tbcdn.cn", "alicdn.com", "aliyuncs.com", "aliyun.com",
+        "mmstat.com", "ucweb.com",
         "alipay.com", "alipayobjects.com", "dingtalk.com", "amap.com", "autonavi.com",
-        "douyin.com", "bytedance.com", "byteimg.com", "pstatp.com", "snssdk.com",
-        "toutiao.com", "iesdouyin.com", "douyinvod.com", "volces.com", "volcengine.com",
+        "douyin.com", "bytedance.com", "byteimg.com", "bytefcdn.com", "bytegoofy.com", "bytednsdoc.com",
+        "zjcdn.com", "amemv.com", "ixigua.com", "toutiaovod.com",
+        "pstatp.com", "snssdk.com", "toutiao.com", "iesdouyin.com", "douyinvod.com", "volces.com", "volcengine.com",
         "feishu.cn", "bilibili.com", "bilivideo.com", "bilivideo.cn", "hdslb.com",
-        "biliapi.com", "biliapi.net", "b23.tv", "163.com", "126.net", "126.com",
+        "biliapi.com", "biliapi.net", "b23.tv", "163.com", "126.net", "126.com", "music.126.net",
         "netease.com", "ydstatic.com", "youdao.com", "baidu.com", "bdimg.com",
-        "bdstatic.com", "bcebos.com", "baidupcs.com", "jd.com", "360buyimg.com",
-        "zhihu.com", "zhimg.com", "xiaohongshu.com", "xhscdn.com", "weibo.com",
-        "sinaimg.cn", "douban.com", "doubanio.com", "meituan.com", "meituan.net",
-        "dianping.com", "pinduoduo.com", "iqiyi.com", "youku.com", "mgtv.com",
+        "bdstatic.com", "baidustatic.com", "bdydns.com", "bcebos.com", "baidupcs.com", "jd.com", "360buyimg.com",
+        "ksyun.com", "ksyungslb.com", "qiniudn.com", "qbox.me", "upaiyun.com", "upyun.com",
+        "zhihu.com", "zhimg.com", "xiaohongshu.com", "xhscdn.com", "xhscdn.net", "weibo.com",
+        "sinaimg.cn", "douban.com", "doubanio.com", "meituan.com", "meituan.net", "sankuai.com", "ele.me",
+        "dianping.com", "pinduoduo.com", "ctrip.com", "12306.cn", "wps.cn", "kdocs.cn",
+        "iqiyi.com", "youku.com", "mgtv.com", "migu.cn",
         "huya.com", "douyu.com", "kuaishou.com", "aliyundrive.com", "alipan.com",
         "quark.cn", "csdn.net", "gitee.com", "juejin.cn", "npmmirror.com",
-        "mi.com", "xiaomi.com", "miui.com", "huawei.com", "hicloud.com",
-        "vmall.com", "sf-express.com", "cainiao.com", "edu.cn",
+        "mi.com", "xiaomi.com", "xiaomi.net", "mi-img.com", "miui.com",
+        "huawei.com", "hicloud.com", "hihonor.com", "vmall.com",
+        "oppo.com", "vivo.com.cn", "heytapimage.com", "redmagic.gg",
+        "10086.cn", "189.cn", "10010.com",
+        "sf-express.com", "cainiao.com", "edu.cn",
+        "ztems.com", "nubia.com", "sogou.com", "getui.com",
+        "weixin.com", "kuiniuca.com", "onethingpcs.com", "zhuanzfx.com",
     )
 
     private val AI_DNS_POLICY_DOMAINS = listOf(
@@ -290,6 +314,8 @@ object ConfigCompiler {
         extraIncludedNodeIds: Set<String> = emptySet(),
         localMixedPort: Int = 0,
         localMixedSecret: String = "",
+        extraProxyOnlyNodeIds: Set<String> = emptySet(),
+        preferredSelectedByGroup: Map<String, String> = emptyMap(),
     ): CompiledAndroidConfig {
         val warnings = ArrayList<String>()
         val probeUrl = validateDomesticProbeUrl(settings.preaccelProbeUrl)
@@ -307,6 +333,11 @@ object ConfigCompiler {
             .filter { it.isNotEmpty() }
             .toSet()
 
+        val normalizedProxyOnlyNodeIds = extraProxyOnlyNodeIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
         val (selectedNodes, allowedGroupIds, pruned) = selectNodesAndGroups(
             settings = settings,
             nodes = nodes,
@@ -315,6 +346,13 @@ object ConfigCompiler {
             compileAllNodes = compileAllNodes,
             extraIncludedNodeIds = normalizedExtraNodeIds,
         )
+
+        val selectedNodeIdSet = selectedNodes.map { it.id }.toHashSet()
+        val proxyOnlyNodes = if (normalizedProxyOnlyNodeIds.isEmpty()) {
+            emptyList()
+        } else {
+            nodes.filter { it.enabled && it.id in normalizedProxyOnlyNodeIds && it.id !in selectedNodeIdSet }
+        }
 
         val effectiveMixedPort = if (localMixedPort in 1..65535) localMixedPort else 0
         val effectiveMixedSecret = if (effectiveMixedPort > 0) localMixedSecret.trim() else ""
@@ -328,7 +366,7 @@ object ConfigCompiler {
         }
         root["mode"] = settings.proxyMode.wireValue
         root["log-level"] = normalizeLogLevel(settings.logLevel)
-        root["ipv6"] = false
+        root["ipv6"] = true
         root["unified-delay"] = true
         root["tcp-concurrent"] = true
         root["keep-alive-idle"] = 45
@@ -397,8 +435,14 @@ object ConfigCompiler {
             }
         }
 
-        // Business node domain servers in fake-ip-filter (strictly scoped to pruned `selectedNodes`)
+        // Business node domain servers in fake-ip-filter (scoped to pruned `selectedNodes` + temp probe nodes)
         for (n in selectedNodes) {
+            val host = n.server.trim().removePrefix("[").removeSuffix("]")
+            if (host.isNotEmpty() && !isPureIp(host)) {
+                pushUnique(antiLoopFakeIp, host.lowercase())
+            }
+        }
+        for (n in proxyOnlyNodes) {
             val host = n.server.trim().removePrefix("[").removeSuffix("]")
             if (host.isNotEmpty() && !isPureIp(host)) {
                 pushUnique(antiLoopFakeIp, host.lowercase())
@@ -443,11 +487,11 @@ object ConfigCompiler {
         val allRelaysSupportIpv6 = preaccelActive && NodeFingerprint.relaysSupportIpv6(enabledRelays)
 
         val nodeIdToName = HashMap<String, String>()
+        val compiledNodeNameById = LinkedHashMap<String, String>()
         val allCompiledNodeNames = ArrayList<String>()
+        val activeBusinessProxies = ArrayList<MutableMap<String, Any?>>(selectedNodes.size)
 
-        for (node in selectedNodes) {
-            val baseName = node.name.trim().ifEmpty { "Node-${node.id}" }
-            val uniqueName = makeUniqueName(baseName, usedNames)
+        fun compileBusinessProxyMap(node: ProxyNodeRecord, uniqueName: String): MutableMap<String, Any?> {
             val proxyMap = buildNodeProxyMap(node, uniqueName)
             val wantsPreAccel = preaccelActive && node.shouldApplyPreaccel(settings.preaccelSkip443Native)
             val skipForIpv6 = wantsPreAccel &&
@@ -459,29 +503,49 @@ object ConfigCompiler {
             } else if (proxyMap["dialer-proxy"] == PREACCEL_SELECT_GROUP) {
                 proxyMap.remove("dialer-proxy")
             }
+            return proxyMap
+        }
+
+        for (node in selectedNodes) {
+            val baseName = node.name.trim().ifEmpty { "Node-${node.id}" }
+            val uniqueName = makeUniqueName(baseName, usedNames)
+            val proxyMap = compileBusinessProxyMap(node, uniqueName)
             compiledProxies.add(proxyMap)
+            activeBusinessProxies.add(proxyMap)
             nodeIdToName[node.id] = uniqueName
+            compiledNodeNameById[node.id] = uniqueName
             allCompiledNodeNames.add(uniqueName)
+        }
+
+        // Three-way isolated temporary latency probe nodes: compiled ONLY into top-level `proxies`
+        // and `compiledNodeNameById`; NEVER enter any proxy-group or `effectiveTunMtu` calculation.
+        for (node in proxyOnlyNodes) {
+            val baseName = node.name.trim().ifEmpty { "Node-${node.id}" }
+            val uniqueName = makeUniqueName(baseName, usedNames)
+            val proxyMap = compileBusinessProxyMap(node, uniqueName)
+            compiledProxies.add(proxyMap)
+            compiledNodeNameById[node.id] = uniqueName
         }
 
         // Proxy-groups section
         val proxyGroups = ArrayList<Map<String, Any>>()
         var multiCloudLbActive = false
         val distinctRelayHosts = relaySelection?.distinctHostCount ?: 0
+        var activeRelayCompiledName: String? = null
 
         if (preaccelActive && relaySelection != null) {
             val activeRelayName = settings.preaccelActiveRelayId
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
                 ?.let { relayIdToName[it] }
+            activeRelayCompiledName = activeRelayName
             val clampedInterval = settings.preaccelProbeIntervalSec.coerceIn(20, 300)
             val expectedStatus = expectedProbeStatusForUrl(probeUrl)
 
-            val useMultiCloudLb = relaySelection.distinctHostCount >= 2 && when (settings.preaccelDispatchStrategy) {
-                PreAccelDispatchStrategy.LOAD_BALANCE -> true
-                PreAccelDispatchStrategy.AUTO -> activeRelayName == null
-                PreAccelDispatchStrategy.FALLBACK -> false
-            }
+            // AUTO defaults to resilient two-tier select -> fallback to avoid consistent-hash blackholing;
+            // multi-cloud load-balance is enabled only when explicitly requested via LOAD_BALANCE.
+            val useMultiCloudLb = relaySelection.distinctHostCount >= 2 &&
+                settings.preaccelDispatchStrategy == PreAccelDispatchStrategy.LOAD_BALANCE
 
             val selectMembers = ArrayList<String>()
             if (activeRelayName != null && !settings.preaccelAutoFailover) {
@@ -492,13 +556,13 @@ object ConfigCompiler {
             relayNamesOrdered.forEach { pushUnique(selectMembers, it) }
             pushUnique(selectMembers, "DIRECT")
 
-            proxyGroups.add(
-                linkedMapOf(
-                    "name" to PREACCEL_SELECT_GROUP,
-                    "type" to "select",
-                    "proxies" to selectMembers,
-                )
+            val preaccelSelectMap = linkedMapOf<String, Any>(
+                "name" to PREACCEL_SELECT_GROUP,
+                "type" to "select",
+                "proxies" to selectMembers,
             )
+            applyPreferredSelection(preaccelSelectMap, selectMembers, preferredSelectedByGroup)
+            proxyGroups.add(preaccelSelectMap)
 
             val lbMembers = if (useMultiCloudLb) {
                 val list = ArrayList<String>()
@@ -636,6 +700,7 @@ object ConfigCompiler {
                 else -> {
                     groupMap["type"] = "select"
                     groupMap["proxies"] = members
+                    applyPreferredSelection(groupMap, members, preferredSelectedByGroup)
                 }
             }
             proxyGroups.add(groupMap)
@@ -656,13 +721,13 @@ object ConfigCompiler {
                 nodeIdToName[extraId]?.let { pushUnique(singleMembers, it) }
             }
             if (singleMembers.isEmpty()) singleMembers.add("DIRECT")
-            proxyGroups.add(
-                linkedMapOf(
-                    "name" to SINGLE_NODE_GROUP,
-                    "type" to "select",
-                    "proxies" to singleMembers,
-                )
+            val singleGroupMap = linkedMapOf<String, Any>(
+                "name" to SINGLE_NODE_GROUP,
+                "type" to "select",
+                "proxies" to singleMembers,
             )
+            applyPreferredSelection(singleGroupMap, singleMembers, preferredSelectedByGroup)
+            proxyGroups.add(singleGroupMap)
             SINGLE_NODE_GROUP
         } else {
             defaultMatchTarget ?: run {
@@ -671,13 +736,13 @@ object ConfigCompiler {
                     nodeIdToName[extraId]?.let { pushUnique(defaultMembers, it) }
                 }
                 if (defaultMembers.isEmpty()) defaultMembers.add("DIRECT")
-                proxyGroups.add(
-                    linkedMapOf(
-                        "name" to DEFAULT_FALLBACK_GROUP,
-                        "type" to "select",
-                        "proxies" to defaultMembers,
-                    )
+                val defaultGroupMap = linkedMapOf<String, Any>(
+                    "name" to DEFAULT_FALLBACK_GROUP,
+                    "type" to "select",
+                    "proxies" to defaultMembers,
                 )
+                applyPreferredSelection(defaultGroupMap, defaultMembers, preferredSelectedByGroup)
+                proxyGroups.add(defaultGroupMap)
                 DEFAULT_FALLBACK_GROUP
             }
         }
@@ -696,13 +761,15 @@ object ConfigCompiler {
             }
         }
 
-        val actualDialerWrappedCount = compiledProxies.count { p ->
+        // Strictly exclude `extraProxyOnlyNodeIds` from dialer-wrap counts and TUN MTU calculation
+        // so temporary latency-probe reloads never trigger TUN MTU rebuilds.
+        val actualDialerWrappedCount = activeBusinessProxies.count { p ->
             (p["dialer-proxy"] as? String)?.trim() == PREACCEL_SELECT_GROUP
         }
-        val anyDialerProxy = compiledProxies.any { p ->
+        val anyActiveDialerProxy = activeBusinessProxies.any { p ->
             !(p["dialer-proxy"] as? String).isNullOrBlank()
         }
-        val effectiveTunMtu = if (anyDialerProxy) 1400 else 1500
+        val effectiveTunMtu = if (anyActiveDialerProxy) DOUBLE_HOP_TUN_MTU else DEFAULT_TUN_MTU
 
         root["proxies"] = compiledProxies
         root["proxy-groups"] = proxyGroups
@@ -771,6 +838,9 @@ object ConfigCompiler {
                 CONSERVATIVE_DOMESTIC_DIRECT_DOMAINS.forEach {
                     pushUnique(rules, "DOMAIN-SUFFIX,$it,DIRECT")
                 }
+                DOMESTIC_IPV6_DIRECT_CIDRS.forEach {
+                    pushUnique(rules, "IP-CIDR6,$it,DIRECT,no-resolve")
+                }
             }
         }
 
@@ -792,9 +862,34 @@ object ConfigCompiler {
             setAllowUnicode(true)
         }
         val effectiveTunStack = normalizeTunStack(settings.tunStack)
+        val dynamicExcludeCidrs = if (preaccelActive) {
+            val out = LinkedHashSet<String>()
+            for (relay in enabledRelays) {
+                if (out.size >= MAX_DYNAMIC_EXCLUDE_CIDRS) break
+                toSafePublicHostExcludeCidr(relay.server)?.let { out.add(it) }
+            }
+            out.toList()
+        } else {
+            emptyList()
+        }
+        val effectiveBypassDomesticApps = settings.bypassDomesticApps &&
+            settings.proxyMode == ProxyMode.RULE &&
+            !settings.customRulesOnly
+        val preaccelManualPinned = preaccelActive &&
+            !settings.preaccelAutoFailover &&
+            activeRelayCompiledName != null
         val headerComments = buildString {
             append("# catcloud-tun-stack: ").append(effectiveTunStack).append('\n')
             append("# catcloud-protect-catlink: ").append(settings.protectCatLinkDirect).append('\n')
+            append("# catcloud-bypass-domestic-apps: ").append(effectiveBypassDomesticApps).append('\n')
+            if (dynamicExcludeCidrs.isNotEmpty()) {
+                append("# catcloud-exclude-cidrs: ").append(dynamicExcludeCidrs.joinToString(",")).append('\n')
+            }
+            if (preaccelActive) {
+                append("# catcloud-preaccel-enabled: true\n")
+                append("# catcloud-preaccel-failover: ").append(if (settings.preaccelAutoFailover) "1" else "0").append('\n')
+                append("# catcloud-preaccel-pinned: ").append(if (preaccelManualPinned) "1" else "0").append('\n')
+            }
         }
         val yamlStr = headerComments + Yaml(opts).dump(root)
 
@@ -813,6 +908,7 @@ object ConfigCompiler {
             effectiveTunMtu = effectiveTunMtu,
             multiCloudLbActive = multiCloudLbActive,
             distinctRelayHosts = distinctRelayHosts,
+            compiledNodeNameById = compiledNodeNameById,
         )
     }
 
@@ -978,7 +1074,7 @@ object ConfigCompiler {
     }
 
     private fun buildDnsSection(settings: AppSettings, antiLoopFakeIp: List<String>): Map<String, Any> {
-        val directNs = DEFAULT_DOMESTIC_ENCRYPTED_DNS.map { "$it#DIRECT" }
+        val directNs = DEFAULT_DOMESTIC_ENCRYPTED_DNS.map { "$it#DIRECT&disable-ipv6=true" }
         val fakeIpFilter = ArrayList<String>()
         listOf(
             "*.lan", "*.local", "*.localdomain", "+.edu.cn",
@@ -1016,6 +1112,7 @@ object ConfigCompiler {
         return linkedMapOf(
             "enable" to true,
             "ipv6" to false,
+            "ipv6-timeout" to 50,
             "respect-rules" to true,
             "prefer-h3" to false,
             "enhanced-mode" to "fake-ip",
@@ -1049,6 +1146,9 @@ object ConfigCompiler {
         map["type"] = proto
         map["server"] = server
         map["port"] = relay.port
+        if (!relay.supportsIpv6 && !NodeFingerprint.isLiteralIpv6(server)) {
+            map["ip-version"] = "ipv4"
+        }
 
         when (proto) {
             "anytls" -> {
@@ -1451,6 +1551,208 @@ object ConfigCompiler {
             if (used.add(cand)) return cand
             idx++
         }
+    }
+
+    private fun applyPreferredSelection(
+        groupMap: MutableMap<String, Any>,
+        members: MutableList<String>,
+        preferredSelectedByGroup: Map<String, String>,
+    ) {
+        if (preferredSelectedByGroup.isEmpty()) return
+        if (groupMap["type"] != "select") return
+        val groupName = groupMap["name"] as? String ?: return
+        val preferred = preferredSelectedByGroup[groupName]?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        if (members.contains(preferred)) {
+            members.remove(preferred)
+            members.add(0, preferred)
+            groupMap["default-selected"] = preferred
+        }
+    }
+
+    /**
+     * Convert a literal public IPv4/IPv6 relay server into a host-only exclude CIDR (`/32` or `/128`).
+     * Purely lexical (never performs DNS). Strictly rejects hostnames and non-public/special ranges
+     * including loopback, RFC 1918 private, TUN `172.19.0.0/16`, CGNAT `100.64.0.0/10`, link-local,
+     * Fake-IP `198.18.0.0/15`, multicast/reserved, `::`, `::1`, `fc00::/7`, `fe80::/10`, `ff00::/8`,
+     * NAT64, and IPv4-mapped IPv6.
+     */
+    fun toSafePublicHostExcludeCidr(rawServer: String): String? {
+        val clean = rawServer.trim().removePrefix("[").removeSuffix("]")
+        if (clean.isEmpty() || clean.contains('/')) return null
+        val v4 = parseLiteralIpv4BytesStrict(clean)
+        if (v4 != null) {
+            if (!isPublicRoutableIpv4Bytes(v4)) return null
+            val canonical = "${v4[0].toInt() and 0xFF}.${v4[1].toInt() and 0xFF}.${v4[2].toInt() and 0xFF}.${v4[3].toInt() and 0xFF}"
+            return "$canonical/32"
+        }
+        val v6 = parseLiteralIpv6BytesStrict(clean)
+        if (v6 != null) {
+            if (!isPublicRoutableIpv6Bytes(v6)) return null
+            return "${formatCanonicalIpv6(v6)}/128"
+        }
+        return null
+    }
+
+    /**
+     * Validate and normalize a host-only CIDR (`/32` for public IPv4 or `/128` for public IPv6)
+     * parsed from `# catcloud-exclude-cidrs:` before passing it into Android `excludeRoute`.
+     */
+    fun validateSafePublicExcludeCidr(rawCidr: String): String? {
+        val trimmed = rawCidr.trim()
+        val slash = trimmed.indexOf('/')
+        if (slash <= 0 || slash != trimmed.lastIndexOf('/')) return null
+        val addrPart = trimmed.substring(0, slash).trim().removePrefix("[").removeSuffix("]")
+        val prefixLen = trimmed.substring(slash + 1).trim().toIntOrNull() ?: return null
+        val v4 = parseLiteralIpv4BytesStrict(addrPart)
+        if (v4 != null) {
+            if (prefixLen != 32 || !isPublicRoutableIpv4Bytes(v4)) return null
+            val canonical = "${v4[0].toInt() and 0xFF}.${v4[1].toInt() and 0xFF}.${v4[2].toInt() and 0xFF}.${v4[3].toInt() and 0xFF}"
+            return "$canonical/32"
+        }
+        val v6 = parseLiteralIpv6BytesStrict(addrPart)
+        if (v6 != null) {
+            if (prefixLen != 128 || !isPublicRoutableIpv6Bytes(v6)) return null
+            return "${formatCanonicalIpv6(v6)}/128"
+        }
+        return null
+    }
+
+    internal fun parseLiteralIpBytesForExclude(rawAddr: String): ByteArray? {
+        val clean = rawAddr.trim().removePrefix("[").removeSuffix("]")
+        return parseLiteralIpv4BytesStrict(clean) ?: parseLiteralIpv6BytesStrict(clean)
+    }
+
+    private fun parseLiteralIpv4BytesStrict(raw: String): ByteArray? {
+        if (raw.isEmpty() || raw.length > 15) return null
+        val parts = raw.split('.')
+        if (parts.size != 4) return null
+        val out = ByteArray(4)
+        for (i in 0 until 4) {
+            val p = parts[i]
+            if (p.isEmpty() || p.length > 3 || !p.all { it in '0'..'9' }) return null
+            val v = p.toIntOrNull() ?: return null
+            if (v !in 0..255) return null
+            out[i] = v.toByte()
+        }
+        return out
+    }
+
+    private fun parseLiteralIpv6BytesStrict(raw: String): ByteArray? {
+        if (raw.length < 2 || raw.length > 45 || raw.endsWith('.')) return null
+        if (!NodeFingerprint.isLiteralIpv6(raw)) return null
+        val firstDouble = raw.indexOf("::")
+        fun parseSide(seg: String, allowTrailingV4: Boolean): List<Int>? {
+            if (seg.isEmpty()) return emptyList()
+            val parts = seg.split(':')
+            val out = ArrayList<Int>(parts.size + 1)
+            for (idx in parts.indices) {
+                val p = parts[idx]
+                if (p.contains('.')) {
+                    if (!allowTrailingV4 || idx != parts.lastIndex) return null
+                    val v4 = parseLiteralIpv4BytesStrict(p) ?: return null
+                    out.add(((v4[0].toInt() and 0xFF) shl 8) or (v4[1].toInt() and 0xFF))
+                    out.add(((v4[2].toInt() and 0xFF) shl 8) or (v4[3].toInt() and 0xFF))
+                } else {
+                    val h = p.toIntOrNull(16) ?: return null
+                    out.add(h)
+                }
+            }
+            return out
+        }
+        val hextets = IntArray(8)
+        if (firstDouble >= 0) {
+            val left = parseSide(raw.substring(0, firstDouble), allowTrailingV4 = false) ?: return null
+            val right = parseSide(raw.substring(firstDouble + 2), allowTrailingV4 = true) ?: return null
+            if (left.size + right.size >= 8) return null
+            for (i in left.indices) hextets[i] = left[i]
+            val rightStart = 8 - right.size
+            for (i in right.indices) hextets[rightStart + i] = right[i]
+        } else {
+            val all = parseSide(raw, allowTrailingV4 = true) ?: return null
+            if (all.size != 8) return null
+            for (i in 0 until 8) hextets[i] = all[i]
+        }
+        val out = ByteArray(16)
+        for (i in 0 until 8) {
+            out[i * 2] = ((hextets[i] ushr 8) and 0xFF).toByte()
+            out[i * 2 + 1] = (hextets[i] and 0xFF).toByte()
+        }
+        return out
+    }
+
+    private fun isPublicRoutableIpv4Bytes(b: ByteArray): Boolean {
+        if (b.size != 4) return false
+        val o0 = b[0].toInt() and 0xFF
+        val o1 = b[1].toInt() and 0xFF
+        val o2 = b[2].toInt() and 0xFF
+        return !(
+            o0 == 0 ||
+                o0 == 10 ||
+                (o0 == 100 && o1 in 64..127) ||
+                o0 == 127 ||
+                (o0 == 169 && o1 == 254) ||
+                (o0 == 172 && o1 in 16..31) ||
+                (o0 == 192 && o1 == 0 && o2 == 0) ||
+                (o0 == 192 && o1 == 168) ||
+                (o0 == 198 && (o1 == 18 || o1 == 19)) ||
+                o0 >= 224
+            )
+    }
+
+    private fun isPublicRoutableIpv6Bytes(b: ByteArray): Boolean {
+        if (b.size != 16) return false
+        val b0 = b[0].toInt() and 0xFF
+        val b1 = b[1].toInt() and 0xFF
+        val b2 = b[2].toInt() and 0xFF
+        val b3 = b[3].toInt() and 0xFF
+        val b4 = b[4].toInt() and 0xFF
+        val b5 = b[5].toInt() and 0xFF
+        // Strictly require Global Unicast 2000::/3 (naturally rejects ::, ::1, ::ffff:0:0/96,
+        // 64:ff9b::/96, fc00::/7 including TUN fdfe:dcba:9876::/48, fe80::/10, and ff00::/8).
+        if ((b0 and 0xE0) != 0x20) return false
+        // Exclude 2001:2::/48 benchmarking prefix (RFC 5180)
+        if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x02 && b4 == 0x00 && b5 == 0x00) return false
+        return true
+    }
+
+    private fun formatCanonicalIpv6(b: ByteArray): String {
+        val hextets = IntArray(8) { i ->
+            ((b[i * 2].toInt() and 0xFF) shl 8) or (b[i * 2 + 1].toInt() and 0xFF)
+        }
+        var bestStart = -1
+        var bestLen = 0
+        var curStart = -1
+        var curLen = 0
+        for (i in 0 until 8) {
+            if (hextets[i] == 0) {
+                if (curStart < 0) curStart = i
+                curLen++
+                if (curLen > bestLen) {
+                    bestStart = curStart
+                    bestLen = curLen
+                }
+            } else {
+                curStart = -1
+                curLen = 0
+            }
+        }
+        if (bestLen < 2) {
+            bestStart = -1
+            bestLen = 0
+        }
+        val sb = StringBuilder()
+        var i = 0
+        while (i < 8) {
+            if (i == bestStart) {
+                sb.append("::")
+                i += bestLen
+            } else {
+                if (i > 0 && i != bestStart + bestLen) sb.append(':')
+                sb.append(hextets[i].toString(16))
+                i++
+            }
+        }
+        return sb.toString()
     }
 
     private fun pushUnique(list: MutableList<String>, item: String) {

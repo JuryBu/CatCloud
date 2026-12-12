@@ -21,10 +21,14 @@ import android.net.VpnService
 import android.os.Binder
 import android.os.Build
 import android.os.Debug
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.os.SystemClock
 import android.service.quicksettings.TileService
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import io.github.jurybu.catcloud.MainActivity
 import io.github.jurybu.catcloud.R
@@ -94,6 +98,10 @@ class CatCloudVpnService : VpnService() {
     @Volatile
     private var protectCatLinkDirect = true
     @Volatile
+    private var bypassDomesticAppsDirect = false
+    @Volatile
+    private var activeExcludeCidrs: List<String> = emptyList()
+    @Volatile
     private var currentRouteMode = "single"
     @Volatile
     private var lastAllocatedRestPort = 0
@@ -111,6 +119,16 @@ class CatCloudVpnService : VpnService() {
     private var networkCallbackRegistered = false
     private var screenReceiverRegistered = false
 
+    private val networkMonitorLock = Any()
+    private var netMonitorThread: HandlerThread? = null
+    private var netMonitorHandler: Handler? = null
+    private var pendingResetRunnable: Runnable? = null
+    @Volatile
+    private var vpnStartedElapsedMs: Long = 0L
+    private var activePrimaryPhysicalHandle: Long? = null
+    private var lastAppliedDnsCsv: String = ""
+    private val trackedPhysicalNetworks = HashMap<Long, Network>()
+
     private val protectCallback = object : ProtectCallback {
         override fun protect(fd: Int): Boolean = this@CatCloudVpnService.protect(fd)
     }
@@ -118,28 +136,22 @@ class CatCloudVpnService : VpnService() {
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             if (!running) return
-            watchdogRunner.engine.setNetworkAvailable(true)
-            refreshPhysicalDnsAndReset(network)
+            handlePhysicalNetworkEvent(network, linkProperties = null)
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            if (!running) return
+            handlePhysicalNetworkEvent(network, linkProperties = null, capabilities = networkCapabilities)
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
             if (!running) return
-            val dnsCsv = extractDnsCsv(linkProperties)
-            if (dnsCsv.isNotEmpty() && MihomoBridge.isLoaded()) {
-                MihomoBridge.nativeUpdateSystemDns(dnsCsv)
-                MihomoBridge.nativeResetNetwork()
-                logStore.append("VPN", "Network link updated, refreshed physical DNS")
-            }
+            handlePhysicalNetworkEvent(network, linkProperties = linkProperties)
         }
 
         override fun onLost(network: Network) {
             if (!running) return
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            val hasAnyPhysical = hasAnyPhysicalInternetNetwork(cm, lostNetwork = network)
-            watchdogRunner.engine.setNetworkAvailable(hasAnyPhysical)
-            if (!hasAnyPhysical) {
-                logStore.append("VPN", "Network lost; suspending dual-origin watchdog")
-            }
+            handlePhysicalNetworkLost(network)
         }
     }
 
@@ -290,6 +302,7 @@ class CatCloudVpnService : VpnService() {
             perAppMode = lastPerAppMode,
             perAppPackagesCount = lastPerAppPackages.size,
             protectCatLinkDirect = protectCatLinkDirect,
+            bypassDomesticAppsDirect = bypassDomesticAppsDirect,
             activeNodeName = activeNodeName,
             controllerGroupName = controllerGroupName,
             activeNodeCount = activeNodeCount,
@@ -392,6 +405,8 @@ class CatCloudVpnService : VpnService() {
         val headerMeta = extractYamlHeaderMeta(yamlText)
         val effectiveTunStack = headerMeta.tunStack
         val effectiveProtectCatLink = headerMeta.protectCatLink
+        val effectiveBypassDomesticApps = headerMeta.bypassDomesticApps
+        val effectiveExcludeCidrs = headerMeta.excludeCidrs
 
         if (!MihomoBridge.ensureLoaded()) {
             return failAndReturn("ERR:NATIVE_LIB_MISSING:${MihomoBridge.lastLoadError()}")
@@ -424,8 +439,15 @@ class CatCloudVpnService : VpnService() {
             return failAndReturn("ERR:PREPARE_CONFIG:$prepErr")
         }
 
-        // Step 3: Build Android TUN interface (forced self-exclusion + CatLink lifeline + IPv6 + private route exclusions + dynamic MTU)
-        val pfd = establishTunInterface(perAppMode, perAppPackages, effectiveMtu, effectiveProtectCatLink)
+        // Step 3: Build Android TUN interface (forced self-exclusion + CatLink lifeline + domestic app direct bypass + IPv6 + private/relay route exclusions + dynamic MTU)
+        val pfd = establishTunInterface(
+            perAppMode = perAppMode,
+            perAppPackages = perAppPackages,
+            tunMtu = effectiveMtu,
+            protectCatLink = effectiveProtectCatLink,
+            bypassDomesticApps = effectiveBypassDomesticApps,
+            dynamicExcludeCidrs = effectiveExcludeCidrs,
+        )
         if (pfd == null) {
             runCatching { MihomoBridge.nativeStopTun() }
             return failAndReturn("ERR:VPN_ESTABLISH_FAILED", stopService = true)
@@ -446,7 +468,14 @@ class CatCloudVpnService : VpnService() {
             // Note: failed sing_tun.New already closed tunFd and left activeTun=nil;
             // do NOT call nativeStopTun() here because it also stops the prepared REST controller.
             runCatching { MihomoBridge.nativeSetTunStack(DEFAULT_TUN_STACK) }
-            val retryPfd = establishTunInterface(perAppMode, perAppPackages, effectiveMtu, effectiveProtectCatLink)
+            val retryPfd = establishTunInterface(
+                perAppMode = perAppMode,
+                perAppPackages = perAppPackages,
+                tunMtu = effectiveMtu,
+                protectCatLink = effectiveProtectCatLink,
+                bypassDomesticApps = effectiveBypassDomesticApps,
+                dynamicExcludeCidrs = effectiveExcludeCidrs,
+            )
             if (retryPfd != null) {
                 val retryFd = retryPfd.detachFd()
                 attachErr = MihomoBridge.nativeAttachTun(retryFd, effectiveMtu)
@@ -474,12 +503,19 @@ class CatCloudVpnService : VpnService() {
         activeTunMtu = effectiveMtu
         activeTunStack = appliedTunStack
         protectCatLinkDirect = effectiveProtectCatLink
+        bypassDomesticAppsDirect = effectiveBypassDomesticApps
+        activeExcludeCidrs = effectiveExcludeCidrs
         currentRouteMode = effectiveRouteMode
         startedAtMs = System.currentTimeMillis()
         running = true
         stateText = "running"
 
-        registerRuntimeObservers()
+        registerRuntimeObservers(initialDnsCsv = dnsCsv)
+        watchdogRunner.updatePreaccelConfig(
+            enabled = headerMeta.preaccelEnabled,
+            autoFailover = headerMeta.preaccelAutoFailover,
+            manualPinned = headerMeta.preaccelManualPinned,
+        )
         watchdogRunner.start(
             restPort = port,
             restSecret = secret,
@@ -490,7 +526,7 @@ class CatCloudVpnService : VpnService() {
         requestTileRefresh()
         logStore.append(
             "VPN",
-            "Tunnel started (nodes=$nodeCount, memLimitMiB=${memLimit / (1024 * 1024)}, perApp=$perAppMode, protectCatLink=$effectiveProtectCatLink, group=$resolvedGroupName, mtu=$effectiveMtu, tunStack=$appliedTunStack, routeMode=$effectiveRouteMode)",
+            "Tunnel started (nodes=$nodeCount, memLimitMiB=${memLimit / (1024 * 1024)}, perApp=$perAppMode, protectCatLink=$effectiveProtectCatLink, bypassDomesticApps=$effectiveBypassDomesticApps, excludeCidrs=${effectiveExcludeCidrs.size}, group=$resolvedGroupName, mtu=$effectiveMtu, tunStack=$appliedTunStack, routeMode=$effectiveRouteMode)",
         )
         "OK"
     }
@@ -532,6 +568,8 @@ class CatCloudVpnService : VpnService() {
         val headerMeta = extractYamlHeaderMeta(yamlText)
         val effectiveTunStack = headerMeta.tunStack
         val effectiveProtectCatLink = headerMeta.protectCatLink
+        val effectiveBypassDomesticApps = headerMeta.bypassDomesticApps
+        val effectiveExcludeCidrs = headerMeta.excludeCidrs
         val memLimit = MihomoBridge.computeMemoryLimitBytes(nodeCount)
         MihomoBridge.nativeSetMemoryLimit(memLimit, 25)
         runCatching { MihomoBridge.nativeSetTunStack(effectiveTunStack) }
@@ -543,18 +581,32 @@ class CatCloudVpnService : VpnService() {
         }
 
         currentRouteMode = effectiveRouteMode
+        watchdogRunner.updatePreaccelConfig(
+            enabled = headerMeta.preaccelEnabled,
+            autoFailover = headerMeta.preaccelAutoFailover,
+            manualPinned = headerMeta.preaccelManualPinned,
+        )
 
-        // Seamlessly rebuild TUN FD when effective MTU, TUN stack, or CatLink lifeline exclusion changes
+        // Seamlessly rebuild TUN FD when effective MTU, TUN stack, CatLink lifeline, domestic app bypass, or dynamic exclude CIDRs change
         val needsTunRebuild = effectiveMtu != activeTunMtu ||
             effectiveTunStack != activeTunStack ||
-            effectiveProtectCatLink != protectCatLinkDirect
+            effectiveProtectCatLink != protectCatLinkDirect ||
+            effectiveBypassDomesticApps != bypassDomesticAppsDirect ||
+            effectiveExcludeCidrs != activeExcludeCidrs
         if (needsTunRebuild) {
-            val newPfd = establishTunInterface(lastPerAppMode, lastPerAppPackages, effectiveMtu, effectiveProtectCatLink)
+            val newPfd = establishTunInterface(
+                perAppMode = lastPerAppMode,
+                perAppPackages = lastPerAppPackages,
+                tunMtu = effectiveMtu,
+                protectCatLink = effectiveProtectCatLink,
+                bypassDomesticApps = effectiveBypassDomesticApps,
+                dynamicExcludeCidrs = effectiveExcludeCidrs,
+            )
             if (newPfd == null) {
                 runCatching { MihomoBridge.nativeSetTunStack(activeTunStack) }
                 val err = "ERR:TUN_REBUILD_FAILED"
                 lastError = err
-                logStore.append("VPN", "TUN rebuild (mtu=$effectiveMtu, stack=$effectiveTunStack, protectCatLink=$effectiveProtectCatLink) failed: establishTunInterface returned null; kept active TUN")
+                logStore.append("VPN", "TUN rebuild (mtu=$effectiveMtu, stack=$effectiveTunStack, protectCatLink=$effectiveProtectCatLink, bypassDomesticApps=$effectiveBypassDomesticApps, excludeCidrs=${effectiveExcludeCidrs.size}) failed: establishTunInterface returned null; kept active TUN")
                 return err
             } else {
                 // Transfer FD ownership to Go sing_tun (NEVER call newPfd.close() after detachFd)
@@ -567,8 +619,10 @@ class CatCloudVpnService : VpnService() {
                 activeTunMtu = effectiveMtu
                 activeTunStack = effectiveTunStack
                 protectCatLinkDirect = effectiveProtectCatLink
+                bypassDomesticAppsDirect = effectiveBypassDomesticApps
+                activeExcludeCidrs = effectiveExcludeCidrs
                 MihomoBridge.nativeResetNetwork()
-                logStore.append("VPN", "Rebuilt TUN interface (mtu=$effectiveMtu, tunStack=$effectiveTunStack, protectCatLink=$effectiveProtectCatLink)")
+                logStore.append("VPN", "Rebuilt TUN interface (mtu=$effectiveMtu, tunStack=$effectiveTunStack, protectCatLink=$effectiveProtectCatLink, bypassDomesticApps=$effectiveBypassDomesticApps, excludeCidrs=${effectiveExcludeCidrs.size})")
             }
         }
 
@@ -613,19 +667,22 @@ class CatCloudVpnService : VpnService() {
     }
 
     private fun stopVpnInternal(stopServiceAfter: Boolean) = synchronized(serviceLock) {
+        val wasRunning = running
+        running = false
         watchdogRunner.stop()
         unregisterRuntimeObservers()
-        if (MihomoBridge.isLoaded() && (running || coreInitialized.get())) {
+        if (MihomoBridge.isLoaded() && (wasRunning || coreInitialized.get())) {
             runCatching { MihomoBridge.nativeStopTun() }
             runCatching { MihomoBridge.nativeForceGc() }
         }
-        running = false
         stateText = "stopped"
         restPort = 0
         restSecret = ""
         controllerGroupName = ""
         mixedPort = 0
         mixedSecret = ""
+        bypassDomesticAppsDirect = false
+        activeExcludeCidrs = emptyList()
         startedAtMs = 0L
         watchdogStatus = "idle"
         requestTileRefresh()
@@ -658,7 +715,11 @@ class CatCloudVpnService : VpnService() {
         return startVpnInternal(cfgPath, mode, pkgs.toTypedArray(), nodeName, groupName, nodeCount, tunMtu, routeMode)
     }
 
-    private fun configureBaseTunBuilder(builder: Builder, effectiveMtu: Int): Builder {
+    private fun configureBaseTunBuilder(
+        builder: VpnService.Builder,
+        effectiveMtu: Int,
+        dynamicExcludeCidrs: List<String> = emptyList(),
+    ): VpnService.Builder {
         builder
             .setSession("CatCloud")
             .addAddress(TUN_ADDR_V4, TUN_PREFIX_V4)
@@ -678,17 +739,11 @@ class CatCloudVpnService : VpnService() {
             runCatching { builder.setMetered(false) }
         }
 
-        // API 33+: exclude private/LAN/link-local/multicast routes from TUN so local devices & Wi-Fi
-        // portals stay directly reachable. NEVER exclude 172.16.0.0/12 (preserves TUN 172.19.0.1/30 & DNS 172.19.0.2).
+        // API 33+: exclude private/LAN/link-local/multicast routes plus validated public pre-accel
+        // relay host routes (`/32` or `/128`, <= 16) in ALL/BYPASS/ALLOW modes via an isolated helper.
+        // NEVER exclude 172.16.0.0/12 (preserves TUN 172.19.0.1/30 & DNS 172.19.0.2) or fc00::/7.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            for (cidr in EXCLUDED_PRIVATE_CIDRS) {
-                runCatching {
-                    val slash = cidr.indexOf('/')
-                    val addr = InetAddress.getByName(cidr.substring(0, slash))
-                    val prefixLen = cidr.substring(slash + 1).toInt()
-                    builder.excludeRoute(IpPrefix(addr, prefixLen))
-                }
-            }
+            Api33TunHelper.applyExcludeRoutes(builder, EXCLUDED_PRIVATE_CIDRS, dynamicExcludeCidrs)
         }
         return builder
     }
@@ -698,23 +753,38 @@ class CatCloudVpnService : VpnService() {
         perAppPackages: Array<String>,
         tunMtu: Int,
         protectCatLink: Boolean = this.protectCatLinkDirect,
+        bypassDomesticApps: Boolean = this.bypassDomesticAppsDirect,
+        dynamicExcludeCidrs: List<String> = this.activeExcludeCidrs,
     ): ParcelFileDescriptor? {
         val effectiveMtu = clampTunMtu(tunMtu)
-        val builder = configureBaseTunBuilder(Builder(), effectiveMtu)
+        val builder = configureBaseTunBuilder(Builder(), effectiveMtu, dynamicExcludeCidrs)
+        val disallowedAdded = HashSet<String>()
 
         // Iron rule: unconditionally exclude self packageName to prevent VPN routing loop.
+        disallowedAdded.add(packageName)
         runCatching { builder.addDisallowedApplication(packageName) }
 
         // Default VPN lifeline: keep CatLink direct in bypass & global modes unless YAML explicitly opts out.
         if (protectCatLink && !perAppMode.equals("allow", ignoreCase = true)) {
-            runCatching { builder.addDisallowedApplication(CATLINK_PACKAGE_NAME) }
+            if (disallowedAdded.add(CATLINK_PACKAGE_NAME)) {
+                runCatching { builder.addDisallowedApplication(CATLINK_PACKAGE_NAME) }
+            }
+        }
+
+        // Physical direct bypass for pure domestic mainstream apps in RULE mode (zero TUN/gVisor overhead).
+        if (bypassDomesticApps && !perAppMode.equals("allow", ignoreCase = true)) {
+            for (pkg in DOMESTIC_DIRECT_APP_PACKAGES) {
+                if (disallowedAdded.add(pkg)) {
+                    runCatching { builder.addDisallowedApplication(pkg) }
+                }
+            }
         }
 
         when (perAppMode.lowercase()) {
             "bypass" -> {
                 for (pkg in perAppPackages) {
                     val clean = pkg.trim()
-                    if (clean.isNotEmpty() && clean != packageName) {
+                    if (clean.isNotEmpty() && disallowedAdded.add(clean)) {
                         try {
                             builder.addDisallowedApplication(clean)
                         } catch (_: PackageManager.NameNotFoundException) {
@@ -736,7 +806,7 @@ class CatCloudVpnService : VpnService() {
                 }
                 // Android forbids mixing addAllowedApplication and addDisallowedApplication on the same Builder;
                 // rebuild cleanly with allow-list only (omitting packageName already excludes CatCloud itself!).
-                val allowBuilder = configureBaseTunBuilder(Builder(), effectiveMtu)
+                val allowBuilder = configureBaseTunBuilder(Builder(), effectiveMtu, dynamicExcludeCidrs)
                 var addedAny = false
                 for (pkg in allowed) {
                     try {
@@ -757,32 +827,104 @@ class CatCloudVpnService : VpnService() {
         return runCatching { builder.establish() }.getOrNull()
     }
 
+    private fun isEligiblePhysicalCapabilities(caps: NetworkCapabilities?): Boolean {
+        if (caps == null) return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+    }
+
+    private fun rankPhysicalNetwork(caps: NetworkCapabilities): Int =
+        computePhysicalNetworkRank(
+            hasEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+            hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+            hasCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+            isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+        )
+
+    private fun selectBestPrimaryPhysicalNetwork(
+        cm: ConnectivityManager?,
+        excludeNetwork: Network? = null,
+    ): Network? {
+        if (cm == null) return null
+        var bestNet: Network? = null
+        var bestRank = Int.MIN_VALUE
+        val candidates = LinkedHashMap<Long, Network>()
+        cm.activeNetwork?.let { candidates[it.networkHandle] = it }
+        @Suppress("DEPRECATION")
+        cm.allNetworks.forEach { candidates[it.networkHandle] = it }
+        for ((_, net) in candidates) {
+            if (excludeNetwork != null && net.networkHandle == excludeNetwork.networkHandle) continue
+            val caps = cm.getNetworkCapabilities(net) ?: continue
+            if (!isEligiblePhysicalCapabilities(caps)) continue
+            val rank = rankPhysicalNetwork(caps)
+            if (rank > bestRank) {
+                bestRank = rank
+                bestNet = net
+            }
+        }
+        return bestNet
+    }
+
     private fun hasAnyPhysicalInternetNetwork(
         cm: ConnectivityManager?,
         lostNetwork: Network? = null,
-    ): Boolean {
-        if (cm == null) return false
-        fun isOnlinePhysical(net: Network?): Boolean {
-            if (net == null || net == lostNetwork) return false
-            val caps = cm.getNetworkCapabilities(net) ?: return false
-            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        }
-        if (isOnlinePhysical(cm.activeNetwork)) return true
-        return cm.allNetworks.any { isOnlinePhysical(it) }
-    }
+    ): Boolean = selectBestPrimaryPhysicalNetwork(cm, excludeNetwork = lostNetwork) != null
 
-    private fun registerRuntimeObservers() {
-        if (!networkCallbackRegistered) {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            if (cm != null) {
-                val req = NetworkRequest.Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                    .build()
-                runCatching {
-                    cm.registerNetworkCallback(req, networkCallback)
-                    networkCallbackRegistered = true
+    private fun registerRuntimeObservers(initialDnsCsv: String = "") {
+        synchronized(networkMonitorLock) {
+            if (!networkCallbackRegistered) {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                if (cm != null) {
+                    vpnStartedElapsedMs = SystemClock.elapsedRealtime()
+                    trackedPhysicalNetworks.clear()
+                    val initialPrimary = selectBestPrimaryPhysicalNetwork(cm)
+                    activePrimaryPhysicalHandle = initialPrimary?.networkHandle ?: OFFLINE_NETWORK_HANDLE
+                    val baselineDns = initialPrimary?.let { net ->
+                        cm.getLinkProperties(net)?.let { extractDnsCsv(it) }
+                    }.orEmpty().ifEmpty {
+                        normalizeSortedDnsList(initialDnsCsv.split(','))
+                    }
+                    lastAppliedDnsCsv = baselineDns
+
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                        @Suppress("DEPRECATION")
+                        for (net in cm.allNetworks) {
+                            val caps = cm.getNetworkCapabilities(net) ?: continue
+                            if (isEligiblePhysicalCapabilities(caps)) {
+                                trackedPhysicalNetworks[net.networkHandle] = net
+                            }
+                        }
+                    }
+
+                    val thread = HandlerThread("catcloud-netmon").apply { start() }
+                    val handler = Handler(thread.looper)
+                    netMonitorThread = thread
+                    netMonitorHandler = handler
+
+                    // Strictly omit NET_CAPABILITY_VALIDATED from NetworkRequest so captive/campus
+                    // Wi-Fi networks remain reachable; NOT_RESTRICTED filters out 5G/LTE IMS/MMS.
+                    val req = NetworkRequest.Builder()
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                        .build()
+                    val registered = runCatching {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            Api31NetworkHelper.registerBestMatching(cm, req, networkCallback, handler)
+                        } else {
+                            cm.registerNetworkCallback(req, networkCallback, handler)
+                        }
+                        true
+                    }.getOrDefault(false)
+                    if (registered) {
+                        networkCallbackRegistered = true
+                    } else {
+                        handler.removeCallbacksAndMessages(null)
+                        netMonitorHandler = null
+                        thread.quitSafely()
+                        netMonitorThread = null
+                    }
                 }
             }
         }
@@ -799,10 +941,22 @@ class CatCloudVpnService : VpnService() {
     }
 
     private fun unregisterRuntimeObservers() {
-        if (networkCallbackRegistered) {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            runCatching { cm?.unregisterNetworkCallback(networkCallback) }
-            networkCallbackRegistered = false
+        synchronized(networkMonitorLock) {
+            pendingResetRunnable?.let { r -> netMonitorHandler?.removeCallbacks(r) }
+            pendingResetRunnable = null
+            if (networkCallbackRegistered) {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                runCatching { cm?.unregisterNetworkCallback(networkCallback) }
+                networkCallbackRegistered = false
+            }
+            netMonitorHandler?.removeCallbacksAndMessages(null)
+            netMonitorHandler = null
+            netMonitorThread?.quitSafely()
+            netMonitorThread = null
+            trackedPhysicalNetworks.clear()
+            activePrimaryPhysicalHandle = null
+            lastAppliedDnsCsv = ""
+            vpnStartedElapsedMs = 0L
         }
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenStateReceiver) }
@@ -810,49 +964,198 @@ class CatCloudVpnService : VpnService() {
         }
     }
 
-    private fun refreshPhysicalDnsAndReset(network: Network) {
+    private fun handlePhysicalNetworkEvent(
+        network: Network,
+        linkProperties: LinkProperties?,
+        capabilities: NetworkCapabilities? = null,
+    ) {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val lp = cm.getLinkProperties(network)
-        val dnsCsv = lp?.let { extractDnsCsv(it) }?.ifEmpty { FALLBACK_PHYSICAL_DNS } ?: FALLBACK_PHYSICAL_DNS
-        if (MihomoBridge.isLoaded()) {
-            MihomoBridge.nativeUpdateSystemDns(dnsCsv)
-            MihomoBridge.nativeResetNetwork()
-            logStore.append("VPN", "Network switched; updated physical DNS & reset core sockets")
+        synchronized(networkMonitorLock) {
+            if (!running || !networkCallbackRegistered) return
+            val caps = capabilities ?: cm.getNetworkCapabilities(network)
+            val eligible = isEligiblePhysicalCapabilities(caps)
+
+            val primaryNet: Network = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (!eligible) return
+                network
+            } else {
+                val handle = network.networkHandle
+                if (eligible) {
+                    trackedPhysicalNetworks[handle] = network
+                } else {
+                    trackedPhysicalNetworks.remove(handle)
+                }
+                pickBestTrackedPrimaryLocked(cm) ?: return
+            }
+
+            watchdogRunner.engine.setNetworkAvailable(true)
+
+            val primaryHandle = primaryNet.networkHandle
+            val lp = if (primaryHandle == network.networkHandle && linkProperties != null) {
+                linkProperties
+            } else {
+                cm.getLinkProperties(primaryNet)
+            }
+            val newDnsCsv = lp?.let { extractDnsCsv(it) }.orEmpty()
+            val elapsedSinceStart = (SystemClock.elapsedRealtime() - vpnStartedElapsedMs).coerceAtLeast(0L)
+
+            val action = evaluatePrimaryNetworkTransition(
+                previousHandle = activePrimaryPhysicalHandle,
+                newHandle = primaryHandle,
+                previousSortedDns = lastAppliedDnsCsv,
+                newSortedDns = newDnsCsv,
+                elapsedSinceStartMs = elapsedSinceStart,
+            )
+
+            val prevHandle = activePrimaryPhysicalHandle
+            activePrimaryPhysicalHandle = primaryHandle
+
+            when (action) {
+                NetworkTransitionAction.IGNORE -> Unit
+                NetworkTransitionAction.UPDATE_DNS_ONLY -> {
+                    if (newDnsCsv.isNotEmpty()) {
+                        lastAppliedDnsCsv = newDnsCsv
+                        if (MihomoBridge.isLoaded()) {
+                            MihomoBridge.nativeUpdateSystemDns(newDnsCsv)
+                            logStore.append("VPN", "Primary physical DNS updated without resetting active connections")
+                        }
+                    }
+                }
+                NetworkTransitionAction.SCHEDULE_RESET_AND_UPDATE_DNS -> {
+                    if (newDnsCsv.isNotEmpty() && newDnsCsv != lastAppliedDnsCsv) {
+                        lastAppliedDnsCsv = newDnsCsv
+                        if (MihomoBridge.isLoaded()) {
+                            MihomoBridge.nativeUpdateSystemDns(newDnsCsv)
+                        }
+                    }
+                    scheduleDebouncedNetworkResetLocked(prevHandle, primaryHandle)
+                }
+            }
         }
+    }
+
+    private fun handlePhysicalNetworkLost(network: Network) {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        synchronized(networkMonitorLock) {
+            if (!running || !networkCallbackRegistered) return
+            val lostHandle = network.networkHandle
+            trackedPhysicalNetworks.remove(lostHandle)
+
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                val nextPrimary = pickBestTrackedPrimaryLocked(cm)
+                if (nextPrimary != null) {
+                    watchdogRunner.engine.setNetworkAvailable(true)
+                    val nextHandle = nextPrimary.networkHandle
+                    val nextDns = cm?.getLinkProperties(nextPrimary)?.let { extractDnsCsv(it) }.orEmpty()
+                    val elapsed = (SystemClock.elapsedRealtime() - vpnStartedElapsedMs).coerceAtLeast(0L)
+                    val action = evaluatePrimaryNetworkTransition(
+                        previousHandle = activePrimaryPhysicalHandle,
+                        newHandle = nextHandle,
+                        previousSortedDns = lastAppliedDnsCsv,
+                        newSortedDns = nextDns,
+                        elapsedSinceStartMs = elapsed,
+                    )
+                    val prevHandle = activePrimaryPhysicalHandle
+                    activePrimaryPhysicalHandle = nextHandle
+                    if (nextDns.isNotEmpty() && nextDns != lastAppliedDnsCsv) {
+                        lastAppliedDnsCsv = nextDns
+                        if (MihomoBridge.isLoaded()) {
+                            MihomoBridge.nativeUpdateSystemDns(nextDns)
+                        }
+                    }
+                    if (action == NetworkTransitionAction.SCHEDULE_RESET_AND_UPDATE_DNS) {
+                        scheduleDebouncedNetworkResetLocked(prevHandle, nextHandle)
+                    }
+                    return
+                }
+            }
+
+            val hasAnyPhysical = hasAnyPhysicalInternetNetwork(cm, lostNetwork = network)
+            watchdogRunner.engine.setNetworkAvailable(hasAnyPhysical)
+            if (!hasAnyPhysical) {
+                pendingResetRunnable?.let { r -> netMonitorHandler?.removeCallbacks(r) }
+                pendingResetRunnable = null
+                activePrimaryPhysicalHandle = OFFLINE_NETWORK_HANDLE
+                logStore.append("VPN", "Network lost; suspending dual-origin watchdog")
+            }
+        }
+    }
+
+    private fun pickBestTrackedPrimaryLocked(cm: ConnectivityManager?): Network? {
+        if (cm == null) return null
+        var bestNet: Network? = null
+        var bestRank = Int.MIN_VALUE
+        val staleHandles = ArrayList<Long>()
+        for ((handle, net) in trackedPhysicalNetworks) {
+            val caps = cm.getNetworkCapabilities(net)
+            if (!isEligiblePhysicalCapabilities(caps)) {
+                staleHandles.add(handle)
+                continue
+            }
+            val rank = rankPhysicalNetwork(caps!!)
+            if (rank > bestRank) {
+                bestRank = rank
+                bestNet = net
+            }
+        }
+        staleHandles.forEach { trackedPhysicalNetworks.remove(it) }
+        return bestNet
+    }
+
+    private fun scheduleDebouncedNetworkResetLocked(previousHandle: Long?, newHandle: Long) {
+        val handler = netMonitorHandler ?: return
+        pendingResetRunnable?.let { handler.removeCallbacks(it) }
+        val runnable = Runnable {
+            synchronized(networkMonitorLock) {
+                pendingResetRunnable = null
+                if (!running || !networkCallbackRegistered || !MihomoBridge.isLoaded()) return@Runnable
+                val elapsed = (SystemClock.elapsedRealtime() - vpnStartedElapsedMs).coerceAtLeast(0L)
+                if (elapsed < STARTUP_NETWORK_GRACE_WINDOW_MS) return@Runnable
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val best = selectBestPrimaryPhysicalNetwork(cm)
+                val freshDns = best?.let { cm?.getLinkProperties(it) }?.let { extractDnsCsv(it) }.orEmpty()
+                if (freshDns.isNotEmpty() && freshDns != lastAppliedDnsCsv) {
+                    lastAppliedDnsCsv = freshDns
+                    MihomoBridge.nativeUpdateSystemDns(freshDns)
+                }
+                MihomoBridge.nativeResetNetwork()
+                logStore.append(
+                    "VPN",
+                    "Primary physical network switched ($previousHandle -> $newHandle); reset core sockets after ${NETWORK_RESET_DEBOUNCE_MS}ms debounce",
+                )
+            }
+        }
+        pendingResetRunnable = runnable
+        handler.postDelayed(runnable, NETWORK_RESET_DEBOUNCE_MS)
     }
 
     private fun collectActivePhysicalDnsCsv(): String {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return FALLBACK_PHYSICAL_DNS
-        val candidates = ArrayList<String>()
-        val active = cm.activeNetwork
-        if (active != null) {
-            val caps = cm.getNetworkCapabilities(active)
-            if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
-                cm.getLinkProperties(active)?.let { lp ->
-                    val csv = extractDnsCsv(lp)
-                    if (csv.isNotEmpty()) return csv
-                }
+        val primary = selectBestPrimaryPhysicalNetwork(cm)
+        if (primary != null) {
+            cm.getLinkProperties(primary)?.let { lp ->
+                val csv = extractDnsCsv(lp)
+                if (csv.isNotEmpty()) return csv
             }
         }
+        @Suppress("DEPRECATION")
         for (net in cm.allNetworks) {
             val caps = cm.getNetworkCapabilities(net) ?: continue
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            if (!isEligiblePhysicalCapabilities(caps)) continue
             val lp = cm.getLinkProperties(net) ?: continue
             val csv = extractDnsCsv(lp)
-            if (csv.isNotEmpty()) candidates.add(csv)
+            if (csv.isNotEmpty()) return csv
         }
-        return candidates.firstOrNull() ?: FALLBACK_PHYSICAL_DNS
+        return FALLBACK_PHYSICAL_DNS
     }
 
     private fun extractDnsCsv(lp: LinkProperties): String =
-        lp.dnsServers
-            .filterIsInstance<Inet4Address>()
-            .mapNotNull { it.hostAddress }
-            .filter { it != TUN_DNS_V4 && it != TUN_ADDR_V4 && !it.startsWith("127.") }
-            .distinct()
-            .joinToString(",")
+        normalizeSortedDnsList(
+            lp.dnsServers
+                .filterIsInstance<Inet4Address>()
+                .mapNotNull { it.hostAddress }
+        )
 
     private fun resolveSafeConfigFile(configPath: String): File? {
         if (configPath.isBlank()) return null
@@ -900,15 +1203,17 @@ class CatCloudVpnService : VpnService() {
         lastError = err
         logStore.append("VPN", "Error: $err")
         if (shouldTeardown) {
+            running = false
             watchdogRunner.stop()
             unregisterRuntimeObservers()
-            running = false
             stateText = "error"
             restPort = 0
             restSecret = ""
             controllerGroupName = ""
             mixedPort = 0
             mixedSecret = ""
+            bypassDomesticAppsDirect = false
+            activeExcludeCidrs = emptyList()
             startedAtMs = 0L
             watchdogStatus = "idle"
             requestTileRefresh()
@@ -1035,6 +1340,63 @@ class CatCloudVpnService : VpnService() {
         const val TUN_DNS_V6 = "fdfe:dcba:9876::2"
         const val DEFAULT_TUN_MTU = 1500
         const val DEFAULT_TUN_STACK = "gvisor"
+        const val STARTUP_NETWORK_GRACE_WINDOW_MS = 3_500L
+        const val NETWORK_RESET_DEBOUNCE_MS = 1_500L
+        internal const val OFFLINE_NETWORK_HANDLE = -1L
+
+        /**
+         * 42 strictly domestic mainstream Android applications physically bypassed from TUN
+         * when `# catcloud-bypass-domestic-apps: true` is active in RULE mode.
+         */
+        val DOMESTIC_DIRECT_APP_PACKAGES: List<String> = listOf(
+            // IM / office
+            "com.tencent.mobileqq",
+            "com.tencent.tim",
+            "com.tencent.mm",
+            "com.tencent.wework",
+            "com.alibaba.android.rimet",
+            "com.ss.android.lark",
+            "com.tencent.wemeet.app",
+            // Payment / e-commerce / travel
+            "com.eg.android.AlipayGphone",
+            "com.taobao.taobao",
+            "com.tmall.wireless",
+            "com.jingdong.app.mall",
+            "com.xunmeng.pinduoduo",
+            "com.sankuai.meituan",
+            "me.ele",
+            "com.taobao.idlefish",
+            "com.unionpay",
+            "com.MobileTicket",
+            "com.sdu.didi.psnger",
+            "ctrip.android.view",
+            // Maps / navigation
+            "com.autonavi.minimap",
+            "com.baidu.BaiduMap",
+            "com.tencent.map",
+            // Domestic audio / video / social / cloud storage
+            "tv.danmaku.bili",
+            "com.netease.cloudmusic",
+            "com.tencent.qqmusic",
+            "com.kugou.android",
+            "com.ss.android.ugc.aweme",
+            "com.smile.gifmaker",
+            "com.xingin.xhs",
+            "com.zhihu.android",
+            "com.sina.weibo",
+            "com.baidu.searchbox",
+            "com.qiyi.video",
+            "com.tencent.qqlive",
+            "com.youku.phone",
+            "com.douban.frodo",
+            "com.dragon.read",
+            "com.baidu.netdisk",
+            "com.alicloud.databox",
+            "com.quark.browser",
+            // Domestic app stores
+            "cn.nubia.neostore",
+            "com.huawei.appmarket",
+        )
 
         /**
          * Private/LAN/link-local/multicast prefixes excluded on API 33+.
@@ -1071,15 +1433,130 @@ class CatCloudVpnService : VpnService() {
 
         private fun clampTunMtu(mtu: Int): Int = if (mtu in 1280..9000) mtu else DEFAULT_TUN_MTU
 
+        @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+        private object Api33TunHelper {
+            fun applyExcludeRoutes(
+                builder: VpnService.Builder,
+                staticPrivateCidrs: List<String>,
+                dynamicPublicCidrs: List<String>,
+            ) {
+                for (cidr in staticPrivateCidrs) {
+                    applySingleExclude(builder, cidr)
+                }
+                val appliedDynamic = LinkedHashSet<String>()
+                for (raw in dynamicPublicCidrs) {
+                    if (appliedDynamic.size >= ConfigCompiler.MAX_DYNAMIC_EXCLUDE_CIDRS) break
+                    val safe = ConfigCompiler.validateSafePublicExcludeCidr(raw) ?: continue
+                    if (appliedDynamic.add(safe)) {
+                        applySingleExclude(builder, safe)
+                    }
+                }
+            }
+
+            private fun applySingleExclude(builder: VpnService.Builder, cidr: String) {
+                runCatching {
+                    val slash = cidr.indexOf('/')
+                    if (slash <= 0) return
+                    val ipBytes = ConfigCompiler.parseLiteralIpBytesForExclude(cidr.substring(0, slash)) ?: return
+                    val prefixLen = cidr.substring(slash + 1).toInt()
+                    val addr = InetAddress.getByAddress(ipBytes)
+                    builder.excludeRoute(IpPrefix(addr, prefixLen))
+                }
+            }
+        }
+
+        @RequiresApi(Build.VERSION_CODES.S)
+        private object Api31NetworkHelper {
+            fun registerBestMatching(
+                cm: ConnectivityManager,
+                request: NetworkRequest,
+                callback: ConnectivityManager.NetworkCallback,
+                handler: Handler,
+            ) {
+                cm.registerBestMatchingNetworkCallback(request, callback, handler)
+            }
+        }
+
+        internal enum class NetworkTransitionAction {
+            IGNORE,
+            UPDATE_DNS_ONLY,
+            SCHEDULE_RESET_AND_UPDATE_DNS,
+        }
+
+        internal fun computePhysicalNetworkRank(
+            hasEthernet: Boolean,
+            hasWifi: Boolean,
+            hasCellular: Boolean,
+            isValidated: Boolean,
+        ): Int {
+            val tier = when {
+                hasEthernet -> 30
+                hasWifi -> 20
+                hasCellular -> 10
+                else -> 5
+            }
+            return tier + if (isValidated) 1 else 0
+        }
+
+        internal fun normalizeSortedDnsList(rawServers: Iterable<String>): String =
+            rawServers
+                .map { it.trim() }
+                .filter {
+                    it.isNotEmpty() &&
+                        it != TUN_DNS_V4 &&
+                        it != TUN_ADDR_V4 &&
+                        it != TUN_DNS_V6 &&
+                        it != TUN_ADDR_V6 &&
+                        !it.startsWith("127.") &&
+                        it != "::1"
+                }
+                .distinct()
+                .sorted()
+                .joinToString(",")
+
+        internal fun evaluatePrimaryNetworkTransition(
+            previousHandle: Long?,
+            newHandle: Long?,
+            previousSortedDns: String,
+            newSortedDns: String,
+            elapsedSinceStartMs: Long,
+            graceWindowMs: Long = STARTUP_NETWORK_GRACE_WINDOW_MS,
+        ): NetworkTransitionAction {
+            if (newHandle == null) return NetworkTransitionAction.IGNORE
+            val handleChanged = previousHandle != null && previousHandle != newHandle
+            val dnsChanged = newSortedDns.isNotEmpty() && newSortedDns != previousSortedDns
+            if (elapsedSinceStartMs < graceWindowMs) {
+                return if (dnsChanged) NetworkTransitionAction.UPDATE_DNS_ONLY else NetworkTransitionAction.IGNORE
+            }
+            return when {
+                handleChanged -> NetworkTransitionAction.SCHEDULE_RESET_AND_UPDATE_DNS
+                dnsChanged -> NetworkTransitionAction.UPDATE_DNS_ONLY
+                else -> NetworkTransitionAction.IGNORE
+            }
+        }
+
         data class YamlHeaderMeta(
             val tunStack: String = DEFAULT_TUN_STACK,
             val protectCatLink: Boolean = true,
+            val bypassDomesticApps: Boolean = false,
+            val excludeCidrs: List<String> = emptyList(),
+            val preaccelEnabled: Boolean = false,
+            val preaccelAutoFailover: Boolean = true,
+            val preaccelManualPinned: Boolean = false,
         )
 
         private val MIXED_PORT_LINE_RE = Regex("^mixed-port:\\s*['\"]?(\\d{1,5})['\"]?(?:\\s+#.*)?$")
         private val AUTH_INLINE_RE = Regex("catcloud:([^\\s'\",\\]]+)")
         private val TUN_STACK_COMMENT_RE = Regex("^#\\s*catcloud-tun-stack:\\s*([A-Za-z0-9_-]+)\\s*$", RegexOption.IGNORE_CASE)
         private val PROTECT_CATLINK_COMMENT_RE = Regex("^#\\s*catcloud-protect-catlink:\\s*(true|false)\\s*$", RegexOption.IGNORE_CASE)
+        private val BYPASS_DOMESTIC_APPS_COMMENT_RE = Regex("^#\\s*catcloud-bypass-domestic-apps:\\s*(true|false|1|0)\\s*$", RegexOption.IGNORE_CASE)
+        private val EXCLUDE_CIDRS_COMMENT_RE = Regex("^#\\s*catcloud-exclude-cidrs:\\s*(.*?)\\s*$", RegexOption.IGNORE_CASE)
+        private val PREACCEL_ENABLED_COMMENT_RE = Regex("^#\\s*catcloud-preaccel-enabled:\\s*(true|false|1|0)\\s*$", RegexOption.IGNORE_CASE)
+        private val PREACCEL_FAILOVER_COMMENT_RE = Regex("^#\\s*catcloud-preaccel-failover:\\s*(true|false|1|0)\\s*$", RegexOption.IGNORE_CASE)
+        private val PREACCEL_PINNED_COMMENT_RE = Regex("^#\\s*catcloud-preaccel-pinned:\\s*(true|false|1|0)\\s*$", RegexOption.IGNORE_CASE)
+
+        private fun parseHeaderBool(raw: String): Boolean =
+            raw.equals("true", ignoreCase = true) || raw == "1"
 
         /**
          * Parse zero-AIDL header metadata comments emitted at the top of `runtime_config.yaml`.
@@ -1087,6 +1564,11 @@ class CatCloudVpnService : VpnService() {
         internal fun extractYamlHeaderMeta(yamlText: String): YamlHeaderMeta {
             var stack = DEFAULT_TUN_STACK
             var protectCatLink = true
+            var bypassDomesticApps = false
+            val excludeCidrs = LinkedHashSet<String>()
+            var preaccelEnabled = false
+            var preaccelAutoFailover = true
+            var preaccelManualPinned = false
             var scannedLines = 0
             for (rawLine in yamlText.lineSequence()) {
                 val trimmed = rawLine.trim()
@@ -1100,8 +1582,35 @@ class CatCloudVpnService : VpnService() {
                 PROTECT_CATLINK_COMMENT_RE.matchEntire(trimmed)?.let { m ->
                     protectCatLink = !m.groupValues[1].equals("false", ignoreCase = true)
                 }
+                BYPASS_DOMESTIC_APPS_COMMENT_RE.matchEntire(trimmed)?.let { m ->
+                    bypassDomesticApps = parseHeaderBool(m.groupValues[1])
+                }
+                EXCLUDE_CIDRS_COMMENT_RE.matchEntire(trimmed)?.let { m ->
+                    val rawList = m.groupValues[1]
+                    for (token in rawList.split(',')) {
+                        if (excludeCidrs.size >= ConfigCompiler.MAX_DYNAMIC_EXCLUDE_CIDRS) break
+                        ConfigCompiler.validateSafePublicExcludeCidr(token)?.let { excludeCidrs.add(it) }
+                    }
+                }
+                PREACCEL_ENABLED_COMMENT_RE.matchEntire(trimmed)?.let { m ->
+                    preaccelEnabled = parseHeaderBool(m.groupValues[1])
+                }
+                PREACCEL_FAILOVER_COMMENT_RE.matchEntire(trimmed)?.let { m ->
+                    preaccelAutoFailover = parseHeaderBool(m.groupValues[1])
+                }
+                PREACCEL_PINNED_COMMENT_RE.matchEntire(trimmed)?.let { m ->
+                    preaccelManualPinned = parseHeaderBool(m.groupValues[1])
+                }
             }
-            return YamlHeaderMeta(tunStack = stack, protectCatLink = protectCatLink)
+            return YamlHeaderMeta(
+                tunStack = stack,
+                protectCatLink = protectCatLink,
+                bypassDomesticApps = bypassDomesticApps,
+                excludeCidrs = excludeCidrs.toList(),
+                preaccelEnabled = preaccelEnabled,
+                preaccelAutoFailover = preaccelAutoFailover,
+                preaccelManualPinned = preaccelManualPinned,
+            )
         }
 
         /**
@@ -1129,11 +1638,12 @@ class CatCloudVpnService : VpnService() {
             recentLogs: List<String>,
             routeMode: String = "single",
             perAppPackagesCount: Int = 0,
+            bypassDomesticAppsDirect: Boolean = false,
         ): String = buildString {
             appendLine("=== CatCloudVpnService Dump (Sanitized) ===")
             appendLine("version=$version")
             appendLine("running=$running state=$state uptimeSec=$uptimeSec")
-            appendLine("tunMtu=$tunMtu tunStack=$tunStack routeMode=$routeMode perAppMode=$perAppMode($perAppPackagesCount) protectCatLinkDirect=$protectCatLinkDirect")
+            appendLine("tunMtu=$tunMtu tunStack=$tunStack routeMode=$routeMode perAppMode=$perAppMode($perAppPackagesCount) protectCatLinkDirect=$protectCatLinkDirect bypassDomesticAppsDirect=$bypassDomesticAppsDirect")
             appendLine(
                 "activeNodeName=${LogRingStore.sanitizeLine(activeNodeName)} " +
                     "controllerGroupName=${LogRingStore.sanitizeLine(controllerGroupName)} " +

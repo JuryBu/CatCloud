@@ -14,6 +14,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,9 +28,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -37,32 +35,44 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import io.github.jurybu.catcloud.oem.RefreshRateHelper
 import io.github.jurybu.catcloud.ui.AppViewModel
+import io.github.jurybu.catcloud.ui.AppearanceTab
 import io.github.jurybu.catcloud.ui.CatIcons
 import io.github.jurybu.catcloud.ui.HomeTab
 import io.github.jurybu.catcloud.ui.ImportSyncBottomSheet
 import io.github.jurybu.catcloud.ui.NodesTab
 import io.github.jurybu.catcloud.ui.QrScanScreen
 import io.github.jurybu.catcloud.ui.SettingsTab
+import io.github.jurybu.catcloud.ui.UpdateDialog
 import io.github.jurybu.catcloud.ui.theme.CatCloudTheme
+import io.github.jurybu.catcloud.ui.theme.FloatingGlassNavBar
+import io.github.jurybu.catcloud.ui.theme.FloatingNavItem
 import io.github.jurybu.catcloud.ui.theme.LocalCatPalette
+import io.github.jurybu.catcloud.ui.theme.WallpaperBackdrop
+import io.github.jurybu.catcloud.update.UpdateUiState
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -72,7 +82,7 @@ class MainActivity : ComponentActivity() {
     private var pendingAfterNotifGrant: (() -> Unit)? = null
 
     private val postNotifPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
+        ActivityResultContracts.RequestPermission(),
     ) { _ ->
         val next = pendingAfterNotifGrant
         pendingAfterNotifGrant = null
@@ -88,7 +98,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val uiState by viewModel.state.collectAsState()
-            CatCloudTheme(preference = uiState.settings.theme) {
+            CatCloudTheme(settings = uiState.settings) {
                 CatCloudRootScreen(
                     viewModel = viewModel,
                     onRequestConnect = { startConnectFlow ->
@@ -194,9 +204,11 @@ private fun CatCloudRootScreen(
     var showQrScanner by remember { mutableStateOf(false) }
     var showPinDialog by remember { mutableStateOf(false) }
     var showImportSheet by remember { mutableStateOf(false) }
+    var pendingInstallApkPath by rememberSaveable { mutableStateOf<String?>(null) }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
+        ActivityResultContracts.StartActivityForResult(),
     ) { res ->
         if (res.resultCode == Activity.RESULT_OK) {
             viewModel.connectVpn()
@@ -206,10 +218,67 @@ private fun CatCloudRootScreen(
     }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
+        ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
             viewModel.importFromContentUri(uri)
+        }
+    }
+
+    val wallpaperPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importCustomWallpaper(uri)
+        }
+    }
+
+    val launchApkInstaller: (String) -> Unit = { apkPath ->
+        runCatching {
+            val installIntent = viewModel.buildInstallApkIntent(apkPath)
+            context.startActivity(installIntent)
+        }.onFailure { err ->
+            viewModel.showToast("拉起系统安装器失败：${err.message ?: "请检查安装包权限"}")
+        }
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { _ ->
+        val pendingPath = pendingInstallApkPath
+        if (!pendingPath.isNullOrBlank() && viewModel.canInstallPackages()) {
+            pendingInstallApkPath = null
+            launchApkInstaller(pendingPath)
+        }
+    }
+
+    // Fallback for OEM ROMs (e.g. RedMagic / EMUI) that open Unknown Sources in singleTask
+    // and deliver an early onActivityResult before the user toggles the switch and returns.
+    DisposableEffect(lifecycleOwner, pendingInstallApkPath) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val pendingPath = pendingInstallApkPath
+                if (!pendingPath.isNullOrBlank() && viewModel.canInstallPackages()) {
+                    pendingInstallApkPath = null
+                    launchApkInstaller(pendingPath)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val triggerInstallApk: (String) -> Unit = { apkPath ->
+        if (viewModel.canInstallPackages()) {
+            launchApkInstaller(apkPath)
+        } else {
+            pendingInstallApkPath = apkPath
+            runCatching {
+                unknownSourcesLauncher.launch(viewModel.buildUnknownSourcesPermissionIntent())
+            }.onFailure { err ->
+                pendingInstallApkPath = null
+                viewModel.showToast("无法打开应用安装授权页：${err.message}")
+            }
         }
     }
 
@@ -250,116 +319,156 @@ private fun CatCloudRootScreen(
         return
     }
 
-    Scaffold(
-        containerColor = palette.background,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        bottomBar = {
-            NavigationBar(containerColor = palette.surface) {
-                NavigationBarItem(
-                    selected = currentTab == 0,
-                    onClick = { currentTab = 0 },
-                    icon = { Icon(CatIcons.Home, contentDescription = "首页") },
-                    label = { Text("首页") },
+    val hasUpdateDot = state.updateState is UpdateUiState.Available ||
+        state.updateState is UpdateUiState.ReadyToInstall
+    val navItems = remember(hasUpdateDot) {
+        listOf(
+            FloatingNavItem(label = "首页", icon = CatIcons.Home),
+            FloatingNavItem(label = "节点", icon = CatIcons.Nodes),
+            FloatingNavItem(label = "外观", icon = CatIcons.Palette),
+            FloatingNavItem(label = "设置", icon = CatIcons.Settings, badgeDot = hasUpdateDot),
+        )
+    }
+
+    // Edge-to-edge full-screen ambient/custom wallpaper behind transparent Scaffold & floating pill bar
+    Box(modifier = Modifier.fillMaxSize()) {
+        WallpaperBackdrop(
+            settings = state.settings,
+            customBitmap = state.customWallpaperBitmap,
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        Scaffold(
+            containerColor = Color.Transparent,
+            snackbarHost = {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier.padding(bottom = 86.dp),
                 )
-                NavigationBarItem(
-                    selected = currentTab == 1,
-                    onClick = { currentTab = 1 },
-                    icon = { Icon(CatIcons.Nodes, contentDescription = "节点") },
-                    label = { Text("节点") },
-                )
-                NavigationBarItem(
-                    selected = currentTab == 2,
-                    onClick = { currentTab = 2 },
-                    icon = { Icon(CatIcons.Settings, contentDescription = "设置") },
-                    label = { Text("设置") },
-                )
-            }
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            when (currentTab) {
-                0 -> HomeTab(
-                    state = state,
-                    onToggleConnect = triggerVpnToggle,
-                    onOpenQrScan = {
-                        viewModel.preparePushFromRelayBox(null)
-                        showQrScanner = true
-                    },
-                    onOpenImportSheet = { showImportSheet = true },
-                    onSelectSingleNode = viewModel::selectSingleNode,
-                    onSelectGroup = viewModel::selectMultiGroup,
-                    onSetProxyMode = viewModel::setProxyMode,
-                    onTogglePreAccel = viewModel::togglePreAccel,
-                    onNavigateToRelays = {
-                        nodesInitialSubTab = 1
-                        currentTab = 1
-                    },
-                    onTestAllLatencies = viewModel::testAllLatencies,
-                )
-                1 -> NodesTab(
-                    state = state,
-                    initialSubTab = nodesInitialSubTab,
-                    onConsumeInitialSubTab = { nodesInitialSubTab = null },
-                    onSelectSingleNode = viewModel::selectSingleNode,
-                    onSelectGroup = viewModel::selectMultiGroup,
-                    onDeleteNode = viewModel::deleteNode,
-                    onTestAllLatencies = viewModel::testAllLatencies,
-                    onStartThroughputTest = viewModel::startSerialThroughputTest,
-                    onStartPurityTest = viewModel::startSerialPurityTest,
-                    onStopSpeedTest = viewModel::stopSpeedTest,
-                    onSelectActiveRelay = viewModel::selectActiveRelay,
-                    onSetPreAccelDispatchStrategy = viewModel::setPreAccelDispatchStrategy,
-                    onTogglePreAccelAutoFailover = viewModel::togglePreAccelAutoFailover,
-                    onDeleteRelay = viewModel::deleteRelay,
-                    onProbeRelaysLatency = viewModel::probeAllRelaysLatency,
-                    onOpenImportSheet = { showImportSheet = true },
-                )
-                2 -> SettingsTab(
-                    state = state,
-                    onOpenQrScan = {
-                        viewModel.preparePushFromRelayBox(null)
-                        showQrScanner = true
-                    },
-                    onOpenPinDialog = { showPinDialog = true },
-                    onImportClipboard = viewModel::importFromClipboardOnDemand,
-                    onPickFile = { filePickerLauncher.launch(arrayOf("*/*")) },
-                    onPushRelayBoxItem = { boxId ->
-                        viewModel.preparePushFromRelayBox(boxId)
-                        showQrScanner = true
-                    },
-                    onDeleteRelayBoxItem = viewModel::deleteRelayBoxItem,
-                    onClearRelayBox = viewModel::clearRelayBox,
-                    onLoadInstalledApps = viewModel::loadInstalledAppsIfNeeded,
-                    onUpdatePerApp = viewModel::updatePerAppControl,
-                    onSetTheme = viewModel::setTheme,
-                    onSetAutoStartOnBoot = viewModel::setAutoStartOnBoot,
-                    onSetProtectCatLinkDirect = viewModel::setProtectCatLinkDirect,
-                    onSetTunStack = viewModel::setTunStack,
-                    onSetLogLevel = viewModel::setLogLevel,
-                    onForceRestartCore = viewModel::forceRestartCore,
-                    onRefreshLogs = viewModel::refreshLogs,
-                    onCopyDiagnostics = viewModel::copyDiagnosticsToClipboard,
-                    onExportAndShareDiagnostics = {
-                        viewModel.exportDiagnosticReport { exportedFile ->
-                            shareDiagnosticFile(context, exportedFile) { errMsg ->
-                                viewModel.showToast("已保存至 ${exportedFile.absolutePath}（分享面板启动失败：$errMsg）")
+            },
+        ) { _ ->
+            Box(modifier = Modifier.fillMaxSize()) {
+                when (currentTab) {
+                    0 -> HomeTab(
+                        state = state,
+                        onToggleConnect = triggerVpnToggle,
+                        onOpenQrScan = {
+                            viewModel.preparePushFromRelayBox(null)
+                            showQrScanner = true
+                        },
+                        onOpenImportSheet = { showImportSheet = true },
+                        onOpenAppearance = { currentTab = 2 },
+                        onOpenUpdateDialog = viewModel::openUpdateDialog,
+                        onSelectSingleNode = viewModel::selectSingleNode,
+                        onSelectGroup = viewModel::selectMultiGroup,
+                        onSelectNodeInsideGroup = viewModel::selectNodeInsideGroup,
+                        onSetProxyMode = viewModel::setProxyMode,
+                        onTogglePreAccel = viewModel::togglePreAccel,
+                        onNavigateToRelays = {
+                            nodesInitialSubTab = 1
+                            currentTab = 1
+                        },
+                        onTestTargetedLatencies = viewModel::testNodesLatency,
+                        onStopSpeedTest = viewModel::stopSpeedTest,
+                    )
+                    1 -> NodesTab(
+                        state = state,
+                        initialSubTab = nodesInitialSubTab,
+                        onConsumeInitialSubTab = { nodesInitialSubTab = null },
+                        onSelectSingleNode = viewModel::selectSingleNode,
+                        onSelectGroup = viewModel::selectMultiGroup,
+                        onSelectNodeInsideGroup = viewModel::selectNodeInsideGroup,
+                        onDeleteNode = viewModel::deleteNode,
+                        onTestTargetedLatencies = viewModel::testNodesLatency,
+                        onStartThroughputTest = viewModel::startSerialThroughputTest,
+                        onStartPurityTest = viewModel::startSerialPurityTest,
+                        onStopSpeedTest = viewModel::stopSpeedTest,
+                        onSelectActiveRelay = viewModel::selectActiveRelay,
+                        onSetPreAccelDispatchStrategy = viewModel::setPreAccelDispatchStrategy,
+                        onTogglePreAccelAutoFailover = viewModel::togglePreAccelAutoFailover,
+                        onDeleteRelay = viewModel::deleteRelay,
+                        onProbeRelaysLatency = viewModel::probeAllRelaysLatency,
+                        onOpenImportSheet = { showImportSheet = true },
+                    )
+                    2 -> AppearanceTab(
+                        settings = state.settings,
+                        customWallpaperBitmap = state.customWallpaperBitmap,
+                        onPreviewSettings = viewModel::previewAppearance,
+                        onCommitSettings = viewModel::commitAppearance,
+                        onPickCustomWallpaper = {
+                            wallpaperPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                            )
+                        },
+                        onClearCustomWallpaper = viewModel::clearCustomWallpaper,
+                        onResetDefaults = viewModel::resetAppearanceDefaults,
+                    )
+                    3 -> SettingsTab(
+                        state = state,
+                        onOpenQrScan = {
+                            viewModel.preparePushFromRelayBox(null)
+                            showQrScanner = true
+                        },
+                        onOpenPinDialog = { showPinDialog = true },
+                        onImportClipboard = viewModel::importFromClipboardOnDemand,
+                        onPickFile = { filePickerLauncher.launch(arrayOf("*/*")) },
+                        onPushRelayBoxItem = { boxId ->
+                            viewModel.preparePushFromRelayBox(boxId)
+                            showQrScanner = true
+                        },
+                        onDeleteRelayBoxItem = viewModel::deleteRelayBoxItem,
+                        onClearRelayBox = viewModel::clearRelayBox,
+                        onLoadInstalledApps = viewModel::loadInstalledAppsIfNeeded,
+                        onUpdatePerApp = viewModel::updatePerAppControl,
+                        onSetBypassDomesticApps = viewModel::setBypassDomesticApps,
+                        onOpenAppearanceTab = { currentTab = 2 },
+                        onSetAutoStartOnBoot = viewModel::setAutoStartOnBoot,
+                        onCheckForUpdateManual = viewModel::openUpdateDialog,
+                        onToggleAutoCheckUpdate = viewModel::setAutoCheckUpdate,
+                        onSetProtectCatLinkDirect = viewModel::setProtectCatLinkDirect,
+                        onSetTunStack = viewModel::setTunStack,
+                        onSetLogLevel = viewModel::setLogLevel,
+                        onForceRestartCore = viewModel::forceRestartCore,
+                        onRefreshLogs = viewModel::refreshLogs,
+                        onCopyDiagnostics = viewModel::copyDiagnosticsToClipboard,
+                        onExportAndShareDiagnostics = {
+                            viewModel.exportDiagnosticReport { exportedFile ->
+                                shareDiagnosticFile(context, exportedFile) { errMsg ->
+                                    viewModel.showToast("已保存至 ${exportedFile.absolutePath}（分享面板启动失败：$errMsg）")
+                                }
                             }
-                        }
-                    },
-                    onSetPreAccelDispatchStrategy = viewModel::setPreAccelDispatchStrategy,
-                    onSetPreAccelLbStrategy = viewModel::setPreAccelLbStrategy,
-                    onTogglePreAccelSkip443Native = viewModel::togglePreAccelSkip443Native,
-                    onToggleDomesticDirect = viewModel::toggleDomesticDirect,
-                    onToggleBlockQuicUdp443 = viewModel::toggleBlockQuicUdp443,
-                    onToggleCustomRulesOnly = viewModel::toggleCustomRulesOnly,
-                    onClearAllNodes = viewModel::clearAllNodes,
+                        },
+                        onSetPreAccelDispatchStrategy = viewModel::setPreAccelDispatchStrategy,
+                        onSetPreAccelLbStrategy = viewModel::setPreAccelLbStrategy,
+                        onTogglePreAccelSkip443Native = viewModel::togglePreAccelSkip443Native,
+                        onToggleDomesticDirect = viewModel::toggleDomesticDirect,
+                        onToggleBlockQuicUdp443 = viewModel::toggleBlockQuicUdp443,
+                        onToggleCustomRulesOnly = viewModel::toggleCustomRulesOnly,
+                        onClearAllNodes = viewModel::clearAllNodes,
+                    )
+                }
+
+                FloatingGlassNavBar(
+                    items = navItems,
+                    selectedIndex = currentTab,
+                    onSelect = { currentTab = it },
+                    modifier = Modifier.align(Alignment.BottomCenter),
                 )
             }
         }
+    }
+
+    if (state.showUpdateDialog && state.updateState !is UpdateUiState.Idle) {
+        UpdateDialog(
+            state = state.updateState,
+            currentVersion = BuildConfig.VERSION_NAME,
+            onDismiss = viewModel::dismissUpdateDialog,
+            onStartDownload = viewModel::startUpdateDownload,
+            onCancelDownload = viewModel::cancelUpdateDownload,
+            onInstallApk = triggerInstallApk,
+            onIgnoreVersion = viewModel::ignoreUpdateVersion,
+            onRetryCheck = { viewModel.checkForUpdate(manual = true) },
+        )
     }
 
     if (showImportSheet) {
@@ -375,7 +484,6 @@ private fun CatCloudRootScreen(
         )
     }
 
-    // 6-digit PIN LAN sync dialog
     if (showPinDialog) {
         var hostText by remember { mutableStateOf("") }
         var portText by remember { mutableStateOf("") }
@@ -461,7 +569,6 @@ private fun CatCloudRootScreen(
         )
     }
 
-    // Pending share bundle preview & confirm dialog
     state.pendingImportBundle?.let { bundle ->
         var saveToBox by remember { mutableStateOf(true) }
         AlertDialog(
@@ -494,7 +601,6 @@ private fun CatCloudRootScreen(
         )
     }
 
-    // Pending offline .ccsync decryption dialog
     if (state.pendingCcsyncId != null) {
         var password by remember { mutableStateOf("") }
         AlertDialog(

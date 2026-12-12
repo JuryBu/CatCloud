@@ -1,6 +1,7 @@
 package io.github.jurybu.catcloud.ui
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -9,37 +10,25 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -60,21 +50,27 @@ import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
 import io.github.jurybu.catcloud.data.ProxyMode
 import io.github.jurybu.catcloud.data.ProxyNodeRecord
 import io.github.jurybu.catcloud.data.RouteMode
+import io.github.jurybu.catcloud.ui.theme.FloatingNavBarBottomClearance
+import io.github.jurybu.catcloud.ui.theme.GlassCard
 import io.github.jurybu.catcloud.ui.theme.LocalCatPalette
+import io.github.jurybu.catcloud.update.UpdateUiState
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeTab(
     state: CatCloudUiState,
     onToggleConnect: () -> Unit,
     onOpenQrScan: () -> Unit,
     onOpenImportSheet: () -> Unit,
+    onOpenAppearance: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
     onSelectSingleNode: (String) -> Unit,
     onSelectGroup: (String) -> Unit,
+    onSelectNodeInsideGroup: (groupId: String, nodeId: String) -> Unit,
     onSetProxyMode: (ProxyMode) -> Unit,
     onTogglePreAccel: (Boolean) -> Unit,
     onNavigateToRelays: () -> Unit,
-    onTestAllLatencies: () -> Unit,
+    onTestTargetedLatencies: (nodeIds: List<String>, scopeLabel: String) -> Unit,
+    onStopSpeedTest: () -> Unit,
 ) {
     val palette = LocalCatPalette.current
     var showRouteSheet by remember { mutableStateOf(false) }
@@ -92,6 +88,9 @@ fun HomeTab(
             ?: state.nodes.firstOrNull()
     } else {
         activeGroup?.activeNodeId?.let { aid -> state.nodes.firstOrNull { it.id == aid } }
+            ?: activeGroup?.memberNodeIds?.firstNotNullOfOrNull { id ->
+                state.nodes.firstOrNull { it.id == id && it.enabled }
+            }
     }
 
     val routeTitle = when {
@@ -105,39 +104,46 @@ fun HomeTab(
         isGroupMode -> "智能多选组"
         else -> "单节点直选"
     }
+    val routeSubLine = when {
+        !hasAnyNode -> null
+        isGroupMode && activeSingleNode != null -> "当前成员：${activeSingleNode.name}"
+        !isGroupMode && activeSingleNode != null ->
+            "${RegionMeta.flagOf(activeSingleNode.regionCode)} ${RegionMeta.zhNameOf(activeSingleNode.regionCode)} · ${activeSingleNode.protocol.uppercase()}"
+        else -> null
+    }
     val routeAccent = if (isGroupMode && hasAnyNode) palette.warmGoldGroup else palette.mintSingle
-    val routeCardBg = if (isGroupMode && hasAnyNode) palette.warmGoldGroupBg else palette.mintSingleBg
+    val routeCardTint = if (isGroupMode && hasAnyNode) palette.warmGoldGroupBg else palette.mintSingleBg
     val activeLatency = activeSingleNode?.lastLatencyMs
 
     val enabledRelays = remember(state.relays) { state.relays.filter { it.enabled } }
     val relaySelection = remember(enabledRelays) { NodeFingerprint.selectPhysicalHostRelays(enabledRelays) }
     val activeRelay = enabledRelays.firstOrNull { it.id == state.settings.preaccelActiveRelayId }
         ?: enabledRelays.firstOrNull()
-    val hasPinnedRelay = !state.settings.preaccelActiveRelayId.isNullOrBlank() &&
-        enabledRelays.any { it.id == state.settings.preaccelActiveRelayId }
-    val multiCloudLbActive = relaySelection.distinctHostCount >= 2 && when (state.settings.preaccelDispatchStrategy) {
-        PreAccelDispatchStrategy.LOAD_BALANCE -> true
-        PreAccelDispatchStrategy.AUTO -> !hasPinnedRelay
-        PreAccelDispatchStrategy.FALLBACK -> false
-    }
+    val multiCloudLbActive = relaySelection.distinctHostCount >= 2 &&
+        state.settings.preaccelDispatchStrategy == PreAccelDispatchStrategy.LOAD_BALANCE
     val preAccelSubtext = when {
         !state.settings.preaccelEnabled -> "已关闭"
         activeRelay == null -> "未配置中转"
         multiCloudLbActive -> "多云均衡 · ${relaySelection.distinctHostCount}云"
-        state.settings.preaccelAutoFailover && enabledRelays.size > 1 -> "双活 443 · ${activeRelay.name.take(8)}"
-        else -> activeRelay.name.take(10)
+        state.settings.preaccelAutoFailover && enabledRelays.size > 1 -> "自动主备 · ${activeRelay.name.take(10)}"
+        else -> activeRelay.name.take(12)
     }
+
+    val hasUpdateBadge = state.updateState is UpdateUiState.Available ||
+        state.updateState is UpdateUiState.ReadyToInstall
 
     val isConnected = state.vpnStatus.running
     val ringColor by animateColorAsState(
         targetValue = if (isConnected) palette.mintSingle else palette.accentStarBlue,
+        animationSpec = tween(durationMillis = 260),
         label = "powerRing",
     )
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.background),
+            .background(Color.Transparent)
+            .statusBarsPadding(),
     ) {
         val minBodyHeight = maxHeight
         Column(
@@ -150,7 +156,8 @@ fun HomeTab(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = minBodyHeight),
+                    .heightIn(min = minBodyHeight)
+                    .padding(bottom = FloatingNavBarBottomClearance),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -158,25 +165,49 @@ fun HomeTab(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(10.dp))
 
-                    // Top minimal header (zero notification bell; QR sync button on right)
+                    // Minimal transparent top header aligned with desktop starlight badge + CatLink polish
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(
+                                                palette.accentStarBlue.copy(alpha = 0.28f),
+                                                palette.warmGoldGroup.copy(alpha = 0.22f),
+                                            ),
+                                        ),
+                                    )
+                                    .border(1.dp, palette.glassBorder, RoundedCornerShape(10.dp)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = CatIcons.Sparkles,
+                                    contentDescription = null,
+                                    tint = palette.warmGoldGroup,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
                             Text(
                                 text = "猫猫云梯",
                                 color = palette.textPrimary,
-                                fontSize = 22.sp,
+                                fontSize = 21.sp,
                                 fontWeight = FontWeight.Bold,
                             )
                             Spacer(Modifier.width(8.dp))
                             Surface(
-                                color = palette.surfaceElevated,
+                                color = palette.surface.copy(alpha = if (palette.isDark) 0.74f else 0.85f),
                                 shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, palette.glassBorder),
                             ) {
                                 Text(
                                     text = "v${BuildConfig.VERSION_NAME}",
@@ -185,32 +216,59 @@ fun HomeTab(
                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                                 )
                             }
+                            if (hasUpdateBadge) {
+                                Spacer(Modifier.width(6.dp))
+                                Surface(
+                                    modifier = Modifier.clickable(onClick = onOpenUpdateDialog),
+                                    color = palette.warmGoldGroup.copy(alpha = 0.22f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, palette.warmGoldGroup.copy(alpha = 0.55f)),
+                                ) {
+                                    Text(
+                                        text = "新版本",
+                                        color = palette.warmGoldGroup,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
                         }
-                        IconButton(onClick = onOpenQrScan) {
-                            Icon(
-                                imageVector = CatIcons.QrScan,
-                                contentDescription = "扫码同步",
-                                tint = palette.textPrimary,
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = onOpenAppearance) {
+                                Icon(
+                                    imageVector = CatIcons.Palette,
+                                    contentDescription = "外观与壁纸",
+                                    tint = palette.textPrimary,
+                                    modifier = Modifier.size(21.dp),
+                                )
+                            }
+                            IconButton(onClick = onOpenQrScan) {
+                                Icon(
+                                    imageVector = CatIcons.QrScan,
+                                    contentDescription = "扫码同步",
+                                    tint = palette.textPrimary,
+                                    modifier = Modifier.size(21.dp),
+                                )
+                            }
                         }
                     }
 
-                    Spacer(Modifier.height(18.dp))
+                    Spacer(Modifier.height(16.dp))
 
-                    // Dual-tone current route card (Mint = Single, Warm Gold = Smart Multi-Group)
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                if (!hasAnyNode) {
-                                    onOpenImportSheet()
-                                } else {
-                                    showRouteSheet = true
-                                }
-                            },
-                        shape = RoundedCornerShape(20.dp),
-                        color = routeCardBg,
-                        border = BorderStroke(1.dp, routeAccent.copy(alpha = 0.45f)),
+                    // Translucent dual-tone current route glass card (Mint = Single, Warm Gold = Smart Multi-Group)
+                    GlassCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 20.dp,
+                        containerColor = routeCardTint,
+                        borderColor = routeAccent.copy(alpha = 0.52f),
+                        onClick = {
+                            if (!hasAnyNode) {
+                                onOpenImportSheet()
+                            } else {
+                                showRouteSheet = true
+                            }
+                        },
                     ) {
                         Row(
                             modifier = Modifier
@@ -222,7 +280,7 @@ fun HomeTab(
                                 modifier = Modifier
                                     .size(10.dp)
                                     .clip(CircleShape)
-                                    .background(routeAccent)
+                                    .background(routeAccent),
                             )
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
@@ -241,13 +299,23 @@ fun HomeTab(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                if (!routeSubLine.isNullOrBlank()) {
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = routeSubLine,
+                                        color = palette.textSecondary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                             if (activeLatency != null) {
                                 Text(
                                     text = "${activeLatency}ms",
                                     color = if (activeLatency < 260) palette.latencyGood else palette.latencyWarn,
                                     fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
                                 Spacer(Modifier.width(6.dp))
                             }
@@ -261,59 +329,90 @@ fun HomeTab(
                     }
                 }
 
-                // Central large circular connect button
+                // Central starlight circular connect halo button
                 Column(
-                    modifier = Modifier.padding(vertical = 24.dp),
+                    modifier = Modifier.padding(vertical = 22.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(164.dp)
+                            .size(188.dp)
                             .clip(CircleShape)
-                            .background(ringColor.copy(alpha = if (isConnected) 0.16f else 0.10f))
-                            .border(3.dp, ringColor, CircleShape)
-                            .clickable(enabled = !state.busy) { onToggleConnect() },
+                            .background(
+                                Brush.radialGradient(
+                                    colors = listOf(
+                                        ringColor.copy(alpha = if (isConnected) 0.24f else 0.14f),
+                                        ringColor.copy(alpha = 0.04f),
+                                        Color.Transparent,
+                                    ),
+                                ),
+                            ),
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(
-                                imageVector = CatIcons.Power,
-                                contentDescription = if (isConnected) "断开连接" else "开始连接",
-                                tint = ringColor,
-                                modifier = Modifier.size(48.dp),
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Text(
-                                text = when {
-                                    state.busy -> "处理中…"
-                                    isConnected -> "已连接"
-                                    else -> "轻点连接"
-                                },
-                                color = palette.textPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(158.dp)
+                                .clip(CircleShape)
+                                .background(palette.surface.copy(alpha = if (palette.isDark) 0.62f else 0.80f))
+                                .border(
+                                    width = 2.5.dp,
+                                    brush = Brush.sweepGradient(
+                                        colors = listOf(
+                                            ringColor,
+                                            if (isConnected) palette.accentStarBlue else palette.warmGoldGroup.copy(alpha = 0.78f),
+                                            ringColor.copy(alpha = 0.75f),
+                                            ringColor,
+                                        ),
+                                    ),
+                                    shape = CircleShape,
+                                )
+                                .clickable(enabled = !state.busy) { onToggleConnect() },
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(
+                                    imageVector = CatIcons.Power,
+                                    contentDescription = if (isConnected) "断开连接" else "开始连接",
+                                    tint = ringColor,
+                                    modifier = Modifier.size(46.dp),
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = when {
+                                        state.busy -> "处理中…"
+                                        isConnected -> "已连接"
+                                        else -> "轻点连接"
+                                    },
+                                    color = palette.textPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
 
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(10.dp))
 
                     val modeLabel = if (state.settings.proxyMode == ProxyMode.RULE) "智能分流" else "全局代理"
-                    Text(
-                        text = if (isConnected) "已连接 · $modeLabel" else "未连接 · 零后台耗电",
-                        color = palette.textSecondary,
-                        fontSize = 13.sp,
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.surface.copy(alpha = if (palette.isDark) 0.56f else 0.74f),
+                        border = BorderStroke(1.dp, palette.glassBorder),
+                    ) {
+                        Text(
+                            text = if (isConnected) "已连接 · $modeLabel" else "未连接 · 零后台耗电",
+                            color = palette.textSecondary,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
                 }
 
-                // Bottom capsules: Routing mode + Domestic :443 Pre-Acceleration
+                // Bottom glass capsules: Routing mode + Domestic :443 Pre-Acceleration
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    // Routing mode dual capsule: 智能分流 | 全局代理
-                    Surface(
+                    GlassCard(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
-                        color = palette.surface,
-                        border = BorderStroke(1.dp, palette.border),
+                        cornerRadius = 16.dp,
                     ) {
                         Row(
                             modifier = Modifier
@@ -338,12 +437,9 @@ fun HomeTab(
 
                     Spacer(Modifier.height(12.dp))
 
-                    // Domestic :443 Pre-Acceleration quick capsule
-                    Surface(
+                    GlassCard(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(18.dp),
-                        color = palette.surface,
-                        border = BorderStroke(1.dp, palette.border),
+                        cornerRadius = 18.dp,
                     ) {
                         Row(
                             modifier = Modifier
@@ -376,6 +472,7 @@ fun HomeTab(
                                         color = palette.textSecondary,
                                         fontSize = 12.sp,
                                         maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
@@ -386,7 +483,7 @@ fun HomeTab(
                         }
                     }
 
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(12.dp))
                 }
             }
         }
@@ -396,15 +493,11 @@ fun HomeTab(
         RoutePickerBottomSheet(
             state = state,
             onDismiss = { showRouteSheet = false },
-            onSelectSingleNode = { id ->
-                onSelectSingleNode(id)
-                showRouteSheet = false
-            },
-            onSelectGroup = { id ->
-                onSelectGroup(id)
-                showRouteSheet = false
-            },
-            onTestLatencies = onTestAllLatencies,
+            onSelectSingleNode = onSelectSingleNode,
+            onSelectGroup = onSelectGroup,
+            onSelectNodeInsideGroup = onSelectNodeInsideGroup,
+            onTestTargetedLatencies = onTestTargetedLatencies,
+            onStopSpeedTest = onStopSpeedTest,
             onOpenImportSheet = {
                 showRouteSheet = false
                 onOpenImportSheet()
@@ -421,6 +514,7 @@ private fun ModePillItem(
     onClick: () -> Unit,
 ) {
     val palette = LocalCatPalette.current
+    val selectedText = if (palette.isDark) Color(0xFF0A1320) else Color.White
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
@@ -431,171 +525,9 @@ private fun ModePillItem(
     ) {
         Text(
             text = label,
-            color = if (selected) Color.White else palette.textSecondary,
+            color = if (selected) selectedText else palette.textSecondary,
             fontSize = 14.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
         )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun RoutePickerBottomSheet(
-    state: CatCloudUiState,
-    onDismiss: () -> Unit,
-    onSelectSingleNode: (String) -> Unit,
-    onSelectGroup: (String) -> Unit,
-    onTestLatencies: () -> Unit,
-    onOpenImportSheet: () -> Unit,
-) {
-    val palette = LocalCatPalette.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var selectedRegion by remember { mutableStateOf("ALL") }
-
-    val regions = remember(state.nodes) {
-        listOf("ALL") + state.nodes.map { it.regionCode }.distinct().sorted()
-    }
-    val visibleNodes = remember(state.nodes, selectedRegion) {
-        state.nodes
-            .filter { it.enabled && (selectedRegion == "ALL" || it.regionCode == selectedRegion) }
-            .sortedBy { if (NodeFingerprint.isInfoProxyNode(it)) 1 else 0 }
-    }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = palette.surface,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 16.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "选择路线",
-                    color = palette.textPrimary,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                TextButton(onClick = onTestLatencies) {
-                    Icon(CatIcons.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(if (state.speedTestProgress.running) "测速中…" else "一键测延迟")
-                }
-            }
-
-            // Smart multi-groups strip (Warm Gold)
-            if (state.groups.isNotEmpty()) {
-                Text("智能多选组", color = palette.textSecondary, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp, bottom = 6.dp))
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(state.groups, key = { it.id }) { g ->
-                        val active = state.settings.routeMode == RouteMode.GROUP && state.settings.activeGroupId == g.id
-                        FilterChip(
-                            selected = active,
-                            onClick = { onSelectGroup(g.id) },
-                            label = { Text("${g.name} (${g.memberNodeIds.size})") },
-                        )
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-            }
-
-            // Region filter strip
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(regions, key = { it }) { reg ->
-                    FilterChip(
-                        selected = selectedRegion == reg,
-                        onClick = { selectedRegion = reg },
-                        label = { Text(if (reg == "ALL") "全部 (${state.nodes.size})" else reg) },
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(10.dp))
-
-            // 2-column rounded node grid (Reference Image 6)
-            if (visibleNodes.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(180.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("暂无可选节点", color = palette.textSecondary, fontSize = 13.sp)
-                        Spacer(Modifier.height(10.dp))
-                        OutlinedButton(onClick = onOpenImportSheet, shape = RoundedCornerShape(14.dp)) {
-                            Text("立即扫码同步 / 导入")
-                        }
-                    }
-                }
-            } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(bottom = 12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(340.dp),
-                ) {
-                    items(visibleNodes, key = { it.id }) { node ->
-                        val selected = state.settings.routeMode == RouteMode.SINGLE &&
-                            state.settings.activeSingleNodeId == node.id
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onSelectSingleNode(node.id) },
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (selected) palette.mintSingleBg else palette.surfaceElevated,
-                            border = BorderStroke(
-                                width = if (selected) 1.5.dp else 1.dp,
-                                color = if (selected) palette.mintSingle else palette.border,
-                            ),
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(
-                                    text = node.name,
-                                    color = palette.textPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = node.protocol.uppercase(),
-                                        color = palette.textSecondary,
-                                        fontSize = 11.sp,
-                                    )
-                                    Text(
-                                        text = node.lastLatencyMs?.let { "${it}ms" } ?: "--",
-                                        color = when {
-                                            node.lastLatencyMs == null -> palette.textSecondary
-                                            node.lastLatencyMs < 260 -> palette.latencyGood
-                                            else -> palette.latencyWarn
-                                        },
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }

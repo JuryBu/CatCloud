@@ -4,12 +4,26 @@ import io.github.jurybu.catcloud.engine.ConfigCompiler
 import io.github.jurybu.catcloud.vpn.ActiveConnectionInfo
 import io.github.jurybu.catcloud.vpn.DualHealth
 import io.github.jurybu.catcloud.vpn.DualOriginWatchdogEngine
+import io.github.jurybu.catcloud.vpn.DualOriginWatchdogRunner
 import io.github.jurybu.catcloud.vpn.WatchdogSwitchMode
 import io.github.jurybu.catcloud.vpn.isPreaccelDegradedDirectChain
 import io.github.jurybu.catcloud.vpn.selectConnectionIdsMatchingNode
 import io.github.jurybu.catcloud.vpn.selectDegradedPreaccelDirectConnectionIds
+import io.github.jurybu.catcloud.vpn.selectNextPreaccelRelayCandidate
+import io.github.jurybu.catcloud.vpn.selectPreaccelFailoverConnectionIds
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -334,5 +348,187 @@ class DualOriginWatchdogTest {
             listOf("c-degraded-preaccel"),
             selectDegradedPreaccelDirectConnectionIds(activeConns),
         )
+    }
+
+    @Test
+    fun preaccelFailoverTriggersOnFullDownInSingleNodeModeAndRespectsManualPinAndToggle() {
+        val t0 = 20_000_000L
+
+        // 1. PreAccel armed in single-node mode (`allowSwitch = false`): 0/2 triggers failover
+        val armed = DualOriginWatchdogEngine(
+            preaccelEnabled = true,
+            preaccelAutoFailover = true,
+            preaccelManualPinned = false,
+        )
+        assertTrue(armed.isPreaccelFailoverArmed())
+
+        // Half-dead (1/2) must NOT trigger preaccel failover
+        val dDeg = armed.onActiveNodeChecked("n1", DualHealth.DEGRADED, 120.0, emptyList(), t0, allowSwitch = false)
+        assertEquals(WatchdogSwitchMode.NONE, dDeg.switchMode)
+        assertFalse(dDeg.triggerPreaccelFailover)
+
+        // Full-dead (0/2) triggers preaccel failover even when allowSwitch == false
+        val dFail1 = armed.onActiveNodeChecked("n1", DualHealth.FAILED, null, emptyList(), t0 + 25_000L, allowSwitch = false)
+        assertEquals(WatchdogSwitchMode.NONE, dFail1.switchMode)
+        assertTrue(dFail1.triggerPreaccelFailover)
+        assertEquals("single_node_preaccel_failover", dFail1.reason)
+
+        // Inside 60s cooldown window: does not spam repeated failover triggers
+        val dFailCooldown = armed.onActiveNodeChecked("n1", DualHealth.FAILED, null, emptyList(), t0 + 50_000L, allowSwitch = false)
+        assertFalse(dFailCooldown.triggerPreaccelFailover)
+
+        // Recovery clears cooldown so subsequent outage triggers promptly again
+        val dRecovered = armed.onActiveNodeChecked("n1", DualHealth.FULL_HEALTHY, 65.0, emptyList(), t0 + 60_000L, allowSwitch = false)
+        assertFalse(dRecovered.triggerPreaccelFailover)
+        val dFailAgain = armed.onActiveNodeChecked("n1", DualHealth.FAILED, null, emptyList(), t0 + 85_000L, allowSwitch = false)
+        assertTrue(dFailAgain.triggerPreaccelFailover)
+
+        // 2. Negative cases: disabled, autoFailover=false, or manually pinned MUST NOT trigger
+        val disabled = DualOriginWatchdogEngine(preaccelEnabled = false, preaccelAutoFailover = true, preaccelManualPinned = false)
+        assertFalse(disabled.onActiveNodeChecked("n1", DualHealth.FAILED, null, emptyList(), t0, allowSwitch = false).triggerPreaccelFailover)
+
+        val noAuto = DualOriginWatchdogEngine(preaccelEnabled = true, preaccelAutoFailover = false, preaccelManualPinned = false)
+        assertFalse(noAuto.onActiveNodeChecked("n1", DualHealth.FAILED, null, emptyList(), t0, allowSwitch = false).triggerPreaccelFailover)
+
+        val pinned = DualOriginWatchdogEngine(preaccelEnabled = true, preaccelAutoFailover = true, preaccelManualPinned = true)
+        assertFalse(pinned.onActiveNodeChecked("n1", DualHealth.FAILED, null, emptyList(), t0, allowSwitch = false).triggerPreaccelFailover)
+
+        // Dynamic runtime update disarms immediately
+        armed.updatePreaccelConfig(enabled = true, autoFailover = true, manualPinned = true)
+        assertFalse(armed.isPreaccelFailoverArmed())
+        assertFalse(armed.onActiveNodeChecked("n1", DualHealth.FAILED, null, emptyList(), t0 + 300_000L, allowSwitch = false).triggerPreaccelFailover)
+
+        // 3. Multi-node mode: first full-down round triggers preaccel failover before switching business node
+        val multiArmed = DualOriginWatchdogEngine(preaccelEnabled = true, preaccelAutoFailover = true, preaccelManualPinned = false)
+        val dMulti1 = multiArmed.onActiveNodeChecked(
+            activeNode = "n1",
+            activeHealth = DualHealth.FAILED,
+            activeLatencyMs = null,
+            candidatesWithHealth = listOf(Triple("n2", DualHealth.FULL_HEALTHY, 70.0)),
+            nowMs = t0,
+            allowSwitch = true,
+        )
+        assertEquals(WatchdogSwitchMode.NONE, dMulti1.switchMode)
+        assertTrue(dMulti1.triggerPreaccelFailover)
+    }
+
+    @Test
+    fun preaccelFallbackCandidateSelectionAndConnectionDrainProtectOrdinaryDirect() {
+        val members = listOf("Relay-A", "Relay-B", "DIRECT")
+        assertEquals("Relay-B", selectNextPreaccelRelayCandidate("Relay-A", members))
+        assertEquals("Relay-A", selectNextPreaccelRelayCandidate("Relay-B", members))
+        assertEquals("Relay-A", selectNextPreaccelRelayCandidate("DIRECT", members))
+
+        // Single real relay + DIRECT MUST return null (never PUT-pin Fallback group to DIRECT!)
+        assertNull(selectNextPreaccelRelayCandidate("Relay-A", listOf("Relay-A", "DIRECT")))
+
+        // Ignores nested/control group names & REJECT and never returns DIRECT
+        val withMeta = listOf(ConfigCompiler.PREACCEL_LB_GROUP, "Relay-A", "REJECT", "DIRECT")
+        assertNull(selectNextPreaccelRelayCandidate("Relay-A", withMeta))
+        assertEquals("Relay-A", selectNextPreaccelRelayCandidate("DIRECT", withMeta))
+        assertNull(selectNextPreaccelRelayCandidate("DIRECT", listOf("DIRECT")))
+
+        // Connection draining closes failed relay tunnels & stuck activeNode preaccel tunnels,
+        // while protecting ordinary domestic DIRECT traffic and already-migrated Relay-B tunnels.
+        val conns = listOf(
+            ActiveConnectionInfo("c-wechat", listOf("DIRECT")),
+            ActiveConnectionInfo("c-qq", listOf("DIRECT", "Match")),
+            ActiveConnectionInfo("c-stale-relay-a", listOf("Relay-A", ConfigCompiler.PREACCEL_FALLBACK_GROUP, ConfigCompiler.PREACCEL_SELECT_GROUP, "Node-TW")),
+            ActiveConnectionInfo("c-new-relay-b", listOf("Relay-B", ConfigCompiler.PREACCEL_FALLBACK_GROUP, ConfigCompiler.PREACCEL_SELECT_GROUP, "Node-TW")),
+        )
+        assertEquals(
+            listOf("c-stale-relay-a"),
+            selectPreaccelFailoverConnectionIds(
+                connections = conns,
+                oldRelayName = "Relay-A",
+                newRelayName = "Relay-B",
+                activeNodeName = "Node-TW",
+            ),
+        )
+    }
+
+    @Test
+    fun preaccelDualRelayFailoverUnfixesFallbackGroupViaDeleteAfterHealthyCooldown() = runBlocking {
+        val requests = ArrayList<Triple<String, String, String?>>()
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val segs = req.url.pathSegments
+                val auth = req.header("Authorization")
+                requests.add(Triple(req.method, req.url.encodedPath, auth))
+                val (code, body) = when {
+                    req.method == "GET" && segs == listOf("proxies", ConfigCompiler.PREACCEL_SELECT_GROUP) ->
+                        200 to """{"now":"${ConfigCompiler.PREACCEL_FALLBACK_GROUP}","all":["${ConfigCompiler.PREACCEL_FALLBACK_GROUP}","Relay-A","Relay-B","DIRECT"]}"""
+                    req.method == "GET" && segs == listOf("proxies", ConfigCompiler.PREACCEL_FALLBACK_GROUP) ->
+                        200 to """{"now":"Relay-A","all":["Relay-A","Relay-B","DIRECT"]}"""
+                    req.method == "PUT" && segs == listOf("proxies", ConfigCompiler.PREACCEL_FALLBACK_GROUP) ->
+                        204 to ""
+                    req.method == "DELETE" && segs == listOf("proxies", ConfigCompiler.PREACCEL_FALLBACK_GROUP) ->
+                        204 to ""
+                    req.method == "GET" && segs == listOf("connections") ->
+                        200 to """{"connections":[]}"""
+                    else -> 404 to """{"message":"not found"}"""
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message("Mock")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val runner = DualOriginWatchdogRunner(
+                scope = scope,
+                onStatusUpdate = {},
+                preaccelEnabled = true,
+                preaccelAutoFailover = true,
+                preaccelManualPinned = false,
+                client = mockClient,
+            )
+
+            val t0 = 50_000_000L
+            // 1. Failover PUTs Relay-B inside PREACCEL_FALLBACK_GROUP and records preaccelFixedAtMs
+            val switched = runner.triggerPreaccelFailover(
+                restPort = 29090,
+                restSecret = "demo-secret",
+                activeNode = "Node-TW",
+                nowMs = t0,
+            )
+            assertEquals("Relay-B", switched)
+            assertEquals(t0, runner.preaccelFixedAtMs)
+            assertTrue(requests.any { it.first == "PUT" && it.third == "Bearer demo-secret" })
+
+            // 2. Before 180s delay elapses, even >= 2 healthy streaks MUST NOT issue DELETE
+            assertFalse(runner.maybeUnfixPreaccelFallbackGroup(29090, "demo-secret", DualHealth.FULL_HEALTHY, t0 + 30_000L))
+            assertFalse(runner.maybeUnfixPreaccelFallbackGroup(29090, "demo-secret", DualHealth.FULL_HEALTHY, t0 + 60_000L))
+            assertTrue(requests.none { it.first == "DELETE" })
+
+            // 3. A degraded probe resets the healthy streak; first healthy probe after 180s waits for streak >= 2
+            assertFalse(runner.maybeUnfixPreaccelFallbackGroup(29090, "demo-secret", DualHealth.DEGRADED, t0 + 185_000L))
+            assertEquals(0, runner.preaccelPostFixHealthyStreak)
+            assertFalse(runner.maybeUnfixPreaccelFallbackGroup(29090, "demo-secret", DualHealth.FULL_HEALTHY, t0 + 210_000L))
+            assertEquals(1, runner.preaccelPostFixHealthyStreak)
+            assertTrue(requests.none { it.first == "DELETE" })
+
+            // 4. Second consecutive FULL_HEALTHY after >= 180s sends DELETE /proxies/<PREACCEL_FALLBACK_GROUP> and clears state
+            assertTrue(runner.maybeUnfixPreaccelFallbackGroup(29090, "demo-secret", DualHealth.FULL_HEALTHY, t0 + 235_000L))
+            assertEquals(0L, runner.preaccelFixedAtMs)
+            assertEquals(0, runner.preaccelPostFixHealthyStreak)
+            assertEquals(1, requests.count { it.first == "DELETE" && it.third == "Bearer demo-secret" })
+
+            // 5. Subsequent healthy cycles do not repeat DELETE once unfixed
+            assertFalse(runner.maybeUnfixPreaccelFallbackGroup(29090, "demo-secret", DualHealth.FULL_HEALTHY, t0 + 260_000L))
+            assertEquals(1, requests.count { it.first == "DELETE" })
+
+            // 6. Direct helper check for invalid / non-2xx responses
+            assertFalse(runner.unfixProxyGroupViaController("NonExistentGroup", 29090, "demo-secret"))
+            assertFalse(runner.unfixProxyGroupViaController(ConfigCompiler.PREACCEL_FALLBACK_GROUP, 0, ""))
+        } finally {
+            scope.cancel()
+        }
     }
 }

@@ -1,5 +1,6 @@
 package io.github.jurybu.catcloud.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -15,21 +16,25 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -54,8 +59,12 @@ import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
 import io.github.jurybu.catcloud.data.PreAccelRelayRecord
 import io.github.jurybu.catcloud.data.ProxyNodeRecord
 import io.github.jurybu.catcloud.data.RouteMode
+import io.github.jurybu.catcloud.ui.theme.FloatingNavBarBottomClearance
+import io.github.jurybu.catcloud.ui.theme.GlassCard
 import io.github.jurybu.catcloud.ui.theme.LocalCatPalette
 import java.util.Locale
+
+private const val NODES_QUICK_REGION_LIMIT = 6
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -65,8 +74,9 @@ fun NodesTab(
     onConsumeInitialSubTab: () -> Unit = {},
     onSelectSingleNode: (String) -> Unit,
     onSelectGroup: (String) -> Unit,
+    onSelectNodeInsideGroup: (groupId: String, nodeId: String) -> Unit,
     onDeleteNode: (String) -> Unit,
-    onTestAllLatencies: () -> Unit,
+    onTestTargetedLatencies: (nodeIds: List<String>, scopeLabel: String) -> Unit,
     onStartThroughputTest: (Set<String>, Boolean) -> Unit,
     onStartPurityTest: (Set<String>) -> Unit,
     onStopSpeedTest: () -> Unit,
@@ -85,24 +95,64 @@ fun NodesTab(
             onConsumeInitialSubTab()
         }
     }
-    var selectedRegion by remember { mutableStateOf("ALL") }
+    var selectedRegion by remember { mutableStateOf(RegionMeta.ALL_CODE) }
+    var searchQuery by remember { mutableStateOf("") }
+    var showAllRegionsDialog by remember { mutableStateOf(false) }
     var multiSelectMode by remember { mutableStateOf(false) }
     var checkedIds by remember { mutableStateOf(setOf<String>()) }
     var throughputWithPreAccel by remember { mutableStateOf(state.settings.preaccelEnabled) }
     var pendingDeleteNode by remember { mutableStateOf<ProxyNodeRecord?>(null) }
     var pendingDeleteRelay by remember { mutableStateOf<PreAccelRelayRecord?>(null) }
-
-    val regions = remember(state.nodes) {
-        listOf("ALL") + state.nodes.map { it.regionCode }.distinct().sorted()
+    var expandedGroupId by remember(state.settings.activeGroupId, state.groups) {
+        mutableStateOf(
+            state.settings.activeGroupId?.takeIf { id -> state.groups.any { it.id == id } }
+                ?: state.groups.firstOrNull()?.id,
+        )
     }
-    val filteredNodes = remember(state.nodes, selectedRegion) {
-        state.nodes.filter { selectedRegion == "ALL" || it.regionCode == selectedRegion }
+
+    val regionBuckets = remember(state.nodes) {
+        RegionMeta.buildBuckets(state.nodes, enabledOnly = false)
+    }
+    val quickBuckets = remember(regionBuckets, selectedRegion) {
+        val top = regionBuckets.take(NODES_QUICK_REGION_LIMIT)
+        if (selectedRegion == RegionMeta.ALL_CODE || top.any { it.code == selectedRegion }) {
+            top
+        } else {
+            val chosen = regionBuckets.firstOrNull { it.code == selectedRegion }
+            if (chosen != null) listOf(chosen) + top.take(NODES_QUICK_REGION_LIMIT - 1) else top
+        }
+    }
+    val filteredNodes = remember(state.nodes, selectedRegion, searchQuery) {
+        RegionMeta.filterNodes(
+            nodes = state.nodes,
+            selectedRegion = selectedRegion,
+            searchQuery = searchQuery,
+            enabledOnly = false,
+        )
+    }
+    val enabledFilteredNodeIds = remember(filteredNodes) {
+        filteredNodes.filter { it.enabled }.map { it.id }
+    }
+    val latencyScopeLabel = remember(selectedRegion, searchQuery) {
+        when {
+            searchQuery.isNotBlank() -> "测筛选延迟"
+            selectedRegion == RegionMeta.ALL_CODE -> "测全部延迟"
+            else -> "测${RegionMeta.zhNameOf(selectedRegion)}延迟"
+        }
+    }
+    val latencyButtonText = remember(selectedRegion, searchQuery, enabledFilteredNodeIds.size) {
+        when {
+            searchQuery.isNotBlank() -> "测筛选 (${enabledFilteredNodeIds.size})"
+            selectedRegion == RegionMeta.ALL_CODE -> "测延迟"
+            else -> "测本区 (${enabledFilteredNodeIds.size})"
+        }
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.background)
+            .background(Color.Transparent)
+            .statusBarsPadding()
             .padding(horizontal = 16.dp),
     ) {
         Spacer(Modifier.height(10.dp))
@@ -116,16 +166,28 @@ fun NodesTab(
             Text("节点与提速", color = palette.textPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (subTab == 0) {
-                    TextButton(onClick = {
-                        if (state.speedTestProgress.running) onStopSpeedTest() else onTestAllLatencies()
-                    }) {
-                        Text(if (state.speedTestProgress.running) "停止" else "测延迟")
+                    TextButton(
+                        enabled = enabledFilteredNodeIds.isNotEmpty() || state.speedTestProgress.running,
+                        onClick = {
+                            if (state.speedTestProgress.running) {
+                                onStopSpeedTest()
+                            } else {
+                                onTestTargetedLatencies(enabledFilteredNodeIds, latencyScopeLabel)
+                            }
+                        },
+                    ) {
+                        Text(
+                            text = if (state.speedTestProgress.running) "停止" else latencyButtonText,
+                            color = if (state.speedTestProgress.running) palette.danger else palette.accentStarBlue,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
                     }
                     TextButton(onClick = {
                         multiSelectMode = !multiSelectMode
                         if (!multiSelectMode) checkedIds = emptySet()
                     }) {
-                        Text(if (multiSelectMode) "退出多选" else "测上下行")
+                        Text(if (multiSelectMode) "退出多选" else "测上下行", fontSize = 13.sp)
                     }
                 } else if (subTab == 1) {
                     TextButton(
@@ -134,7 +196,11 @@ fun NodesTab(
                             if (state.speedTestProgress.running) onStopSpeedTest() else onProbeRelaysLatency()
                         },
                     ) {
-                        Text(if (state.speedTestProgress.running) "停止" else "测延迟")
+                        Text(
+                            text = if (state.speedTestProgress.running) "停止" else "测中转",
+                            color = if (state.speedTestProgress.running) palette.danger else palette.accentStarBlue,
+                            fontSize = 13.sp,
+                        )
                     }
                 }
                 IconButton(onClick = onOpenImportSheet) {
@@ -143,14 +209,13 @@ fun NodesTab(
             }
         }
 
-        // 3-way segmented tabs: 全部节点 | 国内提速 | 多选组
-        Surface(
+        // 3-way glass segmented tabs: 全部节点 | 国内提速 | 多选组
+        GlassCard(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            color = palette.surface,
-            border = BorderStroke(1.dp, palette.border),
+            cornerRadius = 14.dp,
         ) {
             Row(modifier = Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                val activeTextColor = if (palette.isDark) Color(0xFF0A1320) else Color.White
                 listOf("全部节点", "国内提速", "多选组").forEachIndexed { idx, label ->
                     val selected = subTab == idx
                     Box(
@@ -164,7 +229,7 @@ fun NodesTab(
                     ) {
                         Text(
                             text = label,
-                            color = if (selected) Color.White else palette.textSecondary,
+                            color = if (selected) activeTextColor else palette.textSecondary,
                             fontSize = 13.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                         )
@@ -176,10 +241,10 @@ fun NodesTab(
         // Speed test progress bar
         if (state.speedTestProgress.running) {
             Spacer(Modifier.height(8.dp))
-            Surface(
+            GlassCard(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                color = palette.surfaceElevated,
+                cornerRadius = 12.dp,
+                borderColor = palette.accentStarBlue.copy(alpha = 0.45f),
             ) {
                 Column(modifier = Modifier.padding(10.dp)) {
                     Row(
@@ -188,19 +253,30 @@ fun NodesTab(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "${state.speedTestProgress.modeLabel} ${state.speedTestProgress.completed}/${state.speedTestProgress.total} ${state.speedTestProgress.currentNodeName}",
+                            text = "${state.speedTestProgress.modeLabel} ${state.speedTestProgress.completed}/${state.speedTestProgress.total} ${state.speedTestProgress.currentNodeName}".trim(),
                             color = palette.textPrimary,
                             fontSize = 12.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = onStopSpeedTest) { Text("暂停") }
+                        TextButton(onClick = onStopSpeedTest) {
+                            Text("停止", color = palette.danger)
+                        }
                     }
                     val progress = if (state.speedTestProgress.total > 0) {
-                        state.speedTestProgress.completed.toFloat() / state.speedTestProgress.total.toFloat()
+                        (state.speedTestProgress.completed.toFloat() / state.speedTestProgress.total.toFloat())
+                            .coerceIn(0f, 1f)
                     } else 0f
-                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(CircleShape),
+                        color = palette.accentStarBlue,
+                        trackColor = palette.border,
+                    )
                 }
             }
         }
@@ -209,25 +285,83 @@ fun NodesTab(
 
         when (subTab) {
             0 -> {
-                // Region filter chips
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(regions, key = { it }) { r ->
-                        FilterChip(
-                            selected = selectedRegion == r,
-                            onClick = { selectedRegion = r },
-                            label = { Text(if (r == "ALL") "全部 (${state.nodes.size})" else r) },
+                // Search field + popular Chinese flag region filter chips
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("搜地区或节点名（如 台湾 / HK / 家宽）", fontSize = 13.sp) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = CatIcons.Search,
+                            contentDescription = null,
+                            tint = palette.textSecondary,
+                            modifier = Modifier.size(18.dp),
                         )
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(
+                                    imageVector = CatIcons.Close,
+                                    contentDescription = "清除搜索",
+                                    tint = palette.textSecondary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Spacer(Modifier.height(8.dp))
+
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    item(key = RegionMeta.ALL_CODE) {
+                        FilterChip(
+                            selected = selectedRegion == RegionMeta.ALL_CODE,
+                            onClick = { selectedRegion = RegionMeta.ALL_CODE },
+                            label = { Text("🌐 全部 (${state.nodes.size})", fontSize = 12.sp) },
+                        )
+                    }
+                    items(quickBuckets, key = { it.code }) { bucket ->
+                        FilterChip(
+                            selected = selectedRegion == bucket.code,
+                            onClick = { selectedRegion = bucket.code },
+                            label = { Text(bucket.chipLabel, fontSize = 12.sp) },
+                        )
+                    }
+                    if (regionBuckets.size > NODES_QUICK_REGION_LIMIT) {
+                        item(key = "__ALL_REGIONS__") {
+                            FilterChip(
+                                selected = false,
+                                onClick = { showAllRegionsDialog = true },
+                                label = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text("全部地区 (${regionBuckets.size})", fontSize = 12.sp)
+                                        Spacer(Modifier.width(2.dp))
+                                        Icon(
+                                            imageVector = CatIcons.ExpandMore,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
 
                 // Multi-select serial throughput & WSF/IP purity action bar
                 if (multiSelectMode) {
                     Spacer(Modifier.height(6.dp))
-                    Surface(
+                    GlassCard(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        color = palette.surface,
-                        border = BorderStroke(1.dp, palette.border),
+                        cornerRadius = 14.dp,
                     ) {
                         Column(
                             modifier = Modifier
@@ -282,34 +416,43 @@ fun NodesTab(
                 Spacer(Modifier.height(8.dp))
 
                 if (filteredNodes.isEmpty()) {
-                    EmptyPlaceholder("暂无节点，点击右上角「+」扫码同步或导入") {
-                        onOpenImportSheet()
+                    EmptyPlaceholder(
+                        message = if (state.nodes.isEmpty()) {
+                            "暂无节点，点击右上角「+」扫码同步或导入"
+                        } else {
+                            "当前地区或搜索关键词下暂无匹配节点"
+                        },
+                        buttonLabel = if (state.nodes.isEmpty()) "立即导入 / 扫码同步" else "重置筛选",
+                    ) {
+                        if (state.nodes.isEmpty()) {
+                            onOpenImportSheet()
+                        } else {
+                            selectedRegion = RegionMeta.ALL_CODE
+                            searchQuery = ""
+                        }
                     }
                 } else {
                     LazyColumn(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(bottom = 16.dp),
+                        contentPadding = PaddingValues(bottom = FloatingNavBarBottomClearance),
                     ) {
                         items(filteredNodes, key = { it.id }) { node ->
                             val isActive = state.settings.routeMode == RouteMode.SINGLE &&
                                 state.settings.activeSingleNodeId == node.id
                             val isChecked = checkedIds.contains(node.id)
-                            Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        if (multiSelectMode) {
-                                            checkedIds = if (isChecked) checkedIds - node.id else checkedIds + node.id
-                                        } else {
-                                            onSelectSingleNode(node.id)
-                                        }
-                                    },
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (isActive) palette.mintSingleBg else palette.surface,
-                                border = BorderStroke(
-                                    if (isActive) 1.5.dp else 1.dp,
-                                    if (isActive) palette.mintSingle else palette.border,
-                                ),
+                            GlassCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                cornerRadius = 15.dp,
+                                containerColor = if (isActive) palette.mintSingleBg else null,
+                                borderColor = if (isActive) palette.mintSingle else null,
+                                borderWidth = if (isActive) 1.5.dp else 1.dp,
+                                onClick = {
+                                    if (multiSelectMode) {
+                                        checkedIds = if (isChecked) checkedIds - node.id else checkedIds + node.id
+                                    } else {
+                                        onSelectSingleNode(node.id)
+                                    }
+                                },
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -331,12 +474,14 @@ fun NodesTab(
                                             color = palette.textPrimary,
                                             fontSize = 14.sp,
                                             fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
+                                            maxLines = 2,
+                                            lineHeight = 18.sp,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         Spacer(Modifier.height(3.dp))
                                         val speedTag = buildString {
-                                            append("${node.protocol.uppercase()} · ${node.regionCode}")
+                                            append("${RegionMeta.flagOf(node.regionCode)} ${RegionMeta.zhNameOf(node.regionCode)}")
+                                            append(" · ${node.protocol.uppercase()}")
                                             if (node.lastDownMbps != null || node.lastUpMbps != null) {
                                                 append(" · ")
                                                 node.lastDownMbps?.let {
@@ -366,6 +511,7 @@ fun NodesTab(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
+                                    Spacer(Modifier.width(6.dp))
                                     Text(
                                         text = node.lastLatencyMs?.let { "${it}ms" } ?: "--",
                                         color = when {
@@ -394,25 +540,18 @@ fun NodesTab(
             }
 
             1 -> {
-                // Domestic :443 Pre-Acceleration relays
+                // Domestic :443 Pre-Acceleration relays (AUTO = resilient fallback; LOAD_BALANCE = explicit opt-in)
                 val enabledRelays = remember(state.relays) { state.relays.filter { it.enabled } }
                 val relaySelection = remember(enabledRelays) { NodeFingerprint.selectPhysicalHostRelays(enabledRelays) }
                 val primaryRelayIds = remember(relaySelection) {
                     relaySelection.primaryHostRelays.map { it.id }.toSet()
                 }
-                val hasPinnedRelay = !state.settings.preaccelActiveRelayId.isNullOrBlank() &&
-                    enabledRelays.any { it.id == state.settings.preaccelActiveRelayId }
-                val multiCloudLbActive = relaySelection.distinctHostCount >= 2 && when (state.settings.preaccelDispatchStrategy) {
-                    PreAccelDispatchStrategy.LOAD_BALANCE -> true
-                    PreAccelDispatchStrategy.AUTO -> !hasPinnedRelay
-                    PreAccelDispatchStrategy.FALLBACK -> false
-                }
+                val multiCloudLbActive = relaySelection.distinctHostCount >= 2 &&
+                    state.settings.preaccelDispatchStrategy == PreAccelDispatchStrategy.LOAD_BALANCE
 
-                Surface(
+                GlassCard(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = palette.surface,
-                    border = BorderStroke(1.dp, palette.border),
+                    cornerRadius = 15.dp,
                 ) {
                     Column(
                         modifier = Modifier
@@ -426,8 +565,8 @@ fun NodesTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("国内 204 自动双活", color = palette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                Text("优先走 443 通道提速，异常时自动切回直连", color = palette.textSecondary, fontSize = 11.sp)
+                                Text("国内 204 自动主备", color = palette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text("优先走主中转 443 提速，故障时自动切备或保通直连", color = palette.textSecondary, fontSize = 11.sp)
                             }
                             Switch(
                                 checked = state.settings.preaccelAutoFailover,
@@ -441,14 +580,14 @@ fun NodesTab(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 FilterChip(
-                                    selected = multiCloudLbActive,
+                                    selected = !multiCloudLbActive,
                                     onClick = { onSetPreAccelDispatchStrategy(PreAccelDispatchStrategy.AUTO) },
-                                    label = { Text("多云均衡 · ${relaySelection.distinctHostCount}云", fontSize = 12.sp) },
+                                    label = { Text("自动主备（推荐）", fontSize = 12.sp) },
                                 )
                                 FilterChip(
-                                    selected = !multiCloudLbActive,
-                                    onClick = { onSetPreAccelDispatchStrategy(PreAccelDispatchStrategy.FALLBACK) },
-                                    label = { Text("单线主备", fontSize = 12.sp) },
+                                    selected = multiCloudLbActive,
+                                    onClick = { onSetPreAccelDispatchStrategy(PreAccelDispatchStrategy.LOAD_BALANCE) },
+                                    label = { Text("多云均衡 · ${relaySelection.distinctHostCount}云", fontSize = 12.sp) },
                                 )
                             }
                         }
@@ -462,7 +601,7 @@ fun NodesTab(
                 } else {
                     LazyColumn(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(bottom = 16.dp),
+                        contentPadding = PaddingValues(bottom = FloatingNavBarBottomClearance),
                     ) {
                         items(state.relays, key = { it.id }) { relay ->
                             val isPinnedPrimary = !multiCloudLbActive && (
@@ -472,16 +611,13 @@ fun NodesTab(
                             val isLbPrimary = multiCloudLbActive && relay.enabled && primaryRelayIds.contains(relay.id)
                             val isLbSecondary = multiCloudLbActive && relay.enabled && !primaryRelayIds.contains(relay.id)
                             val highlight = isPinnedPrimary || isLbPrimary
-                            Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onSelectActiveRelay(relay.id) },
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (highlight) palette.warmGoldGroupBg else palette.surface,
-                                border = BorderStroke(
-                                    if (highlight) 1.5.dp else 1.dp,
-                                    if (highlight) palette.warmGoldGroup else palette.border,
-                                ),
+                            GlassCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                cornerRadius = 15.dp,
+                                containerColor = if (highlight) palette.warmGoldGroupBg else null,
+                                borderColor = if (highlight) palette.warmGoldGroup else null,
+                                borderWidth = if (highlight) 1.5.dp else 1.dp,
+                                onClick = { onSelectActiveRelay(relay.id) },
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -571,80 +707,231 @@ fun NodesTab(
             }
 
             2 -> {
-                // Smart multi-select groups
-                if (state.groups.isEmpty()) {
+                // Smart multi-select groups with expandable member switching & per-group latency probe
+                val orderedGroups = remember(state.groups, state.settings.activeGroupId) {
+                    val activeId = state.settings.activeGroupId
+                    if (activeId.isNullOrBlank()) {
+                        state.groups
+                    } else {
+                        state.groups.filter { it.id == activeId } + state.groups.filterNot { it.id == activeId }
+                    }
+                }
+                val nodeById = remember(state.nodes) { state.nodes.associateBy { it.id } }
+
+                if (orderedGroups.isEmpty()) {
                     EmptyPlaceholder("暂无智能多选组，从桌面端扫码同步即可自动增量合并") {
                         onOpenImportSheet()
                     }
                 } else {
                     LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(bottom = FloatingNavBarBottomClearance),
                     ) {
-                        items(state.groups, key = { it.id }) { group ->
+                        items(orderedGroups, key = { it.id }) { group ->
                             val isActive = state.settings.routeMode == RouteMode.GROUP &&
                                 state.settings.activeGroupId == group.id
+                            val isExpanded = expandedGroupId == group.id
+                            val isLbGroup = group.mode.trim().lowercase().startsWith("load_balance")
+                            val members = group.memberNodeIds
+                                .distinct()
+                                .mapNotNull { id -> nodeById[id]?.takeIf { it.enabled } }
                             val activeNodeName = group.activeNodeId?.let { aid ->
-                                state.nodes.firstOrNull { it.id == aid }?.name
-                            } ?: "自动择优"
-                            Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onSelectGroup(group.id) },
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (isActive) palette.warmGoldGroupBg else palette.surface,
-                                border = BorderStroke(
-                                    if (isActive) 1.5.dp else 1.dp,
-                                    if (isActive) palette.warmGoldGroup else palette.border,
-                                ),
+                                nodeById[aid]?.name
+                            } ?: members.firstOrNull()?.name ?: "自动择优"
+
+                            GlassCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                cornerRadius = 16.dp,
+                                containerColor = if (isActive) palette.warmGoldGroupBg else null,
+                                borderColor = if (isActive) palette.warmGoldGroup else null,
+                                borderWidth = if (isActive) 1.5.dp else 1.dp,
                             ) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically,
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                expandedGroupId = if (isExpanded) null else group.id
+                                            }
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
                                     ) {
                                         Row(
-                                            modifier = Modifier.weight(1f),
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
+                                            Row(
+                                                modifier = Modifier.weight(1f),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Text(
+                                                    text = group.name,
+                                                    color = palette.textPrimary,
+                                                    fontSize = 15.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false),
+                                                )
+                                                if (group.independentRouting) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = palette.accentStarBlue.copy(alpha = 0.14f),
+                                                    ) {
+                                                        Text(
+                                                            text = "独立分流",
+                                                            color = palette.accentStarBlue,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
                                             Text(
-                                                text = group.name,
-                                                color = palette.textPrimary,
-                                                fontSize = 15.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false),
+                                                text = if (isActive) "当前生效" else "${members.size} 个成员",
+                                                color = if (isActive) palette.warmGoldGroup else palette.textSecondary,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
                                             )
-                                            if (group.independentRouting) {
-                                                Surface(
-                                                    shape = RoundedCornerShape(6.dp),
-                                                    color = palette.accentStarBlue.copy(alpha = 0.14f),
+                                        }
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            text = "活跃节点：$activeNodeName · 模式：${friendlyGroupModeLabel(group.mode)}",
+                                            color = palette.textSecondary,
+                                            fontSize = 12.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Spacer(Modifier.height(8.dp))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                if (!isActive) {
+                                                    OutlinedButton(
+                                                        onClick = { onSelectGroup(group.id) },
+                                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                        shape = RoundedCornerShape(10.dp),
+                                                    ) {
+                                                        Text("启用此组", fontSize = 12.sp)
+                                                    }
+                                                }
+                                                OutlinedButton(
+                                                    enabled = members.isNotEmpty() || state.speedTestProgress.running,
+                                                    onClick = {
+                                                        if (state.speedTestProgress.running) {
+                                                            onStopSpeedTest()
+                                                        } else {
+                                                            onTestTargetedLatencies(
+                                                                members.map { it.id },
+                                                                "测本组延迟",
+                                                            )
+                                                        }
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                    shape = RoundedCornerShape(10.dp),
                                                 ) {
                                                     Text(
-                                                        text = "独立分流",
-                                                        color = palette.accentStarBlue,
-                                                        fontSize = 10.sp,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                        text = if (state.speedTestProgress.running) "停止" else "测本组延迟 (${members.size})",
+                                                        fontSize = 12.sp,
                                                     )
                                                 }
                                             }
+                                            Text(
+                                                text = if (isExpanded) "收起成员 ▴" else "展开成员 ▾",
+                                                color = palette.accentStarBlue,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
                                         }
-                                        Text(
-                                            text = if (isActive) "当前生效" else "${group.memberNodeIds.size} 个成员",
-                                            color = if (isActive) palette.warmGoldGroup else palette.textSecondary,
-                                            fontSize = 12.sp,
-                                        )
                                     }
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(
-                                        text = "活跃节点：$activeNodeName · 模式：${friendlyGroupModeLabel(group.mode)}",
-                                        color = palette.textSecondary,
-                                        fontSize = 12.sp,
-                                    )
+
+                                    AnimatedVisibility(visible = isExpanded) {
+                                        Column(modifier = Modifier.fillMaxWidth()) {
+                                            HorizontalDivider(color = palette.border.copy(alpha = 0.7f))
+                                            if (members.isEmpty()) {
+                                                Text(
+                                                    text = "本组暂无可用成员节点",
+                                                    color = palette.textSecondary,
+                                                    fontSize = 12.sp,
+                                                    modifier = Modifier.padding(14.dp),
+                                                )
+                                            } else {
+                                                members.forEachIndexed { idx, member ->
+                                                    val isSelectedMember = isActive && (
+                                                        group.activeNodeId == member.id ||
+                                                            (group.activeNodeId.isNullOrBlank() && idx == 0)
+                                                        )
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .clickable {
+                                                                if (isLbGroup) {
+                                                                    onSelectGroup(group.id)
+                                                                } else {
+                                                                    onSelectNodeInsideGroup(group.id, member.id)
+                                                                }
+                                                            }
+                                                            .background(
+                                                                if (isSelectedMember) {
+                                                                    palette.warmGoldGroup.copy(alpha = 0.12f)
+                                                                } else {
+                                                                    Color.Transparent
+                                                                },
+                                                            )
+                                                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        Column(modifier = Modifier.weight(1f)) {
+                                                            Text(
+                                                                text = member.name,
+                                                                color = palette.textPrimary,
+                                                                fontSize = 13.sp,
+                                                                fontWeight = if (isSelectedMember) FontWeight.SemiBold else FontWeight.Normal,
+                                                                maxLines = 2,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                            )
+                                                            Text(
+                                                                text = "${RegionMeta.flagOf(member.regionCode)} ${RegionMeta.zhNameOf(member.regionCode)} · ${member.protocol.uppercase()}",
+                                                                color = palette.textSecondary,
+                                                                fontSize = 11.sp,
+                                                            )
+                                                        }
+                                                        Spacer(Modifier.width(8.dp))
+                                                        Text(
+                                                            text = member.lastLatencyMs?.let { "${it}ms" } ?: "--",
+                                                            color = when {
+                                                                member.lastLatencyMs == null -> palette.textSecondary
+                                                                member.lastLatencyMs < 260 -> palette.latencyGood
+                                                                else -> palette.latencyWarn
+                                                            },
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                        )
+                                                        if (isSelectedMember) {
+                                                            Spacer(Modifier.width(6.dp))
+                                                            Icon(
+                                                                imageVector = CatIcons.Check,
+                                                                contentDescription = "当前组内活跃",
+                                                                tint = palette.warmGoldGroup,
+                                                                modifier = Modifier.size(16.dp),
+                                                            )
+                                                        }
+                                                    }
+                                                    if (idx < members.lastIndex) {
+                                                        HorizontalDivider(
+                                                            color = palette.border.copy(alpha = 0.45f),
+                                                            modifier = Modifier.padding(horizontal = 14.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -652,6 +939,19 @@ fun NodesTab(
                 }
             }
         }
+    }
+
+    if (showAllRegionsDialog) {
+        AllRegionsPickerDialog(
+            buckets = regionBuckets,
+            totalEnabledCount = state.nodes.size,
+            selectedRegion = selectedRegion,
+            onSelectRegion = { code ->
+                selectedRegion = code
+                showAllRegionsDialog = false
+            },
+            onDismiss = { showAllRegionsDialog = false },
+        )
     }
 
     pendingDeleteNode?.let { target ->
@@ -780,17 +1080,35 @@ private fun friendlyGroupModeLabel(mode: String): String = when (mode.trim().low
 }
 
 @Composable
-private fun EmptyPlaceholder(message: String, onAction: () -> Unit) {
+private fun EmptyPlaceholder(
+    message: String,
+    buttonLabel: String = "立即导入 / 扫码同步",
+    onAction: () -> Unit,
+) {
     val palette = LocalCatPalette.current
     Box(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(bottom = FloatingNavBarBottomClearance),
         contentAlignment = Alignment.Center,
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
-            Text(message, color = palette.textSecondary, fontSize = 13.sp)
-            Spacer(Modifier.height(12.dp))
-            OutlinedButton(onClick = onAction, shape = RoundedCornerShape(14.dp)) {
-                Text("立即扫码同步 / 导入")
+        GlassCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp),
+            cornerRadius = 18.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(message, color = palette.textSecondary, fontSize = 13.sp)
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(onClick = onAction, shape = RoundedCornerShape(14.dp)) {
+                    Text(buttonLabel)
+                }
             }
         }
     }

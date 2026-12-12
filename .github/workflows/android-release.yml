@@ -1,0 +1,667 @@
+name: Android Release
+
+on:
+  push:
+    tags:
+      - "android-v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (build, sign, verify, generate manifest & upload workflow artifact without publishing GitHub Releases)"
+        required: false
+        default: true
+        type: boolean
+      tag_name:
+        description: "Optional tag override (e.g. android-v0.3.5); defaults to android-v<versionName> from android/app/build.gradle.kts"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  EXPECTED_SIGNER_SHA256: "d04e0c584d3105a3939e825e2103e9921ce0c11ce7ef36a285107324193aba4a"
+  MAX_APK_BYTES: "25165824"
+
+jobs:
+  release-android:
+    name: Build, Sign, Verify & Publish CatCloud Android Release (arm64-v8a)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Gate 1 - Run public repository sanitization gate
+        run: node scripts/ci/check_public_sanitization.mjs
+
+      - name: Gate 2 - Validate Android tag, Gradle version & extract android/CHANGELOG.md
+        id: meta
+        shell: bash
+        env:
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="${RUNNER_TEMP}/android-release-notes.md"
+
+          python3 - "$NOTES_FILE" <<'PY'
+          import os
+          import re
+          import sys
+
+          notes_path = sys.argv[1]
+          with open("android/app/build.gradle.kts", "r", encoding="utf-8") as fh:
+              gradle_text = fh.read()
+
+          m_ver = re.search(r'^\s*versionName\s*=\s*"([^"]+)"', gradle_text, re.M)
+          m_code = re.search(r'^\s*versionCode\s*=\s*(\d+)', gradle_text, re.M)
+          m_min_sdk = re.search(r'^\s*minSdk\s*=\s*(\d+)', gradle_text, re.M)
+          if not m_ver or not m_code:
+              sys.exit("ERROR: Failed to parse versionName / versionCode from android/app/build.gradle.kts")
+
+          gradle_ver = m_ver.group(1).strip()
+          version_code = int(m_code.group(1))
+          min_sdk = int(m_min_sdk.group(1)) if m_min_sdk else 26
+
+          if not re.match(r'^\d+\.\d+\.\d+(?:[-][0-9A-Za-z.]+)?$', gradle_ver) or gradle_ver == "0.0.0":
+              sys.exit(f"ERROR: Invalid Gradle versionName: {gradle_ver}")
+          if version_code <= 0:
+              sys.exit(f"ERROR: Invalid Gradle versionCode: {version_code}")
+
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+          if event_name == "push":
+              tag = os.environ.get("GITHUB_REF_NAME", "").strip()
+              dry_run = "false"
+          else:
+              input_tag = os.environ.get("INPUT_TAG_NAME", "").strip()
+              tag = input_tag if input_tag else f"android-v{gradle_ver}"
+              raw_dry = os.environ.get("INPUT_DRY_RUN", "true").strip().lower()
+              dry_run = "false" if raw_dry == "false" else "true"
+
+          if not tag.startswith("android-v"):
+              sys.exit(f"ERROR: Android release tag must start with 'android-v', got: {tag}")
+          tag_ver = tag[len("android-v"):]
+          if tag_ver != gradle_ver:
+              sys.exit(
+                  f"ERROR: Tag version ({tag_ver}) does not match android/app/build.gradle.kts versionName ({gradle_ver})"
+              )
+
+          with open("android/CHANGELOG.md", "r", encoding="utf-8") as fh:
+              changelog = fh.read()
+
+          lines = changelog.splitlines()
+          heading_re = re.compile(
+              r'^##\s+\[?v?' + re.escape(gradle_ver) + r'\]?(?:\s+-\s+\d{4}-\d{2}-\d{2})?\s*$',
+              re.I,
+          )
+          any_h2 = re.compile(r'^##\s+')
+          start_idx = -1
+          for i, line in enumerate(lines):
+              if heading_re.match(line):
+                  start_idx = i + 1
+                  break
+          if start_idx < 0:
+              sys.exit(f"ERROR: Release notes section '## {gradle_ver}' not found in android/CHANGELOG.md")
+          end_idx = len(lines)
+          for i in range(start_idx, len(lines)):
+              if any_h2.match(lines[i]):
+                  end_idx = i
+                  break
+          notes = "\n".join(lines[start_idx:end_idx]).strip()
+          if not notes:
+              sys.exit(f"ERROR: Release notes section '## {gradle_ver}' in android/CHANGELOG.md is empty")
+
+          with open(notes_path, "w", encoding="utf-8") as fh:
+              fh.write(notes + "\n")
+
+          apk_filename = f"CatCloud-{gradle_ver}-android-arm64-v8a.apk"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={gradle_ver}\n")
+              out.write(f"version_code={version_code}\n")
+              out.write(f"min_sdk={min_sdk}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"dry_run={dry_run}\n")
+              out.write(f"apk_filename={apk_filename}\n")
+              out.write(f"notes_file={notes_path}\n")
+
+          print(
+              f"PASS: Resolved Android release tag={tag}, version={gradle_ver}, "
+              f"versionCode={version_code}, minSdk={min_sdk}, dry_run={dry_run}, apk={apk_filename}"
+          )
+          PY
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Gate 3 - Fail-fast verify persistent Android release signing Secrets (zero ephemeral fallback)
+        id: signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [[ -z "${ANDROID_KEYSTORE_BASE64:-}" ]] && MISSING+=("ANDROID_KEYSTORE_BASE64")
+          [[ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ]] && MISSING+=("ANDROID_KEYSTORE_PASSWORD")
+          [[ -z "${ANDROID_KEY_ALIAS:-}" ]] && MISSING+=("ANDROID_KEY_ALIAS")
+          [[ -z "${ANDROID_KEY_PASSWORD:-}" ]] && MISSING+=("ANDROID_KEY_PASSWORD")
+          if (( ${#MISSING[@]} > 0 )); then
+            echo "ERROR: Missing required Android release signing secrets: ${MISSING[*]}. Ephemeral debug fallback is strictly forbidden for releases." >&2
+            exit 1
+          fi
+
+          KS_FILE="${RUNNER_TEMP}/catcloud-release.p12"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 -d > "$KS_FILE"
+          chmod 600 "$KS_FILE"
+          if [[ ! -s "$KS_FILE" ]]; then
+            echo "ERROR: Decoded PKCS12 keystore is empty." >&2
+            exit 1
+          fi
+
+          echo "Verifying persistent PKCS12 release keystore via keytool..."
+          keytool -list \
+            -keystore "$KS_FILE" \
+            -storetype PKCS12 \
+            -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+            -alias "$ANDROID_KEY_ALIAS" >/dev/null
+
+          {
+            echo "keystore_path=$KS_FILE"
+            echo "keystore_type=PKCS12"
+          } >> "$GITHUB_OUTPUT"
+          echo "PASS: Persistent release signing keystore verified."
+
+      - name: Setup Go 1.25.x
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache-dependency-path: android/mihomo-bridge/go.sum
+
+      - name: Setup Gradle 8.11.1 (wrapper-free)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Gate 4 - Locate Android NDK and verify arm64 clang/readelf/nm
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}}"
+          if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR" ]]; then
+            SDK_BASE="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+            if [[ -d "$SDK_BASE/ndk" ]]; then
+              NDK_DIR="$(find "$SDK_BASE/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+            fi
+          fi
+          if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR" ]]; then
+            echo "ERROR: Could not locate Android NDK directory on runner." >&2
+            exit 1
+          fi
+
+          TOOLCHAIN_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC_BIN="$TOOLCHAIN_BIN/aarch64-linux-android26-clang"
+          READELF_BIN="$TOOLCHAIN_BIN/llvm-readelf"
+          NM_BIN="$TOOLCHAIN_BIN/llvm-nm"
+
+          for bin in "$CC_BIN" "$READELF_BIN" "$NM_BIN"; do
+            if [[ ! -x "$bin" ]]; then
+              echo "ERROR: Required NDK tool missing or not executable: $bin" >&2
+              exit 1
+            fi
+          done
+
+          {
+            echo "NDK_DIR=$NDK_DIR"
+            echo "ANDROID_ARM64_CC=$CC_BIN"
+            echo "ANDROID_LLVM_READELF=$READELF_BIN"
+            echo "ANDROID_LLVM_NM=$NM_BIN"
+          } >> "$GITHUB_ENV"
+          echo "Resolved NDK_DIR=$NDK_DIR"
+
+      - name: Gate 5 - Build libmihomo.so (cmfa+with_gvisor) and enforce 16KB ELF alignment + 11 JNI symbols
+        working-directory: android/mihomo-bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f go.sum ]]; then
+            echo "ERROR: android/mihomo-bridge/go.sum is missing; refusing non-reproducible build." >&2
+            exit 1
+          fi
+          for attempt in 1 2 3; do
+            if go mod download; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "ERROR: go mod download failed after 3 attempts." >&2
+              exit 1
+            fi
+            sleep 5
+          done
+          go list -mod=readonly -m all >/dev/null
+
+          OUT_DIR="../app/src/main/jniLibs/arm64-v8a"
+          OUT_SO="$OUT_DIR/libmihomo.so"
+          mkdir -p "$OUT_DIR"
+
+          export GOOS=android
+          export GOARCH=arm64
+          export CGO_ENABLED=1
+          export CC="$ANDROID_ARM64_CC"
+          export CGO_CFLAGS="-O2"
+          export CGO_LDFLAGS="-llog -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+
+          go build -v -mod=readonly -trimpath -tags "cmfa,with_gvisor" -buildmode=c-shared \
+            -ldflags="-s -w -buildid= -extldflags '-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384'" \
+            -o "$OUT_SO" \
+            .
+          rm -f "$OUT_DIR/libmihomo.h"
+
+          if [[ ! -f "$OUT_SO" ]]; then
+            echo "ERROR: Expected shared library not produced at $OUT_SO" >&2
+            exit 1
+          fi
+
+          HDR="$("$ANDROID_LLVM_READELF" -h "$OUT_SO")"
+          if ! grep -q "AArch64" <<< "$HDR"; then
+            echo "ERROR: libmihomo.so is not an AArch64 ELF binary." >&2
+            exit 1
+          fi
+
+          SEGS="$("$ANDROID_LLVM_READELF" --segments -W "$OUT_SO")"
+          python3 - "$SEGS" <<'PY'
+          import sys
+          load_aligns = []
+          for line in sys.argv[1].splitlines():
+              parts = line.split()
+              if parts and parts[0] == "LOAD":
+                  load_aligns.append(parts[-1])
+          if not load_aligns:
+              sys.exit("ERROR: No LOAD segments found in libmihomo.so")
+          bad = [a for a in load_aligns if int(a, 16) < 0x4000 or int(a, 16) % 0x4000 != 0]
+          if bad:
+              sys.exit(f"ERROR: Non-16KB-multiple LOAD segment alignment detected: {bad}")
+          print(f"PASS: All {len(load_aligns)} LOAD segments aligned to 0x4000 (16 KiB).")
+          PY
+
+          DYNSYMS="$("$ANDROID_LLVM_NM" -D --defined-only "$OUT_SO")"
+          REQUIRED_SYMS=(
+            JNI_OnLoad
+            Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeInit
+            Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeSetMemoryLimit
+            Java_io_github_jurybu_catcloud_core_MihomoBridge_nativePrepareConfig
+            Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeAttachTun
+            Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeReloadConfig
+            Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeStopTun
+            Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeUpdateSystemDns
+            Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeResetNetwork
+            Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeForceGc
+            Java_io_github_jurybu_catcloud_core_MihomoBridge_nativeSetTunStack
+          )
+          for sym in "${REQUIRED_SYMS[@]}"; do
+            if ! grep -Eq "[[:space:]]${sym}$" <<< "$DYNSYMS"; then
+              echo "ERROR: Missing exported JNI symbol in libmihomo.so: $sym" >&2
+              exit 1
+            fi
+          done
+          echo "PASS: All ${#REQUIRED_SYMS[@]} required JNI symbols exported."
+
+      - name: Gate 6 - Run Android Kotlin JVM unit tests
+        working-directory: android
+        run: gradle :app:testReleaseUnitTest --stacktrace
+
+      - name: Gate 7 - Build signed Release APK (arm64-v8a)
+        working-directory: android
+        env:
+          KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          KEYSTORE_TYPE: ${{ steps.signing.outputs.keystore_type }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle :app:assembleRelease --stacktrace
+
+      - name: Cleanup temporary signing keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/catcloud-release.p12"
+
+      - name: Gate 8 - Verify signing certificate fingerprint, enforce <= 24 MiB & generate release manifest
+        id: package
+        shell: bash
+        env:
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+          REL_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          REL_MIN_SDK: ${{ steps.meta.outputs.min_sdk }}
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+          REL_APK_FILENAME: ${{ steps.meta.outputs.apk_filename }}
+          REL_NOTES_FILE: ${{ steps.meta.outputs.notes_file }}
+          REL_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          APK_DIR="android/app/build/outputs/apk/release"
+          if [[ -f "$APK_DIR/app-release.apk" ]]; then
+            RAW_APK="$APK_DIR/app-release.apk"
+          else
+            RAW_APK="$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)"
+          fi
+          if [[ -z "${RAW_APK:-}" || ! -f "$RAW_APK" ]]; then
+            echo "ERROR: No signed release APK found in $APK_DIR" >&2
+            exit 1
+          fi
+
+          ASSETS_DIR="${RUNNER_TEMP}/android-release-assets"
+          mkdir -p "$ASSETS_DIR"
+          APK_PATH="$ASSETS_DIR/$REL_APK_FILENAME"
+          cp -f "$RAW_APK" "$APK_PATH"
+
+          SDK_BASE="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_BASE/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "$APKSIGNER" || ! -x "$APKSIGNER" ]]; then
+            echo "ERROR: apksigner not found in Android SDK build-tools ($SDK_BASE/build-tools)." >&2
+            exit 1
+          fi
+
+          VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")"
+          echo "$VERIFY_OUT"
+
+          python3 - "$APK_PATH" "$ASSETS_DIR" "$VERIFY_OUT" <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+
+          apk_path, assets_dir, verify_out = sys.argv[1], sys.argv[2], sys.argv[3]
+          expected_fp = os.environ["EXPECTED_SIGNER_SHA256"].strip().lower()
+          max_bytes = int(os.environ["MAX_APK_BYTES"])
+          version = os.environ["REL_VERSION"]
+          version_code = int(os.environ["REL_VERSION_CODE"])
+          min_sdk = int(os.environ["REL_MIN_SDK"])
+          tag = os.environ["REL_TAG"]
+          apk_filename = os.environ["REL_APK_FILENAME"]
+          notes_file = os.environ["REL_NOTES_FILE"]
+          repo = os.environ["REL_REPO"]
+
+          m_cert = re.search(
+              r"Signer\s+#1\s+certificate\s+SHA-256\s+digest:\s*([0-9a-fA-F:]+)",
+              verify_out,
+          )
+          if not m_cert:
+              sys.exit("ERROR: Failed to parse Signer #1 certificate SHA-256 digest from apksigner output.")
+          actual_fp = m_cert.group(1).replace(":", "").strip().lower()
+          if actual_fp != expected_fp:
+              sys.exit(
+                  f"ERROR: APK signing certificate SHA-256 mismatch!\n"
+                  f"  expected: {expected_fp}\n"
+                  f"  actual:   {actual_fp}"
+              )
+          print(f"PASS: APK signing certificate SHA-256 matched expected release key ({actual_fp}).")
+
+          apk_bytes = os.path.getsize(apk_path)
+          if apk_bytes <= 0 or apk_bytes > max_bytes:
+              sys.exit(
+                  f"ERROR: Release APK size ({apk_bytes} bytes / {apk_bytes / (1024 * 1024):.2f} MiB) "
+                  f"exceeds hard budget ({max_bytes} bytes / 24.00 MiB)."
+              )
+          print(f"PASS: APK size {apk_bytes} bytes ({apk_bytes / (1024 * 1024):.2f} MiB) <= 24.00 MiB.")
+
+          h = hashlib.sha256()
+          with open(apk_path, "rb") as fh:
+              for chunk in iter(lambda: fh.read(65536), b""):
+                  h.update(chunk)
+          apk_sha256 = h.hexdigest().lower()
+          if not re.match(r"^[0-9a-f]{64}$", apk_sha256):
+              sys.exit(f"ERROR: Invalid computed APK sha256: {apk_sha256}")
+
+          sums_path = os.path.join(assets_dir, "ANDROID_SHA256SUMS.txt")
+          with open(sums_path, "w", encoding="utf-8", newline="\n") as fh:
+              fh.write(f"{apk_sha256}  {apk_filename}\n")
+
+          with open(notes_file, "r", encoding="utf-8") as fh:
+              notes_text = fh.read().strip()
+
+          apk_url = f"https://github.com/{repo}/releases/download/{tag}/{apk_filename}"
+          pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          manifest = {
+              "version": version,
+              "version_code": version_code,
+              "tag": tag,
+              "pub_date": pub_date,
+              "notes": notes_text,
+              "apk_url": apk_url,
+              "sha256": apk_sha256,
+              "size_bytes": apk_bytes,
+              "min_sdk": min_sdk,
+          }
+          manifest_path = os.path.join(assets_dir, "android-latest.json")
+          with open(manifest_path, "w", encoding="utf-8", newline="\n") as fh:
+              json.dump(manifest, fh, ensure_ascii=False, indent=2)
+              fh.write("\n")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"assets_dir={assets_dir}\n")
+              out.write(f"apk_file={apk_path}\n")
+              out.write(f"sums_file={sums_path}\n")
+              out.write(f"manifest_file={manifest_path}\n")
+              out.write(f"apk_sha256={apk_sha256}\n")
+              out.write(f"apk_bytes={apk_bytes}\n")
+              out.write(f"apk_url={apk_url}\n")
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write(
+                      f"### CatCloud Android Release Package (`{tag}`)\n\n"
+                      f"- **APK**: `{apk_filename}`\n"
+                      f"- **Version**: `{version}` (`versionCode={version_code}`, `minSdk={min_sdk}`)\n"
+                      f"- **Size**: **{apk_bytes / (1024 * 1024):.2f} MiB** ({apk_bytes:,} bytes; limit `24.00 MiB`)\n"
+                      f"- **APK SHA-256**: `{apk_sha256}`\n"
+                      f"- **Signer Cert SHA-256**: `{actual_fp}`\n"
+                      f"- **APK URL**: `{apk_url}`\n"
+                  )
+          PY
+
+      - name: Upload Android release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: catcloud-android-release-${{ steps.meta.outputs.tag }}
+          path: |
+            ${{ steps.package.outputs.apk_file }}
+            ${{ steps.package.outputs.sums_file }}
+            ${{ steps.package.outputs.manifest_file }}
+            ${{ steps.meta.outputs.notes_file }}
+          retention-days: 14
+
+      - name: Publish versioned Android Release (strictly --latest=false)
+        if: steps.meta.outputs.dry_run != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+          REL_APK_FILE: ${{ steps.package.outputs.apk_file }}
+          REL_SUMS_FILE: ${{ steps.package.outputs.sums_file }}
+          REL_MANIFEST_FILE: ${{ steps.package.outputs.manifest_file }}
+          REL_NOTES_FILE: ${{ steps.meta.outputs.notes_file }}
+        run: |
+          set -euo pipefail
+          TITLE="CatCloud Android ${REL_TAG}"
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            echo "Release ${REL_TAG} already exists; uploading assets with --clobber and enforcing --latest=false."
+            gh release upload "$REL_TAG" \
+              "$REL_APK_FILE" \
+              "$REL_SUMS_FILE" \
+              "$REL_MANIFEST_FILE" \
+              --clobber
+            gh release edit "$REL_TAG" \
+              --title "$TITLE" \
+              --notes-file "$REL_NOTES_FILE" \
+              --latest=false
+          else
+            gh release create "$REL_TAG" \
+              "$REL_APK_FILE" \
+              "$REL_SUMS_FILE" \
+              "$REL_MANIFEST_FILE" \
+              --title "$TITLE" \
+              --notes-file "$REL_NOTES_FILE" \
+              --latest=false
+          fi
+
+      - name: Update fixed pointer Release android-latest (--prerelease --latest=false, no force push)
+        if: steps.meta.outputs.dry_run != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+          REL_MANIFEST_FILE: ${{ steps.package.outputs.manifest_file }}
+          REL_SUMS_FILE: ${{ steps.package.outputs.sums_file }}
+        run: |
+          set -euo pipefail
+          POINTER_TAG="android-latest"
+          POINTER_TITLE="CatCloud Android Update Manifest Pointer"
+          POINTER_NOTES="Fixed non-latest manifest pointer for CatCloud Android in-app updates. Current target release: ${REL_TAG} (v${REL_VERSION})."
+          if gh release view "$POINTER_TAG" >/dev/null 2>&1; then
+            echo "Pointer release ${POINTER_TAG} exists; updating manifest & checksums via --clobber."
+            gh release upload "$POINTER_TAG" \
+              "$REL_MANIFEST_FILE" \
+              "$REL_SUMS_FILE" \
+              --clobber
+            gh release edit "$POINTER_TAG" \
+              --title "$POINTER_TITLE" \
+              --notes "$POINTER_NOTES" \
+              --prerelease \
+              --latest=false
+          else
+            echo "Creating fixed pointer release ${POINTER_TAG} (--prerelease --latest=false)."
+            gh release create "$POINTER_TAG" \
+              "$REL_MANIFEST_FILE" \
+              "$REL_SUMS_FILE" \
+              --target "${GITHUB_SHA}" \
+              --title "$POINTER_TITLE" \
+              --notes "$POINTER_NOTES" \
+              --prerelease \
+              --latest=false
+          fi
+
+      - name: Post-Publish Isolation Gate - Verify desktop latest untouched and Android manifest live
+        if: steps.meta.outputs.dry_run != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_REPO: ${{ github.repository }}
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+          EXPECTED_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          EXPECTED_TAG: ${{ steps.meta.outputs.tag }}
+          EXPECTED_SHA256: ${{ steps.package.outputs.apk_sha256 }}
+          EXPECTED_SIZE_BYTES: ${{ steps.package.outputs.apk_bytes }}
+          EXPECTED_APK_URL: ${{ steps.package.outputs.apk_url }}
+        run: |
+          set -euo pipefail
+
+          echo "=== 1. Verify repository /releases/latest still points to desktop ^v[0-9] ==="
+          LATEST_TAG="$(gh api "repos/${REL_REPO}/releases/latest" --jq .tag_name)"
+          echo "Resolved releases/latest tag_name: ${LATEST_TAG}"
+          if [[ ! "$LATEST_TAG" =~ ^v[0-9] ]]; then
+            echo "ERROR: Desktop latest release tag was hijacked or invalid: ${LATEST_TAG}" >&2
+            exit 1
+          fi
+
+          echo "=== 2. Verify desktop releases/latest/download/latest.json returns HTTP 200 and valid JSON ==="
+          DESKTOP_LATEST_URL="https://github.com/${REL_REPO}/releases/latest/download/latest.json"
+          DESKTOP_OK="false"
+          for attempt in 1 2 3 4 5; do
+            if DESKTOP_JSON="$(curl -fsSL "$DESKTOP_LATEST_URL")" && python3 - "$DESKTOP_JSON" <<'PY'
+          import json
+          import sys
+          data = json.loads(sys.argv[1])
+          if not isinstance(data, dict) or not data.get("version"):
+              sys.exit("Desktop latest.json missing version field")
+          print(f"PASS: Desktop latest.json intact (version={data.get('version')}).")
+          PY
+            then
+              DESKTOP_OK="true"
+              break
+            fi
+            echo "Attempt ${attempt}/5 waiting for desktop latest.json..."
+            sleep 3
+          done
+          if [[ "$DESKTOP_OK" != "true" ]]; then
+            echo "ERROR: Desktop latest.json verification failed after 5 attempts." >&2
+            exit 1
+          fi
+
+          echo "=== 3. Verify android-latest/android-latest.json matches published version, sha256 & apk_url ==="
+          ANDROID_MANIFEST_URL="https://github.com/${REL_REPO}/releases/download/android-latest/android-latest.json"
+          MANIFEST_OK="false"
+          for attempt in 1 2 3 4 5; do
+            if LIVE_JSON="$(curl -fsSL "$ANDROID_MANIFEST_URL")" && python3 - "$LIVE_JSON" <<'PY'
+          import json
+          import os
+          import sys
+
+          data = json.loads(sys.argv[1])
+          checks = [
+              ("version", data.get("version"), os.environ["EXPECTED_VERSION"]),
+              ("version_code", data.get("version_code"), int(os.environ["EXPECTED_VERSION_CODE"])),
+              ("tag", data.get("tag"), os.environ["EXPECTED_TAG"]),
+              ("sha256", data.get("sha256"), os.environ["EXPECTED_SHA256"]),
+              ("size_bytes", data.get("size_bytes"), int(os.environ["EXPECTED_SIZE_BYTES"])),
+              ("apk_url", data.get("apk_url"), os.environ["EXPECTED_APK_URL"]),
+          ]
+          mismatches = [f"{k}: actual={a!r} != expected={e!r}" for k, a, e in checks if a != e]
+          if mismatches:
+              print("Manifest mismatch:", "; ".join(mismatches), file=sys.stderr)
+              sys.exit(1)
+          print("PASS: Live android-latest.json matches all expected release metadata.")
+          PY
+            then
+              MANIFEST_OK="true"
+              break
+            fi
+            echo "Attempt ${attempt}/5 waiting for GitHub Release CDN propagation..."
+            sleep 4
+          done
+          if [[ "$MANIFEST_OK" != "true" ]]; then
+            echo "ERROR: Live android-latest.json verification failed after 5 attempts." >&2
+            exit 1
+          fi
+
+          echo "=== 4. Verify published apk_url is downloadable (HEAD 200 or 1-byte Range GET 206/200) ==="
+          APK_OK="false"
+          for attempt in 1 2 3 4 5; do
+            APK_HTTP_CODE="$(curl -fsIL -o /dev/null -w '%{http_code}' "$EXPECTED_APK_URL" || true)"
+            if [[ "$APK_HTTP_CODE" == "200" ]]; then
+              echo "Attempt ${attempt}/5 apk_url HEAD HTTP status: 200"
+              APK_OK="true"
+              break
+            fi
+            RANGE_CODE="$(curl -fsSL -r 0-0 -o /dev/null -w '%{http_code}' "$EXPECTED_APK_URL" || true)"
+            echo "Attempt ${attempt}/5 apk_url HEAD=${APK_HTTP_CODE}, Range-GET=${RANGE_CODE}"
+            if [[ "$RANGE_CODE" == "206" || "$RANGE_CODE" == "200" ]]; then
+              APK_OK="true"
+              break
+            fi
+            sleep 4
+          done
+          if [[ "$APK_OK" != "true" ]]; then
+            echo "ERROR: Published apk_url downloadability verification failed: ${EXPECTED_APK_URL}" >&2
+            exit 1
+          fi
+
+          echo "PASS: Post-Publish Isolation Gate passed completely."

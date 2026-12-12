@@ -9,6 +9,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -65,6 +66,7 @@ data class WatchdogDecision(
     val targetNode: String? = null,
     val reason: String = "",
     val enteredAllDeadBackoff: Boolean = false,
+    val triggerPreaccelFailover: Boolean = false,
 )
 
 data class ActiveConnectionInfo(
@@ -135,6 +137,92 @@ fun selectDegradedPreaccelDirectConnectionIds(
 }
 
 /**
+ * Pick the next available real pre-acceleration relay inside [ConfigCompiler.PREACCEL_FALLBACK_GROUP].
+ * Strictly skips [currentNow], nested/control group names, `DIRECT`, `REJECT`, `REJECT-DROP`, and `PASS`.
+ * Never returns `"DIRECT"` so callers never `PUT`-pin a Mihomo `fallback` group permanently to `DIRECT`;
+ * when no alternative real relay exists, returns `null` so Mihomo's native 204 fallback handles fail-open.
+ */
+fun selectNextPreaccelRelayCandidate(
+    currentNow: String,
+    allMembers: List<String>,
+): String? {
+    val current = currentNow.trim()
+    val excludedMeta = setOf(
+        ConfigCompiler.PREACCEL_SELECT_GROUP,
+        ConfigCompiler.PREACCEL_FALLBACK_GROUP,
+        ConfigCompiler.PREACCEL_LB_GROUP,
+    )
+    val realRelays = ArrayList<String>()
+    val seen = HashSet<String>()
+    for (raw in allMembers) {
+        val item = raw.trim()
+        if (item.isEmpty()) continue
+        if (item in excludedMeta) continue
+        if (item.equals("DIRECT", ignoreCase = true) ||
+            item.equals("REJECT", ignoreCase = true) ||
+            item.equals("REJECT-DROP", ignoreCase = true) ||
+            item.equals("PASS", ignoreCase = true)
+        ) {
+            continue
+        }
+        if (seen.add(item)) {
+            realRelays.add(item)
+        }
+    }
+    if (realRelays.isEmpty()) return null
+    val idx = realRelays.indexOf(current)
+    if (idx >= 0) {
+        if (realRelays.size < 2) return null
+        return realRelays[(idx + 1) % realRelays.size]
+    }
+    return realRelays.first()
+}
+
+/**
+ * Select active connection IDs to drain after a pre-acceleration relay failover inside
+ * [ConfigCompiler.PREACCEL_FALLBACK_GROUP]. Strictly protects ordinary domestic `DIRECT` traffic
+ * and connections already routed through [newRelayName].
+ */
+fun selectPreaccelFailoverConnectionIds(
+    connections: List<ActiveConnectionInfo>,
+    oldRelayName: String,
+    newRelayName: String,
+    activeNodeName: String? = null,
+): List<String> {
+    val oldRelay = oldRelayName.trim()
+    val newRelay = newRelayName.trim()
+    val activeNode = activeNodeName?.trim()?.takeIf {
+        it.isNotEmpty() && !it.equals("DIRECT", ignoreCase = true) && !it.equals("REJECT", ignoreCase = true)
+    }
+    val seen = LinkedHashSet<String>()
+    if (oldRelay.equals("DIRECT", ignoreCase = true)) {
+        seen.addAll(selectDegradedPreaccelDirectConnectionIds(connections))
+    } else if (oldRelay.isNotEmpty()) {
+        seen.addAll(selectConnectionIdsMatchingNode(connections, oldNodeName = oldRelay, keepNodeName = newRelay))
+    }
+    if (activeNode != null) {
+        for (conn in connections) {
+            val id = conn.id.trim()
+            if (id.isEmpty()) continue
+            val traversesPreaccel = conn.chains.any { c ->
+                val t = c.trim()
+                t == ConfigCompiler.PREACCEL_SELECT_GROUP || t == ConfigCompiler.PREACCEL_FALLBACK_GROUP
+            }
+            if (!traversesPreaccel) continue
+            if (newRelay.isNotEmpty() && !newRelay.equals("DIRECT", ignoreCase = true) &&
+                conn.chains.any { it.trim() == newRelay }
+            ) {
+                continue
+            }
+            if (conn.chains.any { it.trim() == activeNode }) {
+                seen.add(id)
+            }
+        }
+    }
+    return seen.toList()
+}
+
+/**
  * Pure JVM-testable dual-origin anti-half-dead watchdog state machine aligned 1:1 with desktop
  * `strategy/health_pool.rs` and Stage 18 Section 3.5:
  * - Dual origins: Google 204 + Cloudflare 204
@@ -145,7 +233,11 @@ fun selectDegradedPreaccelDirectConnectionIds(
  * - EWMA `alpha = 0.35`, cooldown ladder `[60, 180, 600]s`, 2-streak full-healthy recovery into half-penalty probation
  * - Screen-off stretches probe interval from `25s` to `120s`; pauses during speed test or offline
  */
-class DualOriginWatchdogEngine {
+class DualOriginWatchdogEngine(
+    private var preaccelEnabled: Boolean = false,
+    private var preaccelAutoFailover: Boolean = true,
+    private var preaccelManualPinned: Boolean = false,
+) {
 
     private val engineLock = Any()
     private val nodes = HashMap<String, NodeHealthState>()
@@ -153,12 +245,32 @@ class DualOriginWatchdogEngine {
     private var fullDownStreak = 0
     private var halfDeadStreak = 0
     private var allDeadBackoffUntilMs = 0L
+    private var preaccelFailoverCooldownUntilMs = 0L
     @Volatile
     private var screenOff = false
     @Volatile
     private var pausedBySpeedTest = false
     @Volatile
     private var networkAvailable = true
+
+    fun updatePreaccelConfig(
+        enabled: Boolean,
+        autoFailover: Boolean = true,
+        manualPinned: Boolean = false,
+    ) {
+        synchronized(engineLock) {
+            preaccelEnabled = enabled
+            preaccelAutoFailover = autoFailover
+            preaccelManualPinned = manualPinned
+            if (!enabled || !autoFailover || manualPinned) {
+                preaccelFailoverCooldownUntilMs = 0L
+            }
+        }
+    }
+
+    fun isPreaccelFailoverArmed(): Boolean = synchronized(engineLock) {
+        preaccelEnabled && preaccelAutoFailover && !preaccelManualPinned
+    }
 
     fun setScreenOff(off: Boolean) {
         screenOff = off
@@ -307,7 +419,24 @@ class DualOriginWatchdogEngine {
     ): WatchdogDecision {
         synchronized(engineLock) {
             recordProbeResult(activeNode, activeHealth, activeLatencyMs, nowMs)
+            if (activeHealth == DualHealth.FULL_HEALTHY) {
+                preaccelFailoverCooldownUntilMs = 0L
+            }
+
+            val preaccelArmed = preaccelEnabled && preaccelAutoFailover && !preaccelManualPinned
+            val shouldTriggerPreaccel = activeHealth == DualHealth.FAILED &&
+                preaccelArmed &&
+                nowMs >= preaccelFailoverCooldownUntilMs
+
             if (!allowSwitch) {
+                if (shouldTriggerPreaccel) {
+                    preaccelFailoverCooldownUntilMs = nowMs + PREACCEL_FAILOVER_COOLDOWN_MS
+                    return WatchdogDecision(
+                        switchMode = WatchdogSwitchMode.NONE,
+                        reason = "single_node_preaccel_failover",
+                        triggerPreaccelFailover = true,
+                    )
+                }
                 return WatchdogDecision(WatchdogSwitchMode.NONE, reason = "single_node_readonly")
             }
             for ((cand, h, lat) in candidatesWithHealth) {
@@ -327,6 +456,14 @@ class DualOriginWatchdogEngine {
                     fullDownStreak += 1
                     halfDeadStreak = 0
                     if (fullDownStreak < FULL_DOWN_SWITCH_STREAK) {
+                        if (shouldTriggerPreaccel) {
+                            preaccelFailoverCooldownUntilMs = nowMs + PREACCEL_FAILOVER_COOLDOWN_MS
+                            return WatchdogDecision(
+                                switchMode = WatchdogSwitchMode.NONE,
+                                reason = "full_down_streak_${fullDownStreak}_preaccel_failover",
+                                triggerPreaccelFailover = true,
+                            )
+                        }
                         return WatchdogDecision(WatchdogSwitchMode.NONE, reason = "full_down_streak_$fullDownStreak")
                     }
                     val best = pickBestCandidate(activeNode, candidatesWithHealth, requireFullHealthy = false, nowMs = nowMs)
@@ -342,10 +479,14 @@ class DualOriginWatchdogEngine {
                     } else {
                         allDeadBackoffUntilMs = nowMs + ALL_DEAD_BACKOFF_SEC * 1000L
                         fullDownStreak = 0
+                        if (shouldTriggerPreaccel) {
+                            preaccelFailoverCooldownUntilMs = nowMs + PREACCEL_FAILOVER_COOLDOWN_MS
+                        }
                         WatchdogDecision(
                             switchMode = WatchdogSwitchMode.NONE,
                             reason = "all_candidates_failed_backoff_180s",
                             enteredAllDeadBackoff = true,
+                            triggerPreaccelFailover = shouldTriggerPreaccel,
                         )
                     }
                 }
@@ -408,6 +549,7 @@ class DualOriginWatchdogEngine {
         fullDownStreak = 0
         halfDeadStreak = 0
         allDeadBackoffUntilMs = 0L
+        preaccelFailoverCooldownUntilMs = 0L
     }
 
     companion object {
@@ -418,6 +560,7 @@ class DualOriginWatchdogEngine {
         const val SCREEN_OFF_INTERVAL_MS = 120_000L
         const val RETRY_RECHECK_DELAY_MS = 1_500L
         const val ANTI_PINGPONG_COOLDOWN_MS = 60_000L
+        const val PREACCEL_FAILOVER_COOLDOWN_MS = 60_000L
         const val FULL_DOWN_SWITCH_STREAK = 2
         const val HALF_DEAD_SWITCH_STREAK = 4
         const val ALL_DEAD_BACKOFF_SEC = 180L
@@ -451,18 +594,41 @@ class DualOriginWatchdogRunner(
     private val onStatusUpdate: (String) -> Unit,
     private val onActiveNodeSwitched: (String) -> Unit = {},
     private val onLog: (tag: String, message: String) -> Unit = { _, _ -> },
+    preaccelEnabled: Boolean = false,
+    preaccelAutoFailover: Boolean = true,
+    preaccelManualPinned: Boolean = false,
+    private val client: OkHttpClient = defaultWatchdogHttpClient(),
 ) {
-    val engine = DualOriginWatchdogEngine()
+    val engine = DualOriginWatchdogEngine(
+        preaccelEnabled = preaccelEnabled,
+        preaccelAutoFailover = preaccelAutoFailover,
+        preaccelManualPinned = preaccelManualPinned,
+    )
+
+    fun updatePreaccelConfig(
+        enabled: Boolean,
+        autoFailover: Boolean = true,
+        manualPinned: Boolean = false,
+    ) {
+        engine.updatePreaccelConfig(
+            enabled = enabled,
+            autoFailover = autoFailover,
+            manualPinned = manualPinned,
+        )
+        if (!enabled || !autoFailover || manualPinned) {
+            preaccelFixedAtMs = 0L
+            preaccelPostFixHealthyStreak = 0
+        }
+    }
     private var job: Job? = null
     @Volatile
     private var observedPreaccelDegradedDirect = false
     @Volatile
     private var preaccelFirstCycleChecked = false
-
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(3500, TimeUnit.MILLISECONDS)
-        .readTimeout(4500, TimeUnit.MILLISECONDS)
-        .build()
+    @Volatile
+    internal var preaccelFixedAtMs: Long = 0L
+    @Volatile
+    internal var preaccelPostFixHealthyStreak: Int = 0
 
     fun start(
         restPort: Int,
@@ -473,6 +639,8 @@ class DualOriginWatchdogRunner(
         stop()
         observedPreaccelDegradedDirect = false
         preaccelFirstCycleChecked = false
+        preaccelFixedAtMs = 0L
+        preaccelPostFixHealthyStreak = 0
         job = scope.launch(Dispatchers.IO) {
             onStatusUpdate("active_25s")
             while (isActive) {
@@ -501,6 +669,8 @@ class DualOriginWatchdogRunner(
         job = null
         observedPreaccelDegradedDirect = false
         preaccelFirstCycleChecked = false
+        preaccelFixedAtMs = 0L
+        preaccelPostFixHealthyStreak = 0
         onStatusUpdate("idle")
     }
 
@@ -562,6 +732,17 @@ class DualOriginWatchdogRunner(
             return
         }
 
+        // If a previous watchdog failover PUT-pinned PREACCEL_FALLBACK_GROUP to a backup relay,
+        // automatically unfix it via DELETE once active traffic has remained healthy across the cooldown.
+        runCatching {
+            maybeUnfixPreaccelFallbackGroup(
+                restPort = restPort,
+                restSecret = restSecret,
+                activeHealth = health,
+                nowMs = nowMs,
+            )
+        }
+
         val decision = engine.onActiveNodeChecked(
             activeNode = activeNode,
             activeHealth = health,
@@ -598,10 +779,145 @@ class DualOriginWatchdogRunner(
                 }
             }
             WatchdogSwitchMode.NONE -> {
+                if (decision.triggerPreaccelFailover) {
+                    val switchedRelay = runCatching {
+                        triggerPreaccelFailover(restPort, restSecret, activeNode, nowMs)
+                    }.getOrNull()
+                    if (switchedRelay != null) {
+                        onStatusUpdate("preaccel_failover:$switchedRelay")
+                        return
+                    }
+                }
                 val periodLabel = if (engine.currentIntervalMs() == DualOriginWatchdogEngine.SCREEN_OFF_INTERVAL_MS) "120s" else "25s"
                 onStatusUpdate("${decision.reason} ($periodLabel)")
             }
         }
+    }
+
+    /**
+     * Trigger pre-acceleration relay failover strictly inside [ConfigCompiler.PREACCEL_FALLBACK_GROUP].
+     * Never overwrites `PREACCEL_SELECT_GROUP -> PREACCEL_FALLBACK_GROUP`, never PUT-pins `DIRECT`,
+     * and records [preaccelFixedAtMs] so a subsequent healthy period restores automatic priority via `DELETE`.
+     */
+    internal fun triggerPreaccelFailover(
+        restPort: Int,
+        restSecret: String,
+        activeNode: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String? {
+        if (!engine.isPreaccelFailoverArmed()) return null
+        val selectInfo = fetchProxyGroup(restPort, restSecret, ConfigCompiler.PREACCEL_SELECT_GROUP) ?: return null
+        val selectNow = selectInfo.first.trim()
+        // Respect manual pinning: only fail over inside PREACCEL_FALLBACK_GROUP when selector points to it.
+        if (selectNow != ConfigCompiler.PREACCEL_FALLBACK_GROUP) {
+            onLog("WATCHDOG", "PreAccel failover skipped: selector manually pinned to [$selectNow]")
+            return null
+        }
+
+        val fallbackInfo = fetchProxyGroup(restPort, restSecret, ConfigCompiler.PREACCEL_FALLBACK_GROUP) ?: return null
+        val currentRelay = fallbackInfo.first.trim()
+        val nextRelay = selectNextPreaccelRelayCandidate(currentRelay, fallbackInfo.second) ?: return null
+
+        val switched = switchGroupNode(restPort, restSecret, ConfigCompiler.PREACCEL_FALLBACK_GROUP, nextRelay)
+        if (!switched) {
+            onLog(
+                "WATCHDOG",
+                "PreAccel failover PUT failed for [${ConfigCompiler.PREACCEL_FALLBACK_GROUP}] -> $nextRelay",
+            )
+            return null
+        }
+
+        preaccelFixedAtMs = nowMs
+        preaccelPostFixHealthyStreak = 0
+
+        val conns = fetchActiveConnections(restPort, restSecret)
+        val staleIds = selectPreaccelFailoverConnectionIds(
+            connections = conns,
+            oldRelayName = currentRelay,
+            newRelayName = nextRelay,
+            activeNodeName = activeNode,
+        )
+        var closed = 0
+        for (id in staleIds) {
+            if (closeConnectionById(restPort, restSecret, id)) {
+                closed++
+            }
+        }
+        onLog(
+            "WATCHDOG",
+            "PreAccel failover [${ConfigCompiler.PREACCEL_FALLBACK_GROUP}]: $currentRelay -> $nextRelay (closed $closed stale connection(s))",
+        )
+        return nextRelay
+    }
+
+    /**
+     * Automatically unfix [ConfigCompiler.PREACCEL_FALLBACK_GROUP] via `DELETE /proxies/<group>`
+     * after [PREACCEL_UNFIX_DELAY_MS] and at least [PREACCEL_UNFIX_HEALTHY_STREAK] consecutive
+     * full-healthy probe cycles so Mihomo resumes automatic primary-relay priority selection.
+     */
+    internal suspend fun maybeUnfixPreaccelFallbackGroup(
+        restPort: Int,
+        restSecret: String,
+        activeHealth: DualHealth,
+        nowMs: Long,
+    ): Boolean {
+        val fixedAt = preaccelFixedAtMs
+        if (fixedAt <= 0L) return false
+        if (!engine.isPreaccelFailoverArmed()) {
+            preaccelFixedAtMs = 0L
+            preaccelPostFixHealthyStreak = 0
+            return false
+        }
+        if (nowMs < fixedAt) {
+            preaccelFixedAtMs = nowMs
+            preaccelPostFixHealthyStreak = if (activeHealth == DualHealth.FULL_HEALTHY) 1 else 0
+            return false
+        }
+        if (activeHealth == DualHealth.FULL_HEALTHY) {
+            preaccelPostFixHealthyStreak += 1
+        } else {
+            preaccelPostFixHealthyStreak = 0
+            return false
+        }
+        val elapsedMs = nowMs - fixedAt
+        if (elapsedMs < PREACCEL_UNFIX_DELAY_MS || preaccelPostFixHealthyStreak < PREACCEL_UNFIX_HEALTHY_STREAK) {
+            return false
+        }
+        val ok = unfixProxyGroupViaController(
+            groupName = ConfigCompiler.PREACCEL_FALLBACK_GROUP,
+            restPort = restPort,
+            restSecret = restSecret,
+        )
+        if (ok) {
+            preaccelFixedAtMs = 0L
+            preaccelPostFixHealthyStreak = 0
+            onLog(
+                "WATCHDOG",
+                "PreAccel unfixed [${ConfigCompiler.PREACCEL_FALLBACK_GROUP}] via DELETE after ${elapsedMs / 1000L}s; restored automatic primary priority",
+            )
+        }
+        return ok
+    }
+
+    /**
+     * Invoke Mihomo's native `DELETE /proxies/<encoded>` (`unfixedProxy`) endpoint to clear
+     * `Fallback.selected` fixed state and restore automatic priority failover.
+     */
+    internal suspend fun unfixProxyGroupViaController(
+        groupName: String,
+        restPort: Int,
+        restSecret: String,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (restPort <= 0 || restSecret.isBlank() || groupName.isBlank()) return@withContext false
+        val enc = URLEncoder.encode(groupName, "UTF-8").replace("+", "%20")
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$restPort/proxies/$enc")
+            .header("Authorization", "Bearer $restSecret")
+            .delete()
+            .build()
+        runCatching {
+            client.newCall(req).execute().use { resp -> resp.isSuccessful }
+        }.getOrDefault(false)
     }
 
     /**
@@ -745,7 +1061,7 @@ class DualOriginWatchdogRunner(
         }.getOrNull()
     }
 
-    private fun switchGroupNode(restPort: Int, restSecret: String, groupName: String, targetNode: String) {
+    private fun switchGroupNode(restPort: Int, restSecret: String, groupName: String, targetNode: String): Boolean {
         val enc = URLEncoder.encode(groupName, "UTF-8").replace("+", "%20")
         val payload = JSONObject().put("name", targetNode).toString()
         val req = Request.Builder()
@@ -753,7 +1069,9 @@ class DualOriginWatchdogRunner(
             .header("Authorization", "Bearer $restSecret")
             .put(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
-        runCatching { client.newCall(req).execute().close() }
+        return runCatching {
+            client.newCall(req).execute().use { resp -> resp.isSuccessful }
+        }.getOrDefault(false)
     }
 
     private fun fetchActiveConnections(restPort: Int, restSecret: String): List<ActiveConnectionInfo> {
@@ -818,5 +1136,12 @@ class DualOriginWatchdogRunner(
 
     companion object {
         const val MAX_CANDIDATE_PROBES = 12
+        const val PREACCEL_UNFIX_DELAY_MS = 180_000L
+        const val PREACCEL_UNFIX_HEALTHY_STREAK = 2
+
+        private fun defaultWatchdogHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(3500, TimeUnit.MILLISECONDS)
+            .readTimeout(4500, TimeUnit.MILLISECONDS)
+            .build()
     }
 }

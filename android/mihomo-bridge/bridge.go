@@ -65,7 +65,11 @@ var (
 
 	coreLogSubOnce sync.Once
 	coreLogDir     atomic.Value
+	coreLogLoc     atomic.Pointer[time.Location]
 	coreLogFileCh  = make(chan string, 256)
+
+	tunIPv6Addr1 = netip.MustParseAddr("fdfe:dcba:9876::1")
+	tunIPv6Addr2 = netip.MustParseAddr("fdfe:dcba:9876::2")
 
 	coreLogNewlineReplacer = strings.NewReplacer("\r", " ", "\n", " ", "\x00", "")
 	coreLogBearerRe        = regexp.MustCompile(`(?i)(Bearer\s+)[^\s"',;&]+`)
@@ -84,6 +88,264 @@ func isAllowedDiagnosticIPv4(ip string) bool {
 		strings.HasPrefix(ip, "172.19.0.") ||
 		strings.HasPrefix(ip, "192.168.") ||
 		strings.HasPrefix(ip, "10.")
+}
+
+func isAllowedDiagnosticIPv6(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	a := addr.WithZone("")
+	if a.Is4In6() {
+		return isAllowedDiagnosticIPv4(a.Unmap().String())
+	}
+	if !a.Is6() {
+		return false
+	}
+	if a.IsUnspecified() || a.IsLoopback() || a.IsLinkLocalUnicast() {
+		return true
+	}
+	return a == tunIPv6Addr1 || a == tunIPv6Addr2
+}
+
+func isASCIIHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isASCIIAlphaNumByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isIPv6AddrBodyByte(b byte) bool {
+	return isASCIIHexByte(b) || b == ':' || b == '.'
+}
+
+func isIPv6ZoneByte(b byte) bool {
+	return isASCIIAlphaNumByte(b) || b == '_' || b == '-' || b == '.'
+}
+
+func parseIPv6WithOptionalZone(raw string) (netip.Addr, bool) {
+	addrPart := raw
+	if pctIdx := strings.IndexByte(raw, '%'); pctIdx >= 0 {
+		addrPart = raw[:pctIdx]
+		zonePart := raw[pctIdx+1:]
+		if zonePart == "" || len(zonePart) > 32 {
+			return netip.Addr{}, false
+		}
+		for i := 0; i < len(zonePart); i++ {
+			if !isIPv6ZoneByte(zonePart[i]) {
+				return netip.Addr{}, false
+			}
+		}
+	}
+	if len(addrPart) < 2 || len(addrPart) > 45 || !strings.ContainsRune(addrPart, ':') {
+		return netip.Addr{}, false
+	}
+	addr, err := netip.ParseAddr(addrPart)
+	if err != nil || !addr.Is6() {
+		return netip.Addr{}, false
+	}
+	return addr, true
+}
+
+func tryMatchUnbracketedIPv6(s string, i, candEnd, origBodyEnd int) (netip.Addr, string, int, bool) {
+	n := len(s)
+	if candEnd-i < 2 || !strings.ContainsRune(s[i:candEnd], ':') {
+		return netip.Addr{}, "", 0, false
+	}
+	addr, err := netip.ParseAddr(s[i:candEnd])
+	if err != nil || !addr.Is6() {
+		return netip.Addr{}, "", 0, false
+	}
+
+	afterAddr := candEnd
+	prefixStr := ""
+	afterPrefix := afterAddr
+
+	if candEnd == origBodyEnd {
+		// Optional `%zone`
+		if afterAddr < n && s[afterAddr] == '%' {
+			zStart := afterAddr + 1
+			zEnd := zStart
+			for zEnd < n && isIPv6ZoneByte(s[zEnd]) {
+				zEnd++
+			}
+			if zEnd > zStart {
+				afterAddr = zEnd
+			}
+		}
+		// Optional `/prefix` (0..128)
+		afterPrefix = afterAddr
+		if afterAddr < n && s[afterAddr] == '/' {
+			pStart := afterAddr + 1
+			pEnd := pStart
+			for pEnd < n && s[pEnd] >= '0' && s[pEnd] <= '9' && pEnd-pStart < 3 {
+				pEnd++
+			}
+			if pEnd > pStart {
+				if pVal, pErr := strconv.Atoi(s[pStart:pEnd]); pErr == nil && pVal >= 0 && pVal <= 128 {
+					if pEnd == n || (!isASCIIAlphaNumByte(s[pEnd]) && s[pEnd] != '_' && s[pEnd] != '.') {
+						prefixStr = s[afterAddr:pEnd]
+						afterPrefix = pEnd
+					}
+				}
+			}
+		}
+	}
+
+	nextOK := afterPrefix == n || (!isASCIIAlphaNumByte(s[afterPrefix]) && s[afterPrefix] != '_')
+	if !nextOK {
+		return netip.Addr{}, "", 0, false
+	}
+	return addr, prefixStr, afterPrefix, true
+}
+
+func sanitizePublicIPv6(s string) string {
+	if !strings.ContainsRune(s, ':') {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	n := len(s)
+	i := 0
+	for i < n {
+		// 1. Bracketed IPv6 literal: `[2001:db8::1]:443`, `[2001:db8::1%eth0]`
+		if s[i] == '[' {
+			closeIdx := -1
+			limit := i + 80
+			if limit > n {
+				limit = n
+			}
+			for j := i + 1; j < limit; j++ {
+				if s[j] == ']' {
+					closeIdx = j
+					break
+				}
+				if s[j] == '[' || s[j] == ' ' || s[j] == '\t' {
+					break
+				}
+			}
+			if closeIdx > i+2 {
+				inner := s[i+1 : closeIdx]
+				if addr, ok := parseIPv6WithOptionalZone(inner); ok {
+					if isAllowedDiagnosticIPv6(addr) {
+						out.WriteString(s[i : closeIdx+1])
+					} else {
+						out.WriteString("[<IPv6>]")
+					}
+					i = closeIdx + 1
+					continue
+				}
+			}
+			out.WriteByte(s[i])
+			i++
+			continue
+		}
+
+		// 2. Unbracketed IPv6 literal (with optional `%zone` and `/prefix`)
+		if isASCIIHexByte(s[i]) || s[i] == ':' {
+			prevOK := i == 0 || (!isASCIIAlphaNumByte(s[i-1]) && s[i-1] != '_' && s[i-1] != '.')
+			// When preceded by `:`, scan left over the adjacent identifier (alnum + `_`):
+			// allow matching if it contains any non-hex char (log key such as `src:`, `remote:`,
+			// `node:`, `ipv6:`, `v6:`, `failed:`, `addr:`, `host:`), and suppress only for `::`
+			// or pure-hex chains (MAC `aa:bb:...`, timestamp `12:34:56`, prior IPv6 hextets).
+			if prevOK && i > 0 && s[i-1] == ':' {
+				if i >= 2 && s[i-2] == ':' {
+					prevOK = false
+				} else if i >= 2 && (isASCIIAlphaNumByte(s[i-2]) || s[i-2] == '_') {
+					tokStart := i - 1
+					hasNonHex := false
+					for tokStart > 0 && (isASCIIAlphaNumByte(s[tokStart-1]) || s[tokStart-1] == '_') {
+						tokStart--
+						if !isASCIIHexByte(s[tokStart]) {
+							hasNonHex = true
+						}
+					}
+					if !hasNonHex {
+						prevOK = false
+					}
+				}
+			}
+			if prevOK {
+				j := i
+				for j < n && isIPv6AddrBodyByte(s[j]) {
+					j++
+				}
+				bodyEnd := j
+				for bodyEnd > i && s[bodyEnd-1] == '.' {
+					bodyEnd--
+				}
+				if bodyEnd-i >= 2 && strings.ContainsRune(s[i:bodyEnd], ':') {
+					addr, prefixStr, afterPrefix, matched := tryMatchUnbracketedIPv6(s, i, bodyEnd, bodyEnd)
+					// Strip trailing log punctuation colon such as `dial 2001:db8::1: i/o timeout`
+					// or `prefix 2001:db8::: failed`.
+					baseEnd := bodyEnd
+					if !matched && baseEnd-i >= 3 && s[baseEnd-1] == ':' {
+						baseEnd--
+						addr, prefixStr, afterPrefix, matched = tryMatchUnbracketedIPv6(s, i, baseEnd, bodyEnd)
+					}
+					// Backtrack at most once across the final `:` to preserve trailing `:word`
+					// (e.g. `2001:0db8::1:error`, `2001:db8::1:eof`) or unbracketed 9-segment `:port`
+					// (e.g. `2001:db8:85a3:0:0:8a2e:370:7334:443`).
+					if !matched {
+						if lastColon := strings.LastIndexByte(s[i:baseEnd], ':'); lastColon > 0 {
+							cutEnd := i + lastColon
+							for cutEnd > i && s[cutEnd-1] == '.' {
+								cutEnd--
+							}
+							addr, prefixStr, afterPrefix, matched = tryMatchUnbracketedIPv6(s, i, cutEnd, bodyEnd)
+						}
+					}
+					if matched {
+						if isAllowedDiagnosticIPv6(addr) {
+							out.WriteString(s[i:afterPrefix])
+						} else {
+							out.WriteString("<IPv6>")
+							out.WriteString(prefixStr)
+						}
+						i = afterPrefix
+						continue
+					}
+				}
+			}
+		}
+
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String()
+}
+
+func formatFixedZoneName(offsetSec int) string {
+	sign := "+"
+	abs := offsetSec
+	if abs < 0 {
+		sign = "-"
+		abs = -abs
+	}
+	h := abs / 3600
+	m := (abs % 3600) / 60
+	if m == 0 {
+		return fmt.Sprintf("UTC%s%d", sign, h)
+	}
+	return fmt.Sprintf("UTC%s%02d:%02d", sign, h, m)
+}
+
+func refreshCoreLogTimezone() {
+	offset := int(C.catcloud_local_tz_offset_sec())
+	if offset < -43200 {
+		offset = -43200
+	} else if offset > 50400 {
+		offset = 50400
+	}
+	loc := time.FixedZone(formatFixedZoneName(offset), offset)
+	coreLogLoc.Store(loc)
+}
+
+func currentCoreLogLocation() *time.Location {
+	if loc := coreLogLoc.Load(); loc != nil {
+		return loc
+	}
+	return time.UTC
 }
 
 func mapMihomoLogPriority(lv log.LogLevel) int {
@@ -127,6 +389,7 @@ func sanitizeCoreLogPayload(raw string) string {
 	s = coreLogProxyURIRe.ReplaceAllString(s, "${1}://<REDACTED>")
 	s = coreLogURLUserInfoRe.ReplaceAllString(s, "${1}<REDACTED>@")
 	s = coreLogBareUUIDRe.ReplaceAllString(s, "<UUID>")
+	s = sanitizePublicIPv6(s)
 	s = coreLogIPv4Re.ReplaceAllStringFunc(s, func(ip string) string {
 		if isAllowedDiagnosticIPv4(ip) {
 			return ip
@@ -170,7 +433,8 @@ func emitCoreLog(prio int, levelName, rawPayload string) {
 	C.catcloud_android_log_write(C.int(prio), cMsg)
 	C.free(unsafe.Pointer(cMsg))
 
-	line := fmt.Sprintf("[%s][CORE] [%s] %s\n", time.Now().Format("2006-01-02 15:04:05.000"), levelName, sanitized)
+	nowStr := time.Now().In(currentCoreLogLocation()).Format("2006-01-02 15:04:05.000")
+	line := fmt.Sprintf("[%s][CORE] [%s] %s\n", nowStr, levelName, sanitized)
 	select {
 	case coreLogFileCh <- line:
 	default:
@@ -215,6 +479,7 @@ func startCoreLogBridge(homeDir string) {
 }
 
 func init() {
+	refreshCoreLogTimezone()
 	dialer.DefaultSocketHook = catcloudSocketHook
 	route.SetEmbedMode(true)
 }
@@ -403,6 +668,7 @@ func catcloud_go_init(homeDir *C.char) *C.char {
 	constant.SetHomeDir(dir)
 	constant.SetConfig(filepath.Join(dir, "runtime_config.yaml"))
 	applyDefaultMemoryPolicy()
+	refreshCoreLogTimezone()
 	startCoreLogBridge(dir)
 
 	var protect socketProtectFunc = func(fd int) bool {
@@ -421,6 +687,7 @@ func catcloud_go_set_memory_limit(limitBytes C.longlong, gcPercent C.int) {
 func catcloud_go_prepare_config(configYaml *C.char, controllerAddr *C.char, controllerSecret *C.char) *C.char {
 	bridgeMu.Lock()
 	defer bridgeMu.Unlock()
+	refreshCoreLogTimezone()
 
 	yamlText := C.GoString(configYaml)
 	if strings.TrimSpace(yamlText) == "" {
@@ -488,6 +755,7 @@ func catcloud_go_attach_tun(tunFd C.int, mtu C.int) *C.char {
 func catcloud_go_reload_config(configYaml *C.char) *C.char {
 	bridgeMu.Lock()
 	defer bridgeMu.Unlock()
+	refreshCoreLogTimezone()
 
 	yamlText := C.GoString(configYaml)
 	if strings.TrimSpace(yamlText) == "" {

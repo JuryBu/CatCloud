@@ -88,17 +88,22 @@ class ConfigCompilerTest {
             // Expected
         }
 
-        // All 11 overseas probe domains must be rejected for domestic pre-accel probe URL
-        for (overseas in listOf(
+        // All 11/11 overseas probe domains must be rejected for domestic pre-accel probe URL
+        val allElevenOverseas = listOf(
             "https://www.gstatic.com/generate_204",
             "https://www.google.com/generate_204",
+            "https://www.googleapis.com/generate_204",
+            "https://lh3.googleusercontent.com/generate_204",
+            "https://www.youtube.com/generate_204",
             "https://cp.cloudflare.com/generate_204",
             "http://captive.apple.com/hotspot-detect.html",
             "http://detectportal.firefox.com/canonical.html",
             "http://connectivitycheck.android.com/generate_204",
             "http://www.msftconnecttest.com/connecttest.txt",
             "http://www.msftncsi.com/ncsi.txt",
-        )) {
+        )
+        assertEquals(ConfigCompiler.FORBIDDEN_DOMESTIC_PROBE_SUFFIXES.size, allElevenOverseas.size)
+        for (overseas in allElevenOverseas) {
             try {
                 ConfigCompiler.validateDomesticProbeUrl(overseas)
                 fail("Overseas probe URL must be rejected: $overseas")
@@ -139,13 +144,16 @@ class ConfigCompilerTest {
         )
         assertEquals(3, compiled.relayCount)
         assertEquals(1, compiled.dialerWrappedCount) // n1 wrapped, n2 (443 native) skipped
-        assertEquals(1400, compiled.effectiveTunMtu)
-        assertTrue(compiled.multiCloudLbActive)
+        assertEquals(1320, compiled.effectiveTunMtu)
+        assertFalse(compiled.multiCloudLbActive) // AUTO defaults to resilient two-tier select -> fallback
         assertEquals(3, compiled.distinctRelayHosts)
         assertEquals(ConfigCompiler.SINGLE_NODE_GROUP, compiled.controllerGroupName)
         assertEquals("Node-8443", compiled.activeGroupOrNodeName)
+        assertEquals("Node-8443", compiled.compiledNodeNameById["n1"])
+        assertEquals("Node-443-Native", compiled.compiledNodeNameById["n2"])
 
         val doc = parseYaml(compiled.yaml)
+        assertEquals(true, doc["ipv6"])
         assertEquals(45, doc["keep-alive-idle"])
         assertEquals("off", doc["find-process-mode"])
         assertEquals("memconservative", doc["geodata-loader"])
@@ -175,12 +183,13 @@ class ConfigCompilerTest {
 
         @Suppress("UNCHECKED_CAST")
         val groups = doc["proxy-groups"] as List<Map<String, Any?>>
+        assertTrue("AUTO strategy must not create inner load-balance group", groups.none { it["name"] == ConfigCompiler.PREACCEL_LB_GROUP })
         val fbGroup = groups.first { it["name"] == ConfigCompiler.PREACCEL_FALLBACK_GROUP }
         assertEquals(ConfigCompiler.DEFAULT_DOMESTIC_204_PRIMARY, fbGroup["url"])
         assertEquals("204", fbGroup["expected-status"])
         @Suppress("UNCHECKED_CAST")
         val fbMembers = fbGroup["proxies"] as List<String>
-        assertEquals(ConfigCompiler.PREACCEL_LB_GROUP, fbMembers.first())
+        assertEquals("Relay-AnyTLS", fbMembers.first())
         assertEquals("DIRECT", fbMembers.last()) // fail-open
 
         @Suppress("UNCHECKED_CAST")
@@ -342,16 +351,28 @@ class ConfigCompilerTest {
         )
         val nodes = listOf(sampleNode("n1", "Node-8443", port = 8443))
 
-        val lbSettings = AppSettings(
+        // AUTO defaults to resilient two-tier select -> fallback even with >= 2 physical hosts
+        val autoSettings = AppSettings(
             preaccelEnabled = true,
             preaccelDispatchStrategy = PreAccelDispatchStrategy.AUTO,
             preaccelLbStrategy = PreAccelLbStrategy.CONSISTENT_HASHING,
             activeSingleNodeId = "n1",
         )
+        val autoCompiled = ConfigCompiler.compile(autoSettings, nodes, emptyList(), relays)
+        assertFalse(autoCompiled.multiCloudLbActive)
+        assertEquals(2, autoCompiled.distinctRelayHosts)
+        assertEquals(1320, autoCompiled.effectiveTunMtu)
+        val autoDoc = parseYaml(autoCompiled.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val autoGroups = autoDoc["proxy-groups"] as List<Map<String, Any?>>
+        assertTrue(autoGroups.none { it["name"] == ConfigCompiler.PREACCEL_LB_GROUP })
+
+        // Explicit LOAD_BALANCE with >= 2 physical hosts activates multi-cloud LB group
+        val lbSettings = autoSettings.copy(preaccelDispatchStrategy = PreAccelDispatchStrategy.LOAD_BALANCE)
         val compiled = ConfigCompiler.compile(lbSettings, nodes, emptyList(), relays)
         assertTrue(compiled.multiCloudLbActive)
         assertEquals(2, compiled.distinctRelayHosts)
-        assertEquals(1400, compiled.effectiveTunMtu)
+        assertEquals(1320, compiled.effectiveTunMtu)
 
         val doc = parseYaml(compiled.yaml)
         @Suppress("UNCHECKED_CAST")
@@ -442,7 +463,7 @@ class ConfigCompilerTest {
             groups = emptyList(),
             relays = listOf(ipv4Relay),
         )
-        assertEquals(1400, compiled.effectiveTunMtu)
+        assertEquals(1320, compiled.effectiveTunMtu)
         // n-any and n-dual wrapped; n-hy2 (UDP) and n-v6 (IPv6-only over IPv4 relay) skipped
         assertEquals(2, compiled.dialerWrappedCount)
 
@@ -543,17 +564,31 @@ class ConfigCompilerTest {
 
         @Suppress("UNCHECKED_CAST")
         val dns = doc["dns"] as Map<String, Any?>
+        assertEquals(false, dns["ipv6"])
+        assertEquals(50, dns["ipv6-timeout"])
         @Suppress("UNCHECKED_CAST")
         val directNs = dns["direct-nameserver"] as List<String>
         assertEquals(
             listOf(
-                "https://223.5.5.5/dns-query#DIRECT",
-                "https://1.12.12.12/dns-query#DIRECT",
-                "tls://223.6.6.6:853#DIRECT",
-                "tls://120.53.53.53:853#DIRECT",
+                "https://223.5.5.5/dns-query#DIRECT&disable-ipv6=true",
+                "https://1.12.12.12/dns-query#DIRECT&disable-ipv6=true",
             ),
             directNs,
         )
+        @Suppress("UNCHECKED_CAST")
+        val mainNs = dns["nameserver"] as List<String>
+        assertEquals(directNs, mainNs)
+        assertTrue(directNs.none { it.contains(":853") })
+        @Suppress("UNCHECKED_CAST")
+        val proxyServerNs = dns["proxy-server-nameserver"] as List<String>
+        assertEquals(
+            listOf(
+                "https://223.5.5.5/dns-query",
+                "https://1.12.12.12/dns-query",
+            ),
+            proxyServerNs,
+        )
+        assertTrue(proxyServerNs.none { it.contains("#DIRECT") })
         @Suppress("UNCHECKED_CAST")
         val fakeIpFilter = dns["fake-ip-filter"] as List<String>
         assertTrue(fakeIpFilter.contains("+.wechat.com"))
@@ -619,17 +654,20 @@ class ConfigCompilerTest {
         val compiled = ConfigCompiler.compile(settings, listOf(node), emptyList(), listOf(relayWithSlash, anyTlsRelay))
 
         // Header comments present at top of YAML and parsed accurately by CatCloudVpnService
-        val firstLines = compiled.yaml.lines().take(2)
+        val firstLines = compiled.yaml.lines().take(3)
         assertEquals("# catcloud-tun-stack: mixed", firstLines[0])
         assertEquals("# catcloud-protect-catlink: false", firstLines[1])
+        assertEquals("# catcloud-bypass-domestic-apps: true", firstLines[2])
         val meta = CatCloudVpnService.extractYamlHeaderMeta(compiled.yaml)
         assertEquals("mixed", meta.tunStack)
         assertFalse(meta.protectCatLink)
+        assertTrue(meta.bypassDomesticApps)
 
-        // Default header meta when comments are absent
+        // Default header meta when comments are absent (legacy YAML stays compatible with bypassDomesticApps=false)
         val defaultMeta = CatCloudVpnService.extractYamlHeaderMeta("mode: rule\n")
         assertEquals("gvisor", defaultMeta.tunStack)
         assertTrue(defaultMeta.protectCatLink)
+        assertFalse(defaultMeta.bypassDomesticApps)
 
         // Private CIDR exclusions never include 172.16.0.0/12 (preserves IPv4 TUN 172.19.0.1/30 & DNS 172.19.0.2)
         // and never include fc00::/7 (preserves IPv6 TUN fdfe:dcba:9876::1/126 & DNS fdfe:dcba:9876::2).
@@ -694,5 +732,494 @@ class ConfigCompilerTest {
         assertFalse(dumpText.contains("supersecret123456"))
         assertFalse(dumpText.contains("demo-secret-value"))
         assertFalse(dumpText.contains("203.0.113.50"))
+    }
+
+    @Test
+    fun ipv6RootEnabledDomesticIpv6CidrsDirectDomainsNoDot853AndRelayIpVersion() {
+        val v4DomainRelay = sampleRelay("r-dom", "Relay-Domain", "anytls", "relay.example.invalid").copy(supportsIpv6 = false)
+        val v4IpRelay = sampleRelay("r-v4", "Relay-IPv4", "trojan", "198.51.100.10").copy(supportsIpv6 = false)
+        val v6CapableRelay = sampleRelay("r-dual", "Relay-Dual", "anytls", "dual.example.invalid").copy(supportsIpv6 = true)
+        val literalV6Relay = sampleRelay("r-v6", "Relay-V6", "trojan", "2001:db8::10").copy(supportsIpv6 = false)
+        val node = sampleNode("n1", "DemoNode", port = 8443)
+
+        val compiled = ConfigCompiler.compile(
+            settings = AppSettings(
+                activeSingleNodeId = "n1",
+                preaccelEnabled = true,
+                domesticDirectEnabled = true,
+            ),
+            nodes = listOf(node),
+            groups = emptyList(),
+            relays = listOf(v4DomainRelay, v4IpRelay, v6CapableRelay, literalV6Relay),
+        )
+        assertFalse("Compiled YAML must never contain DoT :853", compiled.yaml.contains(":853"))
+        assertFalse("Compiled YAML must never contain tls:// DoT", compiled.yaml.contains("tls://"))
+
+        val doc = parseYaml(compiled.yaml)
+        assertEquals(true, doc["ipv6"])
+        @Suppress("UNCHECKED_CAST")
+        val dns = doc["dns"] as Map<String, Any?>
+        assertEquals(false, dns["ipv6"])
+        assertEquals(50, dns["ipv6-timeout"])
+
+        @Suppress("UNCHECKED_CAST")
+        val proxies = doc["proxies"] as List<Map<String, Any?>>
+        assertEquals("ipv4", proxies.first { it["name"] == "Relay-Domain" }["ip-version"])
+        assertEquals("ipv4", proxies.first { it["name"] == "Relay-IPv4" }["ip-version"])
+        assertFalse(proxies.first { it["name"] == "Relay-Dual" }.containsKey("ip-version"))
+        assertFalse(proxies.first { it["name"] == "Relay-V6" }.containsKey("ip-version"))
+
+        @Suppress("UNCHECKED_CAST")
+        val rules = doc["rules"] as List<String>
+        for (cidr in listOf(
+            "2408:8000::/20", "2409:8000::/20", "240e::/18", "240c::/20",
+            "2402:4e00::/32", "2400:3200::/32", "2407:c080::/32", "2404:c800::/32",
+        )) {
+            assertTrue("Missing domestic IPv6 CIDR rule for $cidr", rules.contains("IP-CIDR6,$cidr,DIRECT,no-resolve"))
+        }
+        assertFalse(rules.contains("IP-CIDR6,2408::/20,DIRECT,no-resolve"))
+        assertFalse(rules.contains("IP-CIDR6,2409::/20,DIRECT,no-resolve"))
+        assertFalse(rules.contains("IP-CIDR6,240e::/20,DIRECT,no-resolve"))
+
+        // Verify real China Unicom, China Mobile, and China Telecom IPv6 addresses match DOMESTIC_IPV6_DIRECT_CIDRS
+        fun ipv6MatchesCidr(ip: String, cidr: String): Boolean {
+            val slash = cidr.indexOf('/')
+            val prefixBits = cidr.substring(slash + 1).toInt()
+            val addrBytes = ConfigCompiler.parseLiteralIpBytesForExclude(ip) ?: return false
+            val netBytes = ConfigCompiler.parseLiteralIpBytesForExclude(cidr.substring(0, slash)) ?: return false
+            if (addrBytes.size != 16 || netBytes.size != 16) return false
+            val fullBytes = prefixBits / 8
+            val remBits = prefixBits % 8
+            for (idx in 0 until fullBytes) {
+                if (addrBytes[idx] != netBytes[idx]) return false
+            }
+            if (remBits > 0) {
+                val mask = (0xFF shl (8 - remBits)) and 0xFF
+                if ((addrBytes[fullBytes].toInt() and mask) != (netBytes[fullBytes].toInt() and mask)) return false
+            }
+            return true
+        }
+        assertTrue(
+            "China Unicom 2408:8207::1 must match 2408:8000::/20",
+            ConfigCompiler.DOMESTIC_IPV6_DIRECT_CIDRS.any { ipv6MatchesCidr("2408:8207::1", it) },
+        )
+        assertTrue(
+            "China Mobile 2409:8900::1 must match 2409:8000::/20",
+            ConfigCompiler.DOMESTIC_IPV6_DIRECT_CIDRS.any { ipv6MatchesCidr("2409:8900::1", it) },
+        )
+        assertTrue(
+            "China Telecom 240e:390::1 must match 240e::/18",
+            ConfigCompiler.DOMESTIC_IPV6_DIRECT_CIDRS.any { ipv6MatchesCidr("240e:390::1", it) },
+        )
+
+        for (dom in listOf(
+            "ztems.com", "nubia.com", "sogou.com", "getui.com",
+            "weixin.com", "kuiniuca.com", "onethingpcs.com", "zhuanzfx.com",
+            "qzone.qq.com", "weixinbridge.com", "servicewechat.com", "myapp.com",
+            "qcloudcdn.com", "smtcdns.com", "bytefcdn.com", "xhscdn.net",
+            "heytapimage.com", "redmagic.gg", "music.126.net", "12306.cn",
+        )) {
+            assertTrue("Missing domestic direct domain rule for $dom", rules.contains("DOMAIN-SUFFIX,$dom,DIRECT"))
+        }
+        for (quicDom in listOf("qcloudcdn.com", "byteimg.com", "douyinvod.com", "xhscdn.com", "xhscdn.net", "alicdn.com")) {
+            assertTrue(
+                "Missing domestic QUIC direct rule for $quicDom",
+                rules.contains("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,$quicDom)),DIRECT"),
+            )
+        }
+
+        // Disabling domesticDirectEnabled omits domestic IPv6 CIDRs & domestic domain list
+        val noDomestic = ConfigCompiler.compile(
+            settings = AppSettings(activeSingleNodeId = "n1", domesticDirectEnabled = false),
+            nodes = listOf(node),
+            groups = emptyList(),
+            relays = emptyList(),
+        )
+        @Suppress("UNCHECKED_CAST")
+        val noDomRules = parseYaml(noDomestic.yaml)["rules"] as List<String>
+        assertFalse(noDomRules.contains("IP-CIDR6,2408:8000::/20,DIRECT,no-resolve"))
+        assertFalse(noDomRules.contains("DOMAIN-SUFFIX,ztems.com,DIRECT"))
+    }
+
+    @Test
+    fun bypassDomesticAppsHeaderRespectsRuleGlobalCustomRulesOnlyAndExposes42DomesticPackages() {
+        val node = sampleNode("n1", "DemoNode", port = 8443)
+
+        // RULE + bypassDomesticApps=true + customRulesOnly=false -> true
+        val ruleEnabled = ConfigCompiler.compile(
+            settings = AppSettings(
+                activeSingleNodeId = "n1",
+                proxyMode = ProxyMode.RULE,
+                customRulesOnly = false,
+                bypassDomesticApps = true,
+            ),
+            nodes = listOf(node),
+            groups = emptyList(),
+            relays = emptyList(),
+        )
+        assertTrue(ruleEnabled.yaml.contains("# catcloud-bypass-domestic-apps: true"))
+        assertTrue(CatCloudVpnService.extractYamlHeaderMeta(ruleEnabled.yaml).bypassDomesticApps)
+
+        // GLOBAL mode automatically disables domestic app bypass
+        val globalMode = ConfigCompiler.compile(
+            settings = AppSettings(
+                activeSingleNodeId = "n1",
+                proxyMode = ProxyMode.GLOBAL,
+                customRulesOnly = false,
+                bypassDomesticApps = true,
+            ),
+            nodes = listOf(node),
+            groups = emptyList(),
+            relays = emptyList(),
+        )
+        assertTrue(globalMode.yaml.contains("# catcloud-bypass-domestic-apps: false"))
+        assertFalse(CatCloudVpnService.extractYamlHeaderMeta(globalMode.yaml).bypassDomesticApps)
+
+        // customRulesOnly=true automatically disables domestic app bypass
+        val customOnly = ConfigCompiler.compile(
+            settings = AppSettings(
+                activeSingleNodeId = "n1",
+                proxyMode = ProxyMode.RULE,
+                customRulesOnly = true,
+                bypassDomesticApps = true,
+            ),
+            nodes = listOf(node),
+            groups = emptyList(),
+            relays = emptyList(),
+        )
+        assertTrue(customOnly.yaml.contains("# catcloud-bypass-domestic-apps: false"))
+        assertFalse(CatCloudVpnService.extractYamlHeaderMeta(customOnly.yaml).bypassDomesticApps)
+
+        // Explicit bypassDomesticApps=false emits false
+        val explicitOff = ConfigCompiler.compile(
+            settings = AppSettings(
+                activeSingleNodeId = "n1",
+                proxyMode = ProxyMode.RULE,
+                customRulesOnly = false,
+                bypassDomesticApps = false,
+            ),
+            nodes = listOf(node),
+            groups = emptyList(),
+            relays = emptyList(),
+        )
+        assertTrue(explicitOff.yaml.contains("# catcloud-bypass-domestic-apps: false"))
+        assertFalse(CatCloudVpnService.extractYamlHeaderMeta(explicitOff.yaml).bypassDomesticApps)
+
+        // Domestic direct package list has exactly 42 unique apps covering core domestic IM/payment/media/store apps
+        val pkgs = CatCloudVpnService.DOMESTIC_DIRECT_APP_PACKAGES
+        assertEquals(42, pkgs.size)
+        assertEquals(42, pkgs.toSet().size)
+        for (expectedPkg in listOf(
+            "com.tencent.mobileqq",
+            "com.tencent.mm",
+            "com.eg.android.AlipayGphone",
+            "com.autonavi.minimap",
+            "tv.danmaku.bili",
+            "com.xingin.xhs",
+            "cn.nubia.neostore",
+            "com.huawei.appmarket",
+        )) {
+            assertTrue("Missing domestic package $expectedPkg", pkgs.contains(expectedPkg))
+        }
+    }
+
+    @Test
+    fun dynamicExcludeCidrsStrictlyFilterNonPublicIpsCapAt16AndParseHeaderMeta() {
+        val relays = listOf(
+            // Valid public literal relays (RFC 5737 & RFC 3849)
+            sampleRelay("r-pub1", "Pub-1", "anytls", "198.51.100.10"),
+            sampleRelay("r-pub2", "Pub-2", "anytls", "203.0.113.20"),
+            sampleRelay("r-pub-dup", "Pub-Dup", "trojan", "198.51.100.10"),
+            sampleRelay("r-pub-v6", "Pub-V6", "anytls", "2001:db8::10").copy(supportsIpv6 = true),
+            // Forbidden non-public / hostname relays MUST be filtered out
+            sampleRelay("r-dom", "Dom", "anytls", "relay.example.invalid"),
+            sampleRelay("r-lo", "Lo", "anytls", "127.0.0.1"),
+            sampleRelay("r-p10", "Priv10", "anytls", "10.0.0.1"),
+            sampleRelay("r-p172", "Priv172", "anytls", "172.16.5.5"),
+            sampleRelay("r-tun", "Tun", "anytls", "172.19.0.1"),
+            sampleRelay("r-p192", "Priv192", "anytls", "192.168.1.1"),
+            sampleRelay("r-cgnat", "Cgnat", "anytls", "100.64.0.1"),
+            sampleRelay("r-ll", "LinkLocal", "anytls", "169.254.1.1"),
+            sampleRelay("r-fakeip", "FakeIp", "anytls", "198.18.0.1"),
+            sampleRelay("r-fakeip2", "FakeIp2", "anytls", "198.19.10.2"),
+            sampleRelay("r-v6lo", "V6Lo", "anytls", "::1"),
+            sampleRelay("r-v6ll", "V6LL", "anytls", "fe80::1"),
+            sampleRelay("r-v6ula", "V6Ula", "anytls", "fc00::1"),
+            sampleRelay("r-v6tun", "V6Tun", "anytls", "fdfe:dcba:9876::1"),
+            sampleRelay("r-v4map", "V4Map", "anytls", "::ffff:198.51.100.9"),
+            // Disabled public relay MUST be skipped
+            sampleRelay("r-disabled", "Disabled", "anytls", "192.0.2.99").copy(enabled = false),
+        )
+        val node = sampleNode("n1", "DemoNode", port = 8443)
+        val compiled = ConfigCompiler.compile(
+            settings = AppSettings(
+                activeSingleNodeId = "n1",
+                preaccelEnabled = true,
+                preaccelAutoFailover = false,
+                preaccelActiveRelayId = "r-pub1",
+            ),
+            nodes = listOf(node),
+            groups = emptyList(),
+            relays = relays,
+        )
+        val meta = CatCloudVpnService.extractYamlHeaderMeta(compiled.yaml)
+        assertEquals(
+            listOf("198.51.100.10/32", "203.0.113.20/32", "2001:db8::10/128"),
+            meta.excludeCidrs,
+        )
+        assertTrue(meta.preaccelEnabled)
+        assertFalse(meta.preaccelAutoFailover)
+        assertTrue(meta.preaccelManualPinned)
+
+        // Cap at 16 entries even when > 20 distinct public literal relays are enabled
+        val manyRelays = (1..22).map { i ->
+            sampleRelay("r-$i", "Pub-$i", "anytls", "198.51.100.$i")
+        }
+        val cappedCompiled = ConfigCompiler.compile(
+            settings = AppSettings(activeSingleNodeId = "n1", preaccelEnabled = true),
+            nodes = listOf(node),
+            groups = emptyList(),
+            relays = manyRelays,
+        )
+        val cappedMeta = CatCloudVpnService.extractYamlHeaderMeta(cappedCompiled.yaml)
+        assertEquals(ConfigCompiler.MAX_DYNAMIC_EXCLUDE_CIDRS, cappedMeta.excludeCidrs.size)
+
+        // Tampered header with broad prefixes, private/TUN/Fake-IP/fc00::/7 must be rejected on parse
+        val tamperedYaml = """
+            # catcloud-tun-stack: gvisor
+            # catcloud-protect-catlink: true
+            # catcloud-exclude-cidrs: 172.16.0.0/12,fc00::/7,198.18.0.0/15,0.0.0.0/0,::/0,198.51.100.0/24,127.0.0.1/32,172.19.0.2/32,fdfe:dcba:9876::1/128,198.51.100.10/32,2001:db8::10/128
+            mode: rule
+        """.trimIndent()
+        val parsedTampered = CatCloudVpnService.extractYamlHeaderMeta(tamperedYaml)
+        assertEquals(listOf("198.51.100.10/32", "2001:db8::10/128"), parsedTampered.excludeCidrs)
+    }
+
+    @Test
+    fun extraProxyOnlyNodeIdsMaintainThreeWayIsolationAndPreferredSelectedByGroupAppliesSafely() {
+        val nodes = (1..40).map { i ->
+            when (i) {
+                1 -> sampleNode("n-1", "Node-Active-443", port = 443, is443 = true, server = "node1.example.invalid")
+                35 -> sampleNode("n-35", "Node-Active-443", port = 8443, is443 = false, server = "node35.example.invalid")
+                36 -> sampleNode("n-36", "Node-Probe-8443", port = 8443, is443 = false, server = "node36.example.invalid")
+                else -> sampleNode("n-$i", "Node-$i", port = 8443, is443 = false, server = "node$i.example.invalid")
+            }
+        }
+        val relay = sampleRelay("r-1", "Relay-1", "anytls", "198.51.100.10")
+        val settings = AppSettings(
+            proxyMode = ProxyMode.RULE,
+            routeMode = RouteMode.SINGLE,
+            activeSingleNodeId = "n-1",
+            preaccelEnabled = true,
+            preaccelSkip443Native = true,
+        )
+
+        // Baseline: only active 443-native node compiled -> dialerWrappedCount = 0, effectiveTunMtu = 1500
+        val baseline = ConfigCompiler.compile(settings, nodes, emptyList(), listOf(relay))
+        assertEquals(1, baseline.activeNodeCount)
+        assertEquals(0, baseline.dialerWrappedCount)
+        assertEquals(1500, baseline.effectiveTunMtu)
+
+        // Temporary probe expansion via extraProxyOnlyNodeIds:
+        // 1) Enters top-level proxies & compiledNodeNameById (with disambiguated duplicate name)
+        // 2) NEVER enters SINGLE_NODE_GROUP or any proxy-group
+        // 3) NEVER alters effectiveTunMtu / activeNodeCount / dialerWrappedCount
+        val expanded = ConfigCompiler.compile(
+            settings = settings,
+            nodes = nodes,
+            groups = emptyList(),
+            relays = listOf(relay),
+            extraProxyOnlyNodeIds = setOf("n-35", "n-36"),
+        )
+        assertEquals(1, expanded.activeNodeCount)
+        assertEquals(0, expanded.dialerWrappedCount)
+        assertEquals(1500, expanded.effectiveTunMtu)
+        assertEquals("Node-Active-443", expanded.compiledNodeNameById["n-1"])
+        assertEquals("Node-Active-443 (2)", expanded.compiledNodeNameById["n-35"])
+        assertEquals("Node-Probe-8443", expanded.compiledNodeNameById["n-36"])
+
+        val expDoc = parseYaml(expanded.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val proxies = expDoc["proxies"] as List<Map<String, Any?>>
+        val probeDup = proxies.first { it["name"] == "Node-Active-443 (2)" }
+        val probe36 = proxies.first { it["name"] == "Node-Probe-8443" }
+        assertEquals(ConfigCompiler.PREACCEL_SELECT_GROUP, probeDup["dialer-proxy"])
+        assertEquals(ConfigCompiler.PREACCEL_SELECT_GROUP, probe36["dialer-proxy"])
+
+        @Suppress("UNCHECKED_CAST")
+        val groups = expDoc["proxy-groups"] as List<Map<String, Any?>>
+        val singleGroup = groups.first { it["name"] == ConfigCompiler.SINGLE_NODE_GROUP }
+        @Suppress("UNCHECKED_CAST")
+        val singleMembers = singleGroup["proxies"] as List<String>
+        assertEquals(listOf("Node-Active-443"), singleMembers)
+        assertFalse(singleMembers.contains("Node-Active-443 (2)"))
+        assertFalse(singleMembers.contains("Node-Probe-8443"))
+
+        // preferredSelectedByGroup sets default-selected and promotes preferred member to index 0
+        // ONLY on matching select groups with valid member names; ignores LB groups and unknown targets
+        val selectGroup = MultiGroupRecord(
+            id = "g-sel",
+            name = "SelectPool",
+            mode = "sticky_best",
+            memberNodeIds = listOf("n-2", "n-3"),
+            activeNodeId = "n-2",
+        )
+        val lbGroup = MultiGroupRecord(
+            id = "g-lb",
+            name = "LbPool",
+            mode = "load_balance_round_robin",
+            memberNodeIds = listOf("n-2", "n-3"),
+            independentRouting = true,
+        )
+        val prefCompiled = ConfigCompiler.compile(
+            settings = AppSettings(
+                proxyMode = ProxyMode.RULE,
+                routeMode = RouteMode.GROUP,
+                activeGroupId = "g-sel",
+                preaccelEnabled = true,
+            ),
+            nodes = nodes.take(5),
+            groups = listOf(selectGroup, lbGroup),
+            relays = listOf(relay),
+            preferredSelectedByGroup = mapOf(
+                "SelectPool" to "Node-3",
+                "LbPool" to "Node-3",
+                ConfigCompiler.PREACCEL_SELECT_GROUP to "DIRECT",
+            ),
+        )
+        val prefDoc = parseYaml(prefCompiled.yaml)
+        @Suppress("UNCHECKED_CAST")
+        val prefGroups = prefDoc["proxy-groups"] as List<Map<String, Any?>>
+        val selMap = prefGroups.first { it["name"] == "SelectPool" }
+        assertEquals("Node-3", selMap["default-selected"])
+        @Suppress("UNCHECKED_CAST")
+        assertEquals("Node-3", (selMap["proxies"] as List<String>).first())
+
+        val preSelMap = prefGroups.first { it["name"] == ConfigCompiler.PREACCEL_SELECT_GROUP }
+        assertEquals("DIRECT", preSelMap["default-selected"])
+        @Suppress("UNCHECKED_CAST")
+        assertEquals("DIRECT", (preSelMap["proxies"] as List<String>).first())
+
+        val lbMap = prefGroups.first { it["name"] == "LbPool" }
+        assertFalse(lbMap.containsKey("default-selected"))
+
+        // Unknown target in preferredSelectedByGroup is safely ignored
+        val ignoredPrefCompiled = ConfigCompiler.compile(
+            settings = AppSettings(proxyMode = ProxyMode.RULE, routeMode = RouteMode.GROUP, activeGroupId = "g-sel"),
+            nodes = nodes.take(5),
+            groups = listOf(selectGroup),
+            relays = emptyList(),
+            preferredSelectedByGroup = mapOf("SelectPool" to "NonExistentNode"),
+        )
+        @Suppress("UNCHECKED_CAST")
+        val ignoredSelMap = (parseYaml(ignoredPrefCompiled.yaml)["proxy-groups"] as List<Map<String, Any?>>)
+            .first { it["name"] == "SelectPool" }
+        assertFalse(ignoredSelMap.containsKey("default-selected"))
+    }
+
+    @Test
+    fun vpnNetworkMonitorPureHelpersEnforceGraceWindowDnsOnlyUpdateAndPriorityRanking() {
+        // Transport rank: ETHERNET > WIFI > CELLULAR, VALIDATED breaks ties within same transport
+        val ethValid = CatCloudVpnService.computePhysicalNetworkRank(true, false, false, true)
+        val ethUnval = CatCloudVpnService.computePhysicalNetworkRank(true, false, false, false)
+        val wifiValid = CatCloudVpnService.computePhysicalNetworkRank(false, true, false, true)
+        val wifiUnval = CatCloudVpnService.computePhysicalNetworkRank(false, true, false, false)
+        val cellValid = CatCloudVpnService.computePhysicalNetworkRank(false, false, true, true)
+        val cellUnval = CatCloudVpnService.computePhysicalNetworkRank(false, false, true, false)
+        assertTrue(ethValid > ethUnval)
+        assertTrue(ethUnval > wifiValid)
+        assertTrue(wifiValid > wifiUnval)
+        assertTrue(wifiUnval > cellValid)
+        assertTrue(cellValid > cellUnval)
+
+        // Sorted DNS normalization ignores order jitter and strips loopback/TUN DNS
+        assertEquals(
+            "114.114.114.114,223.5.5.5",
+            CatCloudVpnService.normalizeSortedDnsList(listOf("223.5.5.5", "114.114.114.114", "172.19.0.2", "127.0.0.1")),
+        )
+        assertEquals(
+            CatCloudVpnService.normalizeSortedDnsList(listOf("223.5.5.5", "114.114.114.114")),
+            CatCloudVpnService.normalizeSortedDnsList(listOf("114.114.114.114", "223.5.5.5")),
+        )
+
+        // Inside 3500ms startup grace window: NEVER schedule nativeResetNetwork even if handle changes
+        assertEquals(
+            CatCloudVpnService.NetworkTransitionAction.IGNORE,
+            CatCloudVpnService.evaluatePrimaryNetworkTransition(
+                previousHandle = 100L,
+                newHandle = 200L,
+                previousSortedDns = "223.5.5.5",
+                newSortedDns = "223.5.5.5",
+                elapsedSinceStartMs = 1_200L,
+            ),
+        )
+        assertEquals(
+            CatCloudVpnService.NetworkTransitionAction.UPDATE_DNS_ONLY,
+            CatCloudVpnService.evaluatePrimaryNetworkTransition(
+                previousHandle = 100L,
+                newHandle = 200L,
+                previousSortedDns = "223.5.5.5",
+                newSortedDns = "114.114.114.114",
+                elapsedSinceStartMs = 3_499L,
+            ),
+        )
+
+        // After 3500ms grace window: same primary handle + same DNS -> IGNORE
+        assertEquals(
+            CatCloudVpnService.NetworkTransitionAction.IGNORE,
+            CatCloudVpnService.evaluatePrimaryNetworkTransition(
+                previousHandle = 100L,
+                newHandle = 100L,
+                previousSortedDns = "114.114.114.114,223.5.5.5",
+                newSortedDns = "114.114.114.114,223.5.5.5",
+                elapsedSinceStartMs = 10_000L,
+            ),
+        )
+
+        // After grace window: same primary handle + DNS changed -> UPDATE_DNS_ONLY (never drops sockets!)
+        assertEquals(
+            CatCloudVpnService.NetworkTransitionAction.UPDATE_DNS_ONLY,
+            CatCloudVpnService.evaluatePrimaryNetworkTransition(
+                previousHandle = 100L,
+                newHandle = 100L,
+                previousSortedDns = "223.5.5.5",
+                newSortedDns = "1.12.12.12,223.5.5.5",
+                elapsedSinceStartMs = 10_000L,
+            ),
+        )
+
+        // After grace window: primary handle truly changed -> SCHEDULE_RESET_AND_UPDATE_DNS
+        assertEquals(
+            CatCloudVpnService.NetworkTransitionAction.SCHEDULE_RESET_AND_UPDATE_DNS,
+            CatCloudVpnService.evaluatePrimaryNetworkTransition(
+                previousHandle = 100L,
+                newHandle = 200L,
+                previousSortedDns = "223.5.5.5",
+                newSortedDns = "223.5.5.5",
+                elapsedSinceStartMs = 3_500L,
+            ),
+        )
+
+        // Started offline (OFFLINE_NETWORK_HANDLE = -1L) -> first physical network after grace window triggers reset
+        assertEquals(
+            CatCloudVpnService.NetworkTransitionAction.SCHEDULE_RESET_AND_UPDATE_DNS,
+            CatCloudVpnService.evaluatePrimaryNetworkTransition(
+                previousHandle = CatCloudVpnService.OFFLINE_NETWORK_HANDLE,
+                newHandle = 100L,
+                previousSortedDns = "",
+                newSortedDns = "223.5.5.5",
+                elapsedSinceStartMs = 4_000L,
+            ),
+        )
+        assertEquals(
+            CatCloudVpnService.NetworkTransitionAction.UPDATE_DNS_ONLY,
+            CatCloudVpnService.evaluatePrimaryNetworkTransition(
+                previousHandle = CatCloudVpnService.OFFLINE_NETWORK_HANDLE,
+                newHandle = 100L,
+                previousSortedDns = "",
+                newSortedDns = "223.5.5.5",
+                elapsedSinceStartMs = 1_500L,
+            ),
+        )
     }
 }

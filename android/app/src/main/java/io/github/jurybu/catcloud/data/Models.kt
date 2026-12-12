@@ -41,17 +41,29 @@ enum class PerAppMode(val wireValue: String) {
 
 @Immutable
 enum class ThemePreference(val wireValue: String) {
-    MIDNIGHT_BLUE("midnight_blue"),
+    AUTO_DAY_NIGHT("auto_day_night"),
     DAWN_LIGHT("dawn_light"),
+    WARM_DARK("warm_dark"),
+    MIDNIGHT_BLUE("midnight_blue"),
     SYSTEM("system");
 
     companion object {
         fun fromWire(raw: String?): ThemePreference = when (raw?.trim()?.lowercase()) {
+            "auto_day_night", "auto_time", "auto" -> AUTO_DAY_NIGHT
             "dawn_light", "light" -> DAWN_LIGHT
+            "warm_dark", "warm-dark" -> WARM_DARK
+            "midnight_blue", "midnight-blue", "dark" -> MIDNIGHT_BLUE
             "system" -> SYSTEM
-            else -> MIDNIGHT_BLUE
+            else -> AUTO_DAY_NIGHT
         }
     }
+}
+
+@Immutable
+enum class ResolvedCatTheme(val wireValue: String) {
+    DAWN_LIGHT("light"),
+    WARM_DARK("warm-dark"),
+    MIDNIGHT_BLUE("midnight-blue"),
 }
 
 @Immutable
@@ -188,7 +200,19 @@ data class AppSettings(
     val campusDirectDomains: List<String> = emptyList(),
     val perAppMode: PerAppMode = PerAppMode.BYPASS,
     val perAppPackages: List<String> = emptyList(),
-    val theme: ThemePreference = ThemePreference.MIDNIGHT_BLUE,
+    val theme: ThemePreference = ThemePreference.AUTO_DAY_NIGHT,
+    val themeLightStart: String = "07:00",
+    val themeWarmDarkStart: String = "18:30",
+    val themeMidnightStart: String = "22:30",
+    val wallpaperPresetId: String = "preset:midnight-star",
+    val customWallpaperFile: String = "",
+    val wallpaperBlurDp: Int = 8,
+    val wallpaperScrimAlpha: Float = 0.42f,
+    val cardGlassAlpha: Float = 0.78f,
+    val navGlassAlpha: Float = 0.84f,
+    val autoCheckUpdate: Boolean = true,
+    val ignoredUpdateVersion: String? = null,
+    val lastUpdateCheckMs: Long = 0L,
     val autoStartOnBoot: Boolean = false,
     val lastVpnWasRunning: Boolean = false,
     val ignoredClipboardHash: String? = null,
@@ -198,6 +222,7 @@ data class AppSettings(
     val globalPrependRules: List<String> = emptyList(),
     val globalAppendRules: List<String> = emptyList(),
     val protectCatLinkDirect: Boolean = true,
+    val bypassDomesticApps: Boolean = true,
     val tunStack: String = "gvisor",
     val logLevel: String = "info",
 )

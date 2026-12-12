@@ -15,4 +15,7 @@
     <string name="qr_open_app_settings">前往系统设置开启相机权限</string>
     <string name="pin_port_placeholder">电脑端显示的端口</string>
     <string name="per_app_allow_empty_error">仅代理模式至少勾选 1 个应用</string>
+    <string name="update_checking">正在检查更新…</string>
+    <string name="update_up_to_date">当前已是最新版本</string>
+    <string name="update_install_permission_hint">请先授予猫猫云梯「安装未知应用」权限，授权后返回即可自动继续安装</string>
 </resources>

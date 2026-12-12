@@ -19,6 +19,12 @@ int catcloud_protect_socket(int fd);
  */
 void catcloud_android_log_write(int prio, const char *msg);
 
+/*
+ * Query Android Bionic local timezone UTC offset in seconds via localtime_r,
+ * clamped to [-43200, 50400] (UTC-12:00 .. UTC+14:00). Returns 0 on error.
+ */
+int catcloud_local_tz_offset_sec(void);
+
 #ifdef CATCLOUD_JNI_IMPL
 /*
  * Go-exported C entry points (implemented in bridge.go via //export).

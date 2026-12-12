@@ -245,9 +245,19 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
         return insertedOrUpdated to fpToExisting.mapValues { it.value.id }
     }
 
-    fun updateNodeMetrics(nodeId: String, latencyMs: Int?, downMbps: Double? = null, upMbps: Double? = null) {
+    fun updateNodeMetrics(
+        nodeId: String,
+        latencyMs: Int?,
+        downMbps: Double? = null,
+        upMbps: Double? = null,
+        clearLatency: Boolean = false,
+    ) {
         val cv = ContentValues()
-        if (latencyMs != null) cv.put("last_latency_ms", latencyMs)
+        if (latencyMs != null) {
+            cv.put("last_latency_ms", latencyMs)
+        } else if (clearLatency) {
+            cv.putNull("last_latency_ms")
+        }
         if (downMbps != null) cv.put("last_down_mbps", downMbps)
         if (upMbps != null) cv.put("last_up_mbps", upMbps)
         if (cv.size() > 0) {
@@ -405,6 +415,19 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
         }
     }
 
+    fun updateGroupActiveNode(groupId: String, nodeId: String?) {
+        val cleanGroupId = groupId.trim()
+        if (cleanGroupId.isEmpty()) return
+        val cv = ContentValues().apply {
+            if (nodeId.isNullOrBlank()) {
+                putNull("active_node_id")
+            } else {
+                put("active_node_id", nodeId.trim())
+            }
+        }
+        writableDatabase.update("groups", cv, "id = ?", arrayOf(cleanGroupId))
+    }
+
     // ---- Settings ----
 
     fun loadSettings(): AppSettings {
@@ -450,7 +473,22 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
             campusDirectDomains = parseJsonStringList(o.optString("campus_direct_domains", "[]")),
             perAppMode = PerAppMode.fromWire(o.optString("per_app_mode", "bypass")),
             perAppPackages = parseJsonStringList(o.optString("per_app_packages", "[]")),
-            theme = ThemePreference.fromWire(o.optString("theme", "midnight_blue")),
+            theme = o.optString("theme", "").trim()
+                .takeIf { it.isNotEmpty() }
+                ?.let { ThemePreference.fromWire(it) }
+                ?: defaults.theme,
+            themeLightStart = normalizeClockHhmm(o.optString("theme_light_start", defaults.themeLightStart), defaults.themeLightStart),
+            themeWarmDarkStart = normalizeClockHhmm(o.optString("theme_warm_dark_start", defaults.themeWarmDarkStart), defaults.themeWarmDarkStart),
+            themeMidnightStart = normalizeClockHhmm(o.optString("theme_midnight_start", defaults.themeMidnightStart), defaults.themeMidnightStart),
+            wallpaperPresetId = normalizeWallpaperPresetId(o.optString("wallpaper_preset_id", defaults.wallpaperPresetId), defaults.wallpaperPresetId),
+            customWallpaperFile = sanitizeSingleSegmentFileName(o.optString("custom_wallpaper_file", defaults.customWallpaperFile)),
+            wallpaperBlurDp = o.optInt("wallpaper_blur_dp", defaults.wallpaperBlurDp).coerceIn(0, 24),
+            wallpaperScrimAlpha = o.optDouble("wallpaper_scrim_alpha", defaults.wallpaperScrimAlpha.toDouble()).toFloat().coerceIn(0.10f, 0.85f),
+            cardGlassAlpha = o.optDouble("card_glass_alpha", defaults.cardGlassAlpha.toDouble()).toFloat().coerceIn(0.55f, 0.98f),
+            navGlassAlpha = o.optDouble("nav_glass_alpha", defaults.navGlassAlpha.toDouble()).toFloat().coerceIn(0.65f, 0.98f),
+            autoCheckUpdate = o.optBoolean("auto_check_update", defaults.autoCheckUpdate),
+            ignoredUpdateVersion = o.optString("ignored_update_version", "").trim().takeIf { it.isNotEmpty() },
+            lastUpdateCheckMs = o.optLong("last_update_check_ms", defaults.lastUpdateCheckMs).coerceAtLeast(0L),
             autoStartOnBoot = o.optBoolean("auto_start_on_boot", false),
             lastVpnWasRunning = o.optBoolean("last_vpn_was_running", false),
             ignoredClipboardHash = o.optString("ignored_clipboard_hash", "").takeIf { it.isNotBlank() },
@@ -460,6 +498,7 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
             globalPrependRules = parseJsonStringList(o.optString("global_prepend_rules", "[]")),
             globalAppendRules = parseJsonStringList(o.optString("global_append_rules", "[]")),
             protectCatLinkDirect = o.optBoolean("protect_catlink_direct", defaults.protectCatLinkDirect),
+            bypassDomesticApps = o.optBoolean("bypass_domestic_apps", defaults.bypassDomesticApps),
             tunStack = resolvedTunStack,
             logLevel = resolvedLogLevel,
         )
@@ -484,6 +523,18 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
             put("per_app_mode", s.perAppMode.wireValue)
             put("per_app_packages", JSONArray(s.perAppPackages).toString())
             put("theme", s.theme.wireValue)
+            put("theme_light_start", normalizeClockHhmm(s.themeLightStart, "07:00"))
+            put("theme_warm_dark_start", normalizeClockHhmm(s.themeWarmDarkStart, "18:30"))
+            put("theme_midnight_start", normalizeClockHhmm(s.themeMidnightStart, "22:30"))
+            put("wallpaper_preset_id", normalizeWallpaperPresetId(s.wallpaperPresetId, "preset:midnight-star"))
+            put("custom_wallpaper_file", sanitizeSingleSegmentFileName(s.customWallpaperFile))
+            put("wallpaper_blur_dp", s.wallpaperBlurDp.coerceIn(0, 24))
+            put("wallpaper_scrim_alpha", s.wallpaperScrimAlpha.coerceIn(0.10f, 0.85f).toDouble())
+            put("card_glass_alpha", s.cardGlassAlpha.coerceIn(0.55f, 0.98f).toDouble())
+            put("nav_glass_alpha", s.navGlassAlpha.coerceIn(0.65f, 0.98f).toDouble())
+            put("auto_check_update", s.autoCheckUpdate)
+            put("ignored_update_version", s.ignoredUpdateVersion?.trim().orEmpty())
+            put("last_update_check_ms", s.lastUpdateCheckMs.coerceAtLeast(0L))
             put("auto_start_on_boot", s.autoStartOnBoot)
             put("last_vpn_was_running", s.lastVpnWasRunning)
             put("ignored_clipboard_hash", s.ignoredClipboardHash ?: "")
@@ -493,6 +544,7 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
             put("global_prepend_rules", JSONArray(s.globalPrependRules).toString())
             put("global_append_rules", JSONArray(s.globalAppendRules).toString())
             put("protect_catlink_direct", s.protectCatLinkDirect)
+            put("bypass_domestic_apps", s.bypassDomesticApps)
             put("tun_stack", s.tunStack)
             put("log_level", s.logLevel)
         }
@@ -601,11 +653,23 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
         return target
     }
 
+    fun writeTempProbeConfigAtomically(yamlContent: String): File {
+        val target = File(appContext.filesDir, TEMP_PROBE_CONFIG_FILENAME)
+        atomicWritePrivate(target, yamlContent.toByteArray(Charsets.UTF_8))
+        return target
+    }
+
+    fun clearTempProbeConfig() {
+        runCatching { File(appContext.filesDir, TEMP_PROBE_CONFIG_FILENAME).delete() }
+        runCatching { File(appContext.filesDir, "$TEMP_PROBE_CONFIG_FILENAME.tmp").delete() }
+    }
+
     fun clearBootSnapshotAndRuntimeConfig() {
         runCatching { File(appContext.filesDir, BOOT_SNAPSHOT_FILENAME).delete() }
         runCatching { File(appContext.filesDir, "$BOOT_SNAPSHOT_FILENAME.tmp").delete() }
         runCatching { File(appContext.filesDir, RUNTIME_CONFIG_FILENAME).delete() }
         runCatching { File(appContext.filesDir, "$RUNTIME_CONFIG_FILENAME.tmp").delete() }
+        clearTempProbeConfig()
     }
 
     fun writeBootSnapshotAtomically(
@@ -732,9 +796,41 @@ class AppDatabase(private val appContext: Context) : SQLiteOpenHelper(
         const val DB_VERSION = 2
         private const val SETTINGS_KEY = "app_settings_v1"
         const val RUNTIME_CONFIG_FILENAME = "runtime_config.yaml"
+        const val TEMP_PROBE_CONFIG_FILENAME = "runtime_probe_temp.yaml"
         const val BOOT_SNAPSHOT_FILENAME = "vpn_boot_snapshot.json"
         const val MAX_RELAY_BOX_ITEMS = 3
         const val MAX_RELAY_BOX_ITEM_BYTES = 4 * 1024 * 1024
         const val RELAY_BOX_TTL_MS = 7L * 24L * 3600L * 1000L
+
+        private val CLOCK_HHMM_RE = Regex("^([01]?\\d|2[0-3]):([0-5]\\d)$")
+        private val SAFE_FILENAME_RE = Regex("^[A-Za-z0-9._-]{1,120}$")
+        private val ALLOWED_WALLPAPER_PRESETS = setOf(
+            "none",
+            "preset:midnight-star",
+            "preset:sunset-cloud",
+            "preset:moss-gold",
+            "preset:warm-paper",
+            "preset:summer-pink",
+            "custom",
+        )
+
+        internal fun normalizeClockHhmm(raw: String?, fallback: String): String {
+            val trimmed = raw?.trim().orEmpty()
+            val m = CLOCK_HHMM_RE.matchEntire(trimmed) ?: return fallback
+            val hh = m.groupValues[1].padStart(2, '0')
+            val mm = m.groupValues[2]
+            return "$hh:$mm"
+        }
+
+        internal fun normalizeWallpaperPresetId(raw: String?, fallback: String): String {
+            val trimmed = raw?.trim().orEmpty()
+            return if (trimmed in ALLOWED_WALLPAPER_PRESETS) trimmed else fallback
+        }
+
+        internal fun sanitizeSingleSegmentFileName(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty() || trimmed == "." || trimmed == ".." || trimmed.contains("..")) return ""
+            return if (SAFE_FILENAME_RE.matches(trimmed)) trimmed else ""
+        }
     }
 }

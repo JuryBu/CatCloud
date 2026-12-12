@@ -5,7 +5,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,9 +16,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -43,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -55,7 +57,11 @@ import io.github.jurybu.catcloud.data.PreAccelDispatchStrategy
 import io.github.jurybu.catcloud.data.PreAccelLbStrategy
 import io.github.jurybu.catcloud.data.ThemePreference
 import io.github.jurybu.catcloud.oem.OemKeepAliveHelper
+import io.github.jurybu.catcloud.ui.theme.FloatingNavBarBottomClearance
+import io.github.jurybu.catcloud.ui.theme.GlassCard
 import io.github.jurybu.catcloud.ui.theme.LocalCatPalette
+import io.github.jurybu.catcloud.ui.theme.WALLPAPER_PRESETS
+import io.github.jurybu.catcloud.update.UpdateUiState
 import io.github.jurybu.catcloud.vpn.CatCloudVpnService
 
 @Composable
@@ -70,8 +76,11 @@ fun SettingsTab(
     onClearRelayBox: () -> Unit,
     onLoadInstalledApps: () -> Unit,
     onUpdatePerApp: (PerAppMode, List<String>) -> Unit,
-    onSetTheme: (ThemePreference) -> Unit,
+    onSetBypassDomesticApps: (Boolean) -> Unit,
+    onOpenAppearanceTab: () -> Unit,
     onSetAutoStartOnBoot: (Boolean) -> Unit,
+    onCheckForUpdateManual: () -> Unit,
+    onToggleAutoCheckUpdate: (Boolean) -> Unit,
     onSetProtectCatLinkDirect: (Boolean) -> Unit,
     onSetTunStack: (String) -> Unit,
     onSetLogLevel: (String) -> Unit,
@@ -100,12 +109,41 @@ fun SettingsTab(
     var advancedExpanded by remember { mutableStateOf(false) }
     var showClearNodesConfirm by remember { mutableStateOf(false) }
 
+    val updateBadgeLabel = when (val st = state.updateState) {
+        is UpdateUiState.Available -> "新版本 v${st.manifest.version}"
+        is UpdateUiState.ReadyToInstall -> "已下载 · 待安装"
+        is UpdateUiState.Downloading -> "下载中…"
+        is UpdateUiState.Checking -> "检查中…"
+        else -> null
+    }
+    val appearanceSummary = buildString {
+        append(
+            when (state.settings.theme) {
+                ThemePreference.AUTO_DAY_NIGHT -> "自动昼夜"
+                ThemePreference.DAWN_LIGHT -> "晨曦浅色"
+                ThemePreference.WARM_DARK -> "深苔暖金"
+                ThemePreference.MIDNIGHT_BLUE -> "午夜星蓝"
+                ThemePreference.SYSTEM -> "跟随系统"
+            },
+        )
+        append(" · ")
+        append(
+            when (state.settings.wallpaperPresetId) {
+                "custom" -> "自定义相册壁纸"
+                else -> WALLPAPER_PRESETS.firstOrNull { it.id == state.settings.wallpaperPresetId }?.label
+                    ?.let { if (state.settings.wallpaperPresetId == "none") it else "${it}壁纸" }
+                    ?: "午夜星海壁纸"
+            },
+        )
+    }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.background)
+            .background(Color.Transparent)
+            .statusBarsPadding()
             .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp),
+        contentPadding = PaddingValues(top = 12.dp, bottom = FloatingNavBarBottomClearance),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
@@ -120,19 +158,19 @@ fun SettingsTab(
                     subtitle = "局域网极速直传、公网零知识票据或手机接力推给电脑",
                     onClick = onOpenQrScan,
                 )
-                HorizontalDivider(color = palette.border)
+                HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                 SettingsRowItem(
                     title = "输入 6 位配对码拉取",
                     subtitle = "端到端加密配对，同步电脑端节点与设置",
                     onClick = onOpenPinDialog,
                 )
-                HorizontalDivider(color = palette.border)
+                HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                 SettingsRowItem(
                     title = "从剪贴板识别",
                     subtitle = "仅在点击时按需读取，绝不静默弹窗",
                     onClick = onImportClipboard,
                 )
-                HorizontalDivider(color = palette.border)
+                HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                 SettingsRowItem(
                     title = "选择本地文件导入",
                     subtitle = "支持 .zip 分享包、.ccsync 加密包与 .yaml 订阅",
@@ -140,7 +178,7 @@ fun SettingsTab(
                 )
 
                 if (state.relayBoxItems.isNotEmpty()) {
-                    HorizontalDivider(color = palette.border)
+                    HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -188,9 +226,16 @@ fun SettingsTab(
             }
         }
 
-        // Section 2: Per-app VPN access control
+        // Section 2: Per-app VPN access control & domestic app native bypass
         item {
             SettingsGroupCard(title = "访问控制（分应用代理）") {
+                AdvancedToggleRow(
+                    title = "国内常用 App 物理直连（推荐）",
+                    subtitle = "智能分流下 QQ、微信、支付、电商、音视频、地图等 40+ 国内应用直走原网卡不进隧道，切全局代理自动恢复",
+                    checked = state.settings.bypassDomesticApps,
+                    onCheckedChange = onSetBypassDomesticApps,
+                )
+                HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                 val modeDesc = when (state.settings.perAppMode) {
                     PerAppMode.ALL -> "全部应用走代理（猫猫云梯自身强制排除防环）"
                     PerAppMode.BYPASS -> "绕过已选 ${state.settings.perAppPackages.size} 个应用（推荐：网银/校园直连）"
@@ -210,24 +255,12 @@ fun SettingsTab(
         // Section 3: Appearance & OEM keep-alive (RedMagic / Huawei)
         item {
             SettingsGroupCard(title = "外观与后台保活") {
-                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                    Text("界面主题", color = palette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(
-                            ThemePreference.MIDNIGHT_BLUE to "午夜星蓝",
-                            ThemePreference.DAWN_LIGHT to "晨曦浅色",
-                            ThemePreference.SYSTEM to "跟随系统",
-                        ).forEach { (pref, label) ->
-                            FilterChip(
-                                selected = state.settings.theme == pref,
-                                onClick = { onSetTheme(pref) },
-                                label = { Text(label, fontSize = 12.sp) },
-                            )
-                        }
-                    }
-                }
-                HorizontalDivider(color = palette.border)
+                SettingsRowItem(
+                    title = "外观、壁纸与自动昼夜",
+                    subtitle = "$appearanceSummary · 点此进入实时预览精调",
+                    onClick = onOpenAppearanceTab,
+                )
+                HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                 SettingsRowItem(
                     title = "后台保活向导（${OemKeepAliveHelper.detectVendor().displayName}）",
                     subtitle = if (OemKeepAliveHelper.isIgnoringBatteryOptimizations(context)) {
@@ -237,69 +270,73 @@ fun SettingsTab(
                     },
                     onClick = { showKeepAliveDialog = true },
                 )
-                HorizontalDivider(color = palette.border)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("开机自动恢复连接", color = palette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text("默认关闭；仅当关机前处于已连接状态时恢复", color = palette.textSecondary, fontSize = 11.sp)
-                    }
-                    Switch(
-                        checked = state.settings.autoStartOnBoot,
-                        onCheckedChange = onSetAutoStartOnBoot,
-                    )
-                }
+                HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
+                AdvancedToggleRow(
+                    title = "开机自动恢复连接",
+                    subtitle = "默认关闭；仅当关机前处于已连接状态时恢复",
+                    checked = state.settings.autoStartOnBoot,
+                    onCheckedChange = onSetAutoStartOnBoot,
+                )
             }
         }
 
-        // Section 4: Maintenance, Lifeboat Controls, Force Restart Core & Diagnostics
+        // Section 4: App Updates, Lifeboat Controls, Force Restart Core & Diagnostics
         item {
-            SettingsGroupCard(title = "维护与自救") {
+            SettingsGroupCard(title = "应用更新、维护与自救") {
+                SettingsRowItem(
+                    title = "检查应用更新",
+                    subtitle = "当前 v${BuildConfig.VERSION_NAME} · 正式签名包免卸载一键覆盖升级",
+                    badgeText = updateBadgeLabel,
+                    onClick = onCheckForUpdateManual,
+                )
+                HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
+                AdvancedToggleRow(
+                    title = "启动时自动检查新版本",
+                    subtitle = "联网拉取独立 Android 更新清单，绝不干扰桌面端更新通道",
+                    checked = state.settings.autoCheckUpdate,
+                    onCheckedChange = onToggleAutoCheckUpdate,
+                )
+                HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                 AdvancedToggleRow(
                     title = "保护猫猫连线直连",
                     subtitle = "开 VPN 时自动绕过猫猫连线与局域网无线调试",
                     checked = state.settings.protectCatLinkDirect,
                     onCheckedChange = onSetProtectCatLinkDirect,
                 )
-                HorizontalDivider(color = palette.border)
+                HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                 SettingsRowItem(
                     title = "TUN 协议栈",
                     subtitle = "当前：${friendlyTunStackLabel(state.settings.tunStack)}",
                     onClick = { showTunStackDialog = true },
                 )
-                HorizontalDivider(color = palette.border)
+                HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                 SettingsRowItem(
                     title = "核心日志级别",
                     subtitle = "当前：${friendlyLogLevelLabel(state.settings.logLevel)}",
                     onClick = { showLogLevelDialog = true },
                 )
-                HorizontalDivider(color = palette.border)
+                HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                 SettingsRowItem(
                     title = "导出并分享脱敏诊断包",
-                    subtitle = "写入外部 diag 目录并拉起系统分享（含最近 200 行合并日志与崩溃报告）",
+                    subtitle = "同步保存至公共 Download/CatCloud/ 与外部 diag 目录，并拉起系统分享",
                     onClick = onExportAndShareDiagnostics,
                 )
-                HorizontalDivider(color = palette.border)
+                HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                 SettingsRowItem(
                     title = "脱敏运行日志与诊断",
-                    subtitle = "滚动限 <= 1 MiB，自动隐藏密码 / UUID / 密钥",
+                    subtitle = "本地时区时间戳、自动脱敏密码 / UUID / 公网 IPv4 与 IPv6",
                     onClick = {
                         onRefreshLogs()
                         showLogsDialog = true
                     },
                 )
-                HorizontalDivider(color = palette.border)
+                HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                 SettingsRowItem(
                     title = "强制重启核心",
                     subtitle = "清理僵死隧道连接并重新拉起内置 Mihomo 内核",
                     onClick = { showRestartConfirm = true },
                 )
-                HorizontalDivider(color = palette.border)
+                HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                 SettingsRowItem(
                     title = "关于猫猫云梯",
                     subtitle = "v${BuildConfig.VERSION_NAME} · Mihomo v1.19.34 · 轻量双进程架构",
@@ -328,7 +365,7 @@ fun SettingsTab(
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = if (advancedExpanded) "点击收起高阶选项" else "多云均衡、443 策略、国内直连与规则模式（默认折叠）",
+                            text = if (advancedExpanded) "点击收起高阶选项" else "国内提速调度、443 策略、国内直连与规则模式（默认折叠）",
                             color = palette.textSecondary,
                             fontSize = 11.sp,
                         )
@@ -343,7 +380,7 @@ fun SettingsTab(
 
                 AnimatedVisibility(visible = advancedExpanded) {
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        HorizontalDivider(color = palette.border)
+                        HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                         Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                             Text("国内提速多云调度", color = palette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                             Spacer(Modifier.height(6.dp))
@@ -352,9 +389,9 @@ fun SettingsTab(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 listOf(
-                                    PreAccelDispatchStrategy.AUTO to "自动均衡",
+                                    PreAccelDispatchStrategy.AUTO to "自动主备（推荐）",
                                     PreAccelDispatchStrategy.LOAD_BALANCE to "多云均衡",
-                                    PreAccelDispatchStrategy.FALLBACK to "单线主备",
+                                    PreAccelDispatchStrategy.FALLBACK to "单线固定",
                                 ).forEach { (strategy, label) ->
                                     FilterChip(
                                         selected = state.settings.preaccelDispatchStrategy == strategy,
@@ -383,28 +420,28 @@ fun SettingsTab(
                             }
                         }
 
-                        HorizontalDivider(color = palette.border)
+                        HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                         AdvancedToggleRow(
                             title = "跳过原生 443 业务节点",
                             subtitle = "已是原生 443 TLS 端口的节点不叠加国内中转",
                             checked = state.settings.preaccelSkip443Native,
                             onCheckedChange = onTogglePreAccelSkip443Native,
                         )
-                        HorizontalDivider(color = palette.border)
+                        HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                         AdvancedToggleRow(
                             title = "国内站点直连白名单",
-                            subtitle = "内置常见国内站点与 CDN 直连，无需外置 GeoData",
+                            subtitle = "内置常见国内站点、CDN 与主流运营商 IPv6 段直连",
                             checked = state.settings.domesticDirectEnabled,
                             onCheckedChange = onToggleDomesticDirect,
                         )
-                        HorizontalDivider(color = palette.border)
+                        HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                         AdvancedToggleRow(
                             title = "拦截海外 UDP/443 QUIC",
                             subtitle = "强制海外站点回落 TCP 提升稳态，国内 IM QUIC 自动放行",
                             checked = state.settings.blockQuicUdp443,
                             onCheckedChange = onToggleBlockQuicUdp443,
                         )
-                        HorizontalDivider(color = palette.border)
+                        HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                         AdvancedToggleRow(
                             title = "纯自写规则模式",
                             subtitle = "跳过内置国内直连与组自动规则，仅保留防环/私网与自写规则",
@@ -423,7 +460,7 @@ fun SettingsTab(
                             )
                         }
 
-                        HorizontalDivider(color = palette.border)
+                        HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -475,7 +512,6 @@ fun SettingsTab(
         )
     }
 
-    // Force restart confirmation dialog (Reference Image 1)
     if (showRestartConfirm) {
         AlertDialog(
             onDismissRequest = { showRestartConfirm = false },
@@ -493,7 +529,6 @@ fun SettingsTab(
         )
     }
 
-    // OEM 2-step keep-alive wizard dialog
     if (showKeepAliveDialog) {
         AlertDialog(
             onDismissRequest = { showKeepAliveDialog = false },
@@ -517,7 +552,6 @@ fun SettingsTab(
         )
     }
 
-    // Per-app access control dialog
     if (showPerAppDialog) {
         var mode by remember { mutableStateOf(state.settings.perAppMode) }
         var selectedPkgs by remember { mutableStateOf(state.settings.perAppPackages.toSet()) }
@@ -659,7 +693,6 @@ fun SettingsTab(
         )
     }
 
-    // TUN stack picker dialog
     if (showTunStackDialog) {
         val options = listOf(
             Triple("gvisor", "gVisor (推荐)", "纯用户态网络栈，兼容性最稳、不易受系统内核差异影响"),
@@ -704,7 +737,6 @@ fun SettingsTab(
         )
     }
 
-    // Core log level picker dialog
     if (showLogLevelDialog) {
         val options = listOf(
             Triple("info", "Info (联调推荐)", "记录关键连接与规则命中，方便首测排障"),
@@ -749,7 +781,6 @@ fun SettingsTab(
         )
     }
 
-    // About CatCloud dialog
     if (showAboutDialog) {
         AlertDialog(
             onDismissRequest = { showAboutDialog = false },
@@ -787,7 +818,6 @@ fun SettingsTab(
         )
     }
 
-    // Sanitized logs & copy/share diagnostics dialog
     if (showLogsDialog) {
         AlertDialog(
             onDismissRequest = { showLogsDialog = false },
@@ -854,11 +884,9 @@ private fun SettingsGroupCard(
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(start = 6.dp, bottom = 6.dp),
         )
-        Surface(
+        GlassCard(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            color = palette.surface,
-            border = BorderStroke(1.dp, palette.border),
+            cornerRadius = 16.dp,
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 content()
@@ -871,6 +899,7 @@ private fun SettingsGroupCard(
 private fun SettingsRowItem(
     title: String,
     subtitle: String,
+    badgeText: String? = null,
     onClick: () -> Unit,
 ) {
     val palette = LocalCatPalette.current
@@ -882,7 +911,27 @@ private fun SettingsRowItem(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, color = palette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(title, color = palette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                if (!badgeText.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(7.dp),
+                        color = palette.warmGoldGroup.copy(alpha = 0.20f),
+                        border = BorderStroke(1.dp, palette.warmGoldGroup.copy(alpha = 0.55f)),
+                    ) {
+                        Text(
+                            text = badgeText,
+                            color = palette.warmGoldGroup,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(2.dp))
             Text(subtitle, color = palette.textSecondary, fontSize = 11.sp)
         }
