@@ -201,6 +201,8 @@ data class AppSettings(
     val perAppMode: PerAppMode = PerAppMode.BYPASS,
     val perAppPackages: List<String> = emptyList(),
     val theme: ThemePreference = ThemePreference.AUTO_DAY_NIGHT,
+    val themeScheduleMode: String = "solar",
+    val themeSolarCityId: String = "auto_tz",
     val themeLightStart: String = "07:00",
     val themeWarmDarkStart: String = "18:30",
     val themeMidnightStart: String = "22:30",

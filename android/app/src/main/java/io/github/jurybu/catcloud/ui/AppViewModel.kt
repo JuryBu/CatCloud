@@ -698,6 +698,8 @@ class AppViewModel(private val appContext: Context) {
                 val defaults = AppSettings()
                 val next = _state.value.settings.copy(
                     theme = defaults.theme,
+                    themeScheduleMode = defaults.themeScheduleMode,
+                    themeSolarCityId = defaults.themeSolarCityId,
                     themeLightStart = defaults.themeLightStart,
                     themeWarmDarkStart = defaults.themeWarmDarkStart,
                     themeMidnightStart = defaults.themeMidnightStart,

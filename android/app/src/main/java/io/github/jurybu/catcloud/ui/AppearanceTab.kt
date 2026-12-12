@@ -7,6 +7,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +31,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -53,8 +55,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -68,7 +75,13 @@ import io.github.jurybu.catcloud.ui.theme.DawnLightPalette
 import io.github.jurybu.catcloud.ui.theme.FloatingNavBarBottomClearance
 import io.github.jurybu.catcloud.ui.theme.GlassCard
 import io.github.jurybu.catcloud.ui.theme.LocalCatPalette
+import io.github.jurybu.catcloud.ui.theme.LocalClockMinuteOfDay
+import io.github.jurybu.catcloud.ui.theme.LocalSolarSchedule
 import io.github.jurybu.catcloud.ui.theme.MidnightBluePalette
+import io.github.jurybu.catcloud.ui.theme.SOLAR_CITY_PRESETS
+import io.github.jurybu.catcloud.ui.theme.SolarCityPreset
+import io.github.jurybu.catcloud.ui.theme.SolarDaySchedule
+import io.github.jurybu.catcloud.ui.theme.SolarScheduleCalculator
 import io.github.jurybu.catcloud.ui.theme.ThemeScheduleResolver
 import io.github.jurybu.catcloud.ui.theme.WALLPAPER_PRESETS
 import io.github.jurybu.catcloud.ui.theme.WallpaperBackdrop
@@ -77,7 +90,9 @@ import io.github.jurybu.catcloud.ui.theme.WallpaperPresetSpec
 import io.github.jurybu.catcloud.ui.theme.WarmDarkPalette
 import java.util.Calendar
 import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 private enum class ScheduleSlot(val title: String, val subtitle: String, val accentColor: Color) {
     LIGHT("晨曦浅色起始", "日间清透宣纸暖白", DawnLightPalette.accentStarBlue),
@@ -91,6 +106,17 @@ private val HALF_HOUR_OPTIONS: List<String> = (0 until 48).map { idx ->
     String.format(Locale.US, "%02d:%02d", h, m)
 }
 
+private val FEATURED_SOLAR_CITY_IDS: Set<String> = setOf(
+    "auto_tz",
+    "nanjing",
+    "beijing",
+    "shanghai",
+    "hangzhou",
+    "guangzhou",
+    "chengdu",
+    "urumqi",
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AppearanceTab(
@@ -103,8 +129,14 @@ fun AppearanceTab(
     onResetDefaults: (() -> Unit)? = null,
 ) {
     val palette = LocalCatPalette.current
+    val currentScheduleMode = SolarScheduleCalculator.normalizeScheduleMode(settings.themeScheduleMode)
+    val currentSolarCityId = SolarScheduleCalculator.normalizeCityId(settings.themeSolarCityId)
+    val isAutoSolarTheme = settings.theme == ThemePreference.AUTO_DAY_NIGHT &&
+        currentScheduleMode == SolarScheduleCalculator.MODE_SOLAR
     var editingSlot by remember { mutableStateOf<ScheduleSlot?>(null) }
     var showResetConfirm by remember { mutableStateOf(false) }
+    var cityListExpanded by remember { mutableStateOf(false) }
+    var wallpaperCityExpanded by remember { mutableStateOf(false) }
 
     // Keep synchronous reference to the newest preview settings so Slider onValueChangeFinished
     // commits the exact final value even if finger-up arrives before parent recomposition settles.
@@ -285,74 +317,43 @@ fun AppearanceTab(
                             HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
                             Spacer(Modifier.height(12.dp))
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = "三时段昼夜切换时刻（当地时间）",
-                                    color = palette.textPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                val nowText = remember {
-                                    val cal = Calendar.getInstance()
-                                    String.format(
-                                        Locale.US,
-                                        "%02d:%02d",
-                                        cal.get(Calendar.HOUR_OF_DAY),
-                                        cal.get(Calendar.MINUTE),
-                                    )
-                                }
-                                Text(
-                                    text = nowText,
-                                    color = palette.textSecondary,
-                                    fontSize = 11.sp,
-                                )
-                            }
-
-                            Spacer(Modifier.height(10.dp))
-
-                            DayNightTimelineBar(
-                                lightStartHhmm = settings.themeLightStart,
-                                warmDarkStartHhmm = settings.themeWarmDarkStart,
-                                midnightStartHhmm = settings.themeMidnightStart,
+                            ScheduleModeSegmentedControl(
+                                selectedMode = currentScheduleMode,
+                                onSelectMode = { nextMode ->
+                                    if (currentScheduleMode != nextMode) {
+                                        onCommitSettings(settings.copy(themeScheduleMode = nextMode))
+                                    }
+                                },
                             )
 
                             Spacer(Modifier.height(12.dp))
 
-                            ScheduleTimeRow(
-                                slot = ScheduleSlot.LIGHT,
-                                hhmm = settings.themeLightStart,
-                                onClick = { editingSlot = ScheduleSlot.LIGHT },
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            ScheduleTimeRow(
-                                slot = ScheduleSlot.WARM_DARK,
-                                hhmm = settings.themeWarmDarkStart,
-                                onClick = { editingSlot = ScheduleSlot.WARM_DARK },
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            ScheduleTimeRow(
-                                slot = ScheduleSlot.MIDNIGHT,
-                                hhmm = settings.themeMidnightStart,
-                                onClick = { editingSlot = ScheduleSlot.MIDNIGHT },
-                            )
-
-                            Spacer(Modifier.height(10.dp))
-                            Text(
-                                text = "纯本地时区计算，零网络请求与定位偷跑。",
-                                color = palette.textSecondary,
-                                fontSize = 11.sp,
-                            )
+                            if (currentScheduleMode == SolarScheduleCalculator.MODE_SOLAR) {
+                                LiveSolarScheduleSection(
+                                    currentSolarCityId = currentSolarCityId,
+                                    cityListExpanded = cityListExpanded,
+                                    onToggleExpanded = { cityListExpanded = !cityListExpanded },
+                                    onSelectCity = { cityId ->
+                                        if (currentSolarCityId != cityId) {
+                                            onCommitSettings(settings.copy(themeSolarCityId = cityId))
+                                        }
+                                    },
+                                )
+                            } else {
+                                LiveFixedScheduleSection(
+                                    lightStartHhmm = settings.themeLightStart,
+                                    warmDarkStartHhmm = settings.themeWarmDarkStart,
+                                    midnightStartHhmm = settings.themeMidnightStart,
+                                    onEditSlot = { editingSlot = it },
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Card 3: Full-Screen Wallpaper (6 Built-in Procedural Presets + Custom Gallery Picker)
+        // Card 3: Full-Screen Wallpaper (7 Built-in Procedural Presets + Custom Gallery Picker)
         item {
             GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
                 Column(modifier = Modifier.padding(14.dp)) {
@@ -409,6 +410,20 @@ fun AppearanceTab(
                                 }
                             }
                         }
+                    }
+
+                    val showWallpaperSolarCityBar = settings.wallpaperPresetId == "preset:solar-sky" && !isAutoSolarTheme
+                    AnimatedVisibility(visible = showWallpaperSolarCityBar) {
+                        WallpaperSolarCityQuickBar(
+                            currentSolarCityId = currentSolarCityId,
+                            expanded = wallpaperCityExpanded,
+                            onToggleExpanded = { wallpaperCityExpanded = !wallpaperCityExpanded },
+                            onSelectCity = { cityId ->
+                                if (currentSolarCityId != cityId) {
+                                    onCommitSettings(settings.copy(themeSolarCityId = cityId))
+                                }
+                            },
+                        )
                     }
 
                     val hasCustomFile = settings.customWallpaperFile.isNotBlank()
@@ -707,7 +722,7 @@ fun AppearanceTab(
             onDismissRequest = { showResetConfirm = false },
             title = { Text("恢复默认外观？") },
             text = {
-                Text("将重置主题模式、三时段昼夜时间、壁纸与玻璃透明度为默认配置，不影响节点与网络设置。")
+                Text("将重置主题模式、自动昼夜日程、壁纸与玻璃透明度为默认配置，不影响节点与网络设置。")
             },
             confirmButton = {
                 Button(onClick = {
@@ -718,6 +733,8 @@ fun AppearanceTab(
                         val defaults = AppSettings()
                         val resetSettings = settings.copy(
                             theme = defaults.theme,
+                            themeScheduleMode = defaults.themeScheduleMode,
+                            themeSolarCityId = defaults.themeSolarCityId,
                             themeLightStart = defaults.themeLightStart,
                             themeWarmDarkStart = defaults.themeWarmDarkStart,
                             themeMidnightStart = defaults.themeMidnightStart,
@@ -988,16 +1005,768 @@ private fun ThemeChoiceChip(
 }
 
 @Composable
+private fun ScheduleModeSegmentedControl(
+    selectedMode: String,
+    onSelectMode: (String) -> Unit,
+) {
+    val palette = LocalCatPalette.current
+    val selectedTextColor = if (palette.resolvedTheme == ResolvedCatTheme.DAWN_LIGHT) {
+        Color.White
+    } else {
+        Color(0xFF10151F)
+    }
+    val options = listOf(
+        SolarScheduleCalculator.MODE_SOLAR to "真实日出日落",
+        SolarScheduleCalculator.MODE_FIXED to "固定时刻",
+    )
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(13.dp),
+        color = palette.surfaceElevated.copy(alpha = 0.72f),
+        border = BorderStroke(1.dp, palette.border.copy(alpha = 0.8f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            options.forEach { (mode, label) ->
+                val selected = selectedMode == mode
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (selected) palette.accentStarBlue else Color.Transparent)
+                        .clickable { onSelectMode(mode) }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        color = if (selected) selectedTextColor else palette.textSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LiveSolarScheduleSection(
+    currentSolarCityId: String,
+    cityListExpanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onSelectCity: (String) -> Unit,
+) {
+    val palette = LocalCatPalette.current
+    val providedSolar = LocalSolarSchedule.current?.takeIf { it.cityId == currentSolarCityId }
+    val liveSolarSchedule = providedSolar ?: run {
+        val fallbackMinute = LocalClockMinuteOfDay.current
+        remember(currentSolarCityId, fallbackMinute) {
+            SolarScheduleCalculator.calculateForCalendar(currentSolarCityId)
+        }
+    }
+    val localTzOffsetMinutes = remember(liveSolarSchedule.evaluatedMinuteOfDay, currentSolarCityId) {
+        val cal = Calendar.getInstance()
+        (cal.get(Calendar.ZONE_OFFSET) + cal.get(Calendar.DST_OFFSET)) / 60_000
+    }
+    val isCrossTimezone = liveSolarSchedule.cityId != SolarScheduleCalculator.AUTO_CITY_ID &&
+        liveSolarSchedule.timeZoneOffsetMinutes != localTzOffsetMinutes
+
+    SolarArcScheduleCard(
+        solar = liveSolarSchedule,
+        currentMinuteOfDay = liveSolarSchedule.evaluatedMinuteOfDay,
+        isCrossTimezone = isCrossTimezone,
+    )
+
+    Spacer(Modifier.height(12.dp))
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "校准城市（离线经纬度）",
+            color = palette.textPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        Text(
+            text = if (cityListExpanded) {
+                "收起"
+            } else {
+                "全部 ${SOLAR_CITY_PRESETS.size} 城"
+            },
+            color = palette.accentStarBlue,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onToggleExpanded)
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
+
+    Spacer(Modifier.height(8.dp))
+
+    val visibleCities = remember(cityListExpanded, currentSolarCityId) {
+        if (cityListExpanded) {
+            SOLAR_CITY_PRESETS
+        } else {
+            val featured = SOLAR_CITY_PRESETS.filter {
+                it.id in FEATURED_SOLAR_CITY_IDS
+            }
+            if (featured.any { it.id == currentSolarCityId }) {
+                featured
+            } else {
+                featured + SolarScheduleCalculator.findCity(currentSolarCityId)
+            }
+        }
+    }
+
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        visibleCities.forEach { city ->
+            SolarCityChip(
+                city = city,
+                selected = city.id == currentSolarCityId,
+                onClick = { onSelectCity(city.id) },
+            )
+        }
+    }
+
+    Spacer(Modifier.height(10.dp))
+    Text(
+        text = if (isCrossTimezone) {
+            "已按${liveSolarSchedule.cityName}当地时间（含夏令时）同步日出日落，纯离线计算零网络零定位。"
+        } else {
+            "纯离线 NOAA 天文公式计算，零网络请求与定位权限弹窗。"
+        },
+        color = palette.textSecondary,
+        fontSize = 11.sp,
+    )
+}
+
+@Composable
+private fun LiveFixedScheduleSection(
+    lightStartHhmm: String,
+    warmDarkStartHhmm: String,
+    midnightStartHhmm: String,
+    onEditSlot: (ScheduleSlot) -> Unit,
+) {
+    val palette = LocalCatPalette.current
+    val liveClockMinute = LocalClockMinuteOfDay.current
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "三时段昼夜切换时刻（当地时间）",
+            color = palette.textPrimary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        Text(
+            text = SolarScheduleCalculator.formatMinuteOfDay(liveClockMinute),
+            color = palette.textSecondary,
+            fontSize = 11.sp,
+        )
+    }
+
+    Spacer(Modifier.height(10.dp))
+
+    DayNightTimelineBar(
+        lightStartHhmm = lightStartHhmm,
+        warmDarkStartHhmm = warmDarkStartHhmm,
+        midnightStartHhmm = midnightStartHhmm,
+        nowMinute = liveClockMinute,
+    )
+
+    Spacer(Modifier.height(12.dp))
+
+    ScheduleTimeRow(
+        slot = ScheduleSlot.LIGHT,
+        hhmm = lightStartHhmm,
+        onClick = { onEditSlot(ScheduleSlot.LIGHT) },
+    )
+    Spacer(Modifier.height(8.dp))
+    ScheduleTimeRow(
+        slot = ScheduleSlot.WARM_DARK,
+        hhmm = warmDarkStartHhmm,
+        onClick = { onEditSlot(ScheduleSlot.WARM_DARK) },
+    )
+    Spacer(Modifier.height(8.dp))
+    ScheduleTimeRow(
+        slot = ScheduleSlot.MIDNIGHT,
+        hhmm = midnightStartHhmm,
+        onClick = { onEditSlot(ScheduleSlot.MIDNIGHT) },
+    )
+
+    Spacer(Modifier.height(10.dp))
+    Text(
+        text = "纯本地时区计算，零网络请求与定位偷跑。",
+        color = palette.textSecondary,
+        fontSize = 11.sp,
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WallpaperSolarCityQuickBar(
+    currentSolarCityId: String,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onSelectCity: (String) -> Unit,
+) {
+    val palette = LocalCatPalette.current
+    val providedSolar = LocalSolarSchedule.current?.takeIf { it.cityId == currentSolarCityId }
+    val liveSolar = providedSolar ?: run {
+        val fallbackMinute = LocalClockMinuteOfDay.current
+        remember(currentSolarCityId, fallbackMinute) {
+            SolarScheduleCalculator.calculateForCalendar(currentSolarCityId)
+        }
+    }
+    val compactCities = remember(currentSolarCityId) {
+        val featured = SOLAR_CITY_PRESETS.filter { it.id in FEATURED_SOLAR_CITY_IDS }
+        if (featured.any { it.id == currentSolarCityId }) {
+            featured
+        } else {
+            val selectedCity = SolarScheduleCalculator.findCity(currentSolarCityId)
+            val autoCity = featured.firstOrNull { it.id == SolarScheduleCalculator.AUTO_CITY_ID }
+            val rest = featured.filter { it.id != SolarScheduleCalculator.AUTO_CITY_ID }
+            if (autoCity != null) listOf(autoCity, selectedCity) + rest else listOf(selectedCity) + rest
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Spacer(Modifier.height(12.dp))
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            color = palette.surfaceElevated.copy(alpha = 0.56f),
+            border = BorderStroke(1.dp, palette.border.copy(alpha = 0.75f)),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "昼夜晴空参考城市 · ${liveSolar.cityName}（${liveSolar.sunriseHhmm}–${liveSolar.sunsetHhmm}）",
+                        color = palette.textPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (expanded) "收起" else "全部 ${SOLAR_CITY_PRESETS.size} 城",
+                        color = palette.accentStarBlue,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onToggleExpanded)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                if (expanded) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        SOLAR_CITY_PRESETS.forEach { city ->
+                            SolarCityChip(
+                                city = city,
+                                selected = city.id == currentSolarCityId,
+                                onClick = { onSelectCity(city.id) },
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        compactCities.forEach { city ->
+                            SolarCityChip(
+                                city = city,
+                                selected = city.id == currentSolarCityId,
+                                onClick = { onSelectCity(city.id) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SolarArcScheduleCard(
+    solar: SolarDaySchedule,
+    currentMinuteOfDay: Int = solar.evaluatedMinuteOfDay,
+    isCrossTimezone: Boolean = false,
+) {
+    val palette = LocalCatPalette.current
+    val displayMinute = ((currentMinuteOfDay % 1440) + 1440) % 1440
+    val isDaytimeNow = solar.sunsetMinute > solar.sunriseMinute &&
+        displayMinute in solar.sunriseMinute until solar.sunsetMinute
+    val displayElevationDeg = solar.solarElevationDeg.roundToInt().coerceAtLeast(0)
+    val nowFormatted = SolarScheduleCalculator.formatMinuteOfDay(displayMinute)
+    val statusBadge = when {
+        solar.isPolarFallback -> "极区回退"
+        isDaytimeNow -> "日间 · 仰角 ${displayElevationDeg}°"
+        displayMinute in solar.sunsetMinute until solar.midnightMinute -> "暮色时段"
+        else -> "星夜时段"
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = palette.surfaceElevated.copy(alpha = 0.62f),
+        border = BorderStroke(1.dp, palette.border.copy(alpha = 0.8f)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.accentStarBlue.copy(alpha = 0.16f),
+                    ) {
+                        Text(
+                            text = solar.cityName,
+                            color = palette.accentStarBlue,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                    Text(
+                        text = statusBadge,
+                        color = palette.textSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (isCrossTimezone) "当地 $nowFormatted" else nowFormatted,
+                    color = palette.textPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            val canvasBackdropTop = if (palette.isDark) Color(0xFF0E172A) else Color(0xFFE7F0FB)
+            val canvasBackdropBottom = if (palette.isDark) Color(0xFF1A2233) else Color(0xFFF6EFE2)
+            val horizonLineColor = palette.textSecondary.copy(alpha = 0.35f)
+            val nightArcColor = if (palette.isDark) {
+                Color(0xFF5D7BB8).copy(alpha = 0.55f)
+            } else {
+                Color(0xFF5E739B).copy(alpha = 0.48f)
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(112.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(canvasBackdropTop, canvasBackdropBottom),
+                        ),
+                    ),
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    if (w <= 0f || h <= 0f) return@Canvas
+
+                    val padX = 14.dp.toPx()
+                    val usableW = (w - padX * 2f).coerceAtLeast(1f)
+                    val horizonY = h * 0.67f
+                    val dayAmp = h * 0.48f
+                    val nightAmp = h * 0.21f
+
+                    val sr = solar.sunriseMinute.toFloat()
+                    val ss = solar.sunsetMinute.toFloat()
+                    val md = solar.midnightMinute.toFloat()
+                    val daySpan = (ss - sr).coerceAtLeast(60f)
+                    val nightSpan = (1440f - daySpan).coerceAtLeast(60f)
+
+                    fun xOf(minute: Float): Float =
+                        padX + (minute.coerceIn(0f, 1440f) / 1440f) * usableW
+
+                    fun yOf(minute: Float): Float {
+                        val m = minute.coerceIn(0f, 1440f)
+                        return if (m in sr..ss) {
+                            val p = ((m - sr) / daySpan).coerceIn(0f, 1f)
+                            horizonY - sin(PI * p.toDouble()).toFloat() * dayAmp
+                        } else {
+                            val nightElapsed = if (m >= ss) m - ss else (1440f - ss) + m
+                            val np = (nightElapsed / nightSpan).coerceIn(0f, 1f)
+                            horizonY + sin(PI * np.toDouble()).toFloat() * nightAmp
+                        }
+                    }
+
+                    // Soft sunlit glow fill beneath daytime arc
+                    val dayFillPath = Path().apply {
+                        moveTo(xOf(sr), horizonY)
+                        val steps = 40
+                        for (i in 0..steps) {
+                            val m = sr + daySpan * (i.toFloat() / steps.toFloat())
+                            lineTo(xOf(m), yOf(m))
+                        }
+                        lineTo(xOf(ss), horizonY)
+                        close()
+                    }
+                    drawPath(
+                        path = dayFillPath,
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                Color(0x4DF5B96B),
+                                Color(0x1E7EB8FA),
+                                Color.Transparent,
+                            ),
+                            startY = horizonY - dayAmp,
+                            endY = horizonY,
+                        ),
+                    )
+
+                    // Dashed horizon line
+                    drawLine(
+                        color = horizonLineColor,
+                        start = Offset(padX * 0.5f, horizonY),
+                        end = Offset(w - padX * 0.5f, horizonY),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(9f, 7f), 0f),
+                    )
+
+                    // Night arcs below horizon (pre-dawn and post-sunset)
+                    val nightStroke = Stroke(
+                        width = 1.8.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f),
+                    )
+                    if (sr > 0f) {
+                        val preDawnPath = Path().apply {
+                            val steps = 20
+                            for (i in 0..steps) {
+                                val m = sr * (i.toFloat() / steps.toFloat())
+                                val px = xOf(m)
+                                val py = yOf(m)
+                                if (i == 0) moveTo(px, py) else lineTo(px, py)
+                            }
+                        }
+                        drawPath(path = preDawnPath, color = nightArcColor, style = nightStroke)
+                    }
+                    if (ss < 1440f) {
+                        val postSunsetPath = Path().apply {
+                            val steps = 20
+                            for (i in 0..steps) {
+                                val m = ss + (1440f - ss) * (i.toFloat() / steps.toFloat())
+                                val px = xOf(m)
+                                val py = yOf(m)
+                                if (i == 0) moveTo(px, py) else lineTo(px, py)
+                            }
+                        }
+                        drawPath(path = postSunsetPath, color = nightArcColor, style = nightStroke)
+                    }
+
+                    // Daytime solar arc with dawn -> clear sky -> sunset gradient
+                    val dayArcPath = Path().apply {
+                        val steps = 44
+                        for (i in 0..steps) {
+                            val m = sr + daySpan * (i.toFloat() / steps.toFloat())
+                            val px = xOf(m)
+                            val py = yOf(m)
+                            if (i == 0) moveTo(px, py) else lineTo(px, py)
+                        }
+                    }
+                    drawPath(
+                        path = dayArcPath,
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(
+                                Color(0xFFF6C47B),
+                                Color(0xFF5FA8F5),
+                                Color(0xFFED8E5A),
+                            ),
+                            startX = xOf(sr),
+                            endX = xOf(ss),
+                        ),
+                        style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round),
+                    )
+
+                    // Key schedule anchor dots (sunrise, sunset, midnight)
+                    val anchorRadius = 3.2.dp.toPx()
+                    drawCircle(
+                        color = Color(0xFFF5B85C),
+                        radius = anchorRadius,
+                        center = Offset(xOf(sr), horizonY),
+                    )
+                    drawCircle(
+                        color = Color(0xFFE68352),
+                        radius = anchorRadius,
+                        center = Offset(xOf(ss), horizonY),
+                    )
+                    drawCircle(
+                        color = Color(0xFF60A5FA),
+                        radius = anchorRadius,
+                        center = Offset(xOf(md), yOf(md)),
+                    )
+
+                    // Current-time celestial marker (glowing sun by day, glowing crescent moon at night)
+                    val nowM = displayMinute.toFloat()
+                    val nowX = xOf(nowM)
+                    val nowY = yOf(nowM)
+
+                    drawLine(
+                        color = palette.accentStarBlue.copy(alpha = 0.36f),
+                        start = Offset(nowX, nowY),
+                        end = Offset(nowX, horizonY),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f), 0f),
+                    )
+
+                    if (isDaytimeNow) {
+                        val haloR = 16.dp.toPx()
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    Color(0xAAFFD27D),
+                                    Color(0x38FFA84D),
+                                    Color.Transparent,
+                                ),
+                                center = Offset(nowX, nowY),
+                                radius = haloR,
+                            ),
+                            radius = haloR,
+                            center = Offset(nowX, nowY),
+                        )
+                        drawCircle(
+                            color = Color(0xFFFFC966),
+                            radius = 6.5.dp.toPx(),
+                            center = Offset(nowX, nowY),
+                        )
+                        drawCircle(
+                            color = Color(0xFFFFF8E2),
+                            radius = 3.6.dp.toPx(),
+                            center = Offset(nowX, nowY),
+                        )
+                    } else {
+                        val moonHaloR = 15.dp.toPx()
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    Color(0x8889B8FF),
+                                    Color(0x2860A5FA),
+                                    Color.Transparent,
+                                ),
+                                center = Offset(nowX, nowY),
+                                radius = moonHaloR,
+                            ),
+                            radius = moonHaloR,
+                            center = Offset(nowX, nowY),
+                        )
+                        val moonR = 5.4.dp.toPx()
+                        val moonPath = Path().apply {
+                            moveTo(nowX + moonR * 0.25f, nowY - moonR * 0.92f)
+                            cubicTo(
+                                nowX - moonR * 1.05f,
+                                nowY - moonR * 0.65f,
+                                nowX - moonR * 1.05f,
+                                nowY + moonR * 0.72f,
+                                nowX + moonR * 0.35f,
+                                nowY + moonR * 0.92f,
+                            )
+                            cubicTo(
+                                nowX - moonR * 0.30f,
+                                nowY + moonR * 0.40f,
+                                nowX - moonR * 0.30f,
+                                nowY - moonR * 0.40f,
+                                nowX + moonR * 0.25f,
+                                nowY - moonR * 0.92f,
+                            )
+                            close()
+                        }
+                        drawPath(path = moonPath, color = Color(0xFFEAF3FF))
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            Text(
+                text = "日出 ${solar.sunriseHhmm} · 日落 ${solar.sunsetHhmm} · 深夜 ${solar.midnightHhmm}",
+                color = palette.textPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Spacer(Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                SolarPhasePill(
+                    dotColor = Color(0xFFF5B85C),
+                    title = "晨曦浅色",
+                    timeText = solar.sunriseHhmm,
+                    modifier = Modifier.weight(1f),
+                )
+                SolarPhasePill(
+                    dotColor = Color(0xFFE68352),
+                    title = "深苔暖金",
+                    timeText = solar.sunsetHhmm,
+                    modifier = Modifier.weight(1f),
+                )
+                SolarPhasePill(
+                    dotColor = Color(0xFF60A5FA),
+                    title = "午夜星蓝",
+                    timeText = solar.midnightHhmm,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SolarPhasePill(
+    dotColor: Color,
+    title: String,
+    timeText: String,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalCatPalette.current
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = palette.surface.copy(alpha = 0.72f),
+        border = BorderStroke(1.dp, palette.border.copy(alpha = 0.65f)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+                Text(
+                    text = title,
+                    color = palette.textSecondary,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = timeText,
+                color = palette.textPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SolarCityChip(
+    city: SolarCityPreset,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val palette = LocalCatPalette.current
+    val selectedTextColor = if (palette.resolvedTheme == ResolvedCatTheme.DAWN_LIGHT) {
+        Color.White
+    } else {
+        Color(0xFF10151F)
+    }
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(999.dp),
+        color = if (selected) palette.accentStarBlue else palette.surfaceElevated.copy(alpha = 0.70f),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) palette.accentStarBlue else palette.border.copy(alpha = 0.8f),
+        ),
+    ) {
+        Text(
+            text = city.name,
+            color = if (selected) selectedTextColor else palette.textPrimary,
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+        )
+    }
+}
+
+@Composable
 private fun DayNightTimelineBar(
     lightStartHhmm: String,
     warmDarkStartHhmm: String,
     midnightStartHhmm: String,
+    nowMinute: Int,
 ) {
     val palette = LocalCatPalette.current
-    val nowMinute = remember {
-        val cal = Calendar.getInstance()
-        cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
-    }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Box(

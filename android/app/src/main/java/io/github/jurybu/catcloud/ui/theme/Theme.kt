@@ -12,11 +12,13 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -24,6 +26,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.jurybu.catcloud.data.AppSettings
 import io.github.jurybu.catcloud.data.ResolvedCatTheme
 import io.github.jurybu.catcloud.data.ThemePreference
@@ -31,7 +36,8 @@ import kotlinx.coroutines.delay
 import java.util.Calendar
 
 /**
- * Pure JVM 3-segment local-timezone day/night theme scheduler.
+ * Pure JVM 3-segment day/night theme scheduler supporting both offline NOAA solar sunrise/sunset
+ * and user-customized fixed local-clock schedules.
  * Zero network requests, zero location permissions, zero Android framework dependencies.
  */
 object ThemeScheduleResolver {
@@ -62,38 +68,99 @@ object ThemeScheduleResolver {
         ThemePreference.WARM_DARK -> ResolvedCatTheme.WARM_DARK
         ThemePreference.MIDNIGHT_BLUE -> ResolvedCatTheme.MIDNIGHT_BLUE
         ThemePreference.SYSTEM -> if (systemIsDark) ResolvedCatTheme.MIDNIGHT_BLUE else ResolvedCatTheme.DAWN_LIGHT
-        ThemePreference.AUTO_DAY_NIGHT -> {
-            val normalizedMinute = ((currentMinuteOfDay % MINUTES_PER_DAY) + MINUTES_PER_DAY) % MINUTES_PER_DAY
-            val schedulePoints = listOf(
-                parseMinutesOfDay(lightStartHhmm, DEFAULT_LIGHT_MINUTES) to ResolvedCatTheme.DAWN_LIGHT,
-                parseMinutesOfDay(warmDarkStartHhmm, DEFAULT_WARM_DARK_MINUTES) to ResolvedCatTheme.WARM_DARK,
-                parseMinutesOfDay(midnightStartHhmm, DEFAULT_MIDNIGHT_MINUTES) to ResolvedCatTheme.MIDNIGHT_BLUE,
-            ).sortedBy { it.first }
+        ThemePreference.AUTO_DAY_NIGHT -> resolveFromMinutePoints(
+            lightStartMinute = parseMinutesOfDay(lightStartHhmm, DEFAULT_LIGHT_MINUTES),
+            warmDarkStartMinute = parseMinutesOfDay(warmDarkStartHhmm, DEFAULT_WARM_DARK_MINUTES),
+            midnightStartMinute = parseMinutesOfDay(midnightStartHhmm, DEFAULT_MIDNIGHT_MINUTES),
+            currentMinuteOfDay = currentMinuteOfDay,
+        )
+    }
 
-            var active = schedulePoints.last().second
-            for ((startMinute, theme) in schedulePoints) {
-                if (normalizedMinute >= startMinute) {
-                    active = theme
-                }
-            }
-            active
+    fun resolveTheme(
+        preference: ThemePreference,
+        scheduleMode: String,
+        solarCityId: String,
+        lightStartHhmm: String,
+        warmDarkStartHhmm: String,
+        midnightStartHhmm: String,
+        systemIsDark: Boolean,
+        nowCalendar: Calendar = Calendar.getInstance(),
+    ): ResolvedCatTheme {
+        val minuteOfDay = nowCalendar.get(Calendar.HOUR_OF_DAY) * 60 + nowCalendar.get(Calendar.MINUTE)
+        if (preference != ThemePreference.AUTO_DAY_NIGHT) {
+            return resolveTheme(
+                preference = preference,
+                lightStartHhmm = lightStartHhmm,
+                warmDarkStartHhmm = warmDarkStartHhmm,
+                midnightStartHhmm = midnightStartHhmm,
+                systemIsDark = systemIsDark,
+                currentMinuteOfDay = minuteOfDay,
+            )
+        }
+        val normalizedMode = SolarScheduleCalculator.normalizeScheduleMode(scheduleMode)
+        return if (normalizedMode == SolarScheduleCalculator.MODE_SOLAR) {
+            val solar = SolarScheduleCalculator.calculateForCalendar(
+                cityId = solarCityId,
+                calendar = nowCalendar,
+            )
+            resolveForSolarSchedule(solar, solar.evaluatedMinuteOfDay)
+        } else {
+            resolveTheme(
+                preference = preference,
+                lightStartHhmm = lightStartHhmm,
+                warmDarkStartHhmm = warmDarkStartHhmm,
+                midnightStartHhmm = midnightStartHhmm,
+                systemIsDark = systemIsDark,
+                currentMinuteOfDay = minuteOfDay,
+            )
         }
     }
+
+    fun resolveForSolarSchedule(
+        solar: SolarDaySchedule,
+        currentMinuteOfDay: Int,
+    ): ResolvedCatTheme = resolveFromMinutePoints(
+        lightStartMinute = solar.sunriseMinute,
+        warmDarkStartMinute = solar.sunsetMinute,
+        midnightStartMinute = solar.midnightMinute,
+        currentMinuteOfDay = currentMinuteOfDay,
+    )
 
     fun resolveCurrentTheme(
         settings: AppSettings,
         systemIsDark: Boolean,
         nowCalendar: Calendar = Calendar.getInstance(),
+    ): ResolvedCatTheme = resolveTheme(
+        preference = settings.theme,
+        scheduleMode = settings.themeScheduleMode,
+        solarCityId = settings.themeSolarCityId,
+        lightStartHhmm = settings.themeLightStart,
+        warmDarkStartHhmm = settings.themeWarmDarkStart,
+        midnightStartHhmm = settings.themeMidnightStart,
+        systemIsDark = systemIsDark,
+        nowCalendar = nowCalendar,
+    )
+
+    private fun resolveFromMinutePoints(
+        lightStartMinute: Int,
+        warmDarkStartMinute: Int,
+        midnightStartMinute: Int,
+        currentMinuteOfDay: Int,
     ): ResolvedCatTheme {
-        val minuteOfDay = nowCalendar.get(Calendar.HOUR_OF_DAY) * 60 + nowCalendar.get(Calendar.MINUTE)
-        return resolveTheme(
-            preference = settings.theme,
-            lightStartHhmm = settings.themeLightStart,
-            warmDarkStartHhmm = settings.themeWarmDarkStart,
-            midnightStartHhmm = settings.themeMidnightStart,
-            systemIsDark = systemIsDark,
-            currentMinuteOfDay = minuteOfDay,
-        )
+        val normalizedMinute = ((currentMinuteOfDay % MINUTES_PER_DAY) + MINUTES_PER_DAY) % MINUTES_PER_DAY
+        val schedulePoints = listOf(
+            lightStartMinute to ResolvedCatTheme.DAWN_LIGHT,
+            warmDarkStartMinute to ResolvedCatTheme.WARM_DARK,
+            midnightStartMinute to ResolvedCatTheme.MIDNIGHT_BLUE,
+        ).sortedBy { it.first }
+
+        var active = schedulePoints.last().second
+        for ((startMinute, theme) in schedulePoints) {
+            if (normalizedMinute >= startMinute) {
+                active = theme
+            }
+        }
+        return active
     }
 }
 
@@ -203,6 +270,18 @@ fun paletteForTheme(resolved: ResolvedCatTheme): CatCloudPalette = when (resolve
 }
 
 val LocalCatPalette = staticCompositionLocalOf { MidnightBluePalette }
+val LocalSolarSchedule = compositionLocalOf<SolarDaySchedule?> { null }
+val LocalClockMinuteOfDay = compositionLocalOf { 12 * 60 }
+
+@Immutable
+private data class LocalClockMinute(
+    val year: Int,
+    val month: Int,
+    val dayOfMonth: Int,
+    val minuteOfDay: Int,
+    val tzOffsetMinutes: Int,
+    val epochMinute: Long,
+)
 
 @Composable
 fun CatCloudTheme(
@@ -210,42 +289,81 @@ fun CatCloudTheme(
     content: @Composable () -> Unit,
 ) {
     val systemIsDark = isSystemInDarkTheme()
-    var currentMinuteOfDay by remember {
-        mutableIntStateOf(currentLocalMinuteOfDay())
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var clockMinute by remember {
+        mutableStateOf(captureLocalClockMinute())
+    }
+    val needsMinuteTicker = settings.theme == ThemePreference.AUTO_DAY_NIGHT ||
+        settings.wallpaperPresetId == "preset:solar-sky"
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val updated = captureLocalClockMinute()
+                if (updated != clockMinute) {
+                    clockMinute = updated
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
-    LaunchedEffect(settings.theme) {
-        if (settings.theme != ThemePreference.AUTO_DAY_NIGHT) return@LaunchedEffect
-        val initial = currentLocalMinuteOfDay()
-        if (initial != currentMinuteOfDay) {
-            currentMinuteOfDay = initial
+    LaunchedEffect(needsMinuteTicker, settings.themeScheduleMode, settings.themeSolarCityId) {
+        val initial = captureLocalClockMinute()
+        if (initial != clockMinute) {
+            clockMinute = initial
         }
+        if (!needsMinuteTicker) return@LaunchedEffect
         while (true) {
             val waitMs = (60_000L - (System.currentTimeMillis() % 60_000L)).coerceIn(1_000L, 60_000L)
             delay(waitMs)
-            val updated = currentLocalMinuteOfDay()
-            if (updated != currentMinuteOfDay) {
-                currentMinuteOfDay = updated
+            val updated = captureLocalClockMinute()
+            if (updated != clockMinute) {
+                clockMinute = updated
             }
         }
     }
 
+    val solarSchedule = remember(settings.themeSolarCityId, clockMinute) {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = clockMinute.epochMinute * 60_000L
+        }
+        SolarScheduleCalculator.calculateForCalendar(
+            cityId = settings.themeSolarCityId,
+            calendar = cal,
+        )
+    }
+
     val resolvedTheme = remember(
         settings.theme,
+        settings.themeScheduleMode,
+        solarSchedule,
         settings.themeLightStart,
         settings.themeWarmDarkStart,
         settings.themeMidnightStart,
         systemIsDark,
-        currentMinuteOfDay,
+        clockMinute.minuteOfDay,
     ) {
-        ThemeScheduleResolver.resolveTheme(
-            preference = settings.theme,
-            lightStartHhmm = settings.themeLightStart,
-            warmDarkStartHhmm = settings.themeWarmDarkStart,
-            midnightStartHhmm = settings.themeMidnightStart,
-            systemIsDark = systemIsDark,
-            currentMinuteOfDay = currentMinuteOfDay,
-        )
+        if (settings.theme == ThemePreference.AUTO_DAY_NIGHT &&
+            SolarScheduleCalculator.normalizeScheduleMode(settings.themeScheduleMode) == SolarScheduleCalculator.MODE_SOLAR
+        ) {
+            ThemeScheduleResolver.resolveForSolarSchedule(
+                solar = solarSchedule,
+                currentMinuteOfDay = solarSchedule.evaluatedMinuteOfDay,
+            )
+        } else {
+            ThemeScheduleResolver.resolveTheme(
+                preference = settings.theme,
+                lightStartHhmm = settings.themeLightStart,
+                warmDarkStartHhmm = settings.themeWarmDarkStart,
+                midnightStartHhmm = settings.themeMidnightStart,
+                systemIsDark = systemIsDark,
+                currentMinuteOfDay = clockMinute.minuteOfDay,
+            )
+        }
     }
 
     val palette = paletteForTheme(resolvedTheme)
@@ -319,6 +437,8 @@ fun CatCloudTheme(
     CompositionLocalProvider(
         LocalCatPalette provides palette,
         LocalCatGlassSettings provides glassSettings,
+        LocalSolarSchedule provides solarSchedule,
+        LocalClockMinuteOfDay provides clockMinute.minuteOfDay,
     ) {
         MaterialTheme(
             colorScheme = colorScheme,
@@ -338,9 +458,17 @@ fun CatCloudTheme(
     )
 }
 
-private fun currentLocalMinuteOfDay(): Int {
+private fun captureLocalClockMinute(): LocalClockMinute {
     val cal = Calendar.getInstance()
-    return cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+    val tzOffsetMinutes = (cal.get(Calendar.ZONE_OFFSET) + cal.get(Calendar.DST_OFFSET)) / 60_000
+    return LocalClockMinute(
+        year = cal.get(Calendar.YEAR),
+        month = cal.get(Calendar.MONTH) + 1,
+        dayOfMonth = cal.get(Calendar.DAY_OF_MONTH),
+        minuteOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE),
+        tzOffsetMinutes = tzOffsetMinutes,
+        epochMinute = cal.timeInMillis / 60_000L,
+    )
 }
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {

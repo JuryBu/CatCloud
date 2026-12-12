@@ -158,6 +158,7 @@ class ThemeScheduleTest {
     fun resolveCurrentThemeReadsCalendarHourAndMinute() {
         val settings = AppSettings(
             theme = ThemePreference.AUTO_DAY_NIGHT,
+            themeScheduleMode = "fixed",
             themeLightStart = "07:00",
             themeWarmDarkStart = "18:30",
             themeMidnightStart = "22:30",

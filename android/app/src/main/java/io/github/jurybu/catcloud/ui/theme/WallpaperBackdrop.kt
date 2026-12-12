@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import io.github.jurybu.catcloud.data.AppSettings
@@ -42,9 +43,12 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.util.Calendar
+import kotlin.math.PI
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @Immutable
 data class WallpaperPresetSpec(
@@ -56,6 +60,13 @@ data class WallpaperPresetSpec(
 )
 
 val WALLPAPER_PRESETS: List<WallpaperPresetSpec> = listOf(
+    WallpaperPresetSpec(
+        id = "preset:solar-sky",
+        label = "昼夜晴空",
+        subtitle = "随真实太阳高度渐变的晨昏星河",
+        previewColors = listOf(Color(0xFF3C82D4), Color(0xFFF3B387), Color(0xFF0F1E3D)),
+        recommendedTheme = ResolvedCatTheme.DAWN_LIGHT,
+    ),
     WallpaperPresetSpec(
         id = "preset:midnight-star",
         label = "午夜星海",
@@ -689,6 +700,169 @@ private val MOSS_MOTE_POINTS: List<StarPoint> = listOf(
     StarPoint(0.22f, 0.78f, 1.3f, 0.36f, warmTint = true),
 )
 
+@Immutable
+internal data class SolarSkyAtmosphere(
+    val zenith: Color,
+    val midSky: Color,
+    val horizon: Color,
+    val primaryGlow: Color,
+    val secondaryGlow: Color,
+    val starAlpha: Float,
+    val sunXFrac: Float,
+    val sunYFrac: Float,
+    val isDaytimeGlow: Boolean,
+)
+
+/**
+ * Pure 5-stage atmospheric sky interpolator driven by NOAA solar schedule and solar elevation:
+ * Dawn Pink-Gold -> Clear Azure Sky -> Sunset Tangerine-Violet -> Deep Moss Twilight -> Midnight Starfield.
+ */
+internal object SolarSkyPaletteResolver {
+
+    private data class SkyKeyframe(
+        val zenith: Color,
+        val midSky: Color,
+        val horizon: Color,
+        val primaryGlow: Color,
+        val secondaryGlow: Color,
+        val starAlpha: Float,
+    )
+
+    private val DAWN_PINK_GOLD = SkyKeyframe(
+        zenith = Color(0xFF4B6BA8),
+        midSky = Color(0xFFDE9A90),
+        horizon = Color(0xFFF8D29B),
+        primaryGlow = Color(0xB8FFD79A),
+        secondaryGlow = Color(0x6AF39FA8),
+        starAlpha = 0.14f,
+    )
+
+    private val CLEAR_AZURE_DAY = SkyKeyframe(
+        zenith = Color(0xFF3C82D4),
+        midSky = Color(0xFF88C2F6),
+        horizon = Color(0xFFEAF3FA),
+        primaryGlow = Color(0x99FFF7DC),
+        secondaryGlow = Color(0x5989CDFF),
+        starAlpha = 0.0f,
+    )
+
+    private val HIGH_NOON_AZURE_DAY = SkyKeyframe(
+        zenith = Color(0xFF2D76D1),
+        midSky = Color(0xFF79BAF7),
+        horizon = Color(0xFFEEF6FC),
+        primaryGlow = Color(0xADFFFBE8),
+        secondaryGlow = Color(0x6680C7FF),
+        starAlpha = 0.0f,
+    )
+
+    private val SUNSET_ORANGE_VIOLET = SkyKeyframe(
+        zenith = Color(0xFF2D2849),
+        midSky = Color(0xFF9C4D5C),
+        horizon = Color(0xFFEC965C),
+        primaryGlow = Color(0xBDFFB06B),
+        secondaryGlow = Color(0x669C6ADE),
+        starAlpha = 0.16f,
+    )
+
+    private val TWILIGHT_DEEP_MOSS = SkyKeyframe(
+        zenith = Color(0xFF111817),
+        midSky = Color(0xFF1F2A27),
+        horizon = Color(0xFF3B2F24),
+        primaryGlow = Color(0x5CE5B567),
+        secondaryGlow = Color(0x475E8C7D),
+        starAlpha = 0.48f,
+    )
+
+    private val MIDNIGHT_STARFIELD = SkyKeyframe(
+        zenith = Color(0xFF060C1C),
+        midSky = Color(0xFF0F1E3D),
+        horizon = Color(0xFF1A2F5A),
+        primaryGlow = Color(0x5C60A5FA),
+        secondaryGlow = Color(0x3CDFB782),
+        starAlpha = 1.0f,
+    )
+
+    fun resolve(schedule: SolarDaySchedule, minuteOfDay: Int): SolarSkyAtmosphere {
+        val m = (((minuteOfDay % 1440) + 1440) % 1440).toFloat()
+        val sr = schedule.sunriseMinute.toFloat()
+        val ss = schedule.sunsetMinute.toFloat()
+        val md = schedule.midnightMinute.toFloat()
+        val dayLen = (ss - sr).coerceAtLeast(120f)
+        val noon = (sr + ss) * 0.5f
+
+        val dawnStart = (sr - 55f).coerceAtLeast(0f)
+        val dawnPeak = (sr + 8f).coerceAtMost(noon - 10f)
+        val dayFull = (sr + min(dayLen * 0.22f, 95f)).coerceIn(dawnPeak + 1f, noon)
+        val sunsetStart = (ss - min(dayLen * 0.20f, 85f)).coerceIn(noon, (ss - 10f).coerceAtLeast(noon))
+        val sunsetPeak = (ss - 4f).coerceIn(sunsetStart + 1f, ss.coerceAtLeast(sunsetStart + 1f))
+        val twilightFull = (ss + 42f).coerceIn(
+            sunsetPeak + 1f,
+            (md - 10f).coerceAtLeast(sunsetPeak + 1f),
+        )
+        val midnightBlendStart = (md - 40f).coerceIn(twilightFull, md.coerceAtLeast(twilightFull))
+
+        // Modulate daytime sky clarity smoothly by instantaneous solar elevation
+        val elevBoost = ((schedule.solarElevationDeg - 20.0) / 55.0).toFloat().coerceIn(0f, 1f)
+        val dynamicDayFrame = blendKeyframes(CLEAR_AZURE_DAY, HIGH_NOON_AZURE_DAY, elevBoost)
+
+        val blended = when {
+            m < dawnStart -> MIDNIGHT_STARFIELD
+            m < dawnPeak -> blendKeyframes(MIDNIGHT_STARFIELD, DAWN_PINK_GOLD, smoothT(m, dawnStart, dawnPeak))
+            m < dayFull -> blendKeyframes(DAWN_PINK_GOLD, dynamicDayFrame, smoothT(m, dawnPeak, dayFull))
+            m < sunsetStart -> dynamicDayFrame
+            m < sunsetPeak -> blendKeyframes(dynamicDayFrame, SUNSET_ORANGE_VIOLET, smoothT(m, sunsetStart, sunsetPeak))
+            m < twilightFull -> blendKeyframes(SUNSET_ORANGE_VIOLET, TWILIGHT_DEEP_MOSS, smoothT(m, sunsetPeak, twilightFull))
+            m < midnightBlendStart -> TWILIGHT_DEEP_MOSS
+            m < md -> blendKeyframes(TWILIGHT_DEEP_MOSS, MIDNIGHT_STARFIELD, smoothT(m, midnightBlendStart, md))
+            else -> MIDNIGHT_STARFIELD
+        }
+
+        val normalizedMinute = ((minuteOfDay % 1440) + 1440) % 1440
+        val isDay = schedule.sunsetMinute > schedule.sunriseMinute &&
+            normalizedMinute in schedule.sunriseMinute until schedule.sunsetMinute
+        val (sunX, sunY) = when {
+            isDay -> {
+                val p = ((normalizedMinute - schedule.sunriseMinute).toFloat() / dayLen).coerceIn(0f, 1f)
+                val arcLift = sin(PI * p.toDouble()).toFloat().coerceIn(0f, 1f)
+                (0.14f + 0.72f * p) to (0.54f - 0.36f * arcLift)
+            }
+            m in dawnStart..sr -> 0.14f to 0.62f
+            m in ss..twilightFull -> 0.86f to 0.60f
+            else -> 0.24f to 0.20f
+        }
+
+        return SolarSkyAtmosphere(
+            zenith = blended.zenith,
+            midSky = blended.midSky,
+            horizon = blended.horizon,
+            primaryGlow = blended.primaryGlow,
+            secondaryGlow = blended.secondaryGlow,
+            starAlpha = blended.starAlpha.coerceIn(0f, 1f),
+            sunXFrac = sunX,
+            sunYFrac = sunY,
+            isDaytimeGlow = isDay,
+        )
+    }
+
+    private fun smoothT(x: Float, start: Float, end: Float): Float {
+        if (end <= start) return 1f
+        val t = ((x - start) / (end - start)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    private fun blendKeyframes(a: SkyKeyframe, b: SkyKeyframe, t: Float): SkyKeyframe {
+        val f = t.coerceIn(0f, 1f)
+        return SkyKeyframe(
+            zenith = lerp(a.zenith, b.zenith, f),
+            midSky = lerp(a.midSky, b.midSky, f),
+            horizon = lerp(a.horizon, b.horizon, f),
+            primaryGlow = lerp(a.primaryGlow, b.primaryGlow, f),
+            secondaryGlow = lerp(a.secondaryGlow, b.secondaryGlow, f),
+            starAlpha = a.starAlpha + (b.starAlpha - a.starAlpha) * f,
+        )
+    }
+}
+
 /**
  * Zero-bitmap procedural ambient wallpaper renderer using Compose Canvas and Brush.
  * Maintains 120Hz fluidity with zero APK asset footprint.
@@ -698,8 +872,123 @@ fun WallpaperPresetCanvas(
     presetId: String,
     modifier: Modifier = Modifier,
     isMiniPreview: Boolean = false,
+    solarSchedule: SolarDaySchedule? = null,
+    currentMinuteOfDay: Int? = null,
 ) {
-    val palette = LocalCatPalette.current
+    if (presetId == "preset:solar-sky") {
+        val providedSolar = solarSchedule ?: LocalSolarSchedule.current
+        val activeMinute = currentMinuteOfDay
+            ?: providedSolar?.evaluatedMinuteOfDay
+            ?: LocalClockMinuteOfDay.current
+        val activeSolar = providedSolar ?: remember(presetId, activeMinute) {
+            val normalized = ((activeMinute % 1440) + 1440) % 1440
+            val cal = Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, normalized / 60)
+                set(Calendar.MINUTE, normalized % 60)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            SolarScheduleCalculator.calculateForCalendar(null, cal)
+        }
+        val atm = remember(activeSolar, activeMinute) {
+            SolarSkyPaletteResolver.resolve(activeSolar, activeMinute)
+        }
+        Canvas(modifier = modifier) {
+            val w = size.width
+            val h = size.height
+            if (w <= 0f || h <= 0f) return@Canvas
+            val diag = max(w, h).coerceAtLeast(1f)
+
+            // Base vertical sky gradient (Zenith -> Mid Sky -> Horizon)
+            drawRect(
+                brush = Brush.verticalGradient(
+                    0.0f to atm.zenith,
+                    0.52f to atm.midSky,
+                    1.0f to atm.horizon,
+                ),
+            )
+
+            // Primary solar / lunar atmospheric scattering glow following real sun trajectory
+            val sunCenter = Offset(w * atm.sunXFrac, h * atm.sunYFrac)
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(atm.primaryGlow, Color.Transparent),
+                    center = sunCenter,
+                    radius = (diag * 0.62f).coerceAtLeast(1f),
+                ),
+            )
+
+            // Secondary horizon / nebula counter-glow
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(atm.secondaryGlow, Color.Transparent),
+                    center = Offset(w * (1f - atm.sunXFrac * 0.82f), h * 0.78f),
+                    radius = (diag * 0.66f).coerceAtLeast(1f),
+                ),
+            )
+
+            // Soft daytime sun halo core (gentle for crisp card legibility)
+            if (atm.isDaytimeGlow) {
+                val coreRadius = (diag * if (isMiniPreview) 0.16f else 0.12f).coerceAtLeast(1f)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color(0x88FFFDF4), Color(0x22FFE8B8), Color.Transparent),
+                        center = sunCenter,
+                        radius = coreRadius,
+                    ),
+                    radius = coreRadius,
+                    center = sunCenter,
+                )
+            }
+
+            // Twilight & midnight starfield fade-in with subtle cross-glow highlights
+            if (atm.starAlpha > 0.02f) {
+                val stars = if (isMiniPreview) {
+                    MIDNIGHT_STARS.filterIndexed { i, _ -> i % 2 == 0 }
+                } else {
+                    MIDNIGHT_STARS
+                }
+                val scale = if (isMiniPreview) 0.72f else 1f
+                for (star in stars) {
+                    val effectiveAlpha = (star.alpha * atm.starAlpha).coerceIn(0f, 1f)
+                    if (effectiveAlpha <= 0.02f) continue
+                    val cx = w * star.xFrac
+                    val cy = h * star.yFrac
+                    val r = (star.radiusDp * scale).dp.toPx()
+                    val starColor = if (star.warmTint) Color(0xFFF6DFB8) else Color(0xFFE6F0FF)
+                    if (star.crossGlow) {
+                        drawCircle(
+                            color = starColor.copy(alpha = effectiveAlpha * 0.22f),
+                            radius = r * 3.2f,
+                            center = Offset(cx, cy),
+                        )
+                        val arm = r * 2.6f
+                        val strokeW = (0.7f * scale).dp.toPx()
+                        drawLine(
+                            color = starColor.copy(alpha = effectiveAlpha * 0.55f),
+                            start = Offset(cx - arm, cy),
+                            end = Offset(cx + arm, cy),
+                            strokeWidth = strokeW,
+                        )
+                        drawLine(
+                            color = starColor.copy(alpha = effectiveAlpha * 0.55f),
+                            start = Offset(cx, cy - arm),
+                            end = Offset(cx, cy + arm),
+                            strokeWidth = strokeW,
+                        )
+                    }
+                    drawCircle(
+                        color = starColor.copy(alpha = effectiveAlpha),
+                        radius = r,
+                        center = Offset(cx, cy),
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    val palette = if (presetId == "none") LocalCatPalette.current else null
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
@@ -708,13 +997,14 @@ fun WallpaperPresetCanvas(
 
         when (presetId) {
             "none" -> {
-                drawRect(color = palette.background)
+                val activePalette = palette ?: MidnightBluePalette
+                drawRect(color = activePalette.background)
                 if (isMiniPreview) {
                     drawRect(
                         brush = Brush.linearGradient(
                             colors = listOf(
-                                palette.surfaceElevated.copy(alpha = 0.55f),
-                                palette.background,
+                                activePalette.surfaceElevated.copy(alpha = 0.55f),
+                                activePalette.background,
                             ),
                             start = Offset(0f, 0f),
                             end = Offset(w, h),
