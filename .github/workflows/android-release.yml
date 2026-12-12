@@ -398,12 +398,16 @@ jobs:
           notes_file = os.environ["REL_NOTES_FILE"]
           repo = os.environ["REL_REPO"]
 
+          m_signers = re.search(r"Number of signers:\s*(\d+)", verify_out)
+          if not m_signers or int(m_signers.group(1)) != 1:
+              sys.exit(f"ERROR: Expected exactly 1 APK signer, got: {m_signers.group(1) if m_signers else 'unknown'}")
+
           m_cert = re.search(
-              r"Signer\s+#1\s+certificate\s+SHA-256\s+digest:\s*([0-9a-fA-F:]+)",
+              r"(?:Signer\s+#1|V\d+(?:\.\d+)?\s+Signer:)\s+certificate\s+SHA-256\s+digest:\s*([0-9a-fA-F:]+)",
               verify_out,
           )
           if not m_cert:
-              sys.exit("ERROR: Failed to parse Signer #1 certificate SHA-256 digest from apksigner output.")
+              sys.exit("ERROR: Failed to parse APK signer certificate SHA-256 digest from apksigner output.")
           actual_fp = m_cert.group(1).replace(":", "").strip().lower()
           if actual_fp != expected_fp:
               sys.exit(
