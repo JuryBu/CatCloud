@@ -6,9 +6,14 @@ import io.github.jurybu.catcloud.data.ThemePreference
 import io.github.jurybu.catcloud.ui.theme.ThemeScheduleResolver
 import io.github.jurybu.catcloud.ui.theme.WallpaperBoxBlur
 import io.github.jurybu.catcloud.ui.theme.WallpaperExifParser
+import io.github.jurybu.catcloud.ui.theme.WallpaperStorage
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.File
 import java.util.Calendar
 
 class ThemeScheduleTest {
@@ -227,5 +232,45 @@ class ThemeScheduleTest {
         val neighborRed = (impulse[4 * 9 + 5] ushr 16) and 0xFF
         assertTrue(centerRed in 1..254)
         assertTrue(neighborRed > 0)
+    }
+
+    @Test
+    fun wallpaperStorageCopiesStreamBoundedAndComputesDownscaleTargetsSafely() {
+        val tmp = File.createTempFile("catcloud-wp-test-", ".bin")
+        try {
+            val payload = ByteArray(2048) { idx -> (idx and 0xFF).toByte() }
+            val copied = WallpaperStorage.copyStreamBounded(ByteArrayInputStream(payload), tmp, maxBytes = 4096L)
+            assertEquals(2048L, copied)
+            assertArrayEquals(payload, tmp.readBytes())
+
+            // Empty input rejected
+            try {
+                WallpaperStorage.copyStreamBounded(ByteArrayInputStream(ByteArray(0)), tmp, maxBytes = 4096L)
+                fail("Expected empty stream rejection")
+            } catch (_: IllegalArgumentException) {
+                // Expected
+            }
+
+            // Oversized input rejected
+            try {
+                WallpaperStorage.copyStreamBounded(ByteArrayInputStream(payload), tmp, maxBytes = 1024L)
+                fail("Expected oversized stream rejection")
+            } catch (_: IllegalArgumentException) {
+                // Expected
+            }
+        } finally {
+            tmp.delete()
+        }
+
+        // Scaling targets & inSampleSize calculation
+        assertEquals(Triple(2, 1600, 1200), WallpaperStorage.computeSampleAndTarget(4000, 3000, maxEdge = 1600))
+        assertEquals(Triple(1, 1080, 1600), WallpaperStorage.computeSampleAndTarget(1440, 2133, maxEdge = 1600))
+        assertEquals(Triple(1, 1080, 1440), WallpaperStorage.computeSampleAndTarget(1080, 1440, maxEdge = 1600))
+        try {
+            WallpaperStorage.computeSampleAndTarget(0, 100, maxEdge = 1600)
+            fail("Expected invalid image dimensions rejection")
+        } catch (_: IllegalArgumentException) {
+            // Expected
+        }
     }
 }

@@ -3,9 +3,12 @@ package io.github.jurybu.catcloud.ui.theme
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -36,7 +39,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -278,6 +283,7 @@ object WallpaperStorage {
     private const val CUSTOM_FILE_PREFIX = "wallpaper_custom_"
     private const val MAX_WALLPAPER_EDGE_PX = 1600
     private const val MAX_EXIF_HEADER_BYTES = 128 * 1024
+    private const val MAX_IMPORT_RAW_BYTES = 48L * 1024L * 1024L
     private const val JPEG_QUALITY = 88
     private val SAFE_FILENAME_RE = Regex("^[A-Za-z0-9._-]{1,120}$")
 
@@ -290,96 +296,193 @@ object WallpaperStorage {
         return if (SAFE_FILENAME_RE.matches(trimmed)) trimmed else ""
     }
 
+    internal fun copyStreamBounded(input: InputStream, dst: File, maxBytes: Long = MAX_IMPORT_RAW_BYTES): Long {
+        var total = 0L
+        val buf = ByteArray(16 * 1024)
+        FileOutputStream(dst).use { fos ->
+            while (true) {
+                val read = input.read(buf)
+                if (read < 0) break
+                if (read == 0) continue
+                total += read.toLong()
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("所选图片体积过大（超过 ${maxBytes / (1024L * 1024L)} MiB）")
+                }
+                fos.write(buf, 0, read)
+            }
+            fos.flush()
+        }
+        if (total <= 0L) {
+            throw IllegalArgumentException("所选图片文件为空")
+        }
+        return total
+    }
+
+    internal fun computeSampleAndTarget(
+        rawW: Int,
+        rawH: Int,
+        maxEdge: Int = MAX_WALLPAPER_EDGE_PX,
+    ): Triple<Int, Int, Int> {
+        require(rawW > 0 && rawH > 0) { "不支持的图片格式，请选择常见相册图片" }
+        var sampleSize = 1
+        while (max(rawW / (sampleSize * 2), rawH / (sampleSize * 2)) >= maxEdge) {
+            sampleSize *= 2
+        }
+        val longEdge = max(rawW, rawH)
+        return if (longEdge > maxEdge) {
+            val ratio = maxEdge.toFloat() / longEdge.toFloat()
+            val targetW = (rawW * ratio).roundToInt().coerceAtLeast(1)
+            val targetH = (rawH * ratio).roundToInt().coerceAtLeast(1)
+            Triple(sampleSize, targetW, targetH)
+        } else {
+            Triple(sampleSize, rawW, rawH)
+        }
+    }
+
     suspend fun importCustomWallpaper(context: Context, uri: Uri): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val orientation = readExifOrientation(context, uri)
-                val boundsOpts = BitmapFactory.Options().apply {
-                    inJustDecodeBounds = true
-                }
-                context.contentResolver.openInputStream(uri)?.use { ins ->
-                    BitmapFactory.decodeStream(ins, null, boundsOpts)
-                } ?: throw IllegalArgumentException("无法读取所选图片文件")
-
-                val rawW = boundsOpts.outWidth
-                val rawH = boundsOpts.outHeight
-                if (rawW <= 0 || rawH <= 0) {
-                    throw IllegalArgumentException("不支持的图片格式，请选择常见相册图片")
-                }
-
-                var sampleSize = 1
-                while (max(rawW / (sampleSize * 2), rawH / (sampleSize * 2)) >= MAX_WALLPAPER_EDGE_PX) {
-                    sampleSize *= 2
-                }
-
-                val decodeOpts = BitmapFactory.Options().apply {
-                    inSampleSize = sampleSize
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                }
-                val sampled = context.contentResolver.openInputStream(uri)?.use { ins ->
-                    BitmapFactory.decodeStream(ins, null, decodeOpts)
-                } ?: throw IllegalArgumentException("图片解码失败，请换一张图片重试")
-
-                val scaled = try {
-                    val longEdge = max(sampled.width, sampled.height)
-                    if (longEdge > MAX_WALLPAPER_EDGE_PX) {
-                        val ratio = MAX_WALLPAPER_EDGE_PX.toFloat() / longEdge.toFloat()
-                        val targetW = (sampled.width * ratio).roundToInt().coerceAtLeast(1)
-                        val targetH = (sampled.height * ratio).roundToInt().coerceAtLeast(1)
-                        Bitmap.createScaledBitmap(sampled, targetW, targetH, true).also { next ->
-                            if (next !== sampled) sampled.recycle()
-                        }
-                    } else {
-                        sampled
-                    }
-                } catch (t: Throwable) {
-                    sampled.recycle()
-                    throw t
-                }
-
-                val oriented = try {
-                    applyExifOrientation(scaled, orientation)
-                } catch (t: Throwable) {
-                    scaled.recycle()
-                    throw t
-                }
-
-                val dir = wallpaperDir(context)
-                if (!dir.exists() && !dir.mkdirs()) {
-                    oriented.recycle()
-                    throw IllegalStateException("无法创建壁纸存储目录")
-                }
-
-                val fileName = "${CUSTOM_FILE_PREFIX}${System.currentTimeMillis()}.jpg"
-                val targetFile = File(dir, fileName)
-                val tmpFile = File(dir, "$fileName.tmp")
+                // Copy once into private cache so single-use/OEM content URIs never fail on re-open.
+                val rawStaging = File(context.cacheDir, "wallpaper_import_${System.currentTimeMillis()}.bin")
                 try {
-                    FileOutputStream(tmpFile).use { fos ->
-                        val ok = oriented.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)
-                        if (!ok) throw IllegalStateException("壁纸编码写入失败")
-                        fos.fd.sync()
+                    val stream = openWallpaperInputStream(context, uri)
+                        ?: throw IllegalArgumentException("无法读取所选图片文件")
+                    stream.use { ins ->
+                        copyStreamBounded(ins, rawStaging, MAX_IMPORT_RAW_BYTES)
                     }
-                    tmpFile.setReadable(false, false)
-                    tmpFile.setReadable(true, true)
-                    tmpFile.setWritable(false, false)
-                    tmpFile.setWritable(true, true)
-                    if (!tmpFile.renameTo(targetFile)) {
-                        targetFile.delete()
+
+                    val oriented = decodeAndOrientWallpaperFile(rawStaging)
+                        ?: throw IllegalArgumentException("不支持的图片格式，请选择常见相册图片")
+
+                    val dir = wallpaperDir(context)
+                    if (!dir.exists() && !dir.mkdirs()) {
+                        oriented.recycle()
+                        throw IllegalStateException("无法创建壁纸存储目录")
+                    }
+
+                    val fileName = "${CUSTOM_FILE_PREFIX}${System.currentTimeMillis()}.jpg"
+                    val targetFile = File(dir, fileName)
+                    val tmpFile = File(dir, "$fileName.tmp")
+                    try {
+                        FileOutputStream(tmpFile).use { fos ->
+                            val ok = oriented.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)
+                            if (!ok) throw IllegalStateException("壁纸编码写入失败")
+                            fos.fd.sync()
+                        }
+                        tmpFile.setReadable(false, false)
+                        tmpFile.setReadable(true, true)
+                        tmpFile.setWritable(false, false)
+                        tmpFile.setWritable(true, true)
                         if (!tmpFile.renameTo(targetFile)) {
-                            throw IllegalStateException("保存壁纸文件失败")
+                            targetFile.delete()
+                            if (!tmpFile.renameTo(targetFile)) {
+                                throw IllegalStateException("保存壁纸文件失败")
+                            }
+                        }
+                    } finally {
+                        oriented.recycle()
+                        if (tmpFile.exists()) {
+                            runCatching { tmpFile.delete() }
                         }
                     }
+
+                    cleanupOldCustomFiles(dir, keepFileName = fileName)
+                    fileName
                 } finally {
-                    oriented.recycle()
-                    if (tmpFile.exists()) {
-                        runCatching { tmpFile.delete() }
+                    if (rawStaging.exists()) {
+                        runCatching { rawStaging.delete() }
                     }
                 }
-
-                cleanupOldCustomFiles(dir, keepFileName = fileName)
-                fileName
             }
         }
+
+    private fun openWallpaperInputStream(context: Context, uri: Uri): InputStream? {
+        runCatching { context.contentResolver.openInputStream(uri) }.getOrNull()?.let { return it }
+        runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()?.let { pfd ->
+            return ParcelFileDescriptor.AutoCloseInputStream(pfd)
+        }
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val path = uri.path
+            if (!path.isNullOrBlank()) {
+                val f = File(path)
+                if (f.isFile && f.canRead()) {
+                    return runCatching { FileInputStream(f) }.getOrNull()
+                }
+            }
+        }
+        return null
+    }
+
+    private fun decodeAndOrientWallpaperFile(rawFile: File): Bitmap? {
+        // API 28+: prefer ImageDecoder (handles JPEG/PNG/WebP/HEIC/HEIF/AVIF & auto-applies EXIF).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { Api28ImageDecoderHelper.decodeScaledSoftware(rawFile, MAX_WALLPAPER_EDGE_PX) }
+                .getOrNull()
+                ?.let { return it }
+        }
+
+        // Universal BitmapFactory fallback (never treat inJustDecodeBounds=true null return as an error!).
+        val orientation = readExifOrientationFromFile(rawFile)
+        val boundsOpts = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        BitmapFactory.decodeFile(rawFile.absolutePath, boundsOpts)
+        val rawW = boundsOpts.outWidth
+        val rawH = boundsOpts.outHeight
+        if (rawW <= 0 || rawH <= 0) {
+            return null
+        }
+
+        val (sampleSize, _, _) = computeSampleAndTarget(rawW, rawH, MAX_WALLPAPER_EDGE_PX)
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val sampled = BitmapFactory.decodeFile(rawFile.absolutePath, decodeOpts) ?: return null
+
+        val scaled = try {
+            val longEdge = max(sampled.width, sampled.height)
+            if (longEdge > MAX_WALLPAPER_EDGE_PX) {
+                val ratio = MAX_WALLPAPER_EDGE_PX.toFloat() / longEdge.toFloat()
+                val targetW = (sampled.width * ratio).roundToInt().coerceAtLeast(1)
+                val targetH = (sampled.height * ratio).roundToInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(sampled, targetW, targetH, true).also { next ->
+                    if (next !== sampled) sampled.recycle()
+                }
+            } else {
+                sampled
+            }
+        } catch (t: Throwable) {
+            sampled.recycle()
+            throw t
+        }
+
+        return try {
+            applyExifOrientation(scaled, orientation)
+        } catch (t: Throwable) {
+            scaled.recycle()
+            throw t
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.P)
+    private object Api28ImageDecoderHelper {
+        fun decodeScaledSoftware(file: File, maxEdge: Int): Bitmap {
+            val source = ImageDecoder.createSource(file)
+            return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val w = info.size.width
+                val h = info.size.height
+                val longEdge = max(w, h)
+                if (longEdge > maxEdge && w > 0 && h > 0) {
+                    val ratio = maxEdge.toFloat() / longEdge.toFloat()
+                    val targetW = (w * ratio).roundToInt().coerceAtLeast(1)
+                    val targetH = (h * ratio).roundToInt().coerceAtLeast(1)
+                    decoder.setTargetSize(targetW, targetH)
+                }
+            }
+        }
+    }
 
     suspend fun loadCustomWallpaperBitmap(context: Context, fileName: String): ImageBitmap? =
         withContext(Dispatchers.IO) {
@@ -432,8 +535,8 @@ object WallpaperStorage {
         }
     }
 
-    private fun readExifOrientation(context: Context, uri: Uri): Int = runCatching {
-        context.contentResolver.openInputStream(uri)?.use { ins ->
+    private fun readExifOrientationFromFile(file: File): Int = runCatching {
+        FileInputStream(file).use { ins ->
             val out = ByteArrayOutputStream(8192)
             val buffer = ByteArray(4096)
             var total = 0
@@ -444,7 +547,7 @@ object WallpaperStorage {
                 total += read
             }
             WallpaperExifParser.parseOrientation(out.toByteArray())
-        } ?: 1
+        }
     }.getOrDefault(1)
 
     private fun applyExifOrientation(source: Bitmap, orientation: Int): Bitmap {

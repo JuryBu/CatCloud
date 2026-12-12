@@ -1,5 +1,11 @@
 # CatCloud Android Changelog
 
+## 0.3.7
+
+### 相册自定义壁纸导入根修
+- 修复选择自定义壁纸时因 `BitmapFactory.decodeStream(inJustDecodeBounds=true)` 恒返回 `null` 触发误判导致必报「无法读取所选图片文件」的问题。
+- 升级为单次流式暂存 + Android 9+ 原生 `ImageDecoder`（兼容 JPEG/PNG/WebP/HEIC/HEIF/AVIF 并自动纠正 EXIF 旋转）与 `BitmapFactory.decodeFile` 双引擎解码，彻底免疫国产机型单次读取相册 URI 限制。
+
 ## 0.3.6
 
 ### 应用内更新多通道加速
