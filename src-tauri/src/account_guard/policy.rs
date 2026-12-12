@@ -622,14 +622,51 @@ pub(super) struct GuardCycleOutcome {
 
 #[derive(Default)]
 pub(super) struct GuardBackoffTracker {
+    standby_warnings: HashMap<String, Vec<(String, String)>>,
     pub(super) inconclusive_counts: HashMap<String, usize>,
     pub(super) inconclusive_until: HashMap<String, Instant>,
     pub(super) all_dirty_group_until: HashMap<String, Instant>,
     pub(super) last_l1_stall_alert_at: HashMap<String, Instant>,
 }
 
+#[cfg(test)]
+#[test]
+fn identical_standby_warnings_do_not_hide_new_or_active_risks() {
+    let mut guard = GuardBackoffTracker::default();
+    let sample = || vec![("backup".to_string(), "service-a".to_string())];
+    assert!(guard.changed_standby_warning("pool", sample(), false));
+    assert!(!guard.changed_standby_warning("pool", sample(), false));
+    assert!(guard.changed_standby_warning("pool", sample(), true));
+    assert!(guard.changed_standby_warning("pool", sample(), false));
+    assert!(guard.changed_standby_warning("pool", vec![("backup".into(), "service-b".into())], false));
+    assert!(guard.changed_standby_warning("pool", Vec::new(), false));
+    assert!(guard.changed_standby_warning("pool", sample(), false));
+}
+
 impl GuardBackoffTracker {
+    pub(super) fn changed_standby_warning(
+        &mut self,
+        group: &str,
+        mut services: Vec<(String, String)>,
+        always_report: bool,
+    ) -> bool {
+        if services.is_empty() || always_report {
+            self.standby_warnings.remove(group);
+            return true;
+        }
+        services.sort_unstable();
+        if self.standby_warnings.get(group) == Some(&services) {
+            return false;
+        }
+        if self.standby_warnings.len() >= 256 {
+            self.standby_warnings.clear();
+        }
+        self.standby_warnings.insert(group.to_owned(), services);
+        true
+    }
+
     pub(super) fn clear_all(&mut self) {
+        self.standby_warnings.clear();
         self.inconclusive_counts.clear();
         self.inconclusive_until.clear();
         self.all_dirty_group_until.clear();

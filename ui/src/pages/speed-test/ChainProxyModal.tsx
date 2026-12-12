@@ -2,11 +2,13 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  Info,
   Layers,
   Link2,
   Link2Off,
   Loader2,
   Pencil,
+  Plus,
   Search,
   Server,
   Trash2,
@@ -14,15 +16,57 @@ import {
 } from "lucide-react";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import type {
-  ChainDialerTarget,
-  MultiGroup,
-  ProbeSnapshot,
-  ProxyNode,
+import {
+  type ChainDialerTarget,
+  type MultiGroup,
+  type ProbeSnapshot,
+  type ProxyNode,
+  catcloudApi,
+  formatErrorMessage,
 } from "../../api/tauri";
 import { formatI18nTemplate, type useUiDict } from "../../i18n";
+import { appActions, appStore } from "../../store/appStore";
+import { FORMULA_COST_EFFECTIVE } from "../../utils/formulaEvaluator";
+import { isUdpOnlyProtocol } from "../../utils/nodePreAccelDisposition";
 import { getRegionLabel, resolveNodeRegionCode } from "../../utils/regions";
 import { formatGroupDisplayName } from "../../utils/releaseUrl";
+
+const CROSS_OCEAN_REGION_CODES = new Set([
+  "US",
+  "CA",
+  "MX",
+  "BR",
+  "AR",
+  "CL",
+  "GB",
+  "UK",
+  "IE",
+  "DE",
+  "FR",
+  "IT",
+  "ES",
+  "PT",
+  "NL",
+  "BE",
+  "CH",
+  "AT",
+  "SE",
+  "NO",
+  "DK",
+  "FI",
+  "IS",
+  "PL",
+  "CZ",
+  "HU",
+  "RO",
+  "BG",
+  "EE",
+  "LV",
+  "LT",
+  "UA",
+  "GR",
+  "EU",
+]);
 
 export type ChainProxyModalMode = "bind" | "clone";
 
@@ -102,15 +146,52 @@ export function ChainProxyModal({
   const [selectedRelayNodeId, setSelectedRelayNodeId] = useState<string>("");
   const [selectedRelayGroupId, setSelectedRelayGroupId] = useState<string>("");
   const [nodeSearch, setNodeSearch] = useState<string>("");
+  const [onlyTcpNodes, setOnlyTcpNodes] = useState<boolean>(false);
   const [cloneName, setCloneName] = useState<string>("");
   const [addToGroupIds, setAddToGroupIds] = useState<string[]>([]);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [protocolAdvisory, setProtocolAdvisory] = useState<string | null>(null);
+
+  // Inline "one-click create relay pool" state inside the relay group tab
+  const [showCreateRelayGroup, setShowCreateRelayGroup] = useState<boolean>(false);
+  const [createGroupName, setCreateGroupName] = useState<string>("");
+  const [createGroupSearch, setCreateGroupSearch] = useState<string>("");
+  const [createGroupOnlyTcp, setCreateGroupOnlyTcp] = useState<boolean>(false);
+  const [createGroupMemberIds, setCreateGroupMemberIds] = useState<string[]>([]);
+  const [creatingRelayGroup, setCreatingRelayGroup] = useState<boolean>(false);
+  const [createGroupError, setCreateGroupError] = useState<string | null>(null);
+  const [createdGroups, setCreatedGroups] = useState<MultiGroup[]>([]);
 
   const primaryNode = targetNodes[0] ?? null;
   const targetIdSet = useMemo(
     () => new Set(targetNodes.map((n) => n.id)),
     [targetNodes]
   );
+
+  const firstCrossOceanTarget = useMemo(() => {
+    for (const n of targetNodes) {
+      const raw = (n.region_code ?? "").trim().toUpperCase();
+      if (CROSS_OCEAN_REGION_CODES.has(raw)) {
+        return n;
+      }
+    }
+    for (const n of targetNodes) {
+      const resolved = resolveNodeRegionCode(n).toUpperCase();
+      if (CROSS_OCEAN_REGION_CODES.has(resolved)) {
+        return n;
+      }
+    }
+    return null;
+  }, [targetNodes]);
+  const hasCrossOceanTarget = Boolean(firstCrossOceanTarget);
+  const advisoryTargetNode = firstCrossOceanTarget ?? primaryNode;
+
+  const effectiveGroups = useMemo(() => {
+    if (createdGroups.length === 0) return groups;
+    const seen = new Set(groups.map((g) => g.id));
+    const extras = createdGroups.filter((g) => !seen.has(g.id));
+    return extras.length > 0 ? [...groups, ...extras] : groups;
+  }, [groups, createdGroups]);
 
   const nodeById = useMemo(() => {
     const map = new Map<string, ProxyNode>();
@@ -120,9 +201,21 @@ export function ChainProxyModal({
 
   const groupById = useMemo(() => {
     const map = new Map<string, MultiGroup>();
-    for (const g of groups) map.set(g.id, g);
+    for (const g of effectiveGroups) map.set(g.id, g);
     return map;
-  }, [groups]);
+  }, [effectiveGroups]);
+
+  const sharedLandingCountByGroupId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const n of allNodes) {
+      if (!n.enabled) continue;
+      if (n.chain_dialer?.kind === "group") {
+        const gid = n.chain_dialer.group_id;
+        counts.set(gid, (counts.get(gid) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [allNodes]);
 
   // Compute max existing upstream depth (nodes already referencing any target node directly or via group)
   // so in `bind` mode we enforce `upstreamDepth + 1 + downstreamDepth <= 2` matching backend validator.
@@ -183,7 +276,7 @@ export function ChainProxyModal({
   // Eligible relay groups: must have >= 1 enabled static member, none in targetNodes, and no cycle / depth > 2
   const eligibleRelayGroups = useMemo(() => {
     const blocked = mode === "bind" ? targetIdSet : new Set<string>();
-    return groups
+    return effectiveGroups
       .map((grp) => {
         const enabledStaticMembers = grp.member_node_ids.filter(
           (mid) => nodeById.get(mid)?.enabled
@@ -198,31 +291,72 @@ export function ChainProxyModal({
           group: grp,
           enabledCount: enabledStaticMembers.length,
           activeName: grp.active_node_id ? (nodeById.get(grp.active_node_id)?.name ?? null) : null,
+          sharedCount: sharedLandingCountByGroupId.get(grp.id) ?? 0,
         };
       })
       .filter(
-        (item): item is { group: MultiGroup; enabledCount: number; activeName: string | null } =>
-          item !== null
+        (
+          item
+        ): item is {
+          group: MultiGroup;
+          enabledCount: number;
+          activeName: string | null;
+          sharedCount: number;
+        } => item !== null
       );
-  }, [groups, mode, targetIdSet, nodeById, groupById, maxUpstreamDepth]);
+  }, [
+    effectiveGroups,
+    mode,
+    targetIdSet,
+    nodeById,
+    groupById,
+    maxUpstreamDepth,
+    sharedLandingCountByGroupId,
+  ]);
 
   const filteredRelayNodes = useMemo(() => {
     const q = nodeSearch.trim().toLowerCase();
-    if (!q) return eligibleRelayNodes;
     return eligibleRelayNodes.filter((n) => {
+      if (onlyTcpNodes && isUdpOnlyProtocol(n.protocol)) return false;
+      if (!q) return true;
       const regCode = resolveNodeRegionCode(n);
       const regLabel = getRegionLabel(regCode);
       const subName = subNameById.get(n.sub_id) ?? "";
       return `${n.name} ${regCode} ${regLabel} ${subName} ${n.protocol}`.toLowerCase().includes(q);
     });
-  }, [eligibleRelayNodes, nodeSearch, subNameById]);
+  }, [eligibleRelayNodes, nodeSearch, onlyTcpNodes, subNameById]);
+
+  const filteredCreateGroupNodes = useMemo(() => {
+    const q = createGroupSearch.trim().toLowerCase();
+    return eligibleRelayNodes.filter((n) => {
+      if (createGroupOnlyTcp && isUdpOnlyProtocol(n.protocol)) return false;
+      if (!q) return true;
+      const regCode = resolveNodeRegionCode(n);
+      const regLabel = getRegionLabel(regCode);
+      const subName = subNameById.get(n.sub_id) ?? "";
+      return `${n.name} ${regCode} ${regLabel} ${subName} ${n.protocol}`.toLowerCase().includes(q);
+    });
+  }, [eligibleRelayNodes, createGroupSearch, createGroupOnlyTcp, subNameById]);
+
+  const selectedRelayGroupSharedCount = selectedRelayGroupId
+    ? (sharedLandingCountByGroupId.get(selectedRelayGroupId) ?? 0)
+    : 0;
 
   // Hydrate initial state whenever the modal opens
   useEffect(() => {
     if (!open) return;
     setNodeSearch("");
+    setOnlyTcpNodes(false);
     setLocalError(null);
+    setProtocolAdvisory(null);
     setAddToGroupIds([]);
+    setShowCreateRelayGroup(false);
+    setCreateGroupName("");
+    setCreateGroupSearch("");
+    setCreateGroupOnlyTcp(false);
+    setCreateGroupMemberIds([]);
+    setCreateGroupError(null);
+    setCreatedGroups([]);
 
     const existing = targetNodes.length === 1 ? (targetNodes[0]?.chain_dialer ?? null) : null;
     const validExistingNodeId =
@@ -268,16 +402,81 @@ export function ChainProxyModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, mode, primaryNode?.id, targetNodes.length]);
 
+  // Backend authoritative cross-ocean protocol guardrail (non-blocking advisory)
+  useEffect(() => {
+    if (!open || !advisoryTargetNode) {
+      setProtocolAdvisory(null);
+      return;
+    }
+    let frontIds: string[] = [];
+    let frontGroupId: string | null = null;
+    if (choice === "node") {
+      if (!selectedRelayNodeId) {
+        setProtocolAdvisory(null);
+        return;
+      }
+      frontIds = [selectedRelayNodeId];
+    } else if (choice === "group") {
+      if (showCreateRelayGroup) {
+        if (createGroupMemberIds.length === 0) {
+          setProtocolAdvisory(null);
+          return;
+        }
+        frontIds = createGroupMemberIds;
+      } else {
+        if (!selectedRelayGroupId) {
+          setProtocolAdvisory(null);
+          return;
+        }
+        frontGroupId = selectedRelayGroupId;
+      }
+    } else {
+      setProtocolAdvisory(null);
+      return;
+    }
+
+    let cancelled = false;
+    setProtocolAdvisory(null);
+    void catcloudApi
+      .checkChainProtocolAdvisory(advisoryTargetNode.id, frontIds, frontGroupId)
+      .then((msg) => {
+        if (!cancelled) {
+          setProtocolAdvisory(msg && msg.trim() ? msg.trim() : null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setProtocolAdvisory(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    open,
+    advisoryTargetNode?.id,
+    choice,
+    selectedRelayNodeId,
+    selectedRelayGroupId,
+    showCreateRelayGroup,
+    createGroupMemberIds,
+  ]);
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape" && !busy) {
-        onClose();
+      if (ev.key === "Escape" && !busy && !creatingRelayGroup) {
+        if (showCreateRelayGroup) {
+          setShowCreateRelayGroup(false);
+          setCreateGroupError(null);
+        } else {
+          onClose();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, busy, onClose]);
+  }, [open, busy, creatingRelayGroup, showCreateRelayGroup, onClose]);
 
   // If user selects a relay group in clone mode, remove that group from addToGroupIds to prevent cycle
   useEffect(() => {
@@ -301,9 +500,100 @@ export function ChainProxyModal({
     );
   };
 
+  const handleToggleCreateRelayGroup = () => {
+    if (busy || creatingRelayGroup) return;
+    setCreateGroupError(null);
+    setShowCreateRelayGroup((prev) => {
+      const next = !prev;
+      if (next && !createGroupName.trim()) {
+        const hasHkCandidate = eligibleRelayNodes.some(
+          (n) => resolveNodeRegionCode(n).toUpperCase() === "HK"
+        );
+        setCreateGroupName(hasHkCandidate ? "香港TCP链式前置池" : "链式前置接力池");
+      }
+      return next;
+    });
+  };
+
+  const toggleCreateGroupMember = (nodeId: string) => {
+    setCreateGroupMemberIds((prev) =>
+      prev.includes(nodeId) ? prev.filter((id) => id !== nodeId) : [...prev, nodeId]
+    );
+    if (createGroupError) setCreateGroupError(null);
+  };
+
+  const handleCreateRelayGroup = async () => {
+    if (busy || creatingRelayGroup) return;
+    const trimmedName = createGroupName.trim();
+    if (!trimmedName) {
+      setCreateGroupError("请输入前置池名称");
+      return;
+    }
+    if (createGroupMemberIds.length === 0) {
+      setCreateGroupError("请至少勾选 1 个前置节点");
+      return;
+    }
+
+    setCreatingRelayGroup(true);
+    setCreateGroupError(null);
+    const created: MultiGroup = {
+      id: `grp-${Date.now().toString(36)}`,
+      name: trimmedName,
+      mode: "sticky_best",
+      independent_routing: false,
+      match_rules: [],
+      member_node_ids: [...createGroupMemberIds],
+      dynamic_filter: null,
+      primary_probe_id: null,
+      hard_gates: [],
+      trigger_rules: [],
+      trigger_expr: null,
+      formula_expr: FORMULA_COST_EFFECTIVE,
+      fallback_policy: "degrade_best_warn",
+      fallback_pool_id: null,
+      escalated_since: null,
+      recover_probe_interval_sec: 120,
+      switch_mode: "force_close_old",
+      cooldown_sec: 60,
+      hysteresis_pct: 20,
+      active_node_id: createGroupMemberIds[0] ?? null,
+    };
+
+    try {
+      const saved = await catcloudApi.upsertMultiGroup(created);
+      try {
+        const latestGroups = await catcloudApi.listGroups();
+        appActions.syncGroups(
+          latestGroups.some((g) => g.id === saved.id) ? latestGroups : [...latestGroups, saved]
+        );
+      } catch {
+        const prevStoreGroups = appStore.getState().groups;
+        appActions.syncGroups(
+          prevStoreGroups.some((g) => g.id === saved.id)
+            ? prevStoreGroups.map((g) => (g.id === saved.id ? saved : g))
+            : [...prevStoreGroups, saved]
+        );
+      }
+      setCreatedGroups((prev) => [...prev.filter((g) => g.id !== saved.id), saved]);
+      setChoice("group");
+      setSelectedRelayGroupId(saved.id);
+      setShowCreateRelayGroup(false);
+      setCreateGroupName("");
+      setCreateGroupSearch("");
+      setCreateGroupMemberIds([]);
+      setCreateGroupError(null);
+      setLocalError(null);
+      appActions.showToast(`已新建前置池「${formatGroupDisplayName(saved.name)}」并选中`, "ok");
+    } catch (err) {
+      setCreateGroupError(`新建前置池失败：${formatErrorMessage(err)}`);
+    } finally {
+      setCreatingRelayGroup(false);
+    }
+  };
+
   const handleSubmit = async (ev: FormEvent<HTMLFormElement>) => {
     ev.preventDefault();
-    if (busy) return;
+    if (busy || creatingRelayGroup) return;
     setLocalError(null);
 
     let target: ChainDialerTarget | null = null;
@@ -342,6 +632,8 @@ export function ChainProxyModal({
 
   const isSubmitDisabled =
     busy ||
+    creatingRelayGroup ||
+    showCreateRelayGroup ||
     (choice === "node" && !selectedRelayNodeId) ||
     (choice === "group" && !selectedRelayGroupId) ||
     (mode === "clone" && !cloneName.trim());
@@ -359,7 +651,7 @@ export function ChainProxyModal({
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
       onClick={() => {
-        if (!busy) onClose();
+        if (!busy && !creatingRelayGroup) onClose();
       }}
     >
       <div
@@ -385,7 +677,7 @@ export function ChainProxyModal({
           <button
             type="button"
             data-testid="chain-proxy-close-btn"
-            disabled={busy}
+            disabled={busy || creatingRelayGroup}
             onClick={onClose}
             aria-label={dict.common.cancel}
             className="rounded-lg p-1 text-[var(--muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--text)] disabled:opacity-50"
@@ -484,26 +776,51 @@ export function ChainProxyModal({
             {/* Option 1: Single Relay Node Picker */}
             {choice === "node" && (
               <div className="space-y-2">
-                <div className="relative">
-                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
-                  <input
-                    type="text"
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="relative min-w-[140px] flex-1">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+                    <input
+                      type="text"
+                      disabled={busy}
+                      value={nodeSearch}
+                      onChange={(e) => setNodeSearch(e.target.value)}
+                      placeholder={dict.speedTest.chainSearchPlaceholder}
+                      data-testid="chain-node-search-input"
+                      className="w-full rounded-xl border border-[var(--line)] bg-[var(--card)] py-1.5 pl-8 pr-7 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                    />
+                    {nodeSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setNodeSearch("")}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--muted)] hover:text-[var(--text)]"
+                        aria-label="清空搜索"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="chain-node-tcp-only-toggle"
                     disabled={busy}
-                    value={nodeSearch}
-                    onChange={(e) => setNodeSearch(e.target.value)}
-                    placeholder={dict.speedTest.chainSearchPlaceholder}
-                    data-testid="chain-node-search-input"
-                    className="w-full rounded-xl border border-[var(--line)] bg-[var(--card)] py-1.5 pl-8 pr-7 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
-                  />
-                  {nodeSearch && (
-                    <button
-                      type="button"
-                      onClick={() => setNodeSearch("")}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--muted)] hover:text-[var(--text)]"
-                      aria-label="清空搜索"
+                    onClick={() => setOnlyTcpNodes((v) => !v)}
+                    title="过滤 Hysteria / Hysteria2 / TUIC / WireGuard 等纯 UDP 协议，优先查看适合跨洋链式的 TCP 前置节点"
+                    className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                      onlyTcpNodes
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "border-[var(--line)] bg-[var(--card)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text)]"
+                    }`}
+                  >
+                    {onlyTcpNodes && <Check className="h-3 w-3 shrink-0" />}
+                    <span>仅看 TCP 协议</span>
+                  </button>
+                  {hasCrossOceanTarget && (
+                    <span
+                      data-testid="chain-node-cross-ocean-hint"
+                      className="shrink-0 whitespace-nowrap rounded-full border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]"
                     >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
+                      跨洋推荐 TCP
+                    </span>
                   )}
                 </div>
 
@@ -571,23 +888,235 @@ export function ChainProxyModal({
             {/* Option 2: Static Non-Empty Multi-Group Picker */}
             {choice === "group" && (
               <div className="space-y-2">
-                <p className="text-[11px] text-[var(--muted)]">
-                  {dict.speedTest.chainGroupFilterHint}
-                </p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="min-w-0 flex-1 text-[11px] text-[var(--muted)]">
+                    {dict.speedTest.chainGroupFilterHint}
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="chain-create-relay-group-toggle"
+                    disabled={busy || creatingRelayGroup}
+                    onClick={handleToggleCreateRelayGroup}
+                    className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                      showCreateRelayGroup
+                        ? "border-[var(--line-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text)]"
+                        : "border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--accent-ink)]"
+                    }`}
+                  >
+                    {showCreateRelayGroup ? (
+                      <>
+                        <X className="h-3 w-3 shrink-0" />
+                        <span>收起建组</span>
+                      </>
+                    ) : (
+                      <>
+                        <Plus className="h-3 w-3 shrink-0" />
+                        <span>一键新建前置池</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {showCreateRelayGroup && (
+                  <div
+                    data-testid="chain-create-relay-group-panel"
+                    className="space-y-2.5 rounded-xl border border-[var(--accent)]/45 bg-[var(--bg-elevated)] p-3"
+                  >
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                        前置池名称 <span className="text-[var(--red)]">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        disabled={busy || creatingRelayGroup}
+                        value={createGroupName}
+                        onChange={(e) => {
+                          setCreateGroupName(e.target.value);
+                          if (createGroupError) setCreateGroupError(null);
+                        }}
+                        onKeyDown={(ev) => {
+                          if (ev.key === "Enter") {
+                            ev.preventDefault();
+                            void handleCreateRelayGroup();
+                          }
+                        }}
+                        placeholder="例如：香港TCP链式前置池"
+                        data-testid="chain-create-relay-name-input"
+                        className="w-full rounded-lg border border-[var(--line)] bg-[var(--card)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)] disabled:opacity-60"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="relative min-w-[130px] flex-1">
+                        <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+                        <input
+                          type="text"
+                          disabled={busy || creatingRelayGroup}
+                          value={createGroupSearch}
+                          onChange={(e) => setCreateGroupSearch(e.target.value)}
+                          onKeyDown={(ev) => {
+                            if (ev.key === "Enter") {
+                              ev.preventDefault();
+                            }
+                          }}
+                          placeholder="搜索要加入的前置节点..."
+                          data-testid="chain-create-relay-search-input"
+                          className="w-full rounded-lg border border-[var(--line)] bg-[var(--card)] py-1.5 pl-8 pr-7 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]"
+                        />
+                        {createGroupSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setCreateGroupSearch("")}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--muted)] hover:text-[var(--text)]"
+                            aria-label="清空搜索"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        data-testid="chain-create-relay-tcp-only-toggle"
+                        disabled={busy || creatingRelayGroup}
+                        onClick={() => setCreateGroupOnlyTcp((v) => !v)}
+                        title="过滤 Hysteria / Hysteria2 / TUIC / WireGuard 等纯 UDP 协议"
+                        className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                          createGroupOnlyTcp
+                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                            : "border-[var(--line)] bg-[var(--card)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--text)]"
+                        }`}
+                      >
+                        {createGroupOnlyTcp && <Check className="h-3 w-3 shrink-0" />}
+                        <span>仅看 TCP</span>
+                      </button>
+                      {hasCrossOceanTarget && (
+                        <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                          跨洋推荐 TCP
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="max-h-40 space-y-1 overflow-y-auto rounded-lg border border-[var(--line)] bg-[var(--card)]/75 p-1.5">
+                      {filteredCreateGroupNodes.length === 0 ? (
+                        <div className="px-2.5 py-4 text-center text-[11px] text-[var(--muted)]">
+                          {dict.speedTest.chainNoMatchNodes}
+                        </div>
+                      ) : (
+                        filteredCreateGroupNodes.map((n) => {
+                          const checked = createGroupMemberIds.includes(n.id);
+                          const regCode = resolveNodeRegionCode(n);
+                          const subName = subNameById.get(n.sub_id) ?? n.sub_id;
+                          const latMs = probes[n.id]?.ok ? probes[n.id]?.latency_ms : null;
+                          return (
+                            <button
+                              key={n.id}
+                              type="button"
+                              disabled={busy || creatingRelayGroup}
+                              onClick={() => toggleCreateGroupMember(n.id)}
+                              className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2 py-1.5 text-left text-xs transition-colors ${
+                                checked
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text)]"
+                                  : "border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text)]"
+                              }`}
+                            >
+                              <div className="flex min-w-0 flex-1 items-center gap-2">
+                                <span
+                                  className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                                    checked
+                                      ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-ink)]"
+                                      : "border-[var(--line-strong)] bg-[var(--card)]"
+                                  }`}
+                                >
+                                  {checked && <Check className="h-2.5 w-2.5 stroke-[2.8]" />}
+                                </span>
+                                <span className="cc-mono shrink-0 rounded bg-[var(--bg-elevated)] px-1 py-0.5 text-[10px] font-semibold text-[var(--muted)]">
+                                  {regCode}
+                                </span>
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate font-medium text-[var(--text)]" title={n.name}>
+                                    {n.name}
+                                  </div>
+                                  <div className="truncate text-[10px] text-[var(--muted)]">
+                                    {subName} · {n.protocol.toUpperCase()}
+                                  </div>
+                                </div>
+                              </div>
+                              {typeof latMs === "number" && (
+                                <span className="cc-mono shrink-0 text-[10.5px] font-medium text-[var(--green)]">
+                                  {Math.round(latMs)} ms
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    {createGroupError && (
+                      <div className="flex items-start gap-1.5 rounded-lg border border-[var(--red)]/45 bg-[var(--red-soft)] px-2.5 py-1.5 text-[11px] text-[var(--red)]">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>{createGroupError}</span>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[10.5px] text-[var(--muted)]">
+                        已选{" "}
+                        <span className="cc-mono font-semibold text-[var(--text)]">
+                          {createGroupMemberIds.length}
+                        </span>{" "}
+                        个（推荐 2+ 个跨商家节点）
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={creatingRelayGroup}
+                          onClick={() => {
+                            setShowCreateRelayGroup(false);
+                            setCreateGroupError(null);
+                          }}
+                          className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text)] disabled:opacity-50"
+                        >
+                          {dict.common.cancel}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="chain-create-relay-submit-btn"
+                          disabled={
+                            busy ||
+                            creatingRelayGroup ||
+                            !createGroupName.trim() ||
+                            createGroupMemberIds.length === 0
+                          }
+                          onClick={() => void handleCreateRelayGroup()}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1 text-[11px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {creatingRelayGroup ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Plus className="h-3 w-3" />
+                          )}
+                          <span>{creatingRelayGroup ? "创建中..." : "创建并选中"}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 <div className="max-h-52 space-y-1 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)]/65 p-1.5">
                   {eligibleRelayGroups.length === 0 ? (
                     <div className="px-3 py-6 text-center text-[11px] leading-relaxed text-[var(--muted)]">
                       {dict.speedTest.chainNoStaticGroups}
                     </div>
                   ) : (
-                    eligibleRelayGroups.map(({ group, enabledCount, activeName }) => {
+                    eligibleRelayGroups.map(({ group, enabledCount, activeName, sharedCount }) => {
                       const active = selectedRelayGroupId === group.id;
                       const displayName = formatGroupDisplayName(group.name);
                       return (
                         <button
                           key={group.id}
                           type="button"
-                          disabled={busy}
+                          disabled={busy || creatingRelayGroup}
                           onClick={() => {
                             setSelectedRelayGroupId(group.id);
                             setLocalError(null);
@@ -619,14 +1148,36 @@ export function ChainProxyModal({
                               )}
                             </div>
                           </div>
-                          <span className="cc-mono shrink-0 rounded-full bg-[var(--card)] px-2 py-0.5 text-[10px] text-[var(--muted)]">
-                            {enabledCount} 节点
-                          </span>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {sharedCount > 0 && (
+                              <span
+                                data-testid="chain-group-shared-badge"
+                                className="whitespace-nowrap rounded-full border border-[var(--sky)]/35 bg-[var(--sky-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--sky)]"
+                              >
+                                被 {sharedCount} 个落地共享
+                              </span>
+                            )}
+                            <span className="cc-mono shrink-0 rounded-full bg-[var(--card)] px-2 py-0.5 text-[10px] text-[var(--muted)]">
+                              {enabledCount} 节点
+                            </span>
+                          </div>
                         </button>
                       );
                     })
                   )}
                 </div>
+
+                {selectedRelayGroupSharedCount > 0 && !showCreateRelayGroup && (
+                  <div
+                    data-testid="chain-group-shared-notice"
+                    className="flex items-start gap-2 rounded-xl border border-[var(--sky)]/35 bg-[var(--sky-soft)]/55 px-3 py-2 text-[11px] leading-relaxed text-[var(--text-secondary)]"
+                  >
+                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--sky)]" />
+                    <span>
+                      该前置组已被 {selectedRelayGroupSharedCount} 个落地节点共享：切换该组前置将共享生效，故障归因会自动保护同组健康落地不断流。
+                    </span>
+                  </div>
+                )}
               </div>
             )}
 
@@ -640,13 +1191,13 @@ export function ChainProxyModal({
             )}
 
             {/* Optional: Also Add Cloned Node to Multi-Groups */}
-            {mode === "clone" && groups.length > 0 && (
+            {mode === "clone" && effectiveGroups.length > 0 && (
               <div className="space-y-1.5">
                 <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
                   {dict.speedTest.chainCloneGroupsLabel}
                 </span>
                 <div className="flex flex-wrap gap-1.5">
-                  {groups.map((grp) => {
+                  {effectiveGroups.map((grp) => {
                     const isSelfRelayGroup =
                       choice === "group" && selectedRelayGroupId === grp.id;
                     const checked = addToGroupIds.includes(grp.id);
@@ -679,6 +1230,16 @@ export function ChainProxyModal({
             )}
           </div>
 
+          {protocolAdvisory && (
+            <div
+              data-testid="chain-protocol-advisory"
+              className="mx-5 mb-2 flex items-start gap-2 rounded-xl border border-[var(--amber)]/45 bg-[var(--amber-soft)] px-3 py-2 text-xs leading-relaxed text-[var(--amber)]"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{protocolAdvisory}</span>
+            </div>
+          )}
+
           {displayError && (
             <div className="mx-5 mb-2 flex items-start gap-2 rounded-xl border border-[var(--red)]/45 bg-[var(--red-soft)] px-3 py-2 text-xs text-[var(--red)]">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -690,7 +1251,7 @@ export function ChainProxyModal({
           <div className="flex items-center justify-end gap-2 border-t border-[var(--line)] px-5 py-3.5">
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || creatingRelayGroup}
               onClick={onClose}
               className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text)] disabled:opacity-50"
             >

@@ -16,24 +16,22 @@ use std::time::{Duration, Instant};
 
 use catcloud_core::CatError;
 use catcloud_core::core_adapter::ActiveConnection;
-use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary;
-use catcloud_core::models::{
-    AppConfig, PreAccelRelay, ProxyNode, RouteTargetMode, is_ipv6_only_node,
-};
+use catcloud_core::models::{AppConfig, PreAccelRelay};
 use catcloud_core::preaccel::generator::{
     DEFAULT_DOMESTIC_204_PRIMARY, PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_DEGRADED_DIRECT_TOKEN,
     PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP,
     format_preaccel_drain_target_label, is_preaccel_degraded_direct_chain,
     is_preaccel_dialer_target, is_relay_throughput_degraded, validate_domestic_probe_url,
 };
-use catcloud_core::probe::{
-    DEFAULT_READY_TIMEOUT, IsolatedProbeCore, build_isolated_http_client,
-};
 use catcloud_core::storage::RELAY_FAILED_SPEED_SENTINEL_MBPS;
 
 use crate::commands::{self, AppState};
 
 use super::storm::{RelayDialAlert, normalize_relay_endpoint};
+
+mod cross_cloud;
+mod old_sessions;
+mod reference;
 
 /// Routine check cadence for domestic pre-acceleration relays (zero excess overhead).
 pub(crate) const PREACCEL_GUARD_CHECK_INTERVAL: Duration = Duration::from_secs(45);
@@ -78,16 +76,6 @@ const PREACCEL_GUARD_DEMOTED_REPROBE_DELAY: Duration = Duration::from_millis(500
 /// Periodic lightweight end-to-end 204 verification interval (6 minutes) closing the 30-minute
 /// blind window when a half-dead domestic relay keeps flashing green on single-hop domestic 204.
 pub(crate) const PREACCEL_GUARD_E2E_VERIFY_INTERVAL: Duration = Duration::from_secs(360);
-
-/// Timeout (ms) for lightweight overseas E2E 204 verification probes.
-const PREACCEL_GUARD_E2E_PROBE_TIMEOUT_MS: u64 = 3500;
-
-/// Retry spacing before invoking isolated A/B verification when live E2E 204 fails once.
-const PREACCEL_GUARD_E2E_RETRY_DELAY: Duration = Duration::from_millis(600);
-
-/// Lightweight zero-byte overseas endpoint used to verify true end-to-end forwarding through
-/// domestic pre-acceleration relays.
-const PREACCEL_GUARD_E2E_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
 
 /// In-memory quarantine TTL (10 minutes) for a domestic relay confirmed as an E2E blackhole while
 /// still flashing green on single-hop domestic 204, preventing `RestoreAutoFallback` from bouncing
@@ -195,6 +183,8 @@ pub(crate) struct PreAccelGuardState {
     /// Timestamp of the last `Hold`-path Mihomo fallback zombie drain, guarding against rapid
     /// back-and-forth teardown churn (e.g. 54s ping-pong between two live relays).
     pub last_hold_drain_at: Option<Instant>,
+    last_cross_cloud_start: Option<(String, Instant)>,
+    cross_cloud_retry_pending: bool,
 }
 
 impl PreAccelGuardState {
@@ -215,6 +205,12 @@ impl PreAccelGuardState {
         self.last_e2e_verify_at = None;
         self.e2e_blackholed_relays.clear();
         self.last_hold_drain_at = None;
+        self.last_cross_cloud_start = None;
+        self.cross_cloud_retry_pending = false;
+    }
+
+    pub(crate) fn cross_cloud_retry_pending(&self) -> bool {
+        self.cross_cloud_retry_pending
     }
 
     pub(crate) fn prune_expired_e2e_blackholes(&mut self, now: Instant) {
@@ -270,6 +266,18 @@ impl PreAccelGuardState {
         fallback_order: &[String],
         fallback_is_lb: bool,
         now: Instant,
+    ) -> PreAccelGuardDecision {
+        self.evaluate_with_e2e_backup(snapshot, fallback_order, fallback_is_lb, now, None, false)
+    }
+
+    fn evaluate_with_e2e_backup(
+        &mut self,
+        snapshot: &PreAccelGuardSnapshot,
+        fallback_order: &[String],
+        fallback_is_lb: bool,
+        now: Instant,
+        verified_backup: Option<&str>,
+        require_verified_backup: bool,
     ) -> PreAccelGuardDecision {
         if snapshot.samples.is_empty() {
             return PreAccelGuardDecision::Hold;
@@ -469,12 +477,23 @@ impl PreAccelGuardState {
         if active_sample
             .is_some_and(|s| s.e2e_blackhole || self.is_relay_e2e_blackholed(&s.proxy_name, now))
         {
-            self.e2e_blackholed_relays
-                .insert(active_name.to_string(), now);
+            if !require_verified_backup {
+                self.e2e_blackholed_relays.insert(active_name.to_string(), now);
+            }
             self.consecutive_high_latency_rounds = 0;
             self.consecutive_recovery_rounds = 0;
             let emergency_third_relay_only = !cooldown_elapsed && !self.last_switch_was_restore;
-            let target = if emergency_third_relay_only {
+            let target = if require_verified_backup {
+                verified_backup.and_then(|name| {
+                    if name == active_name || !cross_cloud::backup_allowed(self, name, now) {
+                        return None;
+                    }
+                    snapshot.samples.iter().find(|sample| {
+                        sample.proxy_name == name && !sample.e2e_blackhole
+                            && sample.live_delay_ms.is_some()
+                    })
+                })
+            } else if emergency_third_relay_only {
                 let avoid_departed = self.last_departed_relay.as_deref();
                 pick_fastest_backup_excluding_two(
                     &snapshot.samples,
@@ -1105,6 +1124,7 @@ async fn close_guard_zombie_connections_once(
     keep: Option<&str>,
     healthy_affinity_relays: &HashSet<String>,
     already_closed: &mut HashSet<String>,
+    global_only: bool,
 ) -> usize {
     let snapshot = match tokio::time::timeout(Duration::from_secs(3), st.adapter.list_connections())
         .await
@@ -1120,7 +1140,7 @@ async fn close_guard_zombie_connections_once(
         }
     };
 
-    let target_ids: Vec<String> = select_guard_zombie_connection_ids(
+    let mut target_ids: Vec<String> = select_guard_zombie_connection_ids(
         &snapshot.connections,
         effective_faulty,
         keep,
@@ -1129,10 +1149,18 @@ async fn close_guard_zombie_connections_once(
     .into_iter()
     .filter(|id| !already_closed.contains(id))
     .collect();
+    if global_only {
+        let scoped_ids: HashSet<&str> = snapshot.connections.iter()
+            .filter(|conn| cross_cloud::global_drain_chain(&conn.chains))
+            .map(|conn| conn.id.trim())
+            .collect();
+        target_ids.retain(|id| scoped_ids.contains(id.as_str()));
+    }
     if target_ids.is_empty() {
         return 0;
     }
 
+    st.suppress_planned_closes();
     let mut closed = 0usize;
     for chunk in target_ids.chunks(8) {
         let mut join_set = tokio::task::JoinSet::new();
@@ -1196,6 +1224,8 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
         return 0;
     }
 
+    let affected: HashSet<String> = effective_faulty.iter().cloned().collect();
+    st.reset_relay_path_storms(&affected);
     let mut already_closed: HashSet<String> = HashSet::new();
     let first_pass = close_guard_zombie_connections_once(
         st,
@@ -1203,6 +1233,7 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
         keep,
         healthy_affinity_relays,
         &mut already_closed,
+        false,
     )
     .await;
     let second_pass = if (first_pass > 0 || always_second_pass)
@@ -1218,6 +1249,7 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
                 keep,
                 healthy_affinity_relays,
                 &mut already_closed,
+                false,
             )
             .await
         }
@@ -1227,6 +1259,7 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
     let closed = first_pass + second_pass;
 
     if closed > 0 {
+        st.reset_relay_path_storms(&affected);
         let only_degraded_direct = effective_faulty
             .iter()
             .all(|name| name == PREACCEL_DEGRADED_DIRECT_TOKEN);
@@ -1292,6 +1325,7 @@ pub(crate) fn should_run_active_relay_e2e_check(
 /// Strict A/B adjudication preventing false blame on healthy domestic relays: an active relay is
 /// classified as an E2E blackhole ONLY when the SAME overseas reference node fails over the active
 /// relay while succeeding over the healthy backup relay.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn classify_relay_e2e_ab_probe(active_e2e_ok: bool, backup_e2e_ok: bool) -> bool {
     !active_e2e_ok && backup_e2e_ok
 }
@@ -1630,6 +1664,7 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick(
 struct ControllerProxyGroupInfo {
     now: Option<String>,
     all: Vec<String>,
+    dialer_proxy: Option<String>,
 }
 
 async fn fetch_controller_proxy_group(
@@ -1668,7 +1703,75 @@ async fn fetch_controller_proxy_group(
                 .collect()
         })
         .unwrap_or_default();
-    Some(ControllerProxyGroupInfo { now, all })
+    let dialer_proxy = body
+        .get("dialer-proxy")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(ToString::to_string);
+    Some(ControllerProxyGroupInfo { now, all, dialer_proxy })
+}
+
+async fn select_guard_target_confirmed(
+    st: &AppState,
+    controller: cross_cloud::Controller<'_>,
+    target: &str,
+) -> Result<(), CatError> {
+    let session = st.routing_snapshot().0.core_session_id;
+    if st.chain_runtime.pending_selector(session).is_some() {
+        return Err(CatError::Process("国内提速入口上次切换仍待核对".into()));
+    }
+    st.chain_runtime.mark_selector_write(session, target);
+    st.bump_route_selection();
+    let version = st.routing_snapshot().0;
+    st.adapter.select_group_proxy(PREACCEL_SELECT_GROUP, target).await?;
+    if !controller.confirms_selection(target).await || !st.is_routing_version(version) {
+        return Err(CatError::Process("国内提速入口切换尚未确认".into()));
+    }
+    st.chain_runtime.resolve_selector(session, target);
+    Ok(())
+}
+
+async fn reconcile_selector(
+    st: &AppState,
+    controller: cross_cloud::Controller<'_>,
+    guard: &mut PreAccelGuardState,
+    expected: &str,
+) {
+    let Ok(_lock) = st.config_transition_lock.try_lock() else { return };
+    let version = st.routing_snapshot().0;
+    if st.chain_runtime.pending_selector(version.core_session_id).as_deref() != Some(expected) {
+        return;
+    }
+    let observed = tokio::time::timeout(Duration::from_millis(750), async {
+        let selected = controller.get(PREACCEL_SELECT_GROUP).await?;
+        let name = selected.now?;
+        if !selected.all.contains(&name) { return None; }
+        let fallback = if name == PREACCEL_FALLBACK_GROUP {
+            Some(controller.get(PREACCEL_FALLBACK_GROUP).await?.now?)
+        } else {
+            None
+        };
+        Some((name, fallback))
+    }).await.ok().flatten();
+    let Some((name, fallback)) = observed else { return };
+    if !st.is_routing_version(version) { return; }
+    let active = fallback.as_ref().unwrap_or(&name);
+    let actual = (!is_control_proxy_entry(active)).then(|| active.clone());
+    if name == expected {
+        guard.degraded_to_direct_by_guard = name == "DIRECT";
+        guard.pinned_backup_by_guard = (!is_control_proxy_entry(&name)).then(|| name.clone());
+        guard.last_switch_at = Some(Instant::now());
+        guard.last_switch_was_restore = name == PREACCEL_FALLBACK_GROUP;
+        guard.consecutive_recovery_rounds = 0;
+        guard.consecutive_high_latency_rounds = 0;
+    }
+    guard.last_observed_actual_relay = actual.clone();
+    st.chain_runtime.update_relay_health(&PreAccelGuardSnapshot {
+        select_target: name, fallback_group_now: fallback, effective_relay_name: actual, samples: Vec::new(),
+    });
+    st.bump_route_selection();
+    st.chain_runtime.resolve_selector(version.core_session_id, expected);
 }
 
 async fn probe_relay_domestic_delay_ms(
@@ -1758,234 +1861,6 @@ async fn collect_relay_endpoints_with_dns(relays: &[PreAccelRelay]) -> (HashSet<
     (all_eps, by_relay_id)
 }
 
-fn select_e2e_verification_ref_node(
-    st: &AppState,
-    cfg: &AppConfig,
-    active_relay: &PreAccelRelay,
-    backup_relay: &PreAccelRelay,
-) -> Option<(ProxyNode, Option<String>)> {
-    let (all_nodes, groups, snaps, host_affinities) = st
-        .storage
-        .lock()
-        .ok()
-        .map(|db| {
-            let nodes = db.list_nodes().unwrap_or_default();
-            let groups = db.list_multi_groups().unwrap_or_default();
-            let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
-            let snaps = db.get_probe_snapshots_batch(&ids, None).unwrap_or_default();
-            let affinities = db.list_host_relay_affinities().unwrap_or_default();
-            (nodes, groups, snaps, affinities)
-        })
-        .unwrap_or_default();
-    let skip_443 = cfg.preaccel.skip_443_native;
-    let both_support_ipv6 = active_relay.supports_ipv6 && backup_relay.supports_ipv6;
-    let is_eligible_ref = |n: &ProxyNode| -> bool {
-        if !n.enabled
-            || n.chain_dialer.is_some()
-            || n.is_udp_only_transport()
-            || !n.should_apply_preaccel(skip_443)
-        {
-            return false;
-        }
-        if is_ipv6_only_node(n) && !both_support_ipv6 {
-            return false;
-        }
-        // Exclude nodes bound to an independent per-host affinity relay group so Step 1 never
-        // tests a healthy affinity relay instead of the suspect global primary relay.
-        let host_key = n.server.trim().to_ascii_lowercase();
-        if let Some(aff) = host_affinities.get(&host_key)
-            && !aff.relay_ids.is_empty()
-        {
-            return false;
-        }
-        true
-    };
-    let name_map = st
-        .node_proxy_name_map
-        .read()
-        .ok()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-
-    // 1. Prefer the active overseas exit node if it rides directly on domestic pre-acceleration.
-    let active_node_id: Option<String> = match cfg.route_mode {
-        RouteTargetMode::Single => cfg.active_single_node_id.clone(),
-        RouteTargetMode::Group => cfg.active_group_id.as_deref().and_then(|gid| {
-            groups
-                .iter()
-                .find(|g| g.id == gid)
-                .and_then(|g| g.active_node_id.clone())
-        }),
-    };
-    if let Some(ref aid) = active_node_id
-        && let Some(active_node) = all_nodes.iter().find(|n| n.id == *aid && is_eligible_ref(n))
-    {
-        let compiled = name_map.get(&active_node.id).cloned();
-        return Some((active_node.clone(), compiled));
-    }
-
-    // 2. Fallback (e.g. when active node is chained): pick a healthy, non-chained, preaccel-riding
-    //    peer from the active group (or pool) with the best known upload/freshness.
-    let active_group_members: HashSet<&str> = cfg
-        .active_group_id
-        .as_deref()
-        .and_then(|gid| groups.iter().find(|g| g.id == gid))
-        .map(|g| g.member_node_ids.iter().map(String::as_str).collect())
-        .unwrap_or_default();
-    let mut candidates: Vec<&ProxyNode> = all_nodes
-        .iter()
-        .filter(|n| is_eligible_ref(n))
-        .filter(|n| active_group_members.is_empty() || active_group_members.contains(n.id.as_str()))
-        .collect();
-    if candidates.is_empty() {
-        candidates = all_nodes.iter().filter(|n| is_eligible_ref(n)).collect();
-    }
-    candidates.sort_by(|a, b| {
-        let sa = snaps.get(&a.id);
-        let sb = snaps.get(&b.id);
-        let ok_a = sa.is_some_and(|s| s.ok);
-        let ok_b = sb.is_some_and(|s| s.ok);
-        let up_a = sa.and_then(|s| s.up_mbps).unwrap_or(0.0);
-        let up_b = sb.and_then(|s| s.up_mbps).unwrap_or(0.0);
-        ok_b.cmp(&ok_a)
-            .then_with(|| up_b.total_cmp(&up_a))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    candidates.first().map(|&n| {
-        let compiled = name_map.get(&n.id).cloned();
-        (n.clone(), compiled)
-    })
-}
-
-async fn probe_isolated_chain_204_ok(port: u16) -> bool {
-    let Ok(client) = build_isolated_http_client(
-        port,
-        Duration::from_millis(PREACCEL_GUARD_E2E_PROBE_TIMEOUT_MS),
-    ) else {
-        return false;
-    };
-    match client
-        .get(PREACCEL_GUARD_E2E_PROBE_URL)
-        .timeout(Duration::from_millis(PREACCEL_GUARD_E2E_PROBE_TIMEOUT_MS))
-        .send()
-        .await
-    {
-        Ok(resp) => resp.status().as_u16() == 204 || resp.status().is_success(),
-        Err(_) => false,
-    }
-}
-
-/// Two-step low-overhead E2E verification catching half-dead relays that still flash green on
-/// single-hop domestic 204:
-/// 1. Zero-isolation Controller 204 check through a preaccel-riding overseas exit (with 600ms retry;
-///    skipped when `skip_controller_fast_path` is true, e.g. under multi-cloud LB where a live
-///    Controller probe can hash onto a healthy sibling relay).
-/// 2. Only if both live E2E checks fail (or fast path skipped), spawn a 2-relay isolated A/B core
-///    against the same overseas reference node and confirm blackhole strictly when active fails AND
-///    backup passes. Returns `(is_blackhole, ref_node_name)` on completion, or `None` if skipped/busy.
-#[allow(clippy::too_many_arguments)]
-async fn verify_active_relay_e2e_blackhole(
-    st: &AppState,
-    cfg: &AppConfig,
-    http_client: &reqwest::Client,
-    ctrl_host: &str,
-    controller_port: u16,
-    secret: &str,
-    active_relay: &PreAccelRelay,
-    backup_relay: &PreAccelRelay,
-    skip_controller_fast_path: bool,
-    force_ab_without_controller_name: bool,
-) -> Option<(bool, String)> {
-    let (ref_node, compiled_exit_name) =
-        select_e2e_verification_ref_node(st, cfg, active_relay, backup_relay)?;
-
-    // Step 1: Fast zero-isolation E2E check via live Controller (0 extra processes/memory).
-    if !skip_controller_fast_path {
-        if let Some(exit_proxy_name) = compiled_exit_name.as_deref() {
-            if probe_relay_domestic_delay_ms(
-                http_client,
-                ctrl_host,
-                controller_port,
-                secret,
-                exit_proxy_name,
-                PREACCEL_GUARD_E2E_PROBE_URL,
-                PREACCEL_GUARD_E2E_PROBE_TIMEOUT_MS,
-            )
-            .await
-            .is_some()
-            {
-                return Some((false, ref_node.name));
-            }
-            tokio::time::sleep(PREACCEL_GUARD_E2E_RETRY_DELAY).await;
-            if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
-                return None;
-            }
-            if probe_relay_domestic_delay_ms(
-                http_client,
-                ctrl_host,
-                controller_port,
-                secret,
-                exit_proxy_name,
-                PREACCEL_GUARD_E2E_PROBE_URL,
-                PREACCEL_GUARD_E2E_PROBE_TIMEOUT_MS,
-            )
-            .await
-            .is_some()
-            {
-                return Some((false, ref_node.name));
-            }
-        } else if !force_ab_without_controller_name {
-            return None;
-        }
-    }
-
-    // Step 2: Controlled isolated A/B verification comparing `[active_relay, backup_relay]` over
-    // the exact same overseas reference node (non-blocking `try_lock` so batch probes/account guard
-    // are never delayed).
-    let Ok(_iso_guard) = st.isolated_probe_lock.try_lock() else {
-        return None;
-    };
-    if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
-        return None;
-    }
-    let extra_candidates = st.extra_binary_candidates();
-    let mihomo_bin = resolve_mihomo_binary(cfg, &st.paths, &extra_candidates, false)
-        .ok()
-        .and_then(|r| r.path)?;
-    let temp_root = st.paths.runtime_dir.join("probe_sandbox");
-    if std::fs::create_dir_all(&temp_root).is_err() {
-        return None;
-    }
-
-    let pair = [active_relay.clone(), backup_relay.clone()];
-    let (_probe_core, dual_ports) = IsolatedProbeCore::spawn_for_preaccel_relay_dual_speeds(
-        &mihomo_bin,
-        &temp_root,
-        &st.job_guard,
-        &pair,
-        Some(&ref_node),
-        &[],
-        DEFAULT_READY_TIMEOUT,
-    )
-    .await
-    .ok()?;
-
-    let active_chain_port = dual_ports
-        .iter()
-        .find(|p| p.relay_id == active_relay.id)
-        .and_then(|p| p.chain_port)?;
-    let backup_chain_port = dual_ports
-        .iter()
-        .find(|p| p.relay_id == backup_relay.id)
-        .and_then(|p| p.chain_port)?;
-
-    let (active_ok, backup_ok) = tokio::join!(
-        probe_isolated_chain_204_ok(active_chain_port),
-        probe_isolated_chain_204_ok(backup_chain_port),
-    );
-    Some((classify_relay_e2e_ab_probe(active_ok, backup_ok), ref_node.name))
-}
-
 /// Low-overhead runtime domestic pre-acceleration health check executed inside the strategy
 /// watchdog loop. Returns a [`PreAccelGuardTickOutcome`] indicating whether a faulty relay was
 /// mitigated (so the watchdog can clear same-tick storm alerts and avoid blaming overseas nodes).
@@ -1999,10 +1874,13 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     controller_port: u16,
     secret: &str,
     has_pending_storms: bool,
+    force_cross_cloud: bool,
+    requested: Option<&super::chain_runtime::CrossCloudTarget>,
     relay_dial_alerts: &HashMap<String, RelayDialAlert>,
     high_throughput: bool,
     guard_state: &mut PreAccelGuardState,
 ) -> PreAccelGuardTickOutcome {
+    guard_state.cross_cloud_retry_pending = false;
     if !cfg.preaccel.enabled || !cfg.preaccel.auto_failover {
         guard_state.reset();
         return PreAccelGuardTickOutcome::Noop;
@@ -2011,7 +1889,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     let has_relay_dial_alerts = !relay_dial_alerts.is_empty();
 
     let now = Instant::now();
-    if !should_run_preaccel_guard_check_with_relay_dial(
+    let ordinary_due = should_run_preaccel_guard_check_with_relay_dial(
         cfg.preaccel.enabled,
         cfg.preaccel.auto_failover,
         has_pending_storms,
@@ -2022,9 +1900,29 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         guard_state.last_storm_check_at,
         guard_state.last_relay_dial_check_at,
         now,
-    ) {
+    );
+    let fast_review = force_cross_cloud || has_relay_dial_alerts;
+    let controller = cross_cloud::Controller {
+        client: http_client,
+        host: ctrl_host,
+        port: controller_port,
+        secret,
+    };
+    if let Some(target) = st.chain_runtime.pending_selector(st.routing_snapshot().0.core_session_id) {
+        reconcile_selector(st, controller, guard_state, &target).await;
+        guard_state.cross_cloud_retry_pending = fast_review;
         return PreAccelGuardTickOutcome::Noop;
     }
+    if !cross_cloud::should_enter(fast_review, ordinary_due) {
+        return PreAccelGuardTickOutcome::Noop;
+    }
+    if fast_review && !guard_state.degraded_to_direct_by_guard {
+        return cross_cloud::run_forced_tick(app_h, st, cfg, controller, relay_dial_alerts, requested, guard_state).await;
+    }
+    if !ordinary_due {
+        return PreAccelGuardTickOutcome::Noop;
+    }
+    let version = st.routing_snapshot().0;
 
     let (mut enabled_relays, affinity_relay_ids): (Vec<PreAccelRelay>, HashSet<String>) = st
         .storage
@@ -2299,92 +2197,81 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         }
     }
 
-    // Lightweight overseas E2E verification catching half-dead relays that still flash green on
-    // single-hop domestic 204 (triggered immediately on live `dial tcp <active_relay>:port` error
-    // or session storms, or periodically every 6 minutes when idle).
     let mut e2e_ab_skipped_busy = false;
+    let mut e2e_verified_backup = None;
+    let mut e2e_config_guard = None;
     if let Some(active_name) = provisional_active_name.as_deref()
-        && let Some(active_relay_rec) = relay_lookup.get(active_name).copied()
-        && samples
-            .iter()
-            .find(|s| s.proxy_name == active_name)
-            .is_some_and(|s| s.live_delay_ms.is_some() && !s.throughput_degraded && !s.e2e_blackhole)
-        && let Some(best_backup_sample) = pick_fastest_backup(
-            &samples,
-            Some(active_name),
-            Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
-            true,
-        )
-        .or_else(|| pick_fastest_backup(&samples, Some(active_name), None, true))
-        .or_else(|| pick_fastest_backup(&samples, Some(active_name), None, false))
-        && let Some(backup_relay_rec) = relay_lookup.get(&best_backup_sample.proxy_name).copied()
+        && let Some(&active_relay) = relay_lookup.get(active_name)
+        && samples.iter().find(|sample| sample.proxy_name == active_name)
+            .is_some_and(|sample| sample.live_delay_ms.is_some()
+                && (!sample.throughput_degraded || sample.e2e_blackhole))
     {
-        let active_relay_endpoint_hit = relay_endpoints_by_id
-            .get(&active_relay_rec.id)
-            .is_some_and(|eps| eps.iter().any(|ep| relay_dial_alerts.contains_key(ep)));
+        let active_endpoint_hit = relay_endpoints_by_id.get(&active_relay.id)
+            .is_some_and(|endpoints| endpoints.iter().any(|endpoint| relay_dial_alerts.contains_key(endpoint)));
         if should_run_active_relay_e2e_check(
-            active_relay_endpoint_hit,
-            has_pending_storms,
-            high_throughput,
-            guard_state.last_e2e_verify_at,
-            Instant::now(),
+            active_endpoint_hit, has_pending_storms, high_throughput,
+            guard_state.last_e2e_verify_at, Instant::now(),
         ) {
-            let skip_fast_path = fallback_is_lb && active_relay_endpoint_hit;
-            match verify_active_relay_e2e_blackhole(
-                st,
-                cfg,
-                http_client,
-                ctrl_host,
-                controller_port,
-                secret,
-                active_relay_rec,
-                backup_relay_rec,
-                skip_fast_path,
-                active_relay_endpoint_hit,
-            )
-            .await
-            {
-                Some((is_blackhole, ref_node_name)) => {
+            let mut ranked = samples.iter().filter(|sample| {
+                sample.proxy_name != active_name && sample.live_delay_ms.is_some()
+                    && !sample.e2e_blackhole
+                    && cross_cloud::backup_allowed(guard_state, &sample.proxy_name, Instant::now())
+            }).collect::<Vec<_>>();
+            ranked.sort_by(|left, right| {
+                (left.throughput_degraded, left.live_delay_ms, &left.proxy_name)
+                    .cmp(&(right.throughput_degraded, right.live_delay_ms, &right.proxy_name))
+            });
+            let backups: Vec<_> = ranked.iter().filter_map(|sample| {
+                Some(cross_cloud::Candidate {
+                    name: &sample.proxy_name,
+                    relay: *relay_lookup.get(&sample.proxy_name)?,
+                })
+            }).collect();
+            let result = cross_cloud::verify_ordinary(
+                st, cfg, controller, guard_state, &select_target, fallback_now_raw.as_deref(),
+                cross_cloud::Candidate { name: active_name, relay: active_relay },
+                &backups, active_endpoint_hit,
+            ).await;
+            match result.filter(|_| st.is_routing_version(version)) {
+                Some((None, _)) => {
+                    guard_state.last_e2e_verify_at = Some(Instant::now());
+                }
+                Some((Some(verified), ref_node_name)) => {
+                    let Ok(config_guard) = st.config_transition_lock.try_lock() else {
+                        return PreAccelGuardTickOutcome::Noop;
+                    };
+                    if !st.is_routing_version(version) {
+                        return PreAccelGuardTickOutcome::Noop;
+                    }
+                    e2e_config_guard = Some(config_guard);
                     let verified_at = Instant::now();
                     guard_state.last_e2e_verify_at = Some(verified_at);
-                    if is_blackhole {
-                        guard_state
-                            .e2e_blackholed_relays
-                            .insert(active_name.to_string(), verified_at);
-                        let active_rtt = samples
-                            .iter()
-                            .find(|s| s.proxy_name == active_name)
-                            .and_then(|s| s.live_delay_ms)
-                            .map(|ms| ms as f64);
-                        if let Some(active_sample) =
-                            samples.iter_mut().find(|s| s.proxy_name == active_name)
-                        {
-                            active_sample.e2e_blackhole = true;
+                    for sample in &mut samples {
+                        if sample.proxy_name == active_name || verified.also_failed.contains(&sample.proxy_name) {
+                            sample.e2e_blackhole = true;
+                            guard_state.e2e_blackholed_relays.insert(sample.proxy_name.clone(), verified_at);
                         }
-                        // Persist 0.0 Mbps E2E failed sentinel so UI reflects degradation honestly
-                        // and cold restarts / `RestoreAutoFallback` never bounce back until
-                        // background maintenance confirms real E2E recovery.
-                        if let Ok(db) = st.storage.lock() {
-                            let _ = db.replace_preaccel_e2e_speed_metrics(
-                                &active_relay_rec.id,
-                                active_rtt,
-                                Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
-                                Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
-                                Some(Some(ref_node_name.as_str())),
-                            );
-                        }
-                        commands::emit_relays_updated(app_h);
                     }
+                    let active_rtt = samples.iter().find(|sample| sample.proxy_name == active_name)
+                        .and_then(|sample| sample.live_delay_ms).map(|ms| ms as f64);
+                    if let Ok(db) = st.storage.lock() {
+                        let _ = db.replace_preaccel_e2e_speed_metrics(
+                            &active_relay.id, active_rtt,
+                            Some(RELAY_FAILED_SPEED_SENTINEL_MBPS), Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+                            Some(Some(ref_node_name.as_str())),
+                        );
+                    }
+                    commands::emit_relays_updated(app_h);
+                    e2e_verified_backup = Some(verified.name);
                 }
-                None if active_relay_endpoint_hit => {
-                    e2e_ab_skipped_busy = true;
-                }
-                None => {}
+                None => e2e_ab_skipped_busy = active_endpoint_hit,
             }
         }
     }
 
-    if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
+    if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst)
+        || !st.is_routing_version(version)
+    {
         return PreAccelGuardTickOutcome::Noop;
     }
 
@@ -2421,6 +2308,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         fallback_group_now: resolved_fallback_now,
         samples,
     };
+    st.chain_runtime.update_relay_health(&snapshot);
 
     let affinity_relay_names: HashSet<String> = relay_lookup
         .iter()
@@ -2433,12 +2321,58 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     let eval_now = Instant::now();
     let prev_state = guard_state.clone();
     let prev_observed_actual_relay = guard_state.last_observed_actual_relay.clone();
-    let decision = guard_state.evaluate_with_fallback_context(
+    let mut decision = guard_state.evaluate_with_e2e_backup(
         &snapshot,
         &fallback_order,
         fallback_is_lb,
         eval_now,
+        e2e_verified_backup.as_deref(),
+        true,
     );
+    if let PreAccelGuardDecision::SwitchToBackup { to_relay, to_relay_delay_ms, .. } = &mut decision
+        && e2e_verified_backup.as_ref() != Some(to_relay)
+        && snapshot.effective_relay_name.as_ref() != Some(to_relay)
+    {
+        if e2e_config_guard.is_some() {
+            *guard_state = prev_state;
+            return PreAccelGuardTickOutcome::Noop;
+        }
+        let Some(verified) = cross_cloud::check_switch_destination(
+            st, cfg, controller, &snapshot, fallback_now_raw.as_deref(), to_relay, &prev_state, &relay_lookup,
+        ).await else {
+            *guard_state = prev_state;
+            return PreAccelGuardTickOutcome::Noop;
+        };
+        if let Some(delay) = snapshot.samples.iter().find(|sample| sample.proxy_name == verified)
+            .and_then(|sample| sample.live_delay_ms) {
+            *to_relay_delay_ms = delay;
+        }
+        guard_state.pinned_backup_by_guard = Some(verified.clone());
+        *to_relay = verified;
+    }
+    let _config_guard = if matches!(&decision, PreAccelGuardDecision::Hold) || e2e_config_guard.is_some() {
+        e2e_config_guard
+    } else {
+        let Ok(config_guard) = st.config_transition_lock.try_lock() else {
+            *guard_state = prev_state;
+            return PreAccelGuardTickOutcome::Noop;
+        };
+        if !st.is_routing_version(version) {
+            *guard_state = prev_state;
+            return PreAccelGuardTickOutcome::Noop;
+        }
+        Some(config_guard)
+    };
+
+    if _config_guard.is_some()
+        && (!st.is_routing_version(version)
+            || !tokio::time::timeout(Duration::from_millis(750),
+                controller.confirms_route(&snapshot.select_target, fallback_now_raw.as_deref()),
+            ).await.unwrap_or(false))
+    {
+        *guard_state = prev_state;
+        return PreAccelGuardTickOutcome::Noop;
+    }
 
     match &decision {
         PreAccelGuardDecision::Hold => {
@@ -2490,12 +2424,6 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     if is_global_relay_scope && has_concrete_faulty {
                         observed_global_faulty_relay = true;
                     }
-                    if is_global_relay_scope || only_degraded_direct {
-                        // Pre-arm storm grace before the first DELETE when draining global relay
-                        // or degraded-DIRECT zombies (avoid wiping unrelated groups when only
-                        // sweeping dead affinity relays in user-fixed single-relay mode).
-                        st.reset_all_session_storms_after_relay_failover();
-                    }
                     let context_label = if only_degraded_direct {
                         match snapshot.effective_relay_name.as_deref() {
                             Some(curr) => format!(
@@ -2527,9 +2455,6 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         if has_concrete_faulty {
                             guard_state.last_hold_drain_at = Some(Instant::now());
                         }
-                        if is_global_relay_scope || only_degraded_direct {
-                            st.reset_all_session_storms_after_relay_failover();
-                        }
                         commands::emit_runtime_snapshot(app_h, st);
                     }
                 }
@@ -2554,17 +2479,8 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             let from_degraded_direct = from_target.trim().eq_ignore_ascii_case("DIRECT")
                 || (from_target.trim() == PREACCEL_FALLBACK_GROUP
                     && snapshot.effective_relay_name.is_none());
-            match st
-                .adapter
-                .select_group_proxy(PREACCEL_SELECT_GROUP, to_relay)
-                .await
-            {
+            match select_guard_target_confirmed(st, controller, to_relay).await {
                 Ok(()) => {
-                    if from_faulty_relay || from_degraded_direct {
-                        // Arm 12s storm grace BEFORE draining zombies so Mihomo teardown logs
-                        // never race with the watchdog runner.
-                        st.reset_all_session_storms_after_relay_failover();
-                    }
                     let (faulty_relays, keep_relay) =
                         detect_zombie_relays_to_drain_after_tick_with_context(
                             prev_observed_actual_relay.as_deref(),
@@ -2595,7 +2511,6 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             if from_faulty_relay {
                                 guard_state.last_hold_drain_at = Some(Instant::now());
                             }
-                            st.reset_all_session_storms_after_relay_failover();
                         }
                     }
                     st.log_app_event(
@@ -2624,43 +2539,6 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             "运行时看门狗尝试切备（{from_target} -> {to_relay}）失败：{err}"
                         ),
                     );
-                    // Even if outer-selector pinning failed, traffic is already on `to_relay`
-                    // under `PREACCEL_FALLBACK_GROUP`: still drain confirmed-faulty zombies on
-                    // `from_target`, while keeping `last_observed_actual_relay` unchanged so the
-                    // next tick can retry pinning the outer selector.
-                    if from_faulty_relay
-                        && !fallback_is_lb
-                        && snapshot.select_target == PREACCEL_FALLBACK_GROUP
-                        && snapshot.effective_relay_name.as_deref() == Some(to_relay.as_str())
-                    {
-                        let (faulty_relays, keep_relay) =
-                            detect_zombie_relays_to_drain_after_tick_with_context(
-                                prev_observed_actual_relay.as_deref(),
-                                &mut guard_state.drained_degraded_relays,
-                                &snapshot,
-                                &decision,
-                                &lb_members,
-                                &healthy_affinity_relays,
-                                false,
-                            );
-                        if !faulty_relays.is_empty() {
-                            st.reset_all_session_storms_after_relay_failover();
-                            let closed = drain_guard_zombie_connections_for_faulty_relays(
-                                st,
-                                &faulty_relays,
-                                keep_relay.as_deref(),
-                                &healthy_affinity_relays,
-                                &format!("检测到「{PREACCEL_FALLBACK_GROUP}」已切至「{to_relay}」且旧中转已故障/劣化"),
-                                false,
-                            )
-                            .await;
-                            if closed > 0 {
-                                st.reset_all_session_storms_after_relay_failover();
-                                commands::emit_runtime_snapshot(app_h, st);
-                                return PreAccelGuardTickOutcome::MitigatedFaultyRelay;
-                            }
-                        }
-                    }
                     if from_faulty_relay {
                         PreAccelGuardTickOutcome::FaultyRelayObserved
                     } else {
@@ -2673,13 +2551,8 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             from_target,
             reason,
         } => {
-            match st
-                .adapter
-                .select_group_proxy(PREACCEL_SELECT_GROUP, "DIRECT")
-                .await
-            {
+            match select_guard_target_confirmed(st, controller, "DIRECT").await {
                 Ok(()) => {
-                    st.reset_all_session_storms_after_relay_failover();
                     let (faulty_relays, keep_relay) =
                         detect_zombie_relays_to_drain_after_tick_with_context(
                             prev_observed_actual_relay.as_deref(),
@@ -2692,7 +2565,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         );
                     guard_state.last_observed_actual_relay = None;
                     if !faulty_relays.is_empty() {
-                        let closed = drain_guard_zombie_connections_for_faulty_relays(
+                        drain_guard_zombie_connections_for_faulty_relays(
                             st,
                             &faulty_relays,
                             keep_relay.as_deref(),
@@ -2701,9 +2574,6 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             true,
                         )
                         .await;
-                        if closed > 0 {
-                            st.reset_all_session_storms_after_relay_failover();
-                        }
                     }
                     st.log_app_event(
                         "warning",
@@ -2735,11 +2605,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             recovered_delay_ms,
             reason,
         } => {
-            match st
-                .adapter
-                .select_group_proxy(PREACCEL_SELECT_GROUP, PREACCEL_FALLBACK_GROUP)
-                .await
-            {
+            match select_guard_target_confirmed(st, controller, PREACCEL_FALLBACK_GROUP).await {
                 Ok(()) => {
                     // Smooth recovery from a healthy pinned backup relay never severs connections,
                     // whereas recovering from temporary degraded `DIRECT` MUST drain trapped
@@ -2760,8 +2626,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         .clone()
                         .or_else(|| Some(recovered_relay.clone()));
                     if !faulty_relays.is_empty() {
-                        st.reset_all_session_storms_after_relay_failover();
-                        let closed = drain_guard_zombie_connections_for_faulty_relays(
+                        drain_guard_zombie_connections_for_faulty_relays(
                             st,
                             &faulty_relays,
                             keep_relay.as_deref(),
@@ -2772,9 +2637,6 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             true,
                         )
                         .await;
-                        if closed > 0 {
-                            st.reset_all_session_storms_after_relay_failover();
-                        }
                     }
                     st.log_app_event(
                         "info",

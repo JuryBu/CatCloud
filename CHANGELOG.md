@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.5] - 2026-12-13
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.5-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.5-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.5-windows-arm64-setup.exe` 或 `CatCloud-0.3.5-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.5-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.5-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 统一分层故障归因引擎、一等链式前置多选组与首页三跳可观测闭环
+- **统一两跳 + 链式三跳分层故障归因与误罚保护**：
+  - 彻底打通「本机物理网 / 国内 443 提速中转 / 前置跳 / 前置到落地黑洞 / 落地出口 / 证据不足 / 瞬时自愈」七态结构化归因引擎，复用同一套 `3.5s` 截止隔离对照与 `TopologyVersion` 三元组代次校验，彻底杜绝把国内中转断连或前置抖动的锅误扣给无辜海外出口节点。
+  - 修复已建复用国内 443 隧道断流日志（`write/read tcp -> relay:443`）漏抓与 `preaccel_guard` 四处早退门禁：从首个疑似同源出口即暂缓负向失稳写入，第二个同云出口自动触发跨云逐个海外 E2E 复核（穿透单跳 204 假绿与半残备云），仅在物理网卡隔离实证落地故障时才写入 24h 失稳与冷却。
+- **链式前置多选组（`ChainDialerTarget::Group`）升级为一等公民**：
+  - 将纯链式前置多选组纳入后台巡检与测速择优，全后端与前端入口严守「不劫持主兜底路由」保护，新增切前冻结旧连接 ID + 切后读回确认 + 按故障范围（`AllDependents` / `TargetedLandings`）精准三层清连，确保定点恢复单条落地时共享同一前置池的健康落地长连接不断流；`FrontToLanding` 仅冷却 `(前置, 落地)` 路径对，不误罚健康前置与落地。
+  - 对非活跃备胎节点的重复单服务拦截实施状态变更去重日志降噪，并新增跨洋线路 UDP/Hysteria2 前置温和协议建议。
+- **前端三跳可视化与一键建前置池体验**：
+  - 首页为链式活跃出口新增紧凑「链式三跳路径」胶囊（入口层 → 前置节点/前置多选组快切 → 落地出口）与纯只读「三段诊断」展开面板（严格区分已保存配置与实时核对、未测与失败、整链耗时与落地单段）；首页底部同步新增近 30 分钟可展开「智能守护」归因胶囊。
+  - 节点链式弹窗新增「一键新建前置池」内联建组、跨洋 TCP 协议筛选与共享落地影响提示；智能多选组侧边栏新增「链式前置接力池」快捷模板、引用数徽章、纯前置组防误切保护及节点卡片链式徽章。
+
 ## [0.3.4] - 2026-12-12
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

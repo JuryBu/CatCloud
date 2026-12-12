@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use catcloud_core::config;
 use catcloud_core::core_adapter::SINGLE_NODE_GROUP_NAME;
+use catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology;
+use catcloud_core::core_adapter::mihomo::ChainRelayTeardownScope;
 use catcloud_core::models::AppConfig;
 use catcloud_core::models::ChainDialerTarget;
 use catcloud_core::models::MultiGroup;
@@ -28,6 +30,7 @@ use crate::commands::state::CoreRuntimeInfoDto;
 use crate::commands::state::EVENT_STRATEGY_SWITCH;
 use crate::commands::state::SwitchResultDto;
 use crate::commands::state::resolve_node_latency_ms_with_pool;
+use crate::commands::TopologyVersion;
 use crate::commands::strategy_rank::google_purity_tier;
 use crate::commands::strategy_rank::group_uses_all_enabled_nodes_when_members_empty;
 use crate::commands::strategy_rank::is_explicitly_google_or_gemini_restricted;
@@ -44,23 +47,26 @@ use crate::commands::tray_runtime::emit_nodes_updated;
 use crate::commands::tray_runtime::format_mihomo_error_for_user;
 use crate::commands::tray_runtime::sync_tray_and_window_side_effects;
 
+mod chain_switch;
+
 /// Auto-create or refill a default "默认路线" multi-group when enabled nodes exist and either no
 /// group exists yet or there are no dynamic groups and all existing static groups have 0 valid
 /// enabled members (delegating to `Storage::ensure_default_group_if_empty`, strictly preserving
 /// dynamic groups, independent-routing groups, and custom groups with non-blank `match_rules`).
 /// Returns `true` when a default group was created or refilled and persisted as active.
 pub(in crate::commands) fn ensure_default_group_if_empty(state: &AppState) -> bool {
+    let mut cfg = state.clone_config();
+    let (_, topology) = state.routing_snapshot();
     let target_group_id = {
         let Ok(db) = state.storage.lock() else {
             return false;
         };
-        match db.ensure_default_group_if_empty() {
+        match db.ensure_default_group_with_route_context(Some(&cfg), &topology.chain_only_group_ids) {
             Ok(Some(id)) => id,
             _ => return false,
         }
     };
 
-    let mut cfg = state.clone_config();
     cfg.active_group_id = Some(target_group_id);
     if config::save(&state.paths, &cfg).is_ok() {
         if let Ok(mut guard) = state.config.write() {
@@ -68,6 +74,17 @@ pub(in crate::commands) fn ensure_default_group_if_empty(state: &AppState) -> bo
         }
     }
     true
+}
+
+fn group_is_chain_only(
+    group: &MultiGroup,
+    topology: &CompiledRoutingTopology,
+    stored_chain_only: &HashSet<String>,
+) -> bool {
+    let id = group.id.trim();
+    !group.independent_routing
+        && (topology.chain_only_group_ids.contains(id)
+            || (!chain_switch::has_live_dependents(topology, id) && stored_chain_only.contains(id)))
 }
 
 
@@ -79,6 +96,7 @@ pub async fn switch_next_best_internal(
 ) -> Result<SwitchResultDto, String> {
     let _switching_guard = SwitchingActiveGuard::enter(app, state);
     let cfg = state.snapshot_config();
+    let (_, topology) = state.routing_snapshot();
     let requested_id = group_id.trim();
     if cfg.route_mode == RouteTargetMode::Single
         && (requested_id.is_empty()
@@ -141,40 +159,48 @@ pub async fn switch_next_best_internal(
         });
     }
 
-    let (group, nodes, snaps) = {
+    let (group, nodes, snaps, chain_only) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
-        let nodes = db.list_nodes().map_err(|e| e.to_string())?;
+        let mut nodes = db.list_nodes().map_err(|e| e.to_string())?;
         if nodes.is_empty() {
             return Err("暂无可用节点，请先导入订阅".to_string());
         }
+        let groups = db.list_multi_groups().map_err(|e| e.to_string())?;
+        let stored_chain_only =
+            catcloud_core::storage::Storage::chain_only_group_ids(&groups, &nodes, Some(&cfg));
+        let business_group = |group: &&MultiGroup| {
+            !group_is_chain_only(group, &topology, &stored_chain_only)
+        };
         let active_gid = cfg
             .active_group_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let found_group = if !requested_id.is_empty() && requested_id != "default" {
-            db.get_multi_group(requested_id)
-                .map_err(|e| e.to_string())?
-                .or_else(|| active_gid.and_then(|aid| db.get_multi_group(aid).ok().flatten()))
-                .or_else(|| db.list_multi_groups().ok().and_then(|mut v| v.drain(..).next()))
-        } else {
-            active_gid
-                .and_then(|aid| db.get_multi_group(aid).ok().flatten())
-                .or_else(|| db.get_multi_group("default").ok().flatten())
-                .or_else(|| db.list_multi_groups().ok().and_then(|mut v| v.drain(..).next()))
-        };
-        let Some(group) = found_group else {
+        let requested_group = (!requested_id.is_empty() && requested_id != "default")
+            .then(|| groups.iter().find(|group| group.id == requested_id))
+            .flatten();
+        let group = requested_group
+            .or_else(|| active_gid.and_then(|id| groups.iter().find(|group| group.id == id).filter(business_group)))
+            .or_else(|| groups.iter().filter(business_group).find(|group| group.id == "default"))
+            .or_else(|| groups.iter().find(business_group));
+        let Some(group) = group else {
             return Err("暂无可切换的路线分组，请先创建分组".to_string());
         };
+        let chain_only = group_is_chain_only(group, &topology, &stored_chain_only);
+        if topology.group_members.contains_key(group.id.trim()) {
+            nodes.retain(|node| chain_switch::has_effective_member(&topology, group.id.trim(), &node.id));
+        } else if chain_only {
+            nodes.retain(|node| group.member_node_ids.contains(&node.id));
+        }
         let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         let snaps = db
             .get_probe_snapshots_batch(&ids, group.primary_probe_id.as_deref())
             .map_err(|e| e.to_string())?;
-        (group, nodes, snaps)
+        (group.clone(), nodes, snaps, chain_only)
     };
 
     if group.member_node_ids.is_empty()
-        && !group_uses_all_enabled_nodes_when_members_empty(&group)
+        && (chain_only && nodes.is_empty() || !group_uses_all_enabled_nodes_when_members_empty(&group))
     {
         return Err(format!(
             "分组「{}」暂无成员节点，请先在「智能多选组」中添加节点后再切换",
@@ -498,9 +524,9 @@ pub(super) fn resolve_prev_main_route_close_spec(
 }
 
 fn snapshot_prev_main_route(
-    state: &AppState,
     prev_cfg: &AppConfig,
     db: &catcloud_core::storage::Storage,
+    topology: &CompiledRoutingTopology,
 ) -> Option<PrevMainRouteSnapshot> {
     if prev_cfg.route_mode == RouteTargetMode::Single {
         let prev_single_id = prev_cfg
@@ -516,7 +542,7 @@ fn snapshot_prev_main_route(
                 .flatten()
                 .map(|n| n.name)
                 .unwrap_or_default();
-            let resolved = state.resolve_compiled_proxy_name(pid, &fallback);
+            let resolved = topology.node_names.get(pid).cloned().unwrap_or_default();
             if !resolved.is_empty() {
                 Some(resolved)
             } else if !fallback.is_empty() {
@@ -538,13 +564,19 @@ fn snapshot_prev_main_route(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let groups = db.list_multi_groups().ok()?;
+        let nodes = db.list_nodes().ok()?;
+        let stored_chain_only =
+            catcloud_core::storage::Storage::chain_only_group_ids(&groups, &nodes, Some(prev_cfg));
         let prev_group = active_gid
-            .and_then(|aid| db.get_multi_group(aid).ok().flatten())
-            .or_else(|| db.list_multi_groups().ok().and_then(|mut v| v.drain(..).next()))?;
-        let gname = prev_group.name.trim();
-        if gname.is_empty() {
-            return None;
-        }
+            .and_then(|id| groups.iter().find(|group| group.id == id))
+            .filter(|group| !group_is_chain_only(group, topology, &stored_chain_only))
+            .or_else(|| groups.iter().find(|group| !group_is_chain_only(group, topology, &stored_chain_only)))?;
+        let gname = topology
+            .group_names
+            .get(prev_group.id.trim())
+            .cloned()
+            .unwrap_or_else(|| resolve_compiled_group_name(prev_group));
         let prev_active_id = prev_group
             .active_node_id
             .as_deref()
@@ -558,7 +590,7 @@ fn snapshot_prev_main_route(
                 .flatten()
                 .map(|n| n.name)
                 .unwrap_or_default();
-            let resolved = state.resolve_compiled_proxy_name(pid, &fallback);
+            let resolved = topology.node_names.get(pid).cloned().unwrap_or_default();
             if !resolved.is_empty() {
                 Some(resolved)
             } else if !fallback.is_empty() {
@@ -569,7 +601,7 @@ fn snapshot_prev_main_route(
         });
         Some(PrevMainRouteSnapshot {
             route_mode: RouteTargetMode::Group,
-            group_name: gname.to_string(),
+            group_name: gname,
             independent_routing: prev_group.independent_routing,
             active_node_id: prev_active_id,
             active_proxy_name: prev_proxy_name,
@@ -591,6 +623,7 @@ async fn select_single_node_with_closed(
     let _cfg_guard = state.config_transition_lock.lock().await;
 
     let prev_cfg = state.snapshot_config();
+    let (_, topology) = state.routing_snapshot();
     let was_single = prev_cfg.route_mode == RouteTargetMode::Single
         && prev_cfg
             .active_single_node_id
@@ -603,7 +636,7 @@ async fn select_single_node_with_closed(
             .get_node(trimmed)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("未找到指定节点（{trimmed}）"))?;
-        let prev_route = snapshot_prev_main_route(state, &prev_cfg, &db);
+        let prev_route = snapshot_prev_main_route(&prev_cfg, &db, &topology);
         (node, prev_route)
     };
     if !node.enabled {
@@ -639,6 +672,8 @@ async fn select_single_node_with_closed(
                     .is_err()
                 {
                     needs_reload = true;
+                } else {
+                    state.bump_route_selection();
                 }
             } else {
                 // Target node is not present in the currently compiled (possibly pruned) config:
@@ -670,6 +705,7 @@ async fn select_single_node_with_closed(
         // Close lingering long-lived connections from the previous main route (whether Single or
         // Multi-Group) so AI IDEs / browsers immediately rebind to the newly selected single node.
         if let Some((ref old_group, ref old_node)) = close_spec {
+            state.suppress_planned_closes();
             if let Ok(closed) = state
                 .adapter
                 .close_connections_for_group_or_node(Some(old_group.as_str()), old_node.as_deref())
@@ -746,7 +782,38 @@ async fn select_group_node_core(
 ) -> Result<SwitchResultDto, String> {
     let _switching_guard = SwitchingActiveGuard::enter(app, state);
     let _cfg_guard = state.config_transition_lock.lock().await;
+    select_group_node_locked(
+        app, state, group_id, node_id, close_old, prev_node_name_hint, activate_group,
+        expected_active_node_id, clear_runtime_cooldown, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn select_group_node_locked(
+    app: &AppHandle,
+    state: &AppState,
+    group_id: String,
+    node_id: String,
+    close_old: Option<bool>,
+    prev_node_name_hint: Option<String>,
+    activate_group: Option<bool>,
+    expected_active_node_id: Option<Option<&str>>,
+    clear_runtime_cooldown: bool,
+    expected_version: Option<TopologyVersion>,
+) -> Result<SwitchResultDto, String> {
     let prev_cfg = state.snapshot_config();
+    let (version, topology) = state.routing_snapshot();
+    if expected_version.is_some_and(|expected| expected != version) {
+        return Err("ROUTING_VERSION_CHANGED: 路由已变更，已放弃自动切换".to_string());
+    }
+    let live = state.adapter.has_live_controller().await;
+    let chain_live = live && chain_switch::has_live_dependents(&topology, &group_id);
+    if expected_version.is_some()
+        && (!live || !topology.select_group_ids.contains(&group_id))
+    {
+        return Err("当前业务分组无法按该版本热切".to_string());
+    }
     let (
         mut group,
         prev_group,
@@ -754,6 +821,7 @@ async fn select_group_node_core(
         prev_id,
         prev_node_name,
         effective_activate_group,
+        chain_only,
         prev_exclusive_endpoint,
         snap,
         prev_main_route,
@@ -779,13 +847,23 @@ async fn select_group_node_core(
             .get_node(&node_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("未找到指定节点（{node_id}）"))?;
+        if !target_node.enabled {
+            return Err("目标节点已停用".to_string());
+        }
         let prev_id = group.active_node_id.clone();
         let prev_node = prev_id
             .as_deref()
             .and_then(|id| db.get_node(id).ok().flatten());
         let prev_node_name =
             prev_node_name_hint.or_else(|| prev_node.as_ref().map(|n| n.name.clone()));
-        let effective_activate_group = should_activate_group_on_node_select(
+        let all_groups = db.list_multi_groups().map_err(|e| e.to_string())?;
+        let all_nodes = db.list_nodes().map_err(|e| e.to_string())?;
+        let stored_chain_only = catcloud_core::storage::Storage::chain_only_group_ids(
+            &all_groups, &all_nodes, Some(&prev_cfg),
+        );
+        let chain_only = group_is_chain_only(&group, &topology, &stored_chain_only);
+        let effective_activate_group = should_activate_group_on_node_select_with_role(
+            chain_only,
             activate_group,
             group.independent_routing,
             &group.id,
@@ -798,22 +876,22 @@ async fn select_group_node_core(
         let prev_exclusive_endpoint = prev_node.as_ref().and_then(|prev| {
             let prev_host = normalize_endpoint_host(&prev.server);
             let target_host = normalize_endpoint_host(&target_node.server);
-            if prev.id == target_node.id
+            if chain_live
+                || prev.id == target_node.id
                 || prev_host.is_empty()
                 || prev.port == 0
                 || (prev_host == target_host && prev.port == target_node.port)
             {
                 return None;
             }
-            let Ok(all_groups) = db.list_multi_groups() else {
-                return None;
-            };
-            let Ok(all_nodes) = db.list_nodes() else {
-                return None;
-            };
             let matches_prev = |n: &catcloud_core::models::ProxyNode| {
                 n.port == prev.port && normalize_endpoint_host(&n.server) == prev_host
             };
+            if all_nodes.iter().any(|node| {
+                matches_prev(node) && chain_switch::is_chain_node_target(&all_nodes, &topology, &node.id)
+            }) {
+                return None;
+            }
             // 1. Check active single-node primary route when this switch stays in-place.
             if !effective_activate_group && prev_cfg.route_mode == RouteTargetMode::Single {
                 if let Some(single_id) = prev_cfg.active_single_node_id.as_deref() {
@@ -857,7 +935,11 @@ async fn select_group_node_core(
         let snap = db
             .get_probe_snapshot(&target_node.id, group.primary_probe_id.as_deref())
             .map_err(|e| e.to_string())?;
-        let prev_route = snapshot_prev_main_route(state, &prev_cfg, &db);
+        let prev_route = (effective_activate_group
+            && (prev_cfg.route_mode == RouteTargetMode::Single
+                || prev_cfg.active_group_id.as_deref() != Some(group_id.as_str())))
+            .then(|| snapshot_prev_main_route(&prev_cfg, &db, &topology))
+            .flatten();
         (
             group,
             prev_group,
@@ -865,24 +947,61 @@ async fn select_group_node_core(
             prev_id,
             prev_node_name,
             effective_activate_group,
+            chain_only,
             prev_exclusive_endpoint,
             snap,
             prev_route,
         )
     };
 
+    let persist_only = chain_only && !chain_live;
+    if persist_only && live && topology.group_names.contains_key(&group_id) {
+        return Err("当前前置分组缺少可核对的落地依赖，本次未切换".to_string());
+    }
     let mut members_changed = false;
     let is_dynamic_unpinned_pool = group.member_node_ids.is_empty()
-        && group_uses_all_enabled_nodes_when_members_empty(&group);
+        && !persist_only && group_uses_all_enabled_nodes_when_members_empty(&group);
     if !is_dynamic_unpinned_pool && !group.member_node_ids.iter().any(|id| id == &target_node.id) {
+        if !clear_runtime_cooldown || chain_live || persist_only {
+            return Err("目标不是当前分组成员，未自动增补成员".to_string());
+        }
         group.member_node_ids.push(target_node.id.clone());
         members_changed = true;
+    }
+    if live && (!clear_runtime_cooldown || chain_live) && !persist_only
+        && !chain_switch::has_effective_member(&topology, &group_id, &target_node.id)
+    {
+        return Err("目标不属于当前核心生效成员，本次未切换".to_string());
+    }
+    if expected_version.is_some() && prev_id.as_deref() == Some(target_node.id.as_str()) {
+        return Err("目标已是当前业务节点，本次无需切换".to_string());
     }
     group.active_node_id = Some(target_node.id.clone());
     if group.state == catcloud_core::models::MultiGroupState::CircuitOpen {
         group.state = catcloud_core::models::MultiGroupState::Healthy;
     }
-    {
+    let should_close =
+        close_old.unwrap_or_else(|| matches!(group.switch_mode, SwitchMode::ForceCloseOld));
+    let mut closed_connections = 0usize;
+    if chain_live {
+        let scope = (should_close && clear_runtime_cooldown)
+            .then_some(ChainRelayTeardownScope::AllDependents);
+        let expected = if let Some(version) = expected_version {
+            if chain_only { return Err("纯前置组需先核对下游路径".into()); }
+            chain_switch::confirm_no_active_downstream(state, &topology, &prev_cfg, &group_id).await?;
+            Some((prev_id.as_deref().ok_or("前置组当前选择不明确")?, version))
+        } else {
+            None
+        };
+        closed_connections = chain_switch::switch_chain_group_locked(
+            app, state, &group_id, &target_node.id, expected, scope.as_ref(),
+            clear_runtime_cooldown || expected.is_some(),
+        )
+        .await?;
+    } else {
+        if expected_version.is_some_and(|expected| !state.is_routing_version(expected)) {
+            return Err("ROUTING_VERSION_CHANGED: 路由已变更，已放弃自动切换".to_string());
+        }
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
     }
@@ -894,14 +1013,20 @@ async fn select_group_node_core(
     if route_cfg_changed {
         cfg.route_mode = RouteTargetMode::Group;
         cfg.active_group_id = Some(group.id.clone());
-        config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
+        if let Err(error) = config::save(&state.paths, &cfg) {
+            if !chain_live {
+                if let Ok(db) = state.storage.lock() {
+                    let _ = db.upsert_multi_group(&prev_group);
+                }
+            }
+            return Err(error.to_string());
+        }
         if let Ok(mut guard) = state.config.write() {
             *guard = Arc::new(cfg.clone());
         }
     }
 
-    let mut closed_connections = 0usize;
-    if state.adapter.has_live_controller().await {
+    if live && !persist_only {
         if members_changed || route_cfg_changed {
             if let Some(outcome) = trigger_reload_if_running(
                 app,
@@ -911,8 +1036,10 @@ async fn select_group_node_core(
             .await
             {
                 if outcome.rejected {
-                    if let Ok(db) = state.storage.lock() {
-                        let _ = db.upsert_multi_group(&prev_group);
+                    if !chain_live {
+                        if let Ok(db) = state.storage.lock() {
+                            let _ = db.upsert_multi_group(&prev_group);
+                        }
                     }
                     if route_cfg_changed {
                         let _ = config::save(&state.paths, &prev_cfg);
@@ -933,32 +1060,50 @@ async fn select_group_node_core(
                 }
             }
         }
-        let compiled_group_name = resolve_compiled_group_name(&group);
-        let target_proxy_name =
-            state.resolve_compiled_proxy_name(&target_node.id, &target_node.name);
-        if let Err(e) = state
-            .adapter
-            .select_group_proxy(&compiled_group_name, &target_proxy_name)
-            .await
-        {
-            if let Ok(db) = state.storage.lock() {
-                let _ = db.upsert_multi_group(&prev_group);
-            }
-            if route_cfg_changed {
-                let _ = config::save(&state.paths, &prev_cfg);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::clone(&prev_cfg);
+        let (_, live_topology) = state.routing_snapshot();
+        let compiled_group_name = live_topology.group_names.get(&group_id).cloned()
+            .unwrap_or_else(|| resolve_compiled_group_name(&group));
+        let target_proxy_name = if expected_version.is_some() {
+            topology.node_names[&target_node.id].clone()
+        } else {
+            state.resolve_compiled_proxy_name(&target_node.id, &target_node.name)
+        };
+        if !chain_live {
+            if expected_version.is_some_and(|expected| !state.is_routing_version(expected)) {
+                if let Ok(db) = state.storage.lock() {
+                    let _ = db.upsert_multi_group(&prev_group);
                 }
-                sync_tray_and_window_side_effects(app, state, &prev_cfg);
+                return Err("ROUTING_VERSION_CHANGED: 路由已变更，已放弃自动切换".to_string());
             }
-            return Err(format!(
-                "切换核心节点「{}」失败，请确认该节点已启用且核心运行正常：{e}",
-                target_node.name
-            ));
+            if let Err(e) = state
+                .adapter
+                .select_group_proxy(&compiled_group_name, &target_proxy_name)
+                .await
+            {
+                if let Ok(db) = state.storage.lock() {
+                    let _ = db.upsert_multi_group(&prev_group);
+                }
+                if route_cfg_changed {
+                    let _ = config::save(&state.paths, &prev_cfg);
+                    if let Ok(mut guard) = state.config.write() {
+                        *guard = Arc::clone(&prev_cfg);
+                    }
+                    sync_tray_and_window_side_effects(app, state, &prev_cfg);
+                }
+                return Err(format!(
+                    "切换核心节点「{}」失败，请确认该节点已启用且核心运行正常：{e}",
+                    target_node.name
+                ));
+            }
+            let version_still_current =
+                expected_version.is_none_or(|expected| state.is_routing_version(expected));
+            state.bump_route_selection();
+            if !version_still_current {
+                return Err("ROUTING_VERSION_CHANGED: 已提交业务节点切换，路由随后发生变化，未清连".to_string());
+            }
         }
-        let should_close =
-            close_old.unwrap_or_else(|| matches!(group.switch_mode, SwitchMode::ForceCloseOld));
-        if should_close {
+        if should_close && !chain_live {
+            state.suppress_planned_closes();
             // Drain all lingering connections inside this group whose chain does NOT route
             // through `target_proxy_name` so stale HTTP/2 pools pinned to ANY prior node are
             // guaranteed to reconnect promptly, and log errors instead of silently swallowing them.
@@ -1005,9 +1150,12 @@ async fn select_group_node_core(
                     }
                 }
             }
+        }
+        if should_close && route_cfg_changed {
+            state.suppress_planned_closes();
             // When switching primary route (e.g. Single -> Group or Group A -> Group B), also close
             // lingering connections on the previous primary route so clients don't stay pinned to it.
-            if route_cfg_changed {
+            {
                 if let Some((ref old_group, ref old_node)) = prev_main_route.as_ref().and_then(|prev| {
                     resolve_prev_main_route_close_spec(
                         prev,
@@ -1042,7 +1190,7 @@ async fn select_group_node_core(
         }
     }
 
-    if clear_runtime_cooldown {
+    if clear_runtime_cooldown && !persist_only {
         // Explicit user manual selection lifts in-memory storm/backoff cooldown for immediate
         // use without erasing persisted 24-hour SQLite instability history.
         if let Ok(mut pool) = state.node_health_pool.write() {
@@ -1051,9 +1199,13 @@ async fn select_group_node_core(
     }
 
     let cfg = state.snapshot_config();
-    state.set_group_backoff_until(&group.id, None);
-    let compiled_group_name_for_storm = resolve_compiled_group_name(&group);
-    state.reset_session_storm_for_group(&compiled_group_name_for_storm);
+    if !chain_live && !persist_only {
+        let (_, live_topology) = state.routing_snapshot();
+        let name = live_topology.group_names.get(&group_id).cloned()
+            .unwrap_or_else(|| resolve_compiled_group_name(&group));
+        state.set_group_backoff_until(&group.id, None);
+        state.reset_session_storm_for_group(&name);
+    }
     let from_label = prev_node_name.as_deref().unwrap_or("未选");
     if effective_activate_group {
         state.log_app_event(
@@ -1064,12 +1216,13 @@ async fn select_group_node_core(
                 group.name, from_label, target_node.name, closed_connections
             ),
         );
-    } else if group.independent_routing {
+    } else if group.independent_routing || chain_only {
         state.log_app_event(
             "info",
             "节点切换",
             &format!(
-                "独立分流组「{}」原地切换节点：{} -> {}（主兜底组保持不变，断开旧连接 {} 条）",
+                "{}「{}」原地切换节点：{} -> {}（主兜底组保持不变，断开旧连接 {} 条）",
+                if chain_only { "前置组" } else { "独立分流组" },
                 group.name, from_label, target_node.name, closed_connections
             ),
         );
@@ -1167,6 +1320,59 @@ pub async fn select_group_node_in_place_checked_internal(
 }
 
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn switch_watchdog_route_checked(
+    app: &AppHandle,
+    state: &AppState,
+    group_id: String,
+    node_id: String,
+    close_old: Option<bool>,
+    prev_node_name_hint: Option<String>,
+    expected_active_node_id: Option<&str>,
+    version: TopologyVersion,
+) -> Result<SwitchResultDto, String> {
+    let _switching_guard = SwitchingActiveGuard::enter(app, state);
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    select_group_node_locked(
+        app,
+        state,
+        group_id,
+        node_id,
+        close_old,
+        prev_node_name_hint,
+        Some(false),
+        Some(expected_active_node_id),
+        false,
+        Some(version),
+    )
+    .await
+}
+
+pub(crate) async fn switch_chain_front_verified(
+    app: &AppHandle,
+    state: &AppState,
+    group_id: &str,
+    old_id: &str,
+    new_id: &str,
+    version: TopologyVersion,
+    scope: ChainRelayTeardownScope,
+) -> Result<(), String> {
+    if old_id == new_id {
+        return Err("目标已是原前置，本次无需切换".to_string());
+    }
+    let _switching_guard = SwitchingActiveGuard::enter(app, state);
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    chain_switch::switch_chain_group_locked(
+        app, state, group_id, new_id, Some((old_id, version)), Some(&scope), true,
+    )
+    .await?;
+    let cfg = state.snapshot_config();
+    state.wake_account_guard();
+    sync_tray_and_window_side_effects(app, state, &cfg);
+    emit_groups_updated(app);
+    Ok(())
+}
+
 /// Shared locked `StrictCircuitBreak -> REJECT` helper used by both `watchdog` and `account_guard`:
 /// holds `config_transition_lock`, checks `expected_active_node_id` to avoid racing user switches,
 /// persists `MultiGroupState::CircuitOpen`, switches the Mihomo selector to `REJECT`, and drains
@@ -1235,7 +1441,10 @@ pub async fn circuit_break_group_to_reject_internal(
             return Err(format!(
                 "分组「{compiled_group_name}」严格熔断切换为 REJECT 失败：{e}"
             ));
+        } else {
+            state.bump_route_selection();
         }
+        state.suppress_planned_closes();
         if let Ok(closed) = state
             .adapter
             .close_connections_for_group_or_node(Some(&compiled_group_name), None)
@@ -1395,6 +1604,7 @@ pub async fn switch_to_clean_node(
 ) -> Result<SwitchResultDto, String> {
     let cfg = state.snapshot_config();
     if cfg.route_mode == RouteTargetMode::Group {
+        let (_, topology) = state.routing_snapshot();
         // Prefer the exact group currently flagged `risk_alert` by `account_guard` (supports
         // independent_routing groups without disturbing a healthy primary fallback group).
         let guard_snap = state.snapshot_account_guard_status();
@@ -1409,10 +1619,13 @@ pub async fn switch_to_clean_node(
         let (group, nodes, snaps) = {
             let db = state.storage.lock().map_err(|e| e.to_string())?;
             let nodes = db.list_nodes().map_err(|e| e.to_string())?;
-            let group = db
-                .get_multi_group(&target_gid)
-                .map_err(|e| e.to_string())?
-                .or_else(|| db.list_multi_groups().ok().and_then(|mut v| v.drain(..).next()))
+            let groups = db.list_multi_groups().map_err(|e| e.to_string())?;
+            let stored_chain_only =
+                catcloud_core::storage::Storage::chain_only_group_ids(&groups, &nodes, Some(&cfg));
+            let group = groups.iter()
+                .find(|group| group.id == target_gid && !group_is_chain_only(group, &topology, &stored_chain_only))
+                .or_else(|| groups.iter().find(|group| !group_is_chain_only(group, &topology, &stored_chain_only)))
+                .cloned()
                 .ok_or_else(|| "暂无可切换的路线分组".to_string())?;
             let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
             let snaps = db
@@ -1558,21 +1771,47 @@ pub(in crate::commands) fn select_reconcilable_active_group_ids(
     groups: &[MultiGroup],
     compiled_group_ids: Option<&HashSet<String>>,
 ) -> Vec<String> {
-    if cfg.route_mode != RouteTargetMode::Group || groups.is_empty() {
-        return Vec::new();
-    }
+    select_reconcilable_active_group_ids_with_topology(cfg, groups, compiled_group_ids, None)
+}
 
+pub(in crate::commands) fn select_reconcilable_active_group_ids_with_topology(
+    cfg: &AppConfig,
+    groups: &[MultiGroup],
+    compiled_group_ids: Option<&HashSet<String>>,
+    topology: Option<&CompiledRoutingTopology>,
+) -> Vec<String> {
+    let is_chain_only = |group: &MultiGroup| {
+        topology.is_some_and(|topology| topology.chain_only_group_ids.contains(group.id.trim()))
+    };
+    let is_compiled = |group: &MultiGroup| {
+        compiled_group_ids.is_none_or(|ids| ids.contains(group.id.trim()))
+    };
+    let mut ids: Vec<String> = groups
+        .iter()
+        .filter(|group| {
+            is_chain_only(group)
+                && is_compiled(group)
+                && topology.is_some_and(|topology| {
+                    topology.select_group_ids.contains(group.id.trim())
+                        && chain_switch::has_live_dependents(topology, group.id.trim())
+                })
+        })
+        .map(|group| group.id.clone())
+        .collect();
+    if cfg.route_mode != RouteTargetMode::Group {
+        return ids;
+    }
     let active_gid = cfg
         .active_group_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|aid| groups.iter().find(|g| g.id == aid).map(|g| g.id.clone()))
-        .or_else(|| groups.first().map(|g| g.id.clone()));
+        .and_then(|aid| groups.iter().find(|g| g.id == aid && !is_chain_only(g)))
+        .or_else(|| groups.iter().find(|group| !is_chain_only(group)))
+        .map(|group| group.id.as_str());
 
-    let mut ids = Vec::new();
     for g in groups {
-        let is_primary = active_gid.as_deref() == Some(g.id.as_str());
+        let is_primary = active_gid == Some(g.id.as_str());
         let is_strategy_mode = matches!(
             g.mode,
             MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
@@ -1580,10 +1819,8 @@ pub(in crate::commands) fn select_reconcilable_active_group_ids(
         if !(is_primary || (g.independent_routing && is_strategy_mode)) {
             continue;
         }
-        if let Some(compiled) = compiled_group_ids {
-            if !compiled.contains(g.id.trim()) {
-                continue;
-            }
+        if !is_compiled(g) {
+            continue;
         }
         if !ids.iter().any(|existing| existing == &g.id) {
             ids.push(g.id.clone());
@@ -1603,7 +1840,32 @@ pub async fn reconcile_group_best_node_internal(
     sync_live_core: bool,
     emit_notification: bool,
 ) -> Result<Option<SwitchResultDto>, String> {
-    let (group_name, compiled_group_name, switch_mode, decision, target_node_region, target_snap) = {
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    let sync_live_core = sync_live_core || state.adapter.has_live_controller().await;
+    reconcile_group_best_node_locked(app, state, group_id, sync_live_core, emit_notification, None)
+        .await
+}
+
+async fn reconcile_group_best_node_locked(
+    app: &AppHandle,
+    state: &AppState,
+    group_id: &str,
+    sync_live_core: bool,
+    emit_notification: bool,
+    close_old: Option<bool>,
+) -> Result<Option<SwitchResultDto>, String> {
+    let live = sync_live_core && state.adapter.has_live_controller().await;
+    let (_, topology) = state.routing_snapshot();
+    if live
+        && (!topology.select_group_ids.contains(group_id)
+            || topology.chain_group_dependents.get(group_id).is_some_and(|ids| ids.len() > 1))
+    {
+        return Ok(None);
+    }
+    let cfg = state.snapshot_config();
+    let health_pool = state.snapshot_node_health_pool();
+    let now = Instant::now();
+    let (group_name, decision, result) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let Some(mut group) = db
             .get_multi_group(group_id)
@@ -1611,23 +1873,40 @@ pub async fn reconcile_group_best_node_internal(
         else {
             return Ok(None);
         };
-        let nodes = db.list_nodes().map_err(|e| e.to_string())?;
+        let mut nodes = db.list_nodes().map_err(|e| e.to_string())?;
+        let groups = db.list_multi_groups().map_err(|e| e.to_string())?;
+        let stored_chain_only =
+            catcloud_core::storage::Storage::chain_only_group_ids(&groups, &nodes, Some(&cfg));
+        let chain_only = group_is_chain_only(&group, &topology, &stored_chain_only);
+        if live {
+            if chain_only && !chain_switch::has_live_dependents(&topology, group_id) {
+                return Ok(None);
+            }
+            nodes.retain(|node| chain_switch::has_effective_member(&topology, group_id, &node.id));
+        } else if chain_only {
+            nodes.retain(|node| group.member_node_ids.contains(&node.id));
+        }
         let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         let snaps = db
             .get_probe_snapshots_batch(&node_ids, group.primary_probe_id.as_deref())
             .map_err(|e| e.to_string())?;
 
         let prev_active = group.active_node_id.clone();
-        let health_pool = state.snapshot_node_health_pool();
         let decision = reconcile_group_best_node_in_memory_with_runtime(
             &mut group,
             &nodes,
             &snaps,
             Some(&health_pool),
-            Instant::now(),
+            now,
         );
-        if group.active_node_id != prev_active {
-            db.upsert_multi_group(&group).map_err(|e| e.to_string())?;
+        if !live && group.active_node_id != prev_active {
+            db.update_multi_group_runtime(
+                group_id,
+                group.active_node_id.as_deref(),
+                &group.state,
+                group.escalated_since.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
         }
 
         let Some(dec) = decision else {
@@ -1638,37 +1917,38 @@ pub async fn reconcile_group_best_node_internal(
             .find(|n| n.id == dec.to_node_id)
             .map(|n| n.region_code.clone())
             .unwrap_or_else(|| "--".to_string());
-        let snap = snaps.get(&dec.to_node_id).cloned();
-        let compiled_group_name = resolve_compiled_group_name(&group);
-        (group.name, compiled_group_name, group.switch_mode, dec, target_region, snap)
+        let snap = snaps.get(&dec.to_node_id);
+        let result = SwitchResultDto {
+            group_id: group_id.to_owned(),
+            previous_node_id: dec.from_node_id.clone(),
+            active_node_id: dec.to_node_id.clone(),
+            active_node_name: dec.to_node_name.clone(),
+            active_node_region: target_region,
+            latency_ms: resolve_node_latency_ms_with_pool(&health_pool, &dec.to_node_id, snap, now),
+            up_mbps: snap.and_then(|sample| sample.up_mbps),
+            closed_connections: 0,
+        };
+        (group.name, dec, result)
     };
 
-    let mut closed_connections = 0usize;
-    let mut live_switch_ok = true;
-    if sync_live_core && state.adapter.has_live_controller().await {
-        let target_proxy_name =
-            state.resolve_compiled_proxy_name(&decision.to_node_id, &decision.to_node_name);
-        if let Err(err) = state
-            .adapter
-            .select_group_proxy(&compiled_group_name, &target_proxy_name)
-            .await
-        {
-            live_switch_ok = false;
-            tracing::debug!(
-                group = %compiled_group_name,
-                proxy = %target_proxy_name,
-                "reconcile_group_best_node_internal hot-switch skipped: {err}"
-            );
-        } else if matches!(switch_mode, SwitchMode::ForceCloseOld) {
-            if let Ok(closed) = state
-                .adapter
-                .close_stale_group_connections_except(&compiled_group_name, &target_proxy_name)
-                .await
-            {
-                closed_connections = closed;
-            }
-        }
-    }
+    let result = if live {
+        select_group_node_locked(
+            app,
+            state,
+            group_id.to_owned(),
+            decision.to_node_id.clone(),
+            close_old,
+            Some(decision.from_node_name.clone()),
+            Some(false),
+            Some(decision.from_node_id.as_deref()),
+            false,
+            None,
+        )
+        .await?
+    } else {
+        result
+    };
+    let closed_connections = result.closed_connections;
 
     state.record_group_auto_switch(group_id);
     state.log_app_event(
@@ -1684,7 +1964,7 @@ pub async fn reconcile_group_best_node_internal(
         ),
     );
 
-    if emit_notification && live_switch_ok {
+    if emit_notification && live {
         let _ = app.emit(
             EVENT_STRATEGY_SWITCH,
             serde_json::json!({
@@ -1695,21 +1975,10 @@ pub async fn reconcile_group_best_node_internal(
             }),
         );
     }
-    state.reset_session_storm_for_group(&group_name);
-    emit_groups_updated(app);
-
-    let resolved_latency_ms =
-        state.resolve_node_latency_ms(&decision.to_node_id, target_snap.as_ref());
-    Ok(Some(SwitchResultDto {
-        group_id: group_id.to_string(),
-        previous_node_id: decision.from_node_id,
-        active_node_id: decision.to_node_id,
-        active_node_name: decision.to_node_name,
-        active_node_region: target_node_region,
-        latency_ms: resolved_latency_ms,
-        up_mbps: target_snap.as_ref().and_then(|s| s.up_mbps),
-        closed_connections,
-    }))
+    if !live {
+        emit_groups_updated(app);
+    }
+    Ok(Some(result))
 }
 
 
@@ -1740,6 +2009,20 @@ pub(in crate::commands) fn should_activate_group_on_node_select(
         return false;
     }
     true
+}
+
+fn should_activate_group_on_node_select_with_role(
+    chain_only: bool,
+    explicit: Option<bool>,
+    group_independent_routing: bool,
+    group_id: &str,
+    current_route_mode: RouteTargetMode,
+    current_active_group_id: Option<&str>,
+) -> bool {
+    !chain_only
+        && should_activate_group_on_node_select(
+            explicit, group_independent_routing, group_id, current_route_mode, current_active_group_id,
+        )
 }
 
 
@@ -1778,6 +2061,12 @@ pub async fn set_active_group(
     if trimmed.is_empty() {
         return Err("路线分组标识不能为空".to_string());
     }
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    let prev_cfg = state.snapshot_config();
+    let (_, topology) = state.routing_snapshot();
+    let was_single = prev_cfg.route_mode == RouteTargetMode::Single;
+    let group_changed = prev_cfg.active_group_id.as_deref() != Some(trimmed.as_str());
+    let changed = was_single || group_changed;
     let group_name = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let Some(group) = db
@@ -1786,20 +2075,29 @@ pub async fn set_active_group(
         else {
             return Err(format!("未找到指定路线分组（{trimmed}）"));
         };
-        group.name
+        let groups = db.list_multi_groups().map_err(|e| e.to_string())?;
+        let nodes = db.list_nodes().map_err(|e| e.to_string())?;
+        let stored_chain_only =
+            catcloud_core::storage::Storage::chain_only_group_ids(&groups, &nodes, Some(&prev_cfg));
+        if group_is_chain_only(&group, &topology, &stored_chain_only) {
+            return Err("前置分组不能设为主路由，请选择业务分组".to_string());
+        }
+        topology.group_names.get(&trimmed).cloned()
+            .unwrap_or_else(|| resolve_compiled_group_name(&group))
     };
 
     // Sanitize ghost active_node_id and auto-pick best healthy candidate before activating group.
-    let reconciled = reconcile_group_best_node_internal(&app, &state, &trimmed, false, false).await?;
+    let reconciled = if chain_switch::has_live_dependents(&topology, &trimmed) {
+        None
+    } else {
+        reconcile_group_best_node_locked(&app, &state, &trimmed, !changed, false, Some(false)).await?
+    };
 
-    let _cfg_guard = state.config_transition_lock.lock().await;
-    let prev_cfg = state.snapshot_config();
-    let was_single = prev_cfg.route_mode == RouteTargetMode::Single;
-    let group_changed = prev_cfg.active_group_id.as_deref() != Some(trimmed.as_str());
-    let changed = was_single || group_changed;
     let (prev_main_route, target_active_node_id) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
-        let prev_route = snapshot_prev_main_route(&state, &prev_cfg, &db);
+        let prev_route = changed
+            .then(|| snapshot_prev_main_route(&prev_cfg, &db, &topology))
+            .flatten();
         let next_active_id = reconciled
             .as_ref()
             .map(|sw| sw.active_node_id.clone())
@@ -1845,6 +2143,7 @@ pub async fn set_active_group(
                     target_active_node_id.as_deref(),
                 )
             }) {
+                state.suppress_planned_closes();
                 if let Ok(closed) = state
                     .adapter
                     .close_connections_for_group_or_node(
@@ -1856,15 +2155,6 @@ pub async fn set_active_group(
                     closed_connections = closed;
                 }
             }
-        }
-    } else if let Some(ref sw) = reconciled {
-        if state.adapter.has_live_controller().await {
-            let target_proxy =
-                state.resolve_compiled_proxy_name(&sw.active_node_id, &sw.active_node_name);
-            let _ = state
-                .adapter
-                .select_group_proxy(&group_name, &target_proxy)
-                .await;
         }
     }
     if changed {
@@ -1943,6 +2233,7 @@ pub async fn upsert_multi_group(
         .collect();
     validate_group_hard_gates(&group.hard_gates)?;
     let _cfg_guard = state.config_transition_lock.lock().await;
+    let (_, prev_topology) = state.routing_snapshot();
     let (prev_group, prev_active_id, prev_active_name, next_active_name) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let existing_group = db.get_multi_group(&group.id).map_err(|e| e.to_string())?;
@@ -2060,20 +2351,31 @@ pub async fn upsert_multi_group(
             ));
         }
     }
-    if group.active_node_id != prev_active_id && state.adapter.has_live_controller().await {
+    let (_, topology) = state.routing_snapshot();
+    if group.active_node_id != prev_active_id
+        && !chain_switch::has_live_dependents(&prev_topology, group.id.trim())
+        && !chain_switch::has_live_dependents(&topology, group.id.trim())
+        && !topology.chain_only_group_ids.contains(group.id.trim())
+        && state.adapter.has_live_controller().await
+    {
         if let Some(ref next_id) = group.active_node_id {
             let fallback = next_active_name.as_deref().unwrap_or(next_id.as_str());
             let target_proxy = state.resolve_compiled_proxy_name(next_id, fallback);
-            let _ = state
+            if state
                 .adapter
                 .select_group_proxy(&group.name, &target_proxy)
-                .await;
+                .await
+                .is_ok()
+            {
+                state.bump_route_selection();
+            }
         }
         if matches!(group.switch_mode, SwitchMode::ForceCloseOld)
             || prev_active_id
                 .as_deref()
                 .is_some_and(|pid| !group.member_node_ids.iter().any(|m| m == pid))
         {
+            state.suppress_planned_closes();
             let prev_compiled = prev_active_id.as_deref().map(|pid| {
                 let fb = prev_active_name.as_deref().unwrap_or("");
                 state.resolve_compiled_proxy_name(pid, fb)
@@ -2140,6 +2442,7 @@ pub async fn delete_multi_group(
 ) -> Result<bool, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
     let prev_cfg = state.snapshot_config();
+    let (_, topology) = state.routing_snapshot();
     let (
         prev_group,
         affected_chain_refs,
@@ -2162,11 +2465,15 @@ pub async fn delete_multi_group(
             .map(|g| g.id)
             .collect();
         let deleted = db.delete_multi_group(&group_id).map_err(|e| e.to_string())?;
-        let next_id = if deleted {
-            db.list_multi_groups()
-                .ok()
-                .and_then(|v| v.into_iter().next())
-                .map(|g| g.id)
+        let next_id = if deleted && prev_cfg.active_group_id.as_deref() == Some(group_id.as_str()) {
+            db.list_multi_groups().ok().zip(db.list_nodes().ok()).and_then(|(groups, nodes)| {
+                let stored_chain_only = catcloud_core::storage::Storage::chain_only_group_ids(
+                    &groups, &nodes, Some(&prev_cfg),
+                );
+                groups.into_iter()
+                    .find(|group| !group_is_chain_only(group, &topology, &stored_chain_only))
+                    .map(|group| group.id)
+            })
         } else {
             None
         };
@@ -2304,6 +2611,7 @@ pub async fn update_multi_group_members(
     member_node_ids: Vec<String>,
 ) -> Result<MultiGroup, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
+    let (_, prev_topology) = state.routing_snapshot();
     let cfg_before_reload = state.snapshot_config();
     let (
         updated,
@@ -2418,15 +2726,26 @@ pub async fn update_multi_group_members(
                 ));
             }
         }
-        if active_changed && state.adapter.has_live_controller().await {
+        let (_, topology) = state.routing_snapshot();
+        if active_changed
+            && !chain_switch::has_live_dependents(&prev_topology, updated.id.trim())
+            && !chain_switch::has_live_dependents(&topology, updated.id.trim())
+            && !topology.chain_only_group_ids.contains(updated.id.trim())
+            && state.adapter.has_live_controller().await
+        {
             if let Some(ref next_id) = updated.active_node_id {
                 let fallback = next_active_name.as_deref().unwrap_or(next_id.as_str());
                 let target_proxy = state.resolve_compiled_proxy_name(next_id, fallback);
-                let _ = state
+                if state
                     .adapter
                     .select_group_proxy(&updated.name, &target_proxy)
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    state.bump_route_selection();
+                }
             }
+            state.suppress_planned_closes();
             let prev_compiled = prev_active_id.as_deref().map(|pid| {
                 let fb = prev_active_name.as_deref().unwrap_or("");
                 state.resolve_compiled_proxy_name(pid, fb)
@@ -2475,6 +2794,36 @@ pub fn evaluate_multi_group(
     let health_pool = state.snapshot_node_health_pool();
     evaluate_group_candidates_with_runtime(&group, &nodes, &snaps, Some(&health_pool), Instant::now())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod stage46_group_activation_tests {
+    use super::*;
+
+    #[test]
+    fn pure_front_group_overrides_explicit_tray_activation_without_blocking_dual_use() {
+        let group = MultiGroup {
+            id: "front".to_owned(),
+            ..Default::default()
+        };
+        let topology = CompiledRoutingTopology::default();
+        let stored_only = HashSet::from([group.id.clone()]);
+        let pure = group_is_chain_only(&group, &topology, &stored_only);
+        assert!(pure);
+        assert!(!should_activate_group_on_node_select_with_role(
+            pure, Some(true), false, &group.id, RouteTargetMode::Group, Some("business"),
+        ));
+        assert!(!should_activate_group_on_node_select_with_role(
+            pure, None, false, &group.id, RouteTargetMode::Single, None,
+        ));
+
+        let dual_use = MultiGroup { independent_routing: true, ..group };
+        let pure = group_is_chain_only(&dual_use, &topology, &stored_only);
+        assert!(!pure);
+        assert!(should_activate_group_on_node_select_with_role(
+            pure, Some(true), true, &dual_use.id, RouteTargetMode::Group, Some("business"),
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@
 //! Note: Tauri v2 `#[tauri::command]` emits hidden `__cmd__*` and `__tauri_command_name_*` macros
 //! alongside each command function, so every submodule MUST be re-exported via `pub use <mod>::*;`.
 
+mod chain_diagnostics;
 mod core_lifecycle;
 mod diagnostics;
 mod geo_backup;
@@ -33,6 +34,7 @@ mod updater;
 #[cfg(test)]
 mod tests;
 
+pub use chain_diagnostics::*;
 pub use core_lifecycle::*;
 pub use diagnostics::*;
 pub use geo_backup::*;

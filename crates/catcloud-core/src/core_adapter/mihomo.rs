@@ -26,6 +26,10 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use url::Url;
 
+mod chain_teardown;
+
+pub use chain_teardown::{ChainLandingEndpoint, ChainRelayTeardownScope, FrozenChainConnections};
+
 /// Maximum wait window for a local Mihomo core's external controller to come online after spawning.
 const STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(8);
 

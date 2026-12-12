@@ -57,8 +57,10 @@ import {
   catcloudApi,
   formatErrorMessage,
 } from "../api/tauri";
+import { ChainTopologyBar } from "../components/ChainTopologyBar";
 import { type MascotState, MascotSprite } from "../components/MascotSprite";
 import { TrafficSparkline, formatBytes, formatRate } from "../components/TrafficSparkline";
+import { WatchdogDecisionStrip } from "../components/WatchdogDecisionStrip";
 import { formatI18nTemplate, normalizeUiLanguage, useUiDict } from "../i18n";
 import {
   appActions,
@@ -3491,6 +3493,14 @@ export function HomePage() {
                   </div>
                 )}
 
+                {/* Row 2.4: Compact Three-Tier Chain Topology Bar (renders only for chained active exits) */}
+                <ChainTopologyBar
+                  runtime={runtime}
+                  nodes={nodes}
+                  groups={groups}
+                  relays={preAccelRelays}
+                />
+
                 {/* Row 2.5: Compact Runtime AI Account Guard Shield Bar (0-overflow in 1200x780 & 920x620) */}
                 {(() => {
                   const guardState = checkingAccountGuard || accountGuard.running
@@ -3641,6 +3651,14 @@ export function HomePage() {
                     </div>
                   );
                 })()}
+
+                {/* Row 2.6: Compact Watchdog Decision & Three-Tier Attribution Strip (only shows recent <=30m events) */}
+                <WatchdogDecisionStrip
+                  runtime={runtime}
+                  nodes={nodes}
+                  groups={groups}
+                  relays={preAccelRelays}
+                />
               </div>
 
               {/* Real-Time Dynamic Mascot Panel (click for 2.5s local pat easter egg) */}

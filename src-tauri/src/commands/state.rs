@@ -72,6 +72,11 @@ use crate::app_log::RotatingAppLogger;
 use crate::lan_sync::LanSyncManager;
 use crate::shortcuts::ShortcutBindings;
 
+pub(in crate::commands) mod routing;
+mod routing_relay_paths;
+
+use routing::RoutingPublication;
+
 pub const EVENT_TRAFFIC: &str = "catcloud://traffic";
 
 pub const EVENT_RUNTIME: &str = "catcloud://runtime";
@@ -128,6 +133,13 @@ pub struct SubTrafficBackoffEntry {
 }
 
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+pub struct TopologyVersion {
+    pub core_session_id: u64,
+    pub topology_gen: u64,
+    pub route_selection_gen: u64,
+}
+
 /// Shared backend state managed by Tauri across commands, tray callbacks, streams, and shortcuts.
 pub struct AppState {
     pub paths: AppPaths,
@@ -161,6 +173,7 @@ pub struct AppState {
     pub switching_active: Arc<AtomicBool>,
     pub switching_depth: Arc<AtomicUsize>,
     pub core_session_gen: Arc<AtomicU64>,
+    routing: RwLock<RoutingPublication>,
     pub config_generation: Arc<AtomicU64>,
     pub last_heap_reclaim_at: Mutex<Option<Instant>>,
     pub group_backoff_until: RwLock<HashMap<String, Instant>>,
@@ -212,6 +225,7 @@ pub struct AppState {
     pub tun_service_op_in_progress: AtomicBool,
     /// Real-time Mihomo dial-error burst tracker that wakes the group watchdog on session storms.
     pub session_storm_tracker: Mutex<crate::watchdog::SessionStormTracker>,
+    pub(crate) chain_runtime: crate::watchdog::ChainRuntime,
     /// Consecutive moderate download-only low-speed streak per domestic pre-accel relay ID
     /// (`1.0 <= down < 3.0 Mbps` while `up >= 3.0 Mbps`), debouncing evening download blips.
     pub relay_low_down_streaks: Mutex<HashMap<String, u32>>,
@@ -486,6 +500,7 @@ impl AppState {
             switching_active: Arc::new(AtomicBool::new(false)),
             switching_depth: Arc::new(AtomicUsize::new(0)),
             core_session_gen: Arc::new(AtomicU64::new(0)),
+            routing: RwLock::new(RoutingPublication::default()),
             config_generation: Arc::new(AtomicU64::new(0)),
             last_heap_reclaim_at: Mutex::new(None),
             group_backoff_until: RwLock::new(HashMap::new()),
@@ -520,6 +535,7 @@ impl AppState {
             tun_service_snapshot_cache: Mutex::new(None),
             tun_service_op_in_progress: AtomicBool::new(false),
             session_storm_tracker: Mutex::new(crate::watchdog::SessionStormTracker::new()),
+            chain_runtime: crate::watchdog::ChainRuntime::default(),
             relay_low_down_streaks: Mutex::new(HashMap::new()),
             l1_stall_alerts: Mutex::new(HashMap::new()),
             watchdog_wake_notify: Arc::new(tokio::sync::Notify::new()),
@@ -807,12 +823,17 @@ impl AppState {
     /// multi-group watchdog immediately when a proxy group hits a sustained dial-failure burst
     /// OR a configured enabled domestic pre-acceleration relay emits a direct dial timeout/error.
     pub fn observe_mihomo_log_for_storm(&self, level: &str, payload: &str) {
+        let planned_closes = self.routing.read().is_ok_and(|routing| routing.planned_closes);
         let should_wake = self
             .session_storm_tracker
             .lock()
             .ok()
             .map(|mut tracker| {
-                let (storm, relay) = tracker.observe_log_with_relay(level, payload, Instant::now());
+                let now = Instant::now();
+                if planned_closes {
+                    tracker.suppress_planned_closes(now);
+                }
+                let (storm, relay) = tracker.observe_log_with_relay(level, payload, now);
                 storm.is_some() || relay.is_some()
             })
             .unwrap_or(false);
@@ -851,8 +872,19 @@ impl AppState {
     /// `group_name` so force-closing a departing node's stale connections never blames the new
     /// node for a phantom storm 2 seconds later.
     pub fn reset_session_storm_for_group(&self, group_name: &str) {
+        let group_name = group_name.trim();
+        if group_name.is_empty() {
+            return;
+        }
         if let Ok(mut tracker) = self.session_storm_tracker.lock() {
             tracker.reset_group_after_switch(group_name, Instant::now());
+        }
+        self.chain_runtime.mark_group_reset(group_name);
+    }
+
+    pub(crate) fn suppress_planned_closes(&self) {
+        if let Ok(mut tracker) = self.session_storm_tracker.lock() {
+            tracker.suppress_planned_closes(Instant::now());
         }
     }
 
@@ -1078,7 +1110,7 @@ impl AppState {
         self.core_session_gen.load(Ordering::SeqCst)
     }
 
-    pub fn bump_core_session_generation(&self) -> u64 {
+    fn bump_core_session_generation(&self) -> u64 {
         self.core_session_gen
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1)
@@ -2043,6 +2075,8 @@ pub struct CoreRuntimeInfoDto {
     pub tun_fallback_reason: Option<String>,
     #[serde(default)]
     pub third_party_tun_conflict: Option<String>,
+    #[serde(default)]
+    pub active_chain_topology: Option<serde_json::Value>,
 }
 
 

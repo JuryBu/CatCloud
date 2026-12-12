@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::Ipv6Addr;
 use std::time::{Duration, Instant};
 
 use super::{
@@ -11,112 +12,68 @@ use super::{
     WATCHDOG_STORM_WAKE_COOLDOWN,
 };
 
-/// Live domestic pre-acceleration relay dial failure alert emitted when Mihomo logs explicitly
-/// report a transport timeout / dial failure against a configured enabled relay endpoint
-/// (e.g. `failed to create session: dial tcp <relay_ip>:443: i/o timeout`), waking the
-/// pre-acceleration guard immediately even when single-hop domestic 204 latency still flashes green.
+mod transport;
+#[cfg(test)]
+mod transport_tests;
+
+use transport::TransportError;
+
+const PLANNED_CLOSE_WINDOW: Duration = Duration::from_secs(2);
+const RELAY_DUPLICATE_WINDOW: Duration = Duration::from_millis(500);
+
+/// Live transport failure hint for a configured domestic relay endpoint. Wakes the
+/// pre-acceleration guard even when the relay's single-hop latency probe is still green.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayDialAlert {
     pub endpoint: String,
     pub error_count: usize,
     pub triggered_at: Instant,
+    pub repeated_io: bool,
 }
 
 /// Canonicalize a relay `host` + `port` into lowercase `host:port` (bracketing bare IPv6 hosts)
-/// for deterministic comparison against Mihomo `dial tcp/udp ...` log lines.
+/// for deterministic comparison against Mihomo transport error logs.
 pub fn normalize_relay_endpoint(host: &str, port: u16) -> String {
     let trimmed = host.trim().to_ascii_lowercase();
     let trimmed = trimmed.trim_start_matches('[').trim_end_matches(']');
-    if trimmed.contains(':') {
+    if let Ok(ipv6) = trimmed.parse::<Ipv6Addr>() {
+        format!("[{ipv6}]:{port}")
+    } else if trimmed.contains(':') {
         format!("[{trimmed}]:{port}")
     } else {
         format!("{trimmed}:{port}")
     }
 }
 
-fn is_local_or_private_endpoint_host(host: &str) -> bool {
-    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if h.is_empty()
-        || h == "localhost"
-        || h == "127.0.0.1"
-        || h == "0.0.0.0"
-        || h == "::1"
-        || h == "::"
-        || h.starts_with("198.18.")
-        || h.starts_with("198.19.")
-        || h.starts_with("10.")
-        || h.starts_with("192.168.")
+fn mihomo_warning_payload(level: &str, payload: &str) -> Option<String> {
+    let level = level.trim();
+    if !["warning", "warn", "error"]
+        .iter()
+        .any(|accepted| level.eq_ignore_ascii_case(accepted))
+        || payload.trim_start().starts_with(crate::app_log::APP_EVENT_PREFIX)
     {
-        return true;
-    }
-    if let Some(rest) = h.strip_prefix("172.") {
-        if let Some((second, _)) = rest.split_once('.') {
-            if second.parse::<u8>().is_ok_and(|octet| (16..=31).contains(&octet)) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Extract the innermost remote `host:port` from a live Mihomo transport dial error log line
-/// (e.g. `failed to create session: dial tcp 198.51.100.47:443: i/o timeout` or
-/// `dial tcp 192.168.2.10:53124->198.51.100.47:443: i/o timeout`), returning `None` for benign
-/// cancellations, info logs, internal app events, or local/private endpoints.
-pub fn extract_dial_failure_endpoint(level: &str, payload: &str) -> Option<String> {
-    let lvl = level.trim().to_ascii_lowercase();
-    if !matches!(lvl.as_str(), "warning" | "warn" | "error") {
-        return None;
-    }
-    if payload.starts_with(crate::app_log::APP_EVENT_PREFIX) {
         return None;
     }
     let lower = payload.to_ascii_lowercase();
-    if lower.contains("operation was canceled") || lower.contains("context canceled") {
+    if [
+        "operation was canceled",
+        "operation was cancelled",
+        "context canceled",
+        "context cancelled",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
         return None;
     }
-    if !is_direct_network_error_payload(&lower) {
-        return None;
-    }
+    Some(lower)
+}
 
-    // Search from right to left so wrapped errors like
-    // `dial 台湾多选组 ... error: ... failed to create session: dial tcp <relay_ip>:443: i/o timeout`
-    // always yield the innermost concrete relay dial endpoint rather than the outer group dial.
-    for (pos, _) in lower.rmatch_indices("dial ") {
-        let after = lower[pos + 5..].trim_start();
-        let mut parts = after.split_whitespace();
-        let Some(proto) = parts.next() else {
-            continue;
-        };
-        if !matches!(proto, "tcp" | "tcp4" | "tcp6" | "udp" | "udp4" | "udp6") {
-            continue;
-        }
-        let Some(raw_addr) = parts.next() else {
-            continue;
-        };
-        let cleaned = raw_addr
-            .trim_start_matches(|c: char| matches!(c, '"' | '\'' | '('))
-            .trim_end_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | ':'));
-        if cleaned.is_empty() || cleaned == "lookup" {
-            continue;
-        }
-        let remote = match cleaned.rsplit_once("->") {
-            Some((_, rhs)) if !rhs.is_empty() => rhs,
-            _ => cleaned,
-        };
-        let remote = remote.trim_end_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | ':'));
-        let Some((host, port_str)) = remote.rsplit_once(':') else {
-            continue;
-        };
-        let Ok(port) = port_str.parse::<u16>() else {
-            continue;
-        };
-        if port == 0 || host.is_empty() || is_local_or_private_endpoint_host(host) {
-            continue;
-        }
-        return Some(normalize_relay_endpoint(host, port));
-    }
-    None
+/// Extract the innermost remote endpoint from a Mihomo dial/read/write error.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn extract_dial_failure_endpoint(level: &str, payload: &str) -> Option<String> {
+    let lower = mihomo_warning_payload(level, payload)?;
+    transport::innermost_error(&lower)?.relay_endpoint()
 }
 
 /// Per-group session-storm alert emitted by `SessionStormTracker` when a proxy group suffers a
@@ -175,23 +132,19 @@ fn is_proxy_session_storm_payload(lower: &str) -> bool {
 /// - Ignores info/debug lines, internal app events, and DNS/client cancellation noise.
 /// - Extracts `DIRECT` network failures to detect and suppress physical internet outages.
 /// - Extracts proxy-group dial/session burst errors (e.g., AnyTLS zombie session storms).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn classify_mihomo_dial_log(level: &str, payload: &str) -> DialLogClassification {
-    let lvl = level.trim().to_ascii_lowercase();
-    if !matches!(lvl.as_str(), "warning" | "warn" | "error") {
-        return DialLogClassification::Ignore;
-    }
-    if payload.starts_with(crate::app_log::APP_EVENT_PREFIX) {
-        return DialLogClassification::Ignore;
-    }
-    let lower = payload.to_ascii_lowercase();
-    if lower.contains("operation was canceled") || lower.contains("context canceled") {
-        return DialLogClassification::Ignore;
-    }
-
-    let Some(dial_pos) = payload.find("dial ") else {
+    let Some(lower) = mihomo_warning_payload(level, payload) else {
         return DialLogClassification::Ignore;
     };
-    let after_dial = payload[dial_pos + 5..].trim_start();
+    classify_mihomo_warning(payload, &lower)
+}
+
+fn classify_mihomo_warning(payload: &str, lower: &str) -> DialLogClassification {
+    let Some(lower_tail) = transport::dial_log_tail(lower) else {
+        return DialLogClassification::Ignore;
+    };
+    let after_dial = &payload[payload.len() - lower_tail.len()..];
     if after_dial.is_empty() {
         return DialLogClassification::Ignore;
     }
@@ -204,6 +157,8 @@ pub(super) fn classify_mihomo_dial_log(level: &str, payload: &str) -> DialLogCla
         _ => after_dial.split_whitespace().next().unwrap_or("").trim(),
     };
     if group_name.is_empty()
+        || (arrow_pos.is_none()
+            && transport::is_network_protocol(group_name.trim_end_matches(':')))
         || group_name.eq_ignore_ascii_case("REJECT")
         || group_name.eq_ignore_ascii_case("REJECT-DROP")
     {
@@ -211,13 +166,13 @@ pub(super) fn classify_mihomo_dial_log(level: &str, payload: &str) -> DialLogCla
     }
 
     if group_name.eq_ignore_ascii_case("DIRECT") {
-        if is_direct_network_error_payload(&lower) {
+        if is_direct_network_error_payload(lower) {
             return DialLogClassification::DirectNetworkError;
         }
         return DialLogClassification::Ignore;
     }
 
-    if is_proxy_session_storm_payload(&lower) {
+    if is_proxy_session_storm_payload(lower) {
         DialLogClassification::ProxyGroupSessionError {
             group_name: group_name.to_string(),
         }
@@ -226,8 +181,15 @@ pub(super) fn classify_mihomo_dial_log(level: &str, payload: &str) -> DialLogCla
     }
 }
 
+#[derive(Debug, Default)]
+struct RelayErrorWindow {
+    timestamps: VecDeque<Instant>,
+    last_dial_at: Option<Instant>,
+    last_io_at: Option<Instant>,
+}
+
 /// Bounded in-memory sliding-window detector for Mihomo proxy-group session/dial storms
-/// and direct domestic pre-acceleration relay dial failures.
+/// and domestic pre-acceleration relay transport failures.
 #[derive(Debug, Default)]
 pub struct SessionStormTracker {
     direct_errors: VecDeque<Instant>,
@@ -236,8 +198,9 @@ pub struct SessionStormTracker {
     last_triggered_at: HashMap<String, Instant>,
     pending_alerts: HashMap<String, SessionStormAlert>,
     relay_failover_suppress_until: Option<Instant>,
+    planned_close_started_at: Option<Instant>,
     known_relay_endpoints: HashSet<String>,
-    relay_dial_errors: HashMap<String, VecDeque<Instant>>,
+    relay_dial_errors: HashMap<String, RelayErrorWindow>,
     pending_relay_dial_alerts: HashMap<String, RelayDialAlert>,
 }
 
@@ -267,6 +230,13 @@ impl SessionStormTracker {
             .retain(|ep, _| self.known_relay_endpoints.contains(ep));
     }
 
+    /// Arm a brief close-only grace period immediately before an intentional connection drain.
+    /// Dial failures and non-close read/write errors still pass through the normal filters.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn suppress_planned_closes(&mut self, now: Instant) {
+        self.planned_close_started_at = Some(now);
+    }
+
     /// Observe one live Mihomo log line and return a `SessionStormAlert` when a proxy group
     /// breaches the 10-second burst threshold without concurrent local `DIRECT` outage signals.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -279,7 +249,7 @@ impl SessionStormTracker {
         self.observe_log_with_relay(level, payload, now).0
     }
 
-    /// Observe one live Mihomo log line for BOTH proxy-group session storms AND direct dial
+    /// Observe one live Mihomo log line for BOTH proxy-group session storms AND transport
     /// failures against known enabled domestic pre-acceleration relay endpoints.
     pub fn observe_log_with_relay(
         &mut self,
@@ -293,7 +263,23 @@ impl SessionStormTracker {
             WATCHDOG_STORM_DIRECT_OUTAGE_WINDOW,
         );
 
-        let classification = classify_mihomo_dial_log(level, payload);
+        let Some(lower) = mihomo_warning_payload(level, payload) else {
+            return (None, None);
+        };
+        let suppress_planned_close = self
+            .planned_close_started_at
+            .and_then(|started| now.checked_duration_since(started))
+            .is_some_and(|elapsed| elapsed < PLANNED_CLOSE_WINDOW);
+        let transport_error = if suppress_planned_close || !self.known_relay_endpoints.is_empty() {
+            transport::innermost_error(&lower)
+        } else {
+            None
+        };
+        if suppress_planned_close && transport::is_planned_io_close(&lower, transport_error) {
+            return (None, None);
+        }
+
+        let classification = classify_mihomo_warning(payload, &lower);
         if matches!(classification, DialLogClassification::DirectNetworkError) {
             if self.direct_errors.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
                 self.direct_errors.pop_front();
@@ -309,11 +295,11 @@ impl SessionStormTracker {
                 self.pending_relay_dial_alerts.clear();
                 return (None, None);
             }
-            let relay_alert = self.maybe_record_relay_dial_error(level, payload, now);
+            let relay_alert = self.maybe_record_relay_dial_error(transport_error, now);
             return (None, relay_alert);
         }
 
-        let relay_alert = self.maybe_record_relay_dial_error(level, payload, now);
+        let relay_alert = self.maybe_record_relay_dial_error(transport_error, now);
 
         let storm_alert = match classification {
             DialLogClassification::Ignore | DialLogClassification::DirectNetworkError => None,
@@ -459,8 +445,7 @@ impl SessionStormTracker {
 
     fn maybe_record_relay_dial_error(
         &mut self,
-        level: &str,
-        payload: &str,
+        transport_error: Option<TransportError<'_>>,
         now: Instant,
     ) -> Option<RelayDialAlert> {
         if self.known_relay_endpoints.is_empty()
@@ -471,29 +456,45 @@ impl SessionStormTracker {
         {
             return None;
         }
-        let endpoint = extract_dial_failure_endpoint(level, payload)?;
+        let transport_error = transport_error?;
+        let endpoint = transport_error.relay_endpoint()?;
         if !self.known_relay_endpoints.contains(&endpoint) {
             return None;
         }
         if !self.relay_dial_errors.contains_key(&endpoint)
             && self.relay_dial_errors.len() >= WATCHDOG_RELAY_DIAL_MAX_ENDPOINTS
         {
-            self.relay_dial_errors.retain(|_, q| {
-                Self::prune_deque(q, now, WATCHDOG_RELAY_DIAL_WINDOW);
-                !q.is_empty()
+            self.relay_dial_errors.retain(|_, window| {
+                Self::prune_deque(&mut window.timestamps, now, WATCHDOG_RELAY_DIAL_WINDOW);
+                !window.timestamps.is_empty()
             });
             if self.relay_dial_errors.len() >= WATCHDOG_RELAY_DIAL_MAX_ENDPOINTS {
                 if let Some(oldest_key) = self
                     .relay_dial_errors
                     .iter()
-                    .min_by_key(|(_, q)| q.back().copied())
+                    .min_by_key(|(_, window)| window.timestamps.back().copied())
                     .map(|(k, _)| k.clone())
                 {
                     self.relay_dial_errors.remove(&oldest_key);
                 }
             }
         }
-        let deque = self.relay_dial_errors.entry(endpoint.clone()).or_default();
+        let window = self.relay_dial_errors.entry(endpoint.clone()).or_default();
+        let last_error = if transport_error.is_io() {
+            &mut window.last_io_at
+        } else {
+            &mut window.last_dial_at
+        };
+        if last_error.is_some_and(|last| now.saturating_duration_since(last) < RELAY_DUPLICATE_WINDOW)
+        {
+            return None;
+        }
+        let repeated_io = transport_error.is_io() && last_error.is_some_and(|last| {
+            now.saturating_duration_since(last) <= WATCHDOG_RELAY_DIAL_WINDOW
+        });
+        *last_error = Some(now);
+
+        let deque = &mut window.timestamps;
         Self::prune_deque(deque, now, WATCHDOG_RELAY_DIAL_WINDOW);
         if deque.len() >= WATCHDOG_RELAY_DIAL_MAX_TIMESTAMPS {
             deque.pop_front();
@@ -504,12 +505,14 @@ impl SessionStormTracker {
             endpoint: endpoint.clone(),
             error_count,
             triggered_at: now,
+            repeated_io,
         };
         self.pending_relay_dial_alerts
             .entry(endpoint)
             .and_modify(|existing| {
                 existing.error_count = existing.error_count.max(alert.error_count);
                 existing.triggered_at = alert.triggered_at;
+                existing.repeated_io |= alert.repeated_io;
             })
             .or_insert_with(|| alert.clone());
         Some(alert)

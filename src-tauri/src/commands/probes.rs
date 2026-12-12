@@ -39,7 +39,9 @@ use tauri::State;
 use crate::commands::core_lifecycle::refresh_node_proxy_name_map;
 use crate::commands::core_lifecycle::trigger_reload_if_running_with_options;
 use crate::commands::groups_strategy::reconcile_group_best_node_internal;
-use crate::commands::groups_strategy::select_reconcilable_active_group_ids;
+use crate::commands::groups_strategy::{
+    select_reconcilable_active_group_ids, select_reconcilable_active_group_ids_with_topology,
+};
 use crate::commands::state::AppState;
 use crate::commands::state::EVENT_PROBE_PROGRESS;
 use crate::commands::tray_runtime::ProbeRunningGuard;
@@ -2771,6 +2773,7 @@ pub async fn run_isolated_probes(
         } else {
             None
         };
+        let topology = core_running.then(|| state.routing_snapshot().1);
         let target_group_ids: Vec<String> = state
             .storage
             .lock()
@@ -2778,11 +2781,13 @@ pub async fn run_isolated_probes(
             .and_then(|db| {
                 let groups = db.list_multi_groups().ok()?;
                 let nodes = db.list_node_summaries().ok()?;
-                let candidates = select_reconcilable_active_group_ids(
-                    &latest_cfg,
-                    &groups,
-                    compiled_group_ids.as_ref(),
-                );
+                let candidates = if let Some(topology) = topology.as_deref() {
+                    select_reconcilable_active_group_ids_with_topology(
+                        &latest_cfg, &groups, compiled_group_ids.as_ref(), Some(topology),
+                    )
+                } else {
+                    select_reconcilable_active_group_ids(&latest_cfg, &groups, compiled_group_ids.as_ref())
+                };
                 let filtered: Vec<String> = candidates
                     .into_iter()
                     .filter(|gid| {

@@ -63,6 +63,9 @@ use crate::commands::state::TrafficEventPayload;
 use crate::commands::state::TunServiceStatusDto;
 use crate::commands::state::UiAppConfigDto;
 use crate::commands::state::UninstallTunServiceResultDto;
+use crate::commands::state::routing::{
+    AppliedRouting, RoutingUpdate, apply_routing_disk_reload, runtime_yaml_hash,
+};
 use crate::commands::state::summarize_connections;
 use crate::commands::strategy_rank::reconcile_group_best_node_in_memory_with_runtime;
 use crate::commands::strategy_rank::sanitize_group_active_node_with_runtime;
@@ -634,11 +637,25 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         detach_on_drop: false,
     };
 
-    let mut status = state.adapter.start(start_req).await.map_err(|e| {
-        let msg = format_mihomo_error_for_user(&format!("启动代理核心失败：{e}"));
-        state.log_app_event("error", "核心", &msg);
-        msg
-    })?;
+    let routing = state.begin_routing_transition();
+    if state.snapshot_runtime().running {
+        routing.suppress_planned_closes();
+    }
+    let mut status = match state.adapter.start(start_req).await {
+        Ok(status) => status,
+        Err(error) => {
+            let live = state.adapter.status().await;
+            routing.finish(if live.running {
+                RoutingUpdate::Unconfirmed
+            } else {
+                RoutingUpdate::Stopped
+            });
+            state.update_cached_runtime(live);
+            let msg = format_mihomo_error_for_user(&format!("启动代理核心失败：{error}"));
+            state.log_app_event("error", "核心", &msg);
+            return Err(msg);
+        }
+    };
 
     // Windows Wintun phantom-device self-heal: when an abrupt reboot or rapid stop/start leaves
     // the previous Wintun device node wedged in `CM_PROB_PHANTOM` (`0x1F` / `0xC00002F0`),
@@ -703,6 +720,7 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                         ),
                     );
                     let initial_tun_error = status.last_error.clone();
+                    routing.suppress_planned_closes();
                     let _ = state.adapter.stop().await;
                     if AppPaths::atomic_write(&runtime_yaml, retry_compiled.yaml.as_bytes()).is_ok() {
                         let retry_req = CoreStartRequest {
@@ -829,6 +847,11 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
     if !status.running {
         state.stop_streams();
         let stopped_rt = state.adapter.status().await;
+        routing.finish(if stopped_rt.running {
+            RoutingUpdate::Unconfirmed
+        } else {
+            RoutingUpdate::Stopped
+        });
         state.update_cached_runtime(stopped_rt);
         let reason = format_tun_activation_failure_reason(status.last_error.as_deref());
         state.set_tun_fallback_reason(Some(reason.clone()));
@@ -843,21 +866,6 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
     let loaded_relays_count = compiled.stats.relay_proxies;
     let effective_tun_mtu = compiled.stats.effective_tun_mtu;
     let total_library_nodes = nodes.len();
-    state.set_last_effective_tun_mtu(Some(effective_tun_mtu));
-    state.set_node_proxy_name_map(compiled.node_id_to_proxy_name);
-    state.set_compiled_group_ids(Some(
-        compiled
-            .group_mappings
-            .iter()
-            .map(|g| g.group_id.clone())
-            .collect(),
-    ));
-    state
-        .hot_reload
-        .seed_active_state(eff_cfg.clone(), compiled.sha256, allocated.clone(), secret.clone())
-        .await;
-    state.bump_core_session_generation();
-    state.clear_group_backoffs();
     state.update_cached_runtime(status.clone());
     state.clear_app_error();
     let real_tun_active = status.running && eff_tun && status.tun_active_in_core;
@@ -874,8 +882,14 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         // without any traffic takeover: clean up the core immediately and report the activation error.
         if !cfg.system_proxy.enabled {
             state.stop_streams();
+            routing.suppress_planned_closes();
             let _ = state.adapter.stop().await;
             let stopped_rt = state.adapter.status().await;
+            routing.finish(if stopped_rt.running {
+                RoutingUpdate::Unconfirmed
+            } else {
+                RoutingUpdate::Stopped
+            });
             state.update_cached_runtime(stopped_rt);
             if state.global_preaccel.status().mode == "suspended_for_tun" {
                 let _ = state.global_preaccel.clear_suspended_for_tun().await;
@@ -900,6 +914,23 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         state.set_tun_fallback_reason(None);
         state.set_third_party_tun_conflict(None);
     }
+    state.set_last_effective_tun_mtu(Some(effective_tun_mtu));
+    let applied_hash = compiled.sha256.clone();
+    let applied_routing = AppliedRouting::from_compiled(&mut compiled, applied_hash);
+    state.set_node_proxy_name_map(compiled.node_id_to_proxy_name);
+    state.set_compiled_group_ids(Some(
+        compiled
+            .group_mappings
+            .iter()
+            .map(|g| g.group_id.clone())
+            .collect(),
+    ));
+    state
+        .hot_reload
+        .seed_active_state(eff_cfg.clone(), compiled.sha256, allocated.clone(), secret.clone())
+        .await;
+    routing.finish(RoutingUpdate::NewSession(Some(applied_routing)));
+    state.clear_group_backoffs();
     let tun_start_label = if real_tun_active {
         if status.managed_by_service {
             "开启（后台服务模式）"
@@ -1061,6 +1092,7 @@ pub async fn try_adopt_handoff_core_internal(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let routing = state.begin_routing_transition();
     let (mut status, effective_secret) = state
         .adapter
         .adopt_from_handoff(ticket, next_secret_for_service)
@@ -1087,7 +1119,10 @@ pub async fn try_adopt_handoff_core_internal(
     };
     let runtime_yaml_path = state.paths.runtime_dir.join("runtime.yaml");
     let disk_runtime_yaml = std::fs::read_to_string(&runtime_yaml_path).ok();
-    let disk_runtime_sha = compute_file_sha256(&runtime_yaml_path).unwrap_or_default();
+    let disk_runtime_sha = disk_runtime_yaml
+        .as_deref()
+        .map(|yaml| runtime_yaml_hash(yaml.as_bytes()))
+        .unwrap_or_default();
     let (extra_rules, extra_filters) = state
         .campus_tracker
         .lock()
@@ -1106,8 +1141,7 @@ pub async fn try_adopt_handoff_core_internal(
     let adopted_im_cidrs =
         filter_im_bypass_cidrs_matching_live(&disk_im_cidrs, live_route_exclude_for_im.as_deref());
     state.set_active_im_bypass_cidrs(adopted_im_cidrs.clone());
-    let mut compiled_yaml_for_diff: Option<String> = None;
-    let mut compiled_sha_for_diff: Option<String> = None;
+    let mut compiled_for_diff = None;
     if let Ok((nodes, groups, relays)) = (|| -> Result<_, String> {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         Ok((
@@ -1133,22 +1167,13 @@ pub async fn try_adopt_handoff_core_internal(
             Some(&state.paths.runtime_dir),
             &adopted_im_cidrs,
         ) {
-            if !sync_allow_tun {
-                let _ = catcloud_core::core_adapter::hot_reload::enforce_tun_disabled_on_compiled(
+            if sync_allow_tun
+                || catcloud_core::core_adapter::hot_reload::enforce_tun_disabled_on_compiled(
                     &mut compiled,
-                );
+                ).is_ok()
+            {
+                compiled_for_diff = Some(compiled);
             }
-            compiled_sha_for_diff = Some(compiled.sha256.clone());
-            compiled_yaml_for_diff = Some(compiled.yaml);
-            state.set_last_effective_tun_mtu(Some(compiled.stats.effective_tun_mtu));
-            state.set_node_proxy_name_map(compiled.node_id_to_proxy_name);
-            state.set_compiled_group_ids(Some(
-                compiled
-                    .group_mappings
-                    .iter()
-                    .map(|g| g.group_id.clone())
-                    .collect(),
-            ));
         }
     }
 
@@ -1164,7 +1189,7 @@ pub async fn try_adopt_handoff_core_internal(
             .join("\n")
     };
     let runtime_yaml_semantically_changed = match (
-        compiled_yaml_for_diff.as_deref(),
+        compiled_for_diff.as_ref().map(|compiled| compiled.yaml.as_str()),
         disk_runtime_yaml.as_deref(),
     ) {
         (Some(new_yaml), Some(old_yaml)) => {
@@ -1179,9 +1204,12 @@ pub async fn try_adopt_handoff_core_internal(
     // unrelated external sync does not trigger a spurious L2 reload; otherwise seed the actual
     // `disk_runtime_sha` so the immediate L2 sync below (and any retry) never skips as unchanged.
     let seeded_sha = if !runtime_yaml_semantically_changed {
-        compiled_sha_for_diff.unwrap_or_else(|| disk_runtime_sha.clone())
+        compiled_for_diff
+            .as_ref()
+            .map(|compiled| compiled.sha256.clone())
+            .unwrap_or_else(|| disk_runtime_sha.clone())
     } else {
-        disk_runtime_sha
+        disk_runtime_sha.clone()
     };
 
     state
@@ -1193,9 +1221,32 @@ pub async fn try_adopt_handoff_core_internal(
             effective_secret.clone(),
         )
         .await;
-    state.bump_core_session_generation();
     state.clear_group_backoffs();
     state.update_cached_runtime(status.clone());
+    let confirmed_runtime_path = status.config_path.as_ref().is_some_and(|path| {
+        path == &runtime_yaml_path
+            || std::fs::canonicalize(path).ok()
+                .zip(std::fs::canonicalize(&runtime_yaml_path).ok())
+                .is_some_and(|(live, disk)| live == disk)
+    });
+    let adopted_routing = if status.running && confirmed_runtime_path && !runtime_yaml_semantically_changed {
+        compiled_for_diff.filter(|compiled| compiled.validation.ok).map(|mut compiled| {
+            let applied = AppliedRouting::from_compiled(&mut compiled, disk_runtime_sha);
+            state.set_last_effective_tun_mtu(Some(compiled.stats.effective_tun_mtu));
+            state.set_node_proxy_name_map(compiled.node_id_to_proxy_name);
+            state.set_compiled_group_ids(Some(
+                compiled.group_mappings.iter().map(|group| group.group_id.clone()).collect(),
+            ));
+            applied
+        })
+    } else {
+        None
+    };
+    routing.finish(if status.running {
+        RoutingUpdate::NewSession(adopted_routing)
+    } else {
+        RoutingUpdate::Stopped
+    });
     state.clear_app_error();
 
     state.attach_streams(
@@ -1226,9 +1277,9 @@ pub async fn try_adopt_handoff_core_internal(
     // while strictly preserving live TUN so upgraded rules take effect right away without breaking
     // active connections.
     if runtime_yaml_semantically_changed {
-        let sync_outcome = state
-            .hot_reload
-            .apply_disk_reload(DiskReloadOptions {
+        let (sync_outcome, sync_status) = apply_routing_disk_reload(
+            state,
+            DiskReloadOptions {
                 force: false,
                 verify_with_binary: true,
                 allow_l3_restart: false,
@@ -1237,10 +1288,10 @@ pub async fn try_adopt_handoff_core_internal(
                 extra_fake_ip_filters: extra_filters,
                 extra_tun_route_exclude_cidrs: adopted_im_cidrs,
                 ..DiskReloadOptions::default()
-            })
-            .await;
-        status = state.adapter.status().await;
-        state.update_cached_runtime(status.clone());
+            },
+            &status,
+        ).await;
+        status = sync_status;
         let latest_after_sync = state.snapshot_config();
         let new_secret = state.adapter.controller_secret().await;
         if sync_outcome.applied {
@@ -1254,7 +1305,6 @@ pub async fn try_adopt_handoff_core_internal(
                     latest_after_sync.log_level.clone(),
                 );
             }
-            refresh_node_proxy_name_map(state);
             state.log_app_event(
                 "info",
                 "热重载",
@@ -1356,15 +1406,19 @@ async fn stop_core_for_restart_locked(state: &AppState) -> Result<(), String> {
     state.wake_account_guard();
     let cfg = state.snapshot_config();
     let may_have_tun = config_may_have_tun(state, &cfg);
+    let routing = state.begin_routing_transition();
+    routing.suppress_planned_closes();
     if may_have_tun && state.adapter.has_live_controller().await {
         let _ = state.adapter.disable_tun_gracefully().await;
     }
     state.stop_streams();
-    state
-        .adapter
-        .stop()
-        .await
-        .map_err(|e| format!("停止旧代理核心失败：{e}"))?;
+    let stopped = state.adapter.stop().await;
+    routing.finish(if stopped.is_ok() || !state.adapter.status().await.running {
+        RoutingUpdate::Stopped
+    } else {
+        RoutingUpdate::Unconfirmed
+    });
+    stopped.map_err(|e| format!("停止旧代理核心失败：{e}"))?;
     state.global_preaccel.sync_main_core_pid(None);
     if state.global_preaccel.status().mode == "suspended_for_tun" {
         let _ = state.global_preaccel.clear_suspended_for_tun().await;
@@ -1373,7 +1427,6 @@ async fn stop_core_for_restart_locked(state: &AppState) -> Result<(), String> {
     // (24h session-storm / total-outage history) is intentionally preserved across restarts.
     state.clear_node_health_pool();
     state.clear_group_backoffs();
-    state.bump_core_session_generation();
     state.telemetry.clear_traffic();
     state.set_node_proxy_name_map(HashMap::new());
     state.set_compiled_group_ids(None);
@@ -1447,13 +1500,21 @@ pub(in crate::commands) async fn stop_core_locked(
         None
     };
 
+    let routing = state.begin_routing_transition();
+    routing.suppress_planned_closes();
     if may_have_tun && state.adapter.has_live_controller().await {
         let _ = state.adapter.disable_tun_gracefully().await;
     }
 
     state.cancel_in_flight_account_guard();
     state.stop_streams();
-    state.adapter.stop().await.map_err(|e| {
+    let stopped = state.adapter.stop().await;
+    routing.finish(if stopped.is_ok() || !state.adapter.status().await.running {
+        RoutingUpdate::Stopped
+    } else {
+        RoutingUpdate::Unconfirmed
+    });
+    stopped.map_err(|e| {
         let msg = format!("停止代理核心失败：{e}");
         state.log_app_event("error", "核心", &msg);
         msg
@@ -1467,7 +1528,6 @@ pub(in crate::commands) async fn stop_core_locked(
     // (24h session-storm / total-outage history) is intentionally preserved across restarts.
     state.clear_node_health_pool();
     state.clear_group_backoffs();
-    state.bump_core_session_generation();
     state.telemetry.clear_traffic();
     state.set_node_proxy_name_map(HashMap::new());
     state.set_compiled_group_ids(None);
@@ -1685,7 +1745,14 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
     target_cfg: Option<&AppConfig>,
 ) -> Option<ReloadOutcome> {
     let _lifecycle_guard = state.core_lifecycle_lock.lock().await;
-    if state.shutting_down.load(Ordering::SeqCst) || !state.adapter.has_live_controller().await {
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return None;
+    }
+    if !state.adapter.has_live_controller().await {
+        let status = state.adapter.status().await;
+        if !status.running {
+            state.begin_routing_transition().finish(RoutingUpdate::Stopped);
+        }
         return None;
     }
     let prev_status = state.adapter.status().await;
@@ -1713,6 +1780,7 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
     let mut prev_force_close_selections: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     if close_switched_force_close_groups {
+        let (_, topology) = state.routing_snapshot();
         let force_close_groups: Vec<String> = state
             .storage
             .lock()
@@ -1722,6 +1790,9 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
             .into_iter()
             .filter(|g| matches!(g.switch_mode, catcloud_core::models::SwitchMode::ForceCloseOld))
             .map(|g| {
+                if let Some(name) = topology.group_names.get(&g.id) {
+                    return name.clone();
+                }
                 let trimmed = g.name.trim();
                 if trimmed.is_empty() {
                     g.id.trim().to_string()
@@ -1767,9 +1838,9 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
         prev_im_cidrs.clone()
     };
     let allow_tun_reload = is_tun_privilege_ready(state) || live_tun_preserved;
-    let mut outcome = state
-        .hot_reload
-        .apply_disk_reload(DiskReloadOptions {
+    let (mut outcome, mut status) = apply_routing_disk_reload(
+        state,
+        DiskReloadOptions {
             force,
             verify_with_binary: true,
             allow_l3_restart,
@@ -1779,10 +1850,9 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
             extra_tun_route_exclude_cidrs: reload_im_cidrs.clone(),
             defer_relay_route_exclude_l3: !refresh_im_bypass_snapshot,
             ..DiskReloadOptions::default()
-        })
-        .await;
-
-    let mut status = state.adapter.status().await;
+        },
+        &prev_status,
+    ).await;
 
     // Windows Wintun phantom-device self-heal on live L3 TUN enable (e.g. toggling TUN on
     // from Home/Tray/Settings/Hotkey while the core is already running in system-proxy mode).
@@ -1819,9 +1889,9 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
                         "运行态开启虚拟网卡「{prev_dev_display}」首次激活超时（疑似 Windows Wintun 幽灵设备残留），正在自动换用「{alt_dev}」重试一次…"
                     ),
                 );
-                let retry_outcome = state
-                    .hot_reload
-                    .apply_disk_reload(DiskReloadOptions {
+                let (retry_outcome, retry_status) = apply_routing_disk_reload(
+                    state,
+                    DiskReloadOptions {
                         force: true,
                         verify_with_binary: true,
                         allow_l3_restart: true,
@@ -1830,9 +1900,9 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
                         extra_fake_ip_filters: extra_filters,
                         extra_tun_route_exclude_cidrs: reload_im_cidrs.clone(),
                         ..DiskReloadOptions::default()
-                    })
-                    .await;
-                let retry_status = state.adapter.status().await;
+                    },
+                    &status,
+                ).await;
                 if retry_outcome.applied && retry_status.running && retry_status.tun_active_in_core
                 {
                     outcome = retry_outcome;
@@ -1847,9 +1917,9 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
                     );
                 } else {
                     let _ = config::save(&state.paths, &orig_disk_cfg);
+                    status = retry_status;
                     if retry_outcome.applied {
                         outcome = retry_outcome;
-                        status = retry_status;
                     }
                 }
             }
@@ -1866,7 +1936,6 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
         } else if refresh_im_bypass_snapshot {
             state.set_active_im_bypass_cidrs(reload_im_cidrs);
         }
-        refresh_node_proxy_name_map(state);
         state.clear_app_error();
         state.log_app_event(
             "info",
@@ -1892,6 +1961,8 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
                     .or_else(|| next_map.get(gname).cloned());
                 if let Some(next_name) = next_target {
                     if next_name != *prev_target {
+                        state.reset_session_storm_for_group(gname);
+                        state.suppress_planned_closes();
                         let closed = state
                             .adapter
                             .close_connections_for_group_or_node(
@@ -1929,14 +2000,14 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
     let secret_changed = prev_secret != new_secret;
     let log_level_changed = prev_log_level != cfg.log_level;
     let is_l3_restart = outcome.level == ReloadLevel::L3CoreRestart;
+    let restored_core = outcome.rejected
+        && is_l3_restart
+        && (prev_status.pid != status.pid || prev_status.started_at != status.started_at);
 
-    if outcome.applied
-        && status.running
-        && (is_l3_restart || endpoint_changed || secret_changed || log_level_changed)
+    if status.running
+        && (restored_core
+            || outcome.applied && (is_l3_restart || endpoint_changed || secret_changed || log_level_changed))
     {
-        if is_l3_restart {
-            state.bump_core_session_generation();
-        }
         state.attach_streams(
             &status.controller_host,
             status.controller_port,

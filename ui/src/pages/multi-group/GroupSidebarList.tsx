@@ -1,5 +1,5 @@
-import { ArrowLeft, Layers, Plus, Trash2, X } from "lucide-react";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { ArrowLeft, Layers, Link2, Plus, Trash2, X } from "lucide-react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   type MultiGroup,
   type MultiGroupMode,
@@ -20,7 +20,13 @@ import { handleCardKeyDown } from "./GroupNodeCard";
 
 type UiDict = ReturnType<typeof useUiDict>;
 
-export type CreateTemplateId = "manual" | "wsf" | "ai" | "github_download" | "download";
+export type CreateTemplateId =
+  | "manual"
+  | "wsf"
+  | "ai"
+  | "github_download"
+  | "download"
+  | "chain_relay";
 
 interface CreateTemplateMeta {
   id: CreateTemplateId;
@@ -115,6 +121,16 @@ export const CREATE_TEMPLATES: readonly CreateTemplateMeta[] = [
     formula: FORMULA_MAX_PERF,
     matchRules: [],
   },
+  {
+    id: "chain_relay",
+    title: "链式前置接力池",
+    desc: "专供链式落地复用，切前置断旧连且不抢主路由",
+    mode: "sticky_best",
+    switchMode: "force_close_old",
+    independentRouting: false,
+    formula: FORMULA_COST_EFFECTIVE,
+    matchRules: [],
+  },
 ];
 
 export interface GroupSidebarListProps {
@@ -162,6 +178,21 @@ export function GroupSidebarList({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingGroupId, setDeletingGroupId] = useState<string | null>(null);
   const deleteConfirmTimerRef = useRef<number | null>(null);
+
+  const dependentLandingsByGroupId = useMemo(() => {
+    const map = new Map<string, ProxyNode[]>();
+    for (const n of nodeById.values()) {
+      if (!n.enabled || n.chain_dialer?.kind !== "group") continue;
+      const gid = n.chain_dialer.group_id;
+      const list = map.get(gid);
+      if (list) {
+        list.push(n);
+      } else {
+        map.set(gid, [n]);
+      }
+    }
+    return map;
+  }, [nodeById]);
 
   useEffect(() => {
     if (!multiGroupCreateHint) return;
@@ -339,7 +370,9 @@ export function GroupSidebarList({
                 ? "将自动开启独立分流与 Windsurf 防风控门禁（含 6 条官方域名并优先纯净家宽），去中间点选节点加入即可。"
                 : newGroupTemplate === "github_download"
                   ? githubDownloadHint
-                  : "新建后直接去中间点选节点加入即可，随时可在右侧抽屉调整门槛与分流规则。"}
+                  : newGroupTemplate === "chain_relay"
+                    ? "专供链式落地节点复用的前置接力池：新建后加入低延迟前置节点（跨洋推荐 2+ 个跨商家 TCP），切前置时自动断开旧连接且不会抢占主路由。"
+                    : "新建后直接去中间点选节点加入即可，随时可在右侧抽屉调整门槛与分流规则。"}
             </div>
 
             <button
@@ -393,6 +426,15 @@ export function GroupSidebarList({
             const isDirty = Boolean(dirtyGroupIds[g.id]);
             const isConfirmingDel = confirmDeleteId === g.id;
             const displayName = formatGroupDisplayName(g.name);
+            const dependentLandings = dependentLandingsByGroupId.get(g.id) ?? [];
+            const isFallbackPoolTarget = groups.some((other) => other.fallback_pool_id === g.id);
+            const hasBusinessMatchRules = g.match_rules.some((r) => r.trim().length > 0);
+            const isChainOnlyRelayGroup =
+              dependentLandings.length > 0 &&
+              !isSystemActive &&
+              !g.independent_routing &&
+              !isFallbackPoolTarget &&
+              !hasBusinessMatchRules;
 
             return (
               <div
@@ -451,7 +493,11 @@ export function GroupSidebarList({
                     className="mt-2 flex items-center justify-between gap-1.5 rounded-lg border border-[var(--red)]/40 bg-[var(--red-soft)] px-2 py-1"
                     onClick={(ev) => ev.stopPropagation()}
                   >
-                    <span className="text-[10px] font-medium text-[var(--red)]">确认删除？</span>
+                    <span className="text-[10px] font-medium text-[var(--red)]">
+                      {dependentLandings.length > 0
+                        ? `删并清 ${dependentLandings.length} 落地？`
+                        : "确认删除？"}
+                    </span>
                     <div className="flex items-center gap-1">
                       <button
                         type="button"
@@ -477,6 +523,16 @@ export function GroupSidebarList({
                         {g.member_node_ids.filter((id) => nodeById.has(id)).length} 个节点
                       </span>
                       <div className="flex flex-wrap items-center gap-1">
+                        {dependentLandings.length > 0 && (
+                          <span
+                            data-testid="group-chain-relay-badge"
+                            title={`链式前置池，被以下 ${dependentLandings.length} 个落地节点引用：${dependentLandings.map((n) => n.name).join("、")}`}
+                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent)]"
+                          >
+                            <Link2 className="h-2.5 w-2.5 shrink-0" />
+                            <span>前置池 · {dependentLandings.length} 落地</span>
+                          </span>
+                        )}
                         {isIndependentEnabled && (
                           <span
                             title={
@@ -514,6 +570,14 @@ export function GroupSidebarList({
                       {isSystemActive ? (
                         <span className="shrink-0 whitespace-nowrap rounded-full bg-[var(--green-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--green)]">
                           {dict.groups.mainFallbackActive}
+                        </span>
+                      ) : isChainOnlyRelayGroup ? (
+                        <span
+                          data-testid="group-chain-only-tag"
+                          title={`此组专供 ${dependentLandings.length} 个链式落地节点作为前置接力，不可设为主路由；点击本组可原地切换前置节点`}
+                          className="shrink-0 whitespace-nowrap rounded-md border border-[var(--line-strong)] bg-[var(--card)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--muted)]"
+                        >
+                          仅作链式前置
                         </span>
                       ) : (
                         <button

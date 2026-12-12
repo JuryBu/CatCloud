@@ -18,6 +18,7 @@ use super::proxies_net::{
     build_dns_section, build_node_proxy_mapping, build_relay_proxy_mapping, build_sniffer_section,
     select_nodes_and_groups_for_compile, strip_dangling_dialer_proxies,
 };
+use super::routing_topology::{RoutingTopologyInput, build_routing_topology};
 use super::validation::{apply_yaml_merge_patch, validate_compiled_yaml};
 use crate::config::validate_config;
 use crate::core_adapter::format_host_port;
@@ -493,7 +494,9 @@ pub fn compile_mihomo_config_with_tun_excludes(
                     push_unique(&mut members, nid.clone());
                 }
             }
-        } else if group.mode == MultiGroupMode::ConditionalPool || group.dynamic_filter.is_some() {
+        } else if (!is_chain_only || allowed_group_ids.is_none())
+            && (group.mode == MultiGroupMode::ConditionalPool || group.dynamic_filter.is_some())
+        {
             for (&node, proxy_name) in compiled_nodes.iter().zip(all_enabled_node_names.iter()) {
                 if !is_excluded_for_cycle(node.id.as_str()) {
                     push_unique(&mut members, proxy_name.clone());
@@ -780,6 +783,7 @@ pub fn compile_mihomo_config_with_tun_excludes(
     }
 
     // Assemble final `proxy-groups` in canonical order: pre-acceleration -> affinity -> user groups.
+    let affinity_group_names = affinity_builder.group_names().to_vec();
     let mut proxy_groups: Vec<Value> = Vec::new();
     if preaccel_active {
         let built = build_preaccel_proxy_groups(
@@ -1358,6 +1362,18 @@ pub fn compile_mihomo_config_with_tun_excludes(
         }
     }
 
+    let topology = build_routing_topology(RoutingTopologyInput {
+        value: &final_value,
+        nodes: &compiled_nodes,
+        groups: &compiled_groups,
+        node_names: &node_id_to_name,
+        group_names: &group_id_to_name,
+        chain_only_group_ids: &chain_only_group_ids,
+        effective_active_group_id: effective_active_group_id.as_deref(),
+        relay_names: &relay_names_ordered,
+        affinity_group_names: &affinity_group_names,
+    });
+
     let yaml = serde_yaml_ng::to_string(&final_value)?;
     let mut validation = validate_compiled_yaml(&yaml, &relay_servers_for_validation)?;
     if !compile_warnings.is_empty() {
@@ -1397,6 +1413,7 @@ pub fn compile_mihomo_config_with_tun_excludes(
         group_mappings,
         active_selections,
         node_id_to_proxy_name: node_id_to_name,
+        topology,
         stats,
         validation,
         sha256,

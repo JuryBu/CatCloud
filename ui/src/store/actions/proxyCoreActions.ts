@@ -165,7 +165,7 @@ export function createProxyCoreActions(core: StoreCore) {
       nodeId: string,
       closeOld = true,
       activateGroup?: boolean
-    ): Promise<void> {
+    ): Promise<boolean> {
       try {
         const state = core.getState();
         const targetGroup = state.groups.find((g) => g.id === groupId);
@@ -183,33 +183,32 @@ export function createProxyCoreActions(core: StoreCore) {
           keepPrimaryUnchanged ? false : activateGroup
         );
         const rt = await catcloudApi.getRuntimeInfo();
-        const nextRuntime: CoreRuntimeInfo = keepPrimaryUnchanged
-          ? { ...rt }
-          : {
-              ...rt,
-              route_mode: "group",
-              active_group_id: rt.active_group_id || res.group_id,
-              active_node_id: rt.active_node_id || res.active_node_id,
-              active_node_name: rt.active_node_name || res.active_node_name,
-            };
+        const primaryUnchangedInRuntime =
+          keepPrimaryUnchanged &&
+          !(rt.route_mode === "group" && rt.active_group_id === res.group_id);
+        const nextRuntime: CoreRuntimeInfo = { ...rt };
         core.setState((prev) => ({
           ...prev,
           runtime: nextRuntime,
-          exitIp: keepPrimaryUnchanged ? prev.exitIp : buildPendingExitIp(nextRuntime.running),
+          exitIp: primaryUnchangedInRuntime
+            ? prev.exitIp
+            : buildPendingExitIp(nextRuntime.running),
           groups: prev.groups.map((g) =>
             g.id === res.group_id ? { ...g, active_node_id: res.active_node_id } : g
           ),
         }));
-        if (keepPrimaryUnchanged && targetGroup) {
-          core.pushToast(
-            `已将独立分流组「${targetGroup.name}」出口切至：${res.active_node_name}（主兜底组保持不变）`,
-            "ok"
-          );
+        if (primaryUnchangedInRuntime && targetGroup) {
+          const toastMsg = targetGroup.independent_routing
+            ? `已将独立分流组「${targetGroup.name}」出口切至：${res.active_node_name}（主兜底组保持不变）`
+            : `已将前置池「${targetGroup.name}」切至：${res.active_node_name}（主路由保持不变）`;
+          core.pushToast(toastMsg, "ok");
         } else {
           core.pushToast(`已切换至：${res.active_node_name}`, "ok");
         }
+        return true;
       } catch (err) {
         core.pushToast(`切换节点失败：${formatErrorMessage(err)}`, "warn");
+        return false;
       }
     },
 

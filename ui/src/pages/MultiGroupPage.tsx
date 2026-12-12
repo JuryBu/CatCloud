@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   ChevronDown,
+  Link2,
   Loader2,
   Pencil,
   Play,
@@ -602,6 +603,27 @@ export function MultiGroupPage() {
     return map;
   }, [nodes]);
 
+  const groupById = useMemo(() => {
+    const map = new Map<string, MultiGroup>();
+    for (const g of groups) map.set(g.id, g);
+    return map;
+  }, [groups]);
+
+  const dependentLandingsByGroupId = useMemo(() => {
+    const map = new Map<string, ProxyNode[]>();
+    for (const n of nodes) {
+      if (!n.enabled || n.chain_dialer?.kind !== "group") continue;
+      const gid = n.chain_dialer.group_id;
+      const list = map.get(gid);
+      if (list) {
+        list.push(n);
+      } else {
+        map.set(gid, [n]);
+      }
+    }
+    return map;
+  }, [nodes]);
+
   const subNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const s of subscriptions) map.set(s.id, s.name);
@@ -1126,6 +1148,8 @@ export function MultiGroupPage() {
   isProbeEngineBusyRef.current = isProbeEngineBusy;
   const selectingNodeIdRef = useRef(selectingNodeId);
   selectingNodeIdRef.current = selectingNodeId;
+  const dependentLandingsByGroupIdRef = useRef(dependentLandingsByGroupId);
+  dependentLandingsByGroupIdRef.current = dependentLandingsByGroupId;
 
   const persistGroupMembers = useCallback(
     async (
@@ -1228,15 +1252,34 @@ export function MultiGroupPage() {
           runtimeRouteModeRef.current === "group" &&
           Boolean(runtimeActiveGroupIdRef.current) &&
           grp.id !== runtimeActiveGroupIdRef.current;
-        await appActions.selectGroupNode(
+        const hasDependentLandings =
+          (dependentLandingsByGroupIdRef.current.get(grp.id)?.length ?? 0) > 0;
+        const isSystemActiveThisGroup =
+          runtimeRouteModeRef.current === "group" &&
+          runtimeActiveGroupIdRef.current === grp.id;
+        const isFallbackPoolTarget = storeGroupsRef.current.some(
+          (other) => other.fallback_pool_id === grp.id
+        );
+        const hasBusinessMatchRules = Boolean(
+          persistedGroup?.match_rules.some((r) => r.trim().length > 0)
+        );
+        const isChainOnlyRelayGroup =
+          hasDependentLandings &&
+          !isSystemActiveThisGroup &&
+          !persistedGroup?.independent_routing &&
+          !isFallbackPoolTarget &&
+          !hasBusinessMatchRules;
+        const switched = await appActions.selectGroupNode(
           grp.id,
           node.id,
           closeOld,
-          isSecondaryIndependent ? false : undefined
+          isSecondaryIndependent || isChainOnlyRelayGroup ? false : undefined
         );
-        setGroups((prev) =>
-          prev.map((g) => (g.id === grp.id ? { ...g, active_node_id: node.id } : g))
-        );
+        if (switched) {
+          setGroups((prev) =>
+            prev.map((g) => (g.id === grp.id ? { ...g, active_node_id: node.id } : g))
+          );
+        }
       } finally {
         setSelectingNodeId((cur) => (cur === node.id ? null : cur));
       }
@@ -1390,12 +1433,24 @@ export function MultiGroupPage() {
       await flushPendingGroupMemberUpdates(selectedGroup.id);
       const res = await catcloudApi.switchNextBestNode(selectedGroup.id);
       const rt = await catcloudApi.getRuntimeInfo();
-      appActions.syncRuntime({
-        ...rt,
-        route_mode: "group",
-        active_group_id: rt.active_group_id || selectedGroup.id,
-        active_group_name: rt.active_group_name || selectedGroup.name,
-      });
+      const persistedGroup = storeGroupsRef.current.find((g) => g.id === selectedGroup.id);
+      const isChainOnlySwitch =
+        (dependentLandingsByGroupIdRef.current.get(selectedGroup.id)?.length ?? 0) > 0 &&
+        !(
+          runtimeRouteModeRef.current === "group" &&
+          runtimeActiveGroupIdRef.current === selectedGroup.id
+        ) &&
+        !persistedGroup?.independent_routing;
+      appActions.syncRuntime(
+        isChainOnlySwitch
+          ? rt
+          : {
+              ...rt,
+              route_mode: "group",
+              active_group_id: rt.active_group_id || selectedGroup.id,
+              active_group_name: rt.active_group_name || selectedGroup.name,
+            }
+      );
       setGroups((prev) => {
         const next = prev.map((g) =>
           g.id === selectedGroup.id ? { ...g, active_node_id: res.active_node_id } : g
@@ -1688,6 +1743,26 @@ export function MultiGroupPage() {
   const isRuntimeActiveGroup =
     isGroupMode && Boolean(selectedGroup) && runtimeActiveGroupId === selectedGroup?.id;
 
+  const selectedGroupDependentLandings = selectedGroup
+    ? (dependentLandingsByGroupId.get(selectedGroup.id) ?? [])
+    : [];
+  const selectedPersistedGroup = selectedGroup
+    ? (storeGroups.find((g) => g.id === selectedGroup.id) ?? selectedGroup)
+    : null;
+  const isSelectedGroupFallbackTarget = selectedGroup
+    ? storeGroups.some((other) => other.fallback_pool_id === selectedGroup.id)
+    : false;
+  const selectedGroupHasBusinessRules = Boolean(
+    selectedPersistedGroup?.match_rules.some((r) => r.trim().length > 0)
+  );
+  const isSelectedGroupChainOnly =
+    Boolean(selectedGroup) &&
+    selectedGroupDependentLandings.length > 0 &&
+    !isRuntimeActiveGroup &&
+    !selectedPersistedGroup?.independent_routing &&
+    !isSelectedGroupFallbackTarget &&
+    !selectedGroupHasBusinessRules;
+
   const customHardGates = useMemo(() => {
     if (!selectedGroup) return [];
     const presetSet = new Set([
@@ -1788,6 +1863,15 @@ export function MultiGroupPage() {
                       <span className="h-1.5 w-1.5 rounded-full bg-[var(--green)]" />
                       {dict.groups.mainFallbackActive}
                     </span>
+                  ) : isSelectedGroupChainOnly ? (
+                    <span
+                      data-testid="multigroup-header-chain-only-badge"
+                      title={`此组正被 ${selectedGroupDependentLandings.length} 个链式落地引用（${selectedGroupDependentLandings.map((n) => n.name).join("、")}），仅作链式前置接力，不可设为主路由；点击下方节点可原地切换前置`}
+                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]"
+                    >
+                      <Link2 className="h-3 w-3 shrink-0" />
+                      <span>仅作链式前置 · {selectedGroupDependentLandings.length} 落地</span>
+                    </span>
                   ) : (
                     <button
                       type="button"
@@ -1797,6 +1881,17 @@ export function MultiGroupPage() {
                       <Play className="h-2.5 w-2.5 fill-current" />
                       <span>使用此组</span>
                     </button>
+                  )}
+
+                  {selectedGroupDependentLandings.length > 0 && !isSelectedGroupChainOnly && (
+                    <span
+                      data-testid="multigroup-header-chain-relay-badge"
+                      title={`同时作为链式前置池，被以下 ${selectedGroupDependentLandings.length} 个落地节点引用：${selectedGroupDependentLandings.map((n) => n.name).join("、")}`}
+                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]"
+                    >
+                      <Link2 className="h-3 w-3 shrink-0" />
+                      <span>前置池 · {selectedGroupDependentLandings.length} 落地</span>
+                    </span>
                   )}
 
                   {/* Persistent Independent Routing Status Capsule */}
@@ -2138,6 +2233,33 @@ export function MultiGroupPage() {
               >
                 {pagedFilteredNodes.map((node) => {
                   const isActive = selectedGroup.active_node_id === node.id;
+                  let chainTargetLabel: string | null = null;
+                  let chainTargetTooltip: string | null = null;
+                  if (node.chain_dialer) {
+                    if (node.chain_dialer.kind === "node") {
+                      const frontNode = nodeById.get(node.chain_dialer.node_id);
+                      if (frontNode) {
+                        chainTargetLabel = frontNode.name;
+                        chainTargetTooltip = `链式路径：前置节点「${frontNode.name}${frontNode.enabled ? "" : "（已停用）"}」→ 落地「${node.name}」`;
+                      } else {
+                        chainTargetLabel = "未解析";
+                        chainTargetTooltip = `链式前置节点已移除或不可用 → 落地「${node.name}」`;
+                      }
+                    } else {
+                      const frontGroup = groupById.get(node.chain_dialer.group_id);
+                      if (frontGroup) {
+                        const grpDisplayName = formatGroupDisplayName(frontGroup.name);
+                        const activeFront = frontGroup.active_node_id
+                          ? nodeById.get(frontGroup.active_node_id)
+                          : null;
+                        chainTargetLabel = grpDisplayName;
+                        chainTargetTooltip = `链式路径：前置池「${grpDisplayName}」${activeFront ? `（当前：${activeFront.name}）` : ""} → 落地「${node.name}」`;
+                      } else {
+                        chainTargetLabel = "未解析";
+                        chainTargetTooltip = `链式前置池已移除或不可用 → 落地「${node.name}」`;
+                      }
+                    }
+                  }
                   return (
                     <GroupNodeCard
                       key={node.id}
@@ -2148,11 +2270,14 @@ export function MultiGroupPage() {
                       hardGates={selectedGroup.hard_gates}
                       isActive={isActive}
                       isLiveActive={isActive && isRuntimeActiveGroup}
+                      isChainOnlyGroup={isSelectedGroupChainOnly}
                       preaccelEnabled={configPreaccelEnabled}
                       skip443Native={configSkip443Native}
                       hasEnabledRelay={hasEnabledPreaccelRelay}
                       enabledRelays={enabledPreaccelRelays}
                       isTogglingPreAccel={togglingPreAccelNodeId === node.id}
+                      chainTargetLabel={chainTargetLabel}
+                      chainTargetTooltip={chainTargetTooltip}
                       isMember={memberIdSet.has(node.id)}
                       isProbing={
                         probingNodeIdSet.has(node.id) || probeActiveNodeIdSet.has(node.id)

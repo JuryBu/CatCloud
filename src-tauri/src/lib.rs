@@ -737,6 +737,10 @@ pub fn run_with_paths(paths: AppPaths) {
             commands::open_external_url,
             commands::get_domestic_im_bypass_status,
             commands::refresh_domestic_im_bypass_cidrs,
+            commands::get_watchdog_diagnostics_snapshot,
+            commands::get_active_chain_topology,
+            commands::diagnose_chain_three_tier,
+            commands::check_chain_protocol_advisory,
         ])
         .on_window_event(lifecycle::handle_window_event_with_state)
         .setup(move |app| {

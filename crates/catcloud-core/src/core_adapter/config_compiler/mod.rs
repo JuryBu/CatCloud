@@ -18,6 +18,7 @@ mod compiler;
 mod gateway_export;
 mod gateway_redact;
 mod proxies_net;
+mod routing_topology;
 mod rules;
 mod types;
 mod validation;
@@ -26,7 +27,8 @@ mod validation;
 mod tests;
 
 pub use types::{
-    BulkRulesParseResult, CompileInput, CompileStats, CompiledCoreConfig, CompiledGroupMapping,
+    BulkRulesParseResult, CompileInput, CompileStats, CompiledCoreConfig, CompiledDialerBinding,
+    CompiledGroupMapping, CompiledRoutingTopology,
     DEFAULT_FALLBACK_GROUP_NAME, DanglingRuleGroupSummary, DanglingRuleRepairAction,
     DanglingRuleRepairReport, DanglingRulesAudit, GatewayExportOptions, GatewayExportOutput,
     GatewayExportProfile, MAX_YAML_BYTES, PREACCEL_AFFINITY_GROUP_PREFIX,

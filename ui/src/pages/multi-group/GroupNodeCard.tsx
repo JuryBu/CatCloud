@@ -1,4 +1,4 @@
-import { Activity, Check, Loader2, Play, Star } from "lucide-react";
+import { Activity, Check, Link2, Loader2, Play, Star } from "lucide-react";
 import { type KeyboardEvent, memo, useMemo } from "react";
 import type { NodeHealthHint, PreAccelRelay, ProbeSnapshot, ProxyNode } from "../../api/tauri";
 import { type UiLanguage, formatI18nTemplate, type useUiDict } from "../../i18n";
@@ -115,6 +115,7 @@ export interface GroupNodeCardProps {
   hardGates: string[];
   isActive: boolean;
   isLiveActive: boolean;
+  isChainOnlyGroup?: boolean;
   isMember: boolean;
   isProbing: boolean;
   isSelecting: boolean;
@@ -125,6 +126,8 @@ export interface GroupNodeCardProps {
   hasEnabledRelay?: boolean;
   enabledRelays?: readonly PreAccelRelay[];
   isTogglingPreAccel?: boolean;
+  chainTargetLabel?: string | null;
+  chainTargetTooltip?: string | null;
   nowMs?: number;
   lang: UiLanguage;
   dict: ReturnType<typeof useUiDict>;
@@ -142,6 +145,7 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   hardGates,
   isActive,
   isLiveActive,
+  isChainOnlyGroup = false,
   isMember,
   isProbing,
   isSelecting,
@@ -152,6 +156,8 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   hasEnabledRelay = false,
   enabledRelays,
   isTogglingPreAccel = false,
+  chainTargetLabel,
+  chainTargetTooltip,
   nowMs,
   lang,
   dict,
@@ -206,8 +212,9 @@ export const GroupNodeCard = memo(function GroupNodeCard({
         ? "border-2 border-[var(--accent)] bg-[var(--accent-soft)] hover:shadow-xs"
         : "border border-[var(--line)] bg-[var(--card)] hover:border-[var(--line-strong)] hover:bg-[var(--card-hover)]";
 
+  const isCardAlreadyActive = isLiveActive || (isChainOnlyGroup && isActive);
   const handleCardUse = () => {
-    if (isLiveActive || isSelecting) return;
+    if (isCardAlreadyActive || isSelecting) return;
     onUseNode(node);
   };
 
@@ -221,9 +228,17 @@ export const GroupNodeCard = memo(function GroupNodeCard({
       data-active={isActive ? "true" : "false"}
       onClick={handleCardUse}
       onKeyDown={(ev) => handleCardKeyDown(ev, handleCardUse)}
-      title={isLiveActive ? "当前正在使用此节点" : dict.groups.cardClickToUseTip}
+      title={
+        isLiveActive
+          ? "当前正在使用此节点"
+          : isChainOnlyGroup && isActive
+            ? "本前置池当前已选定此节点"
+            : isChainOnlyGroup
+              ? "原地切换为本前置池当前节点（不改变主路由）"
+              : dict.groups.cardClickToUseTip
+      }
       className={`group relative flex flex-col justify-between gap-2.5 rounded-xl p-3 transition-all ${
-        isLiveActive ? "cursor-default" : "cursor-pointer"
+        isCardAlreadyActive ? "cursor-default" : "cursor-pointer"
       } ${cardClass}`}
     >
       {/* Top row: region badge + node name + independent membership toggle corner button */}
@@ -342,6 +357,24 @@ export const GroupNodeCard = memo(function GroupNodeCard({
             title={formatGoogleRegionTooltip(snap, regionCode)}
           >
             地区有偏差
+          </span>
+        )}
+
+        {node.chain_dialer && (
+          <span
+            data-testid="group-card-chain-badge"
+            title={
+              chainTargetTooltip ||
+              (chainTargetLabel ? `链式前置：${chainTargetLabel}` : "链式前置目标未解析")
+            }
+            className={`inline-flex max-w-[160px] items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${
+              !chainTargetLabel || chainTargetLabel === "未解析"
+                ? "border-[var(--amber)]/50 bg-[var(--amber-soft)] text-[var(--amber)]"
+                : "border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)]"
+            }`}
+          >
+            <Link2 className="h-2.5 w-2.5 shrink-0" />
+            <span className="truncate">链式 · {chainTargetLabel || "未解析"}</span>
           </span>
         )}
 
@@ -547,31 +580,35 @@ export const GroupNodeCard = memo(function GroupNodeCard({
 
           <button
             type="button"
-            disabled={isLiveActive || isSelecting}
+            disabled={isLiveActive || (isChainOnlyGroup && isActive) || isSelecting}
             onClick={() => onUseNode(node)}
             title={
               isLiveActive
                 ? "当前正在使用此节点"
-                : isActive
-                  ? "启用此组并立即切换为当前使用节点"
-                  : isMember
-                    ? "立即切换为当前使用节点"
-                    : "加入本组并立即切换为当前使用节点"
+                : isChainOnlyGroup && isActive
+                  ? "本前置池当前已选定此节点"
+                  : isChainOnlyGroup
+                    ? "原地切换为本前置池当前节点（不改变主路由）"
+                    : isActive
+                      ? "启用此组并立即切换为当前使用节点"
+                      : isMember
+                        ? "立即切换为当前使用节点"
+                        : "加入本组并立即切换为当前使用节点"
             }
             className={`inline-flex items-center gap-0.5 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors ${
-              isLiveActive
+              isLiveActive || (isChainOnlyGroup && isActive)
                 ? "border border-[var(--green)]/40 bg-[var(--card)] text-[var(--green)] opacity-85"
                 : "bg-[var(--accent)] text-[var(--accent-ink)] hover:opacity-90 disabled:opacity-50"
             }`}
           >
             {isSelecting ? (
               <Loader2 className="h-3 w-3 animate-spin" />
-            ) : isLiveActive ? (
+            ) : isLiveActive || (isChainOnlyGroup && isActive) ? (
               <Check className="h-3 w-3" />
             ) : (
               <Play className="h-2.5 w-2.5 fill-current" />
             )}
-            <span>{isLiveActive ? "在用" : "用它"}</span>
+            <span>{isLiveActive || (isChainOnlyGroup && isActive) ? "在用" : "用它"}</span>
           </button>
         </div>
       </div>

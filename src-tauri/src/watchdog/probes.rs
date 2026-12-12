@@ -46,7 +46,7 @@ async fn probe_compiled_proxy_delay_url(
     }
 }
 
-async fn probe_compiled_proxy_dual_health(
+pub(super) async fn probe_compiled_proxy_dual_health(
     http_client: &reqwest::Client,
     ctrl_host: &str,
     port: u16,
@@ -203,6 +203,7 @@ pub(super) async fn maybe_refresh_stale_unhealthy_active_nodes_during_high_throu
     last_refresh_at: &mut HashMap<String, Instant>,
     failed_group_backoff_until: &mut HashMap<String, Instant>,
 ) {
+    let (round_version, topology) = st.routing_snapshot();
     let targets: Vec<(String, String, Vec<String>)> = st
         .storage
         .lock()
@@ -237,7 +238,7 @@ pub(super) async fn maybe_refresh_stale_unhealthy_active_nodes_during_high_throu
                     .or_else(|| groups.first().map(|g| g.id.clone()));
                 for g in &groups {
                     let is_primary = primary_gid.as_deref() == Some(g.id.as_str());
-                    if !(is_primary || g.independent_routing) {
+                    if !(is_primary || g.independent_routing || super::route_guard::pure_front(&topology, g)) {
                         continue;
                     }
                     if let Some(active_node) =
@@ -291,6 +292,9 @@ pub(super) async fn maybe_refresh_stale_unhealthy_active_nodes_during_high_throu
         )
         .await;
         if let DualProbeHealth::FullHealthy(avg_ms) = health {
+            if !st.is_routing_version(round_version) || !super::route_guard::usable(&topology, &node_id) {
+                continue;
+            }
             st.record_node_health_probe(
                 &node_id,
                 RuntimeDualHealth::FullHealthy,

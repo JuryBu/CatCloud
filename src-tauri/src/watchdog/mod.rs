@@ -7,6 +7,10 @@
 
 use std::time::Duration;
 
+mod chain_attribution;
+mod chain_probe;
+mod chain_runtime;
+mod route_guard;
 mod policy;
 mod preaccel_guard;
 mod probes;
@@ -16,6 +20,7 @@ mod storm;
 mod tests;
 
 pub(crate) use preaccel_guard::sync_enabled_relay_endpoints_from_db;
+pub(crate) use chain_runtime::ChainRuntime;
 pub(crate) use runner::spawn_group_strategy_watchdog;
 pub use storm::{RelayDialAlert, SessionStormAlert, SessionStormTracker};
 

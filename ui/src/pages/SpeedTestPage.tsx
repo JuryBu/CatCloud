@@ -1977,8 +1977,8 @@ export function SpeedTestPage({
         if (chainTarget) {
           const targetLabel =
             chainTarget.kind === "node"
-              ? (nodeNameById.get(chainTarget.node_id) ?? chainTarget.node_id)
-              : (groupNameById.get(chainTarget.group_id) ?? chainTarget.group_id);
+              ? (nodeNameById.get(chainTarget.node_id) ?? "所选前置节点")
+              : (groupNameById.get(chainTarget.group_id) ?? "所选前置池");
           appActions.showToast(
             updated > 1
               ? `已为 ${updated} 个节点设置前置接力「${targetLabel}」`

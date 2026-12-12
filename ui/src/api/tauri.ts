@@ -108,6 +108,9 @@ import type {
   HotSwapCoreResult,
   AccountGuardStatusDto,
   DomesticImBypassStatusDto,
+  WatchdogDiagnosticsSnapshotDto,
+  ActiveChainTopologyDto,
+  ChainAttributionSummaryDto,
 } from "./types";
 
 export { LOCAL_CHAIN_CLONES_SUB_ID } from "./types";
@@ -1612,6 +1615,54 @@ export const catcloudApi = {
     }
     const { previewApi } = await loadPreviewMock();
     return previewApi.refreshDomesticImBypassCidrs(applyLive);
+  },
+
+  async getWatchdogDiagnosticsSnapshot(): Promise<WatchdogDiagnosticsSnapshotDto> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<WatchdogDiagnosticsSnapshotDto>(
+        "get_watchdog_diagnostics_snapshot"
+      );
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.getWatchdogDiagnosticsSnapshot();
+  },
+
+  async getActiveChainTopology(
+    nodeId?: string | null
+  ): Promise<ActiveChainTopologyDto | null> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<ActiveChainTopologyDto | null>("get_active_chain_topology", {
+        nodeId: nodeId ?? null,
+      });
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.getActiveChainTopology(nodeId);
+  },
+
+  async diagnoseChainThreeTier(nodeId: string): Promise<ChainAttributionSummaryDto> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<ChainAttributionSummaryDto>("diagnose_chain_three_tier", {
+        nodeId,
+      });
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.diagnoseChainThreeTier(nodeId);
+  },
+
+  async checkChainProtocolAdvisory(
+    landingNodeId: string,
+    frontNodeIds: string[],
+    frontGroupId?: string | null
+  ): Promise<string | null> {
+    if (isTauriEnv()) {
+      return tauriInvokeOrThrow<string | null>("check_chain_protocol_advisory", {
+        landingNodeId,
+        frontNodeIds,
+        frontGroupId: frontGroupId ?? null,
+      });
+    }
+    const { previewApi } = await loadPreviewMock();
+    return previewApi.checkChainProtocolAdvisory(landingNodeId, frontNodeIds, frontGroupId);
   },
 
   subscribeAccountGuard(handler: (status: AccountGuardStatusDto) => void): () => void {

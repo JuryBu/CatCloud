@@ -118,6 +118,9 @@ import {
   AccountGuardConfig,
   AccountGuardStatusDto,
   DomesticImBypassStatusDto,
+  WatchdogDiagnosticsSnapshotDto,
+  ActiveChainTopologyDto,
+  ChainAttributionSummaryDto,
 } from "./types";
 
 const MOCK_SYNC_QR_SVG =
@@ -1422,6 +1425,10 @@ export const previewApi = {
         last_error:
           "[后台服务] 安装或更新后台提权服务失败：Process lifecycle error: install/upgrade CatCloudHelperService failed: Low IL mihomo -v probe timed out after 2 seconds",
       };
+    }
+    if (getPreviewQueryParam("chain_demo") === "1") {
+      const topo = await this.getActiveChainTopology(mockRuntime.active_node_id);
+      return { ...mockRuntime, active_chain_topology: topo };
     }
     return { ...mockRuntime };
   },
@@ -4409,5 +4416,233 @@ export const previewApi = {
       domains_resolved: 6,
       message: null,
     };
+  },
+
+  async getWatchdogDiagnosticsSnapshot(): Promise<WatchdogDiagnosticsSnapshotDto> {
+    const chainDemo = getPreviewQueryParam("chain_demo") === "1";
+    const nowIso = new Date().toISOString();
+    const recentIso = new Date(Date.now() - 4 * 60 * 1000).toISOString();
+    if (!chainDemo) {
+      return {
+        watchdog_state: {
+          updated_at: nowIso,
+          active_backoffs: [],
+          cooldown_nodes: [],
+          recent_events: [],
+        },
+        chain_attributions: [],
+        preaccel_live_health: mockRuntime.preaccel_active
+          ? {
+              sampled_at: nowIso,
+              active_relay: mockRuntime.preaccel_relay_name ?? "Demo CN 443",
+              degraded_direct: false,
+              samples: [
+                {
+                  name: mockRuntime.preaccel_relay_name ?? "Demo CN 443",
+                  delay_ms: 28,
+                  throughput_degraded: false,
+                  e2e_blackhole: false,
+                },
+              ],
+            }
+          : null,
+      };
+    }
+    return {
+      watchdog_state: {
+        updated_at: nowIso,
+        active_backoffs: [],
+        cooldown_nodes: [],
+        recent_events: [
+          {
+            timestamp: recentIso,
+            group_id: mockGroups[1]?.id ?? "grp-hk-relay-demo",
+            group_name: "香港TCP链式前置池",
+            trigger_reason: "前置到落地路由黑洞，已原地切换前置并保留原落地",
+            action: "switch_node",
+            from_node_id: mockNodes[4]?.id ?? "node-hk-01",
+            from_node_name: mockNodes[4]?.name ?? "香港 01 [TCP]",
+            to_node_id: mockNodes[1]?.id ?? "node-hk-02",
+            to_node_name: mockNodes[1]?.name ?? "香港 02 [TCP]",
+            current_probe_summary: "备选前置双源 74ms，替换后整链 168ms 恢复",
+            candidates: [],
+            next_recheck_at: null,
+            keep_existing_connections: false,
+          },
+        ],
+      },
+      chain_attributions: [
+        {
+          sampled_at: recentIso,
+          version: { core_session_id: 2, topology_gen: 7, route_selection_gen: 4 },
+          summary: {
+            outcome: "front_to_landing",
+            blame_allowed: false,
+            node_id: mockRuntime.active_node_id,
+            relay_group_id: mockGroups[1]?.id ?? mockGroups[0]?.id ?? "grp-hk-relay-demo",
+            from_relay_id: mockNodes[4]?.id ?? mockNodes[1]?.id ?? "node-hk-01",
+            to_relay_id: mockNodes[1]?.id ?? mockNodes[2]?.id ?? "node-hk-02",
+            cloud_id: MOCK_PREACCEL_RELAYS[0]?.id ?? "relay-cn-sh-443",
+            cloud_scope: "global",
+            affinity_group_name: null,
+            cloud_selection_rechecked: true,
+            alternate_cloud_id: null,
+            business_group_id: mockRuntime.active_group_id,
+            business_backup_id: mockNodes[2]?.id ?? "node-jp-01",
+            evidence_note: "现行前置可达，替换前置后同一落地双源可达",
+            suggested_action: "switch_front",
+            local_network: { status: "healthy", delay_ms: 19 },
+            domestic_cloud: { status: "healthy", delay_ms: 31 },
+            front_path: { status: "healthy", delay_ms: 74 },
+            control_path: { status: "failed", delay_ms: null },
+            alternate_path: { status: "healthy", delay_ms: 168 },
+            business_backup_path: { status: "healthy", delay_ms: 122 },
+            landing_segment: { status: "not_probed", delay_ms: null },
+          },
+          action: "front_switched",
+          recovered: true,
+        },
+      ],
+      preaccel_live_health: {
+        sampled_at: nowIso,
+        active_relay: mockRuntime.preaccel_relay_name ?? "上海 443 专线",
+        degraded_direct: false,
+        samples: [
+          {
+            name: mockRuntime.preaccel_relay_name ?? "上海 443 专线",
+            delay_ms: 28,
+            throughput_degraded: false,
+            e2e_blackhole: false,
+          },
+        ],
+      },
+    };
+  },
+
+  async getActiveChainTopology(
+    nodeId?: string | null
+  ): Promise<ActiveChainTopologyDto | null> {
+    const targetId = (nodeId ?? mockRuntime.active_node_id ?? "").trim();
+    const targetNode = mockNodes.find((n) => n.id === targetId);
+    const chainDemo = getPreviewQueryParam("chain_demo") === "1";
+    if (!targetNode?.chain_dialer && !chainDemo) {
+      return null;
+    }
+    if (targetNode?.chain_dialer?.kind === "node") {
+      return {
+        version: { core_session_id: 2, topology_gen: 7, route_selection_gen: 4 },
+        node_id: targetNode.id,
+        front_id: targetNode.chain_dialer.node_id,
+        configured_front_id: null,
+        selection_source: "compiled_fixed",
+        selection_verified_live: false,
+        topology_source: "compiled_routing_snapshot",
+        relay_group_id: null,
+        is_select_group: null,
+        front_member_ids: [],
+        front_candidates: [],
+        shared_landing_count: null,
+        other_landing_count: null,
+        entry_kind: mockRuntime.preaccel_active ? "global_preaccel" : "direct",
+        cloud_id: null,
+        unresolved: false,
+      };
+    }
+    const relayGroupId =
+      targetNode?.chain_dialer?.kind === "group"
+        ? targetNode.chain_dialer.group_id
+        : mockGroups[1]?.id ?? mockGroups[0]?.id ?? "grp-hk-relay-demo";
+    const relayGroup = mockGroups.find((g) => g.id === relayGroupId);
+    const memberIds =
+      relayGroup?.member_node_ids.filter((id) => id !== targetId).slice(0, 4) ??
+      mockNodes.filter((n) => n.id !== targetId).slice(0, 3).map((n) => n.id);
+    const fallbackMembers =
+      memberIds.length >= 2
+        ? memberIds
+        : mockNodes.filter((n) => n.id !== targetId).slice(0, 3).map((n) => n.id);
+    const configuredFront =
+      relayGroup?.active_node_id && fallbackMembers.includes(relayGroup.active_node_id)
+        ? relayGroup.active_node_id
+        : fallbackMembers[0] ?? null;
+    return {
+      version: { core_session_id: 2, topology_gen: 7, route_selection_gen: 4 },
+      node_id: targetId || "node-demo-landing",
+      front_id: null,
+      configured_front_id: configuredFront,
+      selection_source: "saved_db_selection",
+      selection_verified_live: false,
+      topology_source: "compiled_routing_snapshot",
+      relay_group_id: relayGroupId,
+      is_select_group: true,
+      front_member_ids: fallbackMembers,
+      front_candidates: fallbackMembers.map((id, idx) => ({
+        node_id: id,
+        entry_kind: idx === 0 && mockRuntime.preaccel_active ? "global_preaccel" : "direct",
+      })),
+      shared_landing_count: 3,
+      other_landing_count: 2,
+      entry_kind: "unknown",
+      cloud_id: null,
+      unresolved: false,
+    };
+  },
+
+  async diagnoseChainThreeTier(nodeId: string): Promise<ChainAttributionSummaryDto> {
+    const topo = await this.getActiveChainTopology(nodeId);
+    return {
+      outcome: "transient_self_healed",
+      blame_allowed: false,
+      node_id: nodeId,
+      relay_group_id: topo?.relay_group_id ?? null,
+      from_relay_id: topo?.front_id ?? topo?.configured_front_id ?? null,
+      to_relay_id: null,
+      cloud_id: mockRuntime.preaccel_active ? "relay-cn-sh-443" : null,
+      cloud_scope: mockRuntime.preaccel_active ? "global" : null,
+      affinity_group_name: null,
+      cloud_selection_rechecked: Boolean(mockRuntime.preaccel_active),
+      alternate_cloud_id: null,
+      business_group_id: mockRuntime.active_group_id || null,
+      business_backup_id: null,
+      evidence_note: "现行完整路径隔离复测双源恢复",
+      suggested_action: "keep_current",
+      local_network: { status: "healthy", delay_ms: 18 },
+      domestic_cloud: mockRuntime.preaccel_active
+        ? { status: "healthy", delay_ms: 29 }
+        : { status: "not_probed", delay_ms: null },
+      front_path: topo ? { status: "healthy", delay_ms: 68 } : { status: "not_probed", delay_ms: null },
+      control_path: { status: "healthy", delay_ms: 164 },
+      alternate_path: { status: "not_probed", delay_ms: null },
+      business_backup_path: { status: "not_probed", delay_ms: null },
+      landing_segment: { status: "not_probed", delay_ms: null },
+    };
+  },
+
+  async checkChainProtocolAdvisory(
+    landingNodeId: string,
+    frontNodeIds: string[],
+    frontGroupId?: string | null
+  ): Promise<string | null> {
+    const landing = mockNodes.find((n) => n.id === landingNodeId);
+    if (!landing) return null;
+    const region = (landing.region_code || "").trim().toUpperCase();
+    const crossOcean = new Set([
+      "US", "CA", "MX", "BR", "AR", "CL", "GB", "UK", "IE", "DE", "FR", "IT",
+      "ES", "PT", "NL", "BE", "CH", "AT", "SE", "NO", "DK", "FI", "IS",
+      "PL", "CZ", "HU", "RO", "BG", "EE", "LV", "LT", "UA", "GR", "EU",
+    ]);
+    if (!crossOcean.has(region)) return null;
+    const ids = new Set(frontNodeIds);
+    if (frontGroupId) {
+      const grp = mockGroups.find((g) => g.id === frontGroupId);
+      grp?.member_node_ids.forEach((id) => ids.add(id));
+    }
+    const udpOnly = new Set(["hysteria", "hysteria2", "hy2", "tuic", "wireguard"]);
+    for (const id of ids) {
+      const n = mockNodes.find((node) => node.id === id);
+      if (n && n.enabled && udpOnly.has(n.protocol.trim().toLowerCase())) {
+        return "这条跨洋线路包含 UDP 前置。若上传速度不稳，可优先试用 TCP 前置。";
+      }
+    }
+    return null;
   },
 };

@@ -667,6 +667,7 @@ export interface CoreRuntimeInfo {
   autostart_enabled: boolean;
   portable_mode: boolean;
   last_update_check: string | null;
+  active_chain_topology?: ActiveChainTopologyDto | null;
 }
 
 export interface TunServiceStatusDto {
@@ -1415,4 +1416,157 @@ export interface DomesticImBypassStatusDto {
   domains_queried: number;
   domains_resolved: number;
   message: string | null;
+}
+
+export interface TopologyVersionDto {
+  core_session_id: number;
+  topology_gen: number;
+  route_selection_gen: number;
+}
+
+export type ChainSegmentStatus =
+  | "not_probed"
+  | "unverified_route"
+  | "incomplete"
+  | "healthy"
+  | "failed";
+
+export interface ChainProbeSampleDto {
+  status: ChainSegmentStatus;
+  delay_ms: number | null;
+}
+
+export type ChainAttributionOutcome =
+  | "local_network"
+  | "domestic_cloud"
+  | "front_hop"
+  | "front_to_landing"
+  | "landing"
+  | "inconclusive"
+  | "transient_self_healed";
+
+export type ChainAttributionAction =
+  | "keep_current"
+  | "wait_for_local_network"
+  | "verify_and_switch_global_cloud"
+  | "refresh_affinity_cloud"
+  | "switch_front"
+  | "try_business_backup_without_blame"
+  | "use_verified_business_backup";
+
+export type ChainCloudScope = "global" | "affinity";
+
+export interface ChainAttributionSummaryDto {
+  outcome: ChainAttributionOutcome;
+  blame_allowed: boolean;
+  node_id: string;
+  relay_group_id: string | null;
+  from_relay_id: string | null;
+  to_relay_id: string | null;
+  cloud_id: string | null;
+  cloud_scope: ChainCloudScope | null;
+  affinity_group_name: string | null;
+  cloud_selection_rechecked: boolean;
+  alternate_cloud_id: string | null;
+  business_group_id: string | null;
+  business_backup_id: string | null;
+  evidence_note: string;
+  suggested_action: ChainAttributionAction;
+  local_network: ChainProbeSampleDto;
+  domestic_cloud: ChainProbeSampleDto;
+  front_path: ChainProbeSampleDto;
+  control_path: ChainProbeSampleDto;
+  alternate_path: ChainProbeSampleDto;
+  business_backup_path: ChainProbeSampleDto;
+  landing_segment: ChainProbeSampleDto;
+}
+
+export interface ChainAttributionRecordDto {
+  sampled_at: string;
+  version: TopologyVersionDto | null;
+  summary: ChainAttributionSummaryDto;
+  action: string;
+  recovered: boolean | null;
+}
+
+export interface PreAccelLiveRelaySampleDto {
+  name: string;
+  delay_ms: number | null;
+  throughput_degraded: boolean;
+  e2e_blackhole: boolean;
+}
+
+export interface PreAccelLiveHealthSnapshotDto {
+  sampled_at: string;
+  active_relay: string | null;
+  degraded_direct: boolean;
+  samples: PreAccelLiveRelaySampleDto[];
+}
+
+export interface ActiveChainTopologyCandidateDto {
+  node_id: string;
+  entry_kind: string;
+}
+
+export interface ActiveChainTopologyDto {
+  version: TopologyVersionDto;
+  node_id: string;
+  front_id: string | null;
+  configured_front_id: string | null;
+  selection_source:
+    | "not_applicable"
+    | "compiled_fixed"
+    | "saved_db_selection"
+    | "unknown"
+    | "load_balance_no_unique_front"
+    | string;
+  selection_verified_live: boolean;
+  topology_source: string;
+  relay_group_id: string | null;
+  is_select_group: boolean | null;
+  front_member_ids: string[];
+  front_candidates: ActiveChainTopologyCandidateDto[];
+  shared_landing_count: number | null;
+  other_landing_count: number | null;
+  entry_kind: string;
+  cloud_id: string | null;
+  unresolved: boolean;
+}
+
+export interface WatchdogCandidateTraceDto {
+  node_id: string;
+  node_name: string;
+  status: string;
+  score?: number | null;
+  latency_ms?: number | null;
+  reason: string;
+}
+
+export interface WatchdogDecisionEventDto {
+  timestamp: string;
+  group_id: string;
+  group_name: string;
+  trigger_reason: string;
+  action: string;
+  from_node_id?: string | null;
+  from_node_name?: string | null;
+  to_node_id?: string | null;
+  to_node_name?: string | null;
+  current_probe_summary?: string;
+  candidates?: WatchdogCandidateTraceDto[];
+  next_recheck_at?: string | null;
+  keep_existing_connections?: boolean;
+}
+
+export interface WatchdogStateSnapshotDto {
+  updated_at: string;
+  active_backoffs?: Array<Record<string, unknown>>;
+  cooldown_nodes?: Array<Record<string, unknown>>;
+  recent_events: WatchdogDecisionEventDto[];
+}
+
+export interface WatchdogDiagnosticsSnapshotDto {
+  watchdog_state: WatchdogStateSnapshotDto | null;
+  chain_attributions: ChainAttributionRecordDto[];
+  preaccel_live_health: PreAccelLiveHealthSnapshotDto | null;
 }

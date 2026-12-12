@@ -220,7 +220,14 @@ export interface AppState {
   aiRouteHint: { moduleId?: string; tab?: "web" | "agent" } | null;
   settingsTabHint: "system" | "appearance" | "dns" | "core" | "updates" | null;
   settingsOpenAgentDocs: boolean;
-  multiGroupCreateHint: "manual" | "wsf" | "ai" | "github_download" | "download" | null;
+  multiGroupCreateHint:
+    | "manual"
+    | "wsf"
+    | "ai"
+    | "github_download"
+    | "download"
+    | "chain_relay"
+    | null;
   geoRuleContext: {
     domesticDirectEnabled: boolean;
     customRulesOnly: boolean;

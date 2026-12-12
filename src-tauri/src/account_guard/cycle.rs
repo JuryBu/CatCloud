@@ -659,17 +659,29 @@ pub(super) async fn run_guard_cycle(
             let mut risk_n = 0usize;
             let mut inc_n = 0usize;
             let mut risk_names: Vec<&str> = Vec::new();
+            let mut single_service = Vec::new();
+            let mut always_report = manual;
             for cand in &target.prewarm_candidates {
                 match reports.get(&cand.id).map(|r| &r.verdict) {
                     Some(AccountGuardVerdict::Clean { .. }) => clean_n += 1,
-                    Some(AccountGuardVerdict::RiskDetected { .. }) => {
+                    Some(AccountGuardVerdict::RiskDetected { failed_services, reasons, .. }) => {
                         risk_n += 1;
                         risk_names.push(cand.name.as_str());
+                        if failed_services.len() == 1 && reasons.len() == 1
+                            && !targets.iter().any(|active| active.active_node.id == cand.id)
+                        {
+                            single_service.push((cand.id.clone(), failed_services[0].clone()));
+                        } else {
+                            always_report = true;
+                        }
                     }
                     _ => inc_n += 1,
                 }
             }
             let total = target.prewarm_candidates.len();
+            if !backoffs.changed_standby_warning(&group.id, single_service, always_report || inc_n > 0) {
+                continue;
+            }
             if risk_n > 0 {
                 st.log_app_event(
                     "warning",

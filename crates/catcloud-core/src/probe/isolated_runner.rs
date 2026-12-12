@@ -23,6 +23,9 @@ use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
+mod chain_attribution;
+pub use chain_attribution::{IsolatedProbePath, IsolatedRouteBinding};
+
 /// Hardcoded loopback bind host for isolated probe cores (never expose `0.0.0.0` or `::`).
 pub const ISOLATED_BIND_HOST: &str = "127.0.0.1";
 

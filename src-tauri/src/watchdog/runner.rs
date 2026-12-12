@@ -10,6 +10,7 @@ use catcloud_core::strategy::health_pool::WatchdogDecisionEvent;
 use tauri::{Emitter, Manager};
 
 use crate::commands::{self, AppState};
+use super::route_guard;
 
 use super::policy::{
     DualProbeHealth, PreSwitchGateAction, WatchdogFailoverTrigger, WatchdogTickDecision,
@@ -20,7 +21,7 @@ use super::policy::{
     evaluate_watchdog_active_health_tick, filter_l1_stall_failover_candidates,
     format_dual_probe_summary, format_trigger_reason, format_watchdog_decision_log_line,
     has_verified_fast_clean_standby, is_watchdog_high_throughput,
-    prioritize_watchdog_failover_candidates_with_relays,
+    prioritize_with_topology,
     resolve_effective_watchdog_switch_close_policy, resolve_l1_stall_override_trigger,
     resolve_node_compiled_proxy, should_skip_tick_after_wake,
     should_suppress_watchdog_for_high_throughput, trigger_allows_strict_circuit_break_reject,
@@ -112,6 +113,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
         let mut storm_strikes: HashMap<(String, String), VecDeque<Instant>> = HashMap::new();
         let mut last_ht_recovery_refresh_at: HashMap<String, Instant> = HashMap::new();
         let mut preaccel_guard_state = PreAccelGuardState::default();
+        let mut deferred_cross_cloud = None;
+        let mut deferred_target = None;
+        let mut deferred_relay_alerts = HashMap::new();
         if let Some(st) = app_h.try_state::<AppState>() {
             sync_enabled_relay_endpoints_from_db(&st);
         }
@@ -181,7 +185,21 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
 
             let mut pending_storms = st.drain_session_storm_alerts();
             let mut pending_l1_stalls = st.drain_l1_stall_alerts();
-            let pending_relay_dial_alerts = st.drain_relay_dial_alerts();
+            let start_version = st.routing_snapshot().0;
+            let mut pending_relay_dial_alerts = st.drain_relay_dial_alerts();
+            let retry = deferred_cross_cloud.take().filter(|(version, until)| {
+                start_version == *version && Instant::now() < *until
+            });
+            if retry.is_none() && deferred_target.take().is_some() {
+                st.chain_runtime.finish_cloud_review(start_version);
+            }
+            if retry.is_some() {
+                for (name, alert) in deferred_relay_alerts.drain() {
+                    pending_relay_dial_alerts.entry(name).or_insert(alert);
+                }
+            } else {
+                deferred_relay_alerts.clear();
+            }
             let high_throughput = is_watchdog_high_throughput(&st);
             let mut has_pending_storms = !pending_storms.is_empty();
             let has_pending_l1_stalls = !pending_l1_stalls.is_empty();
@@ -189,7 +207,10 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             // Keep overseas urgent alerts strictly decoupled from domestic relay-dial alerts so
             // a one-off relay dial timeout never bypasses Guard #1 for overseas probing.
             let mut has_urgent_alerts = has_pending_storms || has_pending_l1_stalls;
-            let has_any_wake_reason = has_urgent_alerts || has_relay_dial_alerts;
+            let requested = st.chain_runtime.take_cross_cloud_request(start_version)
+                .or_else(|| deferred_target.take().filter(|_| retry.is_some()));
+            let force_cross_cloud = requested.is_some() || retry.is_some();
+            let has_any_wake_reason = has_urgent_alerts || has_relay_dial_alerts || force_cross_cloud;
 
             let secret = st.adapter.controller_secret().await;
             let ctrl_host = match rt.controller_host.trim() {
@@ -213,23 +234,41 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     rt.controller_port,
                     &secret,
                     has_pending_storms,
+                    force_cross_cloud,
+                    requested.as_ref(),
                     &pending_relay_dial_alerts,
                     high_throughput,
                     &mut preaccel_guard_state,
                 )
                 .await;
+                if preaccel_guard_state.cross_cloud_retry_pending() && st.is_routing_version(start_version) {
+                    deferred_cross_cloud = retry.or_else(|| Some((
+                        start_version,
+                        Instant::now() + super::WATCHDOG_RELAY_DIAL_ALERT_TTL,
+                    )));
+                    deferred_relay_alerts = pending_relay_dial_alerts;
+                    deferred_target = requested;
+                } else {
+                    if requested.is_some() {
+                        st.chain_runtime.finish_cloud_review(start_version);
+                    }
+                    deferred_target = None;
+                }
                 if should_clear_pending_storms_after_relay_guard(
                     relay_guard_outcome,
                     st.is_in_relay_failover_storm_grace(),
                 ) && !pending_storms.is_empty()
                 {
-                    tracing::debug!(
-                        suppressed_groups = pending_storms.len(),
-                        outcome = ?relay_guard_outcome,
-                        "cleared same-tick proxy-group storm alerts after domestic relay failover/observation"
-                    );
-                    pending_storms.clear();
-                    has_pending_storms = false;
+                    let (_, topology) = st.routing_snapshot();
+                    let primary = cfg.active_group_id.as_ref().and_then(|id| topology.group_names.get(id));
+                    pending_storms.retain(|name, alert| {
+                        let resolved = match name.as_str() {
+                            "GLOBAL" | "PROXY" => primary.map(String::as_str).unwrap_or(name),
+                            _ => name.as_str(),
+                        };
+                        !st.chain_runtime.was_reset(resolved, alert.triggered_at)
+                    });
+                    has_pending_storms = !pending_storms.is_empty();
                     has_urgent_alerts = has_pending_storms || has_pending_l1_stalls;
                 }
                 if st.shutting_down.load(Ordering::SeqCst)
@@ -247,7 +286,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 woken_by_signal,
                 has_pending_storms,
                 has_pending_l1_stalls,
-                relay_guard_outcome == PreAccelGuardTickOutcome::MitigatedFaultyRelay,
+                relay_guard_outcome == PreAccelGuardTickOutcome::MitigatedFaultyRelay && !has_urgent_alerts,
             ) {
                 requeue_pending_l1_stalls(&st, std::mem::take(&mut pending_l1_stalls));
                 continue;
@@ -282,13 +321,14 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             // When woken by an urgent signal or bypassing Guard #1 during high throughput, restrict
             // this round strictly to affected groups and skip unrelated read-only / background sweeps.
             let urgent_only_round = woken_by_signal || (high_throughput && has_urgent_alerts);
+            let (round_version, topology) = st.routing_snapshot();
 
             // Single-node mode: run one read-only dual 204 health check (no failover) so the
             // home page and floating capsule always receive fresh real-time latency.
             if cfg.route_mode == RouteTargetMode::Single {
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
-                if urgent_only_round {
+                if urgent_only_round && !has_urgent_alerts {
                     if high_throughput {
                         maybe_refresh_stale_unhealthy_active_nodes_during_high_throughput(
                             &app_h,
@@ -318,6 +358,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     Some((active.id.clone(), compiled))
                 });
                 if let Some((node_id, compiled_proxy)) = single_target {
+                    if !route_guard::usable(&topology, &node_id) {
+                        continue;
+                    }
                     let health = probe_compiled_proxy_dual_health_with_retry(
                         &http_client,
                         &ctrl_host,
@@ -330,10 +373,16 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     .await;
                     if !st.shutting_down.load(Ordering::SeqCst)
                         && !st.probe_running.load(Ordering::SeqCst)
-                        && !is_watchdog_high_throughput(&st)
+                        && (has_urgent_alerts || !is_watchdog_high_throughput(&st))
                     {
-                        let (rt_h, rt_ms) = dual_health_to_runtime(health);
-                        st.record_node_health_probe(&node_id, rt_h, rt_ms);
+                        let gate = route_guard::evaluate_active(
+                            &app_h, &st, &node_id, round_version, health, has_urgent_alerts,
+                            pending_storms.contains_key("PROXY") || pending_storms.contains_key("GLOBAL"), false,
+                        ).await;
+                        if gate.may_charge() && st.is_routing_version(round_version) {
+                            let (rt_h, rt_ms) = dual_health_to_runtime(health);
+                            st.record_node_health_probe(&node_id, rt_h, rt_ms);
+                        }
                         commands::emit_runtime_snapshot(&app_h, &st);
                     }
                 }
@@ -360,20 +409,25 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .and_then(|aid| groups.iter().find(|g| g.id == aid).map(|g| g.id.clone()))
-                .or_else(|| groups.first().map(|g| g.id.clone()));
+                .and_then(|aid| groups.iter().find(|g| g.id == aid && !topology.chain_only_group_ids.contains(aid)).map(|g| g.id.clone()))
+                .or_else(|| groups.iter().find(|group| !topology.chain_only_group_ids.contains(&group.id)).map(|g| g.id.clone()));
 
             let mut failover_groups: Vec<MultiGroup> = Vec::new();
             let mut readonly_groups: Vec<MultiGroup> = Vec::new();
             for g in &groups {
                 let is_primary = primary_gid.as_deref() == Some(g.id.as_str());
-                if !(is_primary || g.independent_routing) {
+                let front = route_guard::pure_front(&topology, g);
+                if !(is_primary || g.independent_routing || front) {
                     continue;
                 }
                 let supports_failover = matches!(
                     g.mode,
                     MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
-                ) && commands::count_enabled_group_members_from_summaries(g, &nodes) >= 2;
+                ) && if front {
+                    topology.group_members.get(&g.id).is_some_and(|members| members.len() >= 2)
+                } else {
+                    commands::count_enabled_group_members_from_summaries(g, &nodes) >= 2
+                };
                 if supports_failover {
                     if !failover_groups.iter().any(|existing| existing.id == g.id) {
                         failover_groups.push(g.clone());
@@ -383,6 +437,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 }
             }
 
+            failover_groups.sort_by_key(|group| !route_guard::pure_front(&topology, group));
             consecutive_fail_counts
                 .retain(|gid, _| failover_groups.iter().any(|g| &g.id == gid));
             consecutive_degraded_counts
@@ -412,14 +467,28 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             }
 
             let mut should_emit_runtime = false;
+            let active_business_nodes: HashSet<_> = groups.iter()
+                .filter(|candidate| !topology.chain_only_group_ids.contains(&candidate.id)
+                    && (primary_gid.as_ref() == Some(&candidate.id) || candidate.independent_routing))
+                .filter_map(|candidate| commands::resolve_valid_group_active_node_summary(candidate, &nodes))
+                .map(|active| active.id.clone())
+                .collect();
 
             // Read-only latency refresh for single-member groups and non-failover active groups
             // (skipped on targeted urgent wakeups to keep urgent probing zero-overhead).
-            if !urgent_only_round {
+            if !urgent_only_round || has_urgent_alerts {
                 for group in &readonly_groups {
+                let name = topology.group_names.get(&group.id).unwrap_or(&group.name);
+                let storm = pending_storms.contains_key(name)
+                    || (primary_gid.as_ref() == Some(&group.id)
+                        && (pending_storms.contains_key("PROXY") || pending_storms.contains_key("GLOBAL")));
+                let urgent = storm || pending_l1_stalls.contains_key(&group.id);
+                if urgent_only_round && !urgent {
+                    continue;
+                }
                 if st.shutting_down.load(Ordering::SeqCst)
                     || st.probe_running.load(Ordering::SeqCst)
-                    || is_watchdog_high_throughput(&st)
+                    || (!urgent && is_watchdog_high_throughput(&st))
                 {
                     break;
                 }
@@ -428,6 +497,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 else {
                     continue;
                 };
+                if !route_guard::usable(&topology, &active_node.id) {
+                    continue;
+                }
                 let compiled_proxy =
                     st.resolve_compiled_proxy_name(&active_node.id, &active_node.name);
                 let health = probe_compiled_proxy_dual_health_with_retry(
@@ -442,10 +514,21 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 .await;
                 if !st.shutting_down.load(Ordering::SeqCst)
                     && !st.probe_running.load(Ordering::SeqCst)
-                    && !is_watchdog_high_throughput(&st)
+                    && (urgent || !is_watchdog_high_throughput(&st))
                 {
-                    let (rt_h, rt_ms) = dual_health_to_runtime(health);
-                    st.record_node_health_probe(&active_node.id, rt_h, rt_ms);
+                    if route_guard::pure_front(&topology, group) {
+                        if matches!(health, DualProbeHealth::FullHealthy(_)) {
+                            route_guard::record_passive(&st, round_version, &active_node.id, health);
+                        }
+                        continue;
+                    }
+                    let gate = route_guard::evaluate_active(
+                        &app_h, &st, &active_node.id, round_version, health, urgent, storm, true,
+                    ).await;
+                    if gate.may_charge() && st.is_routing_version(round_version) {
+                        let (rt_h, rt_ms) = dual_health_to_runtime(health);
+                        st.record_node_health_probe(&active_node.id, rt_h, rt_ms);
+                    }
                     commands::emit_runtime_snapshot(&app_h, &st);
                 }
             }
@@ -460,7 +543,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     requeue_pending_l1_stalls(&st, std::mem::take(&mut pending_l1_stalls));
                     break;
                 }
-                let g_proxy_name = if group.name.trim().is_empty() {
+                let g_proxy_name = if let Some(name) = topology.group_names.get(&group.id) {
+                    name.as_str()
+                } else if group.name.trim().is_empty() {
                     group.id.as_str()
                 } else {
                     group.name.trim()
@@ -509,6 +594,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     last_checked_node.insert(group.id.clone(), active_node.id.clone());
                 }
 
+                if !route_guard::usable(&topology, &active_node.id) || !st.is_routing_version(round_version) {
+                    continue;
+                }
                 let mut effective_active_id = active_node.id.clone();
                 let mut probed_this_round: HashSet<String> = HashSet::new();
                 let in_group_backoff = failed_group_backoff_until
@@ -519,7 +607,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 // and runtime-health-aware failover when confirmed outage / sustained degradation.
                 // Explicit active-node L1 TLS-stall alerts penetrate `in_group_backoff` so a
                 // drained alert is never silently swallowed for the 15m throttle window.
-                if should_run_watchdog_active_step(in_group_backoff, has_l1_stall_for_group) {
+                if should_run_watchdog_active_step(in_group_backoff, has_l1_stall_for_group) || storm_alert.is_some() {
                     let compiled_proxy =
                         st.resolve_compiled_proxy_name(&active_node.id, &active_node.name);
                     let health = probe_compiled_proxy_dual_health_with_retry(
@@ -561,8 +649,41 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         continue;
                     }
 
-                    let (rt_health, rt_ms) = dual_health_to_runtime(health);
-                    st.record_node_health_probe(&active_node.id, rt_health, rt_ms);
+                    if let Some(dependents) = topology.chain_group_dependents.get(&group.id)
+                        .filter(|ids| route_guard::pure_front(&topology, &group)
+                            || ids.iter().any(|id| active_business_nodes.contains(id)))
+                    {
+                        if matches!(health, DualProbeHealth::FullHealthy(_)) {
+                            route_guard::record_passive(&st, round_version, &active_node.id, health);
+                        }
+                        if has_urgent_for_group || !matches!(health, DualProbeHealth::FullHealthy(_)) {
+                            if let Some(landing) = dependents.iter().find(|id| active_business_nodes.contains(*id)) {
+                                route_guard::evaluate_front_alert(
+                                    &app_h, &st, landing, round_version, storm_alert.is_some(),
+                                ).await;
+                            }
+                        }
+                        consecutive_fail_counts.remove(&group.id);
+                        consecutive_degraded_counts.remove(&group.id);
+                        should_emit_runtime = true;
+                        continue;
+                    }
+                    let gate = route_guard::evaluate_active(
+                        &app_h, &st, &active_node.id, round_version, health, has_urgent_for_group,
+                        storm_alert.is_some(), true,
+                    ).await;
+                    if !gate.may_recover() || !st.is_routing_version(round_version) {
+                        consecutive_fail_counts.remove(&group.id);
+                        consecutive_degraded_counts.remove(&group.id);
+                        storm_strikes.remove(&(group.id.clone(), active_node.id.clone()));
+                        should_emit_runtime = true;
+                        continue;
+                    }
+                    let charge_exit = gate.may_charge();
+                    if charge_exit {
+                        let (rt_health, rt_ms) = dual_health_to_runtime(health);
+                        st.record_node_health_probe(&active_node.id, rt_health, rt_ms);
+                    }
                     should_emit_runtime = true;
 
                     let cooldown = Duration::from_secs(group.cooldown_sec.max(45));
@@ -581,7 +702,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         .copied()
                         .unwrap_or(0);
                     let strike_key = (group.id.clone(), active_node.id.clone());
-                    let tick_decision = if storm_alert.is_some() {
+                    let tick_decision = if gate == route_guard::Gate::ConfirmedLanding && cooldown_elapsed {
+                        cur_fails = cur_fails.saturating_add(1);
+                        cur_degraded = 0;
+                        WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::TotalOutage { fail_count: cur_fails })
+                    } else if charge_exit && storm_alert.is_some() {
                         let strikes_entry = storm_strikes.entry(strike_key).or_default();
                         evaluate_storm_assisted_tick(
                             health,
@@ -705,11 +830,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         }
                         WatchdogTickDecision::Trigger(trigger) => Some(trigger),
                     };
-                    let failover_trigger = resolve_l1_stall_override_trigger(
-                        base_trigger,
-                        l1_stall_active_id.as_deref(),
-                        &active_node.id,
-                    );
+                    let failover_trigger = if gate == route_guard::Gate::Accountable {
+                        resolve_l1_stall_override_trigger(base_trigger, l1_stall_active_id.as_deref(), &active_node.id)
+                    } else {
+                        base_trigger
+                    };
 
                     if let Some(trigger) = failover_trigger {
                         let trigger_reason_text = format_trigger_reason(trigger);
@@ -718,7 +843,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         // full-network disconnect): immediately persist 24h SQLite instability
                         // evidence and engage the 900s monotonic strong cooldown BEFORE attempting
                         // backup probing or switching so failed/slow failover never loses the record.
-                        if matches!(
+                        if charge_exit && matches!(
                             trigger,
                             WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
                         ) && !matches!(health, DualProbeHealth::TotalFailure)
@@ -792,7 +917,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     rank_now,
                                 );
                             }
-                            let candidate_ids = prioritize_watchdog_failover_candidates_with_relays(
+                            full_ranked_bucketed.retain(|(id, _)| route_guard::usable(&topology, id));
+                            let candidate_ids = prioritize_with_topology(
                                 full_ranked_bucketed,
                                 &latest_active,
                                 &latest_nodes,
@@ -801,6 +927,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 trigger,
                                 preaccel_active,
                                 WATCHDOG_MAX_FAILOVER_CANDIDATES,
+                                &topology,
+                                &groups,
                             );
                             if candidate_ids.is_empty() {
                                 return Some((latest_group, latest_nodes, snaps, Vec::new()));
@@ -824,6 +952,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             candidate_plan
                         {
                             if candidates.is_empty() {
+                                if !charge_exit {
+                                    continue;
+                                }
                                 let gid = latest_group.id.clone();
                                 let gname = latest_group.name.clone();
                                 if matches!(trigger, WatchdogFailoverTrigger::L1StallBlackhole) {
@@ -857,6 +988,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     st.record_group_auto_switch(&gid);
                                     if latest_group.fallback_policy
                                         == catcloud_core::models::FallbackPolicy::StrictCircuitBreak
+                                        && !topology.chain_group_dependents.contains_key(&gid)
                                         && trigger_allows_strict_circuit_break_reject(trigger, true)
                                     {
                                         consecutive_fail_counts.remove(&gid);
@@ -999,8 +1131,13 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 {
                                     break;
                                 }
-                                let (cand_rt_h, cand_rt_ms) = dual_health_to_runtime(cand_health);
-                                st.record_node_health_probe(&cand_id, cand_rt_h, cand_rt_ms);
+                                if !st.is_routing_version(round_version) {
+                                    break;
+                                }
+                                route_guard::record_passive(&st, round_version, &cand_id, cand_health);
+                                if !charge_exit && !matches!(cand_health, DualProbeHealth::FullHealthy(_)) {
+                                    continue;
+                                }
                                 should_emit_runtime = true;
 
                                 if matches!(cand_health, DualProbeHealth::FullHealthy(_)) {
@@ -1128,7 +1265,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             // healthy rather than a local ISP outage). When a live session storm
                             // accompanied `TotalFailure`, upgrade the evidence to `SessionStorm`
                             // and immediately engage the 900s strong cooldown.
-                            if persist_confirmed_outage_instability(
+                            if !st.is_routing_version(round_version) {
+                                continue;
+                            }
+                            if persist_attributed_outage(
+                                gate,
                                 &st.storage,
                                 &st.node_health_pool,
                                 &active_node.id,
@@ -1214,7 +1355,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                             );
                                         let expected_active = latest_group.active_node_id.as_deref();
                                         let switch_res =
-                                            commands::select_group_node_in_place_checked_internal(
+                                            commands::switch_watchdog_route_checked(
                                                 &app_h,
                                                 &st,
                                                 gid.clone(),
@@ -1222,9 +1363,14 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 close_old_override,
                                                 Some(active_node.name.clone()),
                                                 expected_active,
+                                                round_version,
                                             )
                                             .await;
 
+                                        st.chain_runtime.record_action(
+                                            &st.paths.runtime_dir, round_version, &active_node.id,
+                                            if switch_res.is_ok() { "business_switched" } else { "business_switch_unconfirmed" },
+                                        );
                                         match switch_res {
                                             Ok(_) => {
                                                 let now_inst = Instant::now();
@@ -1241,17 +1387,16 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 // shield the switched-out old node inside cooldown_sec,
                                                 // and record the independent 15m L1 stall cooldown ONLY
                                                 // once the L1-blackholed node has actually been replaced.
-                                                if matches!(
+                                                let this_switch = route_guard::same_switch(round_version, st.routing_snapshot().0);
+                                                if charge_exit && this_switch && matches!(
                                                     trigger,
                                                     WatchdogFailoverTrigger::L1StallBlackhole
                                                 ) {
                                                     st.record_node_l1_stall_cooldown(&active_node.id);
                                                 }
-                                                st.record_recently_switched_out(
-                                                    &gid,
-                                                    &active_node.id,
-                                                    cooldown,
-                                                );
+                                                if charge_exit && this_switch {
+                                                    st.record_recently_switched_out(&gid, &active_node.id, cooldown);
+                                                }
                                                 last_checked_node
                                                     .insert(gid.clone(), next_id.clone());
                                                 effective_active_id = next_id.clone();
@@ -1406,7 +1551,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         ),
                                     );
                                 }
-                            } else if !probed_results.is_empty() || !rejected_dirty_backup_ids.is_empty() {
+                            } else if charge_exit && (!probed_results.is_empty() || !rejected_dirty_backup_ids.is_empty()) {
                                 if matches!(
                                     trigger,
                                     WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
@@ -1437,6 +1582,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     st.set_group_backoff_until(&gid, Some(backoff_until));
                                     if latest_group.fallback_policy
                                         == catcloud_core::models::FallbackPolicy::StrictCircuitBreak
+                                        && !topology.chain_group_dependents.contains_key(&gid)
                                         && trigger_allows_strict_circuit_break_reject(trigger, false)
                                     {
                                         let expected_active =
@@ -1566,8 +1712,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     )
                     .await;
                     for (node_id, health) in sweep_results {
-                        let (rt_h, rt_ms) = dual_health_to_runtime(health);
-                        st.record_node_health_probe(&node_id, rt_h, rt_ms);
+                        route_guard::record_passive(&st, round_version, &node_id, health);
                         probed_this_round.insert(node_id);
                         should_emit_runtime = true;
                     }
@@ -1620,8 +1765,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     )
                     .await;
                     for (node_id, health) in recovery_results {
-                        let (rt_h, rt_ms) = dual_health_to_runtime(health);
-                        st.record_node_health_probe(&node_id, rt_h, rt_ms);
+                        route_guard::record_passive(&st, round_version, &node_id, health);
                         should_emit_runtime = true;
                     }
                 }
@@ -1684,6 +1828,33 @@ fn resolve_confirmed_outage_instability_action(
             engage_storm_strong_cooldown: false,
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn persist_attributed_outage(
+    gate: route_guard::Gate,
+    storage: &std::sync::Mutex<catcloud_core::storage::Storage>,
+    health_pool: &std::sync::RwLock<catcloud_core::strategy::health_pool::NodeHealthPool>,
+    node_id: &str,
+    trigger: WatchdogFailoverTrigger,
+    backup_verified: bool,
+    storm: bool,
+    reason: &str,
+    now: Instant,
+) -> bool {
+    if !gate.may_charge() { return false; }
+    let recorded_storm = persist_confirmed_outage_instability(
+        storage, health_pool, node_id, trigger, backup_verified, storm, reason, now,
+    );
+    if gate == route_guard::Gate::ConfirmedLanding && backup_verified && !storm
+        && matches!(trigger, WatchdogFailoverTrigger::TotalOutage { .. })
+    {
+        if let Ok(mut pool) = health_pool.write() {
+            pool.record_verified_landing_failure(node_id, now);
+            return true;
+        }
+    }
+    recorded_storm
 }
 
 #[allow(clippy::too_many_arguments)]

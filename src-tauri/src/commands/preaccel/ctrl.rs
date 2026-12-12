@@ -1563,9 +1563,6 @@ pub(crate) async fn drain_zombie_connections_for_faulty_relays(
     } else {
         HashSet::new()
     };
-    // Enter the global post-relay-failover storm grace window BEFORE the first DELETE so Mihomo's
-    // teardown logs (and any already-accumulated relay outage errors even when `closed == 0`) can
-    // never race with the watchdog runner and blame innocent overseas exit nodes.
     let keep_trimmed = keep_relay_name
         .map(str::trim)
         .filter(|s| !is_preaccel_control_proxy_name(s));
@@ -1574,7 +1571,11 @@ pub(crate) async fn drain_zombie_connections_for_faulty_relays(
         is_drainable_preaccel_faulty_target(trimmed) && Some(trimmed) != keep_trimmed
     });
     if has_effective_faulty {
-        state.reset_all_session_storms_after_relay_failover();
+        let affected = faulty_relay_names.iter().filter(|name| {
+            is_drainable_preaccel_faulty_target(name.trim()) && Some(name.trim()) != keep_trimmed
+        }).cloned().collect();
+        state.reset_relay_path_storms(&affected);
+        state.suppress_planned_closes();
     }
 
     let (effective_faulty, closed) = drain_zombie_connections_with_adapter_and_shutdown(
@@ -1586,7 +1587,7 @@ pub(crate) async fn drain_zombie_connections_for_faulty_relays(
     )
     .await;
     if closed > 0 {
-        state.reset_all_session_storms_after_relay_failover();
+        state.reset_relay_path_storms(&effective_faulty.iter().cloned().collect());
         let only_degraded_direct = effective_faulty
             .iter()
             .all(|name| name == PREACCEL_DEGRADED_DIRECT_TOKEN);
@@ -2065,13 +2066,15 @@ async fn select_preaccel_relay_locked(
                     ));
                 }
             }
-            let _ = state
+            if state
                 .adapter
                 .select_group_proxy(
                     catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
                     catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME,
                 )
-                .await;
+                .await.is_ok() {
+                state.bump_route_selection();
+            }
             // Smooth recovery from a healthy relay to auto-fallback MUST NOT tear down healthy
             // connections; drain zombies when departing a confirmed faulty/degraded relay OR
             // recovering out of temporary degraded `DIRECT` onto a live healthy relay.
@@ -2219,13 +2222,15 @@ async fn select_preaccel_relay_locked(
                 ));
             }
         }
-        let _ = state
+        if state
             .adapter
             .select_group_proxy(
                 catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
                 catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME,
             )
-            .await;
+            .await.is_ok() {
+            state.bump_route_selection();
+        }
         if prev_was_degraded_direct
             && !faulty_departed
                 .iter()
@@ -2486,13 +2491,15 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
                 return None;
             }
         }
-        let _ = state
+        if state
             .adapter
             .select_group_proxy(
                 catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
                 catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME,
             )
-            .await;
+            .await.is_ok() {
+            state.bump_route_selection();
+        }
         let mut faulty_to_drain: Vec<String> = vec![old_proxy_name];
         if prev_was_degraded_direct {
             faulty_to_drain.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
@@ -2694,13 +2701,15 @@ pub async fn reorder_preaccel_relays(
 
     if state.adapter.has_live_controller().await {
         if next_cfg.preaccel.auto_failover || next_cfg.preaccel.active_relay_id.is_none() {
-            let _ = state
+            if state
                 .adapter
                 .select_group_proxy(
                     catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
                     catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME,
                 )
-                .await;
+                .await.is_ok() {
+                state.bump_route_selection();
+            }
         }
         let primary_changed = !prev_was_lb && !next_is_lb && prev_primary_id != next_primary_id;
         let next_primary_proxy_name = next_primary_id

@@ -1275,6 +1275,7 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
         relays,
         has_wrappable_nodes,
         active_snap,
+        groups,
     ) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let groups = db.list_multi_groups().unwrap_or_default();
@@ -1354,6 +1355,7 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
             relays,
             has_wrappable_nodes,
             snap,
+            groups,
         )
     };
 
@@ -1481,6 +1483,9 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
         None
     };
 
+    let active_chain_topology =
+        super::chain_diagnostics::build_runtime_chain_topology(state, &active_node_id, &groups);
+
     Ok(CoreRuntimeInfoDto {
         running: rt.running,
         status: status_label,
@@ -1566,6 +1571,7 @@ pub(in crate::commands) fn build_runtime_info_dto_with_verify_override(
             None
         },
         third_party_tun_conflict: state.third_party_tun_conflict_snapshot(),
+        active_chain_topology,
     })
 }
 

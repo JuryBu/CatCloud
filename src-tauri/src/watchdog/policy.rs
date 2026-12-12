@@ -6,6 +6,7 @@ use catcloud_core::models::{
     node_instability_tier,
 };
 use catcloud_core::preaccel::resolve_effective_affinity_relays;
+use catcloud_core::core_adapter::config_compiler::{CompiledDialerBinding, CompiledRoutingTopology};
 use catcloud_core::probe::account_guard::AccountGuardService;
 use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
 use catcloud_core::strategy::health_pool::{
@@ -538,6 +539,52 @@ pub(super) fn prioritize_watchdog_failover_candidates_with_relays(
     preaccel_active: bool,
     max_candidates: usize,
 ) -> Vec<String> {
+    prioritize_with_topology(
+        ranked_bucketed_ids, active_node, nodes, snaps, enabled_relays, trigger, preaccel_active,
+        max_candidates, &CompiledRoutingTopology::default(), &[],
+    )
+}
+
+fn first_route_entry<'a>(
+    candidate: &'a ProxyNode,
+    nodes: &HashMap<&str, &'a ProxyNode>,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+) -> Option<&'a ProxyNode> {
+    let mut current = candidate;
+    for _ in 0..=catcloud_core::models::MAX_EXPLICIT_CHAIN_DIALER_HOPS {
+        match topology.bindings.get(&current.id) {
+            Some(CompiledDialerBinding::ChainNode { node_id, .. }) => {
+                current = *nodes.get(node_id.as_str())?;
+            }
+            Some(CompiledDialerBinding::ChainGroup { group_id, is_select_group: true, .. }) => {
+                let members = topology.group_members.get(group_id)?;
+                let entry = groups.iter().find(|group| &group.id == group_id)
+                    .and_then(|group| group.active_node_id.as_ref())
+                    .filter(|active| members.contains(active))
+                    .or_else(|| members.first())?;
+                current = *nodes.get(entry.as_str())?;
+            }
+            Some(CompiledDialerBinding::ChainGroup { .. } | CompiledDialerBinding::Unresolved { .. }) => return None,
+            _ => return Some(current),
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prioritize_with_topology(
+    ranked_bucketed_ids: Vec<(String, u8)>,
+    active_node: &ProxyNode,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    enabled_relays: &[PreAccelRelay],
+    trigger: WatchdogFailoverTrigger,
+    preaccel_active: bool,
+    max_candidates: usize,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+) -> Vec<String> {
     if max_candidates == 0 || ranked_bucketed_ids.is_empty() {
         return Vec::new();
     }
@@ -560,8 +607,9 @@ pub(super) fn prioritize_watchdog_failover_candidates_with_relays(
         let udp_only = cand.is_some_and(ProxyNode::is_udp_only_transport);
         let instability_tier = node_instability_tier(snap);
         let upload_tier = sustained_upload_tier(snap);
+        let entry = cand.and_then(|node| first_route_entry(node, &node_by_id, topology, groups));
         let has_effective_affinity = preaccel_active
-            && cand.is_some_and(|n| {
+            && entry.is_some_and(|n| {
                 n.preaccel_override != Some(false)
                     && n.preaccel_eligible
                     && !n.is_udp_only_transport()
@@ -569,7 +617,11 @@ pub(super) fn prioritize_watchdog_failover_candidates_with_relays(
             });
         let forced_bare_direct = preaccel_active
             && !has_effective_affinity
-            && cand.is_some_and(|n| n.entry_direct_verified && n.preaccel_override != Some(true));
+            && entry.is_some_and(|node| {
+                node.entry_direct_verified && node.preaccel_override != Some(true)
+                    && !matches!(topology.bindings.get(&node.id),
+                        Some(CompiledDialerBinding::AffinityPreAccel(_) | CompiledDialerBinding::GlobalPreAccel))
+            });
         let provider_penalty: u8 = if !diversify_provider {
             0
         } else if let Some(n) = cand {

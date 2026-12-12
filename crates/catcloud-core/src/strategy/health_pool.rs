@@ -35,6 +35,7 @@ pub const BACKOFF_COOLDOWN_SECS: [u64; 3] = [60, 180, 600];
 
 /// Strong cooldown duration (15 minutes) applied after a confirmed high-concurrency session storm.
 pub const SESSION_STORM_COOLDOWN_SECS: u64 = 900;
+pub const VERIFIED_LANDING_COOLDOWN_SECS: u64 = 900;
 
 /// Base score penalty applied after a confirmed high-concurrency session storm.
 pub const SESSION_STORM_PENALTY_BASE: f64 = 240.0;
@@ -99,6 +100,7 @@ pub struct RuntimeNodeHealth {
     /// Dedicated cooldown deadline for confirmed session storms (`>= 900s`), monotonic `max`
     /// and immune to routine L0 probe resets (`reset_node`).
     pub storm_cooldown_until: Option<Instant>,
+    pub landing_cooldown_until: Option<Instant>,
     /// Independent 15-minute demotion cooldown applied ONLY after a node is switched out due to
     /// consecutive account-guard L1 TLS-stall timeouts. Intentionally excluded from
     /// [`Self::effective_cooldown_until`] so an active node is never falsely marked red `"cooldown"`,
@@ -112,14 +114,12 @@ pub struct RuntimeNodeHealth {
 }
 
 impl RuntimeNodeHealth {
-    /// Return the later of `cooldown_until` and `storm_cooldown_until`.
     pub fn effective_cooldown_until(&self) -> Option<Instant> {
-        match (self.cooldown_until, self.storm_cooldown_until) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        self.cooldown_until.max(self.storm_cooldown_until).max(self.landing_cooldown_until)
+    }
+
+    fn is_in_landing_cooldown(&self, now: Instant) -> bool {
+        self.landing_cooldown_until.is_some_and(|until| until > now)
     }
 
     /// Returns `true` while the node is actively inside its storm strong-cooldown window.
@@ -265,7 +265,10 @@ impl RuntimeNodeHealth {
 
     /// Return a concise, user-facing Chinese explanation of the current health state.
     pub fn reason_zh(&self, now: Instant) -> String {
-        if self.is_in_storm_cooldown(now) {
+        if self.is_in_landing_cooldown(now) {
+            let remaining = self.cooldown_remaining_sec(now);
+            format!("多条上游线路复测均无法连接此落地，冷却剩余 {remaining}s")
+        } else if self.is_in_storm_cooldown(now) {
             let rem = self.cooldown_remaining_sec(now);
             format!("近期高并发断流风暴，强冷却保护中（剩余 {rem}s）")
         } else if self.is_in_cooldown(now) {
@@ -386,7 +389,8 @@ impl NodeHealthPool {
         // While a node is inside an unexpired session-storm strong cooldown, ignore light
         // `FullHealthy` probes BEFORE updating EWMA latency or overwriting `last_health` so
         // `live_latency_ms` and UI diagnostics never leak a falsely healthy latency.
-        if health == RuntimeDualHealth::FullHealthy && entry.is_in_storm_cooldown(now) {
+        if health == RuntimeDualHealth::FullHealthy
+            && (entry.is_in_storm_cooldown(now) || entry.is_in_landing_cooldown(now)) {
             entry.last_probed_at = Some(now);
             entry.last_probed_at_utc_ms = Some(probed_at_ms);
             if was_needing_recovery {
@@ -533,6 +537,22 @@ impl NodeHealthPool {
                 entry.probation_remaining = 0;
             }
         }
+    }
+
+    pub fn record_verified_landing_failure(&mut self, node_id: &str, now: Instant) {
+        let node_id = node_id.trim();
+        if node_id.is_empty() { return; }
+        let entry = self.nodes.entry(node_id.to_owned()).or_default();
+        let deadline = now + Duration::from_secs(VERIFIED_LANDING_COOLDOWN_SECS);
+        entry.landing_cooldown_until = entry.landing_cooldown_until.max(Some(deadline));
+        entry.cooldown_until = entry.effective_cooldown_until();
+        entry.backoff_stage = MAX_BACKOFF_STAGE;
+        entry.penalty_score = entry.penalty_score.max(SESSION_STORM_PENALTY_BASE);
+        entry.last_health = Some(RuntimeDualHealth::Failed);
+        entry.last_probed_at = Some(now);
+        entry.last_probed_at_utc_ms = Some(chrono::Utc::now().timestamp_millis());
+        entry.recovery_streak = 0;
+        entry.probation_remaining = 0;
     }
 
     /// Record a confirmed high-concurrency session-storm outage for `node_id`, placing it into
@@ -846,9 +866,11 @@ impl NodeHealthPool {
         };
         let active_storm = entry.storm_cooldown_until.filter(|&u| u > now);
         let active_l1_stall = entry.l1_stall_cooldown_until.filter(|&u| u > now);
-        if let Some(storm_until) = active_storm {
-            entry.cooldown_until = Some(storm_until);
-            entry.storm_cooldown_until = Some(storm_until);
+        let active_landing = entry.landing_cooldown_until.filter(|&until| until > now);
+        if let Some(until) = active_storm.max(active_landing) {
+            entry.cooldown_until = Some(until);
+            entry.storm_cooldown_until = active_storm;
+            entry.landing_cooldown_until = active_landing;
             entry.l1_stall_cooldown_until = active_l1_stall;
             entry.backoff_stage = entry.backoff_stage.max(MAX_BACKOFF_STAGE);
             entry.penalty_score = entry.penalty_score.max(SESSION_STORM_PENALTY_BASE);

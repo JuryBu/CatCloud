@@ -1,0 +1,951 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use catcloud_core::models::{AppConfig, PreAccelRelay, ProxyNode, is_ipv6_only_node};
+use catcloud_core::preaccel::generator::{
+    PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP,
+    PREACCEL_SELECT_GROUP,
+};
+use reqwest::Client;
+use tokio::time::{Instant as Deadline, timeout_at};
+
+use super::old_sessions::FrozenGlobal;
+use crate::commands::{self, AppState};
+use crate::watchdog::chain_probe::{
+    PathObservation, ProbePath, compare_paths, live_control_failed,
+};
+
+use super::super::WATCHDOG_PROBE_PRIMARY_URL;
+use super::{
+    ControllerProxyGroupInfo, MAX_RELAYS_PROBED_PER_TICK, PREACCEL_GUARD_STORM_MIN_INTERVAL,
+    PreAccelGuardSnapshot, PreAccelGuardState, PreAccelGuardTickOutcome, RelayDialAlert,
+    build_compiled_relay_lookup, collect_relay_endpoints_with_dns, fetch_controller_proxy_group,
+    is_control_proxy_entry, normalize_relay_endpoint, probe_relay_domestic_delay_ms, reference,
+    select_guard_target_confirmed,
+};
+
+pub(super) const BUDGET: Duration = Duration::from_millis(3500);
+const ROUTE_RECHECK_RESERVE: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy)]
+pub(super) struct Controller<'a> {
+    pub client: &'a Client,
+    pub host: &'a str,
+    pub port: u16,
+    pub secret: &'a str,
+}
+
+impl Controller<'_> {
+    pub(super) async fn get(self, name: &str) -> Option<ControllerProxyGroupInfo> {
+        fetch_controller_proxy_group(self.client, self.host, self.port, self.secret, name).await
+    }
+
+    pub(super) async fn uses_global(self, name: &str) -> bool {
+        self.get(name)
+            .await
+            .and_then(|info| info.dialer_proxy)
+            .as_deref()
+            == Some(PREACCEL_SELECT_GROUP)
+    }
+
+    pub(super) async fn confirms_selection(self, target: &str) -> bool {
+        self.get(PREACCEL_SELECT_GROUP)
+            .await
+            .and_then(|info| info.now)
+            .as_deref()
+            == Some(target)
+    }
+
+    pub(super) async fn confirms_route(self, target: &str, fallback_raw: Option<&str>) -> bool {
+        if !self.confirms_selection(target).await {
+            return false;
+        }
+        if target != PREACCEL_FALLBACK_GROUP {
+            return true;
+        }
+        let observed = self
+            .get(PREACCEL_FALLBACK_GROUP)
+            .await
+            .and_then(|info| info.now);
+        fallback_matches(fallback_raw, observed.as_deref())
+    }
+
+    async fn confirms_reference(self, reference: &reference::Reference) -> bool {
+        if !self.uses_global(&reference.compiled).await {
+            return false;
+        }
+        for (group, expected) in &reference.group_selections {
+            if self.get(group).await.and_then(|info| info.now).as_ref() != Some(expected) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Candidate<'a> {
+    pub name: &'a str,
+    pub relay: &'a PreAccelRelay,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct VerifiedBackup {
+    pub name: String,
+    pub overseas_rtt_ms: u64,
+    pub also_failed: Vec<String>,
+}
+
+enum Comparison {
+    ControlHealthy,
+    Verified(VerifiedBackup),
+}
+
+pub(super) fn should_enter(force_cross_cloud: bool, ordinary_due: bool) -> bool {
+    force_cross_cloud || ordinary_due
+}
+
+fn retry_due(last_start: Option<&(String, Instant)>, current: &str, now: Instant) -> bool {
+    last_start.is_none_or(|(relay, last)| {
+        relay != current
+            || now.saturating_duration_since(*last) >= PREACCEL_GUARD_STORM_MIN_INTERVAL
+    })
+}
+
+pub(super) fn backup_allowed(state: &PreAccelGuardState, candidate: &str, now: Instant) -> bool {
+    !state.is_relay_e2e_blackholed(candidate, now)
+        && (state.is_cooldown_elapsed(now)
+            || state.last_switch_was_restore
+            || state.last_departed_relay.as_deref() != Some(candidate))
+}
+
+fn adjudicate(control: &PathObservation, alternatives: &[PathObservation]) -> Option<Comparison> {
+    if !control.verified_route {
+        return None;
+    }
+    if control.both_ok == Some(true) {
+        return Some(Comparison::ControlHealthy);
+    }
+    if control.both_ok != Some(false) {
+        return None;
+    }
+    let backup = alternatives.iter().find(|path| {
+        path.verified_route && path.both_ok == Some(true) && path.delay_ms.is_some()
+    })?;
+    let also_failed = alternatives
+        .iter()
+        .filter(|path| path.verified_route && path.both_ok == Some(false))
+        .map(|path| path.key.clone())
+        .collect();
+    Some(Comparison::Verified(VerifiedBackup {
+        name: backup.key.clone(),
+        overseas_rtt_ms: backup.delay_ms?,
+        also_failed,
+    }))
+}
+
+fn comparison_deadline(deadline: Deadline, now: Deadline) -> Option<Deadline> {
+    let sample_by = deadline.checked_sub(ROUTE_RECHECK_RESERVE)?;
+    (sample_by > now).then_some(sample_by)
+}
+
+fn comparison_paths(
+    reference: &ProxyNode,
+    control: Candidate<'_>,
+    backups: &[Candidate<'_>],
+) -> Vec<ProbePath> {
+    let mut endpoints = HashSet::from([relay_endpoint(control.relay)]);
+    let mut paths = vec![control];
+    paths.extend(
+        backups
+            .iter()
+            .copied()
+            .filter(|alternative| {
+                alternative.relay.id != control.relay.id
+                    && (alternative.relay.supports_ipv6 || !is_ipv6_only_node(reference))
+                    && endpoints.insert(relay_endpoint(alternative.relay))
+            })
+            .take(MAX_RELAYS_PROBED_PER_TICK - 1),
+    );
+    paths
+        .into_iter()
+        .map(|candidate| ProbePath {
+            key: candidate.name.to_owned(),
+            cloud: Some(candidate.relay.clone()),
+            front: None,
+            landing: reference.clone(),
+        })
+        .collect()
+}
+
+async fn verify(
+    st: &AppState,
+    guard: &mut PreAccelGuardState,
+    reference: &ProxyNode,
+    control: Candidate<'_>,
+    backups: &[Candidate<'_>],
+    deadline: Deadline,
+) -> Option<Comparison> {
+    let sample_by = comparison_deadline(deadline, Deadline::now())?;
+    if !retry_due(
+        guard.last_cross_cloud_start.as_ref(),
+        control.name,
+        Instant::now(),
+    ) || busy(st)
+    {
+        return None;
+    }
+    let (_, topology) = st.routing_snapshot();
+    if !topology.matches_probe_relay(control.name, control.relay) {
+        return None;
+    }
+    let backups: Vec<_> = backups
+        .iter()
+        .copied()
+        .filter(|cloud| topology.matches_probe_relay(cloud.name, cloud.relay))
+        .collect();
+    let paths = comparison_paths(reference, control, &backups);
+    if paths.is_empty() {
+        return None;
+    }
+    guard.last_cross_cloud_start = Some((control.name.to_owned(), Instant::now()));
+    let samples = compare_paths(st, paths, sample_by).await;
+    let (control, alternatives) = samples.split_first()?;
+    adjudicate(control, alternatives)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn verify_ordinary(
+    st: &AppState,
+    cfg: &AppConfig,
+    controller: Controller<'_>,
+    guard: &mut PreAccelGuardState,
+    selected: &str,
+    fallback_active: Option<&str>,
+    control: Candidate<'_>,
+    backups: &[Candidate<'_>],
+    active_endpoint_hit: bool,
+) -> Option<(Option<VerifiedBackup>, String)> {
+    let deadline = Deadline::now() + BUDGET;
+    timeout_at(deadline, async {
+        let reference = reference::select(st, cfg, control.relay.supports_ipv6, false, None)?;
+        if !controller.confirms_reference(&reference).await {
+            return None;
+        }
+        if !active_endpoint_hit
+            && timeout_at(
+                Deadline::now() + Duration::from_millis(650),
+                probe_relay_domestic_delay_ms(
+                    controller.client,
+                    controller.host,
+                    controller.port,
+                    controller.secret,
+                    &reference.compiled,
+                    WATCHDOG_PROBE_PRIMARY_URL,
+                    550,
+                ),
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Some((None, reference.node.name));
+        }
+        let comparison = verify(st, guard, &reference.node, control, backups, deadline).await?;
+        let verified = match comparison {
+            Comparison::ControlHealthy => None,
+            Comparison::Verified(verified) => Some(verified),
+        };
+        if !controller.confirms_selection(selected).await {
+            return None;
+        }
+        if selected == PREACCEL_FALLBACK_GROUP
+            && (fallback_active.is_none()
+                || controller
+                    .get(PREACCEL_FALLBACK_GROUP)
+                    .await
+                    .and_then(|info| info.now)
+                    .as_deref()
+                    != fallback_active)
+        {
+            return None;
+        }
+        Some((verified, reference.node.name))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn first_reachable(samples: &[PathObservation], require_binding: bool) -> Option<&str> {
+    samples
+        .iter()
+        .find(|sample| {
+            (!require_binding || sample.verified_route)
+                && sample.both_ok == Some(true)
+                && sample.delay_ms.is_some()
+        })
+        .map(|sample| sample.key.as_str())
+}
+
+fn fallback_matches(expected: Option<&str>, observed: Option<&str>) -> bool {
+    expected.is_some_and(|name| !name.is_empty() && Some(name) == observed)
+}
+
+fn eligible_replacement(snapshot: &PreAccelGuardSnapshot, sample: &super::RelayLiveSample) -> bool {
+    let current = snapshot
+        .samples
+        .iter()
+        .find(|item| snapshot.effective_relay_name.as_ref() == Some(&item.proxy_name));
+    let improve_quality = current.is_some_and(|active| {
+        !active.e2e_blackhole
+            && active.live_delay_ms.is_some_and(|delay| {
+                delay >= super::PREACCEL_GUARD_HIGH_LATENCY_MS || active.throughput_degraded
+            })
+    });
+    super::pick_fastest_backup(
+        std::slice::from_ref(sample),
+        snapshot.effective_relay_name.as_deref(),
+        improve_quality.then_some(super::PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
+        improve_quality,
+    )
+    .is_some()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn check_switch_destination(
+    st: &AppState,
+    cfg: &AppConfig,
+    controller: Controller<'_>,
+    snapshot: &PreAccelGuardSnapshot,
+    fallback_raw: Option<&str>,
+    preferred: &str,
+    previous: &PreAccelGuardState,
+    lookup: &HashMap<String, &PreAccelRelay>,
+) -> Option<String> {
+    let deadline = Deadline::now() + BUDGET;
+    timeout_at(deadline, async {
+        let mut options = snapshot
+            .samples
+            .iter()
+            .filter(|sample| {
+                eligible_replacement(snapshot, sample)
+                    && backup_allowed(previous, &sample.proxy_name, Instant::now())
+            })
+            .collect::<Vec<_>>();
+        options.sort_by_key(|sample| {
+            (
+                sample.throughput_degraded,
+                sample.proxy_name != preferred,
+                sample.live_delay_ms,
+            )
+        });
+        let reference = reference::select(st, cfg, true, false, None)?;
+        if !controller.confirms_reference(&reference).await {
+            return None;
+        }
+        let (_, topology) = st.routing_snapshot();
+        let paths = options
+            .iter()
+            .filter_map(|sample| {
+                let relay = lookup.get(&sample.proxy_name).copied()?;
+                if !topology.matches_probe_relay(&sample.proxy_name, relay) {
+                    return None;
+                }
+                if is_ipv6_only_node(&reference.node) && !relay.supports_ipv6 {
+                    return None;
+                }
+                Some(ProbePath {
+                    key: sample.proxy_name.clone(),
+                    cloud: Some(relay.clone()),
+                    front: None,
+                    landing: reference.node.clone(),
+                })
+            })
+            .take(MAX_RELAYS_PROBED_PER_TICK)
+            .collect();
+        let samples = compare_paths(st, paths, deadline - ROUTE_RECHECK_RESERVE).await;
+        let name = first_reachable(&samples, cfg.tun.enabled)?;
+        if !controller
+            .confirms_route(&snapshot.select_target, fallback_raw)
+            .await
+            || !controller.confirms_reference(&reference).await
+        {
+            return None;
+        }
+        Some(name.to_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn busy(st: &AppState) -> bool {
+    st.shutting_down.load(Ordering::SeqCst)
+        || st.probe_running.load(Ordering::SeqCst)
+        || st.is_switching_active()
+}
+
+fn relay_endpoint(relay: &PreAccelRelay) -> String {
+    normalize_relay_endpoint(&relay.server, relay.port)
+}
+
+pub(super) async fn run_forced_tick(
+    app: &tauri::AppHandle,
+    st: &AppState,
+    cfg: &AppConfig,
+    controller: Controller<'_>,
+    alerts: &HashMap<String, RelayDialAlert>,
+    requested: Option<&super::super::chain_runtime::CrossCloudTarget>,
+    guard: &mut PreAccelGuardState,
+) -> PreAccelGuardTickOutcome {
+    guard.cross_cloud_retry_pending = true;
+    if busy(st) {
+        return PreAccelGuardTickOutcome::Noop;
+    }
+    let deadline = Deadline::now() + BUDGET;
+    let version = st.routing_snapshot().0;
+    let evidence = timeout_at(deadline, async {
+        let mut relays = st
+            .storage
+            .try_lock()
+            .ok()?
+            .list_preaccel_relays(true)
+            .ok()?;
+        relays.sort_by(|left, right| {
+            left.priority
+                .cmp(&right.priority)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        let lookup = build_compiled_relay_lookup(&relays);
+        let selector = controller.get(PREACCEL_SELECT_GROUP).await?;
+        let selected = selector.now?;
+        let fallback = if selected == PREACCEL_FALLBACK_GROUP {
+            Some(controller.get(PREACCEL_FALLBACK_GROUP).await?.now?)
+        } else {
+            None
+        };
+        let current = match fallback.as_deref() {
+            Some(PREACCEL_LB_GROUP) => {
+                let members = controller.get(PREACCEL_LB_GROUP).await?.all;
+                pick_alerted_member(&members, &lookup, &relays, alerts).await?
+            }
+            Some(current) => current.to_owned(),
+            None => selected.clone(),
+        };
+        let control = Candidate {
+            name: &current,
+            relay: *lookup.get(&current)?,
+        };
+        if requested.is_some_and(|request| request.cloud_id != control.relay.id) {
+            guard.cross_cloud_retry_pending = false;
+            return None;
+        }
+        let mut matching_alert = None;
+        if !alerts.is_empty() {
+            let literal = relay_endpoint(control.relay);
+            matching_alert = alerts.get(&literal);
+            if matching_alert.is_none() {
+                let (endpoints, _) =
+                    collect_relay_endpoints_with_dns(std::slice::from_ref(control.relay)).await;
+                matching_alert = endpoints.iter().find_map(|endpoint| alerts.get(endpoint));
+            }
+            if requested.is_none() && matching_alert.is_none() {
+                guard.cross_cloud_retry_pending = false;
+                return None;
+            }
+        }
+        let mut alternatives: Vec<_> = selector
+            .all
+            .iter()
+            .filter_map(|name| {
+                if is_control_proxy_entry(name)
+                    || name == &current
+                    || !backup_allowed(guard, name, Instant::now())
+                {
+                    return None;
+                }
+                Some(Candidate {
+                    name,
+                    relay: *lookup.get(name)?,
+                })
+            })
+            .collect();
+        alternatives.sort_by_key(|candidate| {
+            catcloud_core::preaccel::generator::is_relay_throughput_degraded(candidate.relay)
+        });
+        let reference = reference::select(
+            st,
+            cfg,
+            control.relay.supports_ipv6,
+            true,
+            requested.map(|request| request.node_id.as_str()),
+        )?;
+        if !controller.confirms_reference(&reference).await {
+            return None;
+        }
+        if !retry_due(
+            guard.last_cross_cloud_start.as_ref(),
+            &current,
+            Instant::now(),
+        ) {
+            return None;
+        }
+        let frozen = FrozenGlobal::capture(st, &current).await;
+        let io_report = matching_alert
+            .filter(|alert| {
+                alert.repeated_io
+                    && alert.triggered_at.elapsed() <= super::super::WATCHDOG_RELAY_DIAL_ALERT_TTL
+                    && fallback.as_deref() != Some(PREACCEL_LB_GROUP)
+            })
+            .map(|alert| alert.triggered_at);
+        let live_test = async {
+            let reported = io_report?;
+            let name = commands::percent_encode_path_segment(&reference.compiled);
+            let url = format!(
+                "http://{}:{}/proxies/{name}",
+                controller.host, controller.port
+            );
+            live_control_failed(
+                controller.client,
+                &url,
+                controller.secret,
+                deadline - ROUTE_RECHECK_RESERVE,
+            )
+            .await
+            .then_some(reported)
+        };
+        let (comparison, stale_at) = tokio::join!(
+            verify(st, guard, &reference.node, control, &alternatives, deadline),
+            live_test,
+        );
+        Some((
+            selected,
+            fallback,
+            current,
+            reference,
+            comparison?,
+            frozen,
+            stale_at,
+        ))
+    })
+    .await
+    .ok()
+    .flatten();
+    if !st.is_routing_version(version) {
+        guard.cross_cloud_retry_pending = false;
+        return PreAccelGuardTickOutcome::Noop;
+    }
+    let Some((selected, fallback, current, reference, comparison, frozen, stale_at)) = evidence
+    else {
+        return PreAccelGuardTickOutcome::Noop;
+    };
+    let Ok(config_guard) = st.config_transition_lock.try_lock() else {
+        return PreAccelGuardTickOutcome::Noop;
+    };
+    let current_route = timeout_at(deadline, async {
+        if busy(st) || !st.is_routing_version(version) {
+            return false;
+        }
+        if !controller.confirms_selection(&selected).await
+            || !controller.confirms_reference(&reference).await
+        {
+            return false;
+        }
+        if let Some(expected) = fallback.as_deref() {
+            return controller
+                .get(PREACCEL_FALLBACK_GROUP)
+                .await
+                .and_then(|info| info.now)
+                .as_deref()
+                == Some(expected);
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    if !st.is_routing_version(version) {
+        guard.cross_cloud_retry_pending = false;
+        return PreAccelGuardTickOutcome::Noop;
+    }
+    if !current_route || busy(st) {
+        return PreAccelGuardTickOutcome::Noop;
+    }
+
+    guard.cross_cloud_retry_pending = false;
+    let now = Instant::now();
+    guard.last_e2e_verify_at = Some(now);
+    let update_action = |action| {
+        if let Some(target) = requested {
+            st.chain_runtime
+                .record_action(&st.paths.runtime_dir, version, &target.node_id, action);
+        }
+    };
+    let Comparison::Verified(verified) = comparison else {
+        drop(config_guard);
+        let Some(reported) = stale_at else {
+            update_action("fresh_control_healthy");
+            return PreAccelGuardTickOutcome::Noop;
+        };
+        let closed = frozen
+            .drain(
+                st,
+                version,
+                &current,
+                None,
+                Some((&reference.node, reported)),
+            )
+            .await;
+        if closed == 0 {
+            guard.cross_cloud_retry_pending = true;
+            return PreAccelGuardTickOutcome::Noop;
+        }
+        update_action("stale_inner_closed");
+        st.log_app_event(
+            "warning",
+            "国内提速",
+            "新建连接正常，现役线路双源失败，已关闭该出口对应的旧中转隧道，等待复测",
+        );
+        commands::emit_runtime_snapshot(app, st);
+        return PreAccelGuardTickOutcome::MitigatedFaultyRelay;
+    };
+    guard.e2e_blackholed_relays.insert(current.clone(), now);
+    for name in &verified.also_failed {
+        guard.e2e_blackholed_relays.insert(name.clone(), now);
+    }
+    st.chain_runtime
+        .update_relay_health(&PreAccelGuardSnapshot {
+            select_target: selected,
+            effective_relay_name: (fallback.as_deref() != Some(PREACCEL_LB_GROUP))
+                .then(|| current.clone()),
+            fallback_group_now: fallback,
+            samples: Vec::new(),
+        });
+    if select_guard_target_confirmed(st, controller, &verified.name)
+        .await
+        .is_err()
+    {
+        update_action("reconcile_cloud");
+        return PreAccelGuardTickOutcome::FaultyRelayObserved;
+    }
+
+    guard.pinned_backup_by_guard = Some(verified.name.clone());
+    guard.degraded_to_direct_by_guard = false;
+    guard.last_switch_at = Some(Instant::now());
+    guard.last_departed_relay = Some(current.clone());
+    guard.last_switch_was_restore = false;
+    guard.last_observed_actual_relay = Some(verified.name.clone());
+    guard.consecutive_recovery_rounds = 0;
+    guard.consecutive_high_latency_rounds = 0;
+    let affected = HashSet::from([current.clone()]);
+    st.reset_relay_path_storms(&affected);
+    st.chain_runtime
+        .update_relay_health(&PreAccelGuardSnapshot {
+            select_target: verified.name.clone(),
+            effective_relay_name: Some(verified.name.clone()),
+            fallback_group_now: None,
+            samples: Vec::new(),
+        });
+    let switched_version = st.routing_snapshot().0;
+    drop(config_guard);
+    update_action("cloud_switched");
+    let closed = frozen
+        .drain(st, switched_version, &current, Some(&verified.name), None)
+        .await;
+    if closed > 0 {
+        guard.drained_degraded_relays.insert(current.clone());
+        guard.last_hold_drain_at = Some(Instant::now());
+    }
+    st.log_app_event(
+        "warning",
+        "国内提速",
+        &format!(
+            "同一出口跨云双源复核：中转「{current}」失败，已切至实测可达的「{}」（海外探测 {} ms）",
+            verified.name, verified.overseas_rtt_ms,
+        ),
+    );
+    commands::emit_runtime_snapshot(app, st);
+    commands::emit_relays_updated(app);
+    commands::refresh_tray(app, st);
+    PreAccelGuardTickOutcome::MitigatedFaultyRelay
+}
+
+async fn pick_alerted_member(
+    members: &[String],
+    lookup: &HashMap<String, &PreAccelRelay>,
+    relays: &[PreAccelRelay],
+    alerts: &HashMap<String, RelayDialAlert>,
+) -> Option<String> {
+    if alerts.is_empty() {
+        return None;
+    }
+    let references: Vec<_> = members
+        .iter()
+        .filter_map(|name| lookup.get(name).map(|relay| (name, *relay)))
+        .collect();
+    let (_, endpoints) = collect_relay_endpoints_with_dns(relays).await;
+    let mut matched = references.into_iter().filter(|(_, relay)| {
+        endpoints
+            .get(&relay.id)
+            .is_some_and(|values| values.iter().any(|endpoint| alerts.contains_key(endpoint)))
+    });
+    let (name, _) = matched.next()?;
+    matched.next().is_none().then(|| name.clone())
+}
+
+pub(super) fn global_drain_chain(chains: &[String]) -> bool {
+    chains.iter().any(|chain| {
+        matches!(
+            chain.trim(),
+            PREACCEL_SELECT_GROUP | PREACCEL_FALLBACK_GROUP | PREACCEL_LB_GROUP
+        )
+    }) && !chains
+        .iter()
+        .any(|chain| chain.trim().starts_with(PREACCEL_AFFINITY_GROUP_PREFIX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{PreAccelGuardDecision, RelayLiveSample};
+    use super::*;
+
+    #[test]
+    fn replacing_a_false_green_must_still_improve_the_current_quality() {
+        let sample = |name: &str, delay, degraded| RelayLiveSample {
+            proxy_name: name.into(),
+            live_delay_ms: delay,
+            throughput_degraded: degraded,
+            e2e_blackhole: false,
+        };
+        let mut snapshot = PreAccelGuardSnapshot {
+            select_target: "A".into(),
+            fallback_group_now: None,
+            effective_relay_name: Some("A".into()),
+            samples: vec![sample("A", Some(140), false), sample("B", Some(40), false)],
+        };
+        let slow = sample("C", Some(200), false);
+        assert!(!eligible_replacement(&snapshot, &slow));
+        assert!(!eligible_replacement(
+            &snapshot,
+            &sample("C", Some(20), true)
+        ));
+        assert!(eligible_replacement(
+            &snapshot,
+            &sample("C", Some(49), false)
+        ));
+        snapshot.samples[0] = sample("A", Some(19), true);
+        assert!(!eligible_replacement(&snapshot, &slow));
+        snapshot.samples[0].live_delay_ms = None;
+        assert!(eligible_replacement(&snapshot, &slow));
+    }
+
+    #[test]
+    fn fallback_readback_compares_original_lb_not_a_sampled_member() {
+        assert!(fallback_matches(
+            Some(PREACCEL_LB_GROUP),
+            Some(PREACCEL_LB_GROUP)
+        ));
+        assert!(!fallback_matches(
+            Some(PREACCEL_LB_GROUP),
+            Some("worst-member")
+        ));
+        assert!(!fallback_matches(Some("relay-a"), Some("relay-b")));
+        assert!(!fallback_matches(None, None));
+    }
+
+    fn observation(key: &str, verified_route: bool, both_ok: Option<bool>) -> PathObservation {
+        PathObservation {
+            key: key.into(),
+            verified_route,
+            both_ok,
+            delay_ms: (both_ok == Some(true)).then_some(63),
+        }
+    }
+
+    #[test]
+    fn routine_failure_must_not_promote_an_unverified_fast_backup() {
+        let samples = [
+            observation("fast-but-failed", true, Some(false)),
+            observation("unbound", false, Some(true)),
+            observation("reachable", true, Some(true)),
+        ];
+        assert_eq!(first_reachable(&samples, true), Some("reachable"));
+        assert_eq!(first_reachable(&samples[..2], true), None);
+    }
+
+    #[test]
+    fn force_enters_without_an_ordinary_slot() {
+        assert!(should_enter(true, false));
+        assert!(should_enter(false, true));
+        assert!(!should_enter(false, false));
+    }
+
+    #[test]
+    fn false_green_backup_does_not_hide_the_next_verified_backup() {
+        let Some(Comparison::Verified(verified)) = adjudicate(
+            &observation("A", true, Some(false)),
+            &[
+                observation("B", true, Some(false)),
+                observation("C", true, Some(true)),
+                observation("D", true, None),
+                observation("E", false, Some(false)),
+            ],
+        ) else {
+            panic!("C must win the same-exit comparison");
+        };
+        assert_eq!(verified.name, "C");
+        assert_eq!(verified.overseas_rtt_ms, 63);
+        assert_eq!(verified.also_failed, vec!["B".to_owned()]);
+    }
+
+    #[test]
+    fn missing_or_partially_green_control_is_not_failure() {
+        let clean = [observation("C", true, Some(true))];
+        assert!(adjudicate(&observation("A", true, None), &clean).is_none());
+        assert!(adjudicate(&observation("A", false, Some(false)), &clean).is_none());
+        assert!(matches!(
+            adjudicate(&observation("A", true, Some(true)), &clean),
+            Some(Comparison::ControlHealthy)
+        ));
+        assert!(
+            adjudicate(
+                &observation("A", true, Some(false)),
+                &[
+                    observation("B", true, Some(false)),
+                    observation("C", false, Some(true)),
+                ]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn concrete_clouds_need_neither_lb_nor_domestic_health_to_enter_the_comparison() {
+        let relay = |id: &str, server: &str| PreAccelRelay {
+            id: id.into(),
+            server: server.into(),
+            port: 443,
+            ..PreAccelRelay::default()
+        };
+        let control = relay("A", "a.invalid");
+        let backup = relay("B", "b.invalid");
+        let clean = relay("C", "c.invalid");
+        let alias = relay("alias", "A.invalid");
+        let reference = ProxyNode {
+            id: "same-exit".into(),
+            ..ProxyNode::default()
+        };
+        let paths = comparison_paths(
+            &reference,
+            Candidate {
+                name: "A",
+                relay: &control,
+            },
+            &[
+                Candidate {
+                    name: "alias",
+                    relay: &alias,
+                },
+                Candidate {
+                    name: "B",
+                    relay: &backup,
+                },
+                Candidate {
+                    name: "C",
+                    relay: &clean,
+                },
+            ],
+        );
+        assert_eq!(
+            paths
+                .iter()
+                .map(|path| path.key.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "B", "C"]
+        );
+        assert!(paths.iter().all(|path| path.cloud.is_some()
+            && path.front.is_none()
+            && path.landing.id == "same-exit"));
+    }
+
+    #[test]
+    fn cold_start_and_measurement_share_one_deadline() {
+        let start = Deadline::now();
+        let deadline = start + BUDGET;
+        let sample_by = deadline - ROUTE_RECHECK_RESERVE;
+        assert_eq!(comparison_deadline(deadline, start), Some(sample_by));
+        assert_eq!(
+            comparison_deadline(deadline, start + Duration::from_secs(2)),
+            Some(sample_by)
+        );
+        assert_eq!(comparison_deadline(deadline, sample_by), None);
+        let now = Instant::now();
+        let last = ("A".to_owned(), now);
+        assert!(!retry_due(Some(&last), "A", now));
+        assert!(retry_due(
+            Some(&last),
+            "A",
+            now + PREACCEL_GUARD_STORM_MIN_INTERVAL
+        ));
+        assert!(retry_due(Some(&last), "B", now));
+    }
+
+    #[test]
+    fn cooldown_keeps_the_departed_cloud_out_but_allows_an_independent_third_cloud() {
+        let now = Instant::now();
+        let guard = PreAccelGuardState {
+            last_switch_at: Some(now),
+            last_departed_relay: Some("B".into()),
+            ..Default::default()
+        };
+        assert!(!backup_allowed(&guard, "B", now));
+        assert!(backup_allowed(&guard, "C", now));
+    }
+
+    #[test]
+    fn runtime_e2e_decision_uses_the_tested_backup_instead_of_the_fastest_domestic_rtt() {
+        let sample = |name: &str, delay, e2e_blackhole| RelayLiveSample {
+            proxy_name: name.into(),
+            live_delay_ms: Some(delay),
+            throughput_degraded: false,
+            e2e_blackhole,
+        };
+        let snapshot = PreAccelGuardSnapshot {
+            select_target: "A".into(),
+            effective_relay_name: Some("A".into()),
+            fallback_group_now: None,
+            samples: vec![
+                sample("A", 16, true),
+                sample("B", 18, false),
+                sample("C", 55, false),
+            ],
+        };
+        let mut guard = PreAccelGuardState::default();
+        assert_eq!(
+            guard.evaluate_with_e2e_backup(&snapshot, &[], false, Instant::now(), None, true),
+            PreAccelGuardDecision::Hold,
+        );
+        assert!(matches!(
+            guard.evaluate_with_e2e_backup(&snapshot, &[], false, Instant::now(), Some("C"), true),
+            PreAccelGuardDecision::SwitchToBackup { to_relay, .. } if to_relay == "C"
+        ));
+    }
+
+    #[test]
+    fn only_confirmed_global_paths_are_eligible_for_forced_drain() {
+        let affinity = format!("{PREACCEL_AFFINITY_GROUP_PREFIX}other");
+        assert!(global_drain_chain(&[
+            "A".into(),
+            PREACCEL_SELECT_GROUP.into()
+        ]));
+        assert!(!global_drain_chain(&["A".into(), affinity.clone()]));
+        assert!(!global_drain_chain(&[
+            "A".into(),
+            PREACCEL_SELECT_GROUP.into(),
+            affinity
+        ]));
+        assert!(!global_drain_chain(&["A".into(), "DIRECT".into()]));
+    }
+}

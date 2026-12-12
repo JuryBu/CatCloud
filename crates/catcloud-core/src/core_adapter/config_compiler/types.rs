@@ -153,6 +153,43 @@ impl StaticValidationReport {
     }
 }
 
+/// A business node's immediate dialer in the final configuration, not its live selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompiledDialerBinding {
+    Direct,
+    GlobalPreAccel,
+    AffinityPreAccel(String),
+    ChainNode {
+        node_id: String,
+        proxy_name: String,
+    },
+    ChainGroup {
+        group_id: String,
+        group_name: String,
+        is_select_group: bool,
+    },
+    Unresolved {
+        reason: String,
+    },
+}
+
+/// ID-indexed routing snapshot reconciled against the final YAML.
+#[derive(Clone, Debug, Default)]
+pub struct CompiledRoutingTopology {
+    pub proxy_fingerprints: HashMap<String, String>,
+    pub node_names: HashMap<String, String>,
+    pub group_names: HashMap<String, String>,
+    /// Ordered, deduplicated IDs of real business nodes directly available in each group.
+    pub group_members: HashMap<String, Vec<String>>,
+    pub select_group_ids: HashSet<String>,
+    /// A routing role, not proof that the front group has usable members.
+    pub chain_only_group_ids: HashSet<String>,
+    /// Inverse of effective immediate ChainGroup bindings, without transitive dependents.
+    pub chain_group_dependents: HashMap<String, Vec<String>>,
+    /// Includes compile candidates invalidated by overrides, but not pruned or disabled input nodes.
+    pub bindings: HashMap<String, CompiledDialerBinding>,
+}
+
 /// Final output of `compile_mihomo_config`.
 #[derive(Debug, Clone)]
 pub struct CompiledCoreConfig {
@@ -163,6 +200,7 @@ pub struct CompiledCoreConfig {
     pub active_selections: BTreeMap<String, String>,
     /// Map of enabled `node.id` -> unique compiled proxy name (prevents cross-provider name collisions).
     pub node_id_to_proxy_name: HashMap<String, String>,
+    pub topology: CompiledRoutingTopology,
     pub stats: CompileStats,
     pub validation: StaticValidationReport,
     pub sha256: String,

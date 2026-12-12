@@ -1,8 +1,12 @@
 use super::Storage;
 use super::helpers::{row_to_multi_group, upsert_multi_group_with_conn};
+use crate::core_adapter::config_compiler::{
+    expand_group_match_rule, extract_mihomo_rule_target, is_preaccel_dialer_target,
+};
 use crate::error::CatResult;
 use crate::models::{
-    ChainDialerTarget, MultiGroup, MultiGroupMode, MultiGroupState, ProxyNode,
+    AppConfig, ChainDialerTarget, MultiGroup, MultiGroupMode, MultiGroupState, ProxyNode,
+    RouteTargetMode,
     pick_smart_default_node_id,
 };
 use rusqlite::{OptionalExtension, params};
@@ -103,15 +107,100 @@ impl Storage {
         Ok(changed > 0)
     }
 
-    /// Ensure at least one usable default multi-group exists when enabled nodes are present.
-    /// - If no groups exist at all, creates a fresh "默认路线" group containing all enabled nodes.
-    /// - If groups exist, never touches them when any group uses `dynamic_filter` or any static
-    ///   group still has >= 1 valid enabled member.
-    /// - When all existing groups are static and empty (0 valid enabled members), prefers refilling
-    ///   a clean static empty group (no custom `match_rules`, `!independent_routing`, no
-    ///   `dynamic_filter`, prioritizing names containing "默认路线" or "Default"); only creates a
-    ///   new "默认路线" group if every existing empty group has custom rules or independent routing.
+    /// Find persisted relay-only groups when no effective compiled role is available.
+    pub fn chain_only_group_ids(
+        groups: &[MultiGroup],
+        nodes: &[ProxyNode],
+        config: Option<&AppConfig>,
+    ) -> HashSet<String> {
+        let mut relays = HashSet::new();
+        for node in nodes.iter().filter(|node| node.enabled) {
+            match node.chain_dialer.as_ref() {
+                Some(ChainDialerTarget::Group { group_id }) => {
+                    relays.insert(group_id.trim().to_owned());
+                }
+                None => {
+                    if let Some(name) = node
+                        .raw_config
+                        .get("dialer-proxy")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty() && !is_preaccel_dialer_target(name))
+                    {
+                        relays.extend(groups.iter().filter_map(|group| {
+                            (group_route_name(group) == name).then(|| group.id.trim().to_owned())
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        extend_group_fallbacks(&mut relays, groups);
+        if relays.is_empty() {
+            return relays;
+        }
+
+        let mut route_targets = HashSet::new();
+        if let Some(cfg) = config {
+            if cfg.route_mode == RouteTargetMode::Group {
+                if let Some(active) = cfg.active_group_id.as_deref() {
+                    route_targets.insert(active.trim().to_owned());
+                }
+            }
+            let rules = &cfg.rules_override;
+            for target in rules
+                .global_prepend_rules
+                .iter()
+                .chain(&rules.global_append_rules)
+                .chain(&cfg.preaccel.campus_direct_domains)
+                .filter_map(|rule| extract_mihomo_rule_target(rule))
+            {
+                insert_route_target(&mut route_targets, groups, target);
+            }
+            if let Some(yaml) = rules.inline_override_yaml.as_deref() {
+                if let Ok(mut override_yaml) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(yaml)
+                {
+                    let _ = override_yaml.apply_merge();
+                    if let Some(rules) = override_yaml.get("rules").and_then(|rules| rules.as_sequence())
+                    {
+                        for target in rules
+                            .iter()
+                            .filter_map(|rule| rule.as_str())
+                            .filter_map(extract_mihomo_rule_target)
+                        {
+                            insert_route_target(&mut route_targets, groups, target);
+                        }
+                    }
+                }
+            }
+        }
+        for group in groups {
+            if group.independent_routing || !relays.contains(group.id.trim()) {
+                route_targets.insert(group.id.trim().to_owned());
+            }
+            for rule in &group.match_rules {
+                for expanded in expand_group_match_rule(rule, group_route_name(group)) {
+                    if let Some(target) = extract_mihomo_rule_target(&expanded) {
+                        insert_route_target(&mut route_targets, groups, target);
+                    }
+                }
+            }
+        }
+        extend_group_fallbacks(&mut route_targets, groups);
+        relays.retain(|id| !route_targets.contains(id));
+        relays
+    }
+
+    /// Ensure a usable default business group exists without refilling relay-only groups.
     pub fn ensure_default_group_if_empty(&self) -> CatResult<Option<String>> {
+        self.ensure_default_group_with_route_context(None, &HashSet::new())
+    }
+
+    pub fn ensure_default_group_with_route_context(
+        &self,
+        config: Option<&AppConfig>,
+        compiled_chain_only_ids: &HashSet<String>,
+    ) -> CatResult<Option<String>> {
         let enabled_nodes: Vec<ProxyNode> = self
             .list_nodes()?
             .into_iter()
@@ -122,6 +211,14 @@ impl Storage {
         }
 
         let groups = self.list_multi_groups()?;
+        let chain_only_ids = Self::chain_only_group_ids(&groups, &enabled_nodes, config);
+        let business_groups: Vec<_> = groups
+            .iter()
+            .filter(|group| {
+                let id = group.id.trim();
+                !chain_only_ids.contains(id) && !compiled_chain_only_ids.contains(id)
+            })
+            .collect();
         let member_node_ids: Vec<String> = enabled_nodes.iter().map(|n| n.id.clone()).collect();
         let enabled_id_set: HashSet<&str> = enabled_nodes.iter().map(|n| n.id.as_str()).collect();
         let snaps = self
@@ -130,14 +227,14 @@ impl Storage {
         let active_node_id = pick_smart_default_node_id(&enabled_nodes, Some(&snaps))
             .or_else(|| member_node_ids.first().cloned());
 
-        if !groups.is_empty() {
-            if groups
+        if !business_groups.is_empty() {
+            if business_groups
                 .iter()
                 .any(|g| g.mode == MultiGroupMode::ConditionalPool || g.dynamic_filter.is_some())
             {
                 return Ok(None);
             }
-            let has_usable_static_member = groups.iter().any(|g| {
+            let has_usable_static_member = business_groups.iter().any(|g| {
                 g.member_node_ids
                     .iter()
                     .any(|mid| enabled_id_set.contains(mid.as_str()))
@@ -152,14 +249,20 @@ impl Storage {
                     && !g.independent_routing
                     && g.match_rules.iter().all(|r| r.trim().is_empty())
             };
-            let reusable_target = groups
+            let reusable_target = business_groups
                 .iter()
+                .copied()
                 .find(|g| {
                     is_clean_static_empty(g)
                         && (g.name.contains("默认路线")
                             || g.name.to_ascii_lowercase().contains("default"))
                 })
-                .or_else(|| groups.iter().find(|g| is_clean_static_empty(g)));
+                .or_else(|| {
+                    business_groups
+                        .iter()
+                        .copied()
+                        .find(|g| is_clean_static_empty(g))
+                });
 
             if let Some(existing) = reusable_target {
                 let mut updated = existing.clone();
@@ -181,5 +284,101 @@ impl Storage {
         };
         self.upsert_multi_group(&group)?;
         Ok(Some(group.id))
+    }
+}
+
+fn group_route_name(group: &MultiGroup) -> &str {
+    let name = group.name.trim();
+    if name.is_empty() { group.id.trim() } else { name }
+}
+
+fn insert_route_target(targets: &mut HashSet<String>, groups: &[MultiGroup], name: &str) {
+    targets.extend(groups.iter().filter_map(|group| {
+        (group_route_name(group) == name).then(|| group.id.trim().to_owned())
+    }));
+}
+
+fn extend_group_fallbacks(ids: &mut HashSet<String>, groups: &[MultiGroup]) {
+    let mut pending: Vec<_> = ids.iter().cloned().collect();
+    while let Some(id) = pending.pop() {
+        if let Some(fallback) = groups
+            .iter()
+            .find(|group| group.id.trim() == id)
+            .and_then(|group| group.fallback_pool_id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if ids.insert(fallback.to_owned()) {
+                pending.push(fallback.to_owned());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stage46_tests {
+    use super::*;
+    use crate::models::SubscriptionRecord;
+
+    fn relay_group() -> MultiGroup {
+        MultiGroup {
+            id: "front".to_owned(),
+            name: "默认路线 Front".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    fn landing_node() -> ProxyNode {
+        ProxyNode {
+            id: "landing".to_owned(),
+            sub_id: "fixture".to_owned(),
+            name: "Landing".to_owned(),
+            protocol: "trojan".to_owned(),
+            server: "landing.example.invalid".to_owned(),
+            port: 443,
+            enabled: true,
+            chain_dialer: Some(ChainDialerTarget::Group {
+                group_id: "front".to_owned(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn automatic_default_group_does_not_refill_an_empty_relay_pool() {
+        let db = Storage::open_in_memory().unwrap();
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "fixture".to_owned(),
+            name: "Fixture".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        let front = relay_group();
+        db.upsert_multi_group(&front).unwrap();
+        db.upsert_node(&landing_node()).unwrap();
+
+        let business_id = db.ensure_default_group_if_empty().unwrap().unwrap();
+        assert_ne!(business_id, front.id);
+        let front_after = db.get_multi_group(&front.id).unwrap().unwrap();
+        assert!(front_after.member_node_ids.is_empty());
+        assert!(front_after.active_node_id.is_none());
+        assert_eq!(
+            db.get_multi_group(&business_id).unwrap().unwrap().member_node_ids,
+            vec!["landing".to_owned()]
+        );
+    }
+
+    #[test]
+    fn offline_lookup_preserves_a_relay_group_with_an_explicit_business_route() {
+        let front = relay_group();
+        let landing = landing_node();
+        assert_eq!(
+            Storage::chain_only_group_ids(std::slice::from_ref(&front), std::slice::from_ref(&landing), None),
+            HashSet::from([front.id.clone()])
+        );
+        let mut config = AppConfig::default();
+        config.rules_override.global_prepend_rules =
+            vec![format!("DOMAIN,service.example.invalid,{}", front.name)];
+        assert!(Storage::chain_only_group_ids(&[front], &[landing], Some(&config)).is_empty());
     }
 }

@@ -194,7 +194,7 @@ describe("GroupSidebarList - github_download template, match rules & store union
     const templates = extractCreateTemplates(sidebar.ast);
     assert.deepEqual(
       templates.map((t) => t.id),
-      ["manual", "wsf", "ai", "github_download", "download"]
+      ["manual", "wsf", "ai", "github_download", "download", "chain_relay"]
     );
 
     const gh = mustExist(
@@ -245,7 +245,7 @@ describe("GroupSidebarList - github_download template, match rules & store union
   });
 
   it("keeps CreateTemplateId, multiGroupCreateHint, and openMultiGroupCreate unions in strict lockstep", () => {
-    const expected = ["manual", "wsf", "ai", "github_download", "download"];
+    const expected = ["manual", "wsf", "ai", "github_download", "download", "chain_relay"];
 
     let createTemplateIdMembers: string[] = [];
     for (const stmt of sidebar.ast.statements) {
