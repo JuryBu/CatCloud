@@ -927,10 +927,10 @@ class ConfigCompilerTest {
     fun dynamicExcludeCidrsStrictlyFilterNonPublicIpsCapAt16AndParseHeaderMeta() {
         val relays = listOf(
             // Valid public literal relays (RFC 5737 & RFC 3849)
-            sampleRelay("r-pub1", "Pub-1", "anytls", "198.51.100.10"),
-            sampleRelay("r-pub2", "Pub-2", "anytls", "203.0.113.20"),
-            sampleRelay("r-pub-dup", "Pub-Dup", "trojan", "198.51.100.10"),
-            sampleRelay("r-pub-v6", "Pub-V6", "anytls", "2001:db8::10").copy(supportsIpv6 = true),
+            sampleRelay("r-pub1", "Pub-1", "anytls", "198.51.100.10").copy(priority = 1),
+            sampleRelay("r-pub2", "Pub-2", "anytls", "203.0.113.20").copy(priority = 2),
+            sampleRelay("r-pub-dup", "Pub-Dup", "trojan", "198.51.100.10").copy(priority = 3),
+            sampleRelay("r-pub-v6", "Pub-V6", "anytls", "2001:db8::10").copy(priority = 4, supportsIpv6 = true),
             // Forbidden non-public / hostname relays MUST be filtered out
             sampleRelay("r-dom", "Dom", "anytls", "relay.example.invalid"),
             sampleRelay("r-lo", "Lo", "anytls", "127.0.0.1"),
