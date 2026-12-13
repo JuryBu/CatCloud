@@ -9,7 +9,7 @@ use catcloud_core::models::MultiGroup;
 
 use super::chain_attribution::{
     ChainAttributionAction as Action, ChainAttributionOutcome as Outcome, ChainAttributionSummary,
-    assess, assess_live,
+    SegmentStatus, assess, assess_live,
 };
 use super::policy::{DualProbeHealth, dual_health_to_runtime};
 use crate::commands::{self, AppState, TopologyVersion};
@@ -206,6 +206,7 @@ pub(super) async fn evaluate_active(
         }
         _ => {}
     }
+    let assess_started_at = std::time::Instant::now();
     let summary = assess_live(state, node, version, health, urgent).await;
     apply_evidence(
         app,
@@ -216,6 +217,7 @@ pub(super) async fn evaluate_active(
         allow_front_switch,
         storm,
         Some(health),
+        assess_started_at,
     )
     .await
 }
@@ -227,8 +229,48 @@ pub(super) async fn evaluate_front_alert(
     version: TopologyVersion,
     storm: bool,
 ) {
+    let assess_started_at = std::time::Instant::now();
     let summary = assess(state, node, version, None, true).await;
-    apply_evidence(app, state, node, version, summary, true, storm, None).await;
+    apply_evidence(
+        app,
+        state,
+        node,
+        version,
+        summary,
+        true,
+        storm,
+        None,
+        assess_started_at,
+    )
+    .await;
+}
+
+fn cloud_incident_escalation(
+    summary: &ChainAttributionSummary,
+    storm: bool,
+    live: Option<DualProbeHealth>,
+    assess_started_at: std::time::Instant,
+) -> Option<(bool, bool, Option<std::time::Instant>)> {
+    let severe_live = storm || matches!(live, Some(DualProbeHealth::TotalFailure));
+    match summary.outcome {
+        Outcome::DomesticCloud => Some((true, false, None)),
+        Outcome::Inconclusive => {
+            let strong_cloud_hint = severe_live
+                && ((summary.local_network.status == SegmentStatus::Healthy
+                    && matches!(
+                        summary.domestic_cloud.status,
+                        SegmentStatus::Failed | SegmentStatus::Incomplete
+                    ))
+                    || summary.alternate_cloud_healthy);
+            Some((strong_cloud_hint, severe_live, None))
+        }
+        Outcome::TransientSelfHealed
+            if storm && matches!(live, Some(DualProbeHealth::TotalFailure)) =>
+        {
+            Some((true, false, Some(assess_started_at)))
+        }
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -241,6 +283,7 @@ async fn apply_evidence(
     allow_front_switch: bool,
     storm: bool,
     live: Option<DualProbeHealth>,
+    assess_started_at: std::time::Instant,
 ) -> Gate {
     let (_, topology) = state.routing_snapshot();
     if !state.is_routing_version(version)
@@ -267,16 +310,19 @@ async fn apply_evidence(
             );
             return Gate::Hold;
         }
-        if matches!(
-            summary.outcome,
-            Outcome::Inconclusive | Outcome::DomesticCloud
-        ) && state.chain_runtime.observe_failure(
-            version,
-            cloud,
-            node,
-            summary.outcome == Outcome::DomesticCloud,
-        ) {
-            state.watchdog_wake_notify.notify_one();
+        if let Some((confirmed, allow_repeated_single_exit, stale_suspected_at)) =
+            cloud_incident_escalation(&summary, storm, live, assess_started_at)
+        {
+            if state.chain_runtime.observe_cloud_incident(
+                version,
+                cloud,
+                node,
+                confirmed,
+                allow_repeated_single_exit,
+                stale_suspected_at,
+            ) {
+                state.watchdog_wake_notify.notify_one();
+            }
         }
         if state.chain_runtime.cloud_review_pending(version, cloud) {
             awaiting_cloud = true;
@@ -596,5 +642,161 @@ mod tests {
         after.route_selection_gen -= 1;
         after.topology_gen += 1;
         assert!(!same_switch(version, after));
+    }
+
+    #[test]
+    fn cloud_escalation_detects_degraded_domestic_cloud_and_stale_multiplexed_tunnel() {
+        use super::super::chain_attribution::ProbeSample;
+        let started = std::time::Instant::now();
+        let sample = |status: SegmentStatus, delay_ms: Option<u64>| {
+            let mut s = ProbeSample::default();
+            s.status = status;
+            s.delay_ms = delay_ms;
+            s
+        };
+        let make_summary = |outcome: Outcome,
+                            local: SegmentStatus,
+                            cloud: SegmentStatus,
+                            alt: SegmentStatus,
+                            alt_cloud_healthy: bool| {
+            ChainAttributionSummary {
+                outcome,
+                blame_allowed: false,
+                node_id: "exit-1".into(),
+                relay_group_id: None,
+                from_relay_id: None,
+                to_relay_id: None,
+                cloud_id: Some("cloud-sh".into()),
+                cloud_scope: None,
+                affinity_group_name: None,
+                cloud_selection_rechecked: true,
+                alternate_cloud_id: None,
+                business_group_id: None,
+                business_backup_id: None,
+                evidence_note: String::new(),
+                suggested_action: Action::KeepCurrent,
+                local_network: sample(local, (local == SegmentStatus::Healthy).then_some(15)),
+                domestic_cloud: sample(cloud, None),
+                front_path: ProbeSample::default(),
+                control_path: sample(SegmentStatus::Incomplete, None),
+                alternate_path: sample(alt, (alt == SegmentStatus::Healthy).then_some(480)),
+                business_backup_path: ProbeSample::default(),
+                landing_segment: ProbeSample::default(),
+                alternate_cloud_healthy: alt_cloud_healthy,
+            }
+        };
+
+        // 09:42 incident shape: healthy local net + incomplete domestic cloud + storm => immediate escalation.
+        let degraded_cloud = make_summary(
+            Outcome::Inconclusive,
+            SegmentStatus::Healthy,
+            SegmentStatus::Incomplete,
+            SegmentStatus::NotProbed,
+            false,
+        );
+        assert_eq!(
+            cloud_incident_escalation(
+                &degraded_cloud,
+                true,
+                Some(DualProbeHealth::TotalFailure),
+                started
+            ),
+            Some((true, true, None))
+        );
+
+        // 3-hop false-positive guard: alternate_path populated from healthy front_trials (same
+        // cloud!) MUST NOT set strong_cloud_hint when alternate_cloud_healthy is false.
+        let three_hop_front_alt = make_summary(
+            Outcome::Inconclusive,
+            SegmentStatus::Healthy,
+            SegmentStatus::Healthy,
+            SegmentStatus::Healthy,
+            false,
+        );
+        assert_eq!(
+            cloud_incident_escalation(
+                &three_hop_front_alt,
+                true,
+                Some(DualProbeHealth::TotalFailure),
+                started
+            ),
+            Some((false, true, None))
+        );
+
+        // True alternate cloud healthy in isolated probing escalates immediately.
+        let alternate_cloud_ok = make_summary(
+            Outcome::Inconclusive,
+            SegmentStatus::Healthy,
+            SegmentStatus::Healthy,
+            SegmentStatus::Healthy,
+            true,
+        );
+        assert_eq!(
+            cloud_incident_escalation(
+                &alternate_cloud_ok,
+                true,
+                Some(DualProbeHealth::TotalFailure),
+                started
+            ),
+            Some((true, true, None))
+        );
+
+        // Confirmed landing fault never triggers cross-cloud.
+        let landing_fault = make_summary(
+            Outcome::Landing,
+            SegmentStatus::Healthy,
+            SegmentStatus::Healthy,
+            SegmentStatus::Failed,
+            false,
+        );
+        assert_eq!(
+            cloud_incident_escalation(
+                &landing_fault,
+                true,
+                Some(DualProbeHealth::TotalFailure),
+                started
+            ),
+            None
+        );
+
+        // Stale multiplexed tunnel: isolated probe self-healed while live storm + total failure persist.
+        let stale_mux = make_summary(
+            Outcome::TransientSelfHealed,
+            SegmentStatus::Healthy,
+            SegmentStatus::Healthy,
+            SegmentStatus::NotProbed,
+            false,
+        );
+        assert_eq!(
+            cloud_incident_escalation(
+                &stale_mux,
+                true,
+                Some(DualProbeHealth::TotalFailure),
+                started
+            ),
+            Some((true, false, Some(started)))
+        );
+        // Transient self-heal without BOTH live storm and total failure must not trigger cross-cloud.
+        assert_eq!(
+            cloud_incident_escalation(
+                &stale_mux,
+                false,
+                Some(DualProbeHealth::TotalFailure),
+                started
+            ),
+            None
+        );
+        assert_eq!(
+            cloud_incident_escalation(
+                &stale_mux,
+                true,
+                Some(DualProbeHealth::Degraded {
+                    passed_delay_ms: 200,
+                    failed_source: "Google",
+                }),
+                started
+            ),
+            None
+        );
     }
 }

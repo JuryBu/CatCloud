@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.7] - 2026-12-13
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.7-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.7-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.7-windows-arm64-setup.exe` 或 `CatCloud-0.3.7-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.7-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.7-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 跨云故障秒级精准切备与旧中转滞留连接彻底清退
+- **打通隔离归因与跨云验证预算死锁，杜绝慢冷启动降级为「证据不足」**：
+  - 将物理网卡隔离核心冷启动预算（`CHAIN_PROBE_PINNED_START_BUDGET` `900ms -> 2000ms`、`CONTROLLER_QUERY_TIMEOUT` `300ms -> 500ms`）、分层归因总预算与跨云复核总预算（`3500ms -> 6500ms`）以及国内快测预留全链路对齐，确保 Windows 隔离核冷启后始终保留完整双源 1800ms 采样窗口，坏中转超时准确判为 `Failed` 而非 `Incomplete` 早退。
+  - 修复快测单边未知结果塌缩为 `NotProbed` 的诊断盲区，并在 UI 归因条中安全回填可观测备选整链状态，同时严格隔离 `alternate_cloud_healthy` 防止三跳前置试探反向误判国内云。
+- **单出口风暴与复用会话吊死快速自愈，彻底消除跨云重试锁死海外看门狗**：
+  - 常规跨云验证在活跃断流风暴期间跳过易抖动假通的 550ms 单源快检并补齐 `expected` 状态校验，隔离探测锁争用前主动抢占低优先级后台维护且锁忙不浪费 10s 冷却槽。
+  - 针对单活跃出口在复用连接吊死（外层日志不暴露中转 IP）或国内中转自身半残丢包场景，新增基于国内段健康证据与同路由代次连续复发锚点的受控跨云升级，以及面向多隧道下行停滞的精确 `exact_peer` 旧 `Inner` 会话清理回退。
+  - 重构 `cross_cloud::run_forced_tick` 重试状态机：仅在锁忙/暂态异常时挂起短重试（独立收紧为 15s 总窗与 4s 短重查，并防止短重查放大常规海外巡检），确定性非云故障或全云不可达时立即释放 `cloud_review_pending` 并允许常规国内巡检继续触发 `DIRECT` 保通。
+- **切云后双确认全量清退滞留隧道**：
+  - 跨云切备确认并立即刷新界面与托盘状态后，采用「路由代次 + 实时控制器选择」双确认的两趟清连机制，覆盖验证窗口及切换瞬时新建进旧坏中转的全部全局残留连接（含 +1s 时钟/在途慢拨号宽限，严格排除亲和组、`DIRECT`/`REJECT` 与新中转，且第二趟仅跳过实际关闭成功或已消失的连接），并在日志中输出实际断开条数。
+
 ## [0.3.6] - 2026-12-13
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

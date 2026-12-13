@@ -13,7 +13,7 @@ use tokio::time::{Instant as Deadline, timeout_at};
 use super::old_sessions::FrozenGlobal;
 use crate::commands::{self, AppState};
 use crate::watchdog::chain_probe::{
-    PathObservation, ProbePath, compare_paths, live_control_failed,
+    PathObservation, ProbePath, compare_paths, compare_paths_detailed, live_control_failed,
 };
 
 use super::super::WATCHDOG_PROBE_PRIMARY_URL;
@@ -25,8 +25,8 @@ use super::{
     select_guard_target_confirmed,
 };
 
-pub(super) const BUDGET: Duration = Duration::from_millis(3500);
-const ROUTE_RECHECK_RESERVE: Duration = Duration::from_millis(200);
+pub(super) const BUDGET: Duration = Duration::from_millis(6500);
+const ROUTE_RECHECK_RESERVE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy)]
 pub(super) struct Controller<'a> {
@@ -100,6 +100,27 @@ pub(super) struct VerifiedBackup {
 enum Comparison {
     ControlHealthy,
     Verified(VerifiedBackup),
+}
+
+enum VerifyOutcome {
+    Busy,
+    NotCloudFault,
+    Decided(Comparison),
+}
+
+enum ForcedEvidence {
+    RetryPending,
+    NotCloudFault,
+    Ready {
+        selected: String,
+        fallback: Option<String>,
+        current: String,
+        reference: reference::Reference,
+        comparison: Comparison,
+        frozen: FrozenGlobal,
+        stale_at: Option<Instant>,
+        from_stale_hint: bool,
+    },
 }
 
 pub(super) fn should_enter(force_cross_cloud: bool, ordinary_due: bool) -> bool {
@@ -186,19 +207,21 @@ async fn verify(
     control: Candidate<'_>,
     backups: &[Candidate<'_>],
     deadline: Deadline,
-) -> Option<Comparison> {
-    let sample_by = comparison_deadline(deadline, Deadline::now())?;
+) -> VerifyOutcome {
+    let Some(sample_by) = comparison_deadline(deadline, Deadline::now()) else {
+        return VerifyOutcome::Busy;
+    };
     if !retry_due(
         guard.last_cross_cloud_start.as_ref(),
         control.name,
         Instant::now(),
     ) || busy(st)
     {
-        return None;
+        return VerifyOutcome::Busy;
     }
     let (_, topology) = st.routing_snapshot();
     if !topology.matches_probe_relay(control.name, control.relay) {
-        return None;
+        return VerifyOutcome::NotCloudFault;
     }
     let backups: Vec<_> = backups
         .iter()
@@ -207,12 +230,20 @@ async fn verify(
         .collect();
     let paths = comparison_paths(reference, control, &backups);
     if paths.is_empty() {
-        return None;
+        return VerifyOutcome::NotCloudFault;
+    }
+    let (samples, lock_busy) = compare_paths_detailed(st, paths, sample_by).await;
+    if lock_busy {
+        return VerifyOutcome::Busy;
     }
     guard.last_cross_cloud_start = Some((control.name.to_owned(), Instant::now()));
-    let samples = compare_paths(st, paths, sample_by).await;
-    let (control, alternatives) = samples.split_first()?;
-    adjudicate(control, alternatives)
+    let Some((control, alternatives)) = samples.split_first() else {
+        return VerifyOutcome::NotCloudFault;
+    };
+    match adjudicate(control, alternatives) {
+        Some(comparison) => VerifyOutcome::Decided(comparison),
+        None => VerifyOutcome::NotCloudFault,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -226,6 +257,7 @@ pub(super) async fn verify_ordinary(
     control: Candidate<'_>,
     backups: &[Candidate<'_>],
     active_endpoint_hit: bool,
+    has_pending_storms: bool,
 ) -> Option<(Option<VerifiedBackup>, String)> {
     let deadline = Deadline::now() + BUDGET;
     timeout_at(deadline, async {
@@ -233,7 +265,9 @@ pub(super) async fn verify_ordinary(
         if !controller.confirms_reference(&reference).await {
             return None;
         }
-        if !active_endpoint_hit
+        // Skip the single-source 550ms shortcut whenever a live relay endpoint alert OR session
+        // storm is active so intermittent jitter never falsely clears a dying relay for 6 minutes.
+        if !(active_endpoint_hit || has_pending_storms)
             && timeout_at(
                 Deadline::now() + Duration::from_millis(650),
                 probe_relay_domestic_delay_ms(
@@ -253,7 +287,11 @@ pub(super) async fn verify_ordinary(
         {
             return Some((None, reference.node.name));
         }
-        let comparison = verify(st, guard, &reference.node, control, backups, deadline).await?;
+        let VerifyOutcome::Decided(comparison) =
+            verify(st, guard, &reference.node, control, backups, deadline).await
+        else {
+            return None;
+        };
         let verified = match comparison {
             Comparison::ControlHealthy => None,
             Comparison::Verified(verified) => Some(verified),
@@ -401,47 +439,87 @@ pub(super) async fn run_forced_tick(
     requested: Option<&super::super::chain_runtime::CrossCloudTarget>,
     guard: &mut PreAccelGuardState,
 ) -> PreAccelGuardTickOutcome {
-    guard.cross_cloud_retry_pending = true;
+    guard.cross_cloud_retry_pending = false;
     if busy(st) {
+        guard.cross_cloud_retry_pending = true;
         return PreAccelGuardTickOutcome::Noop;
     }
     let deadline = Deadline::now() + BUDGET;
     let version = st.routing_snapshot().0;
+    let update_action = |action| {
+        if let Some(target) = requested {
+            st.chain_runtime
+                .record_action(&st.paths.runtime_dir, version, &target.node_id, action);
+        }
+    };
     let evidence = timeout_at(deadline, async {
-        let mut relays = st
-            .storage
-            .try_lock()
-            .ok()?
-            .list_preaccel_relays(true)
-            .ok()?;
+        let relays_res = {
+            let Ok(db) = st.storage.try_lock() else {
+                return ForcedEvidence::RetryPending;
+            };
+            db.list_preaccel_relays(true)
+        };
+        let Ok(mut relays) = relays_res else {
+            return ForcedEvidence::NotCloudFault;
+        };
         relays.sort_by(|left, right| {
             left.priority
                 .cmp(&right.priority)
                 .then_with(|| left.id.cmp(&right.id))
         });
         let lookup = build_compiled_relay_lookup(&relays);
-        let selector = controller.get(PREACCEL_SELECT_GROUP).await?;
-        let selected = selector.now?;
+        let Some(selector) = controller.get(PREACCEL_SELECT_GROUP).await else {
+            return ForcedEvidence::RetryPending;
+        };
+        let Some(selected) = selector.now else {
+            return ForcedEvidence::NotCloudFault;
+        };
         let fallback = if selected == PREACCEL_FALLBACK_GROUP {
-            Some(controller.get(PREACCEL_FALLBACK_GROUP).await?.now?)
+            let Some(fb) = controller.get(PREACCEL_FALLBACK_GROUP).await.and_then(|g| g.now) else {
+                return ForcedEvidence::RetryPending;
+            };
+            Some(fb)
         } else {
             None
         };
         let current = match fallback.as_deref() {
             Some(PREACCEL_LB_GROUP) => {
-                let members = controller.get(PREACCEL_LB_GROUP).await?.all;
-                pick_alerted_member(&members, &lookup, &relays, alerts).await?
+                let Some(lb_group) = controller.get(PREACCEL_LB_GROUP).await else {
+                    return ForcedEvidence::RetryPending;
+                };
+                let members = lb_group.all;
+                // Prefer matching an explicit `requested.cloud_id` first so an unrelated relay
+                // dial alert on another LB member never swallows the requested review.
+                let matched_requested = requested.and_then(|req| {
+                    members
+                        .iter()
+                        .find(|name| {
+                            lookup
+                                .get(name.as_str())
+                                .is_some_and(|relay| relay.id == req.cloud_id)
+                        })
+                        .cloned()
+                });
+                match matched_requested {
+                    Some(name) => name,
+                    None => match pick_alerted_member(&members, &lookup, &relays, alerts).await {
+                        Some(name) => name,
+                        None => return ForcedEvidence::NotCloudFault,
+                    },
+                }
             }
             Some(current) => current.to_owned(),
             None => selected.clone(),
         };
+        let Some(&relay) = lookup.get(&current) else {
+            return ForcedEvidence::NotCloudFault;
+        };
         let control = Candidate {
             name: &current,
-            relay: *lookup.get(&current)?,
+            relay,
         };
         if requested.is_some_and(|request| request.cloud_id != control.relay.id) {
-            guard.cross_cloud_retry_pending = false;
-            return None;
+            return ForcedEvidence::NotCloudFault;
         }
         let mut matching_alert = None;
         if !alerts.is_empty() {
@@ -453,8 +531,7 @@ pub(super) async fn run_forced_tick(
                 matching_alert = endpoints.iter().find_map(|endpoint| alerts.get(endpoint));
             }
             if requested.is_none() && matching_alert.is_none() {
-                guard.cross_cloud_retry_pending = false;
-                return None;
+                return ForcedEvidence::NotCloudFault;
             }
         }
         let mut alternatives: Vec<_> = selector
@@ -476,31 +553,44 @@ pub(super) async fn run_forced_tick(
         alternatives.sort_by_key(|candidate| {
             catcloud_core::preaccel::generator::is_relay_throughput_degraded(candidate.relay)
         });
-        let reference = reference::select(
+        let Some(reference) = reference::select(
             st,
             cfg,
             control.relay.supports_ipv6,
             true,
             requested.map(|request| request.node_id.as_str()),
-        )?;
+        ) else {
+            return ForcedEvidence::NotCloudFault;
+        };
         if !controller.confirms_reference(&reference).await {
-            return None;
+            return ForcedEvidence::NotCloudFault;
         }
         if !retry_due(
             guard.last_cross_cloud_start.as_ref(),
             &current,
             Instant::now(),
         ) {
-            return None;
+            return ForcedEvidence::RetryPending;
         }
         let frozen = FrozenGlobal::capture(st, &current).await;
-        let io_report = matching_alert
+        let alert_io_report = matching_alert
             .filter(|alert| {
                 alert.repeated_io
                     && alert.triggered_at.elapsed() <= super::super::WATCHDOG_RELAY_DIAL_ALERT_TTL
                     && fallback.as_deref() != Some(PREACCEL_LB_GROUP)
             })
             .map(|alert| alert.triggered_at);
+        let hint_io_report = requested
+            .and_then(|request| request.stale_suspected_at)
+            .filter(|at| {
+                at.elapsed() <= super::super::WATCHDOG_RELAY_DIAL_ALERT_TTL
+                    && fallback.as_deref() != Some(PREACCEL_LB_GROUP)
+            });
+        let (io_report, from_stale_hint) = match (alert_io_report, hint_io_report) {
+            (Some(at), hint) => (Some(at), hint.is_some()),
+            (None, Some(at)) => (Some(at), true),
+            (None, None) => (None, false),
+        };
         let live_test = async {
             let reported = io_report?;
             let name = commands::percent_encode_path_segment(&reference.compiled);
@@ -517,32 +607,54 @@ pub(super) async fn run_forced_tick(
             .await
             .then_some(reported)
         };
-        let (comparison, stale_at) = tokio::join!(
+        let (verify_outcome, stale_at) = tokio::join!(
             verify(st, guard, &reference.node, control, &alternatives, deadline),
             live_test,
         );
-        Some((
-            selected,
-            fallback,
-            current,
-            reference,
-            comparison?,
-            frozen,
-            stale_at,
-        ))
+        match verify_outcome {
+            VerifyOutcome::Busy => ForcedEvidence::RetryPending,
+            VerifyOutcome::NotCloudFault => ForcedEvidence::NotCloudFault,
+            VerifyOutcome::Decided(comparison) => ForcedEvidence::Ready {
+                selected,
+                fallback,
+                current,
+                reference,
+                comparison,
+                frozen,
+                stale_at,
+                from_stale_hint,
+            },
+        }
     })
     .await
-    .ok()
-    .flatten();
+    .unwrap_or(ForcedEvidence::RetryPending);
     if !st.is_routing_version(version) {
-        guard.cross_cloud_retry_pending = false;
         return PreAccelGuardTickOutcome::Noop;
     }
-    let Some((selected, fallback, current, reference, comparison, frozen, stale_at)) = evidence
+    let ForcedEvidence::Ready {
+        selected,
+        fallback,
+        current,
+        reference,
+        comparison,
+        frozen,
+        stale_at,
+        from_stale_hint,
+    } = evidence
     else {
+        match evidence {
+            ForcedEvidence::RetryPending => {
+                guard.cross_cloud_retry_pending = true;
+            }
+            ForcedEvidence::NotCloudFault => {
+                update_action("cloud_not_blamed");
+            }
+            ForcedEvidence::Ready { .. } => unreachable!(),
+        }
         return PreAccelGuardTickOutcome::Noop;
     };
     let Ok(config_guard) = st.config_transition_lock.try_lock() else {
+        guard.cross_cloud_retry_pending = true;
         return PreAccelGuardTickOutcome::Noop;
     };
     let current_route = timeout_at(deadline, async {
@@ -567,22 +679,14 @@ pub(super) async fn run_forced_tick(
     .await
     .unwrap_or(false);
     if !st.is_routing_version(version) {
-        guard.cross_cloud_retry_pending = false;
         return PreAccelGuardTickOutcome::Noop;
     }
     if !current_route || busy(st) {
         return PreAccelGuardTickOutcome::Noop;
     }
 
-    guard.cross_cloud_retry_pending = false;
     let now = Instant::now();
     guard.last_e2e_verify_at = Some(now);
-    let update_action = |action| {
-        if let Some(target) = requested {
-            st.chain_runtime
-                .record_action(&st.paths.runtime_dir, version, &target.node_id, action);
-        }
-    };
     let Comparison::Verified(verified) = comparison else {
         drop(config_guard);
         let Some(reported) = stale_at else {
@@ -590,23 +694,24 @@ pub(super) async fn run_forced_tick(
             return PreAccelGuardTickOutcome::Noop;
         };
         let closed = frozen
-            .drain(
+            .drain_stale_for_peer(
                 st,
                 version,
                 &current,
-                None,
-                Some((&reference.node, reported)),
+                &reference.node,
+                reported,
+                from_stale_hint,
             )
             .await;
         if closed == 0 {
-            guard.cross_cloud_retry_pending = true;
+            update_action("stale_inner_not_found");
             return PreAccelGuardTickOutcome::Noop;
         }
         update_action("stale_inner_closed");
         st.log_app_event(
             "warning",
             "国内提速",
-            "新建连接正常，现役线路双源失败，已关闭该出口对应的旧中转隧道，等待复测",
+            &format!("新建连接正常，现役线路双源失败，已关闭该出口对应的旧中转隧道 {closed} 条，等待复测"),
         );
         commands::emit_runtime_snapshot(app, st);
         return PreAccelGuardTickOutcome::MitigatedFaultyRelay;
@@ -630,6 +735,7 @@ pub(super) async fn run_forced_tick(
         update_action("reconcile_cloud");
         return PreAccelGuardTickOutcome::FaultyRelayObserved;
     }
+    let switch_confirmed_utc = chrono::Utc::now();
 
     guard.pinned_backup_by_guard = Some(verified.name.clone());
     guard.degraded_to_direct_by_guard = false;
@@ -651,24 +757,38 @@ pub(super) async fn run_forced_tick(
     let switched_version = st.routing_snapshot().0;
     drop(config_guard);
     update_action("cloud_switched");
+    // Refresh relay state & tray immediately so the user sees the new relay without waiting for
+    // the post-switch drain follow-up pass.
+    commands::emit_relays_updated(app);
+    commands::refresh_tray(app, st);
     let closed = frozen
-        .drain(st, switched_version, &current, Some(&verified.name), None)
+        .drain_after_switch(
+            st,
+            controller,
+            switched_version,
+            &current,
+            &verified.name,
+            switch_confirmed_utc,
+        )
         .await;
     if closed > 0 {
         guard.drained_degraded_relays.insert(current.clone());
         guard.last_hold_drain_at = Some(Instant::now());
     }
+    let drain_suffix = if closed > 0 {
+        format!("，已断开旧中转残留连接 {closed} 条")
+    } else {
+        String::new()
+    };
     st.log_app_event(
         "warning",
         "国内提速",
         &format!(
-            "同一出口跨云双源复核：中转「{current}」失败，已切至实测可达的「{}」（海外探测 {} ms）",
+            "同一出口跨云双源复核：中转「{current}」失败，已切至实测可达的「{}」（海外探测 {} ms{drain_suffix}）",
             verified.name, verified.overseas_rtt_ms,
         ),
     );
     commands::emit_runtime_snapshot(app, st);
-    commands::emit_relays_updated(app);
-    commands::refresh_tray(app, st);
     PreAccelGuardTickOutcome::MitigatedFaultyRelay
 }
 
@@ -947,5 +1067,56 @@ mod tests {
             affinity
         ]));
         assert!(!global_drain_chain(&["A".into(), "DIRECT".into()]));
+    }
+
+    #[test]
+    fn cross_cloud_budget_preserves_full_isolated_probe_window_for_ordinary_and_forced_ticks() {
+        use crate::watchdog::chain_probe::{
+            FULL_WINDOW_MIN_REMAINING, PROBE_CLEANUP_RESERVE, has_full_sample_window,
+        };
+        use catcloud_core::probe::isolated_runner::{
+            CHAIN_PROBE_CONTROLLER_QUERY_TIMEOUT, CHAIN_PROBE_INTERFACE_LOOKUP_BUDGET,
+            CHAIN_PROBE_PINNED_START_BUDGET,
+        };
+
+        let realistic_cold_spawn = Duration::from_millis(1200);
+        assert!(
+            CHAIN_PROBE_PINNED_START_BUDGET
+                >= realistic_cold_spawn + CHAIN_PROBE_CONTROLLER_QUERY_TIMEOUT
+        );
+        // Worst pre-verify overhead across both ordinary (650ms precheck) and forced (350ms
+        // capture + DNS/controller lookups ~600ms) ticks.
+        let pre_verify_overhead = Duration::from_millis(950);
+        let remaining = BUDGET
+            .checked_sub(
+                ROUTE_RECHECK_RESERVE
+                    + PROBE_CLEANUP_RESERVE
+                    + pre_verify_overhead
+                    + CHAIN_PROBE_INTERFACE_LOOKUP_BUDGET
+                    + CHAIN_PROBE_CONTROLLER_QUERY_TIMEOUT
+                    + realistic_cold_spawn,
+            )
+            .expect("cross_cloud::BUDGET must exceed pre-verify overhead + cold spawn + reserves");
+        assert!(
+            remaining >= FULL_WINDOW_MIN_REMAINING && has_full_sample_window(remaining),
+            "remaining cross-cloud window {:?} must yield full sample_window (>= {:?})",
+            remaining,
+            FULL_WINDOW_MIN_REMAINING
+        );
+    }
+
+    #[test]
+    fn all_clouds_failed_adjudication_is_not_cloud_fault_and_never_retries_forever() {
+        // When the overseas exit itself is dead, both the active cloud and every backup cloud
+        // fail cleanly (Some(false)). `adjudicate` returns None so `verify` yields `NotCloudFault`
+        // rather than `Busy`, releasing `cloud_review_pending` immediately instead of locking out
+        // overseas failover.
+        let control_dead = observation("A", true, Some(false));
+        let backups_dead = [
+            observation("B", true, Some(false)),
+            observation("C", true, Some(false)),
+        ];
+        assert!(adjudicate(&control_dead, &backups_dead).is_none());
+        assert!(adjudicate(&control_dead, &[]).is_none());
     }
 }

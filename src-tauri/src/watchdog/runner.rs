@@ -104,6 +104,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
         };
 
         const ALL_CANDIDATES_FAILED_BACKOFF: Duration = Duration::from_secs(180);
+        const DEFERRED_CROSS_CLOUD_MAX_WINDOW: Duration = Duration::from_secs(15);
+        const DEFERRED_CROSS_CLOUD_SLEEP_CAP: Duration = Duration::from_secs(4);
 
         let mut consecutive_fail_counts: HashMap<String, u32> = HashMap::new();
         let mut consecutive_degraded_counts: HashMap<String, u32> = HashMap::new();
@@ -121,16 +123,22 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
         }
 
         loop {
+            let deferred_wake = deferred_cross_cloud.is_some();
+            let sleep_duration = if deferred_wake {
+                DEFERRED_CROSS_CLOUD_SLEEP_CAP
+            } else {
+                Duration::from_secs(WATCHDOG_INTERVAL_SECS)
+            };
             let wake_notify = app_h
                 .try_state::<AppState>()
                 .map(|st| Arc::clone(&st.watchdog_wake_notify));
             let woken_by_signal = if let Some(ref notify) = wake_notify {
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(WATCHDOG_INTERVAL_SECS)) => false,
+                    _ = tokio::time::sleep(sleep_duration) => false,
                     _ = notify.notified() => true,
                 }
             } else {
-                tokio::time::sleep(Duration::from_secs(WATCHDOG_INTERVAL_SECS)).await;
+                tokio::time::sleep(sleep_duration).await;
                 false
             };
 
@@ -157,6 +165,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 let _ = st.drain_session_storm_alerts();
                 let _ = st.drain_l1_stall_alerts();
                 let _ = st.drain_relay_dial_alerts();
+                if let Some((prev_version, _)) = deferred_cross_cloud.take() {
+                    st.chain_runtime.finish_cloud_review(prev_version);
+                }
+                deferred_target = None;
+                deferred_relay_alerts.clear();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 preaccel_guard_state.reset();
@@ -167,6 +180,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 let _ = st.drain_session_storm_alerts();
                 let _ = st.drain_l1_stall_alerts();
                 let _ = st.drain_relay_dial_alerts();
+                if let Some((prev_version, _)) = deferred_cross_cloud.take() {
+                    st.chain_runtime.finish_cloud_review(prev_version);
+                }
+                deferred_target = None;
+                deferred_relay_alerts.clear();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 preaccel_guard_state.reset();
@@ -177,6 +195,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 let _ = st.drain_session_storm_alerts();
                 let _ = st.drain_l1_stall_alerts();
                 let _ = st.drain_relay_dial_alerts();
+                if let Some((prev_version, _)) = deferred_cross_cloud.take() {
+                    st.chain_runtime.finish_cloud_review(prev_version);
+                }
+                deferred_target = None;
+                deferred_relay_alerts.clear();
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 preaccel_guard_state.reset();
@@ -187,10 +210,14 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             let mut pending_l1_stalls = st.drain_l1_stall_alerts();
             let start_version = st.routing_snapshot().0;
             let mut pending_relay_dial_alerts = st.drain_relay_dial_alerts();
-            let retry = deferred_cross_cloud.take().filter(|(version, until)| {
+            let prev_deferred = deferred_cross_cloud.take();
+            let retry = prev_deferred.filter(|(version, until)| {
                 start_version == *version && Instant::now() < *until
             });
             if retry.is_none() && deferred_target.take().is_some() {
+                if let Some((prev_version, _)) = prev_deferred {
+                    st.chain_runtime.finish_cloud_review(prev_version);
+                }
                 st.chain_runtime.finish_cloud_review(start_version);
             }
             if retry.is_some() {
@@ -248,7 +275,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 if preaccel_guard_state.cross_cloud_retry_pending() && st.is_routing_version(start_version) {
                     deferred_cross_cloud = retry.or_else(|| Some((
                         start_version,
-                        Instant::now() + super::WATCHDOG_RELAY_DIAL_ALERT_TTL,
+                        Instant::now() + DEFERRED_CROSS_CLOUD_MAX_WINDOW,
                     )));
                     deferred_relay_alerts = pending_relay_dial_alerts;
                     deferred_target = requested;
@@ -284,16 +311,19 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             }
 
             // Skip overseas probing on this tick if we were only woken by a signal whose alerts
-            // have already cleared, or if the domestic relay just switched/degraded (give the
-            // newly selected relay / DIRECT path one tick to settle before judging exits).
+            // have already cleared, if a deferred cross-cloud retry is armed with no new urgent
+            // overseas alerts (so a slow routine sweep never burns the 15s cross-cloud retry
+            // window or amplifies 4s retries into full sweeps), or if the domestic relay just
+            // switched/degraded.
             if !has_sub_reconcile
-                && should_skip_tick_after_wake(
-                    woken_by_signal,
-                    has_pending_storms,
-                    has_pending_l1_stalls,
-                    relay_guard_outcome == PreAccelGuardTickOutcome::MitigatedFaultyRelay
-                        && !has_urgent_alerts,
-                )
+                && ((deferred_cross_cloud.is_some() && !has_urgent_alerts)
+                    || should_skip_tick_after_wake(
+                        woken_by_signal,
+                        has_pending_storms,
+                        has_pending_l1_stalls,
+                        relay_guard_outcome == PreAccelGuardTickOutcome::MitigatedFaultyRelay
+                            && !has_urgent_alerts,
+                    ))
             {
                 requeue_pending_l1_stalls(&st, std::mem::take(&mut pending_l1_stalls));
                 continue;

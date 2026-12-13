@@ -19,10 +19,10 @@ use self::controller::Controller;
 use super::chain_probe::compare_paths;
 use super::policy::DualProbeHealth;
 
-const TOTAL_BUDGET: Duration = Duration::from_millis(3500);
+const TOTAL_BUDGET: Duration = Duration::from_millis(6500);
 const SNAPSHOT_BUDGET: Duration = Duration::from_millis(450);
-const FAST_PROBE_BUDGET: Duration = Duration::from_millis(750);
-const READBACK_RESERVE: Duration = Duration::from_millis(250);
+const FAST_PROBE_BUDGET: Duration = Duration::from_millis(1100);
+const READBACK_RESERVE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -123,6 +123,10 @@ pub(crate) struct ChainAttributionSummary {
     pub alternate_path: ProbeSample,
     pub business_backup_path: ProbeSample,
     pub landing_segment: ProbeSample,
+    /// True strictly when an alternate domestic cloud trial succeeded end-to-end in isolated
+    /// probing (never populated from `front_trials`, preventing 3-hop false-positive cloud blame).
+    #[serde(skip)]
+    pub(crate) alternate_cloud_healthy: bool,
 }
 
 impl ChainAttributionSummary {
@@ -150,6 +154,7 @@ impl ChainAttributionSummary {
             alternate_path: ProbeSample::default(),
             business_backup_path: ProbeSample::default(),
             landing_segment: ProbeSample::default(),
+            alternate_cloud_healthy: false,
         }
     }
 }
@@ -203,11 +208,11 @@ pub(super) async fn assess(
         if stable(st, expected, config_generation) {
             if let Some(mut earlier) = first_snapshot {
                 earlier.evidence_note =
-                    "归因超过 3.5 秒，仅保留首次快照中的国内云供短窗复核".into();
+                    "归因超过 6.5 秒，仅保留首次快照中的国内云供短窗复核".into();
                 return earlier;
             }
         }
-        ChainAttributionSummary::inconclusive(node_id, "归因超过 3.5 秒，未取得完整证据")
+        ChainAttributionSummary::inconclusive(node_id, "归因超过 6.5 秒，未取得完整证据")
     })
 }
 
@@ -336,6 +341,10 @@ async fn collect(
     );
     let blame_allowed = decision.outcome == ChainAttributionOutcome::Landing
         && matches!(health, Some(DualProbeHealth::TotalFailure));
+    let alternate_cloud_healthy = observed
+        .cloud_trials
+        .iter()
+        .any(|trial| trial.full_path.is_healthy());
     let alternate_path = if let Some(id) = decision.cloud {
         observed
             .cloud_trials
@@ -355,7 +364,32 @@ async fn collect(
             .find(|trial| trial.full_path.is_healthy())
             .map(|trial| trial.full_path)
     } else {
-        None
+        // Diagnostic-only display fallback for UI visibility; routing escalation reads
+        // `alternate_cloud_healthy` exclusively so 3-hop front trials never blame the cloud.
+        observed
+            .cloud_trials
+            .iter()
+            .find(|trial| trial.full_path.is_healthy())
+            .or_else(|| {
+                observed
+                    .cloud_trials
+                    .iter()
+                    .find(|trial| trial.full_path.status != SegmentStatus::NotProbed)
+            })
+            .map(|trial| trial.full_path)
+            .or_else(|| {
+                observed
+                    .front_trials
+                    .iter()
+                    .find(|trial| trial.full_path.is_healthy())
+                    .or_else(|| {
+                        observed
+                            .front_trials
+                            .iter()
+                            .find(|trial| trial.full_path.status != SegmentStatus::NotProbed)
+                    })
+                    .map(|trial| trial.full_path)
+            })
     }
     .unwrap_or_default();
     let suggested_action = if decision.outcome == ChainAttributionOutcome::Landing && !blame_allowed
@@ -377,6 +411,7 @@ async fn collect(
     result.control_path = observed.control;
     result.alternate_path = alternate_path;
     result.business_backup_path = observed.reference;
+    result.alternate_cloud_healthy = alternate_cloud_healthy;
     result
 }
 

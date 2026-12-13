@@ -562,3 +562,39 @@ fn forced_preaccel_does_not_admit_ipv4_only_cloud_for_ipv6_only_entry() {
     let (evidence, _) = matrix.evidence(Vec::new(), &fast, &routes.current);
     assert!(!evidence.cloud_trials_exhaustive);
 }
+
+#[test]
+fn attribution_budget_preserves_full_isolated_probe_window_after_windows_cold_start() {
+    use crate::watchdog::chain_probe::{
+        FULL_WINDOW_MIN_REMAINING, PROBE_CLEANUP_RESERVE, has_full_sample_window,
+    };
+    use catcloud_core::probe::isolated_runner::{
+        CHAIN_PROBE_CONTROLLER_QUERY_TIMEOUT, CHAIN_PROBE_INTERFACE_LOOKUP_BUDGET,
+        CHAIN_PROBE_PINNED_START_BUDGET,
+    };
+    use std::time::Duration;
+
+    let realistic_cold_spawn = Duration::from_millis(1200);
+    assert!(
+        CHAIN_PROBE_PINNED_START_BUDGET
+            >= realistic_cold_spawn + CHAIN_PROBE_CONTROLLER_QUERY_TIMEOUT,
+        "pinned start budget {:?} must cover realistic cold spawn + controller readback",
+        CHAIN_PROBE_PINNED_START_BUDGET
+    );
+    let worst_overhead = super::SNAPSHOT_BUDGET
+        + super::FAST_PROBE_BUDGET
+        + super::READBACK_RESERVE
+        + PROBE_CLEANUP_RESERVE
+        + CHAIN_PROBE_INTERFACE_LOOKUP_BUDGET
+        + CHAIN_PROBE_CONTROLLER_QUERY_TIMEOUT;
+    let remaining_for_sampling = super::TOTAL_BUDGET
+        .checked_sub(worst_overhead + realistic_cold_spawn)
+        .expect("TOTAL_BUDGET must exceed worst overhead plus isolated core cold spawn");
+    assert!(
+        remaining_for_sampling >= FULL_WINDOW_MIN_REMAINING
+            && has_full_sample_window(remaining_for_sampling),
+        "remaining sampling window {:?} must yield a full sample_window (>= {:?}) so 504 timeouts stay Failed instead of Incomplete",
+        remaining_for_sampling,
+        FULL_WINDOW_MIN_REMAINING
+    );
+}

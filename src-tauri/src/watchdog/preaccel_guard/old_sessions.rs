@@ -1,12 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use catcloud_core::CatError;
 use catcloud_core::core_adapter::ActiveConnection;
 use catcloud_core::models::ProxyNode;
 use chrono::{DateTime, Utc};
 use tokio::time::timeout;
 
-use super::cross_cloud::global_drain_chain;
+use super::cross_cloud::{Controller, global_drain_chain};
 use crate::commands::{AppState, TopologyVersion};
 
 #[derive(Default)]
@@ -69,18 +71,25 @@ fn exact_peer(connection: &ActiveConnection, host: &str, port: u16) -> bool {
             .eq_ignore_ascii_case(host.trim().trim_matches(['[', ']']))
 }
 
+const CAPTURE_TIMEOUT: Duration = Duration::from_millis(350);
+const STALE_CAPTURE_LIMIT: usize = 256;
+const STALE_MUX_MAX_CLOSE: usize = 16;
+const DRAIN_SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(350);
+const DRAIN_CONFIRM_TIMEOUT: Duration = Duration::from_millis(250);
+const DRAIN_CLOSE_BUDGET: Duration = Duration::from_millis(1500);
+const SWITCH_SECOND_PASS_DELAY: Duration = Duration::from_millis(250);
+const SWITCH_CUTOFF_CLOCK_GRACE_MS: i64 = 1000;
+
 impl FrozenGlobal {
     pub(super) async fn capture(st: &AppState, relay: &str) -> Self {
-        let Ok(Ok(snapshot)) =
-            timeout(Duration::from_millis(220), st.adapter.list_connections()).await
-        else {
+        let Ok(Ok(snapshot)) = timeout(CAPTURE_TIMEOUT, st.adapter.list_connections()).await else {
             return Self::default();
         };
         let old = snapshot
             .connections
             .into_iter()
             .filter(|connection| belongs(connection, relay))
-            .take(256)
+            .take(STALE_CAPTURE_LIMIT)
             .map(|connection| (connection.id.clone(), connection))
             .collect();
         Self {
@@ -96,11 +105,62 @@ impl FrozenGlobal {
         new_relay: Option<&str>,
         stale_peer: Option<(&str, u16, DateTime<Utc>)>,
     ) -> Vec<String> {
+        self.candidates_with_switch_cutoff(connections, old_relay, new_relay, stale_peer, None)
+    }
+
+    /// Selects stalled `Inner` tunnels routed through `old_relay` toward `(host, port)` when
+    /// isolated probing confirmed fresh connections succeed while live probing failed. Unlike the
+    /// strict single-connection `candidates()` path, this handles AnyTLS multiplexed pools where
+    /// multiple concurrent tunnels share the same exit peer and live probes may bump `upload`
+    /// while `download` remains completely stalled (`download == before.download`).
+    fn candidates_for_stale_multiplexed_tunnels(
+        &self,
+        connections: &[ActiveConnection],
+        old_relay: &str,
+        host: &str,
+        port: u16,
+        reported: DateTime<Utc>,
+    ) -> Vec<String> {
+        if host.trim().is_empty() || port == 0 {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for connection in connections {
+            let Some(before) = self.old.get(&connection.id) else {
+                continue;
+            };
+            if before.start != connection.start
+                || before.chains != connection.chains
+                || !belongs(connection, old_relay)
+                || !exact_peer(connection, host, port)
+                || !exact_peer(before, host, port)
+                || connection.download != before.download
+                || !DateTime::parse_from_rfc3339(&connection.start)
+                    .is_ok_and(|start| start < reported)
+            {
+                continue;
+            }
+            ids.push(connection.id.clone());
+            if ids.len() >= STALE_MUX_MAX_CLOSE {
+                break;
+            }
+        }
+        ids
+    }
+
+    fn candidates_with_switch_cutoff(
+        &self,
+        connections: &[ActiveConnection],
+        old_relay: &str,
+        new_relay: Option<&str>,
+        stale_peer: Option<(&str, u16, DateTime<Utc>)>,
+        switch_cutoff: Option<DateTime<Utc>>,
+    ) -> Vec<String> {
         if new_relay.is_none() && stale_peer.is_none() {
             return Vec::new();
         }
         if let Some((host, port, _)) = stale_peer {
-            if self.old.len() >= 256
+            if self.old.len() >= STALE_CAPTURE_LIMIT
                 || self
                     .old
                     .values()
@@ -118,29 +178,39 @@ impl FrozenGlobal {
         }
         let mut ids = Vec::new();
         for connection in connections {
-            let Some(before) = self.old.get(&connection.id) else {
-                continue;
-            };
-            if before.start != connection.start
-                || !belongs(connection, old_relay)
-                || before.chains != connection.chains
+            if !belongs(connection, old_relay)
                 || new_relay
                     .is_some_and(|new| connection.chains.iter().any(|name| name.trim() == new))
             {
                 continue;
             }
-            if let Some((host, port, reported)) = stale_peer {
-                if !exact_peer(connection, host, port)
-                    || !exact_peer(before, host, port)
-                    || connection.upload != before.upload
-                    || connection.download != before.download
-                    || !DateTime::parse_from_rfc3339(&connection.start)
-                        .is_ok_and(|start| start < reported)
-                {
+            if let Some(before) = self.old.get(&connection.id) {
+                if before.start != connection.start || before.chains != connection.chains {
                     continue;
                 }
+                if let Some((host, port, reported)) = stale_peer {
+                    if !exact_peer(connection, host, port)
+                        || !exact_peer(before, host, port)
+                        || connection.upload != before.upload
+                        || connection.download != before.download
+                        || !DateTime::parse_from_rfc3339(&connection.start)
+                            .is_ok_and(|start| start < reported)
+                    {
+                        continue;
+                    }
+                }
+                ids.push(connection.id.clone());
+                continue;
             }
-            ids.push(connection.id.clone());
+            if stale_peer.is_none()
+                && new_relay.is_some()
+                && switch_cutoff.is_some_and(|cutoff| {
+                    DateTime::parse_from_rfc3339(&connection.start)
+                        .is_ok_and(|start| start <= cutoff)
+                })
+            {
+                ids.push(connection.id.clone());
+            }
         }
         if stale_peer.is_some() && ids.len() != 1 {
             return Vec::new();
@@ -148,43 +218,18 @@ impl FrozenGlobal {
         ids
     }
 
-    pub(super) async fn drain(
-        self,
+    async fn close_ids(
         st: &AppState,
         version: TopologyVersion,
-        old_relay: &str,
-        new_relay: Option<&str>,
-        stale: Option<(&ProxyNode, Instant)>,
-    ) -> usize {
-        if self.old.is_empty() || !st.is_routing_version(version) {
-            return 0;
-        }
-        let peer = if let Some((node, at)) = stale {
-            if self
-                .sampled_at
-                .is_none_or(|time| time.elapsed() < Duration::from_millis(500))
-            {
-                return 0;
-            }
-            let Ok(age) = chrono::Duration::from_std(at.elapsed()) else {
-                return 0;
-            };
-            Some((node.server.as_str(), node.port, Utc::now() - age))
-        } else {
-            None
-        };
-        let Ok(Ok(snapshot)) =
-            timeout(Duration::from_millis(250), st.adapter.list_connections()).await
-        else {
-            return 0;
-        };
-        let ids = self.candidates(&snapshot.connections, old_relay, new_relay, peer);
+        ids: &[String],
+    ) -> (usize, HashSet<String>) {
         if ids.is_empty() || !st.is_routing_version(version) {
-            return 0;
+            return (0, HashSet::new());
         }
         st.suppress_planned_closes();
         let mut closed = 0;
-        let _ = timeout(Duration::from_millis(750), async {
+        let mut settled = HashSet::new();
+        let _ = timeout(DRAIN_CLOSE_BUDGET, async {
             for chunk in ids.chunks(8) {
                 if !st.is_routing_version(version) {
                     break;
@@ -194,21 +239,144 @@ impl FrozenGlobal {
                     let adapter = st.adapter.clone();
                     let id = id.clone();
                     pending.spawn(async move {
-                        adapter
+                        let res = adapter
                             .close_connection_with_timeout(&id, Duration::from_millis(250))
-                            .await
-                            .is_ok()
+                            .await;
+                        (id, res)
                     });
                 }
                 while let Some(result) = pending.join_next().await {
-                    if matches!(result, Ok(true)) {
-                        closed += 1;
+                    match result {
+                        Ok((id, Ok(()))) => {
+                            if settled.insert(id) {
+                                closed += 1;
+                            }
+                        }
+                        Ok((id, Err(CatError::NotFound(_)))) => {
+                            settled.insert(id);
+                        }
+                        _ => {}
                     }
                 }
             }
         })
         .await;
-        closed
+        (closed, settled)
+    }
+
+    pub(super) async fn drain_stale_for_peer(
+        self,
+        st: &AppState,
+        version: TopologyVersion,
+        old_relay: &str,
+        node: &ProxyNode,
+        reported_at: Instant,
+        allow_multiplexed_fallback: bool,
+    ) -> usize {
+        if self.old.is_empty() || !st.is_routing_version(version) {
+            return 0;
+        }
+        let Some(sampled_at) = self.sampled_at else {
+            return 0;
+        };
+        let elapsed = sampled_at.elapsed();
+        if elapsed < Duration::from_millis(500) {
+            tokio::time::sleep(Duration::from_millis(500) - elapsed).await;
+        }
+        if !st.is_routing_version(version) || st.shutting_down.load(Ordering::SeqCst) {
+            return 0;
+        }
+        let Ok(age) = chrono::Duration::from_std(reported_at.elapsed()) else {
+            return 0;
+        };
+        let reported_utc = Utc::now() - age;
+        let Ok(Ok(snapshot)) =
+            timeout(DRAIN_SNAPSHOT_TIMEOUT, st.adapter.list_connections()).await
+        else {
+            return 0;
+        };
+        let mut ids = self.candidates(
+            &snapshot.connections,
+            old_relay,
+            None,
+            Some((node.server.as_str(), node.port, reported_utc)),
+        );
+        if ids.is_empty() && allow_multiplexed_fallback {
+            ids = self.candidates_for_stale_multiplexed_tunnels(
+                &snapshot.connections,
+                old_relay,
+                node.server.as_str(),
+                node.port,
+                reported_utc,
+            );
+        }
+        Self::close_ids(st, version, &ids).await.0
+    }
+
+    /// Drains global connections lingering on `old_relay` after a confirmed switch to `new_relay`.
+    /// Re-verifies both `TopologyVersion` and live Mihomo controller selection before every pass
+    /// so external manual switches back to `old_relay` stop immediately with zero false kills.
+    pub(super) async fn drain_after_switch(
+        self,
+        st: &AppState,
+        controller: Controller<'_>,
+        version: TopologyVersion,
+        old_relay: &str,
+        new_relay: &str,
+        switch_confirmed_utc: DateTime<Utc>,
+    ) -> usize {
+        let still_on_new = || async {
+            st.is_routing_version(version)
+                && !st.shutting_down.load(Ordering::SeqCst)
+                && timeout(DRAIN_CONFIRM_TIMEOUT, controller.confirms_selection(new_relay))
+                    .await
+                    .unwrap_or(false)
+        };
+        if !still_on_new().await {
+            return 0;
+        }
+        let cutoff =
+            switch_confirmed_utc + chrono::Duration::milliseconds(SWITCH_CUTOFF_CLOCK_GRACE_MS);
+
+        let (first_closed, actually_closed) =
+            match timeout(DRAIN_SNAPSHOT_TIMEOUT, st.adapter.list_connections()).await {
+                Ok(Ok(snapshot)) => {
+                    let first_ids = self.candidates_with_switch_cutoff(
+                        &snapshot.connections,
+                        old_relay,
+                        Some(new_relay),
+                        None,
+                        Some(cutoff),
+                    );
+                    if self.sampled_at.is_some() && self.old.is_empty() && first_ids.is_empty() {
+                        return 0;
+                    }
+                    Self::close_ids(st, version, &first_ids).await
+                }
+                _ => (0, HashSet::new()),
+            };
+
+        tokio::time::sleep(SWITCH_SECOND_PASS_DELAY).await;
+        if !still_on_new().await {
+            return first_closed;
+        }
+        let Ok(Ok(second_snapshot)) =
+            timeout(DRAIN_SNAPSHOT_TIMEOUT, st.adapter.list_connections()).await
+        else {
+            return first_closed;
+        };
+        let second_ids: Vec<String> = self
+            .candidates_with_switch_cutoff(
+                &second_snapshot.connections,
+                old_relay,
+                Some(new_relay),
+                None,
+                Some(cutoff),
+            )
+            .into_iter()
+            .filter(|id| !actually_closed.contains(id))
+            .collect();
+        first_closed + Self::close_ids(st, version, &second_ids).await.0
     }
 }
 
@@ -271,5 +439,193 @@ mod tests {
         live[2].destination_ip = "192.0.2.12".into();
         frozen.old.insert("other".into(), live[2].clone());
         assert!(frozen.candidates(&live, "A", None, peer).is_empty());
+    }
+
+    #[test]
+    fn switch_cutoff_drains_verify_window_tunnels_without_touching_post_switch_or_affinity() {
+        let base = ActiveConnection {
+            id: "pre-verify".into(),
+            conn_type: "Inner".into(),
+            start: "2026-12-13T01:47:50Z".into(),
+            host: "exit.example".into(),
+            destination_port: "443".into(),
+            chains: vec!["A".into(), PREACCEL_SELECT_GROUP.into()],
+            ..Default::default()
+        };
+        let during_verify = ActiveConnection {
+            id: "during-verify".into(),
+            start: "2026-12-13T01:47:54Z".into(),
+            ..base.clone()
+        };
+        let during_put = ActiveConnection {
+            id: "during-put".into(),
+            start: "2026-12-13T01:47:56Z".into(),
+            ..base.clone()
+        };
+        let after_switch = ActiveConnection {
+            id: "after-switch".into(),
+            start: "2026-12-13T01:47:57Z".into(),
+            ..base.clone()
+        };
+        let already_on_new = ActiveConnection {
+            id: "on-new".into(),
+            start: "2026-12-13T01:47:55Z".into(),
+            chains: vec!["B".into(), PREACCEL_SELECT_GROUP.into()],
+            ..base.clone()
+        };
+        let affinity_conn = ActiveConnection {
+            id: "affinity".into(),
+            start: "2026-12-13T01:47:53Z".into(),
+            chains: vec![
+                "A".into(),
+                format!("{PREACCEL_AFFINITY_GROUP_PREFIX}host-a"),
+            ],
+            ..base.clone()
+        };
+        let direct_conn = ActiveConnection {
+            id: "direct".into(),
+            start: "2026-12-13T01:47:53Z".into(),
+            chains: vec!["A".into(), PREACCEL_SELECT_GROUP.into(), "DIRECT".into()],
+            ..base.clone()
+        };
+
+        let mut frozen = FrozenGlobal::default();
+        frozen.old.insert(base.id.clone(), base.clone());
+        // Simulate pre-switch re-capture merging connections opened during verify().
+        frozen
+            .old
+            .insert(during_verify.id.clone(), during_verify.clone());
+
+        let cutoff = DateTime::parse_from_rfc3339("2026-12-13T01:47:56Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let live = vec![
+            base,
+            during_verify,
+            during_put,
+            after_switch,
+            already_on_new,
+            affinity_conn,
+            direct_conn,
+        ];
+        // Pre-verify + verify-window + PUT-window (<= cutoff) are all drained;
+        // post-switch (> cutoff), new-relay, affinity, and DIRECT are untouched.
+        assert_eq!(
+            frozen.candidates_with_switch_cutoff(&live, "A", Some("B"), None, Some(cutoff)),
+            vec!["pre-verify", "during-verify", "during-put"]
+        );
+        // Even if pre-switch snapshots timed out completely, cutoff still catches <= cutoff tunnels.
+        let empty_frozen = FrozenGlobal::default();
+        assert_eq!(
+            empty_frozen.candidates_with_switch_cutoff(&live, "A", Some("B"), None, Some(cutoff)),
+            vec!["pre-verify", "during-verify", "during-put"]
+        );
+
+        // RFC3339 with +08:00 timezone offset & nanoseconds + 1s clock/in-flight grace window.
+        let tz_in_flight = ActiveConnection {
+            id: "tz-in-flight".into(),
+            start: "2026-12-13T09:47:56.650123400+08:00".into(),
+            ..live[0].clone()
+        };
+        let tz_much_later = ActiveConnection {
+            id: "tz-later".into(),
+            start: "2026-12-13T09:47:58.500000000+08:00".into(),
+            ..live[0].clone()
+        };
+        let grace_cutoff =
+            cutoff + chrono::Duration::milliseconds(SWITCH_CUTOFF_CLOCK_GRACE_MS);
+        assert_eq!(
+            empty_frozen.candidates_with_switch_cutoff(
+                &[tz_in_flight, tz_much_later],
+                "A",
+                Some("B"),
+                None,
+                Some(grace_cutoff),
+            ),
+            vec!["tz-in-flight"]
+        );
+    }
+
+    #[test]
+    fn stale_multiplexed_fallback_drains_multiple_upload_only_stalled_tunnels_but_spares_active_downloads() {
+        let make = |id: &str, start: &str, up: u64, down: u64| ActiveConnection {
+            id: id.into(),
+            conn_type: "Inner".into(),
+            start: start.into(),
+            host: "exit.example".into(),
+            destination_port: "443".into(),
+            upload: up,
+            download: down,
+            chains: vec!["A".into(), PREACCEL_SELECT_GROUP.into()],
+            ..Default::default()
+        };
+        let t1_before = make("mux-1", "2026-12-13T01:42:00Z", 500, 1000);
+        let t2_before = make("mux-2", "2026-12-13T01:42:01Z", 800, 2000);
+        let t3_before = make("mux-active", "2026-12-13T01:42:02Z", 400, 3000);
+        let unrelated_ip_before = ActiveConnection {
+            id: "unrelated-ip-443".into(),
+            host: String::new(),
+            destination_ip: "203.0.113.9".into(),
+            ..make("unrelated-ip-443", "2026-12-13T01:42:00Z", 200, 500)
+        };
+        let unrelated_literal_ip_before = ActiveConnection {
+            id: "unrelated-literal-ip-443".into(),
+            host: "203.0.113.10".into(),
+            destination_ip: "203.0.113.10".into(),
+            ..make("unrelated-literal-ip-443", "2026-12-13T01:42:00Z", 200, 500)
+        };
+
+        let mut frozen = FrozenGlobal::default();
+        frozen.old.insert(t1_before.id.clone(), t1_before.clone());
+        frozen.old.insert(t2_before.id.clone(), t2_before.clone());
+        frozen.old.insert(t3_before.id.clone(), t3_before.clone());
+        frozen
+            .old
+            .insert(unrelated_ip_before.id.clone(), unrelated_ip_before.clone());
+        frozen.old.insert(
+            unrelated_literal_ip_before.id.clone(),
+            unrelated_literal_ip_before.clone(),
+        );
+
+        // mux-1 & mux-2 received live probe upload bytes (+64B) but zero download progress;
+        // mux-active actually received download bytes (+128B) so it must be spared;
+        // unrelated IP-only / empty-host 443 peers must NEVER be killed when targeting a domain peer.
+        let live = vec![
+            ActiveConnection {
+                upload: 564,
+                ..t1_before
+            },
+            ActiveConnection {
+                upload: 864,
+                ..t2_before
+            },
+            ActiveConnection {
+                upload: 464,
+                download: 3128,
+                ..t3_before
+            },
+            unrelated_ip_before,
+            unrelated_literal_ip_before,
+        ];
+        let reported = DateTime::parse_from_rfc3339("2026-12-13T01:42:10Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        // Strict single-connection candidates() returns empty when count > 1.
+        assert!(
+            frozen
+                .candidates(&live, "A", None, Some(("exit.example", 443, reported)))
+                .is_empty()
+        );
+        // Multiplexed fallback accurately drains the two stalled tunnels while sparing mux-active.
+        assert_eq!(
+            frozen.candidates_for_stale_multiplexed_tunnels(
+                &live,
+                "A",
+                "exit.example",
+                443,
+                reported
+            ),
+            vec!["mux-1", "mux-2"]
+        );
     }
 }

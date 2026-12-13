@@ -30,9 +30,13 @@ pub enum IsolatedRouteBinding {
     UnboundFallback,
 }
 
-const INTERFACE_LOOKUP_BUDGET: Duration = Duration::from_millis(350);
-const PINNED_START_BUDGET: Duration = Duration::from_millis(900);
-const CONTROLLER_QUERY_TIMEOUT: Duration = Duration::from_millis(300);
+pub const CHAIN_PROBE_INTERFACE_LOOKUP_BUDGET: Duration = Duration::from_millis(350);
+pub const CHAIN_PROBE_PINNED_START_BUDGET: Duration = Duration::from_millis(2000);
+pub const CHAIN_PROBE_CONTROLLER_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
+
+const INTERFACE_LOOKUP_BUDGET: Duration = CHAIN_PROBE_INTERFACE_LOOKUP_BUDGET;
+const PINNED_START_BUDGET: Duration = CHAIN_PROBE_PINNED_START_BUDGET;
+const CONTROLLER_QUERY_TIMEOUT: Duration = CHAIN_PROBE_CONTROLLER_QUERY_TIMEOUT;
 
 struct PreparedCore {
     guard: SpawnCleanupGuard,

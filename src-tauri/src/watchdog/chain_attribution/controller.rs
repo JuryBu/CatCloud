@@ -143,7 +143,8 @@ impl Controller {
             });
         }
         let mut samples = HashMap::new();
-        while let Ok(Some(result)) = timeout_at(deadline, running.join_next()).await {
+        let collect_deadline = deadline + Duration::from_millis(50);
+        while let Ok(Some(result)) = timeout_at(collect_deadline, running.join_next()).await {
             if let Ok((key, sample)) = result {
                 samples.insert(key, sample);
             }
@@ -154,7 +155,7 @@ impl Controller {
     async fn delay(&self, proxy: &str, url: &str, deadline: Instant) -> DelayResult {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let timeout_ms = remaining
-            .saturating_sub(Duration::from_millis(100))
+            .saturating_sub(Duration::from_millis(200))
             .as_millis();
         if timeout_ms < 150 {
             return DelayResult::Unknown;
@@ -212,11 +213,43 @@ fn combine_delays(primary: DelayResult, secondary: DelayResult) -> ProbeSample {
             ..ProbeSample::failed()
         },
         (DelayResult::Healthy(delay), DelayResult::Failed { .. })
-        | (DelayResult::Failed { .. }, DelayResult::Healthy(delay)) => ProbeSample {
+        | (DelayResult::Failed { .. }, DelayResult::Healthy(delay))
+        | (DelayResult::Healthy(delay), DelayResult::Unknown)
+        | (DelayResult::Unknown, DelayResult::Healthy(delay)) => ProbeSample {
             status: SegmentStatus::Incomplete,
             delay_ms: Some(delay),
             network_unreachable: false,
         },
+        (DelayResult::Failed { .. }, DelayResult::Unknown)
+        | (DelayResult::Unknown, DelayResult::Failed { .. }) => ProbeSample {
+            status: SegmentStatus::Incomplete,
+            delay_ms: None,
+            network_unreachable: false,
+        },
         _ => ProbeSample::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_unknown_domestic_delay_is_incomplete_not_not_probed() {
+        let one_ok = combine_delays(DelayResult::Healthy(35), DelayResult::Unknown);
+        assert_eq!(one_ok.status, SegmentStatus::Incomplete);
+        assert_eq!(one_ok.delay_ms, Some(35));
+
+        let one_fail = combine_delays(
+            DelayResult::Failed {
+                network_unreachable: false,
+            },
+            DelayResult::Unknown,
+        );
+        assert_eq!(one_fail.status, SegmentStatus::Incomplete);
+        assert_eq!(one_fail.delay_ms, None);
+
+        let both_unknown = combine_delays(DelayResult::Unknown, DelayResult::Unknown);
+        assert_eq!(both_unknown.status, SegmentStatus::NotProbed);
     }
 }

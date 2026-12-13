@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use catcloud_core::CatError;
 use catcloud_core::core_adapter::ActiveConnection;
 use catcloud_core::models::{AppConfig, PreAccelRelay};
+use catcloud_core::preaccel::expected_probe_status_for_url;
 use catcloud_core::preaccel::generator::{
     DEFAULT_DOMESTIC_204_PRIMARY, PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_DEGRADED_DIRECT_TOKEN,
     PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP,
@@ -1785,8 +1786,9 @@ async fn probe_relay_domestic_delay_ms(
 ) -> Option<u64> {
     let encoded_proxy = commands::percent_encode_path_segment(relay_proxy_name);
     let encoded_url = commands::percent_encode_path_segment(probe_url);
+    let expected_status = expected_probe_status_for_url(probe_url);
     let url = format!(
-        "http://{ctrl_host}:{port}/proxies/{encoded_proxy}/delay?url={encoded_url}&timeout={timeout_ms}"
+        "http://{ctrl_host}:{port}/proxies/{encoded_proxy}/delay?url={encoded_url}&timeout={timeout_ms}&expected={expected_status}"
     );
     let mut req = http_client
         .get(&url)
@@ -1917,7 +1919,25 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         return PreAccelGuardTickOutcome::Noop;
     }
     if fast_review && !guard_state.degraded_to_direct_by_guard {
-        return cross_cloud::run_forced_tick(app_h, st, cfg, controller, relay_dial_alerts, requested, guard_state).await;
+        let forced_outcome = cross_cloud::run_forced_tick(
+            app_h,
+            st,
+            cfg,
+            controller,
+            relay_dial_alerts,
+            requested,
+            guard_state,
+        )
+        .await;
+        // If forced cross-cloud review definitively concluded without switching or pending retry
+        // while an ordinary check is due, fall through so domestic 204 / DegradeToDirect is never
+        // starved during all-relay outages.
+        if forced_outcome != PreAccelGuardTickOutcome::Noop
+            || guard_state.cross_cloud_retry_pending
+            || !ordinary_due
+        {
+            return forced_outcome;
+        }
     }
     if !ordinary_due {
         return PreAccelGuardTickOutcome::Noop;
@@ -2230,7 +2250,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             let result = cross_cloud::verify_ordinary(
                 st, cfg, controller, guard_state, &select_target, fallback_now_raw.as_deref(),
                 cross_cloud::Candidate { name: active_name, relay: active_relay },
-                &backups, active_endpoint_hit,
+                &backups, active_endpoint_hit, has_pending_storms,
             ).await;
             match result.filter(|_| st.is_routing_version(version)) {
                 Some((None, _)) => {

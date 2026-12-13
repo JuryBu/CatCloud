@@ -14,6 +14,7 @@ use crate::commands::{AppState, TopologyVersion};
 
 const MAX_RECORDS: usize = 20;
 const INCIDENT_WINDOW: Duration = Duration::from_secs(90);
+const SINGLE_EXIT_REPEAT_MIN_GAP: Duration = Duration::from_secs(10);
 const PATH_COOLDOWN: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,11 +46,13 @@ struct RelaySample {
 pub(super) struct CrossCloudTarget {
     pub cloud_id: String,
     pub node_id: String,
+    pub stale_suspected_at: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
 struct Incidents {
     observed: HashMap<String, (String, Instant)>,
+    single_exit_suspects: HashMap<(u64, String, String), Instant>,
     epoch: Option<(u64, u64)>,
     request: Option<(TopologyVersion, Instant, CrossCloudTarget)>,
     reviewing: Option<(TopologyVersion, Instant, String)>,
@@ -72,12 +75,27 @@ impl Incidents {
                 .is_some_and(|(expected, at, name)| current(*expected, *at, name))
     }
 
+    #[cfg(test)]
     fn observe(
         &mut self,
         version: TopologyVersion,
         cloud: &str,
         node: &str,
         confirmed: bool,
+        now: Instant,
+    ) -> bool {
+        self.observe_detailed(version, cloud, node, confirmed, false, None, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_detailed(
+        &mut self,
+        version: TopologyVersion,
+        cloud: &str,
+        node: &str,
+        confirmed: bool,
+        allow_repeated_single_exit: bool,
+        stale_suspected_at: Option<Instant>,
         now: Instant,
     ) -> bool {
         if cloud.is_empty() || node.is_empty() {
@@ -92,13 +110,41 @@ impl Incidents {
         }
         self.observed
             .retain(|_, (_, at)| now.saturating_duration_since(*at) <= INCIDENT_WINDOW);
+        self.single_exit_suspects.retain(|(sel_gen, _, _), at| {
+            *sel_gen == version.route_selection_gen
+                && now.saturating_duration_since(*at) <= INCIDENT_WINDOW
+        });
         let shared = self
             .observed
             .get(cloud)
             .is_some_and(|(previous, _)| previous != node);
         self.observed
             .insert(cloud.to_owned(), (node.to_owned(), now));
-        if !(shared || confirmed) || self.pending(version, cloud, now) {
+        let repeated_single_exit = if allow_repeated_single_exit {
+            let key = (
+                version.route_selection_gen,
+                cloud.to_owned(),
+                node.to_owned(),
+            );
+            match self.single_exit_suspects.get(&key).copied() {
+                Some(first_at)
+                    if now.saturating_duration_since(first_at) >= SINGLE_EXIT_REPEAT_MIN_GAP =>
+                {
+                    // Remove the consumed first-hit anchor so a subsequent single hit after
+                    // review completes must again build two separated observations.
+                    self.single_exit_suspects.remove(&key);
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    self.single_exit_suspects.insert(key, now);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if !(shared || confirmed || repeated_single_exit) || self.pending(version, cloud, now) {
             return false;
         }
         if self.request.as_ref().is_some_and(|(pending, at, _)| {
@@ -112,6 +158,7 @@ impl Incidents {
             CrossCloudTarget {
                 cloud_id: cloud.to_owned(),
                 node_id: node.to_owned(),
+                stale_suspected_at,
             },
         ));
         self.last_forced
@@ -184,6 +231,7 @@ impl ChainRuntime {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn observe_failure(
         &self,
         version: TopologyVersion,
@@ -193,6 +241,28 @@ impl ChainRuntime {
     ) -> bool {
         self.incidents.lock().is_ok_and(|mut incidents| {
             incidents.observe(version, cloud, node, confirmed, Instant::now())
+        })
+    }
+
+    pub(super) fn observe_cloud_incident(
+        &self,
+        version: TopologyVersion,
+        cloud: &str,
+        node: &str,
+        confirmed: bool,
+        allow_repeated_single_exit: bool,
+        stale_suspected_at: Option<Instant>,
+    ) -> bool {
+        self.incidents.lock().is_ok_and(|mut incidents| {
+            incidents.observe_detailed(
+                version,
+                cloud,
+                node,
+                confirmed,
+                allow_repeated_single_exit,
+                stale_suspected_at,
+                Instant::now(),
+            )
         })
     }
 
@@ -428,6 +498,95 @@ mod tests {
                 .consume(version, now + Duration::from_secs(93))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn single_exit_repeated_suspect_escalates_after_min_gap_and_propagates_stale_hint() {
+        let mut window = Incidents::default();
+        let version = TopologyVersion::default();
+        let now = Instant::now();
+        // First inconclusive hit on a single exit must not immediately force cross-cloud.
+        assert!(!window.observe_detailed(version, "cloud-a", "exit-1", false, true, None, now));
+        // Rapid back-to-back retry under the 10s gap still holds.
+        assert!(!window.observe_detailed(
+            version,
+            "cloud-a",
+            "exit-1",
+            false,
+            true,
+            None,
+            now + Duration::from_secs(5),
+        ));
+        // Sustained recurrence on the same single exit after >= 10s escalates to cross-cloud.
+        assert!(window.observe_detailed(
+            version,
+            "cloud-a",
+            "exit-1",
+            false,
+            true,
+            None,
+            now + Duration::from_secs(11),
+        ));
+        let request = window
+            .consume(version, now + Duration::from_secs(11))
+            .unwrap();
+        assert_eq!(request.cloud_id, "cloud-a");
+        assert_eq!(request.node_id, "exit-1");
+        assert!(request.stale_suspected_at.is_none());
+
+        // Separate cloud with confirmed stale-tunnel suspect propagates timestamp cleanly.
+        let stale_at = now + Duration::from_secs(15);
+        assert!(window.observe_detailed(
+            version,
+            "cloud-b",
+            "exit-1",
+            true,
+            false,
+            Some(stale_at),
+            stale_at,
+        ));
+        let stale_req = window.consume(version, stale_at).unwrap();
+        assert_eq!(stale_req.cloud_id, "cloud-b");
+        assert_eq!(stale_req.stale_suspected_at, Some(stale_at));
+
+        // After cloud-a review finishes, a single new hit on cloud-a must NOT immediately escalate
+        // because the previous first-hit anchor was removed on escalation.
+        let mut next_window = Incidents::default();
+        assert!(!next_window.observe_detailed(version, "cloud-a", "exit-1", false, true, None, now));
+        assert!(next_window.observe_detailed(
+            version,
+            "cloud-a",
+            "exit-1",
+            false,
+            true,
+            None,
+            now + Duration::from_secs(11),
+        ));
+        let _ = next_window.consume(version, now + Duration::from_secs(11));
+        next_window.reviewing = None;
+        assert!(!next_window.observe_detailed(
+            version,
+            "cloud-a",
+            "exit-1",
+            false,
+            true,
+            None,
+            now + Duration::from_secs(25),
+        ));
+
+        // Route selection generation bump (front/cloud/exit switch) clears stale single-exit
+        // suspects so the newly selected route does not escalate on its very first hit.
+        let mut switched_version = version;
+        switched_version.route_selection_gen += 1;
+        assert!(!next_window.observe_detailed(
+            switched_version,
+            "cloud-a",
+            "exit-1",
+            false,
+            true,
+            None,
+            now + Duration::from_secs(40),
+        ));
     }
 
     #[test]

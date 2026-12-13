@@ -19,8 +19,21 @@ use super::{WATCHDOG_PROBE_PRIMARY_URL, WATCHDOG_PROBE_SECONDARY_URL};
 
 const FULL_SOURCE_TIMEOUT: Duration = Duration::from_millis(1800);
 const MIN_SOURCE_TIMEOUT: Duration = Duration::from_millis(750);
-const CONTROLLER_REPLY_RESERVE: Duration = Duration::from_millis(150);
-const CLEANUP_RESERVE: Duration = Duration::from_millis(100);
+const CONTROLLER_REPLY_RESERVE: Duration = Duration::from_millis(300);
+const CLEANUP_RESERVE: Duration = Duration::from_millis(150);
+
+#[cfg(test)]
+pub(super) const FULL_WINDOW_MIN_REMAINING: Duration = Duration::from_millis(
+    FULL_SOURCE_TIMEOUT.as_millis() as u64 + CONTROLLER_REPLY_RESERVE.as_millis() as u64,
+);
+
+#[cfg(test)]
+pub(super) const PROBE_CLEANUP_RESERVE: Duration = CLEANUP_RESERVE;
+
+#[cfg(test)]
+pub(super) fn has_full_sample_window(remaining: Duration) -> bool {
+    sample_window(remaining).is_some_and(|window| window.full)
+}
 
 #[derive(Clone)]
 pub(super) struct ProbePath {
@@ -45,6 +58,16 @@ pub(super) async fn compare_paths(
     paths: Vec<ProbePath>,
     deadline: Instant,
 ) -> Vec<PathObservation> {
+    compare_paths_detailed(st, paths, deadline).await.0
+}
+
+/// Same as [`compare_paths`], additionally reporting `true` when the isolated probe lock was busy
+/// so callers avoid burning retry cooldowns or mistaking lock contention for a routing verdict.
+pub(super) async fn compare_paths_detailed(
+    st: &AppState,
+    paths: Vec<ProbePath>,
+    deadline: Instant,
+) -> (Vec<PathObservation>, bool) {
     let (mut observations, paths): (Vec<_>, Vec<_>) = paths
         .into_iter()
         .map(|path| {
@@ -64,25 +87,27 @@ pub(super) async fn compare_paths(
         })
         .unzip();
     let Some(sample_by) = deadline.checked_sub(CLEANUP_RESERVE) else {
-        return observations;
+        return (observations, false);
     };
     if paths.is_empty() || sample_window(time_left(sample_by)).is_none() {
-        return observations;
+        return (observations, false);
     }
+    // Preempt low-priority background pool maintenance before contending for the isolated core.
+    st.cancel_in_flight_pool_maintenance();
     let Ok(iso_guard) = st.isolated_probe_lock.try_lock() else {
-        return observations;
+        return (observations, true);
     };
     if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
-        return observations;
+        return (observations, true);
     }
     let Some(mihomo_bin) = probe_binary(st, sample_by).await else {
-        return observations;
+        return (observations, false);
     };
     let Ok(ipv6) = st.config.try_read().map(|cfg| cfg.core_ipv6) else {
-        return observations;
+        return (observations, true);
     };
     if sample_window(time_left(sample_by)).is_none() {
-        return observations;
+        return (observations, false);
     }
 
     let Ok((core, binding, names)) = IsolatedProbeCore::spawn_for_chain_tri_attribution(
@@ -95,7 +120,7 @@ pub(super) async fn compare_paths(
     )
     .await
     else {
-        return observations;
+        return (observations, false);
     };
     let verified_route = matches!(binding, IsolatedRouteBinding::PhysicalInterface(_));
     if let Some(window) = sample_window(time_left(sample_by)) {
@@ -130,7 +155,7 @@ pub(super) async fn compare_paths(
     }
     let _ = timeout_at(deadline, core.shutdown()).await;
     drop(iso_guard);
-    observations
+    (observations, false)
 }
 
 async fn probe_binary(st: &AppState, deadline: Instant) -> Option<PathBuf> {
