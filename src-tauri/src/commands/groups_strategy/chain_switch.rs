@@ -161,14 +161,19 @@ pub(super) fn is_chain_node_target(
     topology: &CompiledRoutingTopology,
     node_id: &str,
 ) -> bool {
+    let target_id = node_id.trim();
+    if topology.bindings.values().any(|binding| {
+        matches!(binding, CompiledDialerBinding::ChainNode { node_id: target, .. } if target == target_id)
+    }) {
+        return true;
+    }
+    let index = catcloud_core::models::ChainResolutionIndex::new(nodes, &[]);
     nodes.iter().any(|node| {
         node.enabled
             && matches!(
-                node.chain_dialer.as_ref(),
-                Some(ChainDialerTarget::Node { node_id: target }) if target.trim() == node_id
+                index.resolve_effective_target(node),
+                Some(ChainDialerTarget::Node { node_id: target }) if target.trim() == target_id
             )
-    }) || topology.bindings.values().any(|binding| {
-        matches!(binding, CompiledDialerBinding::ChainNode { node_id: target, .. } if target == node_id)
     })
 }
 

@@ -1,3 +1,6 @@
+use crate::models::chain_legacy::{
+    ChainResolutionIndex, extract_legacy_raw_dialer_proxy, is_custom_legacy_dialer_proxy_name,
+};
 use crate::models::group::MultiGroup;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -18,6 +21,11 @@ pub const LOCAL_CHAIN_CLONES_SUB_URL: &str = "local://chain-clones";
 /// Maximum allowed explicit `chain_dialer` hop depth (excluding the outermost domestic `:443`
 /// pre-acceleration tunnel, so `domestic :443 -> HK relay -> TW landing` counts as 1 explicit hop).
 pub const MAX_EXPLICIT_CHAIN_DIALER_HOPS: usize = 2;
+
+/// SQLite sentinel persisted in `nodes.chain_dialer_target` when a user explicitly clears a
+/// node's chain proxy binding so subsequent subscription refreshes respect the manual unbind
+/// instead of silently re-backfilling upstream `raw_config["dialer-proxy"]`.
+pub const CHAIN_DIALER_CLEARED_SENTINEL: &str = "none";
 
 /// Structured upstream relay target (`dialer-proxy`) bound to a landing proxy node.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -239,9 +247,12 @@ pub fn collect_unavailable_subscription_ids(
     out
 }
 
-/// Collect landing node IDs whose explicit `chain_dialer` target is broken/unavailable:
+/// Collect landing node IDs whose effective chain dialer target (structured `chain_dialer` or
+/// legacy `raw_config["dialer-proxy"]` / `dialer_proxy`) is broken/unavailable:
 /// - `Node { node_id }`: target node ID is blank, self-looping, missing/disabled, or forms a 2-hop cycle.
 /// - `Group { group_id }`: target group ID is blank, missing, `CircuitOpen`, or has no enabled non-self member.
+/// - Unresolved/ambiguous/self-referencing legacy `raw_config["dialer-proxy"]` targets are also
+///   classified as broken so auto-selection and watchdog failover avoid them.
 pub fn collect_broken_chain_node_ids(
     nodes: &[ProxyNode],
     groups: &[MultiGroup],
@@ -253,10 +264,15 @@ pub fn collect_broken_chain_node_ids(
         .collect();
     let groups_by_id: HashMap<&str, &MultiGroup> =
         groups.iter().map(|g| (g.id.as_str(), g)).collect();
+    let chain_index = ChainResolutionIndex::new(nodes, groups);
 
     let mut broken = HashSet::new();
     for node in nodes {
-        let Some(target) = node.chain_dialer.as_ref() else {
+        if !node.has_effective_chain_dialer() {
+            continue;
+        }
+        let Some(target) = chain_index.resolve_effective_target(node) else {
+            broken.insert(node.id.clone());
             continue;
         };
         let is_broken = match target {
@@ -265,9 +281,9 @@ pub fn collect_broken_chain_node_ids(
                 if tid.is_empty() || tid == node.id.trim() {
                     true
                 } else if let Some(front) = enabled_nodes_by_id.get(tid) {
-                    // Guard direct 2-hop cycle (`A -> B -> A`).
+                    // Guard direct 2-hop cycle (`A -> B -> A`), including legacy edges.
                     matches!(
-                        front.chain_dialer.as_ref(),
+                        chain_index.resolve_effective_target(front),
                         Some(ChainDialerTarget::Node { node_id: back }) if back.trim() == node.id.trim()
                     )
                 } else {
@@ -301,8 +317,9 @@ pub fn collect_broken_chain_node_ids(
     broken
 }
 
-/// Identify landing nodes whose direct chain upstream (single front node, or every enabled member
-/// of its front relay group) belongs to an exhausted/expired subscription.
+/// Identify landing nodes whose direct effective chain upstream (single front node, or every
+/// enabled member of its front relay group — covering both structured `chain_dialer` and legacy
+/// `raw_config["dialer-proxy"]` / `dialer_proxy`) belongs to an exhausted/expired subscription.
 pub fn collect_chain_nodes_blocked_by_unavailable_subs(
     nodes: &[ProxyNode],
     groups: &[MultiGroup],
@@ -318,10 +335,14 @@ pub fn collect_chain_nodes_blocked_by_unavailable_subs(
         .collect();
     let groups_by_id: HashMap<&str, &MultiGroup> =
         groups.iter().map(|g| (g.id.as_str(), g)).collect();
+    let chain_index = ChainResolutionIndex::new(nodes, groups);
 
     let mut blocked = HashMap::new();
     for node in nodes {
-        let Some(target) = node.chain_dialer.as_ref() else {
+        if !node.has_effective_chain_dialer() {
+            continue;
+        }
+        let Some(target) = chain_index.resolve_effective_target(node) else {
             continue;
         };
         match target {
@@ -503,6 +524,10 @@ pub struct NodeSummary {
     pub affinity_relay_ids: Vec<String>,
     #[serde(default)]
     pub chain_dialer: Option<ChainDialerTarget>,
+    /// Optional custom legacy `raw_config["dialer-proxy"]` / `dialer_proxy` target name projected
+    /// from SQLite when `chain_dialer` is `None`.
+    #[serde(default)]
+    pub legacy_dialer_proxy: Option<String>,
     pub raw_ip_version: Option<String>,
 }
 
@@ -525,6 +550,7 @@ impl Default for NodeSummary {
             preaccel_override: None,
             affinity_relay_ids: Vec::new(),
             chain_dialer: None,
+            legacy_dialer_proxy: None,
             raw_ip_version: None,
         }
     }
@@ -536,11 +562,21 @@ impl NodeSummary {
         is_udp_only_protocol(&self.protocol)
     }
 
+    /// Return `true` when this summary has either a structured `chain_dialer` or a custom legacy
+    /// `raw_config["dialer-proxy"]` / `dialer_proxy` target.
+    pub fn has_effective_chain_dialer(&self) -> bool {
+        self.chain_dialer.is_some()
+            || self
+                .legacy_dialer_proxy
+                .as_deref()
+                .is_some_and(is_custom_legacy_dialer_proxy_name)
+    }
+
     /// Resolve whether domestic pre-acceleration should wrap this node (matching
     /// [`ProxyNode::should_apply_preaccel`]).
     pub fn should_apply_preaccel(&self, global_skip_443_native: bool) -> bool {
         resolve_should_apply_preaccel(
-            self.chain_dialer.is_some(),
+            self.has_effective_chain_dialer(),
             self.preaccel_override,
             self.preaccel_eligible,
             &self.protocol,
@@ -622,10 +658,45 @@ impl ProxyNode {
         is_udp_only_protocol(&self.protocol)
     }
 
+    /// Return the custom legacy `raw_config["dialer-proxy"]` / `dialer_proxy` target name when no
+    /// structured `chain_dialer` is bound on this node.
+    pub fn legacy_raw_dialer_proxy(&self) -> Option<&str> {
+        if self.chain_dialer.is_some() {
+            return None;
+        }
+        extract_legacy_raw_dialer_proxy(&self.raw_config)
+    }
+
+    /// Return `true` when this node carries either a structured `chain_dialer` or a custom legacy
+    /// `raw_config["dialer-proxy"]` / `dialer_proxy` binding.
+    pub fn has_effective_chain_dialer(&self) -> bool {
+        self.chain_dialer.is_some() || self.legacy_raw_dialer_proxy().is_some()
+    }
+
     /// Resolve whether domestic pre-acceleration should wrap this node.
-    /// Explicit `chain_dialer` always skips direct domestic wrapping so the upstream relay hop
-    /// consumes domestic pre-acceleration instead.
+    /// Effective chain dialers (structured `chain_dialer` or custom legacy
+    /// `raw_config["dialer-proxy"]`) always skip direct domestic wrapping so the upstream relay
+    /// hop consumes domestic pre-acceleration instead.
     pub fn should_apply_preaccel(&self, global_skip_443_native: bool) -> bool {
+        resolve_should_apply_preaccel(
+            self.has_effective_chain_dialer(),
+            self.preaccel_override,
+            self.preaccel_eligible,
+            &self.protocol,
+            self.is_443_native,
+            self.entry_is_cn,
+            self.entry_direct_verified,
+            global_skip_443_native,
+        )
+    }
+
+    /// Contextless single-hop pre-acceleration helper used strictly when an isolated probe is
+    /// invoked with `chain_ctx = None` and stale unresolvable legacy `raw_config["dialer-proxy"]`
+    /// strings are stripped for backward compatibility. Structured `chain_dialer` still always skips.
+    pub(crate) fn should_apply_preaccel_ignoring_unresolved_legacy(
+        &self,
+        global_skip_443_native: bool,
+    ) -> bool {
         resolve_should_apply_preaccel(
             self.chain_dialer.is_some(),
             self.preaccel_override,
@@ -749,33 +820,51 @@ fn validate_full_chain_graph(
         groups_by_id.insert(ov.id.as_str(), ov);
     }
 
+    let nodes_by_id_for_index: HashMap<&str, &ProxyNode> = all_nodes
+        .iter()
+        .filter(|n| !n.id.trim().is_empty())
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    let chain_index = ChainResolutionIndex::from_maps(nodes_by_id_for_index, groups_by_id.clone());
+
     // Build effective chain bindings for every node and validate referenced targets.
-    let mut effective_chains: HashMap<&str, &ChainDialerTarget> = HashMap::new();
+    let mut effective_chains: HashMap<&str, ChainDialerTarget> = HashMap::new();
+    let mut directly_modified_ids: HashSet<&str> = HashSet::new();
+    let mut legacy_only_node_ids: HashSet<&str> = HashSet::new();
     let mut static_members_by_group: HashMap<&str, Vec<String>> = HashMap::new();
 
     for node in all_nodes {
-        let binding = match chain_overrides.get(&node.id) {
-            Some(ov) => ov.as_ref(),
-            None => node.chain_dialer.as_ref(),
-        };
+        let (binding, is_legacy_only): (Option<ChainDialerTarget>, bool) =
+            match chain_overrides.get(&node.id) {
+                Some(ov) => (ov.clone(), false),
+                None => match node.chain_dialer.as_ref() {
+                    Some(target) => (Some(target.clone()), false),
+                    None => (chain_index.resolve_effective_target(node), true),
+                },
+            };
         let Some(target) = binding else {
             continue;
         };
         if !target.is_valid() {
-            return Err("前置接力目标 ID 不能为空".to_string());
+            if !is_legacy_only {
+                return Err("前置接力目标 ID 不能为空".to_string());
+            }
+            continue;
         }
-        effective_chains.insert(node.id.as_str(), target);
-
         let is_being_modified = chain_overrides.contains_key(&node.id)
-            || group_override.is_some_and(|ov| {
-                matches!(target, ChainDialerTarget::Group { group_id } if group_id == &ov.id)
-            });
+            || ((!is_legacy_only || node.enabled)
+                && group_override.is_some_and(|ov| {
+                    matches!(&target, ChainDialerTarget::Group { group_id } if group_id == &ov.id)
+                }));
 
-        match target {
+        match &target {
             ChainDialerTarget::Node { node_id } => {
                 if node_id == &node.id {
-                    let label = node_name_by_id.get(node.id.as_str()).copied().unwrap_or(&node.id);
-                    return Err(format!("节点「{label}」不能将自身设为前置接力"));
+                    if !is_legacy_only {
+                        let label = node_name_by_id.get(node.id.as_str()).copied().unwrap_or(&node.id);
+                        return Err(format!("节点「{label}」不能将自身设为前置接力"));
+                    }
+                    continue;
                 }
                 if is_being_modified && !enabled_node_ids.contains(node_id.as_str()) {
                     return Err(format!("前置节点 `{node_id}` 不存在或已停用"));
@@ -788,26 +877,34 @@ fn validate_full_chain_graph(
                     }
                     continue;
                 };
-                if !static_members_by_group.contains_key(group_id.as_str()) {
+                if !static_members_by_group.contains_key(group.id.as_str()) {
                     match validate_chain_relay_group_members(group, &enabled_node_ids) {
                         Ok(members) => {
-                            static_members_by_group.insert(group_id.as_str(), members);
+                            static_members_by_group.insert(group.id.as_str(), members);
                         }
                         Err(err) => {
                             if is_being_modified {
                                 return Err(err);
                             }
-                            static_members_by_group.insert(group_id.as_str(), Vec::new());
+                            static_members_by_group.insert(group.id.as_str(), Vec::new());
                         }
                     }
                 }
             }
         }
+
+        if is_being_modified {
+            directly_modified_ids.insert(node.id.as_str());
+        }
+        if is_legacy_only {
+            legacy_only_node_ids.insert(node.id.as_str());
+        }
+        effective_chains.insert(node.id.as_str(), target);
     }
 
     // Also include synthetic/new target nodes in `chain_overrides` that are not yet persisted in `all_nodes`
     // (for example, validating a newly cloned node before insertion).
-    let mut synthetic_targets: Vec<(&str, &ChainDialerTarget)> = Vec::new();
+    let mut synthetic_targets: Vec<(&str, ChainDialerTarget)> = Vec::new();
     for (ov_id, ov_target) in chain_overrides {
         if node_name_by_id.contains_key(ov_id.as_str()) {
             continue;
@@ -816,7 +913,7 @@ fn validate_full_chain_graph(
             if !target.is_valid() {
                 return Err("前置接力目标 ID 不能为空".to_string());
             }
-            synthetic_targets.push((ov_id.as_str(), target));
+            synthetic_targets.push((ov_id.as_str(), target.clone()));
             match target {
                 ChainDialerTarget::Node { node_id } => {
                     if node_id == ov_id {
@@ -830,17 +927,74 @@ fn validate_full_chain_graph(
                     let Some(group) = groups_by_id.get(group_id.as_str()).copied() else {
                         return Err(format!("前置多选组 `{group_id}` 不存在"));
                     };
-                    if !static_members_by_group.contains_key(group_id.as_str()) {
+                    if !static_members_by_group.contains_key(group.id.as_str()) {
                         let members = validate_chain_relay_group_members(group, &enabled_node_ids)?;
-                        static_members_by_group.insert(group_id.as_str(), members);
+                        static_members_by_group.insert(group.id.as_str(), members);
                     }
                 }
             }
         }
     }
     for (sid, target) in synthetic_targets {
+        directly_modified_ids.insert(sid);
         effective_chains.insert(sid, target);
     }
+
+    // Scope DFS roots to the affected upstream cone of modified nodes/groups so unrelated
+    // pre-existing broken/cyclic legacy chains never globally lock out healthy edits or backfills,
+    // while still catching every cycle or depth overflow introduced for downstream dependents.
+    let dfs_root_ids: HashSet<&str> = if directly_modified_ids.is_empty() && group_override.is_none() {
+        effective_chains.keys().copied().collect()
+    } else {
+        let mut rev_node_parents: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (&child_id, target) in &effective_chains {
+            match target {
+                ChainDialerTarget::Node { node_id } => {
+                    if let Some((&canonical_target, _)) =
+                        node_name_by_id.get_key_value(node_id.as_str())
+                    {
+                        rev_node_parents
+                            .entry(canonical_target)
+                            .or_default()
+                            .push(child_id);
+                    }
+                }
+                ChainDialerTarget::Group { group_id } => {
+                    if let Some(members) = static_members_by_group.get(group_id.as_str()) {
+                        for m_id in members {
+                            if let Some((&canonical_m, _)) =
+                                node_name_by_id.get_key_value(m_id.as_str())
+                            {
+                                rev_node_parents
+                                    .entry(canonical_m)
+                                    .or_default()
+                                    .push(child_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut affected: HashSet<&str> = directly_modified_ids.clone();
+        let mut queue: Vec<&str> = affected.iter().copied().collect();
+        while let Some(curr) = queue.pop() {
+            if let Some(parents) = rev_node_parents.get(curr) {
+                for &p in parents {
+                    if affected.insert(p) {
+                        queue.push(p);
+                    }
+                }
+            }
+        }
+        // Keep all directly modified nodes (including enabled legacy group referencers when
+        // editing a group) and all structured ancestors reached across intermediate legacy hops,
+        // while excluding unbackfilled legacy-only ancestors so pre-existing bad/over-depth
+        // legacy nodes never block healthy lower-hop backfills or unrelated edits.
+        affected.retain(|id| {
+            directly_modified_ids.contains(id) || !legacy_only_node_ids.contains(id)
+        });
+        affected
+    };
 
     // DFS across explicit chain bindings (node -> node, node -> group -> static_member_nodes)
     // to reject any direct/indirect cycle and enforce explicit chain hop depth <= MAX_EXPLICIT_CHAIN_DIALER_HOPS.
@@ -852,7 +1006,7 @@ fn validate_full_chain_graph(
 
     fn dfs_depth<'a>(
         node_id: &'a str,
-        effective_chains: &HashMap<&'a str, &'a ChainDialerTarget>,
+        effective_chains: &HashMap<&'a str, ChainDialerTarget>,
         static_members_by_group: &HashMap<&'a str, Vec<String>>,
         groups_by_id: &HashMap<&'a str, &'a MultiGroup>,
         node_name_by_id: &HashMap<&'a str, &'a str>,
@@ -874,7 +1028,7 @@ fn validate_full_chain_graph(
             };
         }
 
-        let Some(target) = effective_chains.get(node_id).copied() else {
+        let Some(target) = effective_chains.get(node_id) else {
             states.insert(node_id, VisitState::Done(0));
             return Ok(0);
         };
@@ -946,7 +1100,7 @@ fn validate_full_chain_graph(
 
     let mut states: HashMap<&str, VisitState> = HashMap::new();
     let mut stack: Vec<String> = Vec::new();
-    let mut sorted_ids: Vec<&str> = effective_chains.keys().copied().collect();
+    let mut sorted_ids: Vec<&str> = dfs_root_ids.into_iter().collect();
     sorted_ids.sort_unstable();
     for nid in sorted_ids {
         dfs_depth(
@@ -998,11 +1152,24 @@ pub fn validate_group_chain_safety(
     all_groups: &[MultiGroup],
     candidate_group: &MultiGroup,
 ) -> Result<(), String> {
+    let mut groups_by_id: HashMap<&str, &MultiGroup> = all_groups
+        .iter()
+        .filter(|g| !g.id.trim().is_empty())
+        .map(|g| (g.id.as_str(), g))
+        .collect();
+    groups_by_id.insert(candidate_group.id.as_str(), candidate_group);
+    let nodes_by_id: HashMap<&str, &ProxyNode> = all_nodes
+        .iter()
+        .filter(|n| !n.id.trim().is_empty())
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    let chain_index = ChainResolutionIndex::from_maps(nodes_by_id, groups_by_id);
+
     let is_referenced_as_chain = all_nodes.iter().any(|n| {
         n.enabled
             && matches!(
-                n.chain_dialer.as_ref(),
-                Some(ChainDialerTarget::Group { group_id }) if group_id == &candidate_group.id
+                chain_index.resolve_effective_target(n),
+                Some(ChainDialerTarget::Group { group_id }) if group_id == candidate_group.id
             )
     });
     if !is_referenced_as_chain {
@@ -2764,6 +2931,7 @@ mod tests {
             preaccel_override: None,
             affinity_relay_ids: Vec::new(),
             chain_dialer: None,
+            legacy_dialer_proxy: None,
             raw_ip_version: None,
         };
         assert!(summary_v6_name.is_ipv6_only());

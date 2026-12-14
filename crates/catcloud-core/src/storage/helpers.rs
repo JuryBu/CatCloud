@@ -1,8 +1,12 @@
+use super::LegacyChainBackfillReport;
 use crate::error::{CatError, CatResult};
 use crate::models::{
-    ChainDialerTarget, DynamicFilterSpec, FallbackPolicy, MultiGroup, MultiGroupMode,
-    MultiGroupState, NodeSummary, PreAccelRelay, ProbeDefinition, ProbeKind, ProbeResultRecord,
-    ProxyNode, SubscriptionKind, SubscriptionRecord, SwitchMode, TriggerRule,
+    CHAIN_DIALER_CLEARED_SENTINEL, ChainDialerTarget, ChainResolutionIndex, DynamicFilterSpec,
+    FallbackPolicy, LegacyDialerResolveResult, MultiGroup, MultiGroupMode, MultiGroupState,
+    NodeSummary, PreAccelRelay, ProbeDefinition, ProbeKind, ProbeResultRecord, ProxyNode,
+    SubscriptionKind, SubscriptionRecord, SwitchMode, TriggerRule,
+    is_custom_legacy_dialer_proxy_name, strip_raw_dialer_proxy_keys,
+    validate_chain_dialer_bindings,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use sha2::{Digest, Sha256};
@@ -71,7 +75,11 @@ pub(super) fn upsert_node_with_conn(conn: &Connection, node: &ProxyNode) -> CatR
                    THEN nodes.entry_is_cn
                 ELSE NULL
             END,
-            chain_dialer_target = excluded.chain_dialer_target,
+            chain_dialer_target = CASE
+                WHEN excluded.chain_dialer_target IS NOT NULL THEN excluded.chain_dialer_target
+                WHEN TRIM(nodes.chain_dialer_target) = 'none' THEN 'none'
+                ELSE excluded.chain_dialer_target
+            END,
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
         ",
         params![
@@ -631,6 +639,15 @@ pub(super) fn row_to_node_summary(row: &Row<'_>) -> rusqlite::Result<NodeSummary
     let chain_dialer = chain_dialer_raw
         .as_deref()
         .and_then(ChainDialerTarget::from_db_str);
+    let legacy_dialer_raw: Option<String> = row.get(15)?;
+    let legacy_dialer_proxy = if chain_dialer.is_none() {
+        legacy_dialer_raw.and_then(|raw| {
+            let trimmed = raw.trim();
+            is_custom_legacy_dialer_proxy_name(trimmed).then(|| trimmed.to_string())
+        })
+    } else {
+        None
+    };
 
     Ok(NodeSummary {
         id: row.get(0)?,
@@ -648,6 +665,7 @@ pub(super) fn row_to_node_summary(row: &Row<'_>) -> rusqlite::Result<NodeSummary
         preaccel_override: preaccel_override.map(|v| v != 0),
         affinity_relay_ids: Vec::new(),
         chain_dialer,
+        legacy_dialer_proxy,
         enabled: enabled != 0,
         raw_ip_version: row.get(12)?,
     })
@@ -1211,6 +1229,7 @@ pub(super) fn reconcile_chain_dialer_on_node_changes_with_policy_in_tx(
     }
 
     let mut changed = 0usize;
+    let mut cleared_ids: Vec<String> = Vec::new();
     {
         let mut update_stmt = tx.prepare(
             "
@@ -1221,8 +1240,14 @@ pub(super) fn reconcile_chain_dialer_on_node_changes_with_policy_in_tx(
             ",
         )?;
         for (row_id, new_val) in updates {
+            if new_val.is_none() {
+                cleared_ids.push(row_id.clone());
+            }
             changed += update_stmt.execute(params![new_val, row_id])?;
         }
+    }
+    if !cleared_ids.is_empty() {
+        let _ = strip_raw_dialer_proxy_in_tx(tx, &cleared_ids)?;
     }
 
     Ok((changed, preserved_broken_landings))
@@ -1291,6 +1316,9 @@ pub(super) fn clear_dangling_chain_dialers_with_policy_in_tx(
 
     let mut to_clear: Vec<String> = Vec::new();
     for (node_id, raw_target) in bindings {
+        if raw_target.trim() == CHAIN_DIALER_CLEARED_SENTINEL {
+            continue;
+        }
         let should_clear = match ChainDialerTarget::from_db_str(&raw_target) {
             None => true,
             Some(ChainDialerTarget::Node { node_id: target_id }) => {
@@ -1321,11 +1349,290 @@ pub(super) fn clear_dangling_chain_dialers_with_policy_in_tx(
             WHERE id = ?1
             ",
         )?;
-        for node_id in to_clear {
+        for node_id in &to_clear {
             changed += stmt.execute(params![node_id])?;
         }
     }
+    let _ = strip_raw_dialer_proxy_in_tx(tx, &to_clear)?;
     Ok(changed)
+}
+
+/// Strip legacy `"dialer-proxy"` and `"dialer_proxy"` keys from `nodes.raw_json` for the given
+/// node IDs inside an active transaction, preventing zombie resurrection after structured binding
+/// promotion or cleanup.
+pub(super) fn strip_raw_dialer_proxy_in_tx(
+    tx: &Connection,
+    node_ids: &[String],
+) -> CatResult<usize> {
+    if node_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut select_stmt = tx.prepare("SELECT raw_json FROM nodes WHERE id = ?1")?;
+    let mut update_stmt = tx.prepare(
+        "
+        UPDATE nodes
+        SET raw_json = ?2,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        WHERE id = ?1
+        ",
+    )?;
+    let mut seen: HashSet<&str> = HashSet::with_capacity(node_ids.len());
+    let mut updated = 0usize;
+    for raw_id in node_ids {
+        let id = raw_id.trim();
+        if id.is_empty() || !seen.insert(id) {
+            continue;
+        }
+        let Some(raw_json_str) = select_stmt
+            .query_row(params![id], |row| row.get::<_, String>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        if !raw_json_str.contains("dialer-proxy") && !raw_json_str.contains("dialer_proxy") {
+            continue;
+        }
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&raw_json_str) {
+            if strip_raw_dialer_proxy_keys(&mut parsed) {
+                let next_json = serde_json::to_string(&parsed)?;
+                updated += update_stmt.execute(params![id, next_json])?;
+            }
+        }
+    }
+    Ok(updated)
+}
+
+/// Load node IDs in `sub_id` whose `chain_dialer_target` carries the explicit user-clear sentinel
+/// (`CHAIN_DIALER_CLEARED_SENTINEL`) so subscription refreshes preserve the user's unbind choice.
+pub(super) fn load_cleared_chain_dialer_ids_for_sub_in_tx(
+    tx: &Connection,
+    sub_id: &str,
+) -> CatResult<HashSet<String>> {
+    let mut stmt = tx.prepare(
+        "SELECT id FROM nodes WHERE sub_id = ?1 AND chain_dialer_target = ?2",
+    )?;
+    let rows = stmt.query_map(params![sub_id, CHAIN_DIALER_CLEARED_SENTINEL], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut ids = HashSet::new();
+    for row in rows {
+        ids.insert(row?);
+    }
+    Ok(ids)
+}
+
+/// Persist the explicit user-clear sentinel on `node_id` inside an active transaction.
+pub(super) fn mark_chain_dialer_cleared_in_tx(tx: &Connection, node_id: &str) -> CatResult<()> {
+    tx.execute(
+        "
+        UPDATE nodes
+        SET chain_dialer_target = ?2,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        WHERE id = ?1
+        ",
+        params![node_id, CHAIN_DIALER_CLEARED_SENTINEL],
+    )?;
+    Ok(())
+}
+
+/// Automatically backfill structured `nodes.chain_dialer_target` from legacy
+/// `raw_json["dialer-proxy"]` / `raw_json["dialer_proxy"]` inside an active SQLite transaction.
+///
+/// Uses an O(1) SQL pre-check to exit immediately when no unbackfilled legacy rows exist. Only
+/// scans nodes where `chain_dialer_target IS NULL` (never overwriting user-bound targets or the
+/// explicit `'none'` unbind sentinel), validates cycle freedom & hop depth <= 2, and strips
+/// migrated `dialer-proxy` / `dialer_proxy` keys from `raw_json` so subsequent edits/deletes can
+/// never resurrect stale upstream targets.
+pub(super) fn backfill_legacy_chain_dialers_in_tx(
+    tx: &Connection,
+    only_node_ids: Option<&HashSet<String>>,
+) -> CatResult<LegacyChainBackfillReport> {
+    if let Some(ids) = only_node_ids {
+        if ids.is_empty() {
+            return Ok(LegacyChainBackfillReport::default());
+        }
+    }
+
+    // Fast O(1) pre-check: skip full scan when no NULL-target node mentions dialer-proxy keys.
+    let has_any_candidate: bool = tx
+        .query_row(
+            "
+            SELECT EXISTS(
+                SELECT 1 FROM nodes
+                WHERE chain_dialer_target IS NULL
+                  AND (instr(raw_json, 'dialer-proxy') > 0 OR instr(raw_json, 'dialer_proxy') > 0)
+                LIMIT 1
+            )
+            ",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?
+        != 0;
+    if !has_any_candidate {
+        return Ok(LegacyChainBackfillReport::default());
+    }
+
+    let mut all_nodes: Vec<ProxyNode> = Vec::new();
+    let mut cleared_sentinel_ids: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = tx.prepare(
+            "
+            SELECT id, sub_id, name, protocol, server, port, raw_json,
+                   region_code, multiplier, is_443_native, preaccel_eligible,
+                   preaccel_override, tags_json, enabled, entry_is_cn, chain_dialer_target
+            FROM nodes
+            ORDER BY id ASC
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let raw_target: Option<String> = row.get(15)?;
+            let node = row_to_node(row)?;
+            Ok((node, raw_target))
+        })?;
+        for row in rows {
+            let (node, raw_target) = row?;
+            if raw_target.as_deref().map(str::trim) == Some(CHAIN_DIALER_CLEARED_SENTINEL) {
+                cleared_sentinel_ids.insert(node.id.clone());
+            }
+            all_nodes.push(node);
+        }
+    }
+    if all_nodes.is_empty() {
+        return Ok(LegacyChainBackfillReport::default());
+    }
+
+    let candidate_indices: Vec<usize> = all_nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, node)| {
+            if node.chain_dialer.is_some() || cleared_sentinel_ids.contains(&node.id) {
+                return None;
+            }
+            if let Some(filter_ids) = only_node_ids {
+                if !filter_ids.contains(&node.id) {
+                    return None;
+                }
+            }
+            node.legacy_raw_dialer_proxy().map(|_| idx)
+        })
+        .collect();
+    if candidate_indices.is_empty() {
+        return Ok(LegacyChainBackfillReport::default());
+    }
+
+    let mut all_groups: Vec<MultiGroup> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "
+            SELECT id, name, mode, match_rules_json, member_node_ids_json,
+                   dynamic_filter_json, primary_probe_id, hard_gates_json,
+                   trigger_rules_json, formula_expr, fallback_policy, fallback_pool_id,
+                   escalated_since, recover_probe_interval_sec, switch_mode,
+                   cooldown_sec, hysteresis_pct, active_node_id, state,
+                   independent_routing
+            FROM multi_groups
+            ORDER BY id ASC
+            ",
+        )?;
+        let rows = stmt.query_map([], row_to_multi_group)?;
+        for row in rows {
+            all_groups.push(row?);
+        }
+    }
+
+    let index = ChainResolutionIndex::new(&all_nodes, &all_groups);
+    let mut sim_nodes = all_nodes.clone();
+    let mut accepted_updates: Vec<(String, String)> = Vec::new();
+    let mut report = LegacyChainBackfillReport::default();
+
+    for idx in candidate_indices {
+        let node = &all_nodes[idx];
+        let Some(raw_target) = node.legacy_raw_dialer_proxy() else {
+            continue;
+        };
+        let label = if node.name.trim().is_empty() {
+            node.id.as_str()
+        } else {
+            node.name.trim()
+        };
+
+        let resolved_target =
+            match index.resolve_legacy_name(&node.id, &node.sub_id, &node.name, raw_target) {
+                LegacyDialerResolveResult::Resolved(target) => target,
+                LegacyDialerResolveResult::SelfReference => {
+                    let msg = format!(
+                        "旧式链式节点「{label}」的 dialer-proxy「{raw_target}」指向自身，已跳过自动回填"
+                    );
+                    tracing::warn!(node_id = %node.id, raw_target = %raw_target, "{msg}");
+                    report.warnings.push(msg);
+                    continue;
+                }
+                LegacyDialerResolveResult::Ambiguous { reason } => {
+                    let msg = format!(
+                        "旧式链式节点「{label}」的 dialer-proxy「{raw_target}」无法唯一回填：{reason}"
+                    );
+                    tracing::warn!(node_id = %node.id, raw_target = %raw_target, reason = %reason, "{msg}");
+                    report.warnings.push(msg);
+                    continue;
+                }
+                LegacyDialerResolveResult::NotFound => {
+                    let msg = format!(
+                        "旧式链式节点「{label}」的 dialer-proxy「{raw_target}」未找到匹配的启用前置节点或多选组，已跳过自动回填"
+                    );
+                    tracing::warn!(node_id = %node.id, raw_target = %raw_target, "{msg}");
+                    report.warnings.push(msg);
+                    continue;
+                }
+            };
+
+        if let Err(err) = validate_chain_dialer_bindings(
+            &sim_nodes,
+            &all_groups,
+            std::slice::from_ref(&node.id),
+            Some(&resolved_target),
+        ) {
+            let msg = format!(
+                "旧式链式节点「{label}」的 dialer-proxy「{raw_target}」未通过链路安全校验，已跳过自动回填：{err}"
+            );
+            tracing::warn!(node_id = %node.id, raw_target = %raw_target, error = %err, "{msg}");
+            report.warnings.push(msg);
+            continue;
+        }
+
+        sim_nodes[idx].chain_dialer = Some(resolved_target.clone());
+        accepted_updates.push((node.id.clone(), resolved_target.to_db_str()));
+    }
+
+    if !accepted_updates.is_empty() {
+        let mut backfilled_ids: Vec<String> = Vec::with_capacity(accepted_updates.len());
+        {
+            let mut stmt = tx.prepare(
+                "
+                UPDATE nodes
+                SET chain_dialer_target = ?1,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE id = ?2 AND chain_dialer_target IS NULL
+                ",
+            )?;
+            for (node_id, target_db) in &accepted_updates {
+                let updated = stmt.execute(params![target_db, node_id])?;
+                if updated > 0 {
+                    report.backfilled_count += updated;
+                    backfilled_ids.push(node_id.clone());
+                }
+            }
+        }
+        // Strip migrated raw_json dialer-proxy keys so structured chain_dialer_target becomes the
+        // sole source of truth and later rebind/delete actions can never resurrect stale keys.
+        let _ = strip_raw_dialer_proxy_in_tx(tx, &backfilled_ids)?;
+        tracing::info!(
+            backfilled = report.backfilled_count,
+            warnings = report.warnings.len(),
+            "backfilled legacy raw_config dialer-proxy entries into nodes.chain_dialer_target"
+        );
+    }
+
+    Ok(report)
 }
 
 pub(super) fn make_placeholders(count: usize) -> String {

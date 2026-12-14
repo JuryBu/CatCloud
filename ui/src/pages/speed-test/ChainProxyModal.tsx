@@ -30,6 +30,13 @@ import { FORMULA_COST_EFFECTIVE } from "../../utils/formulaEvaluator";
 import { isUdpOnlyProtocol } from "../../utils/nodePreAccelDisposition";
 import { getRegionLabel, resolveNodeRegionCode } from "../../utils/regions";
 import { formatGroupDisplayName } from "../../utils/releaseUrl";
+import {
+  type LegacyDialerResolution,
+  describeLegacyDialerStatus,
+  getEffectiveChainDialerTarget,
+  isChainDialerBroken,
+  resolveLegacyDialerTarget,
+} from "../../utils/subscriptionAvailability";
 
 const CROSS_OCEAN_REGION_CODES = new Set([
   "US",
@@ -104,14 +111,15 @@ function measureChainDepth(
     return { depth: 99, hitsBlockedOrCycle: true };
   }
   const node = nodeById.get(nodeId);
-  if (!node || !node.chain_dialer) {
+  const effectiveDialer = getEffectiveChainDialerTarget(node, nodeById, groupById);
+  if (!node || !effectiveDialer) {
     return { depth: 0, hitsBlockedOrCycle: false };
   }
   visited.add(nodeId);
   const nextIds =
-    node.chain_dialer.kind === "node"
-      ? [node.chain_dialer.node_id]
-      : (groupById.get(node.chain_dialer.group_id)?.member_node_ids ?? []).filter(
+    effectiveDialer.kind === "node"
+      ? [effectiveDialer.node_id]
+      : (groupById.get(effectiveDialer.group_id)?.member_node_ids ?? []).filter(
           (mid) => nodeById.get(mid)?.enabled
         );
   let maxDepth = 0;
@@ -209,13 +217,35 @@ export function ChainProxyModal({
     const counts = new Map<string, number>();
     for (const n of allNodes) {
       if (!n.enabled) continue;
-      if (n.chain_dialer?.kind === "group") {
-        const gid = n.chain_dialer.group_id;
+      const target = getEffectiveChainDialerTarget(n, nodeById, groupById);
+      if (target?.kind === "group") {
+        const gid = target.group_id;
         counts.set(gid, (counts.get(gid) ?? 0) + 1);
       }
     }
     return counts;
-  }, [allNodes]);
+  }, [allNodes, nodeById, groupById]);
+
+  const legacyTargetsInfo = useMemo(() => {
+    return targetNodes
+      .map((n) => {
+        const resolution = resolveLegacyDialerTarget(n, allNodes, effectiveGroups);
+        if (!resolution) return null;
+        const broken = isChainDialerBroken(n, nodeById, groupById);
+        const display = describeLegacyDialerStatus(resolution, { isBrokenOverride: broken });
+        return { node: n, resolution, broken, display };
+      })
+      .filter(
+        (
+          item
+        ): item is {
+          node: ProxyNode;
+          resolution: LegacyDialerResolution;
+          broken: boolean;
+          display: ReturnType<typeof describeLegacyDialerStatus>;
+        } => item !== null
+      );
+  }, [targetNodes, allNodes, effectiveGroups, nodeById, groupById]);
 
   // Compute max existing upstream depth (nodes already referencing any target node directly or via group)
   // so in `bind` mode we enforce `upstreamDepth + 1 + downstreamDepth <= 2` matching backend validator.
@@ -231,11 +261,13 @@ export function ChainProxyModal({
       set.add(consumerId);
     };
     for (const n of allNodes) {
-      if (!n.enabled || !n.chain_dialer) continue;
-      if (n.chain_dialer.kind === "node") {
-        addEdge(n.chain_dialer.node_id, n.id);
+      if (!n.enabled) continue;
+      const target = getEffectiveChainDialerTarget(n, nodeById, groupById);
+      if (!target) continue;
+      if (target.kind === "node") {
+        addEdge(target.node_id, n.id);
       } else {
-        const grp = groupById.get(n.chain_dialer.group_id);
+        const grp = groupById.get(target.group_id);
         if (grp) {
           for (const mid of grp.member_node_ids) {
             addEdge(mid, n.id);
@@ -260,7 +292,7 @@ export function ChainProxyModal({
       maxUp = Math.max(maxUp, calcUp(t.id, new Set([t.id])));
     }
     return maxUp;
-  }, [mode, allNodes, groupById, targetNodes]);
+  }, [mode, allNodes, nodeById, groupById, targetNodes]);
 
   // Eligible relay nodes: enabled, not in targetNodes (prevent self-loop), and adding 1 hop stays <= 2 with no cycle
   const eligibleRelayNodes = useMemo(() => {
@@ -358,7 +390,17 @@ export function ChainProxyModal({
     setCreateGroupError(null);
     setCreatedGroups([]);
 
-    const existing = targetNodes.length === 1 ? (targetNodes[0]?.chain_dialer ?? null) : null;
+    const existingStructured =
+      targetNodes.length === 1 ? (targetNodes[0]?.chain_dialer ?? null) : null;
+    const existingLegacy =
+      targetNodes.length === 1 && !existingStructured
+        ? (legacyTargetsInfo[0]?.resolution ?? null)
+        : null;
+    const existing =
+      existingStructured ??
+      (existingLegacy?.status === "resolved_node" || existingLegacy?.status === "resolved_group"
+        ? existingLegacy.target
+        : null);
     const validExistingNodeId =
       existing?.kind === "node" && eligibleRelayNodes.some((n) => n.id === existing.node_id)
         ? existing.node_id
@@ -633,7 +675,7 @@ export function ChainProxyModal({
   const isSubmitDisabled =
     busy ||
     creatingRelayGroup ||
-    showCreateRelayGroup ||
+    (choice === "group" && showCreateRelayGroup) ||
     (choice === "node" && !selectedRelayNodeId) ||
     (choice === "group" && !selectedRelayGroupId) ||
     (mode === "clone" && !cloneName.trim());
@@ -714,6 +756,128 @@ export function ChainProxyModal({
               </label>
             )}
 
+            {/* Legacy raw_config dialer-proxy status banner */}
+            {legacyTargetsInfo.length > 0 && (() => {
+              const singleLegacy = targetNodes.length === 1 ? legacyTargetsInfo[0] : null;
+              const brokenCount = legacyTargetsInfo.filter((item) => item.broken).length;
+              const hasBroken = brokenCount > 0;
+              return (
+                <div
+                  data-testid="chain-legacy-dialer-banner"
+                  data-legacy-broken={hasBroken ? "true" : "false"}
+                  className={`rounded-xl border px-3 py-2.5 text-[11px] leading-relaxed ${
+                    hasBroken
+                      ? "border-[var(--red)]/45 bg-[var(--red-soft)]/55 text-[var(--text)]"
+                      : "border-[var(--sky)]/40 bg-[var(--sky-soft)]/50 text-[var(--text)]"
+                  }`}
+                >
+                  {singleLegacy ? (
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                          {singleLegacy.broken ? (
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--red)]" />
+                          ) : (
+                            <Info className="h-3.5 w-3.5 shrink-0 text-[var(--sky)]" />
+                          )}
+                          <span className="font-semibold">配置原文携带旧式前置</span>
+                          <span
+                            className={`shrink-0 whitespace-nowrap rounded-full border px-1.5 py-[1px] text-[10px] font-semibold ${
+                              singleLegacy.broken
+                                ? "border-[var(--red)]/45 bg-[var(--red-soft)] text-[var(--red)]"
+                                : "border-[var(--sky)]/40 bg-[var(--card)] text-[var(--sky)]"
+                            }`}
+                          >
+                            {singleLegacy.display.statusLabel}
+                          </span>
+                        </div>
+                        {mode === "bind" && choice !== "clear" && (
+                          <button
+                            type="button"
+                            data-testid="chain-legacy-quick-clear-btn"
+                            disabled={busy || creatingRelayGroup}
+                            onClick={() => {
+                              setChoice("clear");
+                              setShowCreateRelayGroup(false);
+                              setLocalError(null);
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--amber)]/50 bg-[var(--card)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--amber)] transition-colors hover:bg-[var(--amber-soft)] disabled:opacity-50"
+                          >
+                            <Link2Off className="h-3 w-3 shrink-0" />
+                            <span>清除恢复直连</span>
+                          </button>
+                        )}
+                      </div>
+                      <div className="cc-mono break-all rounded-lg border border-[var(--line)] bg-[var(--card)]/85 px-2 py-1 text-[10.5px] text-[var(--text)]">
+                        dialer-proxy: {singleLegacy.resolution.rawName}
+                        {singleLegacy.resolution.status === "resolved_node" &&
+                          ` -> 节点「${singleLegacy.resolution.nodeName}」`}
+                        {singleLegacy.resolution.status === "resolved_group" &&
+                          ` -> 多选组「${formatGroupDisplayName(singleLegacy.resolution.groupName)}」`}
+                      </div>
+                      <p className="text-[10.5px] text-[var(--text-secondary)]">
+                        {singleLegacy.display.detailText}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          {hasBroken ? (
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--red)]" />
+                          ) : (
+                            <Info className="h-3.5 w-3.5 shrink-0 text-[var(--sky)]" />
+                          )}
+                          <span className="font-semibold">
+                            所选节点含 {legacyTargetsInfo.length} 个配置级旧式 dialer-proxy
+                            {brokenCount > 0 ? `（${brokenCount} 个解析异常）` : ""}
+                          </span>
+                        </div>
+                        {mode === "bind" && choice !== "clear" && (
+                          <button
+                            type="button"
+                            data-testid="chain-legacy-quick-clear-btn"
+                            disabled={busy || creatingRelayGroup}
+                            onClick={() => {
+                              setChoice("clear");
+                              setShowCreateRelayGroup(false);
+                              setLocalError(null);
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--amber)]/50 bg-[var(--card)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--amber)] transition-colors hover:bg-[var(--amber-soft)] disabled:opacity-50"
+                          >
+                            <Link2Off className="h-3 w-3 shrink-0" />
+                            <span>批量清除恢复直连</span>
+                          </button>
+                        )}
+                      </div>
+                      <div className="space-y-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                        {legacyTargetsInfo.slice(0, 3).map(({ node, resolution, broken, display }) => (
+                          <div key={node.id} className="flex items-center justify-between gap-2">
+                            <span className="min-w-0 truncate">
+                              {node.name}：
+                              <span className="cc-mono">dialer-proxy: {resolution.rawName}</span>
+                            </span>
+                            <span
+                              className={`shrink-0 whitespace-nowrap font-medium ${
+                                broken ? "text-[var(--red)]" : "text-[var(--sky)]"
+                              }`}
+                            >
+                              {display.statusLabel}
+                            </span>
+                          </div>
+                        ))}
+                        {legacyTargetsInfo.length > 3 && (
+                          <div className="text-[10px] text-[var(--muted)]">
+                            等共 {legacyTargetsInfo.length} 个节点；重新绑定或清除前置后会同步清理旧式 dialer-proxy
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* 3-Way Mode Selector */}
             <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)] p-1">
               <button
@@ -722,6 +886,7 @@ export function ChainProxyModal({
                 disabled={busy}
                 onClick={() => {
                   setChoice("node");
+                  setShowCreateRelayGroup(false);
                   setLocalError(null);
                 }}
                 className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
@@ -756,6 +921,7 @@ export function ChainProxyModal({
                 disabled={busy}
                 onClick={() => {
                   setChoice("clear");
+                  setShowCreateRelayGroup(false);
                   setLocalError(null);
                 }}
                 className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-colors ${
@@ -1186,7 +1352,9 @@ export function ChainProxyModal({
               <div className="rounded-xl border border-[var(--line)] bg-[var(--bg-elevated)]/75 px-3.5 py-3 text-xs leading-relaxed text-[var(--text-secondary)]">
                 {mode === "clone"
                   ? "副本将先不绑定前置接力，创建后可随时在「节点与测速」列表中点击「设置前置接力」补充。"
-                  : "清除前置接力后，所选节点将恢复普通直连，并在开启国内 443 提速时照常按智能规则参与提速。"}
+                  : legacyTargetsInfo.length > 0
+                    ? "清除前置接力后，将同步移除配置原文中的旧式 dialer-proxy 并标记为直连；所选节点恢复普通直连，并在开启国内 443 提速时照常按智能规则参与提速。"
+                    : "清除前置接力后，所选节点将恢复普通直连，并在开启国内 443 提速时照常按智能规则参与提速。"}
               </div>
             )}
 

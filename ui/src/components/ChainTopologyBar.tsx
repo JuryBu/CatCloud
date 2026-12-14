@@ -30,8 +30,10 @@ import { appActions, useAppSelector } from "../store/appStore";
 import { formatGroupDisplayName } from "../utils/releaseUrl";
 import {
   buildUnavailableSubMap,
+  describeLegacyDialerStatus,
   isChainDialerBroken,
   resolveChainFrontSubAvailability,
+  resolveLegacyDialerTarget,
 } from "../utils/subscriptionAvailability";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
 
@@ -193,7 +195,12 @@ export function ChainTopologyBar({
   const activeNodeId = runtime.active_node_id || "";
   const activeNode = activeNodeId ? (nodeById.get(activeNodeId) ?? null) : null;
   const runtimeTopology = runtime.active_chain_topology ?? null;
-  const hasChainDialer = Boolean(activeNode?.chain_dialer);
+  const legacyResolution = useMemo(
+    () => (activeNode ? resolveLegacyDialerTarget(activeNode, nodes, groups) : null),
+    [activeNode, nodes, groups]
+  );
+  const isLegacyChain = Boolean(activeNode && !activeNode.chain_dialer && legacyResolution);
+  const hasChainDialer = Boolean(activeNode?.chain_dialer || legacyResolution);
 
   useEffect(() => {
     setDiagnosing(false);
@@ -282,10 +289,19 @@ export function ChainTopologyBar({
         ? ({ kind: "group", group_id: topology.relay_group_id } as const)
         : topology?.front_id
           ? ({ kind: "node", node_id: topology.front_id } as const)
-          : null);
+          : legacyResolution?.status === "resolved_node" ||
+              legacyResolution?.status === "resolved_group"
+            ? legacyResolution.target
+            : null);
     if (!effectiveDialer) return null;
     return resolveChainFrontSubAvailability(
-      { id: activeNode.id, chain_dialer: effectiveDialer },
+      {
+        id: activeNode.id,
+        sub_id: activeNode.sub_id,
+        name: activeNode.name,
+        chain_dialer: effectiveDialer,
+        raw_config: activeNode.raw_config,
+      },
       unavailableSubMap,
       nodeById,
       groupById
@@ -294,6 +310,7 @@ export function ChainTopologyBar({
     activeNode,
     topology?.relay_group_id,
     topology?.front_id,
+    legacyResolution,
     unavailableSubMap,
     nodeById,
     groupById,
@@ -301,12 +318,20 @@ export function ChainTopologyBar({
 
   const relayGroupId =
     topology?.relay_group_id ??
-    (activeNode?.chain_dialer?.kind === "group" ? activeNode.chain_dialer.group_id : null);
+    (activeNode?.chain_dialer?.kind === "group"
+      ? activeNode.chain_dialer.group_id
+      : legacyResolution?.status === "resolved_group"
+        ? legacyResolution.groupId
+        : null);
   const relayGroup = relayGroupId ? (groupById.get(relayGroupId) ?? null) : null;
 
   const fixedFrontId =
     topology?.front_id ??
-    (activeNode?.chain_dialer?.kind === "node" ? activeNode.chain_dialer.node_id : null);
+    (activeNode?.chain_dialer?.kind === "node"
+      ? activeNode.chain_dialer.node_id
+      : legacyResolution?.status === "resolved_node"
+        ? legacyResolution.nodeId
+        : null);
 
   const diagVerifiedFrontId =
     diagSummary && diagSummary.node_id === activeNodeId ? diagSummary.from_relay_id : null;
@@ -319,6 +344,7 @@ export function ChainTopologyBar({
   const displayFrontNode = displayFrontId ? (nodeById.get(displayFrontId) ?? null) : null;
 
   const frontSelectionStatusNote = useMemo(() => {
+    if (isLegacyChain) return "配置级前置（dialer-proxy）";
     if (fixedFrontId) return "固定前置";
     if (diagVerifiedFrontId) return "本次诊断已核对";
     if (topology?.is_select_group === false) return "负载均衡（无唯一前置）";
@@ -327,7 +353,7 @@ export function ChainTopologyBar({
     }
     if (topology?.selection_source === "unknown") return "前置选择待核对";
     return null;
-  }, [fixedFrontId, diagVerifiedFrontId, topology, configuredFrontId]);
+  }, [isLegacyChain, fixedFrontId, diagVerifiedFrontId, topology, configuredFrontId]);
 
   const effectiveEntryKind = useMemo(() => {
     if (!topology) return "unknown";
@@ -420,6 +446,18 @@ export function ChainTopologyBar({
     activeNode && isChainDialerBroken(activeNode, nodeById, groupById)
   );
   const isUnresolved = Boolean(topology?.unresolved || isBrokenLocally);
+  const legacyDisplay =
+    isLegacyChain && legacyResolution
+      ? describeLegacyDialerStatus(legacyResolution, { isBrokenOverride: isBrokenLocally })
+      : null;
+  const unresolvedBadgeText =
+    isLegacyChain && legacyDisplay
+      ? `${legacyDisplay.statusLabel} · 未回退直连`
+      : dict.speedTest.chainTopologyOfflineBadge;
+  const unresolvedNoticeText =
+    isLegacyChain && legacyDisplay
+      ? legacyDisplay.detailText
+      : dict.speedTest.chainTopologyUnresolvedNotice;
   const frontSubStatus = isUnresolved ? null : frontSubUnavailableStatus;
   const isFrontSubExpired = frontSubStatus === "expired";
   const isFrontSubUnavailable = frontSubStatus !== null;
@@ -427,10 +465,13 @@ export function ChainTopologyBar({
   const entryLabel = resolveEntryLabel(effectiveEntryKind, runtime, diagCloudName);
   const landingLabel = activeNode?.name || runtime.active_node_name || "当前落地节点";
   const frontTitle = isUnresolved
-    ? dict.speedTest.chainTopologyFrontOfflineBtn
+    ? isLegacyChain && legacyResolution
+      ? `dialer-proxy: ${legacyResolution.rawName}（${legacyDisplay?.statusLabel ?? "未解析"}）`
+      : dict.speedTest.chainTopologyFrontOfflineBtn
     : relayGroup
       ? formatGroupDisplayName(relayGroup.name)
-      : displayFrontNode?.name || "未解析前置";
+      : displayFrontNode?.name ||
+        (legacyResolution ? `dialer-proxy: ${legacyResolution.rawName}` : "未解析前置");
 
   const segmentItems: Array<{
     key: string;
@@ -494,11 +535,11 @@ export function ChainTopologyBar({
           {isUnresolved && (
             <span
               data-testid="chain-unresolved-badge"
-              title={dict.speedTest.chainTopologyUnresolvedNotice}
+              title={unresolvedNoticeText}
               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--red)]/45 bg-[var(--red-soft)] px-1.5 py-[1px] text-[10px] font-semibold text-[var(--red)]"
             >
               <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
-              <span>{dict.speedTest.chainTopologyOfflineBadge}</span>
+              <span>{unresolvedBadgeText}</span>
             </span>
           )}
           {!isUnresolved && isFrontSubUnavailable && (
@@ -535,11 +576,13 @@ export function ChainTopologyBar({
           {frontSelectionStatusNote && !isUnresolved && (
             <span
               title={
-                diagVerifiedFrontId
-                  ? "前置节点已由本次三段诊断从控制器实时核对"
-                  : topology?.selection_verified_live === false && configuredFrontId
-                    ? "当前显示的是已保存配置中的前置节点，尚未经控制器实时核对；点击右侧「三段诊断」可做实时核验"
-                    : frontSelectionStatusNote
+                isLegacyChain && legacyDisplay
+                  ? legacyDisplay.detailText
+                  : diagVerifiedFrontId
+                    ? "前置节点已由本次三段诊断从控制器实时核对"
+                    : topology?.selection_verified_live === false && configuredFrontId
+                      ? "当前显示的是已保存配置中的前置节点，尚未经控制器实时核对；点击右侧「三段诊断」可做实时核验"
+                      : frontSelectionStatusNote
               }
               className="shrink-0 whitespace-nowrap rounded-full border border-[var(--line)] bg-[var(--card)]/90 px-1.5 py-[1px] text-[10px] text-[var(--muted)]"
             >
@@ -600,7 +643,7 @@ export function ChainTopologyBar({
             type="button"
             data-testid="chain-reselect-front-btn"
             onClick={handleReselectFront}
-            title={dict.speedTest.chainTopologyUnresolvedNotice}
+            title={unresolvedNoticeText}
             className="inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--red)]/55 bg-[var(--red-soft)]/70 px-2 py-0.5 text-[10.5px] font-semibold text-[var(--red)] transition-colors hover:bg-[var(--red)] hover:text-[var(--accent-ink)]"
           >
             <AlertTriangle className="h-3 w-3 shrink-0" />
@@ -679,7 +722,7 @@ export function ChainTopologyBar({
         >
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
           <span className="min-w-0 flex-1 break-words">
-            {dict.speedTest.chainTopologyUnresolvedNotice}
+            {unresolvedNoticeText}
           </span>
         </button>
       )}

@@ -22,7 +22,16 @@ pub use preaccel_rules::{
 pub use probes::is_confirmed_google_dirty_record;
 
 /// Current SQLite schema version tracked via `PRAGMA user_version`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 11;
+pub const CURRENT_SCHEMA_VERSION: u32 = 12;
+
+/// Summary returned by automatic legacy `raw_config["dialer-proxy"]` backfill routines.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LegacyChainBackfillReport {
+    /// Number of nodes whose `chain_dialer_target` was newly populated from legacy `raw_config`.
+    pub backfilled_count: usize,
+    /// Human-readable warnings for ambiguous, missing, self-referencing, or cyclic legacy targets.
+    pub warnings: Vec<String>,
+}
 
 /// Summary returned by `Storage::replace_subscription_nodes_with_chain_policy`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -32,6 +41,18 @@ pub struct ReplaceSubscriptionNodesReport {
     /// Surviving chain landing node IDs whose `node:<old_id>` upstream relay disappeared during
     /// subscription refresh and had their chain intent preserved (not silently cleared to direct).
     pub preserved_broken_chain_landing_ids: Vec<String>,
+    /// Non-fatal warnings emitted when legacy `raw_config["dialer-proxy"]` entries could not be
+    /// unambiguously backfilled (ambiguous names, missing targets, self-references, or cycles).
+    #[serde(default)]
+    pub backfill_warnings: Vec<String>,
+}
+
+/// Complete rollback snapshot for one node's chain proxy binding and `raw_json` payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChainDialerRollbackSnapshot {
+    pub node_id: String,
+    pub prev_chain_dialer_raw: Option<String>,
+    pub prev_raw_json: String,
 }
 
 /// Strategy used by `Storage::update_subscription_nodes_with_mode` when updating an existing
@@ -57,6 +78,8 @@ pub struct SubscriptionNodesUpdateResult {
     pub replaced_count: usize,
     pub total_count: usize,
     pub id_remap: HashMap<String, String>,
+    #[serde(default)]
+    pub backfill_warnings: Vec<String>,
 }
 
 /// Strategy for reconciling subscription traffic quota and expiry metadata when merging two

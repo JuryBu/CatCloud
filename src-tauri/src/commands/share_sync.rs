@@ -23,6 +23,7 @@ use crate::lan_sync::SyncSendSessionDto;
 
 use crate::commands::core_lifecycle::trigger_reload_if_running;
 use crate::commands::groups_strategy::ensure_default_group_if_empty;
+use crate::commands::nodes_subs_capture::log_legacy_chain_backfill_warnings;
 use crate::commands::nodes_subs_capture::parse_subscription_update_mode;
 use crate::commands::nodes_subs_capture::persist_migration_nodes;
 use crate::commands::nodes_subs_capture::remap_active_single_node_id_if_needed;
@@ -304,12 +305,15 @@ pub async fn import_share_bundle(
     let mut id_remap: HashMap<String, String> = HashMap::new();
 
     if !chosen_nodes.is_empty() {
+        let has_legacy_dialer = chosen_nodes
+            .iter()
+            .any(|n| n.legacy_raw_dialer_proxy().is_some());
         let existing_target_id = target_sub_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if let Some(tid) = existing_target_id {
+        let backfill_warnings = if let Some(tid) = existing_target_id {
             let mode = parse_subscription_update_mode(
                 update_mode.as_deref().unwrap_or("merge_dedup"),
             )?;
@@ -329,6 +333,7 @@ pub async fn import_share_bundle(
             id_remap = update_res.id_remap;
             resolved_sub_id = Some(tid);
             resolved_sub_name = sub_name;
+            update_res.backfill_warnings
         } else {
             let sub_name = new_sub_name
                 .as_deref()
@@ -343,14 +348,32 @@ pub async fn import_share_bundle(
                         manifest_name.to_string()
                     }
                 });
-            let (sub_id, count) = {
+            let (sub_id, count, bf_warnings) = {
                 let mut db = state.storage.lock().map_err(|e| e.to_string())?;
-                persist_migration_nodes(&mut db, sub_name.clone(), chosen_nodes)?
+                let (sub_id, count) =
+                    persist_migration_nodes(&mut db, sub_name.clone(), chosen_nodes)?;
+                let mut bf_warnings = Vec::new();
+                if has_legacy_dialer {
+                    if let Ok(sub_nodes) = db.query_nodes(&catcloud_core::models::NodeFilter {
+                        sub_ids: Some(vec![sub_id.clone()]),
+                        ..Default::default()
+                    }) {
+                        let imported_ids: HashSet<String> =
+                            sub_nodes.into_iter().map(|n| n.id).collect();
+                        if let Ok(bf) = db.backfill_legacy_chain_dialers(Some(&imported_ids)) {
+                            bf_warnings = bf.warnings;
+                        }
+                    }
+                }
+                (sub_id, count, bf_warnings)
             };
             imported_nodes = count;
             resolved_sub_id = Some(sub_id);
             resolved_sub_name = Some(sub_name);
-        }
+            bf_warnings
+        };
+        log_legacy_chain_backfill_warnings(&state, "导入分享包", &backfill_warnings);
+        warnings.extend(backfill_warnings);
     }
 
     let mut imported_relays: usize = 0;
@@ -1186,6 +1209,11 @@ pub async fn apply_sync_import(
     let mut resolved_sub_id: Option<String> = None;
     let mut resolved_sub_name: Option<String> = None;
     let mut id_remap: HashMap<String, String> = HashMap::new();
+    let mut backfill_warnings: Vec<String> = Vec::new();
+    let has_legacy_dialer = chosen_nodes
+        .iter()
+        .any(|n| n.legacy_raw_dialer_proxy().is_some());
+    let mut new_sub_for_backfill_check: Option<String> = None;
 
     if !chosen_nodes.is_empty() {
         if let Some(tid) = existing_target_id {
@@ -1204,6 +1232,7 @@ pub async fn apply_sync_import(
             };
             imported_nodes = chosen_nodes.len();
             id_remap = update_res.id_remap;
+            backfill_warnings = update_res.backfill_warnings;
             resolved_sub_id = Some(tid);
             resolved_sub_name = sub_name;
         } else {
@@ -1225,6 +1254,7 @@ pub async fn apply_sync_import(
                 persist_migration_nodes(&mut db, sub_name.clone(), chosen_nodes)?
             };
             imported_nodes = count;
+            new_sub_for_backfill_check = Some(sub_id.clone());
             resolved_sub_id = Some(sub_id);
             resolved_sub_name = Some(sub_name);
         }
@@ -1241,14 +1271,39 @@ pub async fn apply_sync_import(
     }
 
     let mut imported_groups: usize = 0;
+    let mut ran_post_group_backfill = false;
     if import_groups.unwrap_or(true) {
         if let Some(ref groups_bundle) = preview.groups_bundle {
-            let db = state.storage.lock().map_err(|e| e.to_string())?;
+            let mut db = state.storage.lock().map_err(|e| e.to_string())?;
             let (count, group_warnings) = merge_imported_groups_into_storage(&db, groups_bundle)
                 .map_err(|e| e.to_string())?;
+            if let Ok(bf) = db.backfill_legacy_chain_dialers(None) {
+                backfill_warnings = bf.warnings;
+            }
+            ran_post_group_backfill = true;
             imported_groups = count;
             warnings.extend(group_warnings);
         }
+    }
+    if !ran_post_group_backfill && has_legacy_dialer {
+        if let Some(ref sub_id) = new_sub_for_backfill_check {
+            if let Ok(mut db) = state.storage.lock() {
+                if let Ok(sub_nodes) = db.query_nodes(&catcloud_core::models::NodeFilter {
+                    sub_ids: Some(vec![sub_id.clone()]),
+                    ..Default::default()
+                }) {
+                    let imported_ids: HashSet<String> =
+                        sub_nodes.into_iter().map(|n| n.id).collect();
+                    if let Ok(bf) = db.backfill_legacy_chain_dialers(Some(&imported_ids)) {
+                        backfill_warnings = bf.warnings;
+                    }
+                }
+            }
+        }
+    }
+    if !backfill_warnings.is_empty() {
+        log_legacy_chain_backfill_warnings(&state, "跨设备同步导入", &backfill_warnings);
+        warnings.extend(backfill_warnings);
     }
 
     let mut created_default_group = false;

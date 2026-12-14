@@ -46,6 +46,7 @@ import {
   resolveNodeDisplayLatency,
 } from "../../utils/latencyDisplay";
 import { formatGroupDisplayName, getLatencyColor } from "../../utils/releaseUrl";
+import { getLegacyRawDialerProxy } from "../../utils/nodePreAccelDisposition";
 import { resolveNodePreAccelDisposition } from "../../utils/preaccelStatus";
 import { summarizeProbeFailureCompact } from "../../utils/probeMetricsDisplay";
 import { hasRealProbeData } from "../../utils/probeSnapshotMerge";
@@ -191,6 +192,9 @@ export interface SpeedTestRowProps {
   regionCode: string;
   regionLabel: string;
   chainLabel: string | null;
+  chainBadgeTooltip?: string | null;
+  chainBrokenBadge?: string | null;
+  chainBrokenTooltip?: string | null;
   subAvailability?: SubscriptionAvailability;
   isChainDialerBroken?: boolean;
   sameServerCount: number;
@@ -271,6 +275,7 @@ function areSpeedTestRowPropsEqual(
   return (
     prev.node === next.node &&
     areChainDialersEqual(prev.node.chain_dialer, next.node.chain_dialer) &&
+    getLegacyRawDialerProxy(prev.node) === getLegacyRawDialerProxy(next.node) &&
     areStringArraysEqual(prev.node.affinity_relay_ids, next.node.affinity_relay_ids) &&
     prev.snap === next.snap &&
     prev.snap?.ip_risk_level === next.snap?.ip_risk_level &&
@@ -286,6 +291,9 @@ function areSpeedTestRowPropsEqual(
     prev.regionCode === next.regionCode &&
     prev.regionLabel === next.regionLabel &&
     prev.chainLabel === next.chainLabel &&
+    prev.chainBadgeTooltip === next.chainBadgeTooltip &&
+    prev.chainBrokenBadge === next.chainBrokenBadge &&
+    prev.chainBrokenTooltip === next.chainBrokenTooltip &&
     prev.subAvailability === next.subAvailability &&
     prev.isChainDialerBroken === next.isChainDialerBroken &&
     prev.sameServerCount === next.sameServerCount &&
@@ -523,6 +531,9 @@ function SpeedTestRowInner({
   regionCode,
   regionLabel,
   chainLabel,
+  chainBadgeTooltip = null,
+  chainBrokenBadge = null,
+  chainBrokenTooltip = null,
   subAvailability = "healthy",
   isChainDialerBroken = false,
   sameServerCount,
@@ -615,6 +626,9 @@ function SpeedTestRowInner({
     cooldownRemainingSec,
     snap
   );
+  const legacyDialerName = getLegacyRawDialerProxy(node);
+  const hasChainDialer = Boolean(node.chain_dialer || legacyDialerName);
+  const isLegacyChain = !node.chain_dialer && Boolean(legacyDialerName);
 
   return (
     <tr
@@ -734,11 +748,12 @@ function SpeedTestRowInner({
               </span>
             )
           )}
-          {node.chain_dialer && (isChainDialerBroken || chainLabel) && (
+          {hasChainDialer && (isChainDialerBroken || chainLabel) && (
             <button
               type="button"
               data-testid="speedtest-row-chain-badge"
               data-chain-broken={isChainDialerBroken ? "true" : "false"}
+              data-chain-legacy={isLegacyChain ? "true" : "false"}
               onMouseDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
@@ -746,10 +761,11 @@ function SpeedTestRowInner({
               }}
               title={
                 isChainDialerBroken
-                  ? dict.speedTest.chainBrokenTooltip
-                  : formatI18nTemplate(dict.speedTest.chainBadgeTooltip, {
+                  ? (chainBrokenTooltip || dict.speedTest.chainBrokenTooltip)
+                  : (chainBadgeTooltip ||
+                    formatI18nTemplate(dict.speedTest.chainBadgeTooltip, {
                       target: chainLabel ?? "",
-                    })
+                    }))
               }
               className={
                 isChainDialerBroken
@@ -758,7 +774,7 @@ function SpeedTestRowInner({
               }
             >
               {isChainDialerBroken
-                ? dict.speedTest.chainBrokenBadge
+                ? (chainBrokenBadge || dict.speedTest.chainBrokenBadge)
                 : formatI18nTemplate(dict.speedTest.chainBadgePrefix, {
                     target: chainLabel ?? "",
                   })}

@@ -27,6 +27,7 @@ use super::policy::{
 };
 use super::probe_exec::{
     format_pre_switch_inconclusive_reason, partition_probe_nodes_with_chain_affinity,
+    resolve_chain_entry_relay_node,
 };
 use super::{
     ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD,
@@ -1161,4 +1162,201 @@ fn busy_defer_cap_enforces_ten_minute_limit_before_active_only_override() {
         true,
         false
     ));
+}
+
+#[test]
+fn partition_probe_nodes_supports_legacy_raw_dialer_proxy_chains_without_forcing_landing_override() {
+    let relay_a = PreAccelRelay {
+        id: "relay-a".into(),
+        name: "云A".into(),
+        server: "198.51.100.1".into(),
+        port: 443,
+        protocol: "anytls".into(),
+        password: "pass".into(),
+        priority: 10,
+        enabled: true,
+        ..Default::default()
+    };
+    let relay_b = PreAccelRelay {
+        id: "relay-b".into(),
+        name: "云B".into(),
+        server: "198.51.100.2".into(),
+        port: 443,
+        protocol: "anytls".into(),
+        password: "pass".into(),
+        priority: 20,
+        enabled: true,
+        ..Default::default()
+    };
+    let relays = vec![relay_a, relay_b];
+
+    let entry_hk = ProxyNode {
+        id: "hk-entry".into(),
+        sub_id: "sub-1".into(),
+        name: "HK-Entry".into(),
+        protocol: "anytls".into(),
+        server: "hk-entry.example.com".into(),
+        port: 443,
+        entry_is_cn: Some(true),
+        entry_direct_verified: true,
+        preaccel_eligible: true,
+        preaccel_override: None,
+        affinity_relay_ids: vec!["relay-b".into()],
+        enabled: true,
+        ..Default::default()
+    };
+    // Legacy `raw_config["dialer-proxy"]` pointing to upstream group by name.
+    let tw_legacy_group = ProxyNode {
+        id: "tw-legacy-group".into(),
+        sub_id: "sub-1".into(),
+        name: "TW-Legacy-Group".into(),
+        protocol: "vless".into(),
+        server: "tw-land.example.com".into(),
+        port: 443,
+        entry_direct_verified: true,
+        preaccel_eligible: true,
+        preaccel_override: None,
+        raw_config: serde_json::json!({
+            "name": "TW-Legacy-Group",
+            "dialer-proxy": "HK前置组"
+        }),
+        enabled: true,
+        ..Default::default()
+    };
+    // Legacy `raw_config["dialer_proxy"]` pointing directly to upstream node by name.
+    let us_legacy_node = ProxyNode {
+        id: "us-legacy-node".into(),
+        sub_id: "sub-1".into(),
+        name: "US-Legacy-Node".into(),
+        protocol: "vless".into(),
+        server: "us-land.example.com".into(),
+        port: 443,
+        entry_direct_verified: true,
+        preaccel_eligible: true,
+        preaccel_override: None,
+        raw_config: serde_json::json!({
+            "name": "US-Legacy-Node",
+            "dialer_proxy": "HK-Entry"
+        }),
+        enabled: true,
+        ..Default::default()
+    };
+    // Broken/unresolved legacy dialer-proxy landing node (must stay in default bucket without override).
+    let broken_legacy = ProxyNode {
+        id: "de-broken-legacy".into(),
+        sub_id: "sub-1".into(),
+        name: "DE-Broken-Legacy".into(),
+        protocol: "vless".into(),
+        server: "hk-entry.example.com".into(),
+        port: 8443,
+        entry_direct_verified: true,
+        preaccel_eligible: true,
+        preaccel_override: None,
+        raw_config: serde_json::json!({
+            "name": "DE-Broken-Legacy",
+            "dialer-proxy": "Missing-Front"
+        }),
+        enabled: true,
+        ..Default::default()
+    };
+    let relay_group = MultiGroup {
+        id: "grp-hk-relay".into(),
+        name: "HK前置组".into(),
+        member_node_ids: vec!["hk-entry".into()],
+        active_node_id: Some("hk-entry".into()),
+        ..Default::default()
+    };
+
+    let all_nodes = vec![
+        entry_hk.clone(),
+        tw_legacy_group.clone(),
+        us_legacy_node.clone(),
+        broken_legacy.clone(),
+    ];
+    let all_groups = vec![relay_group.clone()];
+
+    // Direct helper `resolve_chain_entry_relay_node` resolves both legacy group and node hops.
+    let nodes_by_id: HashMap<&str, &ProxyNode> =
+        all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let groups_by_id: HashMap<&str, &MultiGroup> =
+        all_groups.iter().map(|g| (g.id.as_str(), g)).collect();
+    assert_eq!(
+        resolve_chain_entry_relay_node(&tw_legacy_group, &nodes_by_id, &groups_by_id)
+            .map(|n| n.id.as_str()),
+        Some("hk-entry")
+    );
+    assert_eq!(
+        resolve_chain_entry_relay_node(&us_legacy_node, &nodes_by_id, &groups_by_id)
+            .map(|n| n.id.as_str()),
+        Some("hk-entry")
+    );
+    assert!(
+        resolve_chain_entry_relay_node(&broken_legacy, &nodes_by_id, &groups_by_id).is_none()
+    );
+
+    let mut affinities = HashMap::new();
+    affinities.insert(
+        "hk-entry.example.com".to_string(),
+        HostRelayAffinity {
+            host_key: "hk-entry.example.com".into(),
+            relay_ids: vec!["relay-b".into()],
+            ..Default::default()
+        },
+    );
+
+    let items = vec![
+        (tw_legacy_group, ()),
+        (us_legacy_node, ()),
+        (broken_legacy, ()),
+    ];
+    let buckets = partition_probe_nodes_with_chain_affinity(
+        &items,
+        &all_nodes,
+        &all_groups,
+        &relays,
+        PreAccelDispatchStrategy::Auto,
+        true,
+        Some(&affinities),
+    );
+    assert_eq!(buckets.len(), 2);
+
+    // Bucket 1: both valid legacy chained landings routed into `relay-b` via `hk-entry` affinity.
+    let aff_bucket = buckets
+        .iter()
+        .find(|b| b.relays.len() == 1 && b.relays[0].id == "relay-b")
+        .expect("affinity bucket for legacy chains");
+    assert_eq!(aff_bucket.strategy, PreAccelDispatchStrategy::Fallback);
+    assert_eq!(aff_bucket.items.len(), 2);
+    for (landing, _) in &aff_bucket.items {
+        assert_eq!(landing.preaccel_override, None);
+        assert!(landing.entry_direct_verified);
+    }
+    let ctx_entry = aff_bucket
+        .chain_ctx
+        .extra_nodes
+        .iter()
+        .find(|n| n.id == "hk-entry")
+        .expect("entry relay present in chain_ctx.extra_nodes");
+    assert_eq!(ctx_entry.preaccel_override, Some(true));
+    assert!(!ctx_entry.entry_direct_verified);
+    for id in ["tw-legacy-group", "us-legacy-node"] {
+        let ctx_landing = aff_bucket
+            .chain_ctx
+            .extra_nodes
+            .iter()
+            .find(|n| n.id == id)
+            .unwrap();
+        assert_eq!(ctx_landing.preaccel_override, None);
+        assert!(ctx_landing.entry_direct_verified);
+    }
+
+    // Bucket 2: broken legacy chain stays in default relay bucket and NEVER gets landing override.
+    let default_bucket = buckets
+        .iter()
+        .find(|b| b.relays.len() == 2)
+        .expect("default bucket for broken legacy chain");
+    assert_eq!(default_bucket.items.len(), 1);
+    assert_eq!(default_bucket.items[0].0.id, "de-broken-legacy");
+    assert_eq!(default_bucket.items[0].0.preaccel_override, None);
+    assert!(default_bucket.items[0].0.entry_direct_verified);
 }

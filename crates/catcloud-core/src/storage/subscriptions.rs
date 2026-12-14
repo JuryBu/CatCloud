@@ -1,9 +1,11 @@
 use super::helpers::{
-    allocate_unique_node_id, bool_to_int, clear_dangling_chain_dialers_with_policy_in_tx,
-    load_all_node_ids_in_tx, load_foreign_node_ids_in_tx, load_node_ids_for_subscription_in_tx,
-    load_nodes_for_subscription_in_tx, migrate_newer_probe_results_in_tx,
-    normalize_server_host_key, pick_earlier_expiry, reconcile_chain_dialer_on_node_changes_in_tx,
-    remap_multi_groups_in_tx, row_to_subscription, upsert_node_with_conn,
+    allocate_unique_node_id, backfill_legacy_chain_dialers_in_tx, bool_to_int,
+    clear_dangling_chain_dialers_with_policy_in_tx, load_all_node_ids_in_tx,
+    load_cleared_chain_dialer_ids_for_sub_in_tx, load_foreign_node_ids_in_tx,
+    load_node_ids_for_subscription_in_tx, load_nodes_for_subscription_in_tx,
+    mark_chain_dialer_cleared_in_tx, migrate_newer_probe_results_in_tx, normalize_server_host_key,
+    pick_earlier_expiry, reconcile_chain_dialer_on_node_changes_in_tx, remap_multi_groups_in_tx,
+    row_to_subscription, strip_raw_dialer_proxy_in_tx, upsert_node_with_conn,
 };
 use super::{
     MergeSubscriptionsResult, MergeTrafficPolicy, Storage, SubscriptionNodesUpdateResult,
@@ -13,6 +15,7 @@ use crate::error::{CatError, CatResult};
 use crate::models::{
     ChainDialerTarget, LOCAL_CHAIN_CLONES_SUB_ID, LOCAL_CHAIN_CLONES_SUB_NAME,
     LOCAL_CHAIN_CLONES_SUB_URL, ProxyNode, SubscriptionKind, SubscriptionRecord,
+    strip_raw_dialer_proxy_keys,
 };
 use crate::subscription::parser::node_dedup_fingerprint;
 use rusqlite::{OptionalExtension, params};
@@ -244,6 +247,7 @@ impl Storage {
         }
 
         let existing_nodes = load_nodes_for_subscription_in_tx(&tx, sub_id)?;
+        let cleared_old_ids = load_cleared_chain_dialer_ids_for_sub_in_tx(&tx, sub_id)?;
         let foreign_ids = load_foreign_node_ids_in_tx(&tx, sub_id)?;
 
         // Preserve probe-verified direct-entry hosts (`entry_is_cn = 2`) across subscription
@@ -390,7 +394,13 @@ impl Storage {
                 }
 
                 // Upsert all surviving and newly added nodes (preserving per-node preaccel_override,
-                // chain_dialer, and SQL-level `entry_is_cn` including probe-verified `2` without downgrading).
+                // chain_dialer, explicit user clear sentinel, and SQL-level `entry_is_cn`).
+                let mut cleared_old_fps: HashSet<String> = HashSet::new();
+                for old in &existing_nodes {
+                    if cleared_old_ids.contains(&old.id) {
+                        cleared_old_fps.insert(node_dedup_fingerprint(old));
+                    }
+                }
                 for (idx, incoming) in incoming_nodes.iter().enumerate() {
                     let Some(assigned_id) = assignments[idx].as_ref() else {
                         continue;
@@ -398,6 +408,7 @@ impl Storage {
                     let mut node = incoming.clone();
                     node.id = assigned_id.clone();
                     node.sub_id = sub_id.to_string();
+                    let mut preserve_explicit_clear = false;
                     if node.preaccel_override.is_none() {
                         if let Some(prev) = existing_by_id.get(assigned_id) {
                             node.preaccel_override = prev.preaccel_override;
@@ -406,9 +417,15 @@ impl Storage {
                     if node.chain_dialer.is_none() {
                         if let Some(prev) = existing_by_id.get(assigned_id) {
                             node.chain_dialer = prev.chain_dialer.clone();
+                            if node.chain_dialer.is_none() && cleared_old_ids.contains(assigned_id)
+                            {
+                                preserve_explicit_clear = true;
+                            }
                         } else if let Some(inherited) = inherited_chain_by_kept_id.get(assigned_id)
                         {
                             node.chain_dialer = Some(inherited.clone());
+                        } else if cleared_old_fps.contains(&incoming_fps[idx]) {
+                            preserve_explicit_clear = true;
                         }
                     }
                     if matches!(
@@ -416,8 +433,15 @@ impl Storage {
                         Some(ChainDialerTarget::Node { ref node_id }) if node_id == &node.id
                     ) {
                         node.chain_dialer = None;
+                        strip_raw_dialer_proxy_keys(&mut node.raw_config);
+                    }
+                    if node.chain_dialer.is_some() || preserve_explicit_clear {
+                        strip_raw_dialer_proxy_keys(&mut node.raw_config);
                     }
                     upsert_node_with_conn(&tx, &node)?;
+                    if preserve_explicit_clear {
+                        mark_chain_dialer_cleared_in_tx(&tx, &node.id)?;
+                    }
                     if !existing_direct_hosts.is_empty() && !node.is_udp_only_transport() {
                         let norm_srv = normalize_server_host_key(&node.server);
                         if existing_direct_hosts.contains(&norm_srv) {
@@ -445,6 +469,7 @@ impl Storage {
                     )?;
                 }
                 clear_dangling_chain_dialers_with_policy_in_tx(&tx, true)?;
+                let backfill = backfill_legacy_chain_dialers_in_tx(&tx, None)?;
 
                 let total_count = kept_count + added_count;
                 SubscriptionNodesUpdateResult {
@@ -454,6 +479,7 @@ impl Storage {
                     replaced_count,
                     total_count,
                     id_remap,
+                    backfill_warnings: backfill.warnings,
                 }
             }
             SubscriptionUpdateMode::MergeDedup => {
@@ -474,6 +500,7 @@ impl Storage {
                         let mut node = incoming.clone();
                         node.id = cid.to_string();
                         node.sub_id = sub_id.to_string();
+                        let mut preserve_explicit_clear = false;
                         if node.preaccel_override.is_none() {
                             if let Some(prev) = existing_by_id.get(cid) {
                                 node.preaccel_override = prev.preaccel_override;
@@ -483,8 +510,17 @@ impl Storage {
                             if let Some(prev) = existing_by_id.get(cid) {
                                 node.chain_dialer = prev.chain_dialer.clone();
                             }
+                            if node.chain_dialer.is_none() && cleared_old_ids.contains(cid) {
+                                preserve_explicit_clear = true;
+                            }
+                        }
+                        if node.chain_dialer.is_some() || preserve_explicit_clear {
+                            strip_raw_dialer_proxy_keys(&mut node.raw_config);
                         }
                         upsert_node_with_conn(&tx, &node)?;
+                        if preserve_explicit_clear {
+                            mark_chain_dialer_cleared_in_tx(&tx, &node.id)?;
+                        }
                         if !existing_direct_hosts.is_empty() && !node.is_udp_only_transport() {
                             let norm_srv = normalize_server_host_key(&node.server);
                             if existing_direct_hosts.contains(&norm_srv) {
@@ -515,6 +551,7 @@ impl Storage {
                             let mut node = incoming.clone();
                             node.id = old_id.clone();
                             node.sub_id = sub_id.to_string();
+                            let mut preserve_explicit_clear = false;
                             if node.preaccel_override.is_none() {
                                 if let Some(prev) = existing_by_id.get(&old_id) {
                                     node.preaccel_override = prev.preaccel_override;
@@ -524,8 +561,18 @@ impl Storage {
                                 if let Some(prev) = existing_by_id.get(&old_id) {
                                     node.chain_dialer = prev.chain_dialer.clone();
                                 }
+                                if node.chain_dialer.is_none() && cleared_old_ids.contains(&old_id)
+                                {
+                                    preserve_explicit_clear = true;
+                                }
+                            }
+                            if node.chain_dialer.is_some() || preserve_explicit_clear {
+                                strip_raw_dialer_proxy_keys(&mut node.raw_config);
                             }
                             upsert_node_with_conn(&tx, &node)?;
+                            if preserve_explicit_clear {
+                                mark_chain_dialer_cleared_in_tx(&tx, &node.id)?;
+                            }
                             if !existing_direct_hosts.is_empty() && !node.is_udp_only_transport() {
                                 let norm_srv = normalize_server_host_key(&node.server);
                                 if existing_direct_hosts.contains(&norm_srv) {
@@ -553,6 +600,9 @@ impl Storage {
                     let mut node = incoming.clone();
                     node.id = new_id;
                     node.sub_id = sub_id.to_string();
+                    if node.chain_dialer.is_some() {
+                        strip_raw_dialer_proxy_keys(&mut node.raw_config);
+                    }
                     upsert_node_with_conn(&tx, &node)?;
                     if !existing_direct_hosts.is_empty() && !node.is_udp_only_transport() {
                         let norm_srv = normalize_server_host_key(&node.server);
@@ -566,6 +616,8 @@ impl Storage {
                     added_count += 1;
                 }
 
+                let backfill = backfill_legacy_chain_dialers_in_tx(&tx, None)?;
+
                 let replaced_count = updated_old_ids.len();
                 let kept_count = existing_nodes.len().saturating_sub(replaced_count);
                 let total_count = existing_nodes.len() + added_count;
@@ -576,6 +628,7 @@ impl Storage {
                     replaced_count,
                     total_count,
                     id_remap: HashMap::new(),
+                    backfill_warnings: backfill.warnings,
                 }
             }
         };
@@ -760,7 +813,7 @@ impl Storage {
                             if node_id == t_keep_id || node_id == s_dup_id
                     );
                     if !would_self_loop && dup_chain.is_valid() {
-                        tx.execute(
+                        let updated = tx.execute(
                             "
                             UPDATE nodes
                             SET chain_dialer_target = ?2,
@@ -769,6 +822,9 @@ impl Storage {
                             ",
                             params![t_keep_id, dup_chain.to_db_str()],
                         )?;
+                        if updated > 0 {
+                            let _ = strip_raw_dialer_proxy_in_tx(&tx, std::slice::from_ref(t_keep_id))?;
+                        }
                         kept_has_chain.insert(t_keep_id.clone(), true);
                     }
                 }
@@ -788,6 +844,7 @@ impl Storage {
             None,
             None,
         )?;
+        let _ = backfill_legacy_chain_dialers_in_tx(&tx, None)?;
 
         // Step 5: Optional target rename and/or kind conversion to `migrated`.
         if let Some(ref new_name) = validated_name {

@@ -417,7 +417,7 @@ pub(super) fn execute_share_import(paths: &AppPaths, args: ShareImportArgs) -> R
         anyhow::bail!("nothing to import after applying --no-nodes / --no-relays filters");
     }
 
-    let db = open_storage(paths)?;
+    let mut db = open_storage(paths)?;
     let mut imported_sub_id: Option<String> = None;
     let mut node_update_result = None;
     let mut imported_nodes_count = 0usize;
@@ -498,6 +498,24 @@ pub(super) fn execute_share_import(paths: &AppPaths, args: ShareImportArgs) -> R
     } else {
         0
     };
+    let mut backfill_warnings: Vec<String> = Vec::new();
+    if !selected_nodes.is_empty() || imported_groups_count > 0 {
+        if let Ok(bf) = db.backfill_legacy_chain_dialers(None) {
+            backfill_warnings = bf
+                .warnings
+                .into_iter()
+                .map(|w| sanitize_multiline_text(&w))
+                .collect();
+        }
+        if let Some(ref mut update_res) = node_update_result {
+            update_res.backfill_warnings = backfill_warnings.clone();
+        }
+        for warn_msg in &backfill_warnings {
+            if !warnings.contains(warn_msg) {
+                warnings.push(warn_msg.clone());
+            }
+        }
+    }
 
     drop(db);
     let live_reload_signaled = signal_config_reload_for_data_dir(&paths.root_data_dir);
@@ -517,12 +535,20 @@ pub(super) fn execute_share_import(paths: &AppPaths, args: ShareImportArgs) -> R
         "imported_groups": imported_groups_count,
         "node_update": node_update_result,
         "warnings": warnings,
+        "backfill_warnings": backfill_warnings,
         "live_reload_signaled": live_reload_signaled,
     });
-    let human = format!(
+    let mut human = format!(
         "Imported share bundle `{}`: {} node(s), {} relay(s), {} group(s).",
         preview.manifest.name, imported_nodes_count, imported_relays_count, imported_groups_count
     );
+    if !backfill_warnings.is_empty() {
+        human.push_str(&format!(
+            " WARNING: {} legacy dialer-proxy backfill warning(s): {}",
+            backfill_warnings.len(),
+            backfill_warnings.join(" | ")
+        ));
+    }
     Ok((out, human))
 }
 
@@ -996,7 +1022,7 @@ pub(super) fn execute_share_receive_from_zip_bytes(
         anyhow::bail!("nothing to import after applying --no-nodes / --no-relays filters");
     }
 
-    let db = open_storage(paths)?;
+    let mut db = open_storage(paths)?;
     let mut imported_sub_id: Option<String> = None;
     let mut node_update_result = None;
     let mut imported_nodes_count = 0usize;
@@ -1077,6 +1103,24 @@ pub(super) fn execute_share_receive_from_zip_bytes(
     } else {
         0
     };
+    let mut backfill_warnings: Vec<String> = Vec::new();
+    if !selected_nodes.is_empty() || imported_groups_count > 0 {
+        if let Ok(bf) = db.backfill_legacy_chain_dialers(None) {
+            backfill_warnings = bf
+                .warnings
+                .into_iter()
+                .map(|w| sanitize_multiline_text(&w))
+                .collect();
+        }
+        if let Some(ref mut update_res) = node_update_result {
+            update_res.backfill_warnings = backfill_warnings.clone();
+        }
+        for warn_msg in &backfill_warnings {
+            if !warnings.contains(warn_msg) {
+                warnings.push(warn_msg.clone());
+            }
+        }
+    }
 
     drop(db);
     let live_reload_signaled = signal_config_reload_for_data_dir(&paths.root_data_dir);
@@ -1097,9 +1141,10 @@ pub(super) fn execute_share_receive_from_zip_bytes(
         "imported_groups": imported_groups_count,
         "node_update": node_update_result,
         "warnings": warnings,
+        "backfill_warnings": backfill_warnings,
         "live_reload_signaled": live_reload_signaled,
     });
-    let human = format!(
+    let mut human = format!(
         "Imported sync bundle `{}` (fp={}): {} node(s), {} relay(s), {} group(s).",
         preview.manifest.name,
         fingerprint,
@@ -1107,6 +1152,13 @@ pub(super) fn execute_share_receive_from_zip_bytes(
         imported_relays_count,
         imported_groups_count
     );
+    if !backfill_warnings.is_empty() {
+        human.push_str(&format!(
+            " WARNING: {} legacy dialer-proxy backfill warning(s): {}",
+            backfill_warnings.len(),
+            backfill_warnings.join(" | ")
+        ));
+    }
     Ok((out, human))
 }
 
@@ -1231,4 +1283,196 @@ async fn handle_share_receive(
 
     let (out, human) = execute_share_receive_from_zip_bytes(paths, &args, &zip_bytes, &source_label)?;
     emit_output(as_json, &out, &human)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catcloud_core::models::{ChainDialerTarget, MultiGroup};
+    use catcloud_core::probe::generate_controller_secret;
+
+    fn build_bundle_with_hk_group() -> Vec<u8> {
+        let hk = ProxyNode {
+            id: "hk-front-src".to_string(),
+            sub_id: "sub-src".to_string(),
+            name: "HK-Front-01".to_string(),
+            protocol: "anytls".to_string(),
+            server: "198.51.100.11".to_string(),
+            port: 8443,
+            raw_config: json!({
+                "name": "HK-Front-01",
+                "type": "anytls",
+                "server": "198.51.100.11",
+                "port": 8443,
+                "password": "demo-password"
+            }),
+            enabled: true,
+            ..Default::default()
+        };
+        let group = MultiGroup {
+            id: "grp-hk-src".to_string(),
+            name: "香港前置组".to_string(),
+            member_node_ids: vec![hk.id.clone()],
+            active_node_id: Some(hk.id.clone()),
+            ..Default::default()
+        };
+        let groups_bundle = build_share_groups_bundle(
+            std::slice::from_ref(&group),
+            std::slice::from_ref(&hk),
+            Some(group.id.as_str()),
+            None,
+        );
+        let req = ShareBundleExportRequest {
+            name: "HK Relay Pack".to_string(),
+            description: None,
+            nodes: vec![hk],
+            relays: Vec::new(),
+        };
+        let (zip_bytes, _) =
+            export_share_bundle_zip_bytes_with_groups(&req, Some(&groups_bundle))
+                .expect("export bundle with group");
+        zip_bytes
+    }
+
+    fn seed_pending_legacy_group_landing(paths: &AppPaths) {
+        let db = open_storage(paths).expect("open db");
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-existing".to_string(),
+            name: "Existing Sub".to_string(),
+            kind: SubscriptionKind::File,
+            url_or_cmd: "existing.yaml".to_string(),
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let tw = ProxyNode {
+            id: "tw-legacy-wait".to_string(),
+            sub_id: "sub-existing".to_string(),
+            name: "TW-Landing".to_string(),
+            protocol: "anytls".to_string(),
+            server: "203.0.113.88".to_string(),
+            port: 8443,
+            raw_config: json!({
+                "name": "TW-Landing",
+                "type": "anytls",
+                "server": "203.0.113.88",
+                "port": 8443,
+                "dialer-proxy": "香港前置组"
+            }),
+            enabled: true,
+            ..Default::default()
+        };
+        db.upsert_node(&tw).unwrap();
+        assert_eq!(
+            db.get_node("tw-legacy-wait").unwrap().unwrap().chain_dialer,
+            None,
+            "before group import, legacy group dialer-proxy cannot backfill yet"
+        );
+    }
+
+    #[test]
+    fn cli_share_import_and_receive_backfill_legacy_group_dialer_after_group_merge() {
+        let zip_bytes = build_bundle_with_hk_group();
+
+        // 1. `share import` backfills legacy group dialer-proxy after `merge_imported_groups_into_storage`.
+        let import_dir = std::env::temp_dir().join(format!(
+            "catcloud-cli-share-import-backfill-{}",
+            &generate_controller_secret()[..12]
+        ));
+        let _ = std::fs::remove_dir_all(&import_dir);
+        let import_paths = AppPaths::from_data_dir(import_dir.clone(), true).unwrap();
+        seed_pending_legacy_group_landing(&import_paths);
+        let zip_path = import_dir.join("bundle.zip");
+        std::fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let (imp_out, _) = execute_share_import(
+            &import_paths,
+            ShareImportArgs {
+                file_pos: Some(zip_path),
+                file: None,
+                dry_run: false,
+                apply: true,
+                target_sub: None,
+                name: None,
+                mode: "merge".to_string(),
+                no_relays: false,
+                no_nodes: false,
+            },
+        )
+        .expect("share import apply");
+        assert_eq!(imp_out["imported_groups"], json!(1));
+        {
+            let db = open_storage(&import_paths).unwrap();
+            let groups = db.list_multi_groups().unwrap();
+            let hk_group = groups
+                .iter()
+                .find(|g| g.name == "香港前置组")
+                .expect("imported group persisted");
+            let tw_after = db.get_node("tw-legacy-wait").unwrap().unwrap();
+            assert_eq!(
+                tw_after.chain_dialer,
+                Some(ChainDialerTarget::Group {
+                    group_id: hk_group.id.clone(),
+                })
+            );
+        }
+        let _ = std::fs::remove_dir_all(&import_dir);
+
+        // 2. `share receive` backfills legacy group dialer-proxy after `merge_imported_groups_into_storage`.
+        let recv_dir = std::env::temp_dir().join(format!(
+            "catcloud-cli-share-receive-backfill-{}",
+            &generate_controller_secret()[..12]
+        ));
+        let _ = std::fs::remove_dir_all(&recv_dir);
+        let recv_paths = AppPaths::from_data_dir(recv_dir.clone(), true).unwrap();
+        seed_pending_legacy_group_landing(&recv_paths);
+
+        let recv_args = ShareReceiveArgs {
+            source: None,
+            uri: None,
+            addr: None,
+            pin: None,
+            ccsync: None,
+            key: None,
+            password: None,
+            listen: false,
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            endpoint: None,
+            ttl: 60,
+            no_qr: true,
+            dry_run: false,
+            apply: true,
+            target_sub: None,
+            name: None,
+            mode: "merge".to_string(),
+            no_nodes: false,
+            no_relays: false,
+            no_groups: false,
+        };
+        let (recv_out, _) = execute_share_receive_from_zip_bytes(
+            &recv_paths,
+            &recv_args,
+            &zip_bytes,
+            "sync://test",
+        )
+        .expect("share receive apply");
+        assert_eq!(recv_out["imported_groups"], json!(1));
+        {
+            let db = open_storage(&recv_paths).unwrap();
+            let groups = db.list_multi_groups().unwrap();
+            let hk_group = groups
+                .iter()
+                .find(|g| g.name == "香港前置组")
+                .expect("received group persisted");
+            let tw_after = db.get_node("tw-legacy-wait").unwrap().unwrap();
+            assert_eq!(
+                tw_after.chain_dialer,
+                Some(ChainDialerTarget::Group {
+                    group_id: hk_group.id.clone(),
+                })
+            );
+        }
+        let _ = std::fs::remove_dir_all(&recv_dir);
+    }
 }

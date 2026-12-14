@@ -140,7 +140,7 @@ pub fn resolve_effective_affinity_relays<'a>(
     enabled_relays: &'a [PreAccelRelay],
     host_affinities: Option<&HashMap<String, HostRelayAffinity>>,
 ) -> Vec<&'a PreAccelRelay> {
-    if node.chain_dialer.is_some() {
+    if node.has_effective_chain_dialer() {
         return Vec::new();
     }
     let host_key = normalize_relay_host_key(&node.server);
@@ -168,7 +168,7 @@ pub fn resolve_node_preaccel_target<'a>(
     enabled_relays: &'a [PreAccelRelay],
     host_affinities: Option<&HashMap<String, HostRelayAffinity>>,
 ) -> NodePreAccelTarget<'a> {
-    if !node.enabled || enabled_relays.is_empty() || node.chain_dialer.is_some() {
+    if !node.enabled || enabled_relays.is_empty() || node.has_effective_chain_dialer() {
         return NodePreAccelTarget::None {
             skipped_ipv6: false,
             skipped_443_native: false,

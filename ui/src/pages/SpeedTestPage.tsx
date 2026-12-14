@@ -79,8 +79,10 @@ import { getNextPreAccelOverrideCycle } from "../utils/preaccelStatus";
 import { hasRealProbeData } from "../utils/probeSnapshotMerge";
 import {
   buildUnavailableSubMap,
+  describeLegacyDialerStatus,
   isChainDialerBroken,
   resolveEffectiveNodeSubAvailability,
+  resolveLegacyDialerTarget,
 } from "../utils/subscriptionAvailability";
 import {
   isBoolPref,
@@ -2331,6 +2333,29 @@ export function SpeedTestPage({
     return { latencyOk, bandwidthOk, keepaliveOk, failed, untested };
   }, [filteredRows]);
 
+  const brokenChainNodesInFiltered = useMemo(() => {
+    const out: ProxyNode[] = [];
+    for (const row of filteredRows) {
+      if (isChainDialerBroken(row.node, nodeById, groupById)) {
+        out.push(row.node);
+      }
+    }
+    return out;
+  }, [filteredRows, nodeById, groupById]);
+
+  const handleOpenBrokenChainFix = useCallback(() => {
+    if (brokenChainNodesInFiltered.length === 0) return;
+    const ids = new Set(brokenChainNodesInFiltered.map((n) => n.id));
+    setSelectedIds(ids);
+    setLastAnchorId(brokenChainNodesInFiltered[brokenChainNodesInFiltered.length - 1]?.id ?? null);
+    setChainModalError(null);
+    setChainModalState({
+      open: true,
+      mode: "bind",
+      targetNodes: brokenChainNodesInFiltered,
+    });
+  }, [brokenChainNodesInFiltered]);
+
   const lastProbeSummary = useAppSelector((s) => s.lastProbeSummary);
 
   return (
@@ -3241,6 +3266,18 @@ export function SpeedTestPage({
                     执行异常 {lastProbeSummary.exec_error_count}
                   </span>
                 )}
+                {brokenChainNodesInFiltered.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="speedtest-broken-chain-summary"
+                    onClick={handleOpenBrokenChainFix}
+                    title="当前筛选结果中存在前置接力缺失、停用或重名歧义的链式节点（内核与测速会安全阻断，不会静默直连）；点击立即勾选并批量修复或清除"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--red)]/45 bg-[var(--red-soft)] px-1.5 py-0.5 font-semibold text-[var(--red)] transition-opacity hover:opacity-85"
+                  >
+                    <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                    <span>前置异常 {brokenChainNodesInFiltered.length}</span>
+                  </button>
+                )}
                 <span
                   className="rounded-md bg-[var(--card)] px-1.5 py-0.5 text-[var(--muted)]"
                   title="尚未执行过探测的节点数"
@@ -3417,11 +3454,38 @@ export function SpeedTestPage({
                   const sameServerCount = normalizedHost
                     ? (sameServerCountByHost.get(normalizedHost) ?? 1)
                     : 1;
-                  const chainLabel = node.chain_dialer
-                    ? node.chain_dialer.kind === "node"
-                      ? (nodeNameById.get(node.chain_dialer.node_id) ?? node.chain_dialer.node_id)
-                      : (groupNameById.get(node.chain_dialer.group_id) ?? node.chain_dialer.group_id)
-                    : null;
+                  const chainBroken = isChainDialerBroken(node, nodeById, groupById);
+                  let chainLabel: string | null = null;
+                  let chainBadgeTooltip: string | null = null;
+                  let chainBrokenBadge: string | null = null;
+                  let chainBrokenTooltip: string | null = null;
+                  if (node.chain_dialer) {
+                    chainLabel =
+                      node.chain_dialer.kind === "node"
+                        ? (nodeNameById.get(node.chain_dialer.node_id) ?? node.chain_dialer.node_id)
+                        : (groupNameById.get(node.chain_dialer.group_id) ??
+                            node.chain_dialer.group_id);
+                  } else {
+                    const legacyRes = resolveLegacyDialerTarget(node, nodes, groups);
+                    if (legacyRes) {
+                      const legacyInfo = describeLegacyDialerStatus(legacyRes, {
+                        isBrokenOverride: chainBroken,
+                      });
+                      if (legacyRes.status === "resolved_node") {
+                        chainLabel = nodeNameById.get(legacyRes.nodeId) ?? legacyRes.rawName;
+                      } else if (legacyRes.status === "resolved_group") {
+                        chainLabel = groupNameById.get(legacyRes.groupId) ?? legacyRes.rawName;
+                      } else {
+                        chainLabel = legacyRes.rawName;
+                      }
+                      if (chainBroken) {
+                        chainBrokenBadge = legacyInfo.rowBrokenBadge;
+                        chainBrokenTooltip = legacyInfo.detailText;
+                      } else {
+                        chainBadgeTooltip = legacyInfo.detailText;
+                      }
+                    }
+                  }
                   const subAvailability =
                     resolveEffectiveNodeSubAvailability(
                       node,
@@ -3429,7 +3493,6 @@ export function SpeedTestPage({
                       nodeById,
                       groupById
                     ) ?? "healthy";
-                  const chainBroken = isChainDialerBroken(node, nodeById, groupById);
                   return (
                     <SpeedTestRow
                       key={node.id}
@@ -3440,6 +3503,9 @@ export function SpeedTestPage({
                       regionCode={regionCode}
                       regionLabel={regionLabel}
                       chainLabel={chainLabel}
+                      chainBadgeTooltip={chainBadgeTooltip}
+                      chainBrokenBadge={chainBrokenBadge}
+                      chainBrokenTooltip={chainBrokenTooltip}
                       subAvailability={subAvailability}
                       isChainDialerBroken={chainBroken}
                       sameServerCount={sameServerCount}

@@ -153,18 +153,10 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
             if let Some((&canonical_gid, _)) = group_by_id.get_key_value(group_id.trim()) {
                 direct_chain_group_ids.insert(canonical_gid);
             }
-        } else if node.chain_dialer.is_none() {
-            if let Some(dp) = node
-                .raw_config
-                .get("dialer-proxy")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !is_preaccel_dialer_target(s))
-            {
-                if let Some(target_gids) = group_ids_by_name.get(dp) {
-                    for &target_gid in target_gids {
-                        direct_chain_group_ids.insert(target_gid);
-                    }
+        } else if let Some(dp) = node.legacy_raw_dialer_proxy() {
+            if let Some(target_gids) = group_ids_by_name.get(dp) {
+                for &target_gid in target_gids {
+                    direct_chain_group_ids.insert(target_gid);
                 }
             }
         }
@@ -558,13 +550,7 @@ pub(super) fn select_nodes_and_groups_for_compile<'a>(
                         }
                     }
                 }
-            } else if let Some(dp) = node
-                .raw_config
-                .get("dialer-proxy")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !is_preaccel_dialer_target(s))
-            {
+            } else if let Some(dp) = node.legacy_raw_dialer_proxy() {
                 if let Some(target_nids) = enabled_nodes_by_name.get(dp) {
                     for &target_nid in target_nids {
                         if active_node_ids.insert(target_nid) {
@@ -1720,6 +1706,33 @@ pub fn build_node_proxy_mapping(node: &ProxyNode, unique_name: &str) -> CatResul
         Value::Mapping(m) => m,
         _ => Mapping::new(),
     };
+
+    // Normalize both canonical `dialer-proxy` (trimmed) and underscore `dialer_proxy` alias.
+    let existing_canonical = map
+        .get("dialer-proxy")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string());
+    match existing_canonical {
+        Some(ref trimmed) if !trimmed.is_empty() => {
+            insert_str(&mut map, "dialer-proxy", trimmed);
+        }
+        Some(_) => {
+            map.shift_remove("dialer-proxy");
+        }
+        None => {}
+    }
+    if let Some(alias_val) = map.shift_remove("dialer_proxy") {
+        let has_canonical = map
+            .get("dialer-proxy")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_canonical {
+            if let Some(alias_str) = alias_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                insert_str(&mut map, "dialer-proxy", alias_str);
+            }
+        }
+    }
 
     insert_str(&mut map, "name", unique_name);
     if !map.contains_key("type") && !node.protocol.trim().is_empty() {

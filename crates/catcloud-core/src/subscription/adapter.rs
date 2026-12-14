@@ -550,12 +550,31 @@ fn convert_adapter_node_object(
                 }
             }
         }
+        if let Some(chain_val) = obj.get("chain_dialer") {
+            if let Ok(target) = serde_json::from_value::<crate::models::ChainDialerTarget>(
+                chain_val.clone(),
+            ) {
+                if target.is_valid() {
+                    node.chain_dialer = Some(target);
+                }
+            }
+        }
         return Ok(node);
     }
 
     // Standard Clash/Mihomo proxy mapping or minimal `{name, protocol/type, server, port}`
     if obj.get("type").is_some() {
-        return node_from_clash_json(sub_id, obj, used_ids);
+        let mut node = node_from_clash_json(sub_id, obj, used_ids)?;
+        if let Some(chain_val) = obj.get("chain_dialer") {
+            if let Ok(target) = serde_json::from_value::<crate::models::ChainDialerTarget>(
+                chain_val.clone(),
+            ) {
+                if target.is_valid() {
+                    node.chain_dialer = Some(target);
+                }
+            }
+        }
+        return Ok(node);
     }
 
     let protocol = obj
@@ -591,7 +610,7 @@ fn convert_adapter_node_object(
     normalized.insert("server".into(), serde_json::json!(server));
     normalized.insert("port".into(), serde_json::json!(port));
 
-    Ok(build_proxy_node(
+    let mut node = build_proxy_node(
         sub_id,
         name,
         protocol,
@@ -599,7 +618,17 @@ fn convert_adapter_node_object(
         port,
         serde_json::Value::Object(normalized),
         used_ids,
-    ))
+    );
+    if let Some(chain_val) = obj.get("chain_dialer") {
+        if let Ok(target) =
+            serde_json::from_value::<crate::models::ChainDialerTarget>(chain_val.clone())
+        {
+            if target.is_valid() {
+                node.chain_dialer = Some(target);
+            }
+        }
+    }
+    Ok(node)
 }
 
 fn split_command_line(input: &str) -> CatResult<Vec<String>> {

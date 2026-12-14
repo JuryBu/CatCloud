@@ -897,7 +897,7 @@ pub(crate) fn select_comparison_overseas_node(
                     .to_string(),
             );
         }
-        if node.chain_dialer.is_some() {
+        if node.has_effective_chain_dialer() {
             return Err(
                 "所选节点已配置链式前置接力，不能作为国内中转端到端对比测速的直接参考节点，请改选未绑前置的海外节点"
                     .to_string(),
@@ -920,7 +920,7 @@ pub(crate) fn select_comparison_overseas_node(
 
     if let Some(home) = homepage_node {
         if home.enabled
-            && home.chain_dialer.is_none()
+            && !home.has_effective_chain_dialer()
             && !home.is_udp_only_transport()
             && !is_info_placeholder_node(home)
             && !is_obscure_high_multiplier_node(home)
@@ -969,7 +969,7 @@ pub(crate) fn select_comparison_overseas_node(
         .into_iter()
         .filter(|n| {
             n.enabled
-                && n.chain_dialer.is_none()
+                && !n.has_effective_chain_dialer()
                 && !n.is_udp_only_transport()
                 && !is_ipv6_incompatible(n)
         })
@@ -2267,6 +2267,123 @@ mod bench_failure_tests {
         // Accelerated path succeeded -> never failed.
         assert!(!should_mark_comparison_relay_failed(true, false, Some(19.5)));
         assert!(!should_mark_comparison_relay_failed(true, true, None));
+    }
+
+    #[test]
+    fn select_comparison_overseas_node_excludes_legacy_raw_dialer_proxy_chained_nodes() {
+        let legacy_hyphen = ProxyNode {
+            id: "tw-legacy".into(),
+            sub_id: "sub-1".into(),
+            name: "TW-Legacy".into(),
+            protocol: "vless".into(),
+            server: "203.0.113.10".into(),
+            port: 8443,
+            enabled: true,
+            preaccel_eligible: true,
+            raw_config: serde_json::json!({
+                "name": "TW-Legacy",
+                "dialer-proxy": "HK-Front"
+            }),
+            ..Default::default()
+        };
+        let legacy_underscore = ProxyNode {
+            id: "jp-legacy".into(),
+            sub_id: "sub-1".into(),
+            name: "JP-Legacy".into(),
+            protocol: "trojan".into(),
+            server: "203.0.113.11".into(),
+            port: 8443,
+            enabled: true,
+            preaccel_eligible: true,
+            raw_config: serde_json::json!({
+                "name": "JP-Legacy",
+                "dialer_proxy": "HK-Front"
+            }),
+            ..Default::default()
+        };
+        let direct_overseas = ProxyNode {
+            id: "sg-direct".into(),
+            sub_id: "sub-1".into(),
+            name: "SG-Direct".into(),
+            protocol: "vless".into(),
+            server: "198.51.100.20".into(),
+            port: 8443,
+            enabled: true,
+            preaccel_eligible: true,
+            raw_config: serde_json::json!({
+                "name": "SG-Direct",
+                "dialer-proxy": "DIRECT"
+            }),
+            ..Default::default()
+        };
+        let group = MultiGroup {
+            id: "g-main".into(),
+            name: "Main".into(),
+            member_node_ids: vec![
+                "tw-legacy".into(),
+                "jp-legacy".into(),
+                "sg-direct".into(),
+            ],
+            active_node_id: Some("tw-legacy".into()),
+            ..Default::default()
+        };
+        let nodes = vec![
+            legacy_hyphen.clone(),
+            legacy_underscore.clone(),
+            direct_overseas.clone(),
+        ];
+
+        // Manually requesting a legacy chained node must return the consistent chain-relay rejection error.
+        let manual_hyphen_err = select_comparison_overseas_node(
+            &[group.clone()],
+            &nodes,
+            RouteTargetMode::Group,
+            None,
+            Some("g-main"),
+            Some("tw-legacy"),
+            false,
+        )
+        .expect_err("manual selection of legacy dialer-proxy node must be rejected");
+        assert!(manual_hyphen_err.contains("链式前置接力"));
+
+        let manual_under_err = select_comparison_overseas_node(
+            &[group.clone()],
+            &nodes,
+            RouteTargetMode::Group,
+            None,
+            Some("g-main"),
+            Some("jp-legacy"),
+            false,
+        )
+        .expect_err("manual selection of legacy dialer_proxy node must be rejected");
+        assert!(manual_under_err.contains("链式前置接力"));
+
+        // Automatic selection skips homepage legacy chained node and falls back to non-chained node.
+        let (picked, _) = select_comparison_overseas_node(
+            &[group.clone()],
+            &nodes,
+            RouteTargetMode::Group,
+            None,
+            Some("g-main"),
+            None,
+            false,
+        )
+        .expect("auto selection must skip legacy chained homepage node");
+        assert_eq!(picked.id, "sg-direct");
+
+        // When only legacy chained nodes exist, automatic selection fails cleanly.
+        assert!(
+            select_comparison_overseas_node(
+                &[group],
+                &[legacy_hyphen, legacy_underscore],
+                RouteTargetMode::Single,
+                Some("tw-legacy"),
+                None,
+                None,
+                false,
+            )
+            .is_err()
+        );
     }
 }
 

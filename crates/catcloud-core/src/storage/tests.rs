@@ -3873,7 +3873,7 @@ fn v10_to_v11_migration_adds_chain_dialer_target_losslessly_and_backup_clears_da
     {
         let mut storage = Storage::open(&db_path).expect("migrate v10->v11");
         assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 11);
+        assert!(CURRENT_SCHEMA_VERSION >= 11);
 
         let hk = storage.get_node("n-hk").unwrap().expect("n-hk preserved");
         let tw = storage.get_node("n-tw").unwrap().expect("n-tw preserved");
@@ -4653,4 +4653,635 @@ fn replace_subscription_nodes_preserve_broken_chain_refs_keeps_intent_and_report
     assert!(broken.contains("land-broken"));
     assert!(broken.contains("same-land"));
     assert!(!broken.contains("land-remapped"));
+}
+
+#[test]
+fn schema_v11_to_v12_backfills_legacy_raw_dialer_proxy_and_skips_ambiguous_or_cyclic() {
+    let dir = std::env::temp_dir().join(format!(
+        "catcloud_v11_v12_backfill_{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("legacy_v11.sqlite");
+
+    // Seed a real v11 database with chain_dialer_target = NULL and raw_json dialer-proxy entries.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("create v11 db");
+        conn.execute_batch(
+            "
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE subscriptions (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                url_or_cmd TEXT NOT NULL,
+                refresh_interval_sec INTEGER NOT NULL DEFAULT 3600,
+                traffic_used INTEGER NOT NULL DEFAULT 0,
+                traffic_total INTEGER NOT NULL DEFAULT 0,
+                expires_at TEXT,
+                etag TEXT,
+                last_ok_at TEXT,
+                last_error TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                traffic_updated_at TEXT,
+                traffic_error TEXT,
+                nodes_locked INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+            );
+            CREATE TABLE nodes (
+                id TEXT PRIMARY KEY NOT NULL,
+                sub_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                server TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                raw_json TEXT NOT NULL,
+                region_code TEXT NOT NULL DEFAULT 'UNK',
+                multiplier REAL NOT NULL DEFAULT 1.0,
+                is_443_native INTEGER NOT NULL DEFAULT 0,
+                entry_is_cn INTEGER,
+                preaccel_eligible INTEGER NOT NULL DEFAULT 1,
+                preaccel_override INTEGER,
+                chain_dialer_target TEXT,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                FOREIGN KEY (sub_id) REFERENCES subscriptions(id) ON DELETE CASCADE
+            );
+            CREATE TABLE multi_groups (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                match_rules_json TEXT NOT NULL DEFAULT '[]',
+                member_node_ids_json TEXT NOT NULL DEFAULT '[]',
+                dynamic_filter_json TEXT,
+                primary_probe_id TEXT NOT NULL DEFAULT 'builtin_l0',
+                hard_gates_json TEXT NOT NULL DEFAULT '[]',
+                trigger_rules_json TEXT NOT NULL DEFAULT '[]',
+                formula_expr TEXT NOT NULL DEFAULT '',
+                fallback_policy TEXT NOT NULL DEFAULT 'best_effort',
+                fallback_pool_id TEXT,
+                escalated_since TEXT,
+                recover_probe_interval_sec INTEGER NOT NULL DEFAULT 120,
+                switch_mode TEXT NOT NULL DEFAULT 'auto',
+                cooldown_sec INTEGER NOT NULL DEFAULT 90,
+                hysteresis_pct REAL NOT NULL DEFAULT 15.0,
+                active_node_id TEXT,
+                state TEXT NOT NULL DEFAULT 'healthy',
+                independent_routing INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE probe_definitions (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                target_url TEXT NOT NULL,
+                method TEXT NOT NULL,
+                expected_status INTEGER,
+                body_regex TEXT,
+                payload_bytes INTEGER,
+                timeout_ms INTEGER NOT NULL,
+                builtin INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE probe_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                node_id TEXT NOT NULL,
+                probe_id TEXT NOT NULL,
+                ok INTEGER NOT NULL,
+                latency_ms REAL,
+                jitter_ms REAL,
+                up_mbps REAL,
+                down_mbps REAL,
+                ip_risk_level TEXT,
+                ip_country TEXT,
+                status_code INTEGER,
+                google_clean INTEGER,
+                keepalive_ok INTEGER,
+                unlocked_json TEXT NOT NULL DEFAULT '{}',
+                error_msg TEXT,
+                tested_at TEXT NOT NULL
+            );
+            CREATE TABLE preaccel_relays (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                region TEXT NOT NULL,
+                server TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                protocol TEXT NOT NULL,
+                password TEXT NOT NULL,
+                sni TEXT,
+                skip_cert_verify INTEGER NOT NULL DEFAULT 0,
+                priority INTEGER NOT NULL DEFAULT 100,
+                expires_at TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                supports_ipv6 INTEGER NOT NULL DEFAULT 0,
+                last_probe_ms REAL,
+                last_mbps REAL,
+                last_up_mbps REAL,
+                last_down_mbps REAL,
+                last_direct_up_mbps REAL,
+                last_direct_down_mbps REAL,
+                last_speed_ref_node TEXT
+            );
+            CREATE TABLE host_relay_affinity (
+                host_key TEXT PRIMARY KEY NOT NULL,
+                relay_ids_json TEXT NOT NULL DEFAULT '[]',
+                tested_relay_hosts_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+            );
+            CREATE TABLE node_instability_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                node_id TEXT NOT NULL,
+                event_kind TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO subscriptions (id, name, kind, url_or_cmd) VALUES
+                ('sub-1', 'Sub1', 'file', 'local://1'),
+                ('sub-2', 'Sub2', 'file', 'local://2');
+            INSERT INTO multi_groups (id, name, mode, member_node_ids_json) VALUES
+                ('g-front', 'HK-Relay-Pool', 'sticky_best', '[\"n-front\"]');
+            INSERT INTO nodes (id, sub_id, name, protocol, server, port, raw_json) VALUES
+                ('n-front', 'sub-1', 'FrontHop-VLESS', 'vless', '198.51.100.10', 443,
+                 '{\"name\":\"FrontHop-VLESS\",\"type\":\"vless\",\"server\":\"198.51.100.10\",\"port\":443}'),
+                ('n-land-hyphen', 'sub-1', 'Landing-SS', 'ss', '203.0.113.20', 8443,
+                 '{\"name\":\"Landing-SS\",\"type\":\"ss\",\"server\":\"203.0.113.20\",\"port\":8443,\"dialer-proxy\":\"FrontHop-VLESS\"}'),
+                ('n-land-underscore', 'sub-1', 'Landing-Under', 'ss', '203.0.113.21', 8443,
+                 '{\"name\":\"Landing-Under\",\"type\":\"ss\",\"server\":\"203.0.113.21\",\"port\":8443,\"dialer_proxy\":\"FrontHop-VLESS\"}'),
+                ('n-land-group', 'sub-2', 'Landing-ViaGroup', 'ss', '203.0.113.22', 8443,
+                 '{\"name\":\"Landing-ViaGroup\",\"type\":\"ss\",\"server\":\"203.0.113.22\",\"port\":8443,\"dialer-proxy\":\"HK-Relay-Pool\"}'),
+                ('n-dup-a', 'sub-1', 'DupFront', 'ss', '198.51.100.11', 443,
+                 '{\"name\":\"DupFront\",\"type\":\"ss\"}'),
+                ('n-dup-b', 'sub-1', 'DupFront', 'ss', '198.51.100.12', 443,
+                 '{\"name\":\"DupFront\",\"type\":\"ss\"}'),
+                ('n-ambig', 'sub-1', 'Landing-Ambig', 'ss', '203.0.113.23', 8443,
+                 '{\"name\":\"Landing-Ambig\",\"type\":\"ss\",\"dialer-proxy\":\"DupFront\"}'),
+                ('n-missing', 'sub-1', 'Landing-Missing', 'ss', '203.0.113.24', 8443,
+                 '{\"name\":\"Landing-Missing\",\"type\":\"ss\",\"dialer-proxy\":\"NoSuchRelay\"}'),
+                ('n-cyc-a', 'sub-1', 'CycA', 'ss', '203.0.113.25', 8443,
+                 '{\"name\":\"CycA\",\"type\":\"ss\",\"dialer-proxy\":\"CycB\"}'),
+                ('n-cyc-b', 'sub-1', 'CycB', 'ss', '203.0.113.26', 8443,
+                 '{\"name\":\"CycB\",\"type\":\"ss\",\"dialer-proxy\":\"CycA\"}'),
+                ('n-direct', 'sub-1', 'DirectNode', 'ss', '203.0.113.27', 8443,
+                 '{\"name\":\"DirectNode\",\"type\":\"ss\",\"dialer-proxy\":\"DIRECT\"}');
+            PRAGMA user_version = 11;
+            ",
+        )
+        .expect("seed v11 db");
+    }
+
+    let storage = Storage::open(&db_path).expect("migrate v11 -> v12");
+    assert_eq!(CURRENT_SCHEMA_VERSION, 12);
+    assert_eq!(storage.schema_version().unwrap(), 12);
+
+    assert_eq!(
+        storage.get_node("n-land-hyphen").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node { node_id: "n-front".into() })
+    );
+    assert_eq!(
+        storage.get_node("n-land-underscore").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node { node_id: "n-front".into() })
+    );
+    assert_eq!(
+        storage.get_node("n-land-group").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Group { group_id: "g-front".into() })
+    );
+    assert_eq!(storage.get_node("n-ambig").unwrap().unwrap().chain_dialer, None);
+    assert_eq!(storage.get_node("n-missing").unwrap().unwrap().chain_dialer, None);
+    assert_eq!(storage.get_node("n-direct").unwrap().unwrap().chain_dialer, None);
+    // For the 2-node cycle, neither edge may be persisted (both remain None while raw_json stays untouched).
+    let cyc_a = storage.get_node("n-cyc-a").unwrap().unwrap().chain_dialer;
+    let cyc_b = storage.get_node("n-cyc-b").unwrap().unwrap().chain_dialer;
+    assert!(
+        cyc_a.is_none() && cyc_b.is_none(),
+        "v12 backfill must reject both edges of a 2-node cycle, got a={cyc_a:?}, b={cyc_b:?}"
+    );
+    // Successfully backfilled rows must have raw_json dialer keys stripped so subsequent
+    // clears/deletes can never resurrect stale raw_config["dialer-proxy"].
+    assert_eq!(
+        storage.get_node("n-land-hyphen").unwrap().unwrap().legacy_raw_dialer_proxy(),
+        None
+    );
+    assert_eq!(
+        storage.get_node("n-land-underscore").unwrap().unwrap().legacy_raw_dialer_proxy(),
+        None
+    );
+    assert_eq!(
+        storage.get_node("n-land-group").unwrap().unwrap().legacy_raw_dialer_proxy(),
+        None
+    );
+
+    // NodeSummary projects legacy_dialer_proxy for unbackfilled ambiguous/missing legacy nodes,
+    // while ignoring DIRECT.
+    let summaries = storage.list_node_summaries().unwrap();
+    let s_missing = summaries.iter().find(|s| s.id == "n-missing").unwrap();
+    assert_eq!(s_missing.legacy_dialer_proxy.as_deref(), Some("NoSuchRelay"));
+    assert!(s_missing.has_effective_chain_dialer());
+    assert!(!s_missing.should_apply_preaccel(true));
+    let s_direct = summaries.iter().find(|s| s.id == "n-direct").unwrap();
+    assert_eq!(s_direct.legacy_dialer_proxy, None);
+    assert!(!s_direct.has_effective_chain_dialer());
+
+    // Clearing chain_dialer must also strip raw_json["dialer-proxy"] / dialer_proxy so it never resurrects!
+    storage
+        .set_nodes_chain_dialer_batch(&[
+            ("n-land-hyphen".into(), None),
+            ("n-land-underscore".into(), None),
+        ])
+        .unwrap();
+    let cleared_h = storage.get_node("n-land-hyphen").unwrap().unwrap();
+    assert_eq!(cleared_h.chain_dialer, None);
+    assert_eq!(cleared_h.legacy_raw_dialer_proxy(), None);
+    assert!(!cleared_h.has_effective_chain_dialer());
+    let cleared_u = storage.get_node("n-land-underscore").unwrap().unwrap();
+    assert_eq!(cleared_u.chain_dialer, None);
+    assert_eq!(cleared_u.legacy_raw_dialer_proxy(), None);
+
+    drop(storage);
+    // Reopen at v12 MUST remain idempotent and NOT resurrect cleared nodes.
+    let storage2 = Storage::open(&db_path).expect("reopen v12 db");
+    let cleared_after_reopen = storage2.get_node("n-land-hyphen").unwrap().unwrap();
+    assert_eq!(cleared_after_reopen.chain_dialer, None);
+    assert!(!cleared_after_reopen.has_effective_chain_dialer());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscription_import_and_refresh_backfill_legacy_dialer_while_preserving_user_override() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    storage
+        .upsert_subscription(&sample_sub("sub-clash", "Clash-Sub"))
+        .unwrap();
+
+    let yaml = r#"
+proxies:
+  - name: FrontHop-VLESS
+    type: vless
+    server: 198.51.100.10
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+  - name: AltFront-VLESS
+    type: vless
+    server: 198.51.100.11
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000002
+    tls: true
+  - name: Landing-SS-NonCN
+    type: ss
+    server: 203.0.113.20
+    port: 8443
+    cipher: aes-256-gcm
+    password: secret
+    dialer-proxy: FrontHop-VLESS
+"#;
+    let parsed = crate::subscription::parser::parse_subscription_payload("sub-clash", yaml.as_bytes(), None)
+        .expect("parse clash yaml");
+    let report = storage
+        .replace_subscription_nodes_with_chain_policy("sub-clash", &parsed.nodes, true)
+        .expect("import clash yaml nodes");
+    assert_eq!(report.node_count, 3);
+
+    let all = storage.list_nodes().unwrap();
+    let front = all.iter().find(|n| n.name == "FrontHop-VLESS").unwrap();
+    let alt_front = all.iter().find(|n| n.name == "AltFront-VLESS").unwrap();
+    let landing = all.iter().find(|n| n.name == "Landing-SS-NonCN").unwrap();
+    assert_eq!(
+        landing.chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: front.id.clone(),
+        }),
+        "importing standard Clash YAML with dialer-proxy must automatically populate chain_dialer_target"
+    );
+
+    // User manually rebinds landing -> AltFront-VLESS; subsequent subscription refresh must preserve it!
+    storage
+        .set_nodes_chain_dialer_batch(&[(
+            landing.id.clone(),
+            Some(ChainDialerTarget::Node {
+                node_id: alt_front.id.clone(),
+            }),
+        )])
+        .unwrap();
+    storage
+        .replace_subscription_nodes_with_chain_policy("sub-clash", &parsed.nodes, true)
+        .expect("refresh clash yaml nodes");
+    let landing_after_refresh = storage.get_node(&landing.id).unwrap().unwrap();
+    assert_eq!(
+        landing_after_refresh.chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: alt_front.id.clone(),
+        }),
+        "subscription refresh must preserve user's manual chain_dialer binding"
+    );
+}
+
+#[test]
+fn legacy_chain_no_zombie_resurrection_on_group_delete_rebind_clear_and_rollback() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    storage
+        .upsert_subscription(&sample_sub("sub-z", "ZombieGuard"))
+        .unwrap();
+
+    // (a) Group delete must NOT resurrect legacy raw_config["dialer-proxy"].
+    let front_a = sample_vless_node("f-a", "sub-z", "FrontA", "fa.example.invalid", 443, "u-fa", "/fa");
+    let front_b = sample_vless_node("f-b", "sub-z", "FrontB", "fb.example.invalid", 443, "u-fb", "/fb");
+    storage.upsert_node(&front_a).unwrap();
+    storage.upsert_node(&front_b).unwrap();
+
+    let hk_pool = MultiGroup {
+        id: "g-hk-pool".into(),
+        name: "HK-Pool".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["f-a".into()],
+        active_node_id: Some("f-a".into()),
+        ..Default::default()
+    };
+    storage.upsert_multi_group(&hk_pool).unwrap();
+
+    let mut land_grp = sample_vless_node("land-grp", "sub-z", "Land-Grp", "lg.example.invalid", 8443, "u-lg", "/lg");
+    land_grp.raw_config["dialer-proxy"] = serde_json::json!("HK-Pool");
+    storage.upsert_nodes_batch(&[land_grp]).unwrap();
+    assert_eq!(
+        storage.get_node("land-grp").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Group {
+            group_id: "g-hk-pool".into(),
+        })
+    );
+    storage.delete_multi_group("g-hk-pool").unwrap();
+    let after_del = storage.get_node("land-grp").unwrap().unwrap();
+    assert_eq!(after_del.chain_dialer, None);
+    assert_eq!(after_del.legacy_raw_dialer_proxy(), None);
+    assert!(!after_del.has_effective_chain_dialer());
+
+    // (b) Rebind legacy node (FrontA -> FrontB), then drop FrontB with preserve_broken=false:
+    // must clear cleanly to direct instead of resurrecting FrontA.
+    let mut land_rebind = sample_vless_node("land-rb", "sub-z", "Land-Rebind", "lrb.example.invalid", 8443, "u-lrb", "/lrb");
+    land_rebind.raw_config["dialer-proxy"] = serde_json::json!("FrontA");
+    storage.upsert_nodes_batch(&[land_rebind]).unwrap();
+    assert_eq!(
+        storage.get_node("land-rb").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "f-a".into(),
+        })
+    );
+    storage
+        .set_nodes_chain_dialer_batch(&[(
+            "land-rb".into(),
+            Some(ChainDialerTarget::Node {
+                node_id: "f-b".into(),
+            }),
+        )])
+        .unwrap();
+    // Refresh sub-z without FrontB and with preserve_broken=false.
+    let land_rb_fresh = sample_vless_node("land-rb", "sub-z", "Land-Rebind", "lrb.example.invalid", 8443, "u-lrb", "/lrb");
+    storage
+        .replace_subscription_nodes_with_chain_policy("sub-z", &[front_a.clone(), land_rb_fresh], false)
+        .unwrap();
+    let after_drop = storage.get_node("land-rb").unwrap().unwrap();
+    assert_eq!(after_drop.chain_dialer, None);
+    assert_eq!(after_drop.legacy_raw_dialer_proxy(), None);
+    assert!(!after_drop.has_effective_chain_dialer());
+
+    // (c) User explicitly clears a Clash YAML chained node -> subsequent refresh carrying the
+    // upstream dialer-proxy must respect the `'none'` cleared sentinel and stay direct.
+    let yaml = r#"
+proxies:
+  - name: FrontHop-Keep
+    type: vless
+    server: 198.51.100.10
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000010
+    tls: true
+  - name: Land-UserCleared
+    type: ss
+    server: 203.0.113.30
+    port: 8443
+    cipher: aes-256-gcm
+    password: secret
+    dialer-proxy: FrontHop-Keep
+"#;
+    storage
+        .upsert_subscription(&sample_sub("sub-clr", "ClearSub"))
+        .unwrap();
+    let parsed = crate::subscription::parser::parse_subscription_payload("sub-clr", yaml.as_bytes(), None)
+        .expect("parse yaml");
+    storage
+        .replace_subscription_nodes_with_chain_policy("sub-clr", &parsed.nodes, true)
+        .unwrap();
+    let land_id = storage
+        .list_nodes()
+        .unwrap()
+        .into_iter()
+        .find(|n| n.name == "Land-UserCleared")
+        .unwrap()
+        .id;
+    assert!(storage.get_node(&land_id).unwrap().unwrap().chain_dialer.is_some());
+
+    let snapshots = storage
+        .set_nodes_chain_dialer_batch_with_rollback(&[(land_id.clone(), None)])
+        .unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(storage.get_node(&land_id).unwrap().unwrap().chain_dialer, None);
+
+    // Refresh via both replace_subscription_nodes_with_chain_policy and update_subscription_nodes_with_mode.
+    storage
+        .replace_subscription_nodes_with_chain_policy("sub-clr", &parsed.nodes, true)
+        .unwrap();
+    let after_refresh_1 = storage.get_node(&land_id).unwrap().unwrap();
+    assert_eq!(after_refresh_1.chain_dialer, None);
+    assert!(!after_refresh_1.has_effective_chain_dialer());
+
+    storage
+        .update_subscription_nodes_with_mode(
+            "sub-clr",
+            &parsed.nodes,
+            super::SubscriptionUpdateMode::ReplaceLatest,
+        )
+        .unwrap();
+    let after_refresh_2 = storage.get_node(&land_id).unwrap().unwrap();
+    assert_eq!(after_refresh_2.chain_dialer, None);
+    assert!(!after_refresh_2.has_effective_chain_dialer());
+
+    // (d) Rollback snapshot restores original unbackfilled raw_json["dialer-proxy"] verbatim.
+    let mut unbackfilled = sample_vless_node("land-unbf", "sub-z", "Land-Unbf", "lu.example.invalid", 8443, "u-lu", "/lu");
+    unbackfilled.raw_config["dialer-proxy"] = serde_json::json!("MissingUpstream");
+    storage.upsert_node(&unbackfilled).unwrap();
+    assert_eq!(
+        storage.get_node("land-unbf").unwrap().unwrap().legacy_raw_dialer_proxy(),
+        Some("MissingUpstream")
+    );
+    let rb_snaps = storage
+        .set_nodes_chain_dialer_batch_with_rollback(&[("land-unbf".into(), None)])
+        .unwrap();
+    assert_eq!(
+        storage.get_node("land-unbf").unwrap().unwrap().legacy_raw_dialer_proxy(),
+        None
+    );
+    storage
+        .restore_nodes_chain_dialer_snapshots(&rb_snaps)
+        .unwrap();
+    let restored = storage.get_node("land-unbf").unwrap().unwrap();
+    assert_eq!(restored.chain_dialer, None);
+    assert_eq!(restored.legacy_raw_dialer_proxy(), Some("MissingUpstream"));
+
+    // (e) Updating a cleared node via `upsert_node` (e.g. `set_nodes_preaccel_override`) must NOT
+    // wipe the `'none'` sentinel; subsequent subscription refresh must stay direct.
+    let mut cleared_node = storage.get_node(&land_id).unwrap().unwrap();
+    cleared_node.preaccel_override = Some(true);
+    storage.upsert_node(&cleared_node).unwrap();
+    assert_eq!(
+        storage.get_node(&land_id).unwrap().unwrap().preaccel_override,
+        Some(true)
+    );
+    storage
+        .update_subscription_nodes_with_mode(
+            "sub-clr",
+            &parsed.nodes,
+            super::SubscriptionUpdateMode::ReplaceLatest,
+        )
+        .unwrap();
+    let after_override_refresh = storage.get_node(&land_id).unwrap().unwrap();
+    assert_eq!(after_override_refresh.chain_dialer, None);
+    assert!(!after_override_refresh.has_effective_chain_dialer());
+    assert_eq!(after_override_refresh.preaccel_override, Some(true));
+    storage
+        .replace_subscription_nodes_with_chain_policy("sub-clr", &parsed.nodes, true)
+        .unwrap();
+    let after_replace_refresh = storage.get_node(&land_id).unwrap().unwrap();
+    assert_eq!(after_replace_refresh.chain_dialer, None);
+    assert!(!after_replace_refresh.has_effective_chain_dialer());
+
+    // (f) `ReplaceLatest` with a brand-new incoming node ID matching the fingerprint of a deleted
+    // user-cleared node must inherit the `'none'` sentinel captured BEFORE `DELETE FROM nodes`.
+    let mut replaced_nodes = parsed.nodes.clone();
+    for n in &mut replaced_nodes {
+        if n.name == "Land-UserCleared" {
+            n.id = "land-brand-new-id".into();
+        }
+    }
+    // Insert a duplicate-fingerprint node with a different ID so ReplaceLatest re-assigns IDs cleanly.
+    storage
+        .update_subscription_nodes_with_mode(
+            "sub-clr",
+            &replaced_nodes,
+            super::SubscriptionUpdateMode::ReplaceLatest,
+        )
+        .unwrap();
+    let refreshed_land = storage
+        .list_nodes()
+        .unwrap()
+        .into_iter()
+        .find(|n| n.name == "Land-UserCleared")
+        .unwrap();
+    assert_eq!(refreshed_land.chain_dialer, None);
+    assert!(!refreshed_land.has_effective_chain_dialer());
+}
+
+#[test]
+fn delayed_cross_sub_and_group_creation_backfill_and_preexisting_broken_chain_non_blocking() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    storage
+        .upsert_subscription(&sample_sub("sub-land", "LandSub"))
+        .unwrap();
+    storage
+        .upsert_subscription(&sample_sub("sub-front", "FrontSub"))
+        .unwrap();
+    storage
+        .upsert_subscription(&sample_sub("sub-bad", "BadLegacySub"))
+        .unwrap();
+
+    // Seed a pre-existing broken 2-node legacy cycle in an unrelated subscription.
+    let mut bad_a = sample_vless_node("bad-a", "sub-bad", "BadA", "ba.example.invalid", 8443, "u-ba", "/ba");
+    bad_a.raw_config["dialer-proxy"] = serde_json::json!("BadB");
+    let mut bad_b = sample_vless_node("bad-b", "sub-bad", "BadB", "bb.example.invalid", 8443, "u-bb", "/bb");
+    bad_b.raw_config["dialer-proxy"] = serde_json::json!("BadA");
+    storage.upsert_node(&bad_a).unwrap();
+    storage.upsert_node(&bad_b).unwrap();
+
+    // (a) Import landing subscription BEFORE front subscription arrives -> initially unresolved + warning.
+    let mut land_cross = sample_vless_node("land-cross", "sub-land", "Land-Cross", "lc.example.invalid", 8443, "u-lc", "/lc");
+    land_cross.raw_config["dialer-proxy"] = serde_json::json!("DelayedFront");
+    let mut land_group = sample_vless_node("land-gdelay", "sub-land", "Land-GDelay", "lgd.example.invalid", 8443, "u-lgd", "/lgd");
+    land_group.raw_config["dialer-proxy"] = serde_json::json!("DelayedGroup");
+    let report1 = storage
+        .replace_subscription_nodes_with_chain_policy("sub-land", &[land_cross, land_group], true)
+        .unwrap();
+    assert_eq!(storage.get_node("land-cross").unwrap().unwrap().chain_dialer, None);
+    assert!(
+        !report1.backfill_warnings.is_empty(),
+        "unresolved legacy targets should surface backfill warnings"
+    );
+
+    // Now import front subscription (also carrying a valid 2-hop C->B->A chain and an over-depth 3-hop D->C->B->A).
+    let hop_a = sample_vless_node("hop-a", "sub-front", "HopA", "ha.example.invalid", 443, "u-ha", "/ha");
+    let mut hop_b = sample_vless_node("hop-b", "sub-front", "HopB", "hb.example.invalid", 443, "u-hb", "/hb");
+    hop_b.raw_config["dialer-proxy"] = serde_json::json!("HopA");
+    let mut hop_c = sample_vless_node("hop-c", "sub-front", "HopC", "hc.example.invalid", 443, "u-hc", "/hc");
+    hop_c.raw_config["dialer-proxy"] = serde_json::json!("HopB");
+    let mut hop_d = sample_vless_node("hop-d", "sub-front", "HopD", "hd.example.invalid", 443, "u-hd", "/hd");
+    hop_d.raw_config["dialer-proxy"] = serde_json::json!("HopC");
+    let delayed_front = sample_vless_node("delayed-f", "sub-front", "DelayedFront", "df.example.invalid", 443, "u-df", "/df");
+
+    storage
+        .replace_subscription_nodes_with_chain_policy(
+            "sub-front",
+            &[hop_a, hop_b, hop_c, hop_d, delayed_front],
+            true,
+        )
+        .unwrap();
+
+    // Cross-sub landing MUST now be backfilled automatically despite pre-existing BadA<->BadB cycle!
+    assert_eq!(
+        storage.get_node("land-cross").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "delayed-f".into(),
+        })
+    );
+    // Valid 2-hop chain C->B->A backfills cleanly; 3-hop D is rejected (stays None).
+    assert_eq!(
+        storage.get_node("hop-b").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "hop-a".into(),
+        })
+    );
+    assert_eq!(
+        storage.get_node("hop-c").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Node {
+            node_id: "hop-b".into(),
+        })
+    );
+    assert_eq!(storage.get_node("hop-d").unwrap().unwrap().chain_dialer, None);
+
+    // (b) Creating `DelayedGroup` afterwards triggers transactional backfill for `land-gdelay`.
+    let grp = MultiGroup {
+        id: "g-delayed".into(),
+        name: "DelayedGroup".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["delayed-f".into()],
+        active_node_id: Some("delayed-f".into()),
+        ..Default::default()
+    };
+    storage.upsert_multi_group(&grp).unwrap();
+    assert_eq!(
+        storage.get_node("land-gdelay").unwrap().unwrap().chain_dialer,
+        Some(ChainDialerTarget::Group {
+            group_id: "g-delayed".into(),
+        })
+    );
+
+    // (c) Unrelated healthy manual chain edit succeeds even while BadA<->BadB remains in DB.
+    let all_nodes = storage.list_nodes().unwrap();
+    let all_groups = storage.list_multi_groups().unwrap();
+    crate::models::validate_chain_dialer_bindings(
+        &all_nodes,
+        &all_groups,
+        &["land-cross".to_string()],
+        Some(&ChainDialerTarget::Node {
+            node_id: "hop-a".into(),
+        }),
+    )
+    .expect("unrelated healthy binding must NOT be blocked by pre-existing bad cycle");
 }

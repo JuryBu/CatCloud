@@ -2669,21 +2669,46 @@ pub async fn delete_multi_group(
 
 
 /// Return `true` when any enabled proxy node references `group_id` as its upstream
-/// `ChainDialerTarget::Group` relay.
+/// `ChainDialerTarget::Group` relay (or legacy `raw_config["dialer-proxy"]` / `dialer_proxy`
+/// matching `group_id`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::commands) fn is_group_referenced_as_chain_relay(
     group_id: &str,
+    nodes: &[ProxyNode],
+) -> bool {
+    is_group_referenced_as_chain_relay_with_name(group_id, None, nodes)
+}
+
+/// Return `true` when any enabled proxy node references `group` as its upstream chain relay,
+/// matching either structured `ChainDialerTarget::Group { group_id }` or legacy
+/// `raw_config["dialer-proxy"]` / `dialer_proxy` against the group's canonical route name
+/// (`group.name.trim()` when non-empty, otherwise `group.id.trim()`).
+pub(in crate::commands) fn is_group_referenced_as_chain_relay_for_group(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+) -> bool {
+    is_group_referenced_as_chain_relay_with_name(&group.id, Some(&group.name), nodes)
+}
+
+fn is_group_referenced_as_chain_relay_with_name(
+    group_id: &str,
+    group_name: Option<&str>,
     nodes: &[ProxyNode],
 ) -> bool {
     let trimmed = group_id.trim();
     if trimmed.is_empty() {
         return false;
     }
+    let canonical_name = group_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
     nodes.iter().any(|n| {
         n.enabled
-            && matches!(
+            && (matches!(
                 n.chain_dialer.as_ref(),
                 Some(ChainDialerTarget::Group { group_id: gid }) if gid.trim() == trimmed
-            )
+            ) || n.legacy_raw_dialer_proxy() == Some(canonical_name))
     })
 }
 
@@ -2703,14 +2728,15 @@ pub(in crate::commands) fn should_reload_core_for_group_member_update(
 
 /// Chain-aware reload check for group member edits: in addition to the active primary group or an
 /// `independent_routing` group, any group referenced by an enabled node via
-/// `ChainDialerTarget::Group` MUST trigger a core hot-reload when its members change.
+/// `ChainDialerTarget::Group` or legacy `raw_config["dialer-proxy"]` MUST trigger a core
+/// hot-reload when its members change.
 pub(in crate::commands) fn should_reload_core_for_group_member_update_with_chain(
     cfg: &AppConfig,
     group: &MultiGroup,
     nodes: &[ProxyNode],
 ) -> bool {
     should_reload_core_for_group_member_update(cfg, group)
-        || is_group_referenced_as_chain_relay(&group.id, nodes)
+        || is_group_referenced_as_chain_relay_for_group(group, nodes)
 }
 
 
@@ -3441,6 +3467,80 @@ mod tests {
                 group_id: "g-target".to_string()
             })
         );
+    }
+
+    #[test]
+    fn legacy_raw_dialer_proxy_group_reference_triggers_chain_relay_reload() {
+        let mut cfg = AppConfig::default();
+        cfg.route_mode = RouteTargetMode::Group;
+        cfg.active_group_id = Some("g-business".to_string());
+
+        let named_relay_group = MultiGroup {
+            id: "g-hk-relay".to_string(),
+            name: "香港前置组".to_string(),
+            member_node_ids: vec!["hk-1".to_string()],
+            independent_routing: false,
+            ..Default::default()
+        };
+        let unnamed_relay_group = MultiGroup {
+            id: "g-id-only".to_string(),
+            name: "   ".to_string(),
+            member_node_ids: vec!["hk-1".to_string()],
+            independent_routing: false,
+            ..Default::default()
+        };
+
+        let mut legacy_landing = ProxyNode {
+            id: "tw-legacy".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW 落地".to_string(),
+            enabled: true,
+            raw_config: serde_json::json!({
+                "name": "TW 落地",
+                "dialer-proxy": "香港前置组"
+            }),
+            ..Default::default()
+        };
+        assert!(should_reload_core_for_group_member_update_with_chain(
+            &cfg,
+            &named_relay_group,
+            std::slice::from_ref(&legacy_landing),
+        ));
+        assert!(!should_reload_core_for_group_member_update_with_chain(
+            &cfg,
+            &unnamed_relay_group,
+            std::slice::from_ref(&legacy_landing),
+        ));
+
+        // Disabled referencer must not force reload.
+        legacy_landing.enabled = false;
+        assert!(!should_reload_core_for_group_member_update_with_chain(
+            &cfg,
+            &named_relay_group,
+            std::slice::from_ref(&legacy_landing),
+        ));
+
+        // Blank group name falls back to canonical `group.id.trim()` matching (`dialer_proxy` alias too).
+        let id_legacy_landing = ProxyNode {
+            id: "tw-legacy-id".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW ID 落地".to_string(),
+            enabled: true,
+            raw_config: serde_json::json!({
+                "name": "TW ID 落地",
+                "dialer_proxy": "g-id-only"
+            }),
+            ..Default::default()
+        };
+        assert!(is_group_referenced_as_chain_relay(
+            "g-id-only",
+            std::slice::from_ref(&id_legacy_landing),
+        ));
+        assert!(should_reload_core_for_group_member_update_with_chain(
+            &cfg,
+            &unnamed_relay_group,
+            std::slice::from_ref(&id_legacy_landing),
+        ));
     }
 }
 

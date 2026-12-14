@@ -1,7 +1,8 @@
 use crate::core_adapter::config_compiler::sanitize_business_node_transport;
 use crate::error::{CatError, CatResult};
 use crate::models::{
-    ChainDialerTarget, MAX_EXPLICIT_CHAIN_DIALER_HOPS, MultiGroup, PreAccelDispatchStrategy,
+    ChainDialerTarget, ChainResolutionIndex, LegacyDialerResolveResult,
+    MAX_EXPLICIT_CHAIN_DIALER_HOPS, MultiGroup, MultiGroupState, PreAccelDispatchStrategy,
     PreAccelLbStrategy, PreAccelRelay, ProxyNode, is_ipv6_only_node,
     resolve_group_chain_relay_node,
 };
@@ -107,6 +108,9 @@ pub struct NodeProbeBinding {
 /// Allocate `count` distinct, collision-free ephemeral ports on `127.0.0.1`.
 /// All sockets remain bound until the full batch is reserved so the OS cannot hand out
 /// duplicate ports within the same allocation pass; UDP availability on each port is also checked.
+///
+/// Uses an expanded retry budget with brief bounded backoff on repeated collisions (zero overhead
+/// on the normal path) and categorizes TCP vs UDP bind failures in diagnostics.
 pub fn allocate_ephemeral_ports(count: usize) -> CatResult<Vec<u16>> {
     if count == 0 {
         return Ok(Vec::new());
@@ -116,20 +120,60 @@ pub fn allocate_ephemeral_ports(count: usize) -> CatResult<Vec<u16>> {
     let mut held_udp: Vec<UdpSocket> = Vec::with_capacity(count);
     let mut ports: Vec<u16> = Vec::with_capacity(count);
     let mut seen: HashSet<u16> = HashSet::with_capacity(count);
-    let max_attempts = count.saturating_mul(8).max(32);
+    let max_attempts = count.saturating_mul(16).max(64);
+    const BACKOFF_SCHEDULE_MS: &[u64] = &[15, 30, 50];
 
     let mut attempts = 0usize;
+    let mut consecutive_misses = 0usize;
+    let mut backoff_stage = 0usize;
+    let mut tcp_bind_errors = 0usize;
+    let mut udp_collision_errors = 0usize;
+    let mut duplicate_port_hits = 0usize;
+    let mut last_error_detail: Option<String> = None;
+
     while ports.len() < count {
         attempts += 1;
         if attempts > max_attempts {
+            let detail = last_error_detail
+                .as_deref()
+                .unwrap_or("none");
             return Err(CatError::Process(format!(
-                "failed to allocate {count} collision-free loopback ports after {max_attempts} attempts"
+                "failed to allocate {count} collision-free loopback ports after {max_attempts} attempts \
+                 (allocated={}, tcp_bind_errors={tcp_bind_errors}, udp_collision_errors={udp_collision_errors}, \
+                 duplicate_ports={duplicate_port_hits}, last_error={detail})",
+                ports.len()
             )));
         }
 
-        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
-        let port = listener.local_addr()?.port();
+        if consecutive_misses > 0
+            && consecutive_misses.is_multiple_of(16)
+            && backoff_stage < BACKOFF_SCHEDULE_MS.len()
+        {
+            std::thread::sleep(Duration::from_millis(BACKOFF_SCHEDULE_MS[backoff_stage]));
+            backoff_stage += 1;
+        }
+
+        let listener = match TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)) {
+            Ok(l) => l,
+            Err(err) => {
+                tcp_bind_errors += 1;
+                consecutive_misses += 1;
+                last_error_detail = Some(format!("tcp:{:?}:{err}", err.kind()));
+                continue;
+            }
+        };
+        let port = match listener.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(err) => {
+                tcp_bind_errors += 1;
+                consecutive_misses += 1;
+                last_error_detail = Some(format!("tcp_local_addr:{:?}:{err}", err.kind()));
+                continue;
+            }
+        };
         if port == 0 || seen.contains(&port) {
+            duplicate_port_hits += 1;
+            consecutive_misses += 1;
             continue;
         }
 
@@ -140,9 +184,103 @@ pub fn allocate_ephemeral_ports(count: usize) -> CatResult<Vec<u16>> {
                 ports.push(port);
                 held_tcp.push(listener);
                 held_udp.push(udp);
+                consecutive_misses = 0;
             }
-            Err(_) => {
+            Err(err) => {
                 // Keep retrying until we get a clean TCP+UDP port pair.
+                udp_collision_errors += 1;
+                consecutive_misses += 1;
+                last_error_detail = Some(format!("udp(port={port}):{:?}:{err}", err.kind()));
+                continue;
+            }
+        }
+    }
+
+    drop(held_udp);
+    drop(held_tcp);
+    Ok(ports)
+}
+
+/// Async-friendly variant of [`allocate_ephemeral_ports`] that uses non-blocking
+/// `tokio::time::sleep` during bounded collision backoff so async worker threads are never
+/// stalled under Windows loopback port churn.
+async fn allocate_ephemeral_ports_async(count: usize) -> CatResult<Vec<u16>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let max_attempts = count.saturating_mul(16).max(64);
+    const BACKOFF_SCHEDULE_MS: &[u64] = &[15, 30, 50];
+
+    let mut held_tcp: Vec<TcpListener> = Vec::with_capacity(count);
+    let mut held_udp: Vec<UdpSocket> = Vec::with_capacity(count);
+    let mut ports: Vec<u16> = Vec::with_capacity(count);
+    let mut seen: HashSet<u16> = HashSet::with_capacity(count);
+
+    let mut attempts = 0usize;
+    let mut consecutive_misses = 0usize;
+    let mut backoff_stage = 0usize;
+    let mut tcp_bind_errors = 0usize;
+    let mut udp_collision_errors = 0usize;
+    let mut duplicate_port_hits = 0usize;
+    let mut last_error_detail: Option<String> = None;
+
+    while ports.len() < count {
+        attempts += 1;
+        if attempts > max_attempts {
+            let detail = last_error_detail.as_deref().unwrap_or("none");
+            return Err(CatError::Process(format!(
+                "failed to allocate {count} collision-free loopback ports after {max_attempts} attempts \
+                 (allocated={}, tcp_bind_errors={tcp_bind_errors}, udp_collision_errors={udp_collision_errors}, \
+                 duplicate_ports={duplicate_port_hits}, last_error={detail})",
+                ports.len()
+            )));
+        }
+
+        if consecutive_misses > 0
+            && consecutive_misses.is_multiple_of(16)
+            && backoff_stage < BACKOFF_SCHEDULE_MS.len()
+        {
+            sleep(Duration::from_millis(BACKOFF_SCHEDULE_MS[backoff_stage])).await;
+            backoff_stage += 1;
+        }
+
+        let listener = match TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)) {
+            Ok(l) => l,
+            Err(err) => {
+                tcp_bind_errors += 1;
+                consecutive_misses += 1;
+                last_error_detail = Some(format!("tcp:{:?}:{err}", err.kind()));
+                continue;
+            }
+        };
+        let port = match listener.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(err) => {
+                tcp_bind_errors += 1;
+                consecutive_misses += 1;
+                last_error_detail = Some(format!("tcp_local_addr:{:?}:{err}", err.kind()));
+                continue;
+            }
+        };
+        if port == 0 || seen.contains(&port) {
+            duplicate_port_hits += 1;
+            consecutive_misses += 1;
+            continue;
+        }
+
+        match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)) {
+            Ok(udp) => {
+                seen.insert(port);
+                ports.push(port);
+                held_tcp.push(listener);
+                held_udp.push(udp);
+                consecutive_misses = 0;
+            }
+            Err(err) => {
+                udp_collision_errors += 1;
+                consecutive_misses += 1;
+                last_error_detail = Some(format!("udp(port={port}):{:?}:{err}", err.kind()));
                 continue;
             }
         }
@@ -243,8 +381,8 @@ fn compile_isolated_business_proxy_map(
 }
 
 struct ChainSandboxState<'a> {
-    nodes_by_id: HashMap<&'a str, &'a ProxyNode>,
-    groups_by_id: HashMap<&'a str, &'a MultiGroup>,
+    chain_index: ChainResolutionIndex<'a>,
+    has_chain_ctx: bool,
     binding_name_by_id: HashMap<&'a str, String>,
     aux_name_by_id: HashMap<&'a str, String>,
     used_names: HashSet<String>,
@@ -257,13 +395,82 @@ struct ChainSandboxState<'a> {
 impl<'a> ChainSandboxState<'a> {
     fn preaccel_dialer_for(&self, node: &ProxyNode) -> Option<&'a str> {
         let target = self.preaccel_dialer_target?;
+        if self.should_treat_as_chained(node) {
+            return None;
+        }
         let skip_for_ipv6 = !self.preaccel_supports_ipv6
             && is_ipv6_only_node(node)
             && node.preaccel_override != Some(true);
-        if node.should_apply_preaccel(self.skip_443_native) && !skip_for_ipv6 {
+        let wants_preaccel = if self.has_chain_ctx {
+            node.should_apply_preaccel(self.skip_443_native)
+        } else {
+            node.should_apply_preaccel_ignoring_unresolved_legacy(self.skip_443_native)
+        };
+        if wants_preaccel && !skip_for_ipv6 {
             Some(target)
         } else {
             None
+        }
+    }
+
+    /// Return `true` when `node` must be handled through the chain-resolution path (either because
+    /// it carries structured `chain_dialer`, or because it carries a legacy `raw_config` dialer
+    /// with either a full `IsolatedChainContext` supplied or an in-batch target present).
+    fn should_treat_as_chained(&self, node: &ProxyNode) -> bool {
+        if node.chain_dialer.is_some() {
+            return true;
+        }
+        let Some(raw_name) = node.legacy_raw_dialer_proxy() else {
+            return false;
+        };
+        if self.has_chain_ctx {
+            return true;
+        }
+        matches!(
+            self.chain_index
+                .resolve_legacy_name(&node.id, &node.sub_id, &node.name, raw_name),
+            LegacyDialerResolveResult::Resolved(_)
+        )
+    }
+
+    fn resolve_effective_node_chain_target(&self, node: &ProxyNode) -> Option<ChainDialerTarget> {
+        if let Some(ref target) = node.chain_dialer {
+            return Some(target.clone());
+        }
+        let raw_name = node.legacy_raw_dialer_proxy()?;
+        match self
+            .chain_index
+            .resolve_legacy_name(&node.id, &node.sub_id, &node.name, raw_name)
+        {
+            LegacyDialerResolveResult::Resolved(target) => Some(target),
+            LegacyDialerResolveResult::SelfReference => {
+                tracing::warn!(
+                    node_id = %node.id,
+                    node_name = %node.name,
+                    raw_dialer_proxy = %raw_name,
+                    "isolated probe fail-closed to REJECT: legacy raw dialer-proxy references self"
+                );
+                None
+            }
+            LegacyDialerResolveResult::Ambiguous { reason } => {
+                tracing::warn!(
+                    node_id = %node.id,
+                    node_name = %node.name,
+                    raw_dialer_proxy = %raw_name,
+                    reason = %reason,
+                    "isolated probe fail-closed to REJECT: ambiguous legacy raw dialer-proxy target"
+                );
+                None
+            }
+            LegacyDialerResolveResult::NotFound => {
+                tracing::warn!(
+                    node_id = %node.id,
+                    node_name = %node.name,
+                    raw_dialer_proxy = %raw_name,
+                    "isolated probe fail-closed to REJECT: legacy raw dialer-proxy target not found or disabled"
+                );
+                None
+            }
         }
     }
 
@@ -282,7 +489,7 @@ impl<'a> ChainSandboxState<'a> {
                 if tid.is_empty() || visiting.contains(tid) {
                     return Ok(None);
                 }
-                let Some(&node) = self.nodes_by_id.get(tid) else {
+                let Some(&node) = self.chain_index.nodes_by_id().get(tid) else {
                     return Ok(None);
                 };
                 if !node.enabled {
@@ -295,27 +502,34 @@ impl<'a> ChainSandboxState<'a> {
                 if gid.is_empty() {
                     return Ok(None);
                 }
-                let Some(&group) = self.groups_by_id.get(gid) else {
+                let Some(&group) = self.chain_index.groups_by_id().get(gid) else {
                     return Ok(None);
                 };
-                let Some(node) =
-                    resolve_group_chain_relay_node(group, &self.nodes_by_id, visiting)
-                else {
+                if group.state == MultiGroupState::CircuitOpen {
+                    return Ok(None);
+                }
+                let Some(node) = resolve_group_chain_relay_node(
+                    group,
+                    self.chain_index.nodes_by_id(),
+                    visiting,
+                ) else {
                     return Ok(None);
                 };
                 node
             }
         };
 
-        // Validate and recursively resolve any transitive upstream chain on `relay_node` before
-        // reusing or injecting it, enforcing both cycle protection and max explicit hop depth.
-        let upstream_dialer: Option<String> = if let Some(ref next_target) = relay_node.chain_dialer
-        {
+        // Validate and recursively resolve any transitive upstream chain (structured or legacy)
+        // on `relay_node` before reusing or injecting it, enforcing cycle protection and max depth.
+        let upstream_dialer: Option<String> = if self.should_treat_as_chained(relay_node) {
             if remaining_hops <= 1 {
                 return Ok(None);
             }
+            let Some(next_target) = self.resolve_effective_node_chain_target(relay_node) else {
+                return Ok(None);
+            };
             visiting.insert(relay_node.id.as_str());
-            let resolved = self.resolve_chain_target(next_target, remaining_hops - 1, visiting);
+            let resolved = self.resolve_chain_target(&next_target, remaining_hops - 1, visiting);
             visiting.remove(relay_node.id.as_str());
             let Some(up_name) = resolved? else {
                 return Ok(None);
@@ -392,8 +606,8 @@ fn append_isolated_business_proxies_and_listeners<'a>(
     }
 
     let mut state = ChainSandboxState {
-        nodes_by_id,
-        groups_by_id,
+        chain_index: ChainResolutionIndex::from_maps(nodes_by_id, groups_by_id),
+        has_chain_ctx: chain_ctx.is_some(),
         binding_name_by_id,
         aux_name_by_id: HashMap::new(),
         used_names,
@@ -403,19 +617,30 @@ fn append_isolated_business_proxies_and_listeners<'a>(
         skip_443_native,
     };
 
-    // Pass 1: resolve all explicit `chain_dialer` dependencies and materialize any needed
-    // listener-less helper relay proxies in bottom-up topological order.
+    // Pass 1: resolve all effective chain dependencies (structured `chain_dialer` and legacy
+    // `raw_config["dialer-proxy"]` / `dialer_proxy`) and materialize any needed listener-less
+    // helper relay proxies in bottom-up topological order.
     let mut resolved_binding_chain_dialers: Vec<Option<String>> =
         Vec::with_capacity(bindings.len());
+    let mut binding_treated_as_chained: Vec<bool> = Vec::with_capacity(bindings.len());
     for (_, node) in bindings {
-        if let Some(ref target) = node.chain_dialer {
-            let mut visiting: HashSet<&'a str> = HashSet::new();
-            if !node.id.trim().is_empty() {
-                visiting.insert(node.id.as_str());
+        let is_chained = state.should_treat_as_chained(node);
+        binding_treated_as_chained.push(is_chained);
+        if is_chained {
+            if let Some(target) = state.resolve_effective_node_chain_target(node) {
+                let mut visiting: HashSet<&'a str> = HashSet::new();
+                if !node.id.trim().is_empty() {
+                    visiting.insert(node.id.as_str());
+                }
+                let resolved = state.resolve_chain_target(
+                    &target,
+                    MAX_EXPLICIT_CHAIN_DIALER_HOPS,
+                    &mut visiting,
+                )?;
+                resolved_binding_chain_dialers.push(resolved);
+            } else {
+                resolved_binding_chain_dialers.push(None);
             }
-            let resolved =
-                state.resolve_chain_target(target, MAX_EXPLICIT_CHAIN_DIALER_HOPS, &mut visiting)?;
-            resolved_binding_chain_dialers.push(resolved);
         } else {
             resolved_binding_chain_dialers.push(None);
         }
@@ -425,13 +650,14 @@ fn append_isolated_business_proxies_and_listeners<'a>(
     proxies_seq.extend(state.aux_proxies_seq.drain(..));
 
     // Pass 2: emit bound business proxies and their dedicated loopback mixed listeners.
-    for (idx, (((listen_port, node), proxy_name), chain_dialer_name)) in bindings
+    for (idx, ((((listen_port, node), proxy_name), chain_dialer_name), is_chained)) in bindings
         .iter()
         .zip(proxy_names.iter())
         .zip(resolved_binding_chain_dialers.iter())
+        .zip(binding_treated_as_chained.iter().copied())
         .enumerate()
     {
-        let listener_proxy: &str = if node.chain_dialer.is_some() {
+        let listener_proxy: &str = if is_chained {
             match chain_dialer_name.as_deref() {
                 Some(dialer) => {
                     // Chained landing nodes NEVER fall back to direct domestic :443 wrapping.
@@ -444,11 +670,11 @@ fn append_isolated_business_proxies_and_listeners<'a>(
                     proxy_name.as_str()
                 }
                 None => {
-                    // Fail closed when an explicitly chained landing node cannot resolve its
-                    // upstream relay (missing/disabled relay, empty relay group, cycle, or depth
-                    // overflow): NEVER emit a bare direct proxy that silently bypasses the relay;
-                    // route only this listener to Mihomo's built-in `"REJECT"` outbound so it
-                    // fails fast without aborting healthy sibling nodes in the same batch.
+                    // Fail closed when an explicitly or legacy-chained landing node cannot resolve
+                    // its upstream relay (missing/disabled relay, ambiguous name, empty relay
+                    // group, cycle, or depth overflow): NEVER emit a bare direct proxy that
+                    // silently bypasses the relay; route only this listener to Mihomo's built-in
+                    // `"REJECT"` outbound so it fails fast without aborting healthy sibling nodes.
                     "REJECT"
                 }
             }
@@ -1432,6 +1658,7 @@ pub fn generate_preaccel_comparison_yaml(
         _ => Mapping::new(),
     };
     direct_map.remove("dialer-proxy");
+    direct_map.remove("dialer_proxy");
     direct_map.insert(
         YamlValue::from("name"),
         YamlValue::from(CMP_DIRECT_PROXY_NAME),
@@ -2462,6 +2689,11 @@ impl IsolatedProbeCore {
 
     /// Spawn an isolated temporary Mihomo probe core optionally chained through a domestic `:443`
     /// pre-acceleration relay for eligible TCP nodes.
+    ///
+    /// Note: passes `chain_ctx = None`, so legacy `raw_config["dialer-proxy"]` targets cannot be
+    /// resolved from sibling nodes/groups and will fall back to single-hop probing. Callers that
+    /// may probe chained nodes must use [`Self::spawn_with_preaccel_and_chain`] (or another
+    /// `*_and_chain` variant) and pass `Some(&IsolatedChainContext)`.
     pub async fn spawn_with_preaccel(
         mihomo_bin: &Path,
         temp_root: &Path,
@@ -2511,6 +2743,9 @@ impl IsolatedProbeCore {
 
     /// Spawn an isolated temporary Mihomo probe core with custom physical-NIC DNS nameservers
     /// and readiness timeout.
+    ///
+    /// Note: passes `chain_ctx = None`; callers that may probe chained nodes (structured
+    /// `chain_dialer` or legacy `raw_config["dialer-proxy"]`) must use a `*_and_chain` method.
     pub async fn spawn_with_options(
         mihomo_bin: &Path,
         temp_dir: &Path,
@@ -2535,6 +2770,10 @@ impl IsolatedProbeCore {
 
     /// Full-control isolated probe core spawn supporting custom DNS, readiness timeout, and
     /// optional domestic `:443` pre-acceleration relay chaining.
+    ///
+    /// Note: passes `chain_ctx = None`; callers that may probe chained nodes (structured
+    /// `chain_dialer` or legacy `raw_config["dialer-proxy"]`) must use
+    /// [`Self::spawn_with_options_and_preaccel_and_chain`].
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_with_options_and_preaccel(
         mihomo_bin: &Path,
@@ -2587,7 +2826,7 @@ impl IsolatedProbeCore {
             ));
         }
 
-        let ports = allocate_ephemeral_ports(nodes.len() + 1)?;
+        let ports = allocate_ephemeral_ports_async(nodes.len() + 1).await?;
         let controller_port = ports[0];
         let node_ports = &ports[1..];
         let secret = generate_controller_secret();
@@ -2684,6 +2923,10 @@ impl IsolatedProbeCore {
     /// Spawn an isolated temporary Mihomo instance backed by a multi-cloud domestic `:443`
     /// pre-acceleration relay pool (two-layer nested `load-balance` + outer `fallback` when 2+
     /// physical hosts are enabled).
+    ///
+    /// Note: passes `chain_ctx = None`; callers that may probe chained nodes (structured
+    /// `chain_dialer` or legacy `raw_config["dialer-proxy"]`) must use
+    /// [`Self::spawn_with_options_and_preaccel_pool_and_chain`].
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_with_options_and_preaccel_pool(
         mihomo_bin: &Path,
@@ -2760,7 +3003,7 @@ impl IsolatedProbeCore {
             ));
         }
 
-        let ports = allocate_ephemeral_ports(nodes.len() + 1)?;
+        let ports = allocate_ephemeral_ports_async(nodes.len() + 1).await?;
         let controller_port = ports[0];
         let node_ports = &ports[1..];
         let secret = generate_controller_secret();
@@ -2847,7 +3090,7 @@ impl IsolatedProbeCore {
             )));
         }
 
-        let ports = allocate_ephemeral_ports(3)?;
+        let ports = allocate_ephemeral_ports_async(3).await?;
         let controller_port = ports[0];
         let accel_port = ports[1];
         let direct_port = ports[2];
@@ -2933,7 +3176,7 @@ impl IsolatedProbeCore {
             ));
         }
 
-        let ports = allocate_ephemeral_ports(relays.len() + 1)?;
+        let ports = allocate_ephemeral_ports_async(relays.len() + 1).await?;
         let controller_port = ports[0];
         let relay_ports: Vec<(String, u16)> = relays
             .iter()
@@ -3029,7 +3272,7 @@ impl IsolatedProbeCore {
             .map(|r| can_chain_relay_with_reference_node(r, reference_node))
             .collect();
         let total_chain_ports = chain_flags.iter().filter(|&&v| v).count();
-        let ports = allocate_ephemeral_ports(1 + relays.len() + total_chain_ports)?;
+        let ports = allocate_ephemeral_ports_async(1 + relays.len() + total_chain_ports).await?;
         let controller_port = ports[0];
         let mut cursor = 1usize;
         let mut dual_ports = Vec::with_capacity(relays.len());
@@ -5410,6 +5653,220 @@ mod tests {
         assert_eq!(
             fb_members,
             vec!["catcloud-probe-relay-0", "catcloud-probe-relay-1", "DIRECT"]
+        );
+    }
+
+    #[test]
+    fn isolated_probe_resolves_legacy_raw_dialer_proxy_with_and_without_preaccel() {
+        let mut front = sample_node("n-front", "FrontHop-VLESS");
+        front.sub_id = "sub-legacy".into();
+        front.port = 8443;
+        front.is_443_native = false;
+        front.preaccel_eligible = true;
+        front.raw_config["port"] = serde_json::json!(8443);
+
+        let mut landing_hyphen = sample_node("n-land-1", "Landing-SS-NonCN");
+        landing_hyphen.sub_id = "sub-legacy".into();
+        landing_hyphen.port = 8443;
+        landing_hyphen.is_443_native = false;
+        landing_hyphen.preaccel_eligible = true;
+        landing_hyphen.chain_dialer = None;
+        landing_hyphen.raw_config["dialer-proxy"] = serde_json::json!("FrontHop-VLESS");
+
+        let mut landing_underscore = sample_node("n-land-2", "Landing-Underscore");
+        landing_underscore.sub_id = "sub-legacy".into();
+        landing_underscore.port = 8443;
+        landing_underscore.chain_dialer = None;
+        landing_underscore.raw_config["dialer_proxy"] = serde_json::json!("FrontHop-VLESS");
+
+        let mut landing_via_group = sample_node("n-land-grp", "Landing-ViaGroup");
+        landing_via_group.sub_id = "sub-other".into();
+        landing_via_group.chain_dialer = None;
+        landing_via_group.raw_config["dialer-proxy"] = serde_json::json!("FrontGroup");
+
+        let front_group = MultiGroup {
+            id: "g-front".into(),
+            name: "FrontGroup".into(),
+            member_node_ids: vec!["n-front".into()],
+            active_node_id: Some("n-front".into()),
+            ..Default::default()
+        };
+
+        let ctx = IsolatedChainContext {
+            extra_nodes: vec![front.clone()],
+            extra_groups: vec![front_group],
+        };
+        let relay = PreAccelRelay {
+            id: "r-cn".into(),
+            name: "CN-443".into(),
+            provider: "cloud".into(),
+            region: "CN".into(),
+            server: "198.51.100.44".into(),
+            port: 443,
+            protocol: "anytls".into(),
+            password: "pw".into(),
+            sni: None,
+            skip_cert_verify: true,
+            priority: 10,
+            expires_at: None,
+            enabled: true,
+            supports_ipv6: false,
+            last_probe_ms: None,
+            last_mbps: None,
+            last_up_mbps: None,
+            last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
+            last_speed_ref_node: None,
+        };
+
+        // Case 1: with domestic pre-accel enabled -> front helper gets PROBE_RELAY_PROXY_NAME,
+        // all 3 legacy landings keep dialer-proxy pointing to FrontHop-VLESS (never stripped, never wrapped by relay!).
+        let ports = allocate_ephemeral_ports(4).unwrap();
+        let bindings = vec![
+            (ports[1], &landing_hyphen),
+            (ports[2], &landing_underscore),
+            (ports[3], &landing_via_group),
+        ];
+        let yaml = build_isolated_probe_yaml_with_preaccel_and_chain(
+            ports[0],
+            "secret-legacy-dialer-0123",
+            &bindings,
+            &[],
+            Some(&relay),
+            true,
+            Some(&ctx),
+        )
+        .expect("build isolated yaml for legacy dialer-proxy with preaccel");
+        let doc: YamlValue = serde_yaml_ng::from_str(&yaml).unwrap();
+        let proxies = doc["proxies"].as_sequence().unwrap();
+        let front_yaml = proxies
+            .iter()
+            .find(|p| p["name"].as_str() == Some("FrontHop-VLESS"))
+            .expect("helper front proxy must be materialized");
+        assert_eq!(
+            front_yaml["dialer-proxy"].as_str(),
+            Some(PROBE_RELAY_PROXY_NAME),
+            "front relay hop must receive domestic pre-accel"
+        );
+        for name in ["Landing-SS-NonCN", "Landing-Underscore", "Landing-ViaGroup"] {
+            let p = proxies
+                .iter()
+                .find(|p| p["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("expected proxy {name}"));
+            assert_eq!(
+                p["dialer-proxy"].as_str(),
+                Some("FrontHop-VLESS"),
+                "legacy landing {name} must dial FrontHop-VLESS, never bare direct or domestic relay"
+            );
+            assert!(p.get("dialer_proxy").is_none());
+        }
+    }
+
+    #[test]
+    fn isolated_probe_fails_closed_to_reject_for_unresolved_or_ambiguous_legacy_dialer_proxy() {
+        let mut dup1 = sample_node("n-dup1", "DupFront");
+        dup1.sub_id = "sub-1".into();
+        let mut dup2 = sample_node("n-dup2", "DupFront");
+        dup2.sub_id = "sub-1".into();
+
+        let mut legacy_missing = sample_node("n-miss", "Legacy-Missing");
+        legacy_missing.sub_id = "sub-1".into();
+        legacy_missing.raw_config["dialer-proxy"] = serde_json::json!("GhostRelay");
+
+        let mut legacy_ambig = sample_node("n-ambig", "Legacy-Ambig");
+        legacy_ambig.sub_id = "sub-1".into();
+        legacy_ambig.raw_config["dialer-proxy"] = serde_json::json!("DupFront");
+
+        let mut legacy_self = sample_node("n-self", "Legacy-Self");
+        legacy_self.sub_id = "sub-1".into();
+        legacy_self.raw_config["dialer-proxy"] = serde_json::json!("Legacy-Self");
+
+        let healthy = sample_node("n-ok", "Healthy-Direct");
+
+        let ctx = IsolatedChainContext {
+            extra_nodes: vec![dup1, dup2],
+            extra_groups: vec![],
+        };
+        let ports = allocate_ephemeral_ports(5).unwrap();
+        let bindings = vec![
+            (ports[1], &legacy_missing),
+            (ports[2], &legacy_ambig),
+            (ports[3], &legacy_self),
+            (ports[4], &healthy),
+        ];
+        let yaml = build_isolated_probe_yaml_with_preaccel_and_chain(
+            ports[0],
+            "secret-legacy-failclosed-0123",
+            &bindings,
+            &[],
+            None,
+            true,
+            Some(&ctx),
+        )
+        .expect("build fail-closed yaml");
+        let doc: YamlValue = serde_yaml_ng::from_str(&yaml).unwrap();
+        let proxies = doc["proxies"].as_sequence().unwrap();
+        let listeners = doc["listeners"].as_sequence().unwrap();
+        assert_eq!(listeners[0]["proxy"].as_str(), Some("REJECT"));
+        assert_eq!(listeners[1]["proxy"].as_str(), Some("REJECT"));
+        assert_eq!(listeners[2]["proxy"].as_str(), Some("REJECT"));
+        assert_eq!(listeners[3]["proxy"].as_str(), Some("Healthy-Direct"));
+        assert_eq!(proxies.len(), 1);
+        assert_eq!(proxies[0]["name"].as_str(), Some("Healthy-Direct"));
+    }
+
+    #[test]
+    fn isolated_probe_fails_closed_for_circuit_open_chain_group_structured_and_legacy() {
+        let mut front = sample_node("n-front", "HK-Front");
+        front.sub_id = "sub-1".into();
+
+        let open_group = MultiGroup {
+            id: "g-open".into(),
+            name: "CircuitOpen-Relays".into(),
+            state: MultiGroupState::CircuitOpen,
+            member_node_ids: vec!["n-front".into()],
+            active_node_id: Some("n-front".into()),
+            ..Default::default()
+        };
+
+        let mut structured_land = sample_node("n-struct", "Land-Struct-Open");
+        structured_land.sub_id = "sub-1".into();
+        structured_land.chain_dialer = Some(ChainDialerTarget::Group {
+            group_id: "g-open".into(),
+        });
+
+        let mut legacy_land = sample_node("n-legacy", "Land-Legacy-Open");
+        legacy_land.sub_id = "sub-1".into();
+        legacy_land.raw_config["dialer-proxy"] = serde_json::json!("CircuitOpen-Relays");
+
+        let ctx = IsolatedChainContext {
+            extra_nodes: vec![front],
+            extra_groups: vec![open_group],
+        };
+        let ports = allocate_ephemeral_ports(3).unwrap();
+        let bindings = vec![(ports[1], &structured_land), (ports[2], &legacy_land)];
+        let yaml = build_isolated_probe_yaml_with_preaccel_and_chain(
+            ports[0],
+            "secret-circuit-open-0123",
+            &bindings,
+            &[],
+            None,
+            true,
+            Some(&ctx),
+        )
+        .expect("build circuit-open fail-closed yaml");
+        let doc: YamlValue = serde_yaml_ng::from_str(&yaml).unwrap();
+        let listeners = doc["listeners"].as_sequence().unwrap();
+        assert_eq!(
+            listeners[0]["proxy"].as_str(),
+            Some("REJECT"),
+            "structured chain_dialer pointing to CircuitOpen group must fail closed to REJECT"
+        );
+        assert_eq!(
+            listeners[1]["proxy"].as_str(),
+            Some("REJECT"),
+            "legacy dialer-proxy pointing to CircuitOpen group must fail closed to REJECT"
         );
     }
 }

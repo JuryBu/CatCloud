@@ -15,6 +15,7 @@ import {
   FORMULA_WSF_CLEAN,
 } from "../../utils/formulaEvaluator";
 import { formatGroupDisplayName } from "../../utils/releaseUrl";
+import { getEffectiveChainDialerTarget } from "../../utils/subscriptionAvailability";
 import { GROUP_MODES } from "./GroupConfigDrawer";
 import { handleCardKeyDown } from "./GroupNodeCard";
 
@@ -179,11 +180,19 @@ export function GroupSidebarList({
   const [deletingGroupId, setDeletingGroupId] = useState<string | null>(null);
   const deleteConfirmTimerRef = useRef<number | null>(null);
 
+  const groupById = useMemo(() => {
+    const map = new Map<string, MultiGroup>();
+    for (const g of groups) map.set(g.id, g);
+    return map;
+  }, [groups]);
+
   const dependentLandingsByGroupId = useMemo(() => {
     const map = new Map<string, ProxyNode[]>();
     for (const n of nodeById.values()) {
-      if (!n.enabled || n.chain_dialer?.kind !== "group") continue;
-      const gid = n.chain_dialer.group_id;
+      if (!n.enabled) continue;
+      const target = getEffectiveChainDialerTarget(n, nodeById, groupById);
+      if (target?.kind !== "group") continue;
+      const gid = target.group_id;
       const list = map.get(gid);
       if (list) {
         list.push(n);
@@ -192,7 +201,7 @@ export function GroupSidebarList({
       }
     }
     return map;
-  }, [nodeById]);
+  }, [nodeById, groupById]);
 
   useEffect(() => {
     if (!multiGroupCreateHint) return;

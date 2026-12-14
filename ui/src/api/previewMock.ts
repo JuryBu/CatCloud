@@ -12,6 +12,7 @@ import {
   type ShellEnvKind,
 } from "../utils/platform";
 import { normalizeUiLanguage, type UiLanguage } from "../i18n/types";
+import { getEffectiveChainDialerTarget } from "../utils/subscriptionAvailability";
 import { formatErrorMessage } from "./errors";
 import {
   getPreviewQueryParam,
@@ -1761,10 +1762,13 @@ export const previewApi = {
         }
       }
 
-      // Cycle & max-2-hop DFS check on candidate graph
+      // Cycle & max-2-hop DFS check on candidate graph (including unresolved-free legacy edges)
       const nextTargetMap = new Map<string, ChainDialerTarget | null>();
       for (const n of mockNodes) {
-        nextTargetMap.set(n.id, idSet.has(n.id) ? chainTarget : (n.chain_dialer ?? null));
+        nextTargetMap.set(
+          n.id,
+          idSet.has(n.id) ? chainTarget : getEffectiveChainDialerTarget(n, nodeById, groupById)
+        );
       }
       const visitDepth = (startId: string, stack: Set<string>): number => {
         const t = nextTargetMap.get(startId);
@@ -1795,6 +1799,16 @@ export const previewApi = {
       }
     }
 
+    const stripLegacyRawDialer = (rawConfig: unknown): unknown => {
+      if (!rawConfig || typeof rawConfig !== "object" || Array.isArray(rawConfig)) {
+        return rawConfig;
+      }
+      const nextRaw = { ...(rawConfig as Record<string, unknown>) };
+      delete nextRaw["dialer-proxy"];
+      delete nextRaw["dialer_proxy"];
+      return nextRaw;
+    };
+
     let updated = 0;
     mockNodes = mockNodes.map((n) => {
       if (!idSet.has(n.id)) return n;
@@ -1802,6 +1816,7 @@ export const previewApi = {
       return {
         ...n,
         chain_dialer: chainTarget ? structuredClone(chainTarget) : null,
+        raw_config: stripLegacyRawDialer(n.raw_config),
       };
     });
     if (updated > 0) emitMockNodesUpdated();
@@ -1845,8 +1860,19 @@ export const previewApi = {
 
     const clonedId = `clone-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const clonedName = params.name?.trim() || `${source.name} (链式)`;
+    const clonedSource = structuredClone(source);
+    if (
+      clonedSource.raw_config &&
+      typeof clonedSource.raw_config === "object" &&
+      !Array.isArray(clonedSource.raw_config)
+    ) {
+      const nextRaw = { ...(clonedSource.raw_config as Record<string, unknown>) };
+      delete nextRaw["dialer-proxy"];
+      delete nextRaw["dialer_proxy"];
+      clonedSource.raw_config = nextRaw;
+    }
     const cloned: ProxyNode = {
-      ...structuredClone(source),
+      ...clonedSource,
       id: clonedId,
       sub_id: LOCAL_CHAIN_CLONES_SUB_ID,
       name: clonedName,

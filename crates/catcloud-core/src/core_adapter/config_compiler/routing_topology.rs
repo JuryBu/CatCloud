@@ -1,7 +1,7 @@
 use super::rules::{extract_mihomo_rule_target, is_builtin_mihomo_rule_target};
 use super::types::{
     CompiledDialerBinding, CompiledRoutingTopology, PREACCEL_FALLBACK_GROUP_NAME,
-    PREACCEL_LB_GROUP_NAME, PREACCEL_SELECT_GROUP_NAME, is_preaccel_dialer_target,
+    PREACCEL_LB_GROUP_NAME, PREACCEL_SELECT_GROUP_NAME,
 };
 use crate::models::{MultiGroup, MultiGroupState, PreAccelRelay, ProxyNode};
 use serde_yaml_ng::{Mapping, Value};
@@ -292,17 +292,7 @@ fn resolve_binding(
     topology: &CompiledRoutingTopology,
     domestic: &DomesticGroups<'_>,
 ) -> CompiledDialerBinding {
-    let expects_chain = node.chain_dialer.is_some()
-        || node
-            .raw_config
-            .get("dialer-proxy")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .is_some_and(|name| {
-                !name.is_empty()
-                    && !name.eq_ignore_ascii_case("DIRECT")
-                    && !is_preaccel_dialer_target(name)
-            });
+    let expects_chain = node.has_effective_chain_dialer();
     let target = match proxy.get("dialer-proxy") {
         None | Some(Value::Null) => {
             return if expects_chain {

@@ -1,6 +1,7 @@
 use super::helpers::{
-    clear_dangling_chain_dialers_with_policy_in_tx, delete_ids_not_in_tx, ensure_column_exists,
-    seed_builtin_probes_in_tx, upsert_multi_group_with_conn, upsert_preaccel_relay_with_conn,
+    backfill_legacy_chain_dialers_in_tx, clear_dangling_chain_dialers_with_policy_in_tx,
+    delete_ids_not_in_tx, ensure_column_exists, seed_builtin_probes_in_tx,
+    upsert_multi_group_with_conn, upsert_preaccel_relay_with_conn,
     upsert_probe_definition_with_conn,
 };
 use super::{BackupDbSnapshot, CURRENT_SCHEMA_VERSION, Storage};
@@ -220,6 +221,9 @@ impl Storage {
             if current < 11 {
                 ensure_column_exists(tx, "nodes", "chain_dialer_target", "TEXT")?;
             }
+            if current < 12 {
+                let _ = backfill_legacy_chain_dialers_in_tx(tx, None)?;
+            }
             tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION as i64)?;
             Ok(())
         })
@@ -360,6 +364,7 @@ impl Storage {
             }
 
             clear_dangling_chain_dialers_with_policy_in_tx(tx, true)?;
+            let _ = backfill_legacy_chain_dialers_in_tx(tx, None)?;
             Ok(())
         })
     }

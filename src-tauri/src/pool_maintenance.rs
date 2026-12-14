@@ -833,7 +833,7 @@ where
 /// Choose the healthiest non-UDP, non-chained overseas reference node for domestic relay throughput
 /// checks. Prefers a recently verified high-upload (`>= 10 Mbps`) TCP node over a currently
 /// throttled homepage node so a slow exit node never falsely condemns healthy domestic relays,
-/// and strictly excludes chained landing nodes (`chain_dialer.is_some()`).
+/// and strictly excludes chained landing nodes (`has_effective_chain_dialer()`).
 pub(crate) fn select_healthy_relay_reference_node(
     groups: &[MultiGroup],
     nodes: &[ProxyNode],
@@ -844,7 +844,7 @@ pub(crate) fn select_healthy_relay_reference_node(
     relays_support_ipv6: bool,
 ) -> Option<ProxyNode> {
     let is_eligible_ref = |n: &ProxyNode| -> bool {
-        if !n.enabled || n.is_udp_only_transport() || n.chain_dialer.is_some() {
+        if !n.enabled || n.is_udp_only_transport() || n.has_effective_chain_dialer() {
             return false;
         }
         if !relays_support_ipv6 && is_ipv6_only_node(n) && n.preaccel_override != Some(true) {
@@ -958,7 +958,7 @@ pub(crate) fn select_healthy_relay_reference_node(
     let non_chain_healthy_down_nodes: Vec<ProxyNode> = nodes
         .iter()
         .filter(|n| {
-            n.chain_dialer.is_none()
+            !n.has_effective_chain_dialer()
                 && snaps.get(&n.id).is_none_or(|s| !is_known_half_dead_down(s))
         })
         .cloned()
@@ -968,7 +968,7 @@ pub(crate) fn select_healthy_relay_reference_node(
     } else {
         nodes
             .iter()
-            .filter(|n| n.chain_dialer.is_none())
+            .filter(|n| !n.has_effective_chain_dialer())
             .cloned()
             .collect()
     };
@@ -987,7 +987,7 @@ pub(crate) fn select_healthy_relay_reference_node(
     )
     .ok()
     .map(|(n, _)| n)
-    .filter(|n| n.chain_dialer.is_none())
+    .filter(|n| !n.has_effective_chain_dialer())
 }
 
 /// Select up to `max_relays` enabled relays starting from rotating `cursor` so pools larger than
@@ -3056,5 +3056,108 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn relay_reference_node_selector_excludes_legacy_raw_dialer_proxy_chained_nodes() {
+        let mut legacy_hyphen = mk_node("n-legacy-hyphen", "TW-Legacy-Fast");
+        legacy_hyphen.server = "203.0.113.30".into();
+        legacy_hyphen.port = 443;
+        legacy_hyphen.raw_config = serde_json::json!({
+            "name": "TW-Legacy-Fast",
+            "dialer-proxy": "HK-Direct"
+        });
+
+        let mut legacy_underscore = mk_node("n-legacy-under", "JP-Legacy-Fast");
+        legacy_underscore.server = "203.0.113.31".into();
+        legacy_underscore.port = 443;
+        legacy_underscore.raw_config = serde_json::json!({
+            "name": "JP-Legacy-Fast",
+            "dialer_proxy": "HK-Direct"
+        });
+
+        let mut direct_explicit = mk_node("n-direct-ok", "HK-Direct");
+        direct_explicit.server = "198.51.100.32".into();
+        direct_explicit.port = 443;
+        direct_explicit.raw_config = serde_json::json!({
+            "name": "HK-Direct",
+            "dialer-proxy": "DIRECT"
+        });
+
+        let nodes = vec![
+            legacy_hyphen.clone(),
+            legacy_underscore.clone(),
+            direct_explicit.clone(),
+        ];
+        let group = MultiGroup {
+            id: "g1".into(),
+            name: "Main".into(),
+            member_node_ids: vec![
+                "n-legacy-hyphen".into(),
+                "n-legacy-under".into(),
+                "n-direct-ok".into(),
+            ],
+            active_node_id: Some("n-legacy-hyphen".into()),
+            ..Default::default()
+        };
+
+        let mut snaps = HashMap::new();
+        for (id, up) in [
+            ("n-legacy-hyphen", 90.0),
+            ("n-legacy-under", 80.0),
+            ("n-direct-ok", 14.0),
+        ] {
+            snaps.insert(
+                id.into(),
+                ProbeSnapshot {
+                    node_id: id.into(),
+                    ok: true,
+                    up_mbps: Some(up),
+                    down_mbps: Some(20.0),
+                    google_clean: Some(true),
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Fast snapshot path must skip both legacy dialer-proxy/dialer_proxy nodes and pick DIRECT-marked node.
+        let chosen = select_healthy_relay_reference_node(
+            &[group.clone()],
+            &nodes,
+            &snaps,
+            RouteTargetMode::Group,
+            None,
+            Some("g1"),
+            false,
+        )
+        .expect("must pick non-chained DIRECT node");
+        assert_eq!(chosen.id, "n-direct-ok");
+
+        // Fallback path without snapshots must also exclude legacy chained nodes.
+        let fallback_chosen = select_healthy_relay_reference_node(
+            &[group.clone()],
+            &nodes,
+            &HashMap::new(),
+            RouteTargetMode::Group,
+            Some("n-legacy-hyphen"),
+            Some("g1"),
+            false,
+        )
+        .expect("fallback must pick non-chained node");
+        assert_eq!(fallback_chosen.id, "n-direct-ok");
+
+        // When only legacy chained nodes exist, return None.
+        assert!(
+            select_healthy_relay_reference_node(
+                &[group],
+                &[legacy_hyphen, legacy_underscore],
+                &snaps,
+                RouteTargetMode::Single,
+                Some("n-legacy-hyphen"),
+                None,
+                false,
+            )
+            .is_none()
+        );
     }
 }

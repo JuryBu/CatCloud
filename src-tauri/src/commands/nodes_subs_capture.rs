@@ -16,10 +16,12 @@ use catcloud_core::models::SubscriptionKind;
 use catcloud_core::models::SubscriptionRecord;
 use catcloud_core::models::SubscriptionUnavailableReason;
 use catcloud_core::models::pick_smart_default_node_id;
+use catcloud_core::models::strip_raw_dialer_proxy_keys;
 use catcloud_core::models::validate_chain_dialer_bindings;
 use catcloud_core::models::validate_group_chain_safety;
 use catcloud_core::platform::SystemProxySpec;
 use catcloud_core::platform::default_platform;
+use catcloud_core::storage::ChainDialerRollbackSnapshot;
 use catcloud_core::storage::MergeSubscriptionsResult;
 use catcloud_core::storage::Storage;
 use catcloud_core::storage::SubscriptionNodesUpdateResult;
@@ -122,11 +124,36 @@ fn format_chain_target_label(target: Option<&ChainDialerTarget>) -> String {
     }
 }
 
+pub(in crate::commands) fn log_legacy_chain_backfill_warnings(
+    state: &AppState,
+    context: &str,
+    warnings: &[String],
+) {
+    if warnings.is_empty() {
+        return;
+    }
+    const MAX_INDIVIDUAL_LOGS: usize = 5;
+    for warning in warnings.iter().take(MAX_INDIVIDUAL_LOGS) {
+        state.log_app_event("warn", "链式代理", &format!("{context}：{warning}"));
+    }
+    if warnings.len() > MAX_INDIVIDUAL_LOGS {
+        let remaining = warnings.len() - MAX_INDIVIDUAL_LOGS;
+        state.log_app_event(
+            "warn",
+            "链式代理",
+            &format!(
+                "{context}：另有 {remaining} 条旧式链式代理未自动回填告警已省略（共 {} 条），请检查相关节点的前置名称是否唯一且有效",
+                warnings.len()
+            ),
+        );
+    }
+}
+
 pub(in crate::commands) fn set_nodes_chain_proxy_in_storage(
     db: &Storage,
     node_ids: &[String],
     chain_target: Option<&ChainDialerTarget>,
-) -> Result<Vec<(String, Option<ChainDialerTarget>)>, String> {
+) -> Result<Vec<ChainDialerRollbackSnapshot>, String> {
     let clean_ids = dedup_trimmed_ids(node_ids);
     if clean_ids.is_empty() {
         return Ok(Vec::new());
@@ -139,7 +166,7 @@ pub(in crate::commands) fn set_nodes_chain_proxy_in_storage(
         .into_iter()
         .map(|id| (id, clean_target.clone()))
         .collect();
-    db.set_nodes_chain_dialer_batch(&updates)
+    db.set_nodes_chain_dialer_batch_with_rollback(&updates)
         .map_err(|e| e.to_string())
 }
 
@@ -215,6 +242,7 @@ pub(in crate::commands) fn clone_node_with_chain_in_storage(
             serde_json::Value::String(final_name),
         );
     }
+    strip_raw_dialer_proxy_keys(&mut cloned.raw_config);
     cloned.chain_dialer = clean_target;
     cloned.preaccel_override = None;
     cloned.entry_direct_verified = false;
@@ -372,6 +400,7 @@ pub(in crate::commands) fn delete_local_clone_node_in_storage(
                         if target_id == &old_node.id
                 ) {
                     n.chain_dialer = None;
+                    strip_raw_dialer_proxy_keys(&mut n.raw_config);
                 }
                 n
             })
@@ -544,18 +573,18 @@ pub async fn set_nodes_chain_proxy(
 ) -> Result<usize, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
     let clean_target = normalize_chain_dialer_target(chain_target);
-    let prev_values = {
+    let rollback_snapshots = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         set_nodes_chain_proxy_in_storage(&db, &node_ids, clean_target.as_ref())?
     };
-    let updated_count = prev_values.len();
+    let updated_count = rollback_snapshots.len();
     if updated_count == 0 {
         return Ok(0);
     }
     if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
         if outcome.rejected || (!outcome.applied && outcome.error.is_some()) {
             if let Ok(db) = state.storage.lock() {
-                let _ = db.set_nodes_chain_dialer_batch(&prev_values);
+                let _ = db.restore_nodes_chain_dialer_snapshots(&rollback_snapshots);
             }
             let detail = outcome
                 .error
@@ -1279,6 +1308,7 @@ pub async fn apply_nodes_to_existing_subscription(
             outcome.total_count
         ),
     );
+    log_legacy_chain_backfill_warnings(&state, "更新订阅节点", &outcome.backfill_warnings);
     let cfg = state.snapshot_config();
     emit_groups_updated(&app);
     emit_nodes_updated(&app);
@@ -2785,7 +2815,7 @@ async fn refresh_single_subscription_inner(
     };
 
     let has_userinfo = parsed.userinfo.is_some();
-    let (node_count, broken_chain_node_names) = {
+    let (node_count, broken_chain_node_names, backfill_warnings) = {
         let mut db = state.storage.lock().map_err(|e| {
             tracing::warn!(error = %app_log::sanitize_log_line(&e.to_string()), "锁定订阅数据库失败");
             "本地数据库繁忙，请稍后重试".to_string()
@@ -2812,8 +2842,15 @@ async fn refresh_single_subscription_inner(
                 })
                 .collect()
         };
-        (report.node_count, broken_names)
+        (report.node_count, broken_names, report.backfill_warnings)
     };
+    log_legacy_chain_backfill_warnings(
+        state,
+        &format!("刷新订阅「{}」", sub.name),
+        &backfill_warnings,
+    );
+    let mut warnings = parsed.warnings;
+    warnings.extend(backfill_warnings);
     if has_userinfo {
         state.clear_sub_traffic_backoff_for_sub(&sub.id);
     }
@@ -2822,7 +2859,7 @@ async fn refresh_single_subscription_inner(
         "sub_id": sub.id,
         "node_count": node_count,
         "updated_at": Utc::now().to_rfc3339(),
-        "warnings": parsed.warnings,
+        "warnings": warnings,
         "broken_chain_count": broken_chain_node_names.len(),
         "broken_chain_node_names": broken_chain_node_names,
     }))
@@ -3304,10 +3341,26 @@ async fn apply_migration_nodes_with_meta_internal(
     dangling_rule_policy: Option<String>,
 ) -> Result<MigrationApplyOutcome, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
-    let (sub_id, count) = {
+    let has_legacy_dialer = nodes.iter().any(|n| n.legacy_raw_dialer_proxy().is_some());
+    let (sub_id, count, backfill_warnings) = {
         let mut db = state.storage.lock().map_err(|e| e.to_string())?;
-        persist_migration_nodes(&mut db, source_name, nodes)?
+        let (sub_id, count) = persist_migration_nodes(&mut db, source_name, nodes)?;
+        let mut bf_warnings = Vec::new();
+        if has_legacy_dialer {
+            if let Ok(sub_nodes) = db.query_nodes(&catcloud_core::models::NodeFilter {
+                sub_ids: Some(vec![sub_id.clone()]),
+                ..Default::default()
+            }) {
+                let imported_ids: HashSet<String> =
+                    sub_nodes.into_iter().map(|n| n.id).collect();
+                if let Ok(bf) = db.backfill_legacy_chain_dialers(Some(&imported_ids)) {
+                    bf_warnings = bf.warnings;
+                }
+            }
+        }
+        (sub_id, count, bf_warnings)
     };
+    log_legacy_chain_backfill_warnings(state, "迁移导入", &backfill_warnings);
     prune_node_health_pool_from_db(state);
     let created_default_group = ensure_default_group_if_empty(state);
 
@@ -3837,7 +3890,9 @@ mod tests {
             }),
         )
         .expect("bind tw-1 -> hk-1");
-        assert_eq!(prev, vec![("tw-1".to_string(), None)]);
+        assert_eq!(prev.len(), 1);
+        assert_eq!(prev[0].node_id, "tw-1");
+        assert_eq!(prev[0].prev_chain_dialer_raw, None);
         assert_eq!(
             db.get_node("tw-1").unwrap().unwrap().chain_dialer,
             Some(ChainDialerTarget::Node {
@@ -4040,6 +4095,239 @@ mod tests {
                 .member_node_ids
                 .contains(&sole_relay_clone.cloned.id)
         );
+    }
+
+    #[test]
+    fn clone_node_with_chain_strips_legacy_raw_dialer_proxy_keys() {
+        let db = Storage::open_in_memory().expect("open in-memory storage");
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-up".to_string(),
+            name: "上游订阅".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let hk = ProxyNode {
+            id: "hk-1".to_string(),
+            sub_id: "sub-up".to_string(),
+            name: "香港前置 01".to_string(),
+            server: "hk1.example.com".to_string(),
+            port: 443,
+            enabled: true,
+            raw_config: serde_json::json!({
+                "name": "香港前置 01",
+                "type": "trojan",
+                "server": "hk1.example.com",
+                "port": 443
+            }),
+            ..Default::default()
+        };
+        let legacy_src = ProxyNode {
+            id: "tw-legacy".to_string(),
+            sub_id: "sub-up".to_string(),
+            name: "台湾旧链".to_string(),
+            server: "tw1.example.com".to_string(),
+            port: 443,
+            enabled: true,
+            raw_config: serde_json::json!({
+                "name": "台湾旧链",
+                "type": "vless",
+                "server": "tw1.example.com",
+                "port": 443,
+                "dialer-proxy": "香港前置 01",
+                "dialer_proxy": "香港前置 01"
+            }),
+            ..Default::default()
+        };
+        db.upsert_node(&hk).unwrap();
+        db.upsert_node(&legacy_src).unwrap();
+
+        let cloned_direct =
+            clone_node_with_chain_in_storage(&db, "tw-legacy", Some("台湾直连副本"), None, None)
+                .expect("clone without chain");
+        assert!(cloned_direct.cloned.raw_config.get("dialer-proxy").is_none());
+        assert!(cloned_direct.cloned.raw_config.get("dialer_proxy").is_none());
+        assert!(!cloned_direct.cloned.has_effective_chain_dialer());
+
+        let cloned_rebound = clone_node_with_chain_in_storage(
+            &db,
+            "tw-legacy",
+            Some("台湾新链副本"),
+            Some(&ChainDialerTarget::Node {
+                node_id: "hk-1".to_string(),
+            }),
+            None,
+        )
+        .expect("clone with explicit chain");
+        assert!(cloned_rebound.cloned.raw_config.get("dialer-proxy").is_none());
+        assert!(cloned_rebound.cloned.raw_config.get("dialer_proxy").is_none());
+        assert_eq!(
+            cloned_rebound.cloned.chain_dialer,
+            Some(ChainDialerTarget::Node {
+                node_id: "hk-1".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn set_nodes_chain_proxy_rollback_restores_legacy_raw_dialer_proxy_losslessly() {
+        let mut db = Storage::open_in_memory().expect("open in-memory storage");
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-legacy".to_string(),
+            name: "旧式链式订阅".to_string(),
+            kind: SubscriptionKind::Url,
+            url_or_cmd: "https://sub.example.invalid/legacy".to_string(),
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let hk = make_test_node("hk-front", "sub-legacy", "香港前置 01", "203.0.113.10");
+        let sg = make_test_node("sg-front", "sub-legacy", "新加坡前置 01", "203.0.113.20");
+        let mut tw_legacy = make_test_node("tw-legacy", "sub-legacy", "台湾落地 01", "198.51.100.30");
+        tw_legacy.raw_config = serde_json::json!({
+            "name": "台湾落地 01",
+            "type": "ss",
+            "server": "198.51.100.30",
+            "port": 443,
+            "dialer-proxy": "香港前置 01"
+        });
+        db.upsert_node(&hk).unwrap();
+        db.upsert_node(&sg).unwrap();
+        db.upsert_node(&tw_legacy).unwrap();
+
+        // Rebinding a legacy node strips `raw_config["dialer-proxy"]`; rollback must restore both
+        // the original `raw_json` and NULL `chain_dialer_target`.
+        let snapshots_rebind = set_nodes_chain_proxy_in_storage(
+            &db,
+            &["tw-legacy".to_string()],
+            Some(&ChainDialerTarget::Node {
+                node_id: "sg-front".to_string(),
+            }),
+        )
+        .expect("rebind legacy node to sg-front");
+        assert_eq!(snapshots_rebind.len(), 1);
+        assert_eq!(snapshots_rebind[0].prev_chain_dialer_raw, None);
+        assert!(snapshots_rebind[0].prev_raw_json.contains("香港前置 01"));
+
+        let mid = db.get_node("tw-legacy").unwrap().unwrap();
+        assert!(mid.raw_config.get("dialer-proxy").is_none());
+        assert_eq!(
+            mid.chain_dialer,
+            Some(ChainDialerTarget::Node {
+                node_id: "sg-front".to_string(),
+            })
+        );
+
+        db.restore_nodes_chain_dialer_snapshots(&snapshots_rebind)
+            .expect("restore rebind rollback snapshot");
+        let restored = db.get_node("tw-legacy").unwrap().unwrap();
+        assert_eq!(restored.chain_dialer, None);
+        assert_eq!(restored.legacy_raw_dialer_proxy(), Some("香港前置 01"));
+
+        // Clearing a legacy node strips `raw_config["dialer-proxy"]` and writes the `"none"`
+        // sentinel; rollback must restore the original NULL column and `raw_config["dialer-proxy"]`.
+        let snapshots_clear = set_nodes_chain_proxy_in_storage(&db, &["tw-legacy".to_string()], None)
+            .expect("clear legacy node chain");
+        assert_eq!(snapshots_clear.len(), 1);
+        assert_eq!(snapshots_clear[0].prev_chain_dialer_raw, None);
+        assert!(
+            db.get_node("tw-legacy")
+                .unwrap()
+                .unwrap()
+                .raw_config
+                .get("dialer-proxy")
+                .is_none()
+        );
+        // Probe the stored sentinel via a follow-up snapshot before rolling back to the original
+        // legacy state.
+        let sentinel_probe =
+            set_nodes_chain_proxy_in_storage(&db, &["tw-legacy".to_string()], None)
+                .expect("probe stored clear sentinel");
+        assert_eq!(
+            sentinel_probe[0].prev_chain_dialer_raw.as_deref(),
+            Some("none")
+        );
+
+        db.restore_nodes_chain_dialer_snapshots(&snapshots_clear)
+            .expect("restore clear rollback snapshot");
+        let restored_after_clear = db.get_node("tw-legacy").unwrap().unwrap();
+        assert_eq!(restored_after_clear.chain_dialer, None);
+        assert_eq!(
+            restored_after_clear.legacy_raw_dialer_proxy(),
+            Some("香港前置 01")
+        );
+
+        // Confirm the `"none"` sentinel was rolled back to NULL: automatic backfill can now promote
+        // the restored legacy binding to `hk-front`.
+        let bf = db
+            .backfill_legacy_chain_dialers(None)
+            .expect("backfill after rollback");
+        assert_eq!(bf.backfilled_count, 1);
+        assert_eq!(
+            db.get_node("tw-legacy").unwrap().unwrap().chain_dialer,
+            Some(ChainDialerTarget::Node {
+                node_id: "hk-front".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn delete_local_clone_simulation_strips_legacy_raw_dialer_on_cleared_referencer() {
+        let db = Storage::open_in_memory().expect("open in-memory storage");
+        db.upsert_subscription(&SubscriptionRecord {
+            id: "sub-up".to_string(),
+            name: "上游订阅".to_string(),
+            kind: SubscriptionKind::Url,
+            url_or_cmd: "https://sub.example.invalid/feed".to_string(),
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let hk = make_test_node("hk-1", "sub-up", "香港节点 01", "203.0.113.41");
+        db.upsert_node(&hk).unwrap();
+
+        let sole_clone = clone_node_with_chain_in_storage(
+            &db,
+            "hk-1",
+            Some("本地副本 01"),
+            None,
+            None,
+        )
+        .expect("create local clone");
+
+        let relay_group = MultiGroup {
+            id: "g-sole".to_string(),
+            name: "单成员分组".to_string(),
+            member_node_ids: vec![sole_clone.cloned.id.clone()],
+            ..Default::default()
+        };
+        db.upsert_multi_group(&relay_group).unwrap();
+
+        // A node whose structured `chain_dialer` targets the soon-to-be-deleted clone while still
+        // carrying a stale legacy `raw_config["dialer-proxy"]` pointing at `单成员分组`: clearing
+        // its structured target during delete simulation must also strip the stale legacy key so
+        // `validate_group_chain_safety` does not fall back to the stale key and emit a false error.
+        let mut dirty_landing = make_test_node("tw-dirty", "sub-up", "台湾节点 01", "198.51.100.42");
+        dirty_landing.chain_dialer = Some(ChainDialerTarget::Node {
+            node_id: sole_clone.cloned.id.clone(),
+        });
+        dirty_landing.raw_config = serde_json::json!({
+            "name": "台湾节点 01",
+            "type": "ss",
+            "server": "198.51.100.42",
+            "port": 443,
+            "dialer-proxy": "单成员分组"
+        });
+        db.upsert_node(&dirty_landing).unwrap();
+
+        let deleted = delete_local_clone_node_in_storage(&db, &sole_clone.cloned.id)
+            .expect("delete simulation must strip stale raw dialer-proxy on cleared referencer");
+        assert_eq!(deleted.affected_chain_refs.len(), 1);
+        assert_eq!(deleted.affected_chain_refs[0].0, "tw-dirty");
+        let after = db.get_node("tw-dirty").unwrap().unwrap();
+        assert_eq!(after.chain_dialer, None);
+        assert!(after.raw_config.get("dialer-proxy").is_none());
     }
 }
 

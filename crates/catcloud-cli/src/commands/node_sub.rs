@@ -5,7 +5,7 @@ use catcloud_core::config;
 use catcloud_core::models::{
     ChainDialerTarget, LOCAL_CHAIN_CLONES_SUB_ID, LOCAL_CHAIN_CLONES_SUB_URL, MultiGroup,
     NodeFilter, ProxyNode, SubscriptionKind, SubscriptionRecord, SubscriptionUnavailableReason,
-    validate_chain_dialer_bindings, validate_group_chain_safety,
+    strip_raw_dialer_proxy_keys, validate_chain_dialer_bindings, validate_group_chain_safety,
 };
 use catcloud_core::probe::generate_controller_secret;
 use catcloud_core::process_guard::signal_config_reload_for_data_dir;
@@ -18,10 +18,9 @@ use catcloud_core::subscription::migrator::{
     remove_subscription_migrated_rules, scan_custom_path_readonly, scan_local_clients,
 };
 use catcloud_core::subscription::parser::{
-    FetchOptions, SubscriptionUserInfo, TrafficFetchError, apply_parsed_subscription,
-    apply_parsed_subscription_with_report, fetch_and_parse_subscription_with_fallback,
-    fetch_subscription_traffic_only_with_fallback, normalize_subscription_input_url,
-    parse_subscription_payload,
+    FetchOptions, SubscriptionUserInfo, TrafficFetchError, apply_parsed_subscription_with_report,
+    fetch_and_parse_subscription_with_fallback, fetch_subscription_traffic_only_with_fallback,
+    normalize_subscription_input_url, parse_subscription_payload,
 };
 use catcloud_core::subscription::process_attach::{
     ProcessCandidate, inspect_process_source, list_process_candidates,
@@ -138,23 +137,42 @@ pub(super) async fn handle_node(paths: &AppPaths, as_json: bool, action: NodeCom
             } else {
                 anyhow::bail!("请提供 --file（本地订阅文件）或 --url（订阅链接）");
             };
-            let count = parsed.nodes.len();
-            apply_parsed_subscription(&mut db, &sub_rec, &parsed)?;
+            let report = apply_parsed_subscription_with_report(&mut db, &sub_rec, &parsed)?;
+            let count = report.node_count;
             let _ = db.ensure_default_group_if_empty();
             drop(db);
             let live_reload_signaled = signal_config_reload_for_data_dir(&paths.root_data_dir);
+            let backfill_warnings: Vec<String> = report
+                .backfill_warnings
+                .iter()
+                .map(|w| sanitize_log_line(w))
+                .collect();
+            let mut warnings: Vec<String> = parsed
+                .warnings
+                .iter()
+                .map(|w| sanitize_log_line(w))
+                .collect();
+            warnings.extend(backfill_warnings.iter().cloned());
             let out = json!({
                 "ok": true,
                 "sub_id": args.sub_id,
                 "imported_nodes": count,
                 "format": format!("{:?}", parsed.format),
+                "warnings": warnings,
+                "backfill_warnings": backfill_warnings,
                 "live_reload_signaled": live_reload_signaled,
             });
-            emit_output(
-                as_json,
-                &out,
-                &format!("Imported {count} node(s) into subscription `{}`.", args.sub_id),
-            )
+            let human = if backfill_warnings.is_empty() {
+                format!("Imported {count} node(s) into subscription `{}`.", args.sub_id)
+            } else {
+                format!(
+                    "Imported {count} node(s) into subscription `{}`.\nWARNING: {} legacy dialer-proxy backfill warning(s): {}",
+                    args.sub_id,
+                    backfill_warnings.len(),
+                    backfill_warnings.join(" | ")
+                )
+            };
+            emit_output(as_json, &out, &human)
         }
 
         NodeCommand::Migrate(args) => {
@@ -228,6 +246,11 @@ pub(super) async fn handle_node(paths: &AppPaths, as_json: bool, action: NodeCom
                             .iter()
                             .map(|w| sanitize_log_line(w))
                             .collect();
+                        rep.backfill_warnings = rep
+                            .backfill_warnings
+                            .iter()
+                            .map(|w| sanitize_log_line(w))
+                            .collect();
                         reports.push(rep);
                     }
                 }
@@ -240,16 +263,33 @@ pub(super) async fn handle_node(paths: &AppPaths, as_json: bool, action: NodeCom
                 } else {
                     false
                 };
+                let mut all_backfill_warnings: Vec<String> = Vec::new();
+                for rep in &reports {
+                    for w in &rep.backfill_warnings {
+                        if !all_backfill_warnings.contains(w) {
+                            all_backfill_warnings.push(w.clone());
+                        }
+                    }
+                }
                 let out = json!({
                     "ok": true,
                     "sanitized": true,
                     "applied": true,
                     "reports": reports,
+                    "backfill_warnings": all_backfill_warnings,
                     "saved_rules_count": total_saved_rules,
                     "dropped_dangling_rules_count": total_dropped_dangling,
                     "live_reload_signaled": live_reload_signaled,
                 });
-                emit_output(as_json, &out, &format!("Applied {} migration(s).", reports.len()))
+                let mut human = format!("Applied {} migration(s).", reports.len());
+                if !all_backfill_warnings.is_empty() {
+                    human.push_str(&format!(
+                        " WARNING: {} legacy dialer-proxy backfill warning(s): {}",
+                        all_backfill_warnings.len(),
+                        all_backfill_warnings.join(" | ")
+                    ));
+                }
+                emit_output(as_json, &out, &human)
             } else {
                 let sanitized_previews: Vec<MigrationPreview> = previews
                     .iter()
@@ -508,6 +548,7 @@ pub(super) fn execute_node_clone(
     if let Value::Object(ref mut map) = cloned.raw_config {
         map.insert("name".to_string(), Value::String(final_name));
     }
+    strip_raw_dialer_proxy_keys(&mut cloned.raw_config);
     cloned.chain_dialer = chain_target;
     cloned.preaccel_override = None;
     cloned.entry_direct_verified = false;
@@ -642,6 +683,55 @@ pub(super) fn execute_node_delete(
             "仅支持删除「链式节点副本」（{}）中的本地克隆节点，上游订阅节点请通过管理对应订阅移除",
             LOCAL_CHAIN_CLONES_SUB_ID
         );
+    }
+    let all_nodes = db.list_nodes()?;
+    let all_groups = db.list_multi_groups()?;
+    let prev_affected_groups: Vec<MultiGroup> = all_groups
+        .iter()
+        .filter(|g| {
+            g.member_node_ids.iter().any(|m| m == &existing.id)
+                || g.active_node_id.as_deref() == Some(existing.id.as_str())
+        })
+        .cloned()
+        .collect();
+    if !prev_affected_groups.is_empty() {
+        let remaining_nodes: Vec<ProxyNode> = all_nodes
+            .into_iter()
+            .filter(|n| n.id != existing.id)
+            .map(|mut n| {
+                if matches!(
+                    n.chain_dialer.as_ref(),
+                    Some(ChainDialerTarget::Node { node_id: target_id })
+                        if target_id == &existing.id
+                ) {
+                    n.chain_dialer = None;
+                    strip_raw_dialer_proxy_keys(&mut n.raw_config);
+                }
+                n
+            })
+            .collect();
+        let simulated_groups: Vec<MultiGroup> = all_groups
+            .into_iter()
+            .map(|mut g| {
+                g.member_node_ids.retain(|m| m != &existing.id);
+                if g.active_node_id.as_deref() == Some(existing.id.as_str()) {
+                    g.active_node_id = None;
+                }
+                g
+            })
+            .collect();
+        for affected_group in &prev_affected_groups {
+            if let Some(sim_group) = simulated_groups.iter().find(|g| g.id == affected_group.id) {
+                validate_group_chain_safety(&remaining_nodes, &simulated_groups, sim_group)
+                    .map_err(|reason| {
+                        anyhow::anyhow!(
+                            "无法删除链式节点副本「{}」：删除后前置多选组「{}」将不满足链式安全约束（{reason}），请先为该前置组补充其他可用静态成员或解除相关节点的链式引用",
+                            existing.name,
+                            sim_group.name
+                        )
+                    })?;
+            }
+        }
     }
     let affected = db.delete_node_with_chain_cleanup(&existing.id)?;
     let _ = sync_active_single_node_after_mutation(paths, &db, &HashMap::new())?;
@@ -904,6 +994,8 @@ struct SubscriptionRefreshInfo {
     format: String,
     broken_chain_count: usize,
     broken_chain_node_names: Vec<String>,
+    warnings: Vec<String>,
+    backfill_warnings: Vec<String>,
 }
 
 async fn refresh_single_subscription(
@@ -958,11 +1050,24 @@ async fn refresh_single_subscription(
                     .map(|id| by_id.get(id.as_str()).copied().unwrap_or(id.as_str()).to_string())
                     .collect()
             };
+            let backfill_warnings: Vec<String> = report
+                .backfill_warnings
+                .iter()
+                .map(|w| sanitize_log_line(w))
+                .collect();
+            let mut warnings: Vec<String> = parsed
+                .warnings
+                .iter()
+                .map(|w| sanitize_log_line(w))
+                .collect();
+            warnings.extend(backfill_warnings.iter().cloned());
             Ok(SubscriptionRefreshInfo {
                 node_count: report.node_count,
                 format: format!("{:?}", parsed.format),
                 broken_chain_count: broken_chain_node_names.len(),
                 broken_chain_node_names,
+                warnings,
+                backfill_warnings,
             })
         }
         Err(err) => {
@@ -1310,9 +1415,11 @@ pub(super) async fn execute_sub_refresh_with_candidates(
             "forced": force,
             "broken_chain_count": res.broken_chain_count,
             "broken_chain_node_names": res.broken_chain_node_names,
+            "warnings": res.warnings,
+            "backfill_warnings": res.backfill_warnings,
             "live_reload_signaled": live_reload_signaled,
         });
-        let human = if res.broken_chain_count > 0 {
+        let mut human = if res.broken_chain_count > 0 {
             format!(
                 "Refreshed subscription `{}` ({} node(s)); WARNING: {} chained landing node(s) kept their chain intent after upstream removal (auto-avoided, please rebind front hop): {}.",
                 sub.id,
@@ -1326,6 +1433,13 @@ pub(super) async fn execute_sub_refresh_with_candidates(
                 sub.id, res.node_count
             )
         };
+        if !res.backfill_warnings.is_empty() {
+            human.push_str(&format!(
+                " WARNING: {} legacy dialer-proxy backfill warning(s): {}",
+                res.backfill_warnings.len(),
+                res.backfill_warnings.join(" | ")
+            ));
+        }
         Ok((true, out, human))
     } else {
         if force {
@@ -1343,6 +1457,8 @@ pub(super) async fn execute_sub_refresh_with_candidates(
         let mut failed = 0usize;
         let mut broken_chain_seen: HashSet<String> = HashSet::new();
         let mut broken_chain_node_names: Vec<String> = Vec::new();
+        let mut backfill_warnings_seen: HashSet<String> = HashSet::new();
+        let mut backfill_warnings: Vec<String> = Vec::new();
         let mut results = Vec::with_capacity(enabled_subs.len());
 
         for sub in &enabled_subs {
@@ -1433,6 +1549,11 @@ pub(super) async fn execute_sub_refresh_with_candidates(
                             broken_chain_node_names.push(name.clone());
                         }
                     }
+                    for warn_msg in &info.backfill_warnings {
+                        if backfill_warnings_seen.insert(warn_msg.clone()) {
+                            backfill_warnings.push(warn_msg.clone());
+                        }
+                    }
                     results.push(json!({
                         "sub_id": sub.id,
                         "name": sub.name,
@@ -1442,6 +1563,8 @@ pub(super) async fn execute_sub_refresh_with_candidates(
                         "format": info.format,
                         "broken_chain_count": info.broken_chain_count,
                         "broken_chain_node_names": info.broken_chain_node_names,
+                        "warnings": info.warnings,
+                        "backfill_warnings": info.backfill_warnings,
                     }));
                 }
                 Err(err) => {
@@ -1475,10 +1598,11 @@ pub(super) async fn execute_sub_refresh_with_candidates(
             "failed": failed,
             "broken_chain_count": broken_chain_node_names.len(),
             "broken_chain_node_names": broken_chain_node_names,
+            "backfill_warnings": backfill_warnings,
             "results": results,
             "live_reload_signaled": live_reload_signaled,
         });
-        let human = if traffic_failed > 0 {
+        let mut human = if traffic_failed > 0 {
             format!(
                 "Subscription refresh finished: refreshed={refreshed}, traffic_only_locked={traffic_only_locked}, traffic_failed={traffic_failed}, skipped={skipped}, failed={failed}."
             )
@@ -1487,6 +1611,13 @@ pub(super) async fn execute_sub_refresh_with_candidates(
                 "Subscription refresh finished: refreshed={refreshed}, traffic_only_locked={traffic_only_locked}, skipped={skipped}, failed={failed}."
             )
         };
+        if !backfill_warnings.is_empty() {
+            human.push_str(&format!(
+                " WARNING: {} legacy dialer-proxy backfill warning(s): {}",
+                backfill_warnings.len(),
+                backfill_warnings.join(" | ")
+            ));
+        }
         Ok((failed == 0, out, human))
     }
 }
@@ -2030,6 +2161,228 @@ mod tests {
         assert!(db.get_node(&cloned_id).unwrap().is_none());
         assert_eq!(db.get_node("tw-1").unwrap().unwrap().chain_dialer, None);
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_node_clone_strips_legacy_raw_dialer_proxy_keys() {
+        let (paths, dir) = temp_cli_paths("clone-strip-legacy");
+        {
+            let db = open_storage(&paths).unwrap();
+            db.upsert_subscription(&SubscriptionRecord {
+                id: "sub-legacy".to_string(),
+                name: "Legacy Sub".to_string(),
+                kind: SubscriptionKind::File,
+                url_or_cmd: "legacy.yaml".to_string(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut src = seed_node("tw-legacy-src", "sub-legacy", "台湾落地", "203.0.113.55");
+            src.raw_config = json!({
+                "name": "台湾落地",
+                "type": "anytls",
+                "server": "203.0.113.55",
+                "port": 8443,
+                "dialer-proxy": "香港前置",
+                "dialer_proxy": "香港前置别名"
+            });
+            db.upsert_node(&src).unwrap();
+        }
+
+        let (clone_out, _) = execute_node_clone(
+            &paths,
+            NodeCloneArgs {
+                source_node_id: "tw-legacy-src".to_string(),
+                name: Some("台湾落地无前置副本".to_string()),
+                relay_node: None,
+                relay_group: None,
+                group: Vec::new(),
+            },
+        )
+        .expect("clone legacy dialer-proxy source node");
+        let cloned_id = clone_out["node_id"].as_str().unwrap().to_string();
+
+        let db = open_storage(&paths).unwrap();
+        let cloned = db
+            .get_node(&cloned_id)
+            .unwrap()
+            .expect("cloned node persisted");
+        assert_eq!(cloned.chain_dialer, None);
+        assert!(cloned.raw_config.get("dialer-proxy").is_none());
+        assert!(cloned.raw_config.get("dialer_proxy").is_none());
+        assert!(!cloned.has_effective_chain_dialer());
+
+        // Source node remains untouched.
+        let src_after = db
+            .get_node("tw-legacy-src")
+            .unwrap()
+            .expect("source node still present");
+        assert_eq!(
+            src_after.raw_config.get("dialer-proxy"),
+            Some(&json!("香港前置"))
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_node_delete_guards_active_chain_relay_group_and_strips_stale_legacy_key() {
+        let (paths, dir) = temp_cli_paths("delete-chain-guard");
+        {
+            let db = open_storage(&paths).unwrap();
+            db.upsert_subscription(&SubscriptionRecord {
+                id: "sub-up".to_string(),
+                name: "Upstream Sub".to_string(),
+                kind: SubscriptionKind::File,
+                url_or_cmd: "up.yaml".to_string(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+            db.upsert_node(&seed_node("hk-1", "sub-up", "香港中转", "203.0.113.61"))
+                .unwrap();
+            db.upsert_node(&seed_node("tw-1", "sub-up", "台湾落地", "198.51.100.62"))
+                .unwrap();
+        }
+
+        let (clone_out, _) = execute_node_clone(
+            &paths,
+            NodeCloneArgs {
+                source_node_id: "hk-1".to_string(),
+                name: Some("唯一前置副本".to_string()),
+                relay_node: None,
+                relay_group: None,
+                group: Vec::new(),
+            },
+        )
+        .expect("clone hk-1");
+        let sole_clone_id = clone_out["node_id"].as_str().unwrap().to_string();
+
+        {
+            let db = open_storage(&paths).unwrap();
+            db.upsert_multi_group(&MultiGroup {
+                id: "g-sole-relay".to_string(),
+                name: "单成员前置组".to_string(),
+                member_node_ids: vec![sole_clone_id.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        execute_node_set_chain(
+            &paths,
+            NodeSetChainArgs {
+                node_ids: vec!["tw-1".to_string()],
+                relay_node: None,
+                relay_group: Some("g-sole-relay".to_string()),
+                clear: false,
+            },
+        )
+        .expect("bind tw-1 -> g-sole-relay");
+
+        // Deleting the sole static member of an active chain relay group must fail.
+        let err = execute_node_delete(
+            &paths,
+            NodeDeleteArgs {
+                node_id: sole_clone_id.clone(),
+            },
+        )
+        .expect_err("must reject deleting sole static member of an active chain relay group");
+        assert!(err.to_string().contains("前置多选组"));
+
+        // Rebind tw-1 directly to the clone while leaving a stale legacy raw key pointing at the
+        // group name; delete simulation must strip the stale legacy key and allow deletion.
+        {
+            let db = open_storage(&paths).unwrap();
+            let mut tw = db.get_node("tw-1").unwrap().unwrap();
+            tw.chain_dialer = Some(ChainDialerTarget::Node {
+                node_id: sole_clone_id.clone(),
+            });
+            tw.raw_config = json!({
+                "name": "台湾落地",
+                "type": "ss",
+                "server": "198.51.100.62",
+                "port": 443,
+                "dialer-proxy": "单成员前置组"
+            });
+            db.upsert_node(&tw).unwrap();
+        }
+
+        let (del_out, _) = execute_node_delete(
+            &paths,
+            NodeDeleteArgs {
+                node_id: sole_clone_id.clone(),
+            },
+        )
+        .expect("delete must succeed after stripping stale legacy key on cleared referencer");
+        assert_eq!(del_out["cleaned_chain_ref_count"], json!(1));
+        let db = open_storage(&paths).unwrap();
+        assert!(db.get_node(&sole_clone_id).unwrap().is_none());
+        let tw_after = db.get_node("tw-1").unwrap().unwrap();
+        assert_eq!(tw_after.chain_dialer, None);
+        assert!(tw_after.raw_config.get("dialer-proxy").is_none());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cli_sub_refresh_surfaces_legacy_backfill_warnings() {
+        let (paths, dir) = temp_cli_paths("refresh-backfill-warn");
+        let yaml_path = dir.join("legacy-sub.yaml");
+        let yaml = r#"
+proxies:
+  - name: "TW-Orphan-Landing"
+    type: ss
+    server: 198.51.100.71
+    port: 8443
+    cipher: aes-256-gcm
+    password: demo
+    dialer-proxy: "Missing-Front-Hop"
+"#;
+        std::fs::write(&yaml_path, yaml).unwrap();
+        {
+            let db = open_storage(&paths).unwrap();
+            db.upsert_subscription(&SubscriptionRecord {
+                id: "sub-legacy-warn".to_string(),
+                name: "Legacy Warn Sub".to_string(),
+                kind: SubscriptionKind::File,
+                url_or_cmd: yaml_path.to_string_lossy().to_string(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let (ok, out, human) = execute_sub_refresh_with_candidates(
+            &paths,
+            Some("sub-legacy-warn".to_string()),
+            None,
+            false,
+            false,
+            &[None],
+        )
+        .await
+        .expect("single refresh with unresolved legacy dialer-proxy");
+        assert!(ok);
+        let bw = out["backfill_warnings"]
+            .as_array()
+            .expect("backfill_warnings array present");
+        assert_eq!(bw.len(), 1);
+        assert!(bw[0].as_str().unwrap().contains("Missing-Front-Hop"));
+        assert!(human.contains("Missing-Front-Hop"));
+
+        let (batch_ok, batch_out, batch_human) =
+            execute_sub_refresh_with_candidates(&paths, None, None, true, false, &[None])
+                .await
+                .expect("batch refresh with unresolved legacy dialer-proxy");
+        assert!(batch_ok);
+        let batch_bw = batch_out["backfill_warnings"]
+            .as_array()
+            .expect("batch backfill_warnings array present");
+        assert_eq!(batch_bw.len(), 1);
+        assert!(batch_bw[0].as_str().unwrap().contains("Missing-Front-Hop"));
+        assert!(batch_human.contains("Missing-Front-Hop"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

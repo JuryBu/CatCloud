@@ -97,6 +97,8 @@ pub struct MigrationImportReport {
     pub prepend_rules_count: usize,
     pub append_rules_count: usize,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub backfill_warnings: Vec<String>,
 }
 
 /// Return standard read-only candidate plaintext configuration locations for common
@@ -556,18 +558,42 @@ pub fn import_migration_preview(
     rebind_migration_nodes(sub_id, &mut rebound_nodes);
 
     storage.upsert_subscription(&sub_record)?;
-    let imported_node_count = if options.replace_existing {
-        storage.replace_subscription_nodes(sub_id, &rebound_nodes)?
+    let (imported_node_count, backfill_warnings) = if options.replace_existing {
+        let rep = storage.replace_subscription_nodes_with_chain_policy(
+            sub_id,
+            &rebound_nodes,
+            false,
+        )?;
+        (rep.node_count, rep.backfill_warnings)
     } else {
-        storage.upsert_nodes_batch(&rebound_nodes)?
+        let count = storage.upsert_nodes_batch(&rebound_nodes)?;
+        let imported_ids: std::collections::HashSet<String> =
+            rebound_nodes.iter().map(|n| n.id.clone()).collect();
+        let bf = if rebound_nodes
+            .iter()
+            .any(|n| n.legacy_raw_dialer_proxy().is_some())
+        {
+            storage.backfill_legacy_chain_dialers(Some(&imported_ids))?
+        } else {
+            crate::storage::LegacyChainBackfillReport::default()
+        };
+        (count, bf.warnings)
     };
+
+    let mut warnings = preview.warnings.clone();
+    for w in &backfill_warnings {
+        if !warnings.contains(w) {
+            warnings.push(w.clone());
+        }
+    }
 
     Ok(MigrationImportReport {
         subscription_id: sub_id.to_string(),
         imported_node_count,
         prepend_rules_count: preview.prepend_rules.len(),
         append_rules_count: preview.append_rules.len(),
-        warnings: preview.warnings.clone(),
+        warnings,
+        backfill_warnings,
     })
 }
 

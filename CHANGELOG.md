@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.8] - 2026-12-14
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.8-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.8-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.8-windows-arm64-setup.exe` 或 `CatCloud-0.3.8-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.8-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.8-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 根治 Clash/Mihomo 原生 `dialer-proxy` 链式节点割裂与隔离探测假超时（修复 Issue #8）
+- **导入、迁移、延迟建组与数据库 v12 全链路自动回填，并杜绝清除后复活**：
+  - 导入标准 Clash/Mihomo YAML 订阅、外部客户端迁移、分享/跨设备同步合并、备份恢复以及旧版 SQLite 升级（schema v11 -> v12）时，自动将节点原文中的自定义 `dialer-proxy` / `dialer_proxy`（过滤 `DIRECT` 与国内预加速内置目标）按同订阅优先、防停用跨订阅跳跃、环路与 2 跳深度校验安全回填至原生结构化 `chain_dialer_target`，并在成功回填后清理原文残留键避免后续删组/解绑复活。
+  - 支持先导入落地节点、后导入前置订阅或新建前置多选组时的自动延迟补齐；对存在重名歧义、目标缺失或循环依赖而未自动回填的节点，在导入、刷新、外部迁移与分享同步接口及日志中清晰提示告警，不再静默忽略。
+  - 用户手动解除链式接力后持久化显式解绑标记（并在单节点提速覆写、订阅覆盖/合并刷新及改换 ID 场景下完整保留），彻底防止上游订阅刷新导致已解绑节点复活；重载失败回滚时按完整快照无损恢复原始配置。
+- **主编译器、隔离测速沙箱、国内预加速与保号/体检调用方全面收敛至单一链式真源**：
+  - 统一主编译器、隔离测速沙箱（`isolated_runner`）、图安全校验及前端对未回填旧式 `dialer-proxy` / `dialer_proxy` 的解析与消歧语义，彻底消除「主核心走链式、隔离测速/后台上下行体检/保号守卫裸连落地导致 L0 假超时、L1 黑洞误报与 `StrictCircuitBreak` 误熔断」的行为割裂。
+  - 隔离沙箱不再对旧式链式节点盲目剥离 `dialer-proxy` 降级直连：有效目标自动补全前置跳板并让前置而非落地接入国内 `:443` 提速；缺失、重名歧义、自环、停用或指向已熔断（`CircuitOpen`）多选组的目标均严格 fail-closed 路由至 `REJECT`。
+  - 同步在开启国内 `:443` 预加速时保护旧式链式节点不被覆盖，并从国内提速直连参考节点筛选、自动直连重试与托盘/组切换判定中正确识别旧式链式节点；主编译器对纯旧式循环依赖降级为告警剥离并保持合法链式节点的 TUN MTU <= 1400 保护，防止核心启动受阻。
+- **前端未回填旧式链式可见性与一键修复闭环**：
+  - 节点测速列表、智能多选组卡片、首页链式拓扑条与链式代理弹窗同步识别并展示未回填的 `dialer-proxy` 状态（正常指向、目标缺失、重名歧义、前置停用、自循环、前置组熔断/空组）及前置订阅到期/耗尽提示，支持一键跳转清除恢复直连或重新绑定。
+- **增强隔离探针本地回环端口分配抗抖动能力**：
+  - 新增异步非阻塞 `allocate_ephemeral_ports_async`（提升重试预算并引入 15ms/30ms/50ms 分级退避），在错误日志中明确区分 TCP 冲突、UDP 冲突与重复端口类别，显著降低 Windows 高频巡检与 `TIME_WAIT` 压力下的回环端口分配失败率。
+
 ## [0.3.7] - 2026-12-13
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

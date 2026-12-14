@@ -1,7 +1,9 @@
+pub mod chain_legacy;
 pub mod group;
 pub mod node;
 pub mod settings;
 
+pub use chain_legacy::*;
 pub use group::*;
 pub use node::*;
 pub use settings::*;

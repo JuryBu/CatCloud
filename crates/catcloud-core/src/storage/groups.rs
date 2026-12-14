@@ -1,7 +1,10 @@
 use super::Storage;
-use super::helpers::{row_to_multi_group, upsert_multi_group_with_conn};
+use super::helpers::{
+    backfill_legacy_chain_dialers_in_tx, row_to_multi_group, strip_raw_dialer_proxy_in_tx,
+    upsert_multi_group_with_conn,
+};
 use crate::core_adapter::config_compiler::{
-    expand_group_match_rule, extract_mihomo_rule_target, is_preaccel_dialer_target,
+    expand_group_match_rule, extract_mihomo_rule_target,
 };
 use crate::error::CatResult;
 use crate::models::{
@@ -18,7 +21,11 @@ impl Storage {
     // -------------------------------------------------------------------------
 
     pub fn upsert_multi_group(&self, group: &MultiGroup) -> CatResult<()> {
-        upsert_multi_group_with_conn(&self.conn, group)
+        let tx = self.conn.unchecked_transaction()?;
+        upsert_multi_group_with_conn(&tx, group)?;
+        let _ = backfill_legacy_chain_dialers_in_tx(&tx, None)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn get_multi_group(&self, id: &str) -> CatResult<Option<MultiGroup>> {
@@ -72,6 +79,16 @@ impl Storage {
                 group_id: id.to_string(),
             }
             .to_db_str();
+            let mut cleared_node_ids: Vec<String> = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM nodes WHERE chain_dialer_target = ?1",
+                )?;
+                let rows = stmt.query_map(params![group_target], |row| row.get::<_, String>(0))?;
+                for row in rows {
+                    cleared_node_ids.push(row?);
+                }
+            }
             tx.execute(
                 "
                 UPDATE nodes
@@ -81,6 +98,9 @@ impl Storage {
                 ",
                 params![group_target],
             )?;
+            if !cleared_node_ids.is_empty() {
+                let _ = strip_raw_dialer_proxy_in_tx(&tx, &cleared_node_ids)?;
+            }
         }
         tx.commit()?;
         Ok(changed > 0)
@@ -120,13 +140,7 @@ impl Storage {
                     relays.insert(group_id.trim().to_owned());
                 }
                 None => {
-                    if let Some(name) = node
-                        .raw_config
-                        .get("dialer-proxy")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|name| !name.is_empty() && !is_preaccel_dialer_target(name))
-                    {
+                    if let Some(name) = node.legacy_raw_dialer_proxy() {
                         relays.extend(groups.iter().filter_map(|group| {
                             (group_route_name(group) == name).then(|| group.id.trim().to_owned())
                         }));

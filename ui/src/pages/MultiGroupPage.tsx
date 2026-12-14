@@ -78,8 +78,11 @@ import { GroupSidebarList } from "./multi-group/GroupSidebarList";
 import { getNextPreAccelOverrideCycle } from "../utils/preaccelStatus";
 import {
   buildUnavailableSubMap,
+  describeLegacyDialerStatus,
+  getEffectiveChainDialerTarget,
   isChainDialerBroken,
   resolveEffectiveNodeSubAvailability,
+  resolveLegacyDialerTarget,
 } from "../utils/subscriptionAvailability";
 import {
   type AiFilterTier,
@@ -617,8 +620,10 @@ export function MultiGroupPage() {
   const dependentLandingsByGroupId = useMemo(() => {
     const map = new Map<string, ProxyNode[]>();
     for (const n of nodes) {
-      if (!n.enabled || n.chain_dialer?.kind !== "group") continue;
-      const gid = n.chain_dialer.group_id;
+      if (!n.enabled) continue;
+      const target = getEffectiveChainDialerTarget(n, nodeById, groupById);
+      if (target?.kind !== "group") continue;
+      const gid = target.group_id;
       const list = map.get(gid);
       if (list) {
         list.push(n);
@@ -627,7 +632,7 @@ export function MultiGroupPage() {
       }
     }
     return map;
-  }, [nodes]);
+  }, [nodes, nodeById, groupById]);
 
   const subNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -2331,6 +2336,7 @@ export function MultiGroupPage() {
                   const chainDialerBroken = isChainDialerBroken(node, nodeById, groupById);
                   let chainTargetLabel: string | null = null;
                   let chainTargetTooltip: string | null = null;
+                  let chainBrokenBadgeText: string | null = null;
                   if (node.chain_dialer) {
                     if (chainDialerBroken) {
                       chainTargetLabel = "未解析";
@@ -2352,6 +2358,32 @@ export function MultiGroupPage() {
                         chainTargetTooltip = `链式路径：前置池「${grpDisplayName}」${activeFront ? `（当前：${activeFront.name}）` : ""} → 落地「${node.name}」`;
                       }
                     }
+                  } else {
+                    const legacyRes = resolveLegacyDialerTarget(node, nodes, groups);
+                    if (legacyRes) {
+                      const legacyInfo = describeLegacyDialerStatus(legacyRes, {
+                        isBrokenOverride: chainDialerBroken,
+                      });
+                      if (chainDialerBroken) {
+                        chainTargetLabel = "未解析";
+                        chainTargetTooltip = `${legacyInfo.detailText} 请前往「节点与测速」重选或清除前置。`;
+                        chainBrokenBadgeText = legacyInfo.cardBrokenBadge;
+                      } else if (legacyRes.status === "resolved_node") {
+                        const frontNode = nodeById.get(legacyRes.nodeId);
+                        chainTargetLabel = frontNode?.name ?? legacyRes.rawName;
+                        chainTargetTooltip = `配置级链式路径（dialer-proxy: ${legacyRes.rawName}）：前置节点「${chainTargetLabel}」→ 落地「${node.name}」`;
+                      } else if (legacyRes.status === "resolved_group") {
+                        const frontGroup = groupById.get(legacyRes.groupId);
+                        const grpDisplayName = frontGroup
+                          ? formatGroupDisplayName(frontGroup.name)
+                          : legacyRes.rawName;
+                        const activeFront = frontGroup?.active_node_id
+                          ? nodeById.get(frontGroup.active_node_id)
+                          : null;
+                        chainTargetLabel = grpDisplayName;
+                        chainTargetTooltip = `配置级链式路径（dialer-proxy: ${legacyRes.rawName}）：前置池「${grpDisplayName}」${activeFront ? `（当前：${activeFront.name}）` : ""} → 落地「${node.name}」`;
+                      }
+                    }
                   }
                   return (
                     <GroupNodeCard
@@ -2371,6 +2403,7 @@ export function MultiGroupPage() {
                       isTogglingPreAccel={togglingPreAccelNodeId === node.id}
                       chainTargetLabel={chainTargetLabel}
                       chainTargetTooltip={chainTargetTooltip}
+                      chainBrokenBadgeText={chainBrokenBadgeText}
                       subAvailability={subAvailability}
                       chainDialerBroken={chainDialerBroken}
                       isMember={memberIdSet.has(node.id)}

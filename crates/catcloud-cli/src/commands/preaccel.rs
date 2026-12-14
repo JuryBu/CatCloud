@@ -992,7 +992,11 @@ fn pick_representative_node_for_host<'a>(
     let mut best: Option<&'a ProxyNode> = None;
     let mut best_rank: (u8, u8, u8) = (u8::MAX, u8::MAX, u8::MAX);
     for node in all_nodes {
-        if !node.enabled || node.is_udp_only_transport() || node.preaccel_override == Some(false) {
+        if !node.enabled
+            || node.has_effective_chain_dialer()
+            || node.is_udp_only_transport()
+            || node.preaccel_override == Some(false)
+        {
             continue;
         }
         if normalize_affinity_host_key(&node.server) != host_key {
@@ -1508,6 +1512,11 @@ pub(super) fn select_preaccel_speed_reference_node(
                 node.protocol
             );
         }
+        if node.has_effective_chain_dialer() {
+            anyhow::bail!(
+                "reference node `{nid}` has an upstream chain dialer and cannot be used as a direct domestic relay speed reference"
+            );
+        }
         return Ok((Some(node), None));
     }
 
@@ -1550,6 +1559,7 @@ pub(super) fn select_preaccel_speed_reference_node(
 
     if let Some(home) = homepage_node {
         if home.enabled
+            && !home.has_effective_chain_dialer()
             && !home.is_udp_only_transport()
             && !is_ipv6_incompatible(home)
             && !is_domestic_entry(home)
@@ -1588,7 +1598,12 @@ pub(super) fn select_preaccel_speed_reference_node(
 
     let tcp_enabled: Vec<&ProxyNode> = ordered
         .into_iter()
-        .filter(|n| n.enabled && !n.is_udp_only_transport() && !is_ipv6_incompatible(n))
+        .filter(|n| {
+            n.enabled
+                && !n.has_effective_chain_dialer()
+                && !n.is_udp_only_transport()
+                && !is_ipv6_incompatible(n)
+        })
         .collect();
 
     let picked = tcp_enabled
@@ -1606,6 +1621,10 @@ pub(super) fn select_preaccel_speed_reference_node(
     match picked {
         Some(node) => {
             let note = match homepage_node {
+                Some(home) if home.has_effective_chain_dialer() => Some(format!(
+                    "homepage node `{}` uses an upstream chain dialer; auto-selected `{}` as reference node",
+                    home.name, node.name
+                )),
                 Some(home) if home.is_udp_only_transport() => Some(format!(
                     "homepage node `{}` uses UDP-only transport; auto-selected `{}` as reference node",
                     home.name, node.name
@@ -1629,14 +1648,17 @@ pub(super) fn select_preaccel_speed_reference_node(
         None => Ok((
             None,
             Some(if !relay_supports_ipv6
-                && nodes
-                    .iter()
-                    .any(|n| n.enabled && !n.is_udp_only_transport() && is_ipv6_incompatible(n))
+                && nodes.iter().any(|n| {
+                    n.enabled
+                        && !n.has_effective_chain_dialer()
+                        && !n.is_udp_only_transport()
+                        && is_ipv6_incompatible(n)
+                })
             {
                 "no enabled non-UDP IPv4/dual-stack overseas node available for IPv4-only relay; running single-hop direct relay speed test"
                     .to_string()
             } else {
-                "no enabled non-UDP overseas node available; running single-hop direct relay speed test"
+                "no enabled non-UDP non-chained overseas node available; running single-hop direct relay speed test"
                     .to_string()
             }),
         )),
@@ -2653,5 +2675,135 @@ mod tests {
             None
         );
         assert_eq!(sticky_cfg.preaccel.active_relay_id.as_deref(), Some("r-gz"));
+    }
+
+    #[test]
+    fn cli_preaccel_speed_reference_node_excludes_explicit_and_legacy_chained_nodes() {
+        use catcloud_core::models::ChainDialerTarget;
+
+        let explicit_chained = ProxyNode {
+            id: "n-explicit-chain".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW Explicit Chain".to_string(),
+            protocol: "anytls".to_string(),
+            server: "203.0.113.31".to_string(),
+            port: 8443,
+            enabled: true,
+            chain_dialer: Some(ChainDialerTarget::Node {
+                node_id: "hk-front".to_string(),
+            }),
+            ..ProxyNode::default()
+        };
+        let legacy_hyphen = ProxyNode {
+            id: "n-legacy-hyphen".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW Legacy Hyphen".to_string(),
+            protocol: "trojan".to_string(),
+            server: "203.0.113.32".to_string(),
+            port: 8443,
+            enabled: true,
+            raw_config: json!({
+                "name": "TW Legacy Hyphen",
+                "type": "trojan",
+                "server": "203.0.113.32",
+                "port": 8443,
+                "dialer-proxy": "香港前置"
+            }),
+            ..ProxyNode::default()
+        };
+        let legacy_underscore = ProxyNode {
+            id: "n-legacy-underscore".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "SG Legacy Underscore".to_string(),
+            protocol: "vless".to_string(),
+            server: "203.0.113.33".to_string(),
+            port: 8443,
+            enabled: true,
+            raw_config: json!({
+                "name": "SG Legacy Underscore",
+                "type": "vless",
+                "server": "203.0.113.33",
+                "port": 8443,
+                "dialer_proxy": "香港前置"
+            }),
+            ..ProxyNode::default()
+        };
+        let plain_overseas = ProxyNode {
+            id: "n-plain-jp".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "JP Plain Overseas".to_string(),
+            protocol: "anytls".to_string(),
+            server: "198.51.100.40".to_string(),
+            port: 8443,
+            enabled: true,
+            ..ProxyNode::default()
+        };
+
+        let all_nodes = vec![
+            explicit_chained.clone(),
+            legacy_hyphen.clone(),
+            legacy_underscore.clone(),
+            plain_overseas.clone(),
+        ];
+
+        // 1. Homepage single selection on explicit or legacy chained landing nodes must skip them
+        //    and auto-select the non-chained overseas node.
+        for chained_id in ["n-explicit-chain", "n-legacy-hyphen", "n-legacy-underscore"] {
+            let mut cfg = AppConfig::default();
+            cfg.route_mode = RouteTargetMode::Single;
+            cfg.active_single_node_id = Some(chained_id.to_string());
+            let (picked, note) =
+                select_preaccel_speed_reference_node(&cfg, &[], &all_nodes, None, false)
+                    .expect("auto-select plain overseas reference node");
+            assert_eq!(picked.as_ref().map(|n| n.id.as_str()), Some("n-plain-jp"));
+            assert!(
+                note.as_deref()
+                    .is_some_and(|n| n.contains("chain dialer")),
+                "expected chain dialer fallback note for `{chained_id}`, got {note:?}"
+            );
+        }
+
+        // 2. Explicit `--node-id` referencing any explicit or legacy chained landing node must fail.
+        let cfg = AppConfig::default();
+        for chained_id in ["n-explicit-chain", "n-legacy-hyphen", "n-legacy-underscore"] {
+            assert!(
+                select_preaccel_speed_reference_node(
+                    &cfg,
+                    &[],
+                    &all_nodes,
+                    Some(chained_id),
+                    false
+                )
+                .is_err(),
+                "explicit chained reference node `{chained_id}` must be rejected"
+            );
+        }
+
+        // 3. When only explicit/legacy chained nodes exist, fall back cleanly to single-hop mode.
+        let only_chained = vec![
+            explicit_chained,
+            legacy_hyphen.clone(),
+            legacy_underscore,
+        ];
+        let (single_hop, single_note) =
+            select_preaccel_speed_reference_node(&cfg, &[], &only_chained, None, false)
+                .expect("fallback to single-hop when only chained nodes exist");
+        assert!(single_hop.is_none());
+        assert!(
+            single_note
+                .as_deref()
+                .is_some_and(|n| n.contains("single-hop"))
+        );
+
+        // 4. Affinity representative selection also skips explicit & legacy chained nodes.
+        assert!(pick_representative_node_for_host(&only_chained, "203.0.113.32").is_none());
+        let mut plain_same_host = plain_overseas;
+        plain_same_host.server = "203.0.113.32".to_string();
+        let mixed = vec![legacy_hyphen, plain_same_host];
+        assert_eq!(
+            pick_representative_node_for_host(&mixed, "203.0.113.32")
+                .map(|n| n.id.as_str()),
+            Some("n-plain-jp")
+        );
     }
 }

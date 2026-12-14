@@ -4,9 +4,8 @@ use std::time::{Duration, Instant};
 
 use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary;
 use catcloud_core::models::{
-    ChainDialerTarget, HostRelayAffinity, MAX_EXPLICIT_CHAIN_DIALER_HOPS, MultiGroup,
-    PreAccelDispatchStrategy, PreAccelRelay, ProbeDefinition, ProbeResultRecord, ProbeSnapshot,
-    ProxyNode, resolve_group_chain_relay_node,
+    ChainResolutionIndex, HostRelayAffinity, MultiGroup, PreAccelDispatchStrategy, PreAccelRelay,
+    ProbeDefinition, ProbeResultRecord, ProbeSnapshot, ProxyNode,
 };
 use catcloud_core::preaccel::{NodePreAccelTarget, resolve_node_preaccel_target};
 use catcloud_core::probe::account_guard::{
@@ -107,57 +106,43 @@ pub(crate) struct PreaccelChainProbeBucket<T> {
 }
 
 /// Resolve the outermost non-chained upstream relay node (within `MAX_EXPLICIT_CHAIN_DIALER_HOPS`)
-/// that actually carries domestic `:443` traffic for a `chain_dialer` landing node.
+/// that actually carries domestic `:443` traffic for a structured `chain_dialer` or legacy
+/// `raw_config["dialer-proxy"]` / `dialer_proxy` landing node.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolve_chain_entry_relay_node<'a>(
     node: &'a ProxyNode,
     nodes_by_id: &HashMap<&str, &'a ProxyNode>,
     groups_by_id: &HashMap<&str, &'a MultiGroup>,
 ) -> Option<&'a ProxyNode> {
-    let mut target = node.chain_dialer.as_ref()?;
-    let mut visiting: HashSet<&str> = HashSet::new();
-    if !node.id.trim().is_empty() {
-        visiting.insert(node.id.as_str());
-    }
-    for _ in 0..MAX_EXPLICIT_CHAIN_DIALER_HOPS {
-        let next_node: &'a ProxyNode = match target {
-            ChainDialerTarget::Node { node_id } => {
-                let tid = node_id.trim();
-                if tid.is_empty() || visiting.contains(tid) {
-                    return None;
-                }
-                let &n = nodes_by_id.get(tid)?;
-                if !n.enabled {
-                    return None;
-                }
-                n
-            }
-            ChainDialerTarget::Group { group_id } => {
-                let gid = group_id.trim();
-                if gid.is_empty() {
-                    return None;
-                }
-                let &g = groups_by_id.get(gid)?;
-                resolve_group_chain_relay_node(g, nodes_by_id, &visiting)?
-            }
-        };
-        if let Some(ref upstream) = next_node.chain_dialer {
-            visiting.insert(next_node.id.as_str());
-            target = upstream;
-        } else {
-            return Some(next_node);
-        }
-    }
-    None
+    let owned_nodes: HashMap<&'a str, &'a ProxyNode> = nodes_by_id
+        .values()
+        .copied()
+        .filter_map(|n| {
+            let nid = n.id.trim();
+            (!nid.is_empty()).then_some((nid, n))
+        })
+        .collect();
+    let owned_groups: HashMap<&'a str, &'a MultiGroup> = groups_by_id
+        .values()
+        .copied()
+        .filter_map(|g| {
+            let gid = g.id.trim();
+            (!gid.is_empty()).then_some((gid, g))
+        })
+        .collect();
+    ChainResolutionIndex::from_maps(owned_nodes, owned_groups)
+        .resolve_chain_entry_relay_node(node)
 }
 
 /// Partition isolated-probe target nodes by the effective domestic `:443` pre-acceleration relay
 /// affinity of the node that actually exits domestic `:443`:
 /// - For non-chained nodes, inspect `node` directly and apply affinity override to `probe_node`.
-/// - For chained landing nodes (`node.chain_dialer.is_some()`), NEVER set
+/// - For chained landing nodes (`node.has_effective_chain_dialer()`), NEVER set
 ///   `preaccel_override = Some(true)` or clear `entry_direct_verified` on the landing node itself;
 ///   instead resolve the underlying upstream entry relay node (up to 2 explicit hops via
-///   [`resolve_group_chain_relay_node`]), bucket by that entry relay's affinity relays, and apply
-///   the affinity override to that entry relay's copy inside the bucket's `chain_ctx.extra_nodes`.
+///   [`ChainResolutionIndex::resolve_chain_entry_relay_node`]), bucket by that entry relay's
+///   affinity relays, and apply the affinity override to that entry relay's copy inside the
+///   bucket's `chain_ctx.extra_nodes`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn partition_probe_nodes_with_chain_affinity<'a, T: Clone>(
     items: &'a [(ProxyNode, T)],
@@ -171,20 +156,25 @@ pub(crate) fn partition_probe_nodes_with_chain_affinity<'a, T: Clone>(
     let mut nodes_by_id: HashMap<&'a str, &'a ProxyNode> =
         HashMap::with_capacity(all_nodes.len() + items.len());
     for n in all_nodes {
-        if !n.id.trim().is_empty() {
-            nodes_by_id.insert(n.id.as_str(), n);
+        let nid = n.id.trim();
+        if !nid.is_empty() {
+            nodes_by_id.insert(nid, n);
         }
     }
     for (n, _) in items {
-        if !n.id.trim().is_empty() {
-            nodes_by_id.entry(n.id.as_str()).or_insert(n);
+        let nid = n.id.trim();
+        if !nid.is_empty() {
+            nodes_by_id.entry(nid).or_insert(n);
         }
     }
     let groups_by_id: HashMap<&'a str, &'a MultiGroup> = all_groups
         .iter()
-        .filter(|g| !g.id.trim().is_empty())
-        .map(|g| (g.id.as_str(), g))
+        .filter_map(|g| {
+            let gid = g.id.trim();
+            (!gid.is_empty()).then_some((gid, g))
+        })
         .collect();
+    let chain_index = ChainResolutionIndex::from_maps(nodes_by_id, groups_by_id);
 
     struct RawBucket<T> {
         key: Option<Vec<String>>,
@@ -196,10 +186,11 @@ pub(crate) fn partition_probe_nodes_with_chain_affinity<'a, T: Clone>(
 
     let mut raw_buckets: Vec<RawBucket<T>> = Vec::new();
     for (node, payload) in items {
-        if node.chain_dialer.is_some() {
+        if node.has_effective_chain_dialer() {
             let entry_affinity = if !preaccel_relays.is_empty() {
-                resolve_chain_entry_relay_node(node, &nodes_by_id, &groups_by_id).and_then(
-                    |entry_node| {
+                chain_index
+                    .resolve_chain_entry_relay_node(node)
+                    .and_then(|entry_node| {
                         match resolve_node_preaccel_target(
                             entry_node,
                             skip_443_native,
@@ -211,8 +202,7 @@ pub(crate) fn partition_probe_nodes_with_chain_affinity<'a, T: Clone>(
                             }
                             _ => None,
                         }
-                    },
-                )
+                    })
             } else {
                 None
             };
@@ -297,7 +287,7 @@ pub(crate) fn partition_probe_nodes_with_chain_affinity<'a, T: Clone>(
             if !bucket.affinity_override_node_ids.is_empty() {
                 for n in &mut extra_nodes {
                     if bucket.affinity_override_node_ids.contains(&n.id)
-                        && n.chain_dialer.is_none()
+                        && !n.has_effective_chain_dialer()
                     {
                         n.entry_direct_verified = false;
                         n.preaccel_override = Some(true);

@@ -1139,7 +1139,7 @@ pub(in crate::commands) fn has_preaccel_wrappable_nodes(
     nodes.iter().any(|n| {
         if !n.enabled
             || is_info_proxy_node(n)
-            || n.chain_dialer.is_some()
+            || n.has_effective_chain_dialer()
             || n.preaccel_override == Some(false)
         {
             return false;
@@ -1189,7 +1189,7 @@ pub(in crate::commands) fn has_preaccel_wrappable_node_summaries(
     summaries.iter().any(|n| {
         if !n.enabled
             || n.is_info_node()
-            || n.chain_dialer.is_some()
+            || n.has_effective_chain_dialer()
             || n.preaccel_override == Some(false)
         {
             return false;
@@ -2033,6 +2033,83 @@ mod tests {
         assert_eq!(
             select_tray_group_candidates(&filtered_group, &nodes, &node_by_id, 8)[0].id,
             "n2"
+        );
+    }
+
+    #[test]
+    fn preaccel_wrappable_and_mtu_projection_exclude_legacy_dialer_proxy_nodes_and_summaries() {
+        let mut cfg = AppConfig::default();
+        cfg.preaccel.enabled = true;
+        cfg.tun.mtu = 9000;
+
+        let relays = vec![PreAccelRelay {
+            id: "relay-1".into(),
+            name: "国内中转 01".into(),
+            server: "198.51.100.14".into(),
+            port: 443,
+            enabled: true,
+            ..Default::default()
+        }];
+
+        let mut legacy_node = mk_node("n-legacy", "TW 落地");
+        legacy_node.protocol = "vless".into();
+        legacy_node.server = "203.0.113.10".into();
+        legacy_node.port = 8443;
+        legacy_node.preaccel_eligible = true;
+        legacy_node.raw_config = serde_json::json!({
+            "name": "TW 落地",
+            "dialer-proxy": "HK 前置"
+        });
+
+        let mut legacy_summary = mk_summary("n-legacy", "TW 落地");
+        legacy_summary.protocol = "vless".into();
+        legacy_summary.server = "203.0.113.10".into();
+        legacy_summary.port = 8443;
+        legacy_summary.preaccel_eligible = true;
+        legacy_summary.legacy_dialer_proxy = Some("HK 前置".into());
+
+        // Legacy chained node/summary alone MUST NOT be considered wrappable or clamp TUN MTU.
+        assert!(!has_preaccel_wrappable_nodes(
+            &cfg,
+            &relays,
+            std::slice::from_ref(&legacy_node),
+        ));
+        let summary_wrappable_legacy = has_preaccel_wrappable_node_summaries(
+            &cfg,
+            &relays,
+            std::slice::from_ref(&legacy_summary),
+        );
+        assert!(!summary_wrappable_legacy);
+        assert_eq!(
+            infer_effective_tun_mtu(&cfg, true, summary_wrappable_legacy),
+            9000
+        );
+
+        // Explicit DIRECT marker in legacy_dialer_proxy / raw_config is NOT a custom chain and stays wrappable.
+        let mut direct_node = legacy_node.clone();
+        direct_node.id = "n-direct".into();
+        direct_node.raw_config = serde_json::json!({
+            "name": "TW 直连",
+            "dialer-proxy": "DIRECT"
+        });
+        let mut direct_summary = legacy_summary.clone();
+        direct_summary.id = "n-direct".into();
+        direct_summary.legacy_dialer_proxy = Some("DIRECT".into());
+
+        assert!(has_preaccel_wrappable_nodes(
+            &cfg,
+            &relays,
+            &[legacy_node, direct_node],
+        ));
+        let summary_wrappable_direct = has_preaccel_wrappable_node_summaries(
+            &cfg,
+            &relays,
+            &[legacy_summary, direct_summary],
+        );
+        assert!(summary_wrappable_direct);
+        assert_eq!(
+            infer_effective_tun_mtu(&cfg, true, summary_wrappable_direct),
+            1400
         );
     }
 }

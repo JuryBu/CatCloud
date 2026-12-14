@@ -38,7 +38,7 @@ pub(super) fn select(
     };
     let eligible = |node: &ProxyNode| {
         node.enabled
-            && node.chain_dialer.is_none()
+            && !node.has_effective_chain_dialer()
             && !node.is_udp_only_transport()
             && (supports_ipv6 || !is_ipv6_only_node(node))
             && topology.node_names.contains_key(&node.id)

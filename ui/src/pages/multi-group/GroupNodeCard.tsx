@@ -23,6 +23,7 @@ import {
   resolveLatencyTestedAtMs,
 } from "../../utils/probeMetricsDisplay";
 import { getRegionLabel, resolveNodeRegionCode } from "../../utils/regions";
+import { getLegacyRawDialerProxy } from "../../utils/nodePreAccelDisposition";
 import { resolveNodePreAccelDisposition } from "../../utils/preaccelStatus";
 import { getNodeInstabilityBadgeInfo } from "../../utils/quickNodeSort";
 import type { SubscriptionAvailability } from "../../utils/subscriptionAvailability";
@@ -129,6 +130,7 @@ export interface GroupNodeCardProps {
   isTogglingPreAccel?: boolean;
   chainTargetLabel?: string | null;
   chainTargetTooltip?: string | null;
+  chainBrokenBadgeText?: string | null;
   subAvailability?: SubscriptionAvailability;
   chainDialerBroken?: boolean;
   nowMs?: number;
@@ -161,6 +163,7 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   isTogglingPreAccel = false,
   chainTargetLabel,
   chainTargetTooltip,
+  chainBrokenBadgeText,
   subAvailability = "healthy",
   chainDialerBroken = false,
   nowMs,
@@ -386,13 +389,18 @@ export const GroupNodeCard = memo(function GroupNodeCard({
           </span>
         )}
 
-        {node.chain_dialer && (() => {
+        {(() => {
+          const legacyDialerName = getLegacyRawDialerProxy(node);
+          const hasChain = Boolean(node.chain_dialer || legacyDialerName);
+          if (!hasChain) return null;
+          const isLegacyChain = !node.chain_dialer && Boolean(legacyDialerName);
           const isBrokenChain =
             chainDialerBroken || !chainTargetLabel || chainTargetLabel === "未解析";
           return (
             <span
               data-testid="group-card-chain-badge"
               data-chain-broken={isBrokenChain ? "true" : "false"}
+              data-chain-legacy={isLegacyChain ? "true" : "false"}
               title={
                 isBrokenChain
                   ? chainTargetTooltip || dict.groups.cardChainBrokenTooltip
@@ -411,7 +419,7 @@ export const GroupNodeCard = memo(function GroupNodeCard({
               )}
               <span className="truncate">
                 {isBrokenChain
-                  ? dict.groups.cardChainBrokenBadge
+                  ? chainBrokenBadgeText || dict.groups.cardChainBrokenBadge
                   : `链式 · ${chainTargetLabel}`}
               </span>
             </span>

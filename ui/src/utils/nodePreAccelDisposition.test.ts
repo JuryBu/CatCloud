@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   formatCompactNodeName,
+  getLegacyRawDialerProxy,
   getNextPreAccelOverrideCycle,
   isIpv6OnlyNode,
   resolveNodePreAccelDisposition,
@@ -351,4 +352,56 @@ test("chained landing nodes skip direct domestic pre-acceleration even when prea
   // When preaccel is globally disabled, still reports disabled cleanly
   const dispOff = resolveNodePreAccelDisposition(chainedByNode, false, true, true);
   assert.equal(dispOff.kind, "disabled");
+});
+
+test("legacy raw_config dialer-proxy nodes also skip direct domestic pre-acceleration", () => {
+  const legacyHyphen = {
+    protocol: "ss",
+    port: 8443,
+    is_443_native: false,
+    preaccel_eligible: true,
+    preaccel_override: null,
+    chain_dialer: null,
+    raw_config: { "dialer-proxy": "FrontHop-VLESS" },
+  };
+  assert.equal(getLegacyRawDialerProxy(legacyHyphen), "FrontHop-VLESS");
+  const disp = resolveNodePreAccelDisposition(legacyHyphen, true, true, true);
+  assert.equal(disp.kind, "skipped_chained");
+  assert.equal(disp.canAccelerate, false);
+  assert.equal(disp.overrideToggleable, false);
+  assert.equal(getNextPreAccelOverrideCycle(legacyHyphen, true), null);
+
+  const legacyUnderscore = {
+    ...legacyHyphen,
+    raw_config: { dialer_proxy: "FrontGroup" },
+  };
+  assert.equal(getLegacyRawDialerProxy(legacyUnderscore), "FrontGroup");
+  assert.equal(resolveNodePreAccelDisposition(legacyUnderscore, true, true, true).kind, "skipped_chained");
+
+  const directRaw = {
+    ...legacyHyphen,
+    raw_config: { "dialer-proxy": "DIRECT" },
+  };
+  assert.equal(getLegacyRawDialerProxy(directRaw), null);
+  assert.equal(resolveNodePreAccelDisposition(directRaw, true, true, true).kind, "active_relayed");
+
+  // Pre-acceleration built-in targets and explicit DIRECT override stale dialer_proxy aliases
+  for (const builtinTarget of [
+    "direct",
+    "⚡ 国内预加速入口",
+    "🔄 预加速自动双活",
+    "⚖️ 预加速多云均衡",
+    "🎯 预加速亲和 · 腾讯云443",
+  ]) {
+    const builtinNode = {
+      ...legacyHyphen,
+      raw_config: { "dialer-proxy": builtinTarget, dialer_proxy: "Stale-Front" },
+    };
+    assert.equal(
+      getLegacyRawDialerProxy(builtinNode),
+      null,
+      `should ignore preaccel/DIRECT target: ${builtinTarget}`
+    );
+    assert.equal(resolveNodePreAccelDisposition(builtinNode, true, true, true).kind, "active_relayed");
+  }
 });

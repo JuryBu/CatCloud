@@ -374,6 +374,49 @@ function resolvePrimaryEffectiveAffinityRelay(
  * - Overseas direct `:443` nodes (`entry_is_cn === false` or unclassified) automatically receive
  *   domestic `:443` pre-acceleration.
  */
+const PREACCEL_DIALER_TARGETS = new Set([
+  "⚡ 国内预加速入口",
+  "🔄 预加速自动双活",
+  "⚖️ 预加速多云均衡",
+]);
+const PREACCEL_AFFINITY_PREFIX = "🎯 预加速亲和 · ";
+
+/**
+ * Extract a custom legacy `raw_config["dialer-proxy"]` / `dialer_proxy` target name when no
+ * structured `chain_dialer` is set, mirroring `catcloud_core::models::extract_legacy_raw_dialer_proxy`.
+ */
+export function getLegacyRawDialerProxy(
+  node: Pick<NodePreAccelInput, "chain_dialer" | "raw_config"> | null | undefined
+): string | null {
+  if (!node || node.chain_dialer) {
+    return null;
+  }
+  const raw = node.raw_config;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of ["dialer-proxy", "dialer_proxy"] as const) {
+    const val = obj[key];
+    if (typeof val !== "string") {
+      continue;
+    }
+    const trimmed = val.trim();
+    if (!trimmed) {
+      continue;
+    }
+    if (
+      trimmed.toUpperCase() === "DIRECT" ||
+      PREACCEL_DIALER_TARGETS.has(trimmed) ||
+      trimmed.startsWith(PREACCEL_AFFINITY_PREFIX)
+    ) {
+      return null;
+    }
+    return trimmed;
+  }
+  return null;
+}
+
 export function resolveNodePreAccelDisposition(
   node: NodePreAccelInput | null | undefined,
   preaccelEnabled: boolean,
@@ -392,14 +435,16 @@ export function resolveNodePreAccelDisposition(
       overrideToggleable: false,
     };
   }
-  if (node.chain_dialer) {
+  const legacyDialer = getLegacyRawDialerProxy(node);
+  if (node.chain_dialer || legacyDialer) {
     return {
       kind: "skipped_chained",
       tone: "accent",
       badgeText: "前置接力",
       shortTag: "",
-      detailText:
-        "当前落地节点已配置前置接力，跳过直接套用国内 443 提速（由前置节点或前置组自身按策略走国内提速）。",
+      detailText: legacyDialer
+        ? `当前落地节点带有配置级前置接力（dialer-proxy: ${legacyDialer}），跳过直接套用国内 443 提速（由前置节点自身按策略走国内提速）。`
+        : "当前落地节点已配置前置接力，跳过直接套用国内 443 提速（由前置节点或前置组自身按策略走国内提速）。",
       canAccelerate: false,
       overrideToggleable: false,
     };
@@ -566,7 +611,7 @@ export function getNextPreAccelOverrideCycle(
   skip443Native: boolean,
   enabledRelays?: readonly PreAccelAffinityRelayRef[]
 ): { nextMode: PreAccelOverrideMode; toastLabel: string } | null {
-  if (node.chain_dialer) {
+  if (node.chain_dialer || getLegacyRawDialerProxy(node)) {
     return null;
   }
   if (node.preaccel_override === true || node.preaccel_override === false) {

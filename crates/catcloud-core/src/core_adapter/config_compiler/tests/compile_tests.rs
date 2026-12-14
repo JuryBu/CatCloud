@@ -1905,3 +1905,312 @@ fn stage42_multicast_tcp_reject_rules_precede_udp_direct_and_survive_override() 
         "multicast safety rules must be pinned ahead of overridden user rules"
     );
 }
+
+#[test]
+fn preaccel_enabled_preserves_legacy_raw_dialer_proxy_and_wraps_front_hop_instead() {
+    let mut front = sample_node("n-front", "FrontHop-VLESS", 8443, false);
+    front.sub_id = "sub-1".into();
+    let mut land_hyphen = sample_node("n-land-1", "Landing-Hyphen", 8443, false);
+    land_hyphen.sub_id = "sub-1".into();
+    land_hyphen.raw_config["dialer-proxy"] = serde_json::json!("FrontHop-VLESS");
+
+    let mut land_under = sample_node("n-land-2", "Landing-Underscore", 8443, false);
+    land_under.sub_id = "sub-1".into();
+    land_under.raw_config["dialer_proxy"] = serde_json::json!("FrontHop-VLESS");
+
+    let mut cfg = AppConfig::default();
+    cfg.preaccel.enabled = true;
+    cfg.preaccel.skip_443_native = true;
+
+    let relays = vec![sample_relay("r1", "Relay-CN", "198.51.100.88", 10)];
+    let nodes = vec![front, land_hyphen, land_under];
+    let ports = sample_ports();
+    let empty = HashMap::new();
+
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &[],
+        relays: &relays,
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("compile with preaccel and legacy dialer-proxy");
+    assert!(compiled.validation.ok, "issues: {:?}", compiled.validation.issues);
+
+    let proxies = compiled.value["proxies"].as_sequence().unwrap();
+    let p_front = proxies.iter().find(|p| p["name"] == "FrontHop-VLESS").unwrap();
+    let p_land1 = proxies.iter().find(|p| p["name"] == "Landing-Hyphen").unwrap();
+    let p_land2 = proxies.iter().find(|p| p["name"] == "Landing-Underscore").unwrap();
+
+    assert_eq!(
+        p_front["dialer-proxy"].as_str(),
+        Some(PREACCEL_SELECT_GROUP_NAME),
+        "front hop should still be accelerated by domestic :443"
+    );
+    assert_eq!(
+        p_land1["dialer-proxy"].as_str(),
+        Some("FrontHop-VLESS"),
+        "preaccel must NOT overwrite legacy raw_config dialer-proxy"
+    );
+    assert_eq!(
+        p_land2["dialer-proxy"].as_str(),
+        Some("FrontHop-VLESS"),
+        "underscore dialer_proxy must be normalized to dialer-proxy and preserved"
+    );
+    assert!(p_land2.get("dialer_proxy").is_none());
+}
+
+#[test]
+fn legacy_dialer_proxy_referencing_conditional_pool_strips_self_from_group_to_avoid_cycle() {
+    let front = sample_node("n-front", "HK-Front", 443, true);
+    let mut land = sample_node("n-land", "TW-Land", 8443, false);
+    land.raw_config["dialer-proxy"] = serde_json::json!("Cond-Front-Pool");
+
+    let cond_group = MultiGroup {
+        id: "g-cond".into(),
+        name: "Cond-Front-Pool".into(),
+        mode: MultiGroupMode::ConditionalPool,
+        member_node_ids: vec!["n-front".into(), "n-land".into()],
+        ..Default::default()
+    };
+    let main_group = MultiGroup {
+        id: "g-main".into(),
+        name: "Main-Group".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-land".into()],
+        active_node_id: Some("n-land".into()),
+        ..Default::default()
+    };
+
+    let mut cfg = AppConfig::default();
+    cfg.active_group_id = Some("g-main".into());
+    let nodes = vec![front, land];
+    let groups = vec![cond_group, main_group];
+    let ports = sample_ports();
+    let empty = HashMap::new();
+
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("compile legacy dialer-proxy referencing conditional pool");
+    assert!(compiled.validation.ok, "issues: {:?}", compiled.validation.issues);
+
+    let pg = compiled.value["proxy-groups"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "Cond-Front-Pool")
+        .expect("Cond-Front-Pool present");
+    let members: Vec<&str> = pg["proxies"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(members.contains(&"HK-Front"));
+    assert!(
+        !members.contains(&"TW-Land"),
+        "legacy landing node must be stripped from its referenced relay group to prevent cycle"
+    );
+}
+
+#[test]
+fn legacy_dialer_proxy_unified_validation_cycle_circuit_open_whitespace_and_tun_mtu() {
+    // 1. Pure legacy 2-node cycle (`CycA <-> CycB`) must strip both and emit Warnings (NOT fatal Error).
+    let mut cyc_a = sample_node("n-cyc-a", "CycA", 8443, false);
+    cyc_a.sub_id = "sub-1".into();
+    cyc_a.raw_config["dialer-proxy"] = serde_json::json!("CycB");
+    let mut cyc_b = sample_node("n-cyc-b", "CycB", 8443, false);
+    cyc_b.sub_id = "sub-1".into();
+    cyc_b.raw_config["dialer-proxy"] = serde_json::json!("CycA");
+
+    // 2. Legacy target pointing to a CircuitOpen multi-group must be stripped with Warning.
+    let mut hk_ok = sample_node("n-hk-ok", "HK-Front", 443, true);
+    hk_ok.sub_id = "sub-1".into();
+    let open_group = MultiGroup {
+        id: "g-open".into(),
+        name: "Open-Relay-Group".into(),
+        mode: MultiGroupMode::StickyBest,
+        state: MultiGroupState::CircuitOpen,
+        fallback_policy: FallbackPolicy::StrictCircuitBreak,
+        member_node_ids: vec!["n-hk-ok".into()],
+        active_node_id: Some("REJECT".into()),
+        ..Default::default()
+    };
+    let mut land_open = sample_node("n-land-open", "Land-OpenGrp", 8443, false);
+    land_open.sub_id = "sub-1".into();
+    land_open.raw_config["dialer-proxy"] = serde_json::json!("Open-Relay-Group");
+
+    // 3. Valid legacy node with leading/trailing whitespace around target name must trim and clamp TUN MTU <= 1400.
+    let mut land_ws = sample_node("n-land-ws", "Land-Trimmed", 8443, false);
+    land_ws.sub_id = "sub-1".into();
+    land_ws.raw_config["dialer-proxy"] = serde_json::json!("  HK-Front  ");
+
+    // 4. Ambiguous cross-sub legacy target must be stripped with Warning.
+    let mut dup1 = sample_node("n-dup1", "SharedDup", 443, true);
+    dup1.sub_id = "sub-2".into();
+    let mut dup2 = sample_node("n-dup2", "SharedDup", 443, true);
+    dup2.sub_id = "sub-3".into();
+    let mut land_ambig = sample_node("n-land-ambig", "Land-Ambig", 8443, false);
+    land_ambig.sub_id = "sub-4".into();
+    land_ambig.raw_config["dialer-proxy"] = serde_json::json!("SharedDup");
+
+    let mut cfg = AppConfig::default();
+    cfg.preaccel.enabled = false;
+    cfg.tun.enabled = true;
+    cfg.tun.mtu = 1500;
+
+    let nodes = vec![cyc_a, cyc_b, hk_ok, land_open, land_ws, dup1, dup2, land_ambig];
+    let groups = vec![open_group];
+    let ports = sample_ports();
+    let empty = HashMap::new();
+
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("compile unified legacy validation");
+
+    assert!(
+        compiled.validation.ok,
+        "legacy cycle/open/ambig must emit Warning (not fatal Error), got: {:?}",
+        compiled.validation.issues
+    );
+    let warn_count = compiled
+        .validation
+        .issues
+        .iter()
+        .filter(|i| i.code == "invalid_chain_dialer_target")
+        .count();
+    assert!(
+        warn_count >= 4,
+        "expected >=4 invalid_chain_dialer_target warnings (cycA, cycB, open, ambig), got {warn_count}: {:?}",
+        compiled.validation.issues
+    );
+
+    let proxies = compiled.value["proxies"].as_sequence().unwrap();
+    let find_p = |name: &str| proxies.iter().find(|p| p["name"] == name).unwrap();
+    assert!(find_p("CycA").get("dialer-proxy").is_none());
+    assert!(find_p("CycB").get("dialer-proxy").is_none());
+    assert!(find_p("Land-OpenGrp").get("dialer-proxy").is_none());
+    assert!(find_p("Land-Ambig").get("dialer-proxy").is_none());
+    assert_eq!(find_p("Land-Trimmed")["dialer-proxy"].as_str(), Some("HK-Front"));
+    assert_eq!(compiled.stats.dialer_wrapped_proxies, 1);
+    assert!(
+        compiled.stats.effective_tun_mtu <= 1400,
+        "valid legacy dialer-proxy must clamp TUN MTU <= 1400, got {}",
+        compiled.stats.effective_tun_mtu
+    );
+}
+
+#[test]
+fn legacy_compiler_rejects_duplicate_groups_one_node_one_group_and_avoids_false_cycle_from_disabled_same_sub() {
+    // 1. Two multi-groups with identical name "DupPool" -> MUST be rejected as ambiguous (no guessing).
+    let front_ok = sample_node("n-f-ok", "CleanFront", 443, true);
+    let g_dup_1 = MultiGroup {
+        id: "g-dup-1".into(),
+        name: "DupPool".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-f-ok".into()],
+        active_node_id: Some("n-f-ok".into()),
+        ..Default::default()
+    };
+    let g_dup_2 = MultiGroup {
+        id: "g-dup-2".into(),
+        name: "DupPool".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-f-ok".into()],
+        active_node_id: Some("n-f-ok".into()),
+        ..Default::default()
+    };
+    let mut land_dup_grp = sample_node("n-land-dg", "Land-DupGrp", 8443, false);
+    land_dup_grp.sub_id = "sub-x".into();
+    land_dup_grp.raw_config["dialer-proxy"] = serde_json::json!("DupPool");
+
+    // 2. One enabled node + one multi-group sharing the same name "OneCollision" -> MUST be ambiguous.
+    let mut node_col = sample_node("n-col", "OneCollision", 443, true);
+    node_col.sub_id = "sub-col".into();
+    let grp_col = MultiGroup {
+        id: "g-col".into(),
+        name: "OneCollision".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-f-ok".into()],
+        active_node_id: Some("n-f-ok".into()),
+        ..Default::default()
+    };
+    let mut land_col = sample_node("n-land-col", "Land-OneCol", 8443, false);
+    land_col.sub_id = "sub-col".into();
+    land_col.raw_config["dialer-proxy"] = serde_json::json!("OneCollision");
+
+    // 3. Same-sub disabled node "HK" + global group "HK" containing A + healthy structured B -> A:
+    //    A's legacy "HK" resolves to NotFound (stripped), and B MUST NOT be falsely flagged cyclic!
+    let mut hk_disabled = sample_node("n-hk-dis", "HK", 443, true);
+    hk_disabled.sub_id = "sub-dis".into();
+    hk_disabled.enabled = false;
+    let mut node_a = sample_node("n-a", "Node-A", 443, true);
+    node_a.sub_id = "sub-dis".into();
+    node_a.raw_config["dialer-proxy"] = serde_json::json!("HK");
+    let mut node_b = sample_node("n-b", "Node-B", 8443, false);
+    node_b.sub_id = "sub-dis".into();
+    node_b.chain_dialer = Some(ChainDialerTarget::Node {
+        node_id: "n-a".into(),
+    });
+    let grp_hk = MultiGroup {
+        id: "g-hk-global".into(),
+        name: "HK".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n-a".into()],
+        active_node_id: Some("n-a".into()),
+        ..Default::default()
+    };
+
+    let cfg = AppConfig::default();
+    let nodes = vec![front_ok, land_dup_grp, node_col, land_col, hk_disabled, node_a, node_b];
+    let groups = vec![g_dup_1, g_dup_2, grp_col, grp_hk];
+    let ports = sample_ports();
+    let empty = HashMap::new();
+
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("compile disambiguation guard test");
+
+    assert!(compiled.validation.ok, "issues: {:?}", compiled.validation.issues);
+    let proxies = compiled.value["proxies"].as_sequence().unwrap();
+    let find_p = |name: &str| proxies.iter().find(|p| p["name"] == name).unwrap();
+    assert!(find_p("Land-DupGrp").get("dialer-proxy").is_none());
+    assert!(find_p("Land-OneCol").get("dialer-proxy").is_none());
+    assert!(find_p("Node-A").get("dialer-proxy").is_none());
+    assert_eq!(
+        find_p("Node-B")["dialer-proxy"].as_str(),
+        Some("Node-A"),
+        "healthy structured Node-B -> Node-A must NOT be killed by a false cycle when Node-A's legacy target is NotFound"
+    );
+}
