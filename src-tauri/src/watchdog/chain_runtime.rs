@@ -53,9 +53,10 @@ pub(super) struct CrossCloudTarget {
 struct Incidents {
     observed: HashMap<String, (String, Instant)>,
     single_exit_suspects: HashMap<(u64, String, String), Instant>,
+    cleared_stale_reviews: HashMap<(u64, String, String), Instant>,
     epoch: Option<(u64, u64)>,
     request: Option<(TopologyVersion, Instant, CrossCloudTarget)>,
-    reviewing: Option<(TopologyVersion, Instant, String)>,
+    reviewing: Option<(TopologyVersion, Instant, String, Option<String>)>,
     last_forced: Option<Instant>,
 }
 
@@ -72,7 +73,29 @@ impl Incidents {
             || self
                 .reviewing
                 .as_ref()
-                .is_some_and(|(expected, at, name)| current(*expected, *at, name))
+                .is_some_and(|(expected, at, name, _)| current(*expected, *at, name))
+    }
+
+    fn stale_review_cleared(
+        &mut self,
+        version: TopologyVersion,
+        cloud: &str,
+        node: &str,
+        now: Instant,
+    ) -> bool {
+        let epoch = (version.core_session_id, version.topology_gen);
+        if self.epoch != Some(epoch) {
+            return false;
+        }
+        self.cleared_stale_reviews.retain(|(sel_gen, _, _), at| {
+            *sel_gen == version.route_selection_gen
+                && now.saturating_duration_since(*at) <= INCIDENT_WINDOW
+        });
+        self.cleared_stale_reviews.contains_key(&(
+            version.route_selection_gen,
+            cloud.to_owned(),
+            node.to_owned(),
+        ))
     }
 
     #[cfg(test)]
@@ -171,7 +194,10 @@ impl Incidents {
             return None;
         }
         self.last_forced = Some(now);
-        self.reviewing = Some((version, at, target.cloud_id.clone()));
+        let stale_node = target
+            .stale_suspected_at
+            .map(|_| target.node_id.clone());
+        self.reviewing = Some((version, at, target.cloud_id.clone(), stale_node));
         Some(target)
     }
 }
@@ -279,14 +305,48 @@ impl ChainRuntime {
             .is_ok_and(|incidents| incidents.pending(version, cloud, Instant::now()))
     }
 
+    pub(super) fn stale_review_already_cleared(
+        &self,
+        version: TopologyVersion,
+        cloud: &str,
+        node: &str,
+    ) -> bool {
+        self.incidents.lock().is_ok_and(|mut incidents| {
+            incidents.stale_review_cleared(version, cloud, node, Instant::now())
+        })
+    }
+
     pub(super) fn finish_cloud_review(&self, version: TopologyVersion) {
+        self.finish_cloud_review_with_stale_clearance(version, false);
+    }
+
+    pub(super) fn finish_cloud_review_with_stale_clearance(
+        &self,
+        version: TopologyVersion,
+        mark_stale_cleared: bool,
+    ) {
+        let now = Instant::now();
         if let Ok(mut incidents) = self.incidents.lock() {
             if incidents
                 .reviewing
                 .as_ref()
-                .is_some_and(|(expected, _, _)| *expected == version)
+                .is_some_and(|(expected, _, _, _)| *expected == version)
             {
-                incidents.reviewing = None;
+                if let Some((expected, _, cloud_id, Some(stale_node))) = incidents.reviewing.take()
+                {
+                    if mark_stale_cleared {
+                        incidents
+                            .cleared_stale_reviews
+                            .retain(|(sel_gen, _, _), at| {
+                                *sel_gen == expected.route_selection_gen
+                                    && now.saturating_duration_since(*at) <= INCIDENT_WINDOW
+                            });
+                        incidents.cleared_stale_reviews.insert(
+                            (expected.route_selection_gen, cloud_id, stale_node),
+                            now,
+                        );
+                    }
+                }
             }
         }
     }

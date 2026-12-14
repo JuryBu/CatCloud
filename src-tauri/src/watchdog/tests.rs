@@ -15,7 +15,8 @@ use crate::commands;
 use super::WATCHDOG_STORM_WAKE_COOLDOWN;
 use super::policy::{
     DualProbeHealth, PreSwitchGateAction, WatchdogFailoverTrigger, WatchdogTickDecision,
-    build_watchdog_candidate_traces, build_watchdog_cooldown_entries,
+    WatchdogTraceContext, build_watchdog_candidate_traces,
+    build_watchdog_candidate_traces_with_context, build_watchdog_cooldown_entries,
     choose_verified_candidate_from_probes, classify_dual_probe_health,
     collect_enabled_group_member_ids, collect_enabled_group_member_ids_from_summaries,
     dual_health_to_runtime, evaluate_pre_switch_gate_for_trigger, evaluate_storm_assisted_tick,
@@ -23,7 +24,8 @@ use super::policy::{
     format_dual_probe_summary, format_trigger_reason, format_watchdog_decision_log_line,
     has_verified_fast_clean_standby, node_entry_needs_high_throughput_recovery,
     prioritize_watchdog_failover_candidates, record_watchdog_decision_event_and_persist,
-    resolve_effective_watchdog_switch_close_policy, resolve_l1_stall_override_trigger,
+    resolve_effective_watchdog_cooldown_elapsed, resolve_effective_watchdog_switch_close_policy,
+    resolve_l1_stall_override_trigger,
     resolve_watchdog_switch_close_policy, should_run_high_throughput_recovery_refresh,
     should_skip_tick_after_wake, should_suppress_watchdog_for_high_throughput,
     sustained_upload_tier, trigger_allows_strict_circuit_break_reject,
@@ -1786,4 +1788,498 @@ fn relay_dial_failure_extractor_and_tracker_catch_real_mihomo_timeout_and_ignore
     assert!(s3.is_none());
     assert!(r3.is_none(), "3rd DIRECT error triggering ISP outage suppression must NOT wake relay guard");
     assert!(direct_tracker.drain_pending_relay_dial_alerts(t0 + Duration::from_secs(3)).is_empty());
+}
+
+#[test]
+fn bad_backup_emergency_escape_breaks_90s_cooldown_trap_with_rate_limit_and_keeps_first_strike_safe() {
+    let t0 = Instant::now();
+    let degraded = DualProbeHealth::Degraded {
+        passed_delay_ms: 190,
+        failed_source: "Cloudflare",
+    };
+
+    // 1. Normal cooldown elapsed always passes without consuming an emergency escape.
+    assert_eq!(
+        resolve_effective_watchdog_cooldown_elapsed(
+            true,
+            false,
+            Some(Duration::from_secs(90)),
+            degraded,
+            true,
+            0,
+            None,
+            t0,
+        ),
+        (true, false)
+    );
+
+    // 2. All-candidates-failed 180s backoff (`in_group_backoff=true`) or non-switch holds
+    //    (`switched_into_active_elapsed=None`) MUST NEVER trigger emergency escape (B-P0-1).
+    assert_eq!(
+        resolve_effective_watchdog_cooldown_elapsed(
+            false,
+            true,
+            Some(Duration::from_secs(30)),
+            degraded,
+            true,
+            2,
+            None,
+            t0,
+        ),
+        (false, false)
+    );
+    assert_eq!(
+        resolve_effective_watchdog_cooldown_elapsed(
+            false,
+            false,
+            None,
+            degraded,
+            true,
+            2,
+            None,
+            t0,
+        ),
+        (false, false)
+    );
+
+    // 3. Settling guard: inside first 25s after cutover (e.g. 21s), never escape yet.
+    assert_eq!(
+        resolve_effective_watchdog_cooldown_elapsed(
+            false,
+            false,
+            Some(Duration::from_secs(21)),
+            degraded,
+            true,
+            1,
+            None,
+            t0,
+        ),
+        (false, false)
+    );
+
+    // 4. After >=25s settling on a genuinely newly-switched backup: Degraded + storm, TotalFailure,
+    //    or repeated >=2 storm strikes escape immediately instead of trapping for 90s.
+    assert_eq!(
+        resolve_effective_watchdog_cooldown_elapsed(
+            false,
+            false,
+            Some(Duration::from_secs(25)),
+            degraded,
+            true,
+            0,
+            None,
+            t0,
+        ),
+        (true, true)
+    );
+    assert_eq!(
+        resolve_effective_watchdog_cooldown_elapsed(
+            false,
+            false,
+            Some(Duration::from_secs(30)),
+            DualProbeHealth::TotalFailure,
+            false,
+            0,
+            None,
+            t0,
+        ),
+        (true, true)
+    );
+    assert_eq!(
+        resolve_effective_watchdog_cooldown_elapsed(
+            false,
+            false,
+            Some(Duration::from_secs(30)),
+            DualProbeHealth::FullHealthy(140),
+            true,
+            1, // +1 current strike => 2 >= threshold
+            None,
+            t0,
+        ),
+        (true, true)
+    );
+
+    // 5. First self-healed FullHealthy jitter (no prior strikes) or plain Degraded without storm
+    //    MUST still respect the full cooldown so transient spikes do not flap.
+    assert_eq!(
+        resolve_effective_watchdog_cooldown_elapsed(
+            false,
+            false,
+            Some(Duration::from_secs(30)),
+            DualProbeHealth::FullHealthy(140),
+            true,
+            0,
+            None,
+            t0,
+        ),
+        (false, false)
+    );
+    assert_eq!(
+        resolve_effective_watchdog_cooldown_elapsed(
+            false,
+            false,
+            Some(Duration::from_secs(30)),
+            degraded,
+            false,
+            0,
+            None,
+            t0,
+        ),
+        (false, false)
+    );
+
+    // 6. Rate-limit guard + multi-tick state machine chain: T=0 switch into dud -> T=21s blocked
+    //    -> T=25s escape #1 (budget 1/2) -> T=65s escape #2 (budget 2/2) -> T=95s blocked by cap
+    //    -> T=185s budget reopens cleanly.
+    let mut escapes = VecDeque::new();
+    let mut strikes = VecDeque::new();
+    let mut fails = 0u32;
+    let mut deg = 0u32;
+    let alert_21 = SessionStormAlert {
+        group_name: "台湾多选组".into(),
+        burst_count: 10,
+        window_secs: 10,
+        triggered_at: t0 + Duration::from_secs(21),
+    };
+    let (cd21, esc21) = resolve_effective_watchdog_cooldown_elapsed(
+        false,
+        false,
+        Some(Duration::from_secs(21)),
+        degraded,
+        true,
+        strikes.len(),
+        Some(&escapes),
+        t0 + Duration::from_secs(21),
+    );
+    assert_eq!((cd21, esc21), (false, false));
+    assert_eq!(
+        evaluate_storm_assisted_tick(
+            degraded,
+            Some(&alert_21),
+            &mut fails,
+            &mut deg,
+            2,
+            cd21,
+            &mut strikes,
+            t0 + Duration::from_secs(21),
+        ),
+        WatchdogTickDecision::HoldCooldown
+    );
+
+    let alert_25 = SessionStormAlert {
+        group_name: "台湾多选组".into(),
+        burst_count: 12,
+        window_secs: 10,
+        triggered_at: t0 + Duration::from_secs(25),
+    };
+    let (cd25, esc25) = resolve_effective_watchdog_cooldown_elapsed(
+        false,
+        false,
+        Some(Duration::from_secs(25)),
+        degraded,
+        true,
+        strikes.len(),
+        Some(&escapes),
+        t0 + Duration::from_secs(25),
+    );
+    assert_eq!((cd25, esc25), (true, true));
+    assert!(matches!(
+        evaluate_storm_assisted_tick(
+            degraded,
+            Some(&alert_25),
+            &mut fails,
+            &mut deg,
+            2,
+            cd25,
+            &mut strikes,
+            t0 + Duration::from_secs(25),
+        ),
+        WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::RepeatedSessionStorm { .. })
+    ));
+    escapes.push_back(t0 + Duration::from_secs(25));
+    escapes.push_back(t0 + Duration::from_secs(65));
+    assert_eq!(
+        resolve_effective_watchdog_cooldown_elapsed(
+            false,
+            false,
+            Some(Duration::from_secs(30)),
+            degraded,
+            true,
+            0,
+            Some(&escapes),
+            t0 + Duration::from_secs(95),
+        ),
+        (false, false)
+    );
+    // Once the older escape expires (>180s), budget reopens cleanly.
+    assert_eq!(
+        resolve_effective_watchdog_cooldown_elapsed(
+            false,
+            false,
+            Some(Duration::from_secs(30)),
+            degraded,
+            true,
+            0,
+            Some(&escapes),
+            t0 + Duration::from_secs(210),
+        ),
+        (true, true)
+    );
+    // Counterexample (B-P1-R2-1): after a failed escape attempt keeps the current node and clears
+    // `last_actual_switch_into_node`, a subsequent storm 12s later (`None`) MUST NOT re-trigger
+    // emergency escape inside the 90s cooldown window.
+    assert_eq!(
+        resolve_effective_watchdog_cooldown_elapsed(
+            false,
+            false,
+            None,
+            degraded,
+            true,
+            0,
+            Some(&escapes),
+            t0 + Duration::from_secs(222),
+        ),
+        (false, false)
+    );
+}
+
+#[test]
+fn candidate_traces_explain_priority_keys_accurately_and_never_misattribute() {
+    use catcloud_core::core_adapter::config_compiler::{
+        CompiledDialerBinding, CompiledRoutingTopology,
+    };
+
+    let now = Instant::now();
+    let mk_node = |id: &str, name: &str, sub: &str, host: &str, bare_direct: bool| ProxyNode {
+        id: id.into(),
+        name: name.into(),
+        sub_id: sub.into(),
+        protocol: "trojan".into(),
+        server: host.into(),
+        port: 443,
+        enabled: true,
+        multiplier: 1.0,
+        entry_direct_verified: bare_direct,
+        ..Default::default()
+    };
+    let nodes = vec![
+        mk_node("tw-05", "台湾 05 | 2x", "sub-ys2", "2xp.example.test", false),
+        mk_node("tw-07", "台湾 07 | 2x (2)", "sub-ys2", "2xp.example.test", false),
+        mk_node("tw-06", "台湾 06 | 2x", "sub-ys1", "2xp.example.test", false),
+        mk_node("tw-03-a", "台湾 03 [A]", "sub-ys1", "any.example.test", false),
+        mk_node("tw-02-a", "台湾 02 [A]", "sub-ys1", "any.example.test", false),
+        mk_node("tw-bare", "台湾 Bare", "sub-other", "bare.example.test", true),
+        mk_node("tw-l1", "台湾 L1Cool", "sub-other", "l1.example.test", false),
+        mk_node("tw-exp", "台湾 Expired", "sub-exp", "exp.example.test", false),
+        mk_node("tw-alt", "台湾 AltSub", "sub-ys2", "alt.example.test", false),
+    ];
+    let group = MultiGroup {
+        id: "grp-tw".into(),
+        name: "台湾多选组".into(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: nodes.iter().map(|n| n.id.clone()).collect(),
+        active_node_id: Some("tw-05".into()),
+        ..Default::default()
+    };
+    let mut snaps = HashMap::new();
+    for (id, ms) in [
+        ("tw-05", 130.0),
+        ("tw-07", 120.0),
+        ("tw-06", 152.0),
+        ("tw-03-a", 160.0),
+        ("tw-02-a", 187.0),
+        ("tw-bare", 95.0),
+        ("tw-l1", 100.0),
+        ("tw-exp", 90.0),
+        ("tw-alt", 110.0),
+    ] {
+        snaps.insert(
+            id.to_string(),
+            ProbeSnapshot {
+                node_id: id.to_string(),
+                ok: true,
+                latency_ms: Some(ms),
+                google_clean: Some(true),
+                ..Default::default()
+            },
+        );
+    }
+    let mut topology = CompiledRoutingTopology::default();
+    for n in &nodes {
+        topology.node_names.insert(n.id.clone(), n.name.clone());
+        let b = if n.entry_direct_verified {
+            CompiledDialerBinding::Direct
+        } else {
+            CompiledDialerBinding::GlobalPreAccel
+        };
+        topology.bindings.insert(n.id.clone(), b);
+    }
+    let effective_ids: HashSet<String> = nodes
+        .iter()
+        .filter(|n| n.id != "tw-exp")
+        .map(|n| n.id.clone())
+        .collect();
+    let mut ranked_buckets: HashMap<String, u8> =
+        nodes.iter().map(|n| (n.id.clone(), 0u8)).collect();
+    ranked_buckets.insert("tw-06".into(), 1u8); // rank_bucket 1 vs selected 0
+    let shortlisted: HashSet<String> = [
+        "tw-03-a", "tw-02-a", "tw-07", "tw-06", "tw-bare", "tw-alt",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let probed_results = vec![
+        (
+            ("tw-03-a".to_string(), "台湾 03 [A]".to_string()),
+            DualProbeHealth::TotalFailure,
+        ),
+        (
+            ("tw-02-a".to_string(), "台湾 02 [A]".to_string()),
+            DualProbeHealth::FullHealthy(187),
+        ),
+    ];
+    let empty_switched = HashSet::new();
+
+    // Case A: RepeatedSessionStorm with full context ->
+    //   - `tw-07` (same host, bucket 0) accurately cites 同入口主机 + 风暴避险
+    //   - `tw-06` (bucket 1 > selected bucket 0) cites 实时健康池优先档位 (NOT skipped to same-host!)
+    //   - `tw-bare` (forced_bare_direct) cites 裸直连入口优先级 (NOT misattributed!)
+    //   - `tw-l1` (in l1_stall_cooldown) is `skipped_cooldown`, NOT `skipped_unprobed`!
+    //   - `tw-exp` (not in effective_ids) is `skipped_unavailable`, NOT `skipped_unprobed`!
+    //   - `tw-03-a` charged in pool says 已记入退避冷却.
+    let mut pool_charged = NodeHealthPool::new();
+    pool_charged.record_probe_result("tw-03-a", RuntimeDualHealth::Failed, None, now);
+    pool_charged.record_l1_stall_cooldown("tw-l1", now);
+    let storm_ctx = WatchdogTraceContext {
+        trigger: WatchdogFailoverTrigger::RepeatedSessionStorm {
+            burst_count: 10,
+            window_secs: 10,
+            strikes_in_window: 2,
+        },
+        preaccel_active: true,
+        enabled_relays: &[],
+        topology: &topology,
+        groups: &[group.clone()],
+        effective_node_ids: &effective_ids,
+        ranked_buckets: &ranked_buckets,
+        shortlisted_candidate_ids: &shortlisted,
+    };
+    let traces = build_watchdog_candidate_traces_with_context(
+        &group,
+        &nodes,
+        &snaps,
+        &pool_charged,
+        now,
+        "tw-05",
+        &empty_switched,
+        &probed_results,
+        None,
+        Some("tw-02-a"),
+        Some(&storm_ctx),
+    );
+    let find = |id: &str| traces.iter().find(|t| t.node_id == id).unwrap();
+    assert!(find("tw-07").reason.contains("同入口主机") && find("tw-07").reason.contains("风暴避险"));
+    assert!(
+        find("tw-06").reason.contains("实时健康池优先档位"),
+        "rank_bucket difference must win before provider_penalty, got: {}",
+        find("tw-06").reason
+    );
+    assert!(
+        find("tw-bare").reason.contains("裸直连入口"),
+        "forced_bare_direct must be attributed accurately, got: {}",
+        find("tw-bare").reason
+    );
+    assert_eq!(find("tw-l1").status, "skipped_cooldown");
+    assert_eq!(find("tw-exp").status, "skipped_unavailable");
+    assert!(find("tw-03-a").reason.contains("已记入退避冷却"));
+
+    // Case B: SustainedDegraded (diversify_provider == false!) MUST NEVER falsely claim 风暴避险.
+    let degraded_ctx = WatchdogTraceContext {
+        trigger: WatchdogFailoverTrigger::SustainedDegraded {
+            degraded_rounds: 4,
+            failed_source: "Cloudflare",
+        },
+        ..storm_ctx
+    };
+    let traces_deg = build_watchdog_candidate_traces_with_context(
+        &group,
+        &nodes,
+        &snaps,
+        &pool_charged,
+        now,
+        "tw-05",
+        &empty_switched,
+        &probed_results,
+        None,
+        Some("tw-02-a"),
+        Some(&degraded_ctx),
+    );
+    let tw07_deg = traces_deg.iter().find(|t| t.node_id == "tw-07").unwrap();
+    assert!(
+        !tw07_deg.reason.contains("风暴避险") && !tw07_deg.reason.contains("同入口主机"),
+        "SustainedDegraded does not diversify provider and must not misattribute: {}",
+        tw07_deg.reason
+    );
+
+    // Case C: Monotonicity check (B-P1-2 #3): selected = `tw-06` (sub-ys1, same host => penalty=2)
+    // while candidate `tw-alt` (sub-ys2 same sub, different host => penalty=1 < 2!).
+    // `tw-alt` MUST NOT be falsely accused of 同订阅避险 because its provider_penalty is BETTER!
+    let mut mono_buckets = ranked_buckets.clone();
+    mono_buckets.insert("tw-06".into(), 0u8);
+    let mono_probed = vec![(
+        ("tw-06".to_string(), "台湾 06 | 2x".to_string()),
+        DualProbeHealth::FullHealthy(152),
+    )];
+    let mono_ctx = WatchdogTraceContext {
+        trigger: WatchdogFailoverTrigger::RepeatedSessionStorm {
+            burst_count: 10,
+            window_secs: 10,
+            strikes_in_window: 2,
+        },
+        preaccel_active: true,
+        enabled_relays: &[],
+        topology: &topology,
+        groups: &[group.clone()],
+        effective_node_ids: &effective_ids,
+        ranked_buckets: &mono_buckets,
+        shortlisted_candidate_ids: &shortlisted,
+    };
+    let traces_mono = build_watchdog_candidate_traces_with_context(
+        &group,
+        &nodes,
+        &snaps,
+        &NodeHealthPool::new(),
+        now,
+        "tw-05",
+        &empty_switched,
+        &mono_probed,
+        None,
+        Some("tw-06"),
+        Some(&mono_ctx),
+    );
+    let tw_alt = traces_mono.iter().find(|t| t.node_id == "tw-alt").unwrap();
+    assert!(
+        !tw_alt.reason.contains("同订阅"),
+        "cand with provider_penalty=1 must NOT be misattributed against sel with penalty=2: {}",
+        tw_alt.reason
+    );
+
+    // Case D: Uncharged failed probe accurately avoids claiming cooldown was recorded.
+    let traces_unblamed = build_watchdog_candidate_traces(
+        &group,
+        &nodes,
+        &snaps,
+        &NodeHealthPool::new(),
+        now,
+        "tw-05",
+        &empty_switched,
+        &probed_results,
+        None,
+        Some("tw-02-a"),
+    );
+    let tw03_unblamed = traces_unblamed
+        .iter()
+        .find(|t| t.node_id == "tw-03-a")
+        .unwrap();
+    assert!(tw03_unblamed.reason.contains("暂未归责冷却"));
 }

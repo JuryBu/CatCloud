@@ -127,6 +127,11 @@ pub(crate) struct ChainAttributionSummary {
     /// probing (never populated from `front_trials`, preventing 3-hop false-positive cloud blame).
     #[serde(skip)]
     pub(crate) alternate_cloud_healthy: bool,
+    /// Upstream proxy-group `(group_name, live_now)` selections verified stable across `assess`
+    /// readback, reused by the watchdog before applying same-upstream positive-control penalties
+    /// to prevent Mihomo `fallback` auto-switch TOCTOU during candidate probing.
+    #[serde(skip)]
+    pub(crate) observed_upstream_selections: Vec<(String, String)>,
 }
 
 impl ChainAttributionSummary {
@@ -155,8 +160,32 @@ impl ChainAttributionSummary {
             business_backup_path: ProbeSample::default(),
             landing_segment: ProbeSample::default(),
             alternate_cloud_healthy: false,
+            observed_upstream_selections: Vec::new(),
         }
     }
+}
+
+pub(super) async fn verify_observed_group_selections(
+    st: &AppState,
+    expected: &[(String, String)],
+) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    let deadline = Instant::now() + SNAPSHOT_BUDGET;
+    let Ok(Some(controller)) = timeout_at(deadline, Controller::from_state(st)).await else {
+        return false;
+    };
+    let Some(snapshot) = controller.snapshot(deadline).await else {
+        return false;
+    };
+    expected.iter().all(|(group, expected_now)| {
+        snapshot
+            .proxies
+            .get(group)
+            .and_then(|view| view.selected())
+            == Some(expected_now.as_str())
+    })
 }
 
 pub(crate) async fn diagnose_chain_three_tier(
@@ -326,6 +355,20 @@ async fn collect(
         {
             return inconclusive("实际前置、云或业务组选择已变化，丢弃对照结果");
         }
+        let mut upstream_selections: Vec<(String, String)> = routes
+            .current
+            .observed_groups
+            .iter()
+            .filter_map(|group_name| {
+                readback
+                    .proxies
+                    .get(group_name)
+                    .and_then(|view| view.selected())
+                    .map(|sel| (group_name.clone(), sel.to_owned()))
+            })
+            .collect();
+        upstream_selections.sort();
+        result.observed_upstream_selections = upstream_selections;
         result.cloud_selection_rechecked = result.cloud_id.is_some();
     }
     let (observed, backup_id) = matrix.evidence(isolated, &fast, &routes.current);

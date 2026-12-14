@@ -158,6 +158,66 @@ pub(super) enum WatchdogTickDecision {
     Trigger(WatchdogFailoverTrigger),
 }
 
+/// Minimum elapsed time since switching into the current backup node before it is allowed to
+/// trigger an emergency escape out of a longer group cooldown (e.g. 90s) when it immediately
+/// suffers confirmed outage or severe session storms.
+const WATCHDOG_BAD_BACKUP_ESCAPE_MIN_SECS: u64 = 25;
+/// Sliding window bounding consecutive emergency bad-backup escapes to prevent cascade sweeps.
+pub(super) const WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW: Duration = Duration::from_secs(180);
+/// Maximum number of emergency bad-backup escapes permitted within `WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW`.
+const WATCHDOG_BAD_BACKUP_MAX_ESCAPES_PER_WINDOW: usize = 2;
+
+/// Determine effective cooldown satisfaction for an active-node watchdog tick.
+///
+/// Normally honors the full group cooldown (`normal_cooldown_elapsed`). When `!in_group_backoff`
+/// and the current active node was genuinely switched into recently (`switched_into_active_elapsed`
+/// is `Some(elapsed)` with `elapsed >= 25s`), allows a bounded emergency escape (at most 2 escapes
+/// per 180s) ONLY on confirmed severe signals (`TotalFailure`, `Degraded + storm`, or repeated
+/// `>=2` storm strikes in window). All-candidates-failed 180s backoff, non-switch holds, and
+/// first self-healed `FullHealthy` jitter NEVER bypass full cooldown.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_effective_watchdog_cooldown_elapsed(
+    normal_cooldown_elapsed: bool,
+    in_group_backoff: bool,
+    switched_into_active_elapsed: Option<Duration>,
+    health: DualProbeHealth,
+    has_storm_alert: bool,
+    prior_valid_strikes: usize,
+    recent_escapes: Option<&VecDeque<Instant>>,
+    now: Instant,
+) -> (bool, bool) {
+    if normal_cooldown_elapsed {
+        return (true, false);
+    }
+    if in_group_backoff {
+        return (false, false);
+    }
+    let Some(elapsed) = switched_into_active_elapsed else {
+        return (false, false);
+    };
+    if elapsed < Duration::from_secs(WATCHDOG_BAD_BACKUP_ESCAPE_MIN_SECS) {
+        return (false, false);
+    }
+    let recent_count = recent_escapes.map_or(0, |deque| {
+        deque
+            .iter()
+            .filter(|&&ts| now.saturating_duration_since(ts) <= WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW)
+            .count()
+    });
+    if recent_count >= WATCHDOG_BAD_BACKUP_MAX_ESCAPES_PER_WINDOW {
+        return (false, false);
+    }
+    let severe_dud_signal = matches!(health, DualProbeHealth::TotalFailure)
+        || (has_storm_alert && matches!(health, DualProbeHealth::Degraded { .. }))
+        || (has_storm_alert
+            && prior_valid_strikes.saturating_add(1) >= WATCHDOG_STORM_STRIKE_THRESHOLD as usize);
+    if severe_dud_signal {
+        (true, true)
+    } else {
+        (false, false)
+    }
+}
+
 /// Pure watchdog state-transition evaluator for one active-node dual-probe tick:
 /// - `FullHealthy`: clears both failure/degraded counters and holds sticky.
 /// - `TotalFailure`: increments `consecutive_failures`, clears `consecutive_degraded`; triggers
@@ -572,6 +632,97 @@ fn first_route_entry<'a>(
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CandidatePriorityKey {
+    gate_stratum: u8,
+    purity_tier: u8,
+    udp_only: bool,
+    instability_tier: u8,
+    upload_tier: u8,
+    rank_bucket: u8,
+    forced_bare_direct: bool,
+    provider_penalty: u8,
+}
+
+fn trigger_diversifies_provider(trigger: WatchdogFailoverTrigger) -> bool {
+    matches!(
+        trigger,
+        WatchdogFailoverTrigger::TotalOutage { .. }
+            | WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
+            | WatchdogFailoverTrigger::L1StallBlackhole
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_candidate_priority_key(
+    cid: &str,
+    rank_bucket: u8,
+    active_sub: &str,
+    active_host: &str,
+    node_by_id: &HashMap<&str, &ProxyNode>,
+    snaps: &HashMap<String, ProbeSnapshot>,
+    enabled_relays: &[PreAccelRelay],
+    diversify_provider: bool,
+    preaccel_active: bool,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+) -> CandidatePriorityKey {
+    let cand = node_by_id.get(cid).copied();
+    let snap = snaps.get(cid);
+    let gate_stratum = if rank_bucket <= 1 { 0u8 } else { rank_bucket };
+    let purity_tier = commands::google_purity_tier(snap);
+    let udp_only = cand.is_some_and(ProxyNode::is_udp_only_transport);
+    let instability_tier = node_instability_tier(snap);
+    let upload_tier = sustained_upload_tier(snap);
+    let entry = cand.and_then(|node| first_route_entry(node, node_by_id, topology, groups));
+    let has_effective_affinity = preaccel_active
+        && entry.is_some_and(|n| {
+            n.preaccel_override != Some(false)
+                && n.preaccel_eligible
+                && !n.is_udp_only_transport()
+                && !resolve_effective_affinity_relays(n, enabled_relays, None).is_empty()
+        });
+    let forced_bare_direct = preaccel_active
+        && !has_effective_affinity
+        && entry.is_some_and(|node| {
+            node.entry_direct_verified
+                && node.preaccel_override != Some(true)
+                && !matches!(
+                    topology.bindings.get(&node.id),
+                    Some(
+                        CompiledDialerBinding::AffinityPreAccel(_)
+                            | CompiledDialerBinding::GlobalPreAccel
+                    )
+                )
+        });
+    let provider_penalty: u8 = if !diversify_provider {
+        0
+    } else if let Some(n) = cand {
+        let same_sub = !active_sub.is_empty() && n.sub_id.trim() == active_sub;
+        let same_host =
+            !active_host.is_empty() && n.server.trim().to_ascii_lowercase() == active_host;
+        if !same_sub && !same_host {
+            0
+        } else if !same_host {
+            1
+        } else {
+            2
+        }
+    } else {
+        1
+    };
+    CandidatePriorityKey {
+        gate_stratum,
+        purity_tier,
+        udp_only,
+        instability_tier,
+        upload_tier,
+        rank_bucket,
+        forced_bare_direct,
+        provider_penalty,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prioritize_with_topology(
     ranked_bucketed_ids: Vec<(String, u8)>,
@@ -591,62 +742,22 @@ pub(super) fn prioritize_with_topology(
     let node_by_id: HashMap<&str, &ProxyNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let active_sub = active_node.sub_id.trim();
     let active_host = active_node.server.trim().to_ascii_lowercase();
-    let diversify_provider = matches!(
-        trigger,
-        WatchdogFailoverTrigger::TotalOutage { .. }
-            | WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
-            | WatchdogFailoverTrigger::L1StallBlackhole
-    );
+    let diversify_provider = trigger_diversifies_provider(trigger);
 
     let mut ordered = ranked_bucketed_ids;
     ordered.sort_by_key(|(cid, rank_bucket)| {
-        let cand = node_by_id.get(cid.as_str()).copied();
-        let snap = snaps.get(cid);
-        let gate_stratum = if *rank_bucket <= 1 { 0u8 } else { *rank_bucket };
-        let purity_tier = commands::google_purity_tier(snap);
-        let udp_only = cand.is_some_and(ProxyNode::is_udp_only_transport);
-        let instability_tier = node_instability_tier(snap);
-        let upload_tier = sustained_upload_tier(snap);
-        let entry = cand.and_then(|node| first_route_entry(node, &node_by_id, topology, groups));
-        let has_effective_affinity = preaccel_active
-            && entry.is_some_and(|n| {
-                n.preaccel_override != Some(false)
-                    && n.preaccel_eligible
-                    && !n.is_udp_only_transport()
-                    && !resolve_effective_affinity_relays(n, enabled_relays, None).is_empty()
-            });
-        let forced_bare_direct = preaccel_active
-            && !has_effective_affinity
-            && entry.is_some_and(|node| {
-                node.entry_direct_verified && node.preaccel_override != Some(true)
-                    && !matches!(topology.bindings.get(&node.id),
-                        Some(CompiledDialerBinding::AffinityPreAccel(_) | CompiledDialerBinding::GlobalPreAccel))
-            });
-        let provider_penalty: u8 = if !diversify_provider {
-            0
-        } else if let Some(n) = cand {
-            let same_sub = !active_sub.is_empty() && n.sub_id.trim() == active_sub;
-            let same_host =
-                !active_host.is_empty() && n.server.trim().to_ascii_lowercase() == active_host;
-            if !same_sub && !same_host {
-                0
-            } else if !same_host {
-                1
-            } else {
-                2
-            }
-        } else {
-            1
-        };
-        (
-            gate_stratum,
-            purity_tier,
-            udp_only,
-            instability_tier,
-            upload_tier,
+        compute_candidate_priority_key(
+            cid,
             *rank_bucket,
-            forced_bare_direct,
-            provider_penalty,
+            active_sub,
+            &active_host,
+            &node_by_id,
+            snaps,
+            enabled_relays,
+            diversify_provider,
+            preaccel_active,
+            topology,
+            groups,
         )
     });
     ordered.truncate(max_candidates);
@@ -678,9 +789,25 @@ pub(super) fn prioritize_watchdog_failover_candidates(
     )
 }
 
+/// Optional prioritization context passed by the watchdog runner so `skipped_unprobed`
+/// candidate traces explain the exact primary ordering dimension from `prioritize_with_topology`
+/// without misattributing `SustainedDegraded`, `forced_bare_direct`, `rank_bucket`, or
+/// unavailable/out-of-top-N members.
+pub(super) struct WatchdogTraceContext<'a> {
+    pub trigger: WatchdogFailoverTrigger,
+    pub preaccel_active: bool,
+    pub enabled_relays: &'a [PreAccelRelay],
+    pub topology: &'a CompiledRoutingTopology,
+    pub groups: &'a [MultiGroup],
+    pub effective_node_ids: &'a HashSet<String>,
+    pub ranked_buckets: &'a HashMap<String, u8>,
+    pub shortlisted_candidate_ids: &'a HashSet<String>,
+}
+
 /// Build per-candidate decision traces across every enabled member in `group`, recording why each
 /// candidate was selected, passed/degraded/failed live probing, or skipped due to cooldown,
 /// recent switch-out anti-ping-pong protection, hard gates, or lower rank.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_watchdog_candidate_traces(
     group: &MultiGroup,
@@ -693,6 +820,35 @@ pub(super) fn build_watchdog_candidate_traces(
     probed_results: &[((String, String), DualProbeHealth)],
     rejected_dirty_ids: Option<&HashSet<String>>,
     selected_node_id: Option<&str>,
+) -> Vec<WatchdogCandidateTrace> {
+    build_watchdog_candidate_traces_with_context(
+        group,
+        nodes,
+        snaps,
+        health_pool,
+        now,
+        active_node_id,
+        recently_switched_out,
+        probed_results,
+        rejected_dirty_ids,
+        selected_node_id,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_watchdog_candidate_traces_with_context(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    health_pool: &NodeHealthPool,
+    now: Instant,
+    active_node_id: &str,
+    recently_switched_out: &HashSet<String>,
+    probed_results: &[((String, String), DualProbeHealth)],
+    rejected_dirty_ids: Option<&HashSet<String>>,
+    selected_node_id: Option<&str>,
+    ctx: Option<&WatchdogTraceContext<'_>>,
 ) -> Vec<WatchdogCandidateTrace> {
     let member_ids = collect_enabled_group_member_ids(group, nodes);
     let eval_report = evaluate_group_candidates_with_runtime(
@@ -792,7 +948,14 @@ pub(super) fn build_watchdog_candidate_traces(
                 DualProbeHealth::TotalFailure => (
                     "probed_failed",
                     None,
-                    "实测双源探测均失败，已记入退避冷却".to_string(),
+                    if health_pool
+                        .get(&mid)
+                        .is_some_and(|entry| entry.is_in_cooldown(now))
+                    {
+                        "实测双源探测均失败，已记入退避冷却".to_string()
+                    } else {
+                        "实测双源探测均失败（暂未归责冷却）".to_string()
+                    },
                 ),
             };
             traces.push(WatchdogCandidateTrace {
@@ -821,7 +984,7 @@ pub(super) fn build_watchdog_candidate_traces(
         }
 
         if let Some(entry) = health_pool.get(&mid) {
-            if entry.is_in_cooldown(now) {
+            if entry.is_in_cooldown(now) || entry.is_in_l1_stall_cooldown(now) {
                 traces.push(WatchdogCandidateTrace {
                     node_id: mid,
                     node_name,
@@ -829,6 +992,31 @@ pub(super) fn build_watchdog_candidate_traces(
                     score,
                     latency_ms: None,
                     reason: entry.reason_zh(now),
+                });
+                continue;
+            }
+        }
+
+        if let Some(trace_ctx) = ctx {
+            if !trace_ctx.effective_node_ids.contains(&mid) {
+                traces.push(WatchdogCandidateTrace {
+                    node_id: mid,
+                    node_name,
+                    status: "skipped_unavailable".to_string(),
+                    score,
+                    latency_ms: live_latency,
+                    reason: "所属订阅已耗尽/到期或链式前置不可用，本轮自动避让".to_string(),
+                });
+                continue;
+            }
+            if !super::route_guard::usable(trace_ctx.topology, &mid) {
+                traces.push(WatchdogCandidateTrace {
+                    node_id: mid,
+                    node_name,
+                    status: "skipped_unavailable".to_string(),
+                    score,
+                    latency_ms: live_latency,
+                    reason: "节点未在当前编译拓扑中生效或链式上游未解析，本轮跳过".to_string(),
                 });
                 continue;
             }
@@ -851,21 +1039,160 @@ pub(super) fn build_watchdog_candidate_traces(
             continue;
         }
 
+        let unprobed_reason = if let Some(trace_ctx) = ctx {
+            if !trace_ctx.shortlisted_candidate_ids.contains(&mid) {
+                format!("顺位超出本轮探活上限（前 {} 名）", WATCHDOG_MAX_FAILOVER_CANDIDATES)
+            } else if let Some(sel_id) = selected_node_id {
+                explain_skipped_unprobed_reason(
+                    &mid,
+                    sel_id,
+                    active_node_id,
+                    nodes,
+                    snaps,
+                    trace_ctx,
+                )
+            } else {
+                format!("顺位超出本轮探活上限（前 {} 名）", WATCHDOG_MAX_FAILOVER_CANDIDATES)
+            }
+        } else if selected_node_id.is_some() {
+            "顺位靠后，更高顺位备用已实测通过".to_string()
+        } else {
+            format!("顺位超出本轮探活上限（前 {} 名）", WATCHDOG_MAX_FAILOVER_CANDIDATES)
+        };
+
         traces.push(WatchdogCandidateTrace {
             node_id: mid,
             node_name,
             status: "skipped_unprobed".to_string(),
             score,
             latency_ms: live_latency,
-            reason: if selected_node_id.is_some() {
-                "顺位靠后，更高顺位备用已实测通过".to_string()
-            } else {
-                format!("顺位超出本轮探活上限（前 {} 名）", WATCHDOG_MAX_FAILOVER_CANDIDATES)
-            },
+            reason: unprobed_reason,
         });
     }
 
     traces
+}
+
+fn explain_skipped_unprobed_reason(
+    cand_id: &str,
+    selected_id: &str,
+    active_node_id: &str,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    ctx: &WatchdogTraceContext<'_>,
+) -> String {
+    let node_by_id: HashMap<&str, &ProxyNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let Some(active_node) = node_by_id.get(active_node_id).copied() else {
+        return "顺位靠后，更高顺位备用已实测通过".to_string();
+    };
+    let Some(&cand_bucket) = ctx.ranked_buckets.get(cand_id) else {
+        return "顺位靠后，更高顺位备用已实测通过".to_string();
+    };
+    let Some(&sel_bucket) = ctx.ranked_buckets.get(selected_id) else {
+        return "顺位靠后，更高顺位备用已实测通过".to_string();
+    };
+    let active_sub = active_node.sub_id.trim();
+    let active_host = active_node.server.trim().to_ascii_lowercase();
+    let diversify = trigger_diversifies_provider(ctx.trigger);
+    let cand_key = compute_candidate_priority_key(
+        cand_id,
+        cand_bucket,
+        active_sub,
+        &active_host,
+        &node_by_id,
+        snaps,
+        ctx.enabled_relays,
+        diversify,
+        ctx.preaccel_active,
+        ctx.topology,
+        ctx.groups,
+    );
+    let sel_key = compute_candidate_priority_key(
+        selected_id,
+        sel_bucket,
+        active_sub,
+        &active_host,
+        &node_by_id,
+        snaps,
+        ctx.enabled_relays,
+        diversify,
+        ctx.preaccel_active,
+        ctx.topology,
+        ctx.groups,
+    );
+
+    // Inspect the exact 8-tuple ordering dimensions in priority order and stop at the FIRST
+    // differing key. If `cand` actually ranked better on that key (`cand < sel`), fall back to
+    // the neutral message rather than misattributing a lower-precedence factor.
+    if cand_key.gate_stratum != sel_key.gate_stratum {
+        return if cand_key.gate_stratum > sel_key.gate_stratum {
+            "顺位靠后（健康/门槛层级低于已选目标），更高顺位备用已实测通过".to_string()
+        } else {
+            "顺位靠后，更高顺位备用已实测通过".to_string()
+        };
+    }
+    if cand_key.purity_tier != sel_key.purity_tier {
+        return if cand_key.purity_tier > sel_key.purity_tier {
+            "顺位靠后（AI/Google 纯净度档位低于已选目标），更高顺位备用已实测通过".to_string()
+        } else {
+            "顺位靠后，更高顺位备用已实测通过".to_string()
+        };
+    }
+    if cand_key.udp_only != sel_key.udp_only {
+        return if cand_key.udp_only {
+            "顺位靠后（纯 UDP 协议优先级低于已选目标），更高顺位备用已实测通过".to_string()
+        } else {
+            "顺位靠后，更高顺位备用已实测通过".to_string()
+        };
+    }
+    if cand_key.instability_tier != sel_key.instability_tier {
+        return if cand_key.instability_tier > sel_key.instability_tier {
+            "顺位靠后（24h 内存在断流或失稳记录，稳定档位低于已选目标），更高顺位备用已实测通过"
+                .to_string()
+        } else {
+            "顺位靠后，更高顺位备用已实测通过".to_string()
+        };
+    }
+    if cand_key.upload_tier != sel_key.upload_tier {
+        return if cand_key.upload_tier > sel_key.upload_tier {
+            "顺位靠后（持续上传测速档位低于已选目标），更高顺位备用已实测通过".to_string()
+        } else {
+            "顺位靠后，更高顺位备用已实测通过".to_string()
+        };
+    }
+    if cand_key.rank_bucket != sel_key.rank_bucket {
+        return if cand_key.rank_bucket > sel_key.rank_bucket {
+            "顺位靠后（实时健康池优先档位低于已选目标），更高顺位备用已实测通过".to_string()
+        } else {
+            "顺位靠后，更高顺位备用已实测通过".to_string()
+        };
+    }
+    if cand_key.forced_bare_direct != sel_key.forced_bare_direct {
+        return if cand_key.forced_bare_direct {
+            "顺位靠后（已开启国内提速，裸直连入口优先级低于加速/亲和目标），更高顺位备用已实测通过"
+                .to_string()
+        } else {
+            "顺位靠后，更高顺位备用已实测通过".to_string()
+        };
+    }
+    if diversify && cand_key.provider_penalty != sel_key.provider_penalty {
+        if cand_key.provider_penalty > sel_key.provider_penalty {
+            let guard_label = match ctx.trigger {
+                WatchdogFailoverTrigger::RepeatedSessionStorm { .. } => "风暴避险",
+                WatchdogFailoverTrigger::L1StallBlackhole => "黑洞避险",
+                _ => "故障避险",
+            };
+            if cand_key.provider_penalty == 2 {
+                return format!(
+                    "顺位靠后（与故障原节点同入口主机，{guard_label}优先实测了异域备用且已通过）"
+                );
+            }
+            return format!(
+                "顺位靠后（与故障原节点同订阅，{guard_label}优先实测了跨订阅备用且已通过）"
+            );
+        }
+    }
+    "顺位靠后，更高顺位备用已实测通过".to_string()
 }
 
 pub(super) fn build_watchdog_cooldown_entries(

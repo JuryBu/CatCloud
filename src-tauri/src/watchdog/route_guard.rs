@@ -9,7 +9,7 @@ use catcloud_core::models::MultiGroup;
 
 use super::chain_attribution::{
     ChainAttributionAction as Action, ChainAttributionOutcome as Outcome, ChainAttributionSummary,
-    SegmentStatus, assess, assess_live,
+    SegmentStatus, assess, assess_live, verify_observed_group_selections,
 };
 use super::policy::{DualProbeHealth, dual_health_to_runtime};
 use crate::commands::{self, AppState, TopologyVersion};
@@ -21,6 +21,25 @@ pub(super) enum Gate {
     RecoverOnly,
     Hold,
     Stale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ActiveRouteEvaluation {
+    pub gate: Gate,
+    /// True only when live attribution verified that the active node traverses a single healthy
+    /// upstream path (non-load-balanced rechecked cloud and/or healthy single-select chain front
+    /// with healthy local network) and is not an unconfirmed shared-cloud TotalFailure.
+    pub upstream_verified_single_path: bool,
+    /// Upstream proxy-group `(group_name, live_now)` selections locked at `assess_live` readback,
+    /// re-verified against the live controller before positive-control charging.
+    pub observed_upstream_selections: Vec<(String, String)>,
+    /// True when the evaluated active route traverses a domestic cloud (including 3-hop
+    /// `ChainNode -> Cloud`), requiring non-empty upstream group anchors during readback.
+    pub upstream_has_cloud: bool,
+    /// True when a `Hold`/`Stale` gate represents a confirmed upstream/local incident or route
+    /// change that should reset accumulated 15-minute exit storm strikes. False on benign
+    /// transient self-heals or timeout holds so unrelated routine ticks do not wipe strikes.
+    pub clear_storm_strikes_on_hold: bool,
 }
 
 impl Gate {
@@ -43,6 +62,119 @@ fn decide(outcome: Outcome, allowed: bool) -> Gate {
     }
 }
 
+/// Single source of truth confirming that every upstream segment traversed by `summary.node_id`
+/// (local network, optional rechecked non-LB single domestic cloud, and optional healthy
+/// single-select chain front hop) was positively observed healthy without pending cloud review.
+pub(super) fn upstream_healthy_for_single_path(
+    summary: &ChainAttributionSummary,
+    topology: &CompiledRoutingTopology,
+    pending: bool,
+) -> bool {
+    if pending
+        || matches!(
+            summary.outcome,
+            Outcome::DomesticCloud
+                | Outcome::LocalNetwork
+                | Outcome::FrontHop
+                | Outcome::FrontToLanding
+        )
+    {
+        return false;
+    }
+    if summary.local_network.status != SegmentStatus::Healthy {
+        return false;
+    }
+    if summary.cloud_id.is_some() {
+        if !summary.cloud_selection_rechecked
+            || summary.domestic_cloud.status != SegmentStatus::Healthy
+        {
+            return false;
+        }
+    } else if summary.cloud_scope.is_some() {
+        // Degraded DIRECT cloud fallback or unresolved cloud target is NOT a verified healthy cloud.
+        return false;
+    }
+    if summary.from_relay_id.is_some() || summary.relay_group_id.is_some() {
+        if summary.from_relay_id.is_none()
+            || summary.front_path.status != SegmentStatus::Healthy
+        {
+            return false;
+        }
+        if let Some(front_group_id) = summary.relay_group_id.as_deref() {
+            if !topology.select_group_ids.contains(front_group_id) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn upstream_verified_single_path(
+    summary: &ChainAttributionSummary,
+    topology: &CompiledRoutingTopology,
+    live: Option<DualProbeHealth>,
+    pending: bool,
+) -> bool {
+    if !upstream_healthy_for_single_path(summary, topology, pending) {
+        return false;
+    }
+    // Unconfirmed shared-cloud TotalFailure (`Outcome::Inconclusive`) on a first exit must wait
+    // for cross-cloud verification rather than immediately blessing positive-control charging.
+    if summary.outcome == Outcome::Inconclusive
+        && summary.cloud_id.is_some()
+        && matches!(live, Some(DualProbeHealth::TotalFailure))
+    {
+        return false;
+    }
+    true
+}
+
+/// Positive-control binding guard: strictly requires `candidate_binding == active_binding` so
+/// `assess_live`'s single-path proof for `active_node` can NEVER be lent across different
+/// upstream bindings (e.g. a mixed LoadBalance global cloud, another affinity cloud, or another
+/// unverified chain front in the same business group).
+pub(super) fn same_upstream_binding_eligible(
+    candidate_binding: &CompiledDialerBinding,
+    active_binding: Option<&CompiledDialerBinding>,
+    upstream_verified_single_path: bool,
+) -> bool {
+    if !upstream_verified_single_path || active_binding != Some(candidate_binding) {
+        return false;
+    }
+    matches!(
+        candidate_binding,
+        CompiledDialerBinding::GlobalPreAccel
+            | CompiledDialerBinding::AffinityPreAccel(_)
+            | CompiledDialerBinding::ChainNode { .. }
+            | CompiledDialerBinding::ChainGroup {
+                is_select_group: true,
+                ..
+            }
+    )
+}
+
+pub(super) async fn verify_observed_upstream_selections(
+    state: &AppState,
+    active_binding: Option<&CompiledDialerBinding>,
+    upstream_has_cloud: bool,
+    expected: &[(String, String)],
+) -> bool {
+    let requires_group_anchor = upstream_has_cloud
+        || matches!(
+            active_binding,
+            Some(
+                CompiledDialerBinding::GlobalPreAccel
+                    | CompiledDialerBinding::AffinityPreAccel(_)
+                    | CompiledDialerBinding::ChainGroup { .. }
+            )
+        );
+    if requires_group_anchor && expected.is_empty() {
+        return false;
+    }
+    verify_observed_group_selections(state, expected).await
+}
+
+#[cfg(test)]
 pub(super) fn evidence_gate(
     summary: &ChainAttributionSummary,
     live: Option<DualProbeHealth>,
@@ -59,6 +191,74 @@ pub(super) fn evidence_gate(
         return Gate::Hold;
     }
     decision
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evidence_gate_with_signals(
+    summary: &ChainAttributionSummary,
+    topology: &CompiledRoutingTopology,
+    live: Option<DualProbeHealth>,
+    pending: bool,
+    storm: bool,
+    l1_stall: bool,
+    stale_cloud_already_cleared: bool,
+) -> Gate {
+    if pending {
+        return Gate::Hold;
+    }
+    let decision = decide(summary.outcome, summary.blame_allowed);
+    let upstream_ok = upstream_healthy_for_single_path(summary, topology, pending);
+    let has_live_probe = live.is_some();
+    let is_total_failure = matches!(live, Some(DualProbeHealth::TotalFailure));
+    match summary.outcome {
+        Outcome::TransientSelfHealed => {
+            if !has_live_probe || !upstream_ok {
+                return Gate::Hold;
+            }
+            // Isolated single-stream 204 succeeded while all verified upstreams are healthy,
+            // yet live traffic is hitting:
+            // - concurrency session storms (non-TotalFailure, or TotalFailure after cloud stale
+            //   review already cleared / on affinity clouds that do not run global cross-cloud),
+            // - sustained single-origin live degradation (`Degraded`), or
+            // - multi-round L1 TLS blackholes where 204 stays green (`!TotalFailure`).
+            let allow_non_total_storm = storm && !is_total_failure;
+            let allow_cleared_or_affinity_total_storm = storm
+                && is_total_failure
+                && (summary.affinity_group_name.is_some() || stale_cloud_already_cleared);
+            let allow_degraded = matches!(live, Some(DualProbeHealth::Degraded { .. }));
+            let allow_l1 = l1_stall && !is_total_failure;
+            if allow_non_total_storm
+                || allow_cleared_or_affinity_total_storm
+                || allow_degraded
+                || allow_l1
+            {
+                return Gate::RecoverOnly;
+            }
+            Gate::Hold
+        }
+        Outcome::Inconclusive
+            if decision == Gate::RecoverOnly
+                && summary.suggested_action == Action::KeepCurrent
+                && !is_total_failure =>
+        {
+            if has_live_probe
+                && upstream_ok
+                && (matches!(live, Some(DualProbeHealth::Degraded { .. })) || storm || l1_stall)
+            {
+                return Gate::RecoverOnly;
+            }
+            Gate::Hold
+        }
+        _ => {
+            if decision == Gate::RecoverOnly
+                && summary.suggested_action == Action::KeepCurrent
+                && !is_total_failure
+            {
+                return Gate::Hold;
+            }
+            decision
+        }
+    }
 }
 
 pub(super) fn usable(topology: &CompiledRoutingTopology, id: &str) -> bool {
@@ -192,17 +392,46 @@ pub(super) async fn evaluate_active(
     health: DualProbeHealth,
     urgent: bool,
     storm: bool,
+    l1_stall: bool,
     allow_front_switch: bool,
-) -> Gate {
+) -> ActiveRouteEvaluation {
     let (current, topology) = state.routing_snapshot();
     if current != version {
-        return Gate::Stale;
+        return ActiveRouteEvaluation {
+            gate: Gate::Stale,
+            upstream_verified_single_path: false,
+            observed_upstream_selections: Vec::new(),
+            upstream_has_cloud: false,
+            clear_storm_strikes_on_hold: true,
+        };
     }
     match topology.bindings.get(node) {
-        Some(CompiledDialerBinding::Direct) => return Gate::Accountable,
-        Some(CompiledDialerBinding::Unresolved { .. }) | None => return Gate::Hold,
+        Some(CompiledDialerBinding::Direct) => {
+            return ActiveRouteEvaluation {
+                gate: Gate::Accountable,
+                upstream_verified_single_path: false,
+                observed_upstream_selections: Vec::new(),
+                upstream_has_cloud: false,
+                clear_storm_strikes_on_hold: false,
+            };
+        }
+        Some(CompiledDialerBinding::Unresolved { .. }) | None => {
+            return ActiveRouteEvaluation {
+                gate: Gate::Hold,
+                upstream_verified_single_path: false,
+                observed_upstream_selections: Vec::new(),
+                upstream_has_cloud: false,
+                clear_storm_strikes_on_hold: true,
+            };
+        }
         _ if matches!(health, DualProbeHealth::FullHealthy(_)) && !urgent => {
-            return Gate::Accountable;
+            return ActiveRouteEvaluation {
+                gate: Gate::Accountable,
+                upstream_verified_single_path: false,
+                observed_upstream_selections: Vec::new(),
+                upstream_has_cloud: false,
+                clear_storm_strikes_on_hold: false,
+            };
         }
         _ => {}
     }
@@ -216,6 +445,7 @@ pub(super) async fn evaluate_active(
         summary,
         allow_front_switch,
         storm,
+        l1_stall,
         Some(health),
         assess_started_at,
     )
@@ -231,7 +461,7 @@ pub(super) async fn evaluate_front_alert(
 ) {
     let assess_started_at = std::time::Instant::now();
     let summary = assess(state, node, version, None, true).await;
-    apply_evidence(
+    let _ = apply_evidence(
         app,
         state,
         node,
@@ -239,6 +469,7 @@ pub(super) async fn evaluate_front_alert(
         summary,
         true,
         storm,
+        false,
         None,
         assess_started_at,
     )
@@ -282,19 +513,27 @@ async fn apply_evidence(
     summary: ChainAttributionSummary,
     allow_front_switch: bool,
     storm: bool,
+    l1_stall: bool,
     live: Option<DualProbeHealth>,
     assess_started_at: std::time::Instant,
-) -> Gate {
+) -> ActiveRouteEvaluation {
     let (_, topology) = state.routing_snapshot();
     if !state.is_routing_version(version)
         || state.shutting_down.load(Ordering::SeqCst)
         || state.probe_running.load(Ordering::SeqCst)
         || summary.node_id != node
     {
-        return Gate::Stale;
+        return ActiveRouteEvaluation {
+            gate: Gate::Stale,
+            upstream_verified_single_path: false,
+            observed_upstream_selections: Vec::new(),
+            upstream_has_cloud: false,
+            clear_storm_strikes_on_hold: !state.is_routing_version(version),
+        };
     }
     let affinity = summary.affinity_group_name.is_some();
     let mut awaiting_cloud = false;
+    let mut stale_cloud_already_cleared = false;
     if let Some(cloud) = summary.cloud_id.as_deref().filter(|_| !affinity) {
         if state
             .chain_runtime
@@ -308,12 +547,26 @@ async fn apply_evidence(
                 "reconcile_cloud",
                 None,
             );
-            return Gate::Hold;
+            return ActiveRouteEvaluation {
+                gate: Gate::Hold,
+                upstream_verified_single_path: false,
+                observed_upstream_selections: Vec::new(),
+                upstream_has_cloud: true,
+                clear_storm_strikes_on_hold: true,
+            };
         }
-        if let Some((confirmed, allow_repeated_single_exit, stale_suspected_at)) =
-            cloud_incident_escalation(&summary, storm, live, assess_started_at)
-        {
-            if state.chain_runtime.observe_cloud_incident(
+        let escalation = cloud_incident_escalation(&summary, storm, live, assess_started_at);
+        if let Some((confirmed, allow_repeated_single_exit, stale_suspected_at)) = escalation {
+            if stale_suspected_at.is_some()
+                && state
+                    .chain_runtime
+                    .stale_review_already_cleared(version, cloud, node)
+            {
+                // Cloud already cleared one stale-mux review for this exact `(version, cloud, node)`
+                // without switching clouds; break the infinite Hold loop and let the watchdog
+                // fail over away from the broken exit.
+                stale_cloud_already_cleared = true;
+            } else if state.chain_runtime.observe_cloud_incident(
                 version,
                 cloud,
                 node,
@@ -323,12 +576,46 @@ async fn apply_evidence(
             ) {
                 state.watchdog_wake_notify.notify_one();
             }
+        } else if summary.outcome == Outcome::TransientSelfHealed
+            && storm
+            && live.is_some()
+            && !matches!(live, Some(DualProbeHealth::TotalFailure))
+        {
+            // Shared-cloud protection against fake-green single-hop 204 + multiplexed storm:
+            // record a weak observation (`confirmed=false, allow_repeated_single_exit=false`).
+            // The first exit can still recover, but if a SECOND distinct exit on the same cloud
+            // storms within 90s (`shared == true`), escalate cross-cloud review immediately and
+            // hold further exit switches so innocent exits are spared.
+            if state
+                .chain_runtime
+                .observe_cloud_incident(version, cloud, node, false, false, None)
+            {
+                state.watchdog_wake_notify.notify_one();
+            }
         }
         if state.chain_runtime.cloud_review_pending(version, cloud) {
             awaiting_cloud = true;
         }
     }
-    let mut decision = evidence_gate(&summary, live, awaiting_cloud);
+    let mut upstream_single_ok =
+        upstream_verified_single_path(&summary, &topology, live, awaiting_cloud);
+    let mut decision = evidence_gate_with_signals(
+        &summary,
+        &topology,
+        live,
+        awaiting_cloud,
+        storm,
+        l1_stall,
+        stale_cloud_already_cleared,
+    );
+    let mut clear_storm_strikes_on_hold = awaiting_cloud
+        || matches!(
+            summary.outcome,
+            Outcome::DomesticCloud
+                | Outcome::LocalNetwork
+                | Outcome::FrontHop
+                | Outcome::FrontToLanding
+        );
     let mut action = match decision {
         Gate::ConfirmedLanding => "verified_exit_fault",
         Gate::RecoverOnly => "verify_backup",
@@ -411,6 +698,8 @@ async fn apply_evidence(
                 )
                 .await;
                 decision = Gate::Hold;
+                upstream_single_ok = false;
+                clear_storm_strikes_on_hold = true;
                 if switched.is_ok() {
                     state.record_group_auto_switch(group);
                     action = "front_switched";
@@ -453,6 +742,11 @@ async fn apply_evidence(
             }
         }
     }
+    let observed_upstream_selections = if upstream_single_ok {
+        summary.observed_upstream_selections.clone()
+    } else {
+        Vec::new()
+    };
     state.chain_runtime.record(
         &state.paths.runtime_dir,
         version,
@@ -460,7 +754,13 @@ async fn apply_evidence(
         action,
         recovered,
     );
-    decision
+    ActiveRouteEvaluation {
+        gate: decision,
+        upstream_verified_single_path: upstream_single_ok,
+        observed_upstream_selections,
+        upstream_has_cloud: summary.cloud_id.is_some() || summary.cloud_scope.is_some(),
+        clear_storm_strikes_on_hold,
+    }
 }
 
 #[cfg(test)]
@@ -683,6 +983,7 @@ mod tests {
                 business_backup_path: ProbeSample::default(),
                 landing_segment: ProbeSample::default(),
                 alternate_cloud_healthy: alt_cloud_healthy,
+                observed_upstream_selections: Vec::new(),
             }
         };
 
@@ -798,5 +1099,386 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn preaccel_live_storm_degraded_and_l1_stall_unlock_recover_only_when_upstream_healthy() {
+        use super::super::chain_attribution::{ChainCloudScope, ProbeSample};
+        let sample = |status: SegmentStatus, delay_ms: Option<u64>| {
+            let mut s = ProbeSample::default();
+            s.status = status;
+            s.delay_ms = delay_ms;
+            s
+        };
+        let mut summary = ChainAttributionSummary {
+            outcome: Outcome::TransientSelfHealed,
+            blame_allowed: false,
+            node_id: "tw-02-a".into(),
+            relay_group_id: None,
+            from_relay_id: None,
+            to_relay_id: None,
+            cloud_id: Some("cloud-hz".into()),
+            cloud_scope: Some(ChainCloudScope::Global),
+            affinity_group_name: None,
+            cloud_selection_rechecked: true,
+            alternate_cloud_id: None,
+            business_group_id: Some("grp-tw".into()),
+            business_backup_id: None,
+            evidence_note: String::new(),
+            suggested_action: Action::KeepCurrent,
+            local_network: sample(SegmentStatus::Healthy, Some(18)),
+            domestic_cloud: sample(SegmentStatus::Healthy, Some(42)),
+            front_path: ProbeSample::default(),
+            control_path: sample(SegmentStatus::Healthy, Some(180)),
+            alternate_path: ProbeSample::default(),
+            business_backup_path: ProbeSample::default(),
+            landing_segment: ProbeSample::default(),
+            alternate_cloud_healthy: false,
+            observed_upstream_selections: vec![("⚡ 国内预加速入口".into(), "云-HZ".into())],
+        };
+        let mut topology = CompiledRoutingTopology::default();
+        topology.select_group_ids.insert("grp-front-select".into());
+
+        // 1. Healthy single-path domestic cloud + live concurrency storm (FullHealthy or Degraded)
+        //    or L1 TLS blackhole MUST unlock `Gate::RecoverOnly` instead of wiping strikes on Hold.
+        let degraded = Some(DualProbeHealth::Degraded {
+            passed_delay_ms: 190,
+            failed_source: "Cloudflare",
+        });
+        assert!(upstream_verified_single_path(
+            &summary,
+            &topology,
+            degraded,
+            false
+        ));
+        assert_eq!(
+            evidence_gate_with_signals(
+                &summary,
+                &topology,
+                Some(DualProbeHealth::FullHealthy(180)),
+                false,
+                true,
+                false,
+                false,
+            ),
+            Gate::RecoverOnly
+        );
+        assert_eq!(
+            evidence_gate_with_signals(&summary, &topology, degraded, false, true, false, false),
+            Gate::RecoverOnly
+        );
+        assert_eq!(
+            evidence_gate_with_signals(
+                &summary,
+                &topology,
+                Some(DualProbeHealth::FullHealthy(180)),
+                false,
+                false,
+                true,
+                false,
+            ),
+            Gate::RecoverOnly
+        );
+        assert_eq!(
+            evidence_gate_with_signals(&summary, &topology, degraded, false, false, false, false),
+            Gate::RecoverOnly
+        );
+
+        // 2. Counterexamples:
+        //    - plain self-heal (no storm/L1/degraded) => Hold
+        //    - live == None (front alert, no active probe) => Hold (never pollutes verify_backup)
+        //    - Global cloud TotalFailure + storm BEFORE cloud stale review cleared => Hold
+        //    - Global cloud TotalFailure + storm AFTER stale review already cleared => RecoverOnly!
+        //    - Affinity cloud TotalFailure + storm (no global cross-cloud) => RecoverOnly!
+        //    - Pending cloud review => Hold even when storm/L1/cleared are true.
+        assert_eq!(
+            evidence_gate_with_signals(
+                &summary,
+                &topology,
+                Some(DualProbeHealth::FullHealthy(180)),
+                false,
+                false,
+                false,
+                false,
+            ),
+            Gate::Hold
+        );
+        assert_eq!(
+            evidence_gate_with_signals(&summary, &topology, None, false, true, false, false),
+            Gate::Hold
+        );
+        assert_eq!(
+            evidence_gate_with_signals(
+                &summary,
+                &topology,
+                Some(DualProbeHealth::TotalFailure),
+                false,
+                true,
+                false,
+                false,
+            ),
+            Gate::Hold
+        );
+        assert_eq!(
+            evidence_gate_with_signals(
+                &summary,
+                &topology,
+                Some(DualProbeHealth::TotalFailure),
+                false,
+                true,
+                false,
+                true,
+            ),
+            Gate::RecoverOnly
+        );
+        let mut affinity_summary = summary.clone();
+        affinity_summary.affinity_group_name = Some("aff-hz".into());
+        assert_eq!(
+            evidence_gate_with_signals(
+                &affinity_summary,
+                &topology,
+                Some(DualProbeHealth::TotalFailure),
+                false,
+                true,
+                false,
+                false,
+            ),
+            Gate::RecoverOnly
+        );
+        // Affinity + TotalFailure + l1_stall WITHOUT storm MUST NOT bypass TotalFailure guard.
+        assert_eq!(
+            evidence_gate_with_signals(
+                &affinity_summary,
+                &topology,
+                Some(DualProbeHealth::TotalFailure),
+                false,
+                false,
+                true,
+                false,
+            ),
+            Gate::Hold
+        );
+        assert_eq!(
+            evidence_gate_with_signals(&summary, &topology, degraded, true, true, true, true),
+            Gate::Hold
+        );
+        assert!(!upstream_verified_single_path(
+            &summary,
+            &topology,
+            degraded,
+            true
+        ));
+
+        // 3. Degraded DIRECT fallback (`cloud_scope=Some, cloud_id=None`) MUST stay Hold and
+        //    fail closed for single-path positive control (A-P1-3).
+        let mut direct_fallback = summary.clone();
+        direct_fallback.cloud_id = None;
+        direct_fallback.cloud_selection_rechecked = false;
+        direct_fallback.domestic_cloud = ProbeSample::default();
+        assert_eq!(
+            evidence_gate_with_signals(
+                &direct_fallback,
+                &topology,
+                degraded,
+                false,
+                true,
+                true,
+                true,
+            ),
+            Gate::Hold
+        );
+        assert!(!upstream_verified_single_path(
+            &direct_fallback,
+            &topology,
+            degraded,
+            false
+        ));
+
+        // 4. Inconclusive + KeepCurrent with healthy local/cloud unlocks RecoverOnly for Degraded/storm/L1,
+        //    but NEVER when domestic_cloud is Incomplete/Failed or cloud selection was not rechecked;
+        //    and unconfirmed shared-cloud TotalFailure NEVER blesses positive-control charging (A-P1-4).
+        summary.outcome = Outcome::Inconclusive;
+        assert_eq!(
+            evidence_gate_with_signals(&summary, &topology, degraded, false, false, false, false),
+            Gate::RecoverOnly
+        );
+        assert!(!upstream_verified_single_path(
+            &summary,
+            &topology,
+            Some(DualProbeHealth::TotalFailure),
+            false,
+        ));
+        let mut incomplete_cloud = summary.clone();
+        incomplete_cloud.domestic_cloud = sample(SegmentStatus::Incomplete, None);
+        assert_eq!(
+            evidence_gate_with_signals(
+                &incomplete_cloud,
+                &topology,
+                degraded,
+                false,
+                true,
+                true,
+                false,
+            ),
+            Gate::Hold
+        );
+        assert!(!upstream_verified_single_path(
+            &incomplete_cloud,
+            &topology,
+            degraded,
+            false
+        ));
+
+        let mut unverified_cloud = summary.clone();
+        unverified_cloud.cloud_selection_rechecked = false;
+        assert_eq!(
+            evidence_gate_with_signals(
+                &unverified_cloud,
+                &topology,
+                degraded,
+                false,
+                true,
+                true,
+                false,
+            ),
+            Gate::Hold
+        );
+        assert!(!upstream_verified_single_path(
+            &unverified_cloud,
+            &topology,
+            degraded,
+            false
+        ));
+
+        // 5. 3-hop chain front health guard (A-P1-2): missing/failed/incomplete `front_path` or
+        //    non-select LB front group MUST fail closed for both recovery and positive control.
+        let mut chain_front = summary.clone();
+        chain_front.outcome = Outcome::TransientSelfHealed;
+        chain_front.from_relay_id = Some("hk-front-1".into());
+        chain_front.relay_group_id = Some("grp-front-select".into());
+        chain_front.front_path = sample(SegmentStatus::Incomplete, None);
+        assert_eq!(
+            evidence_gate_with_signals(&chain_front, &topology, degraded, false, true, false, false),
+            Gate::Hold
+        );
+        assert!(!upstream_verified_single_path(
+            &chain_front,
+            &topology,
+            degraded,
+            false
+        ));
+        chain_front.front_path = sample(SegmentStatus::Healthy, Some(55));
+        assert_eq!(
+            evidence_gate_with_signals(&chain_front, &topology, degraded, false, true, false, false),
+            Gate::RecoverOnly
+        );
+        assert!(upstream_verified_single_path(
+            &chain_front,
+            &topology,
+            degraded,
+            false
+        ));
+        chain_front.relay_group_id = Some("grp-front-lb".into());
+        assert_eq!(
+            evidence_gate_with_signals(&chain_front, &topology, degraded, false, true, false, false),
+            Gate::Hold
+        );
+        assert!(!upstream_verified_single_path(
+            &chain_front,
+            &topology,
+            degraded,
+            false
+        ));
+
+        // 6. Strict `candidate_binding == active_binding` positive-control guard (A-P0-1 & B-P1-4).
+        let global = CompiledDialerBinding::GlobalPreAccel;
+        let aff_a = CompiledDialerBinding::AffinityPreAccel("aff-a".into());
+        let aff_b = CompiledDialerBinding::AffinityPreAccel("aff-b".into());
+        let select_chain = CompiledDialerBinding::ChainGroup {
+            group_id: "grp-front-select".into(),
+            group_name: "Select".into(),
+            is_select_group: true,
+        };
+        let lb_chain = CompiledDialerBinding::ChainGroup {
+            group_id: "grp-front-lb".into(),
+            group_name: "LB".into(),
+            is_select_group: false,
+        };
+        assert!(same_upstream_binding_eligible(&global, Some(&global), true));
+        assert!(!same_upstream_binding_eligible(&global, Some(&global), false));
+        assert!(
+            !same_upstream_binding_eligible(&aff_b, Some(&global), true),
+            "GlobalPreAccel proof MUST NEVER bleed into a different AffinityPreAccel binding"
+        );
+        assert!(
+            !same_upstream_binding_eligible(&global, Some(&aff_a), true),
+            "AffinityPreAccel proof MUST NEVER bleed into GlobalPreAccel (which might be LB)"
+        );
+        assert!(!same_upstream_binding_eligible(
+            &CompiledDialerBinding::Direct,
+            Some(&CompiledDialerBinding::Direct),
+            true
+        ));
+        assert!(!same_upstream_binding_eligible(&lb_chain, Some(&lb_chain), true));
+        assert!(same_upstream_binding_eligible(
+            &select_chain,
+            Some(&select_chain),
+            true
+        ));
+
+        // 7. ChainRuntime stale-review clearance:
+        //    - `finish_cloud_review(version)` (`mark_stale_cleared = false`, used for busy-lock
+        //      abandonment or `stale_inner_closed` mitigation) MUST release `cloud_review_pending`
+        //      WITHOUT marking `stale_review_already_cleared` (A-R2-1).
+        //    - ONLY `finish_cloud_review_with_stale_clearance(version, true)` (genuine `Noop`
+        //      cloud clearance) sets `stale_review_already_cleared` to break infinite Hold loops.
+        let runtime = crate::watchdog::ChainRuntime::default();
+        let version = TopologyVersion::default();
+        assert!(!runtime.stale_review_already_cleared(version, "cloud-hz", "tw-02-a"));
+        assert!(runtime.observe_cloud_incident(
+            version,
+            "cloud-hz",
+            "tw-02-a",
+            true,
+            false,
+            Some(std::time::Instant::now()),
+        ));
+        let req = runtime
+            .take_cross_cloud_request(version)
+            .expect("stale cross-cloud request queued");
+        assert_eq!(req.node_id, "tw-02-a");
+        assert!(req.stale_suspected_at.is_some());
+        runtime.finish_cloud_review(version);
+        assert!(!runtime.cloud_review_pending(version, "cloud-hz"));
+        assert!(
+            !runtime.stale_review_already_cleared(version, "cloud-hz", "tw-02-a"),
+            "mitigated stale_inner_closed or aborted review MUST NOT mark cloud stale-cleared"
+        );
+
+        let _ = runtime.observe_cloud_incident(
+            version,
+            "cloud-hz",
+            "tw-02-a",
+            true,
+            false,
+            Some(std::time::Instant::now()),
+        );
+        assert!(runtime.cloud_review_pending(version, "cloud-hz"));
+        let _ = runtime
+            .take_cross_cloud_request(version)
+            .expect("second stale request queued");
+        runtime.finish_cloud_review_with_stale_clearance(version, true);
+        assert!(runtime.stale_review_already_cleared(version, "cloud-hz", "tw-02-a"));
+        let mut next_gen = version;
+        next_gen.route_selection_gen += 1;
+        assert!(!runtime.stale_review_already_cleared(next_gen, "cloud-hz", "tw-02-a"));
+
+        // Shared-cloud multi-exit storm protection: 1st exit does NOT hold; 2nd distinct exit
+        // on the same cloud within 90s escalates cross-cloud review immediately.
+        let runtime2 = crate::watchdog::ChainRuntime::default();
+        assert!(!runtime2.observe_cloud_incident(version, "cloud-hz", "exit-1", false, false, None));
+        assert!(!runtime2.cloud_review_pending(version, "cloud-hz"));
+        assert!(runtime2.observe_cloud_incident(version, "cloud-hz", "exit-2", false, false, None));
+        assert!(runtime2.cloud_review_pending(version, "cloud-hz"));
     }
 }

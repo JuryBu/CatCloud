@@ -13,15 +13,16 @@ use crate::commands::{self, AppState};
 use super::route_guard;
 
 use super::policy::{
-    DualProbeHealth, PreSwitchGateAction, WatchdogFailoverTrigger, WatchdogTickDecision,
-    build_watchdog_backoff_entries, build_watchdog_candidate_traces,
+    DualProbeHealth, PreSwitchGateAction, WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW,
+    WatchdogFailoverTrigger, WatchdogTickDecision, WatchdogTraceContext,
+    build_watchdog_backoff_entries, build_watchdog_candidate_traces_with_context,
     build_watchdog_cooldown_entries, choose_verified_candidate_from_probes,
     collect_enabled_group_member_ids_from_summaries, dual_health_to_runtime,
     evaluate_pre_switch_gate_for_trigger, evaluate_storm_assisted_tick,
     evaluate_watchdog_active_health_tick, filter_l1_stall_failover_candidates,
     format_dual_probe_summary, format_trigger_reason, format_watchdog_decision_log_line,
     has_verified_fast_clean_standby, is_watchdog_high_throughput,
-    prioritize_with_topology,
+    prioritize_with_topology, resolve_effective_watchdog_cooldown_elapsed,
     resolve_effective_watchdog_switch_close_policy, resolve_l1_stall_override_trigger,
     resolve_node_compiled_proxy, should_skip_tick_after_wake,
     should_suppress_watchdog_for_high_throughput, trigger_allows_strict_circuit_break_reject,
@@ -112,7 +113,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
         let mut last_auto_switch_at: HashMap<String, Instant> = HashMap::new();
         let mut failed_group_backoff_until: HashMap<String, Instant> = HashMap::new();
         let mut last_checked_node: HashMap<String, String> = HashMap::new();
+        let mut last_actual_switch_into_node: HashMap<String, (String, Instant)> = HashMap::new();
         let mut storm_strikes: HashMap<(String, String), VecDeque<Instant>> = HashMap::new();
+        let mut emergency_escapes: HashMap<String, VecDeque<Instant>> = HashMap::new();
         let mut last_ht_recovery_refresh_at: HashMap<String, Instant> = HashMap::new();
         let mut preaccel_guard_state = PreAccelGuardState::default();
         let mut deferred_cross_cloud = None;
@@ -281,7 +284,12 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     deferred_target = requested;
                 } else {
                     if requested.is_some() {
-                        st.chain_runtime.finish_cloud_review(start_version);
+                        let mark_stale_cleared =
+                            relay_guard_outcome == PreAccelGuardTickOutcome::Noop;
+                        st.chain_runtime.finish_cloud_review_with_stale_clearance(
+                            start_version,
+                            mark_stale_cleared,
+                        );
                     }
                     deferred_target = None;
                 }
@@ -416,8 +424,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     {
                         let gate = route_guard::evaluate_active(
                             &app_h, &st, &node_id, round_version, health, has_urgent_alerts,
-                            pending_storms.contains_key("PROXY") || pending_storms.contains_key("GLOBAL"), false,
-                        ).await;
+                            pending_storms.contains_key("PROXY") || pending_storms.contains_key("GLOBAL"), false, false,
+                        ).await.gate;
                         if gate.may_charge() && st.is_routing_version(round_version) {
                             let (rt_h, rt_ms) = dual_health_to_runtime(health);
                             st.record_node_health_probe(&node_id, rt_h, rt_ms);
@@ -486,6 +494,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 Instant::now() < *until && failover_groups.iter().any(|g| &g.id == gid)
             });
             last_checked_node.retain(|gid, _| failover_groups.iter().any(|g| &g.id == gid));
+            last_actual_switch_into_node
+                .retain(|gid, _| failover_groups.iter().any(|g| &g.id == gid));
             let retain_now = Instant::now();
             let valid_failover_gids: HashSet<String> =
                 failover_groups.iter().map(|g| g.id.clone()).collect();
@@ -499,6 +509,18 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     }
                 }
                 !strikes.is_empty() && failover_groups.iter().any(|g| &g.id == gid)
+            });
+            emergency_escapes.retain(|gid, escapes| {
+                while let Some(&front) = escapes.front() {
+                    if retain_now.saturating_duration_since(front)
+                        > WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW
+                    {
+                        escapes.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !escapes.is_empty() && failover_groups.iter().any(|g| &g.id == gid)
             });
 
             if failover_groups.is_empty() && readonly_groups.is_empty() {
@@ -562,8 +584,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         continue;
                     }
                     let gate = route_guard::evaluate_active(
-                        &app_h, &st, &active_node.id, round_version, health, urgent, storm, true,
-                    ).await;
+                        &app_h, &st, &active_node.id, round_version, health, urgent, storm, false, true,
+                    ).await.gate;
                     if gate.may_charge() && st.is_routing_version(round_version) {
                         let (rt_h, rt_ms) = dual_health_to_runtime(health);
                         st.record_node_health_probe(&active_node.id, rt_h, rt_ms);
@@ -630,6 +652,12 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     consecutive_degraded_counts.remove(&group.id);
                     failed_group_backoff_until.remove(&group.id);
                     st.set_group_backoff_until(&group.id, None);
+                    if last_actual_switch_into_node
+                        .get(&group.id)
+                        .is_some_and(|(nid, _)| nid != &active_node.id)
+                    {
+                        last_actual_switch_into_node.remove(&group.id);
+                    }
                     last_checked_node.insert(group.id.clone(), active_node.id.clone());
                 }
 
@@ -663,7 +691,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     (!excl.all_excluded_fallback).then_some(reason)
                 });
                 if let Some(reason_zh) = proactive_reason {
-                    if let Ok(Some(_switched)) =
+                    if let Ok(Some(switched)) =
                         commands::reconcile_group_best_node_for_subscription_guard_internal(
                             &app_h,
                             &st,
@@ -673,7 +701,13 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         )
                         .await
                     {
-                        last_auto_switch_at.insert(group.id.clone(), Instant::now());
+                        let switched_at = Instant::now();
+                        last_auto_switch_at.insert(group.id.clone(), switched_at);
+                        last_actual_switch_into_node.insert(
+                            group.id.clone(),
+                            (switched.active_node_id.clone(), switched_at),
+                        );
+                        last_checked_node.insert(group.id.clone(), switched.active_node_id);
                         consecutive_fail_counts.remove(&group.id);
                         consecutive_degraded_counts.remove(&group.id);
                         should_emit_runtime = true;
@@ -764,14 +798,38 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         should_emit_runtime = true;
                         continue;
                     }
-                    let gate = route_guard::evaluate_active(
-                        &app_h, &st, &active_node.id, round_version, health, has_urgent_for_group,
-                        storm_alert.is_some(), true,
-                    ).await;
+                    let l1_stall_matches_active =
+                        l1_stall_active_id.as_deref() == Some(active_node.id.as_str());
+                    let route_guard::ActiveRouteEvaluation {
+                        gate,
+                        upstream_verified_single_path,
+                        observed_upstream_selections,
+                        upstream_has_cloud,
+                        clear_storm_strikes_on_hold,
+                    } = route_guard::evaluate_active(
+                        &app_h,
+                        &st,
+                        &active_node.id,
+                        round_version,
+                        health,
+                        has_urgent_for_group,
+                        storm_alert.is_some(),
+                        l1_stall_matches_active,
+                        true,
+                    )
+                    .await;
                     if !gate.may_recover() || !st.is_routing_version(round_version) {
+                        if st.probe_running.load(Ordering::SeqCst) {
+                            if let Some(ref nid) = l1_stall_active_id {
+                                pending_l1_stalls.insert(group.id.clone(), nid.clone());
+                            }
+                            requeue_pending_l1_stalls(&st, std::mem::take(&mut pending_l1_stalls));
+                        }
                         consecutive_fail_counts.remove(&group.id);
                         consecutive_degraded_counts.remove(&group.id);
-                        storm_strikes.remove(&(group.id.clone(), active_node.id.clone()));
+                        if clear_storm_strikes_on_hold || !st.is_routing_version(round_version) {
+                            storm_strikes.remove(&(group.id.clone(), active_node.id.clone()));
+                        }
                         should_emit_runtime = true;
                         continue;
                     }
@@ -782,14 +840,17 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     }
                     should_emit_runtime = true;
 
+                    let now_tick = Instant::now();
                     let cooldown = Duration::from_secs(group.cooldown_sec.max(45));
-                    let local_cooldown_elapsed = last_auto_switch_at
-                        .get(&group.id)
-                        .is_none_or(|last| last.elapsed() >= cooldown);
-                    let shared_cooldown_elapsed = st
-                        .group_last_auto_switch_elapsed(&group.id)
-                        .is_none_or(|elapsed| elapsed >= cooldown);
+                    let local_elapsed = last_auto_switch_at.get(&group.id).map(Instant::elapsed);
+                    let shared_elapsed = st.group_last_auto_switch_elapsed(&group.id);
+                    let local_cooldown_elapsed = local_elapsed.is_none_or(|e| e >= cooldown);
+                    let shared_cooldown_elapsed = shared_elapsed.is_none_or(|e| e >= cooldown);
                     let cooldown_elapsed = local_cooldown_elapsed && shared_cooldown_elapsed;
+                    let switched_into_active_elapsed = last_actual_switch_into_node
+                        .get(&group.id)
+                        .filter(|(nid, _)| nid == &active_node.id)
+                        .map(|(_, ts)| now_tick.saturating_duration_since(*ts));
                     let required_failures = commands::group_watchdog_failure_threshold(&group);
 
                     let mut cur_fails = consecutive_fail_counts.get(&group.id).copied().unwrap_or(0);
@@ -798,31 +859,55 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         .copied()
                         .unwrap_or(0);
                     let strike_key = (group.id.clone(), active_node.id.clone());
-                    let tick_decision = if gate == route_guard::Gate::ConfirmedLanding && cooldown_elapsed {
-                        cur_fails = cur_fails.saturating_add(1);
-                        cur_degraded = 0;
-                        WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::TotalOutage { fail_count: cur_fails })
-                    } else if charge_exit && storm_alert.is_some() {
-                        let strikes_entry = storm_strikes.entry(strike_key).or_default();
-                        evaluate_storm_assisted_tick(
-                            health,
-                            storm_alert.as_ref(),
-                            &mut cur_fails,
-                            &mut cur_degraded,
-                            required_failures,
+                    let prior_valid_strikes = storm_strikes.get(&strike_key).map_or(0, |strikes| {
+                        strikes
+                            .iter()
+                            .filter(|&&ts| {
+                                now_tick.saturating_duration_since(ts)
+                                    <= WATCHDOG_STORM_STRIKE_WINDOW
+                            })
+                            .count()
+                    });
+                    let (effective_cooldown_elapsed, used_emergency_escape) =
+                        resolve_effective_watchdog_cooldown_elapsed(
                             cooldown_elapsed,
-                            strikes_entry,
-                            Instant::now(),
-                        )
-                    } else {
-                        evaluate_watchdog_active_health_tick(
+                            in_group_backoff,
+                            switched_into_active_elapsed,
                             health,
-                            &mut cur_fails,
-                            &mut cur_degraded,
-                            required_failures,
-                            cooldown_elapsed,
-                        )
-                    };
+                            storm_alert.is_some(),
+                            prior_valid_strikes,
+                            emergency_escapes.get(&group.id),
+                            now_tick,
+                        );
+                    let tick_decision =
+                        if gate == route_guard::Gate::ConfirmedLanding && effective_cooldown_elapsed
+                        {
+                            cur_fails = cur_fails.saturating_add(1);
+                            cur_degraded = 0;
+                            WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::TotalOutage {
+                                fail_count: cur_fails,
+                            })
+                        } else if gate.may_recover() && storm_alert.is_some() {
+                            let strikes_entry = storm_strikes.entry(strike_key).or_default();
+                            evaluate_storm_assisted_tick(
+                                health,
+                                storm_alert.as_ref(),
+                                &mut cur_fails,
+                                &mut cur_degraded,
+                                required_failures,
+                                effective_cooldown_elapsed,
+                                strikes_entry,
+                                now_tick,
+                            )
+                        } else {
+                            evaluate_watchdog_active_health_tick(
+                                health,
+                                &mut cur_fails,
+                                &mut cur_degraded,
+                                required_failures,
+                                effective_cooldown_elapsed,
+                            )
+                        };
                     if cur_fails == 0 {
                         consecutive_fail_counts.remove(&group.id);
                     } else {
@@ -936,7 +1021,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         }
                         WatchdogTickDecision::Trigger(trigger) => Some(trigger),
                     };
-                    let failover_trigger = if gate == route_guard::Gate::Accountable {
+                    let failover_trigger = if gate.may_recover() {
                         resolve_l1_stall_override_trigger(base_trigger, l1_stall_active_id.as_deref(), &active_node.id)
                     } else {
                         base_trigger
@@ -1032,6 +1117,10 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     rank_now,
                                 );
                             }
+                            let effective_node_ids: HashSet<String> =
+                                effective_nodes.iter().map(|n| n.id.clone()).collect();
+                            let ranked_buckets: HashMap<String, u8> =
+                                full_ranked_bucketed.iter().cloned().collect();
                             full_ranked_bucketed.retain(|(id, _)| route_guard::usable(&topology, id));
                             let candidate_ids = prioritize_with_topology(
                                 full_ranked_bucketed,
@@ -1045,8 +1134,20 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 &topology,
                                 &groups,
                             );
+                            let shortlisted_candidate_ids: HashSet<String> =
+                                candidate_ids.iter().cloned().collect();
                             if candidate_ids.is_empty() {
-                                return Some((latest_group, latest_nodes, snaps, Vec::new()));
+                                return Some((
+                                    latest_group,
+                                    latest_nodes,
+                                    snaps,
+                                    enabled_relays,
+                                    preaccel_active,
+                                    effective_node_ids,
+                                    ranked_buckets,
+                                    shortlisted_candidate_ids,
+                                    Vec::new(),
+                                ));
                             }
                             let candidates: Vec<(String, String, String)> = candidate_ids
                                 .into_iter()
@@ -1060,16 +1161,32 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     (cid, cname, compiled)
                                 })
                                 .collect();
-                            Some((latest_group, latest_nodes, snaps, candidates))
+                            Some((
+                                latest_group,
+                                latest_nodes,
+                                snaps,
+                                enabled_relays,
+                                preaccel_active,
+                                effective_node_ids,
+                                ranked_buckets,
+                                shortlisted_candidate_ids,
+                                candidates,
+                            ))
                         });
 
-                        if let Some((latest_group, latest_nodes, latest_snaps, candidates)) =
-                            candidate_plan
+                        if let Some((
+                            latest_group,
+                            latest_nodes,
+                            latest_snaps,
+                            latest_enabled_relays,
+                            latest_preaccel_active,
+                            effective_node_ids,
+                            ranked_buckets,
+                            shortlisted_candidate_ids,
+                            candidates,
+                        )) = candidate_plan
                         {
                             if candidates.is_empty() {
-                                if !charge_exit {
-                                    continue;
-                                }
                                 let gid = latest_group.id.clone();
                                 let gname = latest_group.name.clone();
                                 if matches!(trigger, WatchdogFailoverTrigger::L1StallBlackhole) {
@@ -1081,6 +1198,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                             active_node.name
                                         ),
                                     );
+                                    continue;
+                                }
+                                if !charge_exit {
                                     continue;
                                 }
                                 let any_restricted = latest_nodes.iter().any(|n| {
@@ -1100,6 +1220,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     let now_inst = Instant::now();
                                     let now_utc = chrono::Utc::now();
                                     last_auto_switch_at.insert(gid.clone(), now_inst);
+                                    last_actual_switch_into_node.remove(&gid);
+                                    storm_strikes.remove(&(gid.clone(), active_node.id.clone()));
                                     st.record_group_auto_switch(&gid);
                                     if latest_group.fallback_policy
                                         == catcloud_core::models::FallbackPolicy::StrictCircuitBreak
@@ -1213,6 +1335,10 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             let mut probed_results: Vec<((String, String), DualProbeHealth)> =
                                 Vec::with_capacity(probed_total);
                             let mut any_backup_dual_probe_passed = false;
+                            let active_binding = topology.bindings.get(&active_node.id);
+                            let mut active_binding_verified_healthy = false;
+                            let mut deferred_backup_probes: Vec<(String, DualProbeHealth)> =
+                                Vec::new();
                             let pre_verify_total_budget = if is_l1_stall_trigger {
                                 Duration::from_secs(18)
                             } else {
@@ -1250,19 +1376,40 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     break;
                                 }
                                 route_guard::record_passive(&st, round_version, &cand_id, cand_health);
-                                if !charge_exit && !matches!(cand_health, DualProbeHealth::FullHealthy(_)) {
-                                    continue;
-                                }
                                 should_emit_runtime = true;
 
+                                let cand_matches_verified_active_upstream = topology
+                                    .bindings
+                                    .get(&cand_id)
+                                    .is_some_and(|binding| {
+                                        route_guard::same_upstream_binding_eligible(
+                                            binding,
+                                            active_binding,
+                                            upstream_verified_single_path,
+                                        )
+                                    });
                                 if matches!(cand_health, DualProbeHealth::FullHealthy(_)) {
                                     any_backup_dual_probe_passed = true;
+                                    // For non-L1 triggers, dual-204 FullHealthy on the exact same
+                                    // single verified upstream proves the shared upstream is live.
+                                    // For `L1StallBlackhole`, require strict live L1 Clean (`Accept`)
+                                    // below so a shared-cloud L1 TLS block cannot pollute control.
+                                    if !is_l1_stall_trigger && cand_matches_verified_active_upstream
+                                    {
+                                        active_binding_verified_healthy = true;
+                                    }
+                                } else if cand_matches_verified_active_upstream {
+                                    deferred_backup_probes.push((cand_id.clone(), cand_health));
                                 }
 
                                 let passes_trigger_health = match cand_health {
                                     DualProbeHealth::FullHealthy(_) => true,
                                     DualProbeHealth::Degraded { .. } => {
-                                        matches!(trigger, WatchdogFailoverTrigger::TotalOutage { .. })
+                                        charge_exit
+                                            && matches!(
+                                                trigger,
+                                                WatchdogFailoverTrigger::TotalOutage { .. }
+                                            )
                                     }
                                     DualProbeHealth::TotalFailure => false,
                                 };
@@ -1364,7 +1511,17 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 );
                                             }
                                         }
-                                        PreSwitchGateAction::Accept => {}
+                                        PreSwitchGateAction::Accept => {
+                                            if is_l1_stall_trigger
+                                                && matches!(
+                                                    cand_health,
+                                                    DualProbeHealth::FullHealthy(_)
+                                                )
+                                                && cand_matches_verified_active_upstream
+                                            {
+                                                active_binding_verified_healthy = true;
+                                            }
+                                        }
                                     }
                                 }
 
@@ -1396,9 +1553,51 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             ) {
                                 should_emit_runtime = true;
                             }
+                            let upstream_selections_stable = if active_binding_verified_healthy {
+                                route_guard::verify_observed_upstream_selections(
+                                    &st,
+                                    active_binding,
+                                    upstream_has_cloud,
+                                    &observed_upstream_selections,
+                                )
+                                .await
+                                    && st.is_routing_version(round_version)
+                            } else {
+                                false
+                            };
+                            let (positive_control_recorded, active_same_upstream_verified) =
+                                commit_same_upstream_positive_control_penalties(
+                                    gate,
+                                    &st.node_health_pool,
+                                    &topology,
+                                    upstream_verified_single_path
+                                        && active_binding_verified_healthy
+                                        && upstream_selections_stable,
+                                    &active_node.id,
+                                    health,
+                                    trigger,
+                                    storm_alert.is_some(),
+                                    &deferred_backup_probes,
+                                    Instant::now(),
+                                );
+                            if positive_control_recorded {
+                                should_emit_runtime = true;
+                            }
+
+                            let trace_ctx = WatchdogTraceContext {
+                                trigger,
+                                preaccel_active: latest_preaccel_active,
+                                enabled_relays: &latest_enabled_relays,
+                                topology: &topology,
+                                groups: &groups,
+                                effective_node_ids: &effective_node_ids,
+                                ranked_buckets: &ranked_buckets,
+                                shortlisted_candidate_ids: &shortlisted_candidate_ids,
+                            };
 
                             if let Some(((next_id, next_name), verified_delay_ms, is_full_healthy)) =
                                 choose_verified_candidate_from_probes(trigger, &probed_results)
+                                    .filter(|(_, _, is_full)| charge_exit || *is_full)
                             {
                                 // Re-check latest user config and high-throughput state right
                                 // before failover so we never interrupt active transfers or mode
@@ -1497,19 +1696,46 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                     .remove(&(gid.clone(), active_node.id.clone()));
                                                 st.set_group_backoff_until(&gid, None);
                                                 last_auto_switch_at.insert(gid.clone(), now_inst);
+                                                last_actual_switch_into_node.insert(
+                                                    gid.clone(),
+                                                    (next_id.clone(), now_inst),
+                                                );
                                                 st.record_group_auto_switch(&gid);
+                                                if used_emergency_escape
+                                                    && !matches!(
+                                                        trigger,
+                                                        WatchdogFailoverTrigger::L1StallBlackhole
+                                                    )
+                                                {
+                                                    let escapes = emergency_escapes
+                                                        .entry(gid.clone())
+                                                        .or_default();
+                                                    while let Some(&front) = escapes.front() {
+                                                        if now_inst.saturating_duration_since(front)
+                                                            > WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW
+                                                        {
+                                                            escapes.pop_front();
+                                                        } else {
+                                                            break;
+                                                        }
+                                                    }
+                                                    escapes.push_back(now_inst);
+                                                }
                                                 // Anti-ping-pong protection shared with account_guard:
                                                 // shield the switched-out old node inside cooldown_sec,
                                                 // and record the independent 15m L1 stall cooldown ONLY
                                                 // once the L1-blackholed node has actually been replaced.
                                                 let this_switch = route_guard::same_switch(round_version, st.routing_snapshot().0);
-                                                if charge_exit && this_switch && matches!(
-                                                    trigger,
-                                                    WatchdogFailoverTrigger::L1StallBlackhole
-                                                ) {
+                                                if (charge_exit || active_same_upstream_verified)
+                                                    && this_switch
+                                                    && matches!(
+                                                        trigger,
+                                                        WatchdogFailoverTrigger::L1StallBlackhole
+                                                    )
+                                                {
                                                     st.record_node_l1_stall_cooldown(&active_node.id);
                                                 }
-                                                if charge_exit && this_switch {
+                                                if this_switch {
                                                     st.record_recently_switched_out(&gid, &active_node.id, cooldown);
                                                 }
                                                 last_checked_node
@@ -1555,7 +1781,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 };
 
                                                 let updated_pool = st.snapshot_node_health_pool();
-                                                let candidate_traces = build_watchdog_candidate_traces(
+                                                let candidate_traces = build_watchdog_candidate_traces_with_context(
                                                     &latest_group,
                                                     &latest_nodes,
                                                     &latest_snaps,
@@ -1566,6 +1792,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                     &probed_results,
                                                     Some(&rejected_dirty_backup_ids),
                                                     Some(&next_id),
+                                                    Some(&trace_ctx),
                                                 );
                                                 let next_recheck_at = (now_utc
                                                     + chrono::Duration::seconds(
@@ -1676,6 +1903,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     // into 180s outage backoff just because no better 2/2 backup
                                     // passed right now. Enter regular cooldown instead.
                                     last_auto_switch_at.insert(gid.clone(), Instant::now());
+                                    last_actual_switch_into_node.remove(&gid);
+                                    storm_strikes.remove(&(gid.clone(), active_node.id.clone()));
                                     st.record_group_auto_switch(&gid);
                                     st.log_app_event(
                                         "warning",
@@ -1688,6 +1917,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 } else {
                                     consecutive_fail_counts.remove(&gid);
                                     consecutive_degraded_counts.remove(&gid);
+                                    storm_strikes.remove(&(gid.clone(), active_node.id.clone()));
+                                    last_actual_switch_into_node.remove(&gid);
                                     let now = Instant::now();
                                     let now_utc = chrono::Utc::now();
                                     let backoff_until = now + ALL_CANDIDATES_FAILED_BACKOFF;
@@ -1714,7 +1945,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     commands::refresh_tray(&app_h, &st);
 
                                     let updated_pool = st.snapshot_node_health_pool();
-                                    let candidate_traces = build_watchdog_candidate_traces(
+                                    let candidate_traces = build_watchdog_candidate_traces_with_context(
                                         &latest_group,
                                         &latest_nodes,
                                         &latest_snaps,
@@ -1725,6 +1956,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         &probed_results,
                                         Some(&rejected_dirty_backup_ids),
                                         None,
+                                        Some(&trace_ctx),
                                     );
                                     let next_recheck_at = (now_utc
                                         + chrono::Duration::seconds(
@@ -1769,6 +2001,20 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         Some(cooldown_entries),
                                     );
                                 }
+                            } else if !charge_exit
+                                && (!probed_results.is_empty()
+                                    || !rejected_dirty_backup_ids.is_empty())
+                            {
+                                last_actual_switch_into_node.remove(&gid);
+                                storm_strikes.remove(&(gid.clone(), active_node.id.clone()));
+                                st.log_app_event(
+                                    "info",
+                                    "自动切优",
+                                    &format!(
+                                        "分组「{gname}」现役节点「{}」触发「{trigger_reason_text}」，顺位前 {probed_total} 个备用暂未通过双源实测与纯净度复核，保持现役等待上游或节点恢复",
+                                        active_node.name
+                                    ),
+                                );
                             }
                         }
                     }
@@ -1970,6 +2216,88 @@ pub(super) fn persist_attributed_outage(
         }
     }
     recorded_storm
+}
+
+/// Apply bounded, strictly in-memory (`NodeHealthPool`) same-upstream positive-control charging
+/// when `gate == Gate::RecoverOnly` (e.g. global/affinity domestic `:443` pre-acceleration or
+/// single-select chain) and a backup sharing the **exact same** verified single upstream binding
+/// as `active_node_id` passed live verification while controller group selections stayed unchanged:
+/// - NEVER writes persistent 24h SQLite instability rows (those remain strictly reserved for
+///   `Gate::Accountable` / `Gate::ConfirmedLanding`), eliminating any chance of permanently
+///   tainting innocent exits during fake-green shared-cloud incidents.
+/// - Failed/degraded backup candidates sharing `active_binding` receive in-memory backoff so dead
+///   backups (e.g. half-dead AnyTLS lines) immediately lose stale high formula rank.
+/// - An active node triggering `RepeatedSessionStorm` OR `TotalOutage` with `has_storm_alert`
+///   receives the 900s in-memory `SessionStorm` strong cooldown (`record_session_storm_failure`),
+///   preventing high-score half-dead lines from looping back after `recently_switched_out` expires.
+/// - An active node triggering `SustainedDegraded` or non-storm `TotalOutage` (when upstream was
+///   verified single-path and not an unconfirmed shared-cloud `Inconclusive + TotalFailure`)
+///   receives bounded in-memory `NodeHealthPool` backoff/degraded state.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_same_upstream_positive_control_penalties(
+    gate: route_guard::Gate,
+    health_pool: &std::sync::RwLock<catcloud_core::strategy::health_pool::NodeHealthPool>,
+    topology: &catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology,
+    active_upstream_positive_control_verified: bool,
+    active_node_id: &str,
+    active_health: DualProbeHealth,
+    trigger: WatchdogFailoverTrigger,
+    has_storm_alert: bool,
+    deferred_backup_probes: &[(String, DualProbeHealth)],
+    now: Instant,
+) -> (bool, bool) {
+    if !active_upstream_positive_control_verified {
+        return (false, false);
+    }
+    let Some(active_binding) = topology.bindings.get(active_node_id) else {
+        return (false, false);
+    };
+    if !route_guard::same_upstream_binding_eligible(active_binding, Some(active_binding), true) {
+        return (false, false);
+    }
+
+    let mut any_recorded = false;
+    for (cand_id, cand_health) in deferred_backup_probes {
+        if matches!(cand_health, DualProbeHealth::FullHealthy(_)) {
+            continue;
+        }
+        let same_verified_upstream = topology.bindings.get(cand_id) == Some(active_binding);
+        if same_verified_upstream {
+            let (rt_health, rt_ms) = dual_health_to_runtime(*cand_health);
+            if let Ok(mut pool) = health_pool.write() {
+                pool.record_probe_result(cand_id, rt_health, rt_ms, now);
+                any_recorded = true;
+            }
+        }
+    }
+
+    if !gate.may_charge() && gate.may_recover() {
+        match trigger {
+            WatchdogFailoverTrigger::RepeatedSessionStorm { .. } => {
+                if let Ok(mut pool) = health_pool.write() {
+                    pool.record_session_storm_failure(active_node_id, now);
+                }
+                any_recorded = true;
+            }
+            WatchdogFailoverTrigger::TotalOutage { .. } if has_storm_alert => {
+                if let Ok(mut pool) = health_pool.write() {
+                    pool.record_session_storm_failure(active_node_id, now);
+                }
+                any_recorded = true;
+            }
+            WatchdogFailoverTrigger::TotalOutage { .. }
+            | WatchdogFailoverTrigger::SustainedDegraded { .. } => {
+                let (rt_health, rt_ms) = dual_health_to_runtime(active_health);
+                if let Ok(mut pool) = health_pool.write() {
+                    pool.record_probe_result(active_node_id, rt_health, rt_ms, now);
+                }
+                any_recorded = true;
+            }
+            WatchdogFailoverTrigger::L1StallBlackhole => {}
+        }
+    }
+
+    (any_recorded, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2230,5 +2558,158 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn same_upstream_positive_control_charges_in_memory_only_and_blocks_cross_upstream_bleed() {
+        use catcloud_core::core_adapter::config_compiler::{
+            CompiledDialerBinding, CompiledRoutingTopology,
+        };
+
+        let pool = std::sync::RwLock::new(NodeHealthPool::new());
+        let mut topology = CompiledRoutingTopology::default();
+        for id in ["tw-02-a", "tw-03-a", "tw-05", "tw-06", "tw-08"] {
+            topology
+                .bindings
+                .insert(id.into(), CompiledDialerBinding::GlobalPreAccel);
+        }
+        topology.bindings.insert(
+            "aff-fail".into(),
+            CompiledDialerBinding::AffinityPreAccel("aff-other".into()),
+        );
+        topology
+            .bindings
+            .insert("direct-node".into(), CompiledDialerBinding::Direct);
+        let now = Instant::now();
+        let storm_trigger = WatchdogFailoverTrigger::RepeatedSessionStorm {
+            burst_count: 20,
+            window_secs: 180,
+            strikes_in_window: 2,
+        };
+        let total_trigger = WatchdogFailoverTrigger::TotalOutage { fail_count: 2 };
+        let degraded = DualProbeHealth::Degraded {
+            passed_delay_ms: 187,
+            failed_source: "Cloudflare",
+        };
+        let deferred = vec![
+            ("tw-03-a".to_string(), DualProbeHealth::TotalFailure),
+            ("aff-fail".to_string(), DualProbeHealth::TotalFailure),
+        ];
+
+        // 1. Unverified upstream / TOCTOU readback mismatch / no same-upstream pass => ZERO penalties.
+        assert_eq!(
+            commit_same_upstream_positive_control_penalties(
+                route_guard::Gate::RecoverOnly,
+                &pool,
+                &topology,
+                false,
+                "tw-02-a",
+                degraded,
+                storm_trigger,
+                true,
+                &deferred,
+                now,
+            ),
+            (false, false)
+        );
+        // Direct active node is ineligible for positive-control helper (Direct already charges natively).
+        assert_eq!(
+            commit_same_upstream_positive_control_penalties(
+                route_guard::Gate::RecoverOnly,
+                &pool,
+                &topology,
+                true,
+                "direct-node",
+                degraded,
+                storm_trigger,
+                true,
+                &deferred,
+                now,
+            ),
+            (false, false)
+        );
+        assert!(pool.read().unwrap().is_empty());
+
+        // 2. Verified same-upstream positive control on `GlobalPreAccel`:
+        //    - Failed same-cloud backup `tw-03-a` enters 60s in-memory backoff cooldown.
+        //    - Different affinity cloud backup `aff-fail` MUST NOT be charged (blocks A-P0-1 / B-P1-4).
+        //    - Storming `tw-02-a` gets 900s in-memory strong storm cooldown (no SQLite taint, A-P0-2).
+        assert_eq!(
+            commit_same_upstream_positive_control_penalties(
+                route_guard::Gate::RecoverOnly,
+                &pool,
+                &topology,
+                true,
+                "tw-02-a",
+                degraded,
+                storm_trigger,
+                true,
+                &deferred,
+                now,
+            ),
+            (true, true)
+        );
+        {
+            let p = pool.read().unwrap();
+            assert!(p.is_in_cooldown("tw-03-a", now));
+            assert!(
+                p.get("aff-fail").is_none(),
+                "different affinity cloud backup must NOT be charged by GlobalPreAccel control"
+            );
+            let active_entry = p.get("tw-02-a").expect("storm active entry");
+            assert!(active_entry.is_in_storm_cooldown(now));
+            assert_eq!(
+                active_entry.cooldown_remaining_sec(now),
+                SESSION_STORM_COOLDOWN_SECS
+            );
+        }
+
+        // 3. `TotalOutage + storm` (B-P0-2 path B) ALSO gets 900s strong storm cooldown so a
+        //    totally-dead storming line is NEVER penalized less than a half-dead degraded line.
+        assert_eq!(
+            commit_same_upstream_positive_control_penalties(
+                route_guard::Gate::RecoverOnly,
+                &pool,
+                &topology,
+                true,
+                "tw-05",
+                DualProbeHealth::TotalFailure,
+                total_trigger,
+                true,
+                &[],
+                now,
+            ),
+            (true, true)
+        );
+        {
+            let p = pool.read().unwrap();
+            let entry = p.get("tw-05").expect("tw-05 storm total outage entry");
+            assert!(entry.is_in_storm_cooldown(now));
+            assert_eq!(entry.cooldown_remaining_sec(now), SESSION_STORM_COOLDOWN_SECS);
+        }
+
+        // 4. Plain `TotalOutage` (no storm) with verified single-path positive control gets
+        //    standard in-memory backoff cooldown so it cannot bounce back after 45s.
+        assert_eq!(
+            commit_same_upstream_positive_control_penalties(
+                route_guard::Gate::RecoverOnly,
+                &pool,
+                &topology,
+                true,
+                "tw-08",
+                DualProbeHealth::TotalFailure,
+                total_trigger,
+                false,
+                &[],
+                now,
+            ),
+            (true, true)
+        );
+        {
+            let p = pool.read().unwrap();
+            let entry = p.get("tw-08").expect("tw-08 plain total outage entry");
+            assert!(entry.is_in_cooldown(now));
+            assert!(!entry.is_in_storm_cooldown(now));
+        }
     }
 }
