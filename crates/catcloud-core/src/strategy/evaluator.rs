@@ -867,8 +867,10 @@ fn compare_candidates_with_runtime_desc(
         }
     }
 
-    let a_instab = node_instability_tier(snapshots.get(&a.node_id));
-    let b_instab = node_instability_tier(snapshots.get(&b.node_id));
+    let a_instab = node_instability_tier(snapshots.get(&a.node_id))
+        .max(a_rt.map_or(0, |h| h.runtime_instability_tier(now)));
+    let b_instab = node_instability_tier(snapshots.get(&b.node_id))
+        .max(b_rt.map_or(0, |h| h.runtime_instability_tier(now)));
     if a_instab != b_instab {
         return a_instab.cmp(&b_instab);
     }

@@ -717,17 +717,19 @@ pub(super) async fn run_forced_tick(
         return PreAccelGuardTickOutcome::MitigatedFaultyRelay;
     };
     guard.e2e_blackholed_relays.insert(current.clone(), now);
+    let mut newly_blackholed: Vec<String> = Vec::with_capacity(1 + verified.also_failed.len());
+    newly_blackholed.push(current.clone());
     for name in &verified.also_failed {
         guard.e2e_blackholed_relays.insert(name.clone(), now);
+        newly_blackholed.push(name.clone());
     }
-    st.chain_runtime
-        .update_relay_health(&PreAccelGuardSnapshot {
-            select_target: selected,
-            effective_relay_name: (fallback.as_deref() != Some(PREACCEL_LB_GROUP))
-                .then(|| current.clone()),
-            fallback_group_now: fallback,
-            samples: Vec::new(),
-        });
+    st.chain_runtime.update_relay_selection(
+        None,
+        selected == "DIRECT",
+        false,
+        &newly_blackholed,
+        Duration::from_secs(180),
+    );
     if select_guard_target_confirmed(st, controller, &verified.name)
         .await
         .is_err()
@@ -747,13 +749,13 @@ pub(super) async fn run_forced_tick(
     guard.consecutive_high_latency_rounds = 0;
     let affected = HashSet::from([current.clone()]);
     st.reset_relay_path_storms(&affected);
-    st.chain_runtime
-        .update_relay_health(&PreAccelGuardSnapshot {
-            select_target: verified.name.clone(),
-            effective_relay_name: Some(verified.name.clone()),
-            fallback_group_now: None,
-            samples: Vec::new(),
-        });
+    st.chain_runtime.update_relay_selection(
+        Some(verified.name.clone()),
+        false,
+        true,
+        &newly_blackholed,
+        Duration::from_secs(180),
+    );
     let switched_version = st.routing_snapshot().0;
     drop(config_guard);
     update_action("cloud_switched");

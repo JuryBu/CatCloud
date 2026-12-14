@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use catcloud_core::models::{MultiGroup, ProbeSnapshot, ProxyNode};
-use catcloud_core::probe::account_guard::{AccountGuardService, AccountGuardVerdict};
+use catcloud_core::probe::account_guard::{
+    AccountGuardNodeCheckReport, AccountGuardService, AccountGuardVerdict,
+};
 use chrono::{DateTime, Utc};
 
 use crate::commands::{
@@ -620,13 +622,71 @@ pub(super) struct GuardCycleOutcome {
     pub(super) covered_all_targets: bool,
 }
 
+/// Decide whether an active-node account-guard check outcome represents a channel-wide L1 TLS
+/// stall/blackhole (eligible to accumulate toward `L1StallBlackhole` failover) vs. a localized
+/// single-provider timeout (e.g. an airport's Claude unlock relay timing out while Google, Gemini,
+/// ChatGPT, and Windsurf all pass cleanly):
+/// - `None` (isolated probe failed/returned no report) -> `true` (channel-level L1 failure).
+/// - `Clean` or `RiskDetected` -> `false` (conclusive verdict, not an L1 timeout stall).
+/// - `Inconclusive`:
+///   - If `GoogleClean` is required and did NOT pass with `ok && google_clean == Some(true)` -> `true`.
+///   - If at least one non-Google AI service is required and ZERO required AI services passed -> `true`.
+///   - Otherwise (`GoogleClean` passed cleanly AND at least one core AI service passed cleanly,
+///     leaving only a partial third-party timeout) -> `false`.
+pub(super) fn report_indicates_channel_l1_stall(
+    report: Option<&AccountGuardNodeCheckReport>,
+    required_services: &[AccountGuardService],
+) -> bool {
+    let Some(report) = report else {
+        return true;
+    };
+    if !matches!(report.verdict, AccountGuardVerdict::Inconclusive { .. }) {
+        return false;
+    }
+    if required_services.is_empty() {
+        return true;
+    }
+    let google_required = required_services.contains(&AccountGuardService::GoogleClean);
+    let google_passed = report.records.iter().any(|r| {
+        r.probe_id == AccountGuardService::GoogleClean.probe_id()
+            && r.ok
+            && r.google_clean == Some(true)
+    });
+    if google_required && !google_passed {
+        return true;
+    }
+    let ai_required_count = required_services
+        .iter()
+        .filter(|&&svc| svc != AccountGuardService::GoogleClean)
+        .count();
+    if ai_required_count > 0 {
+        let ai_passed_count = required_services
+            .iter()
+            .filter(|&&svc| {
+                svc != AccountGuardService::GoogleClean
+                    && report
+                        .records
+                        .iter()
+                        .any(|r| r.probe_id == svc.probe_id() && r.ok)
+            })
+            .count();
+        if ai_passed_count == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+const DEFAULT_STALL_SCOPE: &str = "__default__";
+
 #[derive(Default)]
 pub(super) struct GuardBackoffTracker {
     standby_warnings: HashMap<String, Vec<(String, String)>>,
     pub(super) inconclusive_counts: HashMap<String, usize>,
+    pub(super) l1_stall_counts: HashMap<(String, String), usize>,
     pub(super) inconclusive_until: HashMap<String, Instant>,
     pub(super) all_dirty_group_until: HashMap<String, Instant>,
-    pub(super) last_l1_stall_alert_at: HashMap<String, Instant>,
+    pub(super) last_l1_stall_alert_at: HashMap<(String, String), Instant>,
 }
 
 #[cfg(test)]
@@ -668,6 +728,7 @@ impl GuardBackoffTracker {
     pub(super) fn clear_all(&mut self) {
         self.standby_warnings.clear();
         self.inconclusive_counts.clear();
+        self.l1_stall_counts.clear();
         self.inconclusive_until.clear();
         self.all_dirty_group_until.clear();
         self.last_l1_stall_alert_at.clear();
@@ -675,46 +736,154 @@ impl GuardBackoffTracker {
 
     pub(super) fn clear_node(&mut self, node_id: &str) {
         self.inconclusive_counts.remove(node_id);
+        self.l1_stall_counts.retain(|(_, nid), _| nid != node_id);
         self.inconclusive_until.remove(node_id);
-        self.last_l1_stall_alert_at.remove(node_id);
+        self.last_l1_stall_alert_at
+            .retain(|(_, nid), _| nid != node_id);
     }
 
     pub(super) fn prune_inactive(&mut self, active_node_ids: &HashSet<&str>) {
         self.inconclusive_counts
             .retain(|nid, _| active_node_ids.contains(nid.as_str()));
+        self.l1_stall_counts
+            .retain(|(_, nid), _| active_node_ids.contains(nid.as_str()));
         self.inconclusive_until
             .retain(|nid, _| active_node_ids.contains(nid.as_str()));
         self.last_l1_stall_alert_at
-            .retain(|nid, _| active_node_ids.contains(nid.as_str()));
+            .retain(|(_, nid), _| active_node_ids.contains(nid.as_str()));
+    }
+
+    pub(super) fn prune_inactive_scopes(&mut self, active_scopes: &HashSet<(&str, &str)>) {
+        self.l1_stall_counts
+            .retain(|(scope, nid), _| active_scopes.contains(&(scope.as_str(), nid.as_str())));
+        self.last_l1_stall_alert_at
+            .retain(|(scope, nid), _| active_scopes.contains(&(scope.as_str(), nid.as_str())));
     }
 
     pub(super) fn inconclusive_count(&self, node_id: &str) -> usize {
         self.inconclusive_counts.get(node_id).copied().unwrap_or(0)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn l1_stall_count(&self, node_id: &str) -> usize {
+        self.l1_stall_count_for_scope(DEFAULT_STALL_SCOPE, node_id)
+    }
+
+    pub(super) fn l1_stall_count_for_scope(&self, scope_id: &str, node_id: &str) -> usize {
+        self.l1_stall_counts
+            .get(&(scope_id.to_string(), node_id.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn can_emit_l1_stall_alert(&self, node_id: &str, now: Instant) -> bool {
-        if self.inconclusive_count(node_id)
+        self.can_emit_l1_stall_alert_for_scope(DEFAULT_STALL_SCOPE, node_id, now)
+    }
+
+    pub(super) fn can_emit_l1_stall_alert_for_scope(
+        &self,
+        scope_id: &str,
+        node_id: &str,
+        now: Instant,
+    ) -> bool {
+        if self.l1_stall_count_for_scope(scope_id, node_id)
             < ACCOUNT_GUARD_CONSECUTIVE_INCONCLUSIVE_SWITCH_THRESHOLD
         {
             return false;
         }
-        self.last_l1_stall_alert_at.get(node_id).is_none_or(|prev| {
-            now.saturating_duration_since(*prev)
-                >= Duration::from_secs(ACCOUNT_GUARD_L1_STALL_ALERT_COOLDOWN_SECS)
-        })
-    }
-
-    pub(super) fn mark_l1_stall_alert_emitted(&mut self, node_id: &str, now: Instant) {
         self.last_l1_stall_alert_at
-            .insert(node_id.to_string(), now);
+            .get(&(scope_id.to_string(), node_id.to_string()))
+            .is_none_or(|prev| {
+                now.saturating_duration_since(*prev)
+                    >= Duration::from_secs(ACCOUNT_GUARD_L1_STALL_ALERT_COOLDOWN_SECS)
+            })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn mark_l1_stall_alert_emitted(&mut self, node_id: &str, now: Instant) {
+        self.mark_l1_stall_alert_emitted_for_scope(DEFAULT_STALL_SCOPE, node_id, now);
+    }
+
+    pub(super) fn mark_l1_stall_alert_emitted_for_scope(
+        &mut self,
+        scope_id: &str,
+        node_id: &str,
+        now: Instant,
+    ) {
+        self.last_l1_stall_alert_at
+            .insert((scope_id.to_string(), node_id.to_string()), now);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn record_inconclusive(&mut self, node_id: &str, now: Instant) -> Duration {
+        let dur = self.record_inconclusive_backoff_only(node_id, now);
+        self.record_l1_stall_round_for_scope(DEFAULT_STALL_SCOPE, node_id);
+        dur
+    }
+
+    /// Advance the `120s -> 300s -> 600s` inconclusive retry backoff for `node_id` without
+    /// mutating per-scope L1 stall streaks.
+    pub(super) fn record_inconclusive_backoff_only(
+        &mut self,
+        node_id: &str,
+        now: Instant,
+    ) -> Duration {
         let count = self.inconclusive_counts.entry(node_id.to_string()).or_insert(0);
         let idx = (*count).min(ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS.len() - 1);
         let dur = Duration::from_secs(ACCOUNT_GUARD_INCONCLUSIVE_BACKOFFS_SECS[idx]);
         *count = count.saturating_add(1);
         self.inconclusive_until.insert(node_id.to_string(), now + dur);
+        dur
+    }
+
+    pub(super) fn record_l1_stall_round_for_scope(
+        &mut self,
+        scope_id: &str,
+        node_id: &str,
+    ) -> usize {
+        let entry = self
+            .l1_stall_counts
+            .entry((scope_id.to_string(), node_id.to_string()))
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    pub(super) fn clear_l1_stall_count_for_scope(&mut self, scope_id: &str, node_id: &str) {
+        self.l1_stall_counts
+            .remove(&(scope_id.to_string(), node_id.to_string()));
+    }
+
+    /// Clear only the per-node inconclusive retry backoff (`inconclusive_counts` /
+    /// `inconclusive_until`), preserving per-scope L1 stall counters for sibling scopes.
+    pub(super) fn clear_inconclusive_backoff_only(&mut self, node_id: &str) {
+        self.inconclusive_counts.remove(node_id);
+        self.inconclusive_until.remove(node_id);
+    }
+
+    /// Clear retry backoff for `node_id` and L1 stall state strictly for `(scope_id, node_id)`,
+    /// leaving sibling scopes that still use `node_id` untouched.
+    pub(super) fn clear_scope_node(&mut self, scope_id: &str, node_id: &str) {
+        self.clear_inconclusive_backoff_only(node_id);
+        let key = (scope_id.to_string(), node_id.to_string());
+        self.l1_stall_counts.remove(&key);
+        self.last_l1_stall_alert_at.remove(&key);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn record_inconclusive_with_stall_flag(
+        &mut self,
+        node_id: &str,
+        now: Instant,
+        is_channel_l1_stall: bool,
+    ) -> Duration {
+        let dur = self.record_inconclusive_backoff_only(node_id, now);
+        if is_channel_l1_stall {
+            self.record_l1_stall_round_for_scope(DEFAULT_STALL_SCOPE, node_id);
+        } else {
+            self.clear_l1_stall_count_for_scope(DEFAULT_STALL_SCOPE, node_id);
+        }
         dur
     }
 

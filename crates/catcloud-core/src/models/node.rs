@@ -2121,14 +2121,29 @@ impl ProbeSnapshot {
             }
         }
 
-        // Atomically populate all 4 IP purity fields from the single newest record carrying
-        // `ip_risk_level` or `ip_clean`, preventing cross-record field tearing.
-        if let Some((ip_rec, _)) = latest_records.iter().find(|(rec, _)| {
-            rec.ip_risk_level
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-                || rec.ip_clean.is_some()
-        }) {
+        // Atomically populate all 4 IP purity fields from the single newest record carrying an
+        // informative `ip_risk_level` (non-empty and not `"unknown"`) or explicit `ip_clean`,
+        // falling back to `"unknown"` only when no informative record exists — preventing a
+        // transient IP-purity API timeout (`"unknown"`) from whitewashing a historical `proxy_risk`.
+        let is_informative_ip_rec = |rec: &ProbeResultRecord| -> bool {
+            rec.ip_clean.is_some()
+                || rec.ip_risk_level.as_deref().is_some_and(|s| {
+                    let t = s.trim();
+                    !t.is_empty() && !t.eq_ignore_ascii_case("unknown")
+                })
+        };
+        let ip_source = latest_records
+            .iter()
+            .find(|(rec, _)| is_informative_ip_rec(rec))
+            .or_else(|| {
+                latest_records.iter().find(|(rec, _)| {
+                    rec.ip_risk_level
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || rec.ip_clean.is_some()
+                })
+            });
+        if let Some((ip_rec, _)) = ip_source {
             snap.ip_clean = ip_rec.ip_clean;
             snap.ip_risk_level = ip_rec
                 .ip_risk_level
@@ -3225,5 +3240,68 @@ mod tests {
             .per_probe_tested_at
             .insert("builtin_keepalive_60s".to_string(), probe_after_storm);
         assert_eq!(node_instability_tier_at(Some(&ka_rehab), now), 0);
+    }
+
+    #[test]
+    fn probe_snapshot_unknown_ip_purity_never_whitewashes_historical_proxy_risk() {
+        let mut kinds = HashMap::new();
+        for def in ProbeDefinition::builtin_defaults() {
+            kinds.insert(def.id, def.kind);
+        }
+
+        // Newer unlock record timed out IP purity API -> `ip_risk_level = Some("unknown")`, `ip_clean = None`.
+        // Older record confirmed `proxy_risk` (`ip_clean = Some(false)`).
+        // Snapshot MUST retain historical `proxy_risk` instead of whitewashing it to `unknown`!
+        let results = vec![
+            ProbeResultRecord {
+                node_id: "n-risk".into(),
+                probe_id: "builtin_unlock_chatgpt".into(),
+                tested_at: "2026-12-14T12:10:00Z".into(),
+                ok: true,
+                ip_risk_level: Some("unknown".into()),
+                ip_clean: None,
+                ip_asn: None,
+                ip_risk_flags: None,
+                ..Default::default()
+            },
+            ProbeResultRecord {
+                node_id: "n-risk".into(),
+                probe_id: "builtin_unlock_gemini".into(),
+                tested_at: "2026-12-14T12:00:00Z".into(),
+                ok: false,
+                ip_risk_level: Some("proxy_risk".into()),
+                ip_clean: Some(false),
+                ip_asn: Some("AS12345".into()),
+                ip_risk_flags: Some("proxy,vpn".into()),
+                ..Default::default()
+            },
+        ];
+        let snap = ProbeSnapshot::from_results_with_kinds("n-risk", &results, None, &kinds);
+        assert_eq!(snap.ip_risk_level.as_deref(), Some("proxy_risk"));
+        assert_eq!(snap.ip_clean, Some(false));
+        assert_eq!(snap.ip_asn.as_deref(), Some("AS12345"));
+        assert_eq!(snap.ip_risk_flags.as_deref(), Some("proxy,vpn"));
+
+        // When a genuinely informative newer record confirms `clean`, it DOES supersede the older record.
+        let mut recovered = results.clone();
+        recovered.insert(
+            0,
+            ProbeResultRecord {
+                node_id: "n-risk".into(),
+                probe_id: "builtin_unlock_gemini".into(),
+                tested_at: "2026-12-14T12:20:00Z".into(),
+                ok: true,
+                ip_risk_level: Some("clean".into()),
+                ip_clean: Some(true),
+                ip_asn: Some("AS3462".into()),
+                ip_risk_flags: Some("clean".into()),
+                ..Default::default()
+            },
+        );
+        let snap_clean = ProbeSnapshot::from_results_with_kinds("n-risk", &recovered, None, &kinds);
+        assert_eq!(snap_clean.ip_risk_level.as_deref(), Some("clean"));
+        assert_eq!(snap_clean.ip_clean, Some(true));
+        assert_eq!(snap_clean.ip_asn.as_deref(), Some("AS3462"));
+        assert_eq!(snap_clean.ip_risk_flags.as_deref(), Some("clean"));
     }
 }

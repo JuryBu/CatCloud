@@ -14,6 +14,7 @@ use catcloud_core::models::ProbeSnapshot;
 use catcloud_core::models::ProxyNode;
 use catcloud_core::models::RouteTargetMode;
 use catcloud_core::models::SwitchMode;
+#[cfg(test)]
 use catcloud_core::models::node_instability_tier;
 use catcloud_core::models::validate_group_chain_safety;
 use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
@@ -297,7 +298,12 @@ pub(in crate::commands) fn rank_switch_next_single_candidates<'a>(
             let real_snap = snap.filter(|s| s.has_real_probe_data());
             let purity_tier = google_purity_tier(snap);
             let udp_tier = u8::from(n.is_udp_only_transport());
-            let instability_tier = node_instability_tier(snap);
+            let instability_tier = super::strategy_rank::effective_node_instability_tier(
+                snap,
+                Some(health_pool),
+                &n.id,
+                now,
+            );
             if let Some(rt) = health_pool.get(&n.id) {
                 if rt.is_in_cooldown(now)
                     || rt.is_in_l1_stall_cooldown(now)
@@ -383,7 +389,12 @@ pub(in crate::commands) fn rank_switch_next_group_candidates<'a>(
                                         }
                                         if google_purity_tier(snap) != target_tier
                                             || is_udp_only(id) != want_udp_only
-                                            || node_instability_tier(snap) != target_instability
+                                            || super::strategy_rank::effective_node_instability_tier(
+                                                snap,
+                                                health_pool,
+                                                id,
+                                                now,
+                                            ) != target_instability
                                         {
                                             continue;
                                         }
@@ -471,7 +482,12 @@ pub(in crate::commands) fn rank_switch_next_group_candidates<'a>(
                     }
                     if google_purity_tier(snap) != target_tier
                         || n.is_udp_only_transport() != want_udp_only
-                        || node_instability_tier(snap) != target_instability
+                        || super::strategy_rank::effective_node_instability_tier(
+                            snap,
+                            health_pool,
+                            &n.id,
+                            now,
+                        ) != target_instability
                     {
                         continue;
                     }
@@ -1578,7 +1594,12 @@ pub(in crate::commands) fn rank_switch_to_clean_single_candidates<'a>(
                 }
             }
             let purity_tier = google_purity_tier(snap);
-            let instability_tier = node_instability_tier(snap);
+            let instability_tier = super::strategy_rank::effective_node_instability_tier(
+                snap,
+                Some(health_pool),
+                &n.id,
+                now,
+            );
             let verified_clean = real_snap.is_some_and(|s| {
                 s.google_clean == Some(true)
                     && s.unlocked_sites.get("gemini") != Some(&false)

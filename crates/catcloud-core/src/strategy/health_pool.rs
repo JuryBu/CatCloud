@@ -8,7 +8,7 @@
 use crate::error::CatResult;
 use crate::paths::AppPaths;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,21 @@ pub const BACKOFF_COOLDOWN_SECS: [u64; 3] = [60, 180, 600];
 
 /// Strong cooldown duration (15 minutes) applied after a confirmed high-concurrency session storm.
 pub const SESSION_STORM_COOLDOWN_SECS: u64 = 900;
+/// Escalated in-memory cooldown ladder (15m -> 45m -> 2h) for repeated confirmed session storms
+/// within [`SESSION_STORM_ESCALATION_WINDOW_SECS`], preventing chronic bad backups from bouncing
+/// back every 15 minutes without writing permanent SQLite taint under shared-cloud `RecoverOnly`.
+pub const SESSION_STORM_COOLDOWN_LADDER_SECS: [u64; 3] = [900, 2700, 7200];
+/// Sliding monotonic window (4 hours) over which repeated session storms escalate cooldown tiers.
+pub const SESSION_STORM_ESCALATION_WINDOW_SECS: u64 = 4 * 60 * 60;
+/// In-memory instability demotion window (2 hours) after a confirmed session storm so recently
+/// storm-failing nodes remain ranked strictly behind stable peers even after their 15m hard
+/// cooldown expires, while still decaying cleanly in memory without persistent SQLite taint.
+pub const RUNTIME_STORM_DEMOTION_WINDOW_SECS: u64 = 2 * 60 * 60;
+const MAX_RECENT_STORM_TIMESTAMPS: usize = 8;
+/// Short deduplication window (30s) preventing duplicate storm-ladder increments when the same
+/// active node triggers back-to-back storm evaluations (e.g. empty candidate pool or shared node
+/// across multiple groups within one watchdog cycle).
+const SESSION_STORM_DEDUPE_WINDOW_SECS: u64 = 30;
 pub const VERIFIED_LANDING_COOLDOWN_SECS: u64 = 900;
 
 /// Base score penalty applied after a confirmed high-concurrency session storm.
@@ -100,6 +115,11 @@ pub struct RuntimeNodeHealth {
     /// Dedicated cooldown deadline for confirmed session storms (`>= 900s`), monotonic `max`
     /// and immune to routine L0 probe resets (`reset_node`).
     pub storm_cooldown_until: Option<Instant>,
+    /// Sliding in-memory history (up to 4 hours) of `(timestamp, severity_weight)` entries for
+    /// confirmed session-storm failures (`1` = normal storm, `2` = rapid bad-backup emergency
+    /// escape), powering escalating cooldowns (`900s -> 2700s -> 7200s`) and a 2-hour in-memory
+    /// instability demotion tier without writing persistent SQLite taint.
+    pub recent_storm_timestamps: VecDeque<(Instant, u8)>,
     pub landing_cooldown_until: Option<Instant>,
     /// Independent 15-minute demotion cooldown applied ONLY after a node is switched out due to
     /// consecutive account-guard L1 TLS-stall timeouts. Intentionally excluded from
@@ -125,6 +145,29 @@ impl RuntimeNodeHealth {
     /// Returns `true` while the node is actively inside its storm strong-cooldown window.
     pub fn is_in_storm_cooldown(&self, now: Instant) -> bool {
         self.storm_cooldown_until.is_some_and(|until| until > now)
+    }
+
+    /// Count confirmed in-memory session-storm failures recorded within `window` ending at `now`.
+    pub fn recent_storm_count(&self, now: Instant, window: Duration) -> usize {
+        self.recent_storm_timestamps
+            .iter()
+            .filter(|&&(ts, _)| now.saturating_duration_since(ts) <= window)
+            .count()
+    }
+
+    /// In-memory instability tier (`0 = stable`, `1 = confirmed session storm within 2h`).
+    /// Decays automatically without mutating SQLite, preventing short-lived bad backups from
+    /// jumping ahead of stable nodes right after their hard cooldown expires.
+    pub fn runtime_instability_tier(&self, now: Instant) -> u8 {
+        if self.recent_storm_count(
+            now,
+            Duration::from_secs(RUNTIME_STORM_DEMOTION_WINDOW_SECS),
+        ) > 0
+        {
+            1
+        } else {
+            0
+        }
     }
 
     /// Returns `true` while the node is actively inside its independent L1 TLS-stall cooldown window.
@@ -556,8 +599,8 @@ impl NodeHealthPool {
     }
 
     /// Record a confirmed high-concurrency session-storm outage for `node_id`, placing it into
-    /// a dedicated 15-minute strong cooldown (`storm_cooldown_until`, monotonic `max`) that
-    /// cannot be shortened by routine 60s failures or wiped by single-stream L0 probe passes.
+    /// a dedicated escalating strong cooldown (`900s -> 2700s -> 7200s` within 4h, monotonic `max`)
+    /// that cannot be shortened by routine 60s failures or wiped by single-stream L0 probe passes.
     pub fn record_session_storm_failure(&mut self, node_id: &str, now: Instant) {
         self.record_session_storm_failure_at_utc(
             node_id,
@@ -573,12 +616,75 @@ impl NodeHealthPool {
         now: Instant,
         probed_at_ms: i64,
     ) {
+        self.record_session_storm_failure_inner(node_id, now, probed_at_ms, false);
+    }
+
+    /// Record a rapid-relapse session-storm outage for a newly switched-in backup node that
+    /// immediately failed during its emergency escape window (`25s..cooldown`), starting at the
+    /// escalated 45-minute tier (`2700s`, escalating to `7200s` on repeat within 4h).
+    pub fn record_rapid_dud_storm_failure(&mut self, node_id: &str, now: Instant) {
+        self.record_rapid_dud_storm_failure_at_utc(
+            node_id,
+            now,
+            chrono::Utc::now().timestamp_millis(),
+        );
+    }
+
+    /// Deterministic UTC-stamped variant of [`Self::record_rapid_dud_storm_failure`].
+    pub fn record_rapid_dud_storm_failure_at_utc(
+        &mut self,
+        node_id: &str,
+        now: Instant,
+        probed_at_ms: i64,
+    ) {
+        self.record_session_storm_failure_inner(node_id, now, probed_at_ms, true);
+    }
+
+    fn record_session_storm_failure_inner(
+        &mut self,
+        node_id: &str,
+        now: Instant,
+        probed_at_ms: i64,
+        rapid_dud_relapse: bool,
+    ) {
         let trimmed = node_id.trim();
         if trimmed.is_empty() {
             return;
         }
         let entry = self.nodes.entry(trimmed.to_string()).or_default();
-        let storm_until = now + Duration::from_secs(SESSION_STORM_COOLDOWN_SECS);
+        let escalation_window = Duration::from_secs(SESSION_STORM_ESCALATION_WINDOW_SECS);
+        while let Some(&(front_ts, _)) = entry.recent_storm_timestamps.front() {
+            if now.saturating_duration_since(front_ts) > escalation_window {
+                entry.recent_storm_timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        let weight: u8 = if rapid_dud_relapse { 2 } else { 1 };
+        let dedupe_window = Duration::from_secs(SESSION_STORM_DEDUPE_WINDOW_SECS);
+        if let Some((last_ts, last_weight)) = entry.recent_storm_timestamps.back_mut()
+            && now.saturating_duration_since(*last_ts) <= dedupe_window
+        {
+            // Coalesce duplicate ticks within 30s (e.g. empty candidate pool or shared active
+            // node across groups) while still permitting in-place upgrade to rapid-dud weight 2.
+            *last_ts = now;
+            *last_weight = (*last_weight).max(weight);
+        } else {
+            while entry.recent_storm_timestamps.len() >= MAX_RECENT_STORM_TIMESTAMPS {
+                entry.recent_storm_timestamps.pop_front();
+            }
+            entry.recent_storm_timestamps.push_back((now, weight));
+        }
+        let total_weight: usize = entry
+            .recent_storm_timestamps
+            .iter()
+            .map(|&(_, w)| usize::from(w.max(1)))
+            .sum();
+        let ladder_idx = total_weight
+            .saturating_sub(1)
+            .min(SESSION_STORM_COOLDOWN_LADDER_SECS.len() - 1);
+        let cooldown_secs = SESSION_STORM_COOLDOWN_LADDER_SECS[ladder_idx];
+        let storm_until = now + Duration::from_secs(cooldown_secs);
         entry.last_probed_at = Some(now);
         entry.last_probed_at_utc_ms = Some(probed_at_ms);
         entry.last_health = Some(RuntimeDualHealth::Failed);
@@ -596,6 +702,14 @@ impl NodeHealthPool {
         entry.penalty_score = entry.penalty_score.max(SESSION_STORM_PENALTY_BASE);
         entry.recovery_streak = 0;
         entry.probation_remaining = 0;
+    }
+
+    /// Return the in-memory runtime instability tier (`0 = stable`, `1 = confirmed storm within 2h`)
+    /// for `node_id` at monotonic timestamp `now`.
+    pub fn runtime_instability_tier(&self, node_id: &str, now: Instant) -> u8 {
+        self.nodes
+            .get(node_id)
+            .map_or(0, |entry| entry.runtime_instability_tier(now))
     }
 
     /// Record an independent 15-minute L1 TLS-stall cooldown for a switched-out node (`node_id`),
@@ -764,6 +878,18 @@ impl NodeHealthPool {
     pub fn build_hints_snapshot(&self, now: Instant) -> HashMap<String, NodeHealthHintDto> {
         let mut out = HashMap::with_capacity(self.nodes.len());
         for (id, entry) in &self.nodes {
+            // Skip pure historical storm-retention entries after `reset_node_at` so manual probe
+            // resets never synthesize a ghost `"healthy"` hint with `latency_ms: None`, while
+            // preserving explicit unprobed `RuntimeNodeHealth::default()` entries.
+            if entry.last_health.is_none()
+                && entry.ewma_latency_ms.is_none()
+                && entry.last_raw_latency_ms.is_none()
+                && !entry.needs_recovery_attention()
+                && entry.landing_cooldown_until.is_none()
+                && !entry.recent_storm_timestamps.is_empty()
+            {
+                continue;
+            }
             let status = entry.status_label(now);
             let latency_ms = if status == "cooldown"
                 || entry.last_health == Some(RuntimeDualHealth::Failed)
@@ -864,6 +990,15 @@ impl NodeHealthPool {
         let Some(entry) = self.nodes.get_mut(node_id) else {
             return;
         };
+        let escalation_window = Duration::from_secs(SESSION_STORM_ESCALATION_WINDOW_SECS);
+        while let Some(&(front_ts, _)) = entry.recent_storm_timestamps.front() {
+            if now.saturating_duration_since(front_ts) > escalation_window {
+                entry.recent_storm_timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        let has_recent_storms = !entry.recent_storm_timestamps.is_empty();
         let active_storm = entry.storm_cooldown_until.filter(|&u| u > now);
         let active_l1_stall = entry.l1_stall_cooldown_until.filter(|&u| u > now);
         let active_landing = entry.landing_cooldown_until.filter(|&until| until > now);
@@ -884,8 +1019,28 @@ impl NodeHealthPool {
             entry.backoff_stage = 0;
             entry.cooldown_until = None;
             entry.storm_cooldown_until = None;
+            entry.landing_cooldown_until = None;
             entry.l1_stall_cooldown_until = Some(l1_until);
             entry.penalty_score = L1_STALL_PENALTY_BASE;
+            entry.recovery_streak = 0;
+            entry.probation_remaining = 0;
+        } else if has_recent_storms {
+            // Preserve the sliding in-memory storm history (used for 2h instability demotion and
+            // 4h escalating cooldown) even when routine L0 probes reset expired cooldowns, while
+            // clearing probe timestamps so `evaluator` / `build_hints_snapshot` / background sweeps
+            // never treat this pure history entry as freshly probed or healthy.
+            entry.ewma_latency_ms = None;
+            entry.last_raw_latency_ms = None;
+            entry.last_health = None;
+            entry.last_probed_at = None;
+            entry.last_probed_at_utc_ms = None;
+            entry.last_recovery_check_at = None;
+            entry.backoff_stage = 0;
+            entry.cooldown_until = None;
+            entry.storm_cooldown_until = None;
+            entry.landing_cooldown_until = None;
+            entry.l1_stall_cooldown_until = None;
+            entry.penalty_score = 0.0;
             entry.recovery_streak = 0;
             entry.probation_remaining = 0;
         } else {
@@ -1731,5 +1886,137 @@ mod tests {
         assert_eq!(h_hard.probation_remaining, 1);
         assert!(h_hard.penalty_score > 0.0);
         assert_eq!(h_hard.status_label(t_done), "probation");
+    }
+
+    #[test]
+    fn escalating_storm_cooldown_and_runtime_instability_tier_survive_l0_reset_and_decay() {
+        let mut pool = NodeHealthPool::new();
+        let t0 = Instant::now();
+
+        // 1. First normal storm -> 900s (15m) cooldown + 2h runtime instability tier 1.
+        pool.record_session_storm_failure("dud-node", t0);
+        assert_eq!(
+            pool.get("dud-node").unwrap().cooldown_remaining_sec(t0),
+            SESSION_STORM_COOLDOWN_LADDER_SECS[0]
+        );
+        assert_eq!(pool.runtime_instability_tier("dud-node", t0), 1);
+
+        // 2. After 28m (1680s): hard cooldown expired and 2x light 204 recovery + `reset_node_at`
+        //    ran, yet `runtime_instability_tier` MUST remain 1 inside the 2h demotion window.
+        let t_28m = t0 + Duration::from_secs(28 * 60);
+        assert!(!pool.is_in_cooldown("dud-node", t_28m));
+        pool.record_probe_result("dud-node", RuntimeDualHealth::FullHealthy, Some(90.0), t_28m);
+        pool.record_probe_result(
+            "dud-node",
+            RuntimeDualHealth::FullHealthy,
+            Some(88.0),
+            t_28m + Duration::from_secs(65),
+        );
+        pool.reset_node_at("dud-node", t_28m + Duration::from_secs(70));
+        assert_eq!(
+            pool.runtime_instability_tier("dud-node", t_28m + Duration::from_secs(70)),
+            1,
+            "expired 15m storm cooldown and light L0 reset must NOT erase 2h runtime instability tier"
+        );
+
+        // 3. Second storm within 4h window escalates directly to 2700s (45m); third hits 7200s (2h).
+        let t_relapse = t_28m + Duration::from_secs(90);
+        pool.record_session_storm_failure("dud-node", t_relapse);
+        assert_eq!(
+            pool.get("dud-node").unwrap().cooldown_remaining_sec(t_relapse),
+            SESSION_STORM_COOLDOWN_LADDER_SECS[1]
+        );
+        let t_third = t_relapse + Duration::from_secs(2800);
+        pool.record_session_storm_failure("dud-node", t_third);
+        assert_eq!(
+            pool.get("dud-node").unwrap().cooldown_remaining_sec(t_third),
+            SESSION_STORM_COOLDOWN_LADDER_SECS[2]
+        );
+
+        // 4. Rapid-dud emergency escape starts at 2700s (45m) on first hit and 7200s on second.
+        pool.record_rapid_dud_storm_failure("rapid-dud", t0);
+        assert_eq!(
+            pool.get("rapid-dud").unwrap().cooldown_remaining_sec(t0),
+            SESSION_STORM_COOLDOWN_LADDER_SECS[1]
+        );
+        assert_eq!(pool.runtime_instability_tier("rapid-dud", t0), 1);
+        let t_rapid_2 = t0 + Duration::from_secs(2800);
+        pool.record_rapid_dud_storm_failure("rapid-dud", t_rapid_2);
+        assert_eq!(
+            pool.get("rapid-dud").unwrap().cooldown_remaining_sec(t_rapid_2),
+            SESSION_STORM_COOLDOWN_LADDER_SECS[2]
+        );
+
+        // 5. After > 2h without new storms, `runtime_instability_tier` decays cleanly back to 0.
+        let t_after_2h = t_third + Duration::from_secs(RUNTIME_STORM_DEMOTION_WINDOW_SECS + 10);
+        assert_eq!(pool.runtime_instability_tier("dud-node", t_after_2h), 0);
+
+        // 6. After > 4h without new storms, escalation window resets back to 900s.
+        let t_after_4h = t_third + Duration::from_secs(SESSION_STORM_ESCALATION_WINDOW_SECS + 10);
+        pool.record_session_storm_failure("dud-node", t_after_4h);
+        assert_eq!(
+            pool.get("dud-node").unwrap().cooldown_remaining_sec(t_after_4h),
+            SESSION_STORM_COOLDOWN_LADDER_SECS[0]
+        );
+
+        // 7. Explicit `force_clear_node` removes all storm history immediately.
+        pool.force_clear_node("dud-node");
+        assert_eq!(pool.runtime_instability_tier("dud-node", t_after_4h), 0);
+        assert!(pool.get("dud-node").is_none());
+    }
+
+    #[test]
+    fn storm_dedupe_rapid_dud_relapse_and_reset_avoid_ghost_hints() {
+        let mut pool = NodeHealthPool::new();
+        let t0 = Instant::now();
+
+        // 1. Two storm calls within the 30s dedupe window MUST NOT double-count into stage 2.
+        pool.record_session_storm_failure("n-dedupe", t0);
+        pool.record_session_storm_failure("n-dedupe", t0 + Duration::from_secs(10));
+        assert_eq!(
+            pool.get("n-dedupe")
+                .unwrap()
+                .cooldown_remaining_sec(t0 + Duration::from_secs(10)),
+            SESSION_STORM_COOLDOWN_LADDER_SECS[0],
+            "duplicate storm within 30s dedupe window must stay at 900s tier 1"
+        );
+
+        // 2. Rapid-dud (weight 2 -> 2700s) followed by a normal relapse (weight 1 -> total 3)
+        //    MUST escalate directly to 7200s (2h).
+        pool.record_rapid_dud_storm_failure("n-dud-mix", t0);
+        assert_eq!(
+            pool.get("n-dud-mix").unwrap().cooldown_remaining_sec(t0),
+            SESSION_STORM_COOLDOWN_LADDER_SECS[1]
+        );
+        let t_relapse = t0 + Duration::from_secs(2800);
+        pool.record_session_storm_failure("n-dud-mix", t_relapse);
+        assert_eq!(
+            pool.get("n-dud-mix")
+                .unwrap()
+                .cooldown_remaining_sec(t_relapse),
+            SESSION_STORM_COOLDOWN_LADDER_SECS[2],
+            "rapid-dud (weight 2) + normal storm relapse (weight 1) must hit 7200s cap"
+        );
+
+        // 3. After hard storm cooldown expires and `reset_node_at` runs, probe timestamps MUST be
+        //    cleared and `build_hints_snapshot` MUST NOT emit a ghost `"healthy"` hint while the
+        //    2h `runtime_instability_tier` remains active.
+        let t_after_20m = t0 + Duration::from_secs(1200);
+        pool.record_probe_result("n-dedupe", RuntimeDualHealth::FullHealthy, Some(72.0), t_after_20m);
+        pool.reset_node_at("n-dedupe", t_after_20m + Duration::from_secs(5));
+        let entry = pool.get("n-dedupe").expect("storm history entry retained");
+        assert_eq!(entry.last_probed_at, None);
+        assert_eq!(entry.last_probed_at_utc_ms, None);
+        assert_eq!(entry.last_recovery_check_at, None);
+        assert_eq!(entry.last_health, None);
+        assert_eq!(
+            pool.runtime_instability_tier("n-dedupe", t_after_20m + Duration::from_secs(5)),
+            1
+        );
+        let hints = pool.build_hints_snapshot(t_after_20m + Duration::from_secs(5));
+        assert!(
+            !hints.contains_key("n-dedupe"),
+            "pure storm history retention after reset_node_at must NOT synthesize a ghost healthy hint"
+        );
     }
 }

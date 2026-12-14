@@ -1767,10 +1767,15 @@ async fn reconcile_selector(
         guard.consecutive_recovery_rounds = 0;
         guard.consecutive_high_latency_rounds = 0;
     }
+    let pinned_single = !is_control_proxy_entry(&name);
     guard.last_observed_actual_relay = actual.clone();
-    st.chain_runtime.update_relay_health(&PreAccelGuardSnapshot {
-        select_target: name, fallback_group_now: fallback, effective_relay_name: actual, samples: Vec::new(),
-    });
+    st.chain_runtime.update_relay_selection(
+        actual,
+        name == "DIRECT",
+        pinned_single,
+        &[],
+        Duration::from_secs(180),
+    );
     st.bump_route_selection();
     st.chain_runtime.resolve_selector(version.core_session_id, expected);
 }
@@ -2512,6 +2517,13 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             true,
                         );
                     guard_state.last_observed_actual_relay = Some(to_relay.clone());
+                    st.chain_runtime.update_relay_selection(
+                        Some(to_relay.clone()),
+                        false,
+                        true,
+                        &[],
+                        Duration::from_secs(180),
+                    );
                     if !faulty_relays.is_empty() {
                         let drain_label = if from_degraded_direct {
                             format!("国内提速已从临时降级 DIRECT 恢复并切至「{to_relay}」")
@@ -2584,6 +2596,13 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             false,
                         );
                     guard_state.last_observed_actual_relay = None;
+                    st.chain_runtime.update_relay_selection(
+                        None,
+                        true,
+                        false,
+                        &[],
+                        Duration::from_secs(180),
+                    );
                     if !faulty_relays.is_empty() {
                         drain_guard_zombie_connections_for_faulty_relays(
                             st,
@@ -2641,10 +2660,23 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             &healthy_affinity_relays,
                             false,
                         );
-                    guard_state.last_observed_actual_relay = snapshot
-                        .fallback_group_now
-                        .clone()
-                        .or_else(|| Some(recovered_relay.clone()));
+                    guard_state.last_observed_actual_relay = if fallback_is_lb {
+                        None
+                    } else if from_target.trim().eq_ignore_ascii_case("DIRECT") {
+                        Some(recovered_relay.clone())
+                    } else {
+                        snapshot
+                            .fallback_group_now
+                            .clone()
+                            .or_else(|| Some(recovered_relay.clone()))
+                    };
+                    st.chain_runtime.update_relay_selection(
+                        guard_state.last_observed_actual_relay.clone(),
+                        false,
+                        false,
+                        &[],
+                        Duration::from_secs(180),
+                    );
                     if !faulty_relays.is_empty() {
                         drain_guard_zombie_connections_for_faulty_relays(
                             st,

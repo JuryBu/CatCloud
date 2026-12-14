@@ -20,7 +20,8 @@ mod storm;
 mod tests;
 
 pub(crate) use preaccel_guard::sync_enabled_relay_endpoints_from_db;
-pub(crate) use chain_runtime::ChainRuntime;
+pub(crate) use chain_runtime::{ChainRuntime, LivePreAccelRelayGuidance};
+pub(crate) use policy::disambiguate_node_display_name_with_map;
 pub(crate) use runner::spawn_group_strategy_watchdog;
 pub use storm::{RelayDialAlert, SessionStormAlert, SessionStormTracker};
 

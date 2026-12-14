@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -29,9 +29,30 @@ struct ChainAttributionRecord {
 #[derive(Debug, Clone, Serialize)]
 struct PreAccelLiveHealthSnapshot {
     sampled_at: String,
+    #[serde(skip)]
+    selection_updated_at: Option<Instant>,
+    #[serde(skip)]
+    samples_sampled_at: Option<Instant>,
+    #[serde(skip)]
+    pinned_single_relay: bool,
     active_relay: Option<String>,
     degraded_direct: bool,
     samples: Vec<RelaySample>,
+}
+
+/// Live domestic pre-acceleration relay routing guidance derived from the latest fresh
+/// `PreAccelLiveHealthSnapshot`, allowing isolated probes (`account_guard`, `pool_maintenance`)
+/// to align with runtime failovers (`SwitchToBackup` / `DegradeToDirect` / cross-cloud switch)
+/// instead of blindly hitting a quarantined primary relay.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LivePreAccelRelayGuidance {
+    pub(crate) degraded_direct: bool,
+    pub(crate) pinned_single_relay: bool,
+    pub(crate) active_relay_name: Option<String>,
+    /// Relays confirmed hard-broken (`delay_ms == None` or `e2e_blackhole`).
+    pub(crate) hard_unhealthy_relay_names: HashSet<String>,
+    /// Relays flagged throughput-degraded only (still live on 204 and not E2E-blackholed).
+    pub(crate) soft_degraded_relay_names: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -385,7 +406,14 @@ impl ChainRuntime {
         }
     }
 
+    pub(crate) fn clear_relay_health(&self) {
+        if let Ok(mut health) = self.relay.write() {
+            *health = None;
+        }
+    }
+
     pub(crate) fn update_relay_health(&self, snapshot: &PreAccelGuardSnapshot) {
+        let now = Instant::now();
         let samples = snapshot
             .samples
             .iter()
@@ -396,14 +424,135 @@ impl ChainRuntime {
                 e2e_blackhole: sample.e2e_blackhole,
             })
             .collect();
+        let pinned_single_relay = snapshot.select_target != "DIRECT"
+            && !catcloud_core::preaccel::generator::is_preaccel_dialer_target(
+                snapshot.select_target.trim(),
+            );
         if let Ok(mut health) = self.relay.write() {
             *health = Some(PreAccelLiveHealthSnapshot {
                 sampled_at: Utc::now().to_rfc3339(),
+                selection_updated_at: Some(now),
+                samples_sampled_at: Some(now),
+                pinned_single_relay,
                 active_relay: snapshot.effective_relay_name.clone(),
                 degraded_direct: snapshot.select_target == "DIRECT",
                 samples,
             });
         }
+    }
+
+    /// Immediately reflect a confirmed runtime domestic relay selection transition
+    /// (`SwitchToBackup`, `DegradeToDirect`, `RestoreAutoFallback`, `reconcile_selector`, or
+    /// cross-cloud failover) without reviving expired historical samples:
+    /// - Existing samples older than `max_sample_age` are discarded rather than refreshed.
+    /// - Any `newly_blackholed` relays are explicitly recorded as `e2e_blackhole = true` with
+    ///   `delay_ms = None` so isolated probes immediately exclude them (even under LB/Auto).
+    /// - A freshly verified `active_relay` clears any stale `e2e_blackhole` or `delay_ms = None`
+    ///   flag on its sample so isolated probes never sink the newly selected live backup.
+    pub(crate) fn update_relay_selection(
+        &self,
+        active_relay: Option<String>,
+        degraded_direct: bool,
+        pinned_single_relay: bool,
+        newly_blackholed: &[String],
+        max_sample_age: Duration,
+    ) {
+        let now = Instant::now();
+        if let Ok(mut health) = self.relay.write() {
+            let (mut samples, mut samples_sampled_at) = match health.as_ref() {
+                Some(snap)
+                    if snap
+                        .samples_sampled_at
+                        .is_some_and(|ts| ts.elapsed() <= max_sample_age) =>
+                {
+                    (snap.samples.clone(), snap.samples_sampled_at)
+                }
+                _ => (Vec::new(), None),
+            };
+            for failed in newly_blackholed {
+                let trimmed = failed.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(existing) = samples.iter_mut().find(|s| s.name == trimmed) {
+                    existing.delay_ms = None;
+                    existing.e2e_blackhole = true;
+                } else {
+                    samples.push(RelaySample {
+                        name: trimmed.to_string(),
+                        delay_ms: None,
+                        throughput_degraded: false,
+                        e2e_blackhole: true,
+                    });
+                }
+                samples_sampled_at = Some(now);
+            }
+            if let Some(ref active) = active_relay {
+                let trimmed = active.trim();
+                let active_is_blackholed =
+                    newly_blackholed.iter().any(|f| f.trim() == trimmed);
+                if !trimmed.is_empty() && !active_is_blackholed {
+                    if let Some(existing) = samples.iter_mut().find(|s| s.name == trimmed) {
+                        existing.e2e_blackhole = false;
+                        if existing.delay_ms.is_none() {
+                            existing.delay_ms = Some(1);
+                        }
+                    } else if !newly_blackholed.is_empty() {
+                        samples.push(RelaySample {
+                            name: trimmed.to_string(),
+                            delay_ms: Some(1),
+                            throughput_degraded: false,
+                            e2e_blackhole: false,
+                        });
+                    }
+                }
+            }
+            *health = Some(PreAccelLiveHealthSnapshot {
+                sampled_at: Utc::now().to_rfc3339(),
+                selection_updated_at: Some(now),
+                samples_sampled_at,
+                pinned_single_relay,
+                active_relay,
+                degraded_direct,
+                samples,
+            });
+        }
+    }
+
+    /// Return fresh (`<= max_age`) runtime domestic relay guidance for isolated probes, or `None`
+    /// if neither selection state nor samples are fresh. Expired samples are never trusted even
+    /// when a recent selection transition occurred.
+    pub(crate) fn live_preaccel_relay_guidance(
+        &self,
+        max_age: Duration,
+    ) -> Option<LivePreAccelRelayGuidance> {
+        let guard = self.relay.read().ok()?;
+        let snap = guard.as_ref()?;
+        let updated_at = snap.selection_updated_at?;
+        if updated_at.elapsed() > max_age {
+            return None;
+        }
+        let samples_fresh = snap
+            .samples_sampled_at
+            .is_some_and(|ts| ts.elapsed() <= max_age);
+        let mut hard_unhealthy_relay_names = HashSet::new();
+        let mut soft_degraded_relay_names = HashSet::new();
+        if samples_fresh {
+            for s in &snap.samples {
+                if s.delay_ms.is_none() || s.e2e_blackhole {
+                    hard_unhealthy_relay_names.insert(s.name.clone());
+                } else if s.throughput_degraded {
+                    soft_degraded_relay_names.insert(s.name.clone());
+                }
+            }
+        }
+        Some(LivePreAccelRelayGuidance {
+            degraded_direct: snap.degraded_direct,
+            pinned_single_relay: snap.pinned_single_relay,
+            active_relay_name: snap.active_relay.clone(),
+            hard_unhealthy_relay_names,
+            soft_degraded_relay_names,
+        })
     }
 
     pub(super) fn record(

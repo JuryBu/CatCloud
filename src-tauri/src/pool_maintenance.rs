@@ -528,7 +528,9 @@ pub(crate) fn decide_slow_active_smooth_switch(
         }
 
         let csnap = snaps.get(&cnode.id);
-        if node_instability_tier(csnap) > 0 {
+        if node_instability_tier(csnap) > 0
+            || health_pool.is_some_and(|p| p.runtime_instability_tier(&cnode.id, now_inst) > 0)
+        {
             continue;
         }
         if commands::google_purity_tier(csnap) != 0 {

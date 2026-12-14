@@ -1360,3 +1360,544 @@ fn partition_probe_nodes_supports_legacy_raw_dialer_proxy_chains_without_forcing
     assert_eq!(default_bucket.items[0].0.preaccel_override, None);
     assert!(default_bucket.items[0].0.entry_direct_verified);
 }
+
+#[test]
+fn partial_single_service_timeout_does_not_accumulate_l1_stall_or_discard_green_records() {
+    use super::cycle::batch_shows_widespread_group_l1_timeout;
+    use super::policy::report_indicates_channel_l1_stall;
+    use super::probe_exec::should_persist_record_in_inconclusive_report;
+    use catcloud_core::probe::account_guard::{
+        AccountGuardNodeCheckReport, AccountGuardService, AccountGuardVerdict,
+    };
+
+    let services = vec![
+        AccountGuardService::GoogleClean,
+        AccountGuardService::Gemini,
+        AccountGuardService::Claude,
+        AccountGuardService::ChatGpt,
+    ];
+    let now_rfc = Utc::now().to_rfc3339();
+    let mk_rec = |pid: &str, ok: bool, google_clean: Option<bool>, risk: Option<&str>| ProbeResultRecord {
+        node_id: "tw-07".into(),
+        probe_id: pid.into(),
+        tested_at: now_rfc.clone(),
+        ok,
+        google_clean,
+        ip_risk_level: risk.map(ToString::to_string),
+        ..Default::default()
+    };
+
+    // 1. Evening-peak reproduction: Google + Gemini + ChatGPT all green, ONLY Claude timed out.
+    let partial_claude_only = AccountGuardNodeCheckReport {
+        node_id: "tw-07".into(),
+        verdict: AccountGuardVerdict::Inconclusive {
+            reasons: vec!["Claude 复核遇到网络超时或临时故障".into()],
+            exit_country: Some("TW".into()),
+            ip_risk_level: Some("datacenter".into()),
+            checked_services: vec!["google_clean".into(), "gemini".into(), "claude".into(), "chatgpt".into()],
+            checked_at: now_rfc.clone(),
+        },
+        records: vec![
+            mk_rec("builtin_google_cn", true, Some(true), None),
+            mk_rec("builtin_unlock_gemini", true, None, Some("datacenter")),
+            mk_rec("builtin_unlock_chatgpt", true, None, Some("datacenter")),
+            mk_rec("builtin_unlock_claude", false, None, Some("datacenter")),
+            mk_rec("builtin_latency", true, None, None),
+        ],
+    };
+    assert!(
+        !report_indicates_channel_l1_stall(Some(&partial_claude_only), &services),
+        "partial single-provider Claude timeout with green Google+Gemini+ChatGPT MUST NOT be classified as channel L1 stall"
+    );
+
+    // Partial inconclusive persistence keeps green L0/Google/Gemini/ChatGPT, skips failed Claude.
+    assert!(should_persist_record_in_inconclusive_report(
+        &partial_claude_only.records[0],
+        true,
+        Some("datacenter"),
+        false
+    ));
+    assert!(should_persist_record_in_inconclusive_report(
+        &partial_claude_only.records[1],
+        true,
+        Some("datacenter"),
+        false
+    ));
+    assert!(should_persist_record_in_inconclusive_report(
+        &partial_claude_only.records[2],
+        true,
+        Some("datacenter"),
+        false
+    ));
+    assert!(!should_persist_record_in_inconclusive_report(
+        &partial_claude_only.records[3],
+        true,
+        Some("datacenter"),
+        false
+    ));
+    assert!(should_persist_record_in_inconclusive_report(
+        &partial_claude_only.records[4],
+        true,
+        Some("datacenter"),
+        false
+    ));
+    // Anti-false-green guard: Gemini ok=true MUST NOT persist when GoogleClean did NOT confirm clean!
+    assert!(!should_persist_record_in_inconclusive_report(
+        &partial_claude_only.records[1],
+        false,
+        Some("datacenter"),
+        false
+    ));
+    // Proxy-risk record or proxy-risk report MUST NOT persist L1 records as green.
+    let proxy_risk_rec = mk_rec("builtin_unlock_chatgpt", true, None, Some("proxy_risk"));
+    assert!(!should_persist_record_in_inconclusive_report(
+        &proxy_risk_rec,
+        true,
+        Some("datacenter"),
+        false
+    ));
+    assert!(!should_persist_record_in_inconclusive_report(
+        &partial_claude_only.records[2],
+        true,
+        Some("proxy_risk"),
+        false
+    ));
+    // Anti-whitewash & cooldown guard: when existing SQLite snapshot already flags explicit risk,
+    // partial inconclusive reports MUST ONLY allow L0 latency and refuse ALL L1 records!
+    assert!(!should_persist_record_in_inconclusive_report(
+        &partial_claude_only.records[0],
+        true,
+        Some("datacenter"),
+        true
+    ));
+    assert!(!should_persist_record_in_inconclusive_report(
+        &partial_claude_only.records[2],
+        true,
+        Some("datacenter"),
+        true
+    ));
+    assert!(should_persist_record_in_inconclusive_report(
+        &partial_claude_only.records[4],
+        true,
+        Some("datacenter"),
+        true
+    ));
+    // Blocked `yt_gl` (e.g. MO) and uninformative `"unknown"` IP risk MUST NOT persist as green.
+    let mut blocked_yt = mk_rec("builtin_google_cn", true, Some(true), None);
+    blocked_yt.yt_gl = Some("MO".into());
+    assert!(!should_persist_record_in_inconclusive_report(
+        &blocked_yt,
+        true,
+        Some("datacenter"),
+        false
+    ));
+    let unknown_ip_rec = mk_rec("builtin_unlock_chatgpt", true, None, Some("unknown"));
+    assert!(!should_persist_record_in_inconclusive_report(
+        &unknown_ip_rec,
+        true,
+        Some("unknown"),
+        false
+    ));
+
+    // Empty required_services on an Inconclusive report must fail closed as channel stall.
+    assert!(report_indicates_channel_l1_stall(
+        Some(&partial_claude_only),
+        &[]
+    ));
+
+    // 2. Single-AI Claude-only group: if the ONLY required AI service timed out (0 AI passed),
+    //    it DOES count as a channel/target stall.
+    let claude_only_group = vec![AccountGuardService::GoogleClean, AccountGuardService::Claude];
+    assert!(report_indicates_channel_l1_stall(
+        Some(&partial_claude_only),
+        &claude_only_group
+    ));
+
+    // 3. True channel L1 stall: GoogleClean itself timed out -> MUST return true.
+    let google_timeout_report = AccountGuardNodeCheckReport {
+        node_id: "tw-07".into(),
+        verdict: AccountGuardVerdict::Inconclusive {
+            reasons: vec!["Google 纯净度复核遇到网络超时或临时服务端异常".into()],
+            exit_country: None,
+            ip_risk_level: None,
+            checked_services: vec![
+                "google_clean".into(),
+                "gemini".into(),
+                "claude".into(),
+                "chatgpt".into(),
+            ],
+            checked_at: now_rfc.clone(),
+        },
+        records: vec![
+            mk_rec("builtin_google_cn", false, Some(false), None),
+            mk_rec("builtin_unlock_gemini", true, None, None),
+        ],
+    };
+    assert!(report_indicates_channel_l1_stall(
+        Some(&google_timeout_report),
+        &services
+    ));
+    assert!(report_indicates_channel_l1_stall(None, &services));
+
+    // 4. GuardBackoffTracker separates retry backoff from per-scope channel L1 stall streaks:
+    //    shared active node across a multi-AI group and a single-AI group tracks L1 stall counts
+    //    strictly independently per (scope_id, node_id).
+    let mut tracker = GuardBackoffTracker::default();
+    let t0 = Instant::now();
+    for i in 0..5u64 {
+        let _ = tracker.record_inconclusive_with_stall_flag(
+            "tw-07",
+            t0 + Duration::from_secs(i * 600),
+            false,
+        );
+        assert_eq!(tracker.l1_stall_count("tw-07"), 0);
+        assert!(!tracker.can_emit_l1_stall_alert("tw-07", t0 + Duration::from_secs(i * 600)));
+    }
+    assert_eq!(tracker.inconclusive_count("tw-07"), 5);
+
+    tracker.clear_node("tw-07");
+    for _ in 0..3 {
+        tracker.record_l1_stall_round_for_scope("g-claude-only", "tw-07");
+        tracker.clear_l1_stall_count_for_scope("g-multi-ai", "tw-07");
+    }
+    assert_eq!(tracker.l1_stall_count_for_scope("g-claude-only", "tw-07"), 3);
+    assert_eq!(tracker.l1_stall_count_for_scope("g-multi-ai", "tw-07"), 0);
+    assert!(tracker.can_emit_l1_stall_alert_for_scope("g-claude-only", "tw-07", t0));
+    assert!(!tracker.can_emit_l1_stall_alert_for_scope("g-multi-ai", "tw-07", t0));
+    tracker.mark_l1_stall_alert_emitted_for_scope("g-claude-only", "tw-07", t0);
+    assert!(!tracker.can_emit_l1_stall_alert_for_scope(
+        "g-claude-only",
+        "tw-07",
+        t0 + Duration::from_secs(60)
+    ));
+    let mut keep_scopes = HashSet::new();
+    keep_scopes.insert(("g-multi-ai", "tw-07"));
+    tracker.prune_inactive_scopes(&keep_scopes);
+    assert_eq!(tracker.l1_stall_count_for_scope("g-claude-only", "tw-07"), 0);
+
+    // 5. Group-wide L1 timeout guard suppresses L1StallBlackhole ONLY when >= 2 standby members
+    //    in the same batch suffered channel-level L1 stalls on THIS group's required_services
+    //    and 0 standbys passed on those services.
+    let nodes: Vec<ProxyNode> = ["tw-07", "tw-06", "tw-05"]
+        .into_iter()
+        .map(|id| ProxyNode {
+            id: id.into(),
+            sub_id: "sub-1".into(),
+            name: id.into(),
+            protocol: "trojan".into(),
+            enabled: true,
+            ..Default::default()
+        })
+        .collect();
+    let group = MultiGroup {
+        id: "g-tw".into(),
+        name: "台湾多选组".into(),
+        member_node_ids: vec!["tw-07".into(), "tw-06".into(), "tw-05".into()],
+        active_node_id: Some("tw-07".into()),
+        ..Default::default()
+    };
+    let mut reports: HashMap<String, AccountGuardNodeCheckReport> = HashMap::new();
+    for id in ["tw-07", "tw-06", "tw-05"] {
+        let mut rep = google_timeout_report.clone();
+        rep.node_id = id.into();
+        reports.insert(id.into(), rep);
+    }
+    assert_eq!(
+        batch_shows_widespread_group_l1_timeout(&group, "tw-07", &nodes, &reports, &services),
+        Some(2)
+    );
+    // Crucial counterexample (A-P1-1): active node has a genuine Google channel blackhole, while
+    // both standbys have green Google+Gemini+ChatGPT and only timed out on Claude (`Inconclusive`).
+    // Under multi-AI `services`, standbys are NOT channel-stalled -> MUST return `None` so real
+    // active blackhole is NEVER suppressed!
+    let mut partial_standby_reports: HashMap<String, AccountGuardNodeCheckReport> = HashMap::new();
+    partial_standby_reports.insert("tw-07".into(), google_timeout_report.clone());
+    for id in ["tw-06", "tw-05"] {
+        let mut rep = partial_claude_only.clone();
+        rep.node_id = id.into();
+        partial_standby_reports.insert(id.into(), rep);
+    }
+    assert_eq!(
+        batch_shows_widespread_group_l1_timeout(
+            &group,
+            "tw-07",
+            &nodes,
+            &partial_standby_reports,
+            &services
+        ),
+        None,
+        "partial single-provider standby timeouts must NEVER suppress a genuine active L1 blackhole"
+    );
+    // Conversely, for a Claude-only group where all standbys failed Claude, widespread suppression DOES apply.
+    assert_eq!(
+        batch_shows_widespread_group_l1_timeout(
+            &group,
+            "tw-07",
+            &nodes,
+            &partial_standby_reports,
+            &claude_only_group
+        ),
+        Some(2)
+    );
+    // Cross-group coverage guard (A-P1-3 / B-P2-2): standbys probed ONLY for `[GoogleClean, Gemini]`
+    // (never testing `Claude`) MUST be ignored when evaluating a `[GoogleClean, Claude]` group,
+    // whether those cross-group reports were `Clean` or `Inconclusive`.
+    let mut cross_group_only: HashMap<String, AccountGuardNodeCheckReport> = HashMap::new();
+    cross_group_only.insert("tw-07".into(), partial_claude_only.clone());
+    for id in ["tw-06", "tw-05"] {
+        cross_group_only.insert(
+            id.into(),
+            AccountGuardNodeCheckReport {
+                node_id: id.into(),
+                verdict: AccountGuardVerdict::Inconclusive {
+                    reasons: vec!["Gemini 超时".into()],
+                    exit_country: Some("TW".into()),
+                    ip_risk_level: Some("clean".into()),
+                    checked_services: vec!["google_clean".into(), "gemini".into()],
+                    checked_at: now_rfc.clone(),
+                },
+                records: vec![
+                    mk_rec("builtin_google_cn", true, Some(true), None),
+                    mk_rec("builtin_unlock_gemini", false, None, None),
+                ],
+            },
+        );
+    }
+    assert_eq!(
+        batch_shows_widespread_group_l1_timeout(
+            &group,
+            "tw-07",
+            &nodes,
+            &cross_group_only,
+            &claude_only_group
+        ),
+        None,
+        "cross-group standby reports that never tested Claude must NOT suppress a Claude-only group"
+    );
+    reports.get_mut("tw-06").unwrap().verdict = AccountGuardVerdict::Clean {
+        exit_country: Some("TW".into()),
+        ip_risk_level: Some("clean".into()),
+        checked_services: vec![
+            "google_clean".into(),
+            "gemini".into(),
+            "claude".into(),
+            "chatgpt".into(),
+        ],
+        checked_at: now_rfc,
+    };
+    assert_eq!(
+        batch_shows_widespread_group_l1_timeout(&group, "tw-07", &nodes, &reports, &services),
+        None
+    );
+}
+
+#[test]
+fn live_relay_guidance_promotes_runtime_backup_and_avoids_quarantined_primary_in_isolated_probes() {
+    use super::probe_exec::apply_live_relay_guidance_to_probe_relays;
+    use crate::watchdog::{ChainRuntime, LivePreAccelRelayGuidance};
+    use catcloud_core::models::{PreAccelDispatchStrategy, PreAccelRelay};
+
+    let mk_relay = |id: &str, name: &str, prio: i32| PreAccelRelay {
+        id: id.into(),
+        name: name.into(),
+        provider: "aliyun".into(),
+        region: "CN".into(),
+        server: format!("{id}.example.invalid"),
+        port: 443,
+        protocol: "anytls".into(),
+        password: "pw".into(),
+        priority: prio,
+        enabled: true,
+        ..Default::default()
+    };
+    // Static priority order puts HZ #1, SH #2, TX #3 (with slash-sanitized display name).
+    // Give SH all 6 static DB degradation fields to verify unconditional clearing on promotion!
+    let mut sh_soft = mk_relay("r-sh", "阿里云上海443", 2);
+    sh_soft.last_up_mbps = Some(0.4);
+    sh_soft.last_down_mbps = Some(0.5);
+    sh_soft.last_mbps = Some(0.6);
+    sh_soft.last_direct_up_mbps = Some(0.7);
+    sh_soft.last_direct_down_mbps = Some(0.8);
+    sh_soft.last_probe_ms = Some(150.0);
+    let relays = vec![
+        mk_relay("r-hz", "阿里云杭州443/主力", 1),
+        sh_soft,
+        mk_relay("r-tx", "腾讯云上海443", 3),
+    ];
+
+    // 1. Runtime preaccel_guard / cross_cloud failed over from hard-broken HZ to pinned backup SH
+    //    (even when SH is NOT in `soft_degraded_relay_names`, e.g. fresh cross_cloud switch!):
+    //    isolated probes MUST drop multi-host `Auto` (`lb_active == true`) to `Fallback`, promote
+    //    SH to index 0, unconditionally clear ALL 6 static DB degradation fields so
+    //    `isolated_runner` (`is_relay_degraded_in_pool`) cannot re-sort SH down, and omit HZ!
+    let compiled_names =
+        catcloud_core::preaccel::generator::build_compiled_relay_id_to_proxy_name(&relays);
+    let mut hard_unhealthy = HashSet::new();
+    hard_unhealthy.insert(compiled_names["r-hz"].clone());
+    let mut soft_degraded = HashSet::new();
+    soft_degraded.insert(compiled_names["r-sh"].clone());
+    let pinned_guidance = LivePreAccelRelayGuidance {
+        degraded_direct: false,
+        pinned_single_relay: true,
+        active_relay_name: Some(compiled_names["r-sh"].clone()),
+        hard_unhealthy_relay_names: hard_unhealthy.clone(),
+        soft_degraded_relay_names: HashSet::new(),
+    };
+    let (ordered, strategy) = apply_live_relay_guidance_to_probe_relays(
+        relays.clone(),
+        PreAccelDispatchStrategy::Auto,
+        true,
+        Some(&pinned_guidance),
+    );
+    assert_eq!(strategy, PreAccelDispatchStrategy::Fallback);
+    assert_eq!(
+        ordered.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["r-sh", "r-tx"]
+    );
+    assert_eq!(ordered[0].last_up_mbps, None);
+    assert_eq!(ordered[0].last_down_mbps, None);
+    assert_eq!(ordered[0].last_mbps, None);
+    assert_eq!(ordered[0].last_direct_up_mbps, None);
+    assert_eq!(ordered[0].last_direct_down_mbps, None);
+    assert_eq!(ordered[0].last_probe_ms, None);
+
+    // 1b. Non-pinned Fallback with hard-broken HZ and live SH: MUST omit hard-broken HZ and clear
+    //     all 6 static degradation metrics on SH so `isolated_runner` never flips HZ ahead of SH.
+    let non_pinned_guidance = LivePreAccelRelayGuidance {
+        degraded_direct: false,
+        pinned_single_relay: false,
+        active_relay_name: Some(compiled_names["r-sh"].clone()),
+        hard_unhealthy_relay_names: hard_unhealthy.clone(),
+        soft_degraded_relay_names: HashSet::new(),
+    };
+    let (fb_ordered, fb_strategy) = apply_live_relay_guidance_to_probe_relays(
+        relays.clone(),
+        PreAccelDispatchStrategy::Fallback,
+        false,
+        Some(&non_pinned_guidance),
+    );
+    assert_eq!(fb_strategy, PreAccelDispatchStrategy::Fallback);
+    assert_eq!(
+        fb_ordered.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["r-sh", "r-tx"]
+    );
+    assert_eq!(fb_ordered[0].last_direct_up_mbps, None);
+    assert_eq!(fb_ordered[0].last_probe_ms, None);
+
+    // 2. Under unpinned multi-host Auto/LoadBalance (`lb_active == true`), filter out both
+    //    hard-unhealthy and soft-degraded relays when a fully healthy relay remains.
+    let lb_guidance = LivePreAccelRelayGuidance {
+        degraded_direct: false,
+        pinned_single_relay: false,
+        active_relay_name: None,
+        hard_unhealthy_relay_names: hard_unhealthy.clone(),
+        soft_degraded_relay_names: soft_degraded,
+    };
+    let (lb_ordered, lb_strategy) = apply_live_relay_guidance_to_probe_relays(
+        relays.clone(),
+        PreAccelDispatchStrategy::Auto,
+        true,
+        Some(&lb_guidance),
+    );
+    assert_eq!(lb_strategy, PreAccelDispatchStrategy::Auto);
+    assert_eq!(
+        lb_ordered.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["r-tx"]
+    );
+
+    // 3. Under degraded DIRECT (all relays unreachable), isolated probes return empty relay pool.
+    let direct_guidance = LivePreAccelRelayGuidance {
+        degraded_direct: true,
+        pinned_single_relay: false,
+        active_relay_name: None,
+        hard_unhealthy_relay_names: hard_unhealthy,
+        soft_degraded_relay_names: HashSet::new(),
+    };
+    let (direct_relays, _) = apply_live_relay_guidance_to_probe_relays(
+        relays,
+        PreAccelDispatchStrategy::Fallback,
+        false,
+        Some(&direct_guidance),
+    );
+    assert!(direct_relays.is_empty());
+
+    // 4. `ChainRuntime::update_relay_selection` preserves newly blackholed relays from cross-cloud
+    //    failover (even if `active_relay` still names the newly blackholed relay, it MUST NOT
+    //    whitewash it back to healthy!), marks `pinned_single_relay`, and `clear_relay_health`
+    //    wipes it on core stop.
+    let runtime = ChainRuntime::default();
+    runtime.update_relay_selection(
+        Some(compiled_names["r-hz"].clone()),
+        false,
+        false,
+        &[compiled_names["r-hz"].clone()],
+        Duration::from_secs(180),
+    );
+    let pre_switch_guidance = runtime
+        .live_preaccel_relay_guidance(Duration::from_secs(180))
+        .expect("pre-switch blackhole guidance present");
+    assert!(
+        pre_switch_guidance
+            .hard_unhealthy_relay_names
+            .contains(&compiled_names["r-hz"]),
+        "active_relay matching newly_blackholed must NEVER whitewash the freshly blackholed relay"
+    );
+    runtime.update_relay_selection(
+        Some(compiled_names["r-sh"].clone()),
+        false,
+        true,
+        &[compiled_names["r-hz"].clone()],
+        Duration::from_secs(180),
+    );
+    let rt_guidance = runtime
+        .live_preaccel_relay_guidance(Duration::from_secs(180))
+        .expect("fresh guidance present");
+    assert!(rt_guidance.pinned_single_relay);
+    assert_eq!(
+        rt_guidance.active_relay_name.as_deref(),
+        Some(compiled_names["r-sh"].as_str())
+    );
+    assert!(
+        rt_guidance
+            .hard_unhealthy_relay_names
+            .contains(&compiled_names["r-hz"])
+    );
+    runtime.clear_relay_health();
+    assert!(
+        runtime
+            .live_preaccel_relay_guidance(Duration::from_secs(180))
+            .is_none()
+    );
+}
+
+#[test]
+fn disambiguate_node_display_name_handles_whitespace_duplicates_and_disabled_target() {
+    use crate::watchdog::disambiguate_node_display_name_with_map;
+
+    let nodes = vec![
+        ProxyNode {
+            id: "node_aaaaaa11".into(),
+            name: "台湾 07 | 2x ".into(),
+            enabled: true,
+            ..Default::default()
+        },
+        ProxyNode {
+            id: "node_bbbbbb22".into(),
+            name: " 台湾 07 | 2x".into(),
+            enabled: false,
+            ..Default::default()
+        },
+    ];
+    let mut compiled = HashMap::new();
+    compiled.insert("node_aaaaaa11".into(), "台湾 07 | 2x".into());
+    compiled.insert("node_bbbbbb22".into(), "台湾 07 | 2x (2)".into());
+
+    assert_eq!(
+        disambiguate_node_display_name_with_map("node_bbbbbb22", &nodes, Some(&compiled)),
+        "台湾 07 | 2x (2)"
+    );
+    assert_eq!(
+        disambiguate_node_display_name_with_map("node_bbbbbb22", &nodes, None),
+        " 台湾 07 | 2x (#bbbbbb)"
+    );
+}

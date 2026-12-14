@@ -16,13 +16,13 @@ use super::policy::{
     DualProbeHealth, PreSwitchGateAction, WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW,
     WatchdogFailoverTrigger, WatchdogTickDecision, WatchdogTraceContext,
     build_watchdog_backoff_entries, build_watchdog_candidate_traces_with_context,
-    build_watchdog_cooldown_entries, choose_verified_candidate_from_probes,
-    collect_enabled_group_member_ids_from_summaries, dual_health_to_runtime,
-    evaluate_pre_switch_gate_for_trigger, evaluate_storm_assisted_tick,
+    build_watchdog_cooldown_entries_with_topology, choose_verified_candidate_from_probes,
+    collect_enabled_group_member_ids_from_summaries, disambiguate_node_display_name,
+    dual_health_to_runtime, evaluate_pre_switch_gate_for_trigger, evaluate_storm_assisted_tick,
     evaluate_watchdog_active_health_tick, filter_l1_stall_failover_candidates,
     format_dual_probe_summary, format_trigger_reason, format_watchdog_decision_log_line,
     has_verified_fast_clean_standby, is_watchdog_high_throughput,
-    prioritize_with_topology, resolve_effective_watchdog_cooldown_elapsed,
+    prioritize_with_topology_and_pool, resolve_effective_watchdog_cooldown_elapsed,
     resolve_effective_watchdog_switch_close_policy, resolve_l1_stall_override_trigger,
     resolve_node_compiled_proxy, should_skip_tick_after_wake,
     should_suppress_watchdog_for_high_throughput, trigger_allows_strict_circuit_break_reject,
@@ -176,6 +176,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 preaccel_guard_state.reset();
+                st.chain_runtime.clear_relay_health();
                 continue;
             }
 
@@ -191,6 +192,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 preaccel_guard_state.reset();
+                st.chain_runtime.clear_relay_health();
                 continue;
             }
             let rt = st.adapter.runtime_status().await;
@@ -206,6 +208,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 consecutive_fail_counts.clear();
                 consecutive_degraded_counts.clear();
                 preaccel_guard_state.reset();
+                st.chain_runtime.clear_relay_health();
                 continue;
             }
 
@@ -991,7 +994,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     "自动切优",
                                     &format!(
                                         "分组「{}」当前节点「{}」出现连接断流风暴（{win_desc}），热备池已握有新鲜验绿高速备用，跳过 15 分钟观察窗立即切离并按组策略清理旧连",
-                                        group.name, active_node.name
+                                        group.name, compiled_proxy
                                     ),
                                 );
                                 Some(WatchdogFailoverTrigger::RepeatedSessionStorm {
@@ -1005,7 +1008,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     "自动切优",
                                     &format!(
                                         "分组「{}」当前节点「{}」出现连接断流风暴（{win_desc}），实时复测已自愈（15 分钟内第 {strikes} 次观察，暂保持当前节点）",
-                                        group.name, active_node.name
+                                        group.name, compiled_proxy
                                     ),
                                 );
                                 None
@@ -1047,7 +1050,17 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 );
                             }
                             if let Ok(mut pool) = st.node_health_pool.write() {
-                                pool.record_session_storm_failure(&active_node.id, Instant::now());
+                                if used_emergency_escape {
+                                    pool.record_rapid_dud_storm_failure(
+                                        &active_node.id,
+                                        Instant::now(),
+                                    );
+                                } else {
+                                    pool.record_session_storm_failure(
+                                        &active_node.id,
+                                        Instant::now(),
+                                    );
+                                }
                             }
                             should_emit_runtime = true;
                         }
@@ -1122,7 +1135,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             let ranked_buckets: HashMap<String, u8> =
                                 full_ranked_bucketed.iter().cloned().collect();
                             full_ranked_bucketed.retain(|(id, _)| route_guard::usable(&topology, id));
-                            let candidate_ids = prioritize_with_topology(
+                            let candidate_ids = prioritize_with_topology_and_pool(
                                 full_ranked_bucketed,
                                 &latest_active,
                                 &latest_nodes,
@@ -1133,6 +1146,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 WATCHDOG_MAX_FAILOVER_CANDIDATES,
                                 &topology,
                                 &groups,
+                                Some(&health_pool_snap),
+                                rank_now,
                             );
                             let shortlisted_candidate_ids: HashSet<String> =
                                 candidate_ids.iter().cloned().collect();
@@ -1152,13 +1167,18 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             let candidates: Vec<(String, String, String)> = candidate_ids
                                 .into_iter()
                                 .map(|cid| {
-                                    let cname = latest_nodes
+                                    let display_name = disambiguate_node_display_name(
+                                        &cid,
+                                        &latest_nodes,
+                                        Some(&topology),
+                                    );
+                                    let raw_name = latest_nodes
                                         .iter()
                                         .find(|n| n.id == cid)
-                                        .map(|n| n.name.clone())
-                                        .unwrap_or_else(|| cid.clone());
-                                    let compiled = st.resolve_compiled_proxy_name(&cid, &cname);
-                                    (cid, cname, compiled)
+                                        .map(|n| n.name.as_str())
+                                        .unwrap_or(cid.as_str());
+                                    let compiled = st.resolve_compiled_proxy_name(&cid, raw_name);
+                                    (cid, display_name, compiled)
                                 })
                                 .collect();
                             Some((
@@ -1186,6 +1206,11 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             candidates,
                         )) = candidate_plan
                         {
+                            let active_display_name = disambiguate_node_display_name(
+                                &active_node.id,
+                                &latest_nodes,
+                                Some(&topology),
+                            );
                             if candidates.is_empty() {
                                 let gid = latest_group.id.clone();
                                 let gname = latest_group.name.clone();
@@ -1194,8 +1219,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         "warning",
                                         "自动切优",
                                         &format!(
-                                            "分组「{gname}」现役节点「{}」连续保号慢握手超时，但当前未找到双绿且实时验净的热备，保持现役不盲切",
-                                            active_node.name
+                                            "分组「{gname}」现役节点「{active_display_name}」连续保号慢握手超时，但当前未找到双绿且实时验净的热备，保持现役不盲切"
                                         ),
                                     );
                                     continue;
@@ -1251,7 +1275,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                     ),
                                                     action: "circuit_break_reject".to_string(),
                                                     from_node_id: Some(active_node.id.clone()),
-                                                    from_node_name: Some(active_node.name.clone()),
+                                                    from_node_name: Some(active_display_name.clone()),
                                                     to_node_id: Some("REJECT".to_string()),
                                                     to_node_name: Some("REJECT".to_string()),
                                                     current_probe_summary,
@@ -1269,9 +1293,10 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                         now_utc,
                                                     );
                                                 let cooldown_entries =
-                                                    build_watchdog_cooldown_entries(
+                                                    build_watchdog_cooldown_entries_with_topology(
                                                         &updated_pool,
                                                         &latest_nodes,
+                                                        Some(&topology),
                                                         now_inst,
                                                     );
                                                 let _ = st.record_watchdog_decision_event(
@@ -1340,7 +1365,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             let mut deferred_backup_probes: Vec<(String, DualProbeHealth)> =
                                 Vec::new();
                             let pre_verify_total_budget = if is_l1_stall_trigger {
-                                Duration::from_secs(18)
+                                Duration::from_secs(26)
                             } else {
                                 Duration::from_secs(8)
                             };
@@ -1428,7 +1453,13 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     // checks still block bad backups without spawning another core
                                     // (and under `L1StallBlackhole`, strict rejection stops blind switches).
                                     let remaining_budget = if pre_verify_live_probes < max_live_verify_probes {
-                                        pre_verify_total_budget.saturating_sub(pre_verify_elapsed)
+                                        let rem = pre_verify_total_budget
+                                            .saturating_sub(pre_verify_elapsed);
+                                        if is_l1_stall_trigger {
+                                            rem.min(Duration::from_secs(10))
+                                        } else {
+                                            rem
+                                        }
                                     } else {
                                         Duration::ZERO
                                     };
@@ -1540,7 +1571,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             if !st.is_routing_version(round_version) {
                                 continue;
                             }
-                            if persist_attributed_outage(
+                            if persist_attributed_outage_with_escape(
                                 gate,
                                 &st.storage,
                                 &st.node_health_pool,
@@ -1548,6 +1579,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 trigger,
                                 any_backup_dual_probe_passed,
                                 storm_alert.is_some(),
+                                used_emergency_escape,
                                 &trigger_reason_text,
                                 Instant::now(),
                             ) {
@@ -1566,7 +1598,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 false
                             };
                             let (positive_control_recorded, active_same_upstream_verified) =
-                                commit_same_upstream_positive_control_penalties(
+                                commit_same_upstream_positive_control_penalties_with_escape(
                                     gate,
                                     &st.node_health_pool,
                                     &topology,
@@ -1577,6 +1609,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     health,
                                     trigger,
                                     storm_alert.is_some(),
+                                    used_emergency_escape,
                                     &deferred_backup_probes,
                                     Instant::now(),
                                 );
@@ -1651,8 +1684,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                             "info",
                                             "自动切优",
                                             &format!(
-                                                "分组「{gname}」在备用候选探活期间已被手动切换节点，后台守护已放弃本次自动覆盖（原探测节点：{}）",
-                                                active_node.name
+                                                "分组「{gname}」在备用候选探活期间已被手动切换节点，后台守护已放弃本次自动覆盖（原探测节点：{active_display_name}）"
                                             ),
                                         );
                                     } else {
@@ -1675,7 +1707,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                 gid.clone(),
                                                 next_id.clone(),
                                                 close_old_override,
-                                                Some(active_node.name.clone()),
+                                                Some(active_display_name.clone()),
                                                 expected_active,
                                                 round_version,
                                             )
@@ -1807,7 +1839,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                     trigger_reason: trigger_reason_text.clone(),
                                                     action: "switch_node".to_string(),
                                                     from_node_id: Some(active_node.id.clone()),
-                                                    from_node_name: Some(active_node.name.clone()),
+                                                    from_node_name: Some(active_display_name.clone()),
                                                     to_node_id: Some(next_id.clone()),
                                                     to_node_name: Some(next_name.clone()),
                                                     current_probe_summary: current_probe_summary
@@ -1833,9 +1865,10 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                     now_utc,
                                                 );
                                                 let cooldown_entries =
-                                                    build_watchdog_cooldown_entries(
+                                                    build_watchdog_cooldown_entries_with_topology(
                                                         &updated_pool,
                                                         &latest_nodes,
+                                                        Some(&topology),
                                                         now_inst,
                                                     );
                                                 let _ = st.record_watchdog_decision_event(
@@ -1847,7 +1880,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                     commands::EVENT_STRATEGY_SWITCH,
                                                     serde_json::json!({
                                                         "group_name": gname,
-                                                        "from_node": active_node.name,
+                                                        "from_node": active_display_name,
                                                         "to_node": next_name,
                                                         "reason": reason,
                                                     }),
@@ -1867,8 +1900,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                     "error",
                                                     "自动切优",
                                                     &format!(
-                                                        "分组「{gname}」后台自动切优失败（{} -> {}）：{err}",
-                                                        active_node.name, next_name
+                                                        "分组「{gname}」后台自动切优失败（{active_display_name} -> {next_name}）：{err}"
                                                     ),
                                                 );
                                             }
@@ -1888,8 +1920,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         "warning",
                                         "自动切优",
                                         &format!(
-                                            "分组「{gname}」现役节点「{}」连续保号慢握手超时，但巡检顺位前 {probed_total} 个候选均未找到双绿且实时验净的热备，保持现役不盲切",
-                                            active_node.name
+                                            "分组「{gname}」现役节点「{active_display_name}」连续保号慢握手超时，但巡检顺位前 {probed_total} 个候选均未找到双绿且实时验净的热备，保持现役不盲切"
                                         ),
                                     );
                                 }
@@ -1910,8 +1941,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         "warning",
                                         "自动切优",
                                         &format!(
-                                            "分组「{gname}」节点「{}」已自愈，但顺位前 {probed_total} 个备用均未通过双源全绿及纯净度复核，暂维持当前节点",
-                                            active_node.name
+                                            "分组「{gname}」节点「{active_display_name}」已自愈，但顺位前 {probed_total} 个备用均未通过双源全绿及纯净度复核，暂维持当前节点"
                                         ),
                                     );
                                 } else {
@@ -1972,7 +2002,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         ),
                                         action: "backoff_all_candidates_failed".to_string(),
                                         from_node_id: Some(active_node.id.clone()),
-                                        from_node_name: Some(active_node.name.clone()),
+                                        from_node_name: Some(active_display_name.clone()),
                                         to_node_id: None,
                                         to_node_name: None,
                                         current_probe_summary,
@@ -1990,11 +2020,13 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                         now,
                                         now_utc,
                                     );
-                                    let cooldown_entries = build_watchdog_cooldown_entries(
-                                        &updated_pool,
-                                        &latest_nodes,
-                                        now,
-                                    );
+                                    let cooldown_entries =
+                                        build_watchdog_cooldown_entries_with_topology(
+                                            &updated_pool,
+                                            &latest_nodes,
+                                            Some(&topology),
+                                            now,
+                                        );
                                     let _ = st.record_watchdog_decision_event(
                                         decision_event,
                                         Some(active_backoffs),
@@ -2011,8 +2043,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     "info",
                                     "自动切优",
                                     &format!(
-                                        "分组「{gname}」现役节点「{}」触发「{trigger_reason_text}」，顺位前 {probed_total} 个备用暂未通过双源实测与纯净度复核，保持现役等待上游或节点恢复",
-                                        active_node.name
+                                        "分组「{gname}」现役节点「{active_display_name}」触发「{trigger_reason_text}」，顺位前 {probed_total} 个备用暂未通过双源实测与纯净度复核，保持现役等待上游或节点恢复"
                                     ),
                                 );
                             }
@@ -2191,6 +2222,7 @@ fn resolve_confirmed_outage_instability_action(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn persist_attributed_outage(
     gate: route_guard::Gate,
@@ -2203,9 +2235,44 @@ pub(super) fn persist_attributed_outage(
     reason: &str,
     now: Instant,
 ) -> bool {
+    persist_attributed_outage_with_escape(
+        gate,
+        storage,
+        health_pool,
+        node_id,
+        trigger,
+        backup_verified,
+        storm,
+        false,
+        reason,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn persist_attributed_outage_with_escape(
+    gate: route_guard::Gate,
+    storage: &std::sync::Mutex<catcloud_core::storage::Storage>,
+    health_pool: &std::sync::RwLock<catcloud_core::strategy::health_pool::NodeHealthPool>,
+    node_id: &str,
+    trigger: WatchdogFailoverTrigger,
+    backup_verified: bool,
+    storm: bool,
+    used_emergency_escape: bool,
+    reason: &str,
+    now: Instant,
+) -> bool {
     if !gate.may_charge() { return false; }
-    let recorded_storm = persist_confirmed_outage_instability(
-        storage, health_pool, node_id, trigger, backup_verified, storm, reason, now,
+    let recorded_storm = persist_confirmed_outage_instability_with_escape(
+        storage,
+        health_pool,
+        node_id,
+        trigger,
+        backup_verified,
+        storm,
+        used_emergency_escape,
+        reason,
+        now,
     );
     if gate == route_guard::Gate::ConfirmedLanding && backup_verified && !storm
         && matches!(trigger, WatchdogFailoverTrigger::TotalOutage { .. })
@@ -2228,11 +2295,12 @@ pub(super) fn persist_attributed_outage(
 /// - Failed/degraded backup candidates sharing `active_binding` receive in-memory backoff so dead
 ///   backups (e.g. half-dead AnyTLS lines) immediately lose stale high formula rank.
 /// - An active node triggering `RepeatedSessionStorm` OR `TotalOutage` with `has_storm_alert`
-///   receives the 900s in-memory `SessionStorm` strong cooldown (`record_session_storm_failure`),
-///   preventing high-score half-dead lines from looping back after `recently_switched_out` expires.
+///   receives the escalating in-memory `SessionStorm` strong cooldown (`900s -> 2700s -> 7200s`,
+///   or `2700s -> 7200s` on rapid bad-backup emergency escape) plus 2h in-memory instability demotion.
 /// - An active node triggering `SustainedDegraded` or non-storm `TotalOutage` (when upstream was
 ///   verified single-path and not an unconfirmed shared-cloud `Inconclusive + TotalFailure`)
 ///   receives bounded in-memory `NodeHealthPool` backoff/degraded state.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn commit_same_upstream_positive_control_penalties(
     gate: route_guard::Gate,
@@ -2243,6 +2311,35 @@ pub(super) fn commit_same_upstream_positive_control_penalties(
     active_health: DualProbeHealth,
     trigger: WatchdogFailoverTrigger,
     has_storm_alert: bool,
+    deferred_backup_probes: &[(String, DualProbeHealth)],
+    now: Instant,
+) -> (bool, bool) {
+    commit_same_upstream_positive_control_penalties_with_escape(
+        gate,
+        health_pool,
+        topology,
+        active_upstream_positive_control_verified,
+        active_node_id,
+        active_health,
+        trigger,
+        has_storm_alert,
+        false,
+        deferred_backup_probes,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_same_upstream_positive_control_penalties_with_escape(
+    gate: route_guard::Gate,
+    health_pool: &std::sync::RwLock<catcloud_core::strategy::health_pool::NodeHealthPool>,
+    topology: &catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology,
+    active_upstream_positive_control_verified: bool,
+    active_node_id: &str,
+    active_health: DualProbeHealth,
+    trigger: WatchdogFailoverTrigger,
+    has_storm_alert: bool,
+    used_emergency_escape: bool,
     deferred_backup_probes: &[(String, DualProbeHealth)],
     now: Instant,
 ) -> (bool, bool) {
@@ -2275,13 +2372,21 @@ pub(super) fn commit_same_upstream_positive_control_penalties(
         match trigger {
             WatchdogFailoverTrigger::RepeatedSessionStorm { .. } => {
                 if let Ok(mut pool) = health_pool.write() {
-                    pool.record_session_storm_failure(active_node_id, now);
+                    if used_emergency_escape {
+                        pool.record_rapid_dud_storm_failure(active_node_id, now);
+                    } else {
+                        pool.record_session_storm_failure(active_node_id, now);
+                    }
                 }
                 any_recorded = true;
             }
             WatchdogFailoverTrigger::TotalOutage { .. } if has_storm_alert => {
                 if let Ok(mut pool) = health_pool.write() {
-                    pool.record_session_storm_failure(active_node_id, now);
+                    if used_emergency_escape {
+                        pool.record_rapid_dud_storm_failure(active_node_id, now);
+                    } else {
+                        pool.record_session_storm_failure(active_node_id, now);
+                    }
                 }
                 any_recorded = true;
             }
@@ -2300,6 +2405,7 @@ pub(super) fn commit_same_upstream_positive_control_penalties(
     (any_recorded, true)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn persist_confirmed_outage_instability(
     storage: &std::sync::Mutex<catcloud_core::storage::Storage>,
@@ -2308,6 +2414,31 @@ fn persist_confirmed_outage_instability(
     trigger: WatchdogFailoverTrigger,
     any_backup_dual_probe_passed: bool,
     has_storm_alert: bool,
+    trigger_reason_text: &str,
+    now: Instant,
+) -> bool {
+    persist_confirmed_outage_instability_with_escape(
+        storage,
+        health_pool,
+        node_id,
+        trigger,
+        any_backup_dual_probe_passed,
+        has_storm_alert,
+        false,
+        trigger_reason_text,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_confirmed_outage_instability_with_escape(
+    storage: &std::sync::Mutex<catcloud_core::storage::Storage>,
+    health_pool: &std::sync::RwLock<catcloud_core::strategy::health_pool::NodeHealthPool>,
+    node_id: &str,
+    trigger: WatchdogFailoverTrigger,
+    any_backup_dual_probe_passed: bool,
+    has_storm_alert: bool,
+    used_emergency_escape: bool,
     trigger_reason_text: &str,
     now: Instant,
 ) -> bool {
@@ -2323,7 +2454,11 @@ fn persist_confirmed_outage_instability(
     }
     if action.engage_storm_strong_cooldown {
         if let Ok(mut pool) = health_pool.write() {
-            pool.record_session_storm_failure(node_id, now);
+            if used_emergency_escape {
+                pool.record_rapid_dud_storm_failure(node_id, now);
+            } else {
+                pool.record_session_storm_failure(node_id, now);
+            }
         }
         return true;
     }
@@ -2710,6 +2845,36 @@ mod tests {
             let entry = p.get("tw-08").expect("tw-08 plain total outage entry");
             assert!(entry.is_in_cooldown(now));
             assert!(!entry.is_in_storm_cooldown(now));
+        }
+
+        // 5. Rapid bad-backup emergency escape under `RecoverOnly` starts directly at the 2700s
+        //    (45m) escalated in-memory storm tier and marks 2h runtime instability tier 1,
+        //    escalating to 7200s (2h) on relapse — still with ZERO SQLite taint.
+        assert_eq!(
+            commit_same_upstream_positive_control_penalties_with_escape(
+                route_guard::Gate::RecoverOnly,
+                &pool,
+                &topology,
+                true,
+                "tw-06",
+                DualProbeHealth::TotalFailure,
+                total_trigger,
+                true,
+                true,
+                &[],
+                now,
+            ),
+            (true, true)
+        );
+        {
+            let p = pool.read().unwrap();
+            let entry = p.get("tw-06").expect("tw-06 rapid dud escape entry");
+            assert!(entry.is_in_storm_cooldown(now));
+            assert_eq!(
+                entry.cooldown_remaining_sec(now),
+                catcloud_core::strategy::health_pool::SESSION_STORM_COOLDOWN_LADDER_SECS[1]
+            );
+            assert_eq!(p.runtime_instability_tier("tw-06", now), 1);
         }
     }
 }

@@ -536,6 +536,17 @@ pub(crate) fn pick_strictly_clean_group_candidates_with_runtime(
         .collect()
 }
 
+pub(in crate::commands) fn effective_node_instability_tier(
+    snap: Option<&ProbeSnapshot>,
+    health_pool: Option<&NodeHealthPool>,
+    node_id: &str,
+    now: Instant,
+) -> u8 {
+    let persisted = node_instability_tier(snap);
+    let runtime = health_pool.map_or(0, |p| p.runtime_instability_tier(node_id, now));
+    persisted.max(runtime)
+}
+
 pub fn pick_best_group_candidate_with_runtime(
     group: &MultiGroup,
     nodes: &[ProxyNode],
@@ -572,7 +583,8 @@ pub fn pick_best_group_candidate_with_runtime(
                         c.ok && fallback_allowed(&c.node_id)
                             && google_purity_tier(snap) == target_tier
                             && is_udp_only(&c.node_id) == want_udp_only
-                            && node_instability_tier(snap) == target_instability
+                            && effective_node_instability_tier(snap, health_pool, &c.node_id, now)
+                                == target_instability
                     }) {
                         return Some(best.node_id.clone());
                     }
@@ -581,7 +593,8 @@ pub fn pick_best_group_candidate_with_runtime(
                         c.ok && fallback_allowed(&c.node_id)
                             && google_purity_tier(snap) == target_tier
                             && is_udp_only(&c.node_id) == want_udp_only
-                            && node_instability_tier(snap) == target_instability
+                            && effective_node_instability_tier(snap, health_pool, &c.node_id, now)
+                                == target_instability
                     }) {
                         return Some(best.node_id.clone());
                     }
@@ -597,7 +610,12 @@ pub fn pick_best_group_candidate_with_runtime(
                             fallback_allowed(&c.node_id)
                                 && google_purity_tier(snap) == target_tier
                                 && is_udp_only(&c.node_id) == want_udp_only
-                                && node_instability_tier(snap) == target_instability
+                                && effective_node_instability_tier(
+                                    snap,
+                                    health_pool,
+                                    &c.node_id,
+                                    now,
+                                ) == target_instability
                         }) {
                             return Some(best.node_id.clone());
                         }
@@ -617,7 +635,8 @@ pub fn pick_best_group_candidate_with_runtime(
                         c.ok && fallback_allowed(&c.node_id)
                             && google_purity_tier(snap) == target_tier
                             && is_udp_only(&c.node_id) == want_udp_only
-                            && node_instability_tier(snap) == target_instability
+                            && effective_node_instability_tier(snap, health_pool, &c.node_id, now)
+                                == target_instability
                     }) {
                         return Some(best.node_id.clone());
                     }
@@ -638,7 +657,8 @@ pub fn pick_best_group_candidate_with_runtime(
                             && c.score.is_finite()
                             && google_purity_tier(snap) == target_tier
                             && is_udp_only(&c.node_id) == want_udp_only
-                            && node_instability_tier(snap) == target_instability
+                            && effective_node_instability_tier(snap, health_pool, &c.node_id, now)
+                                == target_instability
                     }) {
                         return Some(best.node_id.clone());
                     }
@@ -657,7 +677,12 @@ pub fn pick_best_group_candidate_with_runtime(
                                 c.score.is_finite()
                                     && google_purity_tier(snap) == target_tier
                                     && is_udp_only(&c.node_id) == want_udp_only
-                                    && node_instability_tier(snap) == target_instability
+                                    && effective_node_instability_tier(
+                                        snap,
+                                        health_pool,
+                                        &c.node_id,
+                                        now,
+                                    ) == target_instability
                             }) {
                                 return Some(best.node_id.clone());
                             }
@@ -705,7 +730,8 @@ pub fn pick_best_group_candidate_with_runtime(
                     let snap = snaps.get(id);
                     if google_purity_tier(snap) != target_tier
                         || is_udp_only(id) != want_udp_only
-                        || node_instability_tier(snap) != target_instability
+                        || effective_node_instability_tier(snap, health_pool, id, now)
+                            != target_instability
                     {
                         continue;
                     }
@@ -815,7 +841,8 @@ fn collect_ranked_group_candidates_with_buckets(
                         let snap = snaps.get(&c.node_id);
                         if google_purity_tier(snap) != target_tier
                             || is_udp_only(&c.node_id) != want_udp_only
-                            || node_instability_tier(snap) != target_instability
+                            || effective_node_instability_tier(snap, health_pool, &c.node_id, now)
+                                != target_instability
                         {
                             continue;
                         }
@@ -827,7 +854,8 @@ fn collect_ranked_group_candidates_with_buckets(
                         let snap = snaps.get(&c.node_id);
                         if google_purity_tier(snap) != target_tier
                             || is_udp_only(&c.node_id) != want_udp_only
-                            || node_instability_tier(snap) != target_instability
+                            || effective_node_instability_tier(snap, health_pool, &c.node_id, now)
+                                != target_instability
                         {
                             continue;
                         }
@@ -848,7 +876,12 @@ fn collect_ranked_group_candidates_with_buckets(
                             let snap = snaps.get(&c.node_id);
                             if google_purity_tier(snap) != target_tier
                                 || is_udp_only(&c.node_id) != want_udp_only
-                                || node_instability_tier(snap) != target_instability
+                                || effective_node_instability_tier(
+                                    snap,
+                                    health_pool,
+                                    &c.node_id,
+                                    now,
+                                ) != target_instability
                             {
                                 continue;
                             }
@@ -870,7 +903,8 @@ fn collect_ranked_group_candidates_with_buckets(
                         let snap = snaps.get(&c.node_id);
                         if google_purity_tier(snap) != target_tier
                             || is_udp_only(&c.node_id) != want_udp_only
-                            || node_instability_tier(snap) != target_instability
+                            || effective_node_instability_tier(snap, health_pool, &c.node_id, now)
+                                != target_instability
                         {
                             continue;
                         }
@@ -898,7 +932,8 @@ fn collect_ranked_group_candidates_with_buckets(
                         let snap = snaps.get(&c.node_id);
                         if google_purity_tier(snap) != target_tier
                             || is_udp_only(&c.node_id) != want_udp_only
-                            || node_instability_tier(snap) != target_instability
+                            || effective_node_instability_tier(snap, health_pool, &c.node_id, now)
+                                != target_instability
                         {
                             continue;
                         }
@@ -923,7 +958,12 @@ fn collect_ranked_group_candidates_with_buckets(
                                 let snap = snaps.get(&c.node_id);
                                 if google_purity_tier(snap) != target_tier
                                     || is_udp_only(&c.node_id) != want_udp_only
-                                    || node_instability_tier(snap) != target_instability
+                                    || effective_node_instability_tier(
+                                        snap,
+                                        health_pool,
+                                        &c.node_id,
+                                        now,
+                                    ) != target_instability
                                 {
                                     continue;
                                 }
@@ -974,7 +1014,8 @@ fn collect_ranked_group_candidates_with_buckets(
                     let snap = snaps.get(id);
                     if google_purity_tier(snap) != target_tier
                         || is_udp_only(id) != want_udp_only
-                        || node_instability_tier(snap) != target_instability
+                        || effective_node_instability_tier(snap, health_pool, id, now)
+                            != target_instability
                     {
                         continue;
                     }
@@ -1451,7 +1492,12 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
                                 && !is_explicitly_google_or_gemini_restricted(group, snap)
                                 && google_purity_tier(snap) == target_tier
                                 && is_udp_only(&c.node_id) == want_udp_only
-                                && node_instability_tier(snap) == target_instability
+                                && effective_node_instability_tier(
+                                    snap,
+                                    health_pool,
+                                    &c.node_id,
+                                    now,
+                                ) == target_instability
                         })
                         .or_else(|| {
                             report.gate_passed.iter().find(|c| {
@@ -1462,7 +1508,12 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
                                     && !is_explicitly_google_or_gemini_restricted(group, snap)
                                     && google_purity_tier(snap) == target_tier
                                     && is_udp_only(&c.node_id) == want_udp_only
-                                    && node_instability_tier(snap) == target_instability
+                                    && effective_node_instability_tier(
+                                        snap,
+                                        health_pool,
+                                        &c.node_id,
+                                        now,
+                                    ) == target_instability
                             })
                         })
                 })
@@ -1480,7 +1531,12 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
                                 && !is_explicitly_google_or_gemini_restricted(group, snap)
                                 && google_purity_tier(snap) == target_tier
                                 && is_udp_only(&c.node_id) == want_udp_only
-                                && node_instability_tier(snap) == target_instability
+                                && effective_node_instability_tier(
+                                    snap,
+                                    health_pool,
+                                    &c.node_id,
+                                    now,
+                                ) == target_instability
                         })
                     })
                 })
@@ -1505,8 +1561,9 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
     let assessment = report.active_assessment.as_ref();
     let cur_tier = google_purity_tier(cur_snap);
     let best_tier = google_purity_tier(snaps.get(&best.node_id));
-    let cur_instability_tier = node_instability_tier(cur_snap);
-    let best_instability_tier = node_instability_tier(snaps.get(&best.node_id));
+    let cur_instability_tier = effective_node_instability_tier(cur_snap, health_pool, cur_id, now);
+    let best_instability_tier =
+        effective_node_instability_tier(snaps.get(&best.node_id), health_pool, &best.node_id, now);
     let cur_is_explicitly_restricted = is_explicitly_google_or_gemini_restricted(group, cur_snap);
     // Core-start / reconcile protection:
     // 1. When the active node is a valid enabled member that is not failed and not explicitly

@@ -270,10 +270,12 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                 for (scope, new_nid) in &cur_sig {
                     let old_nid = prev_map.get(scope.as_str()).copied();
                     if old_nid != Some(new_nid.as_str()) {
-                        backoffs.clear_node(new_nid);
+                        backoffs.clear_scope_node(scope, new_nid);
                         if let Some(old) = old_nid {
                             if !cur_map.values().any(|&nid| nid == old) {
                                 backoffs.clear_node(old);
+                            } else {
+                                backoffs.clear_scope_node(scope, old);
                             }
                         }
                         if scope != "__single__" {
@@ -285,6 +287,8 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
                     if !cur_map.contains_key(*old_scope) {
                         if !cur_map.values().any(|&nid| nid == *old_nid) {
                             backoffs.clear_node(*old_nid);
+                        } else {
+                            backoffs.clear_scope_node(old_scope, old_nid);
                         }
                         if *old_scope != "__single__" {
                             backoffs.clear_group_all_dirty(*old_scope);

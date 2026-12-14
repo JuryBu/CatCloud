@@ -145,6 +145,52 @@ pub(super) fn resolve_node_compiled_proxy(st: &AppState, nodes: &[NodeSummary], 
     st.resolve_compiled_proxy_name(node_id, fallback)
 }
 
+/// Format a human-readable display name for `node_id` that disambiguates cross-subscription
+/// duplicate raw node names (e.g. `台湾 07 | 2x` vs `台湾 07 | 2x (2)`) in decision logs,
+/// candidate traces, and account-guard logs, while keeping unique names clean without noise.
+pub(crate) fn disambiguate_node_display_name_with_map(
+    node_id: &str,
+    nodes: &[ProxyNode],
+    compiled_name_map: Option<&HashMap<String, String>>,
+) -> String {
+    let Some(node) = nodes.iter().find(|n| n.id == node_id) else {
+        return compiled_name_map
+            .and_then(|m| m.get(node_id))
+            .cloned()
+            .unwrap_or_else(|| node_id.to_string());
+    };
+    let target_name = node.name.trim();
+    let has_duplicate_raw_name = nodes
+        .iter()
+        .filter(|n| (n.enabled || n.id == node_id) && n.name.trim() == target_name)
+        .nth(1)
+        .is_some();
+    if let Some(compiled) = compiled_name_map.and_then(|m| m.get(node_id)) {
+        if has_duplicate_raw_name || compiled.trim() != target_name {
+            return compiled.clone();
+        }
+    }
+    if has_duplicate_raw_name {
+        let short_id: String = node_id
+            .trim_start_matches("node_")
+            .chars()
+            .take(6)
+            .collect();
+        if !short_id.is_empty() {
+            return format!("{} (#{short_id})", node.name);
+        }
+    }
+    node.name.clone()
+}
+
+pub(super) fn disambiguate_node_display_name(
+    node_id: &str,
+    nodes: &[ProxyNode],
+    topology: Option<&CompiledRoutingTopology>,
+) -> String {
+    disambiguate_node_display_name_with_map(node_id, nodes, topology.map(|t| &t.node_names))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WatchdogTickDecision {
     HoldHealthy,
@@ -556,6 +602,7 @@ pub(super) fn has_verified_fast_clean_standby(
             || commands::google_purity_tier(Some(snap)) != 0
             || snap.recent_instability_count > 0
             || node_instability_tier(Some(snap)) != 0
+            || health_pool.runtime_instability_tier(&cid, now_inst) != 0
             || sustained_upload_tier(Some(snap)) != 0
         {
             continue;
@@ -666,13 +713,17 @@ fn compute_candidate_priority_key(
     preaccel_active: bool,
     topology: &CompiledRoutingTopology,
     groups: &[MultiGroup],
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
 ) -> CandidatePriorityKey {
     let cand = node_by_id.get(cid).copied();
     let snap = snaps.get(cid);
     let gate_stratum = if rank_bucket <= 1 { 0u8 } else { rank_bucket };
     let purity_tier = commands::google_purity_tier(snap);
     let udp_only = cand.is_some_and(ProxyNode::is_udp_only_transport);
-    let instability_tier = node_instability_tier(snap);
+    let runtime_instability =
+        health_pool.map_or(0, |pool| pool.runtime_instability_tier(cid, now));
+    let instability_tier = node_instability_tier(snap).max(runtime_instability);
     let upload_tier = sustained_upload_tier(snap);
     let entry = cand.and_then(|node| first_route_entry(node, node_by_id, topology, groups));
     let has_effective_affinity = preaccel_active
@@ -736,6 +787,37 @@ pub(super) fn prioritize_with_topology(
     topology: &CompiledRoutingTopology,
     groups: &[MultiGroup],
 ) -> Vec<String> {
+    prioritize_with_topology_and_pool(
+        ranked_bucketed_ids,
+        active_node,
+        nodes,
+        snaps,
+        enabled_relays,
+        trigger,
+        preaccel_active,
+        max_candidates,
+        topology,
+        groups,
+        None,
+        Instant::now(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prioritize_with_topology_and_pool(
+    ranked_bucketed_ids: Vec<(String, u8)>,
+    active_node: &ProxyNode,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    enabled_relays: &[PreAccelRelay],
+    trigger: WatchdogFailoverTrigger,
+    preaccel_active: bool,
+    max_candidates: usize,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+    health_pool: Option<&NodeHealthPool>,
+    now: Instant,
+) -> Vec<String> {
     if max_candidates == 0 || ranked_bucketed_ids.is_empty() {
         return Vec::new();
     }
@@ -758,6 +840,8 @@ pub(super) fn prioritize_with_topology(
             preaccel_active,
             topology,
             groups,
+            health_pool,
+            now,
         )
     });
     ordered.truncate(max_candidates);
@@ -879,13 +963,10 @@ pub(super) fn build_watchdog_candidate_traces_with_context(
         .map(|((id, _), h)| (id.as_str(), *h))
         .collect();
 
+    let topology_for_names = ctx.map(|c| c.topology);
     let mut traces = Vec::with_capacity(member_ids.len());
     for mid in member_ids {
-        let node_name = nodes
-            .iter()
-            .find(|n| n.id == mid)
-            .map(|n| n.name.clone())
-            .unwrap_or_else(|| mid.clone());
+        let node_name = disambiguate_node_display_name(&mid, nodes, topology_for_names);
         let (score, passed_gates, failed_gates) = score_map
             .get(mid.as_str())
             .cloned()
@@ -1049,6 +1130,8 @@ pub(super) fn build_watchdog_candidate_traces_with_context(
                     active_node_id,
                     nodes,
                     snaps,
+                    health_pool,
+                    now,
                     trace_ctx,
                 )
             } else {
@@ -1073,12 +1156,15 @@ pub(super) fn build_watchdog_candidate_traces_with_context(
     traces
 }
 
+#[allow(clippy::too_many_arguments)]
 fn explain_skipped_unprobed_reason(
     cand_id: &str,
     selected_id: &str,
     active_node_id: &str,
     nodes: &[ProxyNode],
     snaps: &HashMap<String, ProbeSnapshot>,
+    health_pool: &NodeHealthPool,
+    now: Instant,
     ctx: &WatchdogTraceContext<'_>,
 ) -> String {
     let node_by_id: HashMap<&str, &ProxyNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
@@ -1106,6 +1192,8 @@ fn explain_skipped_unprobed_reason(
         ctx.preaccel_active,
         ctx.topology,
         ctx.groups,
+        Some(health_pool),
+        now,
     );
     let sel_key = compute_candidate_priority_key(
         selected_id,
@@ -1119,6 +1207,8 @@ fn explain_skipped_unprobed_reason(
         ctx.preaccel_active,
         ctx.topology,
         ctx.groups,
+        Some(health_pool),
+        now,
     );
 
     // Inspect the exact 8-tuple ordering dimensions in priority order and stop at the FIRST
@@ -1147,8 +1237,15 @@ fn explain_skipped_unprobed_reason(
     }
     if cand_key.instability_tier != sel_key.instability_tier {
         return if cand_key.instability_tier > sel_key.instability_tier {
-            "顺位靠后（24h 内存在断流或失稳记录，稳定档位低于已选目标），更高顺位备用已实测通过"
-                .to_string()
+            if health_pool.runtime_instability_tier(cand_id, now) > 0
+                && node_instability_tier(snaps.get(cand_id)) == 0
+            {
+                "顺位靠后（近 2h 内存在运行期断流风暴降档，稳定档位低于已选目标），更高顺位备用已实测通过"
+                    .to_string()
+            } else {
+                "顺位靠后（24h 内存在断流或失稳记录，稳定档位低于已选目标），更高顺位备用已实测通过"
+                    .to_string()
+            }
         } else {
             "顺位靠后，更高顺位备用已实测通过".to_string()
         };
@@ -1195,25 +1292,27 @@ fn explain_skipped_unprobed_reason(
     "顺位靠后，更高顺位备用已实测通过".to_string()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build_watchdog_cooldown_entries(
     health_pool: &NodeHealthPool,
     nodes: &[ProxyNode],
     now: Instant,
 ) -> Vec<WatchdogCooldownNodeEntry> {
-    let name_map: HashMap<&str, &str> = nodes
-        .iter()
-        .map(|n| (n.id.as_str(), n.name.as_str()))
-        .collect();
+    build_watchdog_cooldown_entries_with_topology(health_pool, nodes, None, now)
+}
+
+pub(super) fn build_watchdog_cooldown_entries_with_topology(
+    health_pool: &NodeHealthPool,
+    nodes: &[ProxyNode],
+    topology: Option<&CompiledRoutingTopology>,
+    now: Instant,
+) -> Vec<WatchdogCooldownNodeEntry> {
     let hints = health_pool.build_hints_snapshot(now);
     let mut entries: Vec<WatchdogCooldownNodeEntry> = hints
         .into_iter()
         .filter(|(_, h)| h.status != "healthy" || h.cooldown_remaining_sec > 0)
         .map(|(node_id, h)| {
-            let node_name = name_map
-                .get(node_id.as_str())
-                .copied()
-                .unwrap_or(node_id.as_str())
-                .to_string();
+            let node_name = disambiguate_node_display_name(&node_id, nodes, topology);
             WatchdogCooldownNodeEntry {
                 node_id,
                 node_name,
@@ -1773,5 +1872,138 @@ mod tests {
         );
         assert_eq!(ordered_disabled[0], "same-sub-global");
         assert!(ordered_disabled[1..].contains(&"tag-affinity".to_string()));
+    }
+
+    #[test]
+    fn runtime_storm_demotion_ranks_recently_stormed_dud_behind_stable_same_host_and_disambiguates_names() {
+        let mut active = mk_node("tw-05", "sub-a", "2xp.example.invalid", false, &[]);
+        active.name = "台湾 05 | 2x".into();
+        let mut stable_same_host = mk_node("tw-07-a", "sub-a", "2xp.example.invalid", false, &[]);
+        stable_same_host.name = "台湾 07 | 2x".into();
+        let mut stable_clone = mk_node("tw-07-b", "sub-b", "2xp-b.example.invalid", false, &[]);
+        stable_clone.name = "台湾 07 | 2x".into();
+        let mut recent_dud = mk_node("tw-04-home", "sub-c", "vc.example.invalid", false, &[]);
+        recent_dud.name = "台湾 04 [Home]".into();
+
+        let nodes = vec![
+            active.clone(),
+            stable_same_host.clone(),
+            stable_clone.clone(),
+            recent_dud.clone(),
+        ];
+        let mut snaps = HashMap::new();
+        for id in ["tw-05", "tw-07-a", "tw-07-b", "tw-04-home"] {
+            snaps.insert(
+                id.to_string(),
+                ProbeSnapshot {
+                    node_id: id.to_string(),
+                    ok: true,
+                    google_clean: Some(true),
+                    // Zero persistent SQLite instability (RecoverOnly shared-cloud path).
+                    recent_instability_count: 0,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut pool = NodeHealthPool::new();
+        let t0 = Instant::now();
+        pool.record_session_storm_failure("tw-04-home", t0);
+        // 28 minutes later: 15m hard cooldown expired, yet 2h runtime demotion tier is still 1!
+        let t_28m = t0 + Duration::from_secs(28 * 60);
+        assert!(!pool.is_in_cooldown("tw-04-home", t_28m));
+        assert_eq!(pool.runtime_instability_tier("tw-04-home", t_28m), 1);
+
+        let mut topology = CompiledRoutingTopology::default();
+        topology.node_names.insert("tw-05".into(), "台湾 05 | 2x".into());
+        topology.node_names.insert("tw-07-a".into(), "台湾 07 | 2x".into());
+        topology.node_names.insert("tw-07-b".into(), "台湾 07 | 2x (2)".into());
+        topology.node_names.insert("tw-04-home".into(), "台湾 04 [Home]".into());
+
+        let ranked_bucketed = vec![
+            ("tw-04-home".to_string(), 0u8),
+            ("tw-07-a".to_string(), 0u8),
+            ("tw-07-b".to_string(), 0u8),
+        ];
+        let ordered = prioritize_with_topology_and_pool(
+            ranked_bucketed.clone(),
+            &active,
+            &nodes,
+            &snaps,
+            &[],
+            WatchdogFailoverTrigger::L1StallBlackhole,
+            true,
+            6,
+            &topology,
+            &[],
+            Some(&pool),
+            t_28m,
+        );
+        // Both stable nodes (even same-sub & same-host `tw-07-a`) MUST strictly beat `tw-04-home`!
+        assert_eq!(ordered, vec!["tw-07-b", "tw-07-a", "tw-04-home"]);
+
+        // Disambiguation helper keeps unique names clean and adds compiled `(2)` for duplicates.
+        assert_eq!(
+            disambiguate_node_display_name("tw-05", &nodes, Some(&topology)),
+            "台湾 05 | 2x"
+        );
+        assert_eq!(
+            disambiguate_node_display_name("tw-07-a", &nodes, Some(&topology)),
+            "台湾 07 | 2x"
+        );
+        assert_eq!(
+            disambiguate_node_display_name("tw-07-b", &nodes, Some(&topology)),
+            "台湾 07 | 2x (2)"
+        );
+
+        // Candidate traces expose disambiguated names AND explain the 2h runtime storm demotion.
+        let group = MultiGroup {
+            id: "g-tw".into(),
+            name: "台湾多选组".into(),
+            member_node_ids: vec![
+                "tw-05".into(),
+                "tw-07-a".into(),
+                "tw-07-b".into(),
+                "tw-04-home".into(),
+            ],
+            active_node_id: Some("tw-05".into()),
+            ..Default::default()
+        };
+        let effective_ids: HashSet<String> =
+            ["tw-05", "tw-07-a", "tw-07-b", "tw-04-home"].into_iter().map(String::from).collect();
+        let ranked_map: HashMap<String, u8> = ranked_bucketed.into_iter().collect();
+        let shortlisted: HashSet<String> =
+            ["tw-07-b", "tw-07-a", "tw-04-home"].into_iter().map(String::from).collect();
+        let ctx = WatchdogTraceContext {
+            trigger: WatchdogFailoverTrigger::L1StallBlackhole,
+            preaccel_active: true,
+            enabled_relays: &[],
+            topology: &topology,
+            groups: &[],
+            effective_node_ids: &effective_ids,
+            ranked_buckets: &ranked_map,
+            shortlisted_candidate_ids: &shortlisted,
+        };
+        let traces = build_watchdog_candidate_traces_with_context(
+            &group,
+            &nodes,
+            &snaps,
+            &pool,
+            t_28m,
+            "tw-05",
+            &HashSet::new(),
+            &[(("tw-07-b".into(), "台湾 07 | 2x (2)".into()), DualProbeHealth::FullHealthy(109))],
+            None,
+            Some("tw-07-b"),
+            Some(&ctx),
+        );
+        let clone_trace = traces.iter().find(|t| t.node_id == "tw-07-b").unwrap();
+        assert_eq!(clone_trace.node_name, "台湾 07 | 2x (2)");
+        let dud_trace = traces.iter().find(|t| t.node_id == "tw-04-home").unwrap();
+        assert!(
+            dud_trace.reason.contains("近 2h 内存在运行期断流风暴降档"),
+            "unexpected dud trace reason: {}",
+            dud_trace.reason
+        );
     }
 }

@@ -7,6 +7,7 @@ use catcloud_core::models::{
     ChainResolutionIndex, HostRelayAffinity, MultiGroup, PreAccelDispatchStrategy, PreAccelRelay,
     ProbeDefinition, ProbeResultRecord, ProbeSnapshot, ProxyNode,
 };
+use catcloud_core::preaccel::generator::build_compiled_relay_id_to_proxy_name;
 use catcloud_core::preaccel::{NodePreAccelTarget, resolve_node_preaccel_target};
 use catcloud_core::probe::account_guard::{
     AccountGuardNodeCheckReport, AccountGuardProbeConfig, AccountGuardService,
@@ -20,10 +21,11 @@ use chrono::Utc;
 use tauri::{AppHandle, Emitter};
 
 use crate::commands::{self, AccountGuardStatusDto, AppState, EVENT_ACCOUNT_GUARD};
+use crate::watchdog::LivePreAccelRelayGuidance;
 
 use super::policy::{
     evaluate_pre_switch_fresh_snapshot, google_home_passes_for_snapshot,
-    resolve_pre_switch_fallback_outcome,
+    report_indicates_channel_l1_stall, resolve_pre_switch_fallback_outcome,
 };
 use super::{
     ACCOUNT_GUARD_HIGH_THROUGHPUT_THRESHOLD_BPS, ACCOUNT_GUARD_HIGH_THROUGHPUT_WINDOW_MS,
@@ -44,6 +46,163 @@ pub(super) fn is_high_throughput_busy(st: &AppState) -> bool {
     let cutoff_ms = now_ms.saturating_sub(ACCOUNT_GUARD_HIGH_THROUGHPUT_WINDOW_MS);
     let (peak_up, peak_down) = st.telemetry.traffic_peak_since(cutoff_ms);
     peak_up.max(peak_down) >= ACCOUNT_GUARD_HIGH_THROUGHPUT_THRESHOLD_BPS
+}
+
+const LIVE_PREACCEL_GUIDANCE_MAX_AGE: Duration = Duration::from_secs(180);
+
+/// Clear all static DB degradation fields (`last_up_mbps`, `last_down_mbps`, `last_mbps`,
+/// `last_direct_up_mbps`, `last_direct_down_mbps`, `last_probe_ms`) on an ephemeral clone of a
+/// runtime-verified live active relay so `isolated_runner`'s static DB-degraded re-sorter
+/// (`is_relay_degraded_in_pool`) can never sink the runtime backup behind another relay.
+fn clear_ephemeral_relay_degradation_metrics(relay: &mut PreAccelRelay) {
+    relay.last_up_mbps = None;
+    relay.last_down_mbps = None;
+    relay.last_mbps = None;
+    relay.last_direct_up_mbps = None;
+    relay.last_direct_down_mbps = None;
+    relay.last_probe_ms = None;
+}
+
+/// Align static DB-ordered pre-acceleration relays with fresh runtime `preaccel_guard` state:
+/// - If the main core has temporarily degraded to `DIRECT` (all relays unreachable), yield an empty
+///   relay pool so isolated probes do not stall against confirmed-dead relays.
+/// - Reorder using authoritative `build_compiled_relay_id_to_proxy_name` matching:
+///   - When the main core is explicitly pinned to a live backup relay (`pinned_single_relay`),
+///     drop LB/Auto multi-host hashing down to `Fallback`, promote the live backup to index `0`
+///     (unconditionally clearing its ephemeral clone's 6 static DB degradation fields so
+///     `isolated_runner`'s DB-degraded re-sorter never flips another relay ahead of it), and
+///     exclude hard-unhealthy relays.
+///   - Under active LB (`lb_active == true`, covering both `LoadBalance` and multi-host `Auto`)
+///     when NOT pinned to a single backup, filter out hard-unhealthy and soft-degraded relays
+///     (falling back to excluding hard-unhealthy only if all relays are soft-degraded).
+///   - Under non-LB `Fallback` / `Auto`, promote any non-hard-unhealthy live `active_relay_name`
+///     to index `0` (clearing its 6 ephemeral static degradation fields), follow with `healthy`
+///     then `soft_degraded`, and omit confirmed `hard_unhealthy` relays whenever at least one
+///     non-hard-unhealthy relay exists (preventing `isolated_runner` from inverting a dead primary
+///     back ahead of a degraded live backup).
+pub(crate) fn apply_live_relay_guidance_to_probe_relays(
+    mut enabled_relays: Vec<PreAccelRelay>,
+    dispatch: PreAccelDispatchStrategy,
+    lb_active: bool,
+    guidance: Option<&LivePreAccelRelayGuidance>,
+) -> (Vec<PreAccelRelay>, PreAccelDispatchStrategy) {
+    let Some(guidance) = guidance else {
+        return (enabled_relays, dispatch);
+    };
+    if enabled_relays.is_empty() {
+        return (enabled_relays, dispatch);
+    }
+    if guidance.degraded_direct {
+        return (Vec::new(), dispatch);
+    }
+
+    // Build compiled Mihomo names from canonical priority order (matching `preaccel_guard` &
+    // `runtime.yaml`) so duplicate-name disambiguation suffixes `(2)` match identically.
+    let mut canonical_for_names = enabled_relays.clone();
+    canonical_for_names.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    let id_to_compiled_name = build_compiled_relay_id_to_proxy_name(&canonical_for_names);
+
+    let active_name = guidance
+        .active_relay_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_hard_unhealthy = |relay: &PreAccelRelay| -> bool {
+        id_to_compiled_name
+            .get(&relay.id)
+            .is_some_and(|cname| guidance.hard_unhealthy_relay_names.contains(cname))
+    };
+    let is_soft_degraded = |relay: &PreAccelRelay| -> bool {
+        id_to_compiled_name
+            .get(&relay.id)
+            .is_some_and(|cname| guidance.soft_degraded_relay_names.contains(cname))
+    };
+    let matches_active = |relay: &PreAccelRelay| -> bool {
+        active_name.is_some_and(|target_name| {
+            id_to_compiled_name
+                .get(&relay.id)
+                .is_some_and(|cname| cname == target_name)
+        })
+    };
+
+    // Case 1: Main core explicitly pinned a single live backup (e.g. `SwitchToBackup` or
+    // cross-cloud failover). Mirror that exact backup choice in `Fallback` mode so multi-host
+    // `Auto` / `LoadBalance` never hashes isolated probes back onto the quarantined primary.
+    if guidance.pinned_single_relay {
+        if let Some(pos) = enabled_relays
+            .iter()
+            .position(|r| matches_active(r) && !is_hard_unhealthy(r))
+        {
+            let mut active_clone = enabled_relays.remove(pos);
+            clear_ephemeral_relay_degradation_metrics(&mut active_clone);
+            let mut ordered: Vec<PreAccelRelay> = Vec::with_capacity(enabled_relays.len() + 1);
+            ordered.push(active_clone);
+            let mut soft: Vec<PreAccelRelay> = Vec::new();
+            for r in enabled_relays.drain(..) {
+                if is_hard_unhealthy(&r) {
+                    continue;
+                }
+                if is_soft_degraded(&r) {
+                    soft.push(r);
+                } else {
+                    ordered.push(r);
+                }
+            }
+            ordered.extend(soft);
+            return (ordered, PreAccelDispatchStrategy::Fallback);
+        }
+    }
+
+    // Case 2: Active multi-host LoadBalance (covers both `LoadBalance` and multi-host `Auto`).
+    if lb_active || dispatch == PreAccelDispatchStrategy::LoadBalance {
+        let fully_healthy: Vec<PreAccelRelay> = enabled_relays
+            .iter()
+            .filter(|r| !is_hard_unhealthy(r) && !is_soft_degraded(r))
+            .cloned()
+            .collect();
+        if !fully_healthy.is_empty() {
+            return (fully_healthy, dispatch);
+        }
+        let non_hard_unhealthy: Vec<PreAccelRelay> = enabled_relays
+            .iter()
+            .filter(|r| !is_hard_unhealthy(r))
+            .cloned()
+            .collect();
+        if !non_hard_unhealthy.is_empty() {
+            return (non_hard_unhealthy, dispatch);
+        }
+        return (enabled_relays, dispatch);
+    }
+
+    // Case 3: Non-LB `Fallback` / `Auto`: promote live non-hard-unhealthy `active_relay_name` to
+    // index 0 (clearing its 6 static DB degradation metrics), followed by `healthy` then `soft`,
+    // and drop confirmed `hard_unhealthy` relays whenever any viable relay exists.
+    let mut healthy: Vec<PreAccelRelay> = Vec::with_capacity(enabled_relays.len());
+    let mut soft: Vec<PreAccelRelay> = Vec::new();
+    let mut hard: Vec<PreAccelRelay> = Vec::new();
+    let mut promoted_active: Option<PreAccelRelay> = None;
+    for mut relay in enabled_relays.drain(..) {
+        if promoted_active.is_none() && matches_active(&relay) && !is_hard_unhealthy(&relay) {
+            clear_ephemeral_relay_degradation_metrics(&mut relay);
+            promoted_active = Some(relay);
+        } else if is_hard_unhealthy(&relay) {
+            hard.push(relay);
+        } else if is_soft_degraded(&relay) {
+            soft.push(relay);
+        } else {
+            healthy.push(relay);
+        }
+    }
+    let mut out = Vec::with_capacity(healthy.len() + soft.len() + 1);
+    if let Some(active_relay) = promoted_active {
+        out.push(active_relay);
+    }
+    out.extend(healthy);
+    out.extend(soft);
+    if out.is_empty() {
+        out.extend(hard);
+    }
+    (out, dispatch)
 }
 
 pub(crate) fn load_preaccel_probe_plan(
@@ -91,7 +250,15 @@ pub(crate) fn load_preaccel_probe_plan(
     } else {
         cfg.preaccel.dispatch_strategy
     };
-    (enabled_relays, dispatch)
+    let live_guidance = st
+        .chain_runtime
+        .live_preaccel_relay_guidance(LIVE_PREACCEL_GUIDANCE_MAX_AGE);
+    apply_live_relay_guidance_to_probe_relays(
+        enabled_relays,
+        dispatch,
+        lb_active,
+        live_guidance.as_ref(),
+    )
 }
 
 /// Partitioned isolated-probe batch carrying its effective domestic pre-acceleration relay pool
@@ -463,7 +630,12 @@ pub(super) async fn probe_nodes_batch_locked(
             let sem_c = std::sync::Arc::clone(&sem);
             join_set.spawn(async move {
                 let Ok(_permit) = sem_c.acquire_owned().await else {
-                    return (nid, Err(catcloud_core::CatError::Process("cancelled".into())), None);
+                    return (
+                        nid,
+                        svcs,
+                        Err(catcloud_core::CatError::Process("cancelled".into())),
+                        None,
+                    );
                 };
                 let (l1_res, l0_res) = tokio::join!(
                     run_account_guard_probe_for_node_with_config(
@@ -476,7 +648,7 @@ pub(super) async fn probe_nodes_batch_locked(
                     ),
                     probe_lightweight_l0_latency(port, &nid, &defs, l0_timeout),
                 );
-                (nid, l1_res, l0_res)
+                (nid, svcs, l1_res, l0_res)
             });
         }
 
@@ -493,28 +665,27 @@ pub(super) async fn probe_nodes_batch_locked(
                 }
                 next = join_set.join_next() => {
                     match next {
-                        Some(Ok((nid, Ok(mut report), l0_res))) => {
-                            let l1_conclusive = !matches!(
-                                report.verdict,
-                                AccountGuardVerdict::Inconclusive { .. }
-                            );
+                        Some(Ok((nid, svcs, Ok(mut report), l0_res))) => {
+                            // Treat partial single-provider timeouts (Google + >=1 core AI passed)
+                            // as channel-healthy (`FullHealthy`) when L0 204 also succeeded, so
+                            // healthy active lines are never penalized as `Degraded` or kicked
+                            // back into backoff cooldown by an unrelated single-site outage.
+                            let channel_l1_healthy =
+                                !report_indicates_channel_l1_stall(Some(&report), &svcs);
                             if let Some((l0_rec, ms)) = l0_res {
                                 report.records.push(l0_rec);
-                                // Only report `FullHealthy` when BOTH CF L0 and Google/AI L1
-                                // returned conclusive non-timeout responses; CF-only reachability
-                                // with timed-out Google/AI is half-broken (`Degraded`).
-                                let dual_h = if l1_conclusive {
+                                let dual_h = if channel_l1_healthy {
                                     RuntimeDualHealth::FullHealthy
                                 } else {
                                     RuntimeDualHealth::Degraded
                                 };
                                 l0_health_by_node.insert(nid.clone(), (dual_h, ms));
-                            } else if !l1_conclusive {
+                            } else if !channel_l1_healthy {
                                 l0_failed_ids.push(nid.clone());
                             }
                             out.insert(nid, report);
                         }
-                        Some(Ok((nid, Err(err), l0_res))) => {
+                        Some(Ok((nid, _svcs, Err(err), l0_res))) => {
                             if let Some((_, ms)) = l0_res {
                                 l0_health_by_node
                                     .insert(nid.clone(), (RuntimeDualHealth::Degraded, ms));
@@ -552,10 +723,92 @@ pub(super) async fn probe_nodes_batch_locked(
     Ok(out)
 }
 
+const BLOCKED_AI_COUNTRY_CODES: &[&str] =
+    &["CN", "HK", "MO", "RU", "BY", "KP", "IR", "SY", "CU"];
+
+fn is_blocked_country_code(raw: Option<&str>) -> bool {
+    let Some(cc) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    BLOCKED_AI_COUNTRY_CODES
+        .iter()
+        .any(|blocked| cc.eq_ignore_ascii_case(blocked))
+}
+
+/// Returns `true` when an existing persisted `ProbeSnapshot` currently marks the node as
+/// explicitly risky (`proxy_risk`, `google_clean == Some(false)`, or any core unlock `false`).
+/// While a node is in explicit risk state, partial `Inconclusive` reports MUST NOT persist L1
+/// records (only confirmed L0 `builtin_latency`), preventing partial whitewashing or resetting
+/// `latest_required_l1_tested_at` dirty-recheck cooldowns.
+pub(crate) fn existing_snapshot_has_explicit_l1_risk(snap: Option<&ProbeSnapshot>) -> bool {
+    let Some(s) = snap else {
+        return false;
+    };
+    s.ip_risk_level.as_deref() == Some("proxy_risk")
+        || s.google_clean == Some(false)
+        || s.unlocked_sites.values().any(|&v| !v)
+}
+
+/// Decide whether an individual record inside an `AccountGuardVerdict::Inconclusive` report
+/// may safely be persisted into SQLite:
+/// - Confirmed `ok == true` L0 `builtin_latency` samples are always kept.
+/// - When `existing_has_risk == true` or `report_ip_risk == Some("proxy_risk")`, refuse all L1
+///   records so only a full `Clean` verdict can clear a previously flagged node.
+/// - Confirmed `ok == true && google_clean == Some(true)` `builtin_google_cn` records with a
+///   non-blocked `yt_gl` are kept so unrelated single-provider timeouts never expire fresh Google
+///   cleanliness.
+/// - Confirmed `ok == true` `builtin_unlock_*` records are kept ONLY when they carry an
+///   informative non-`proxy_risk` IP purity signal (rejecting `"unknown"` without `ip_clean`),
+///   and `builtin_unlock_gemini` additionally requires `google_confirmed_clean == true`.
+/// - Any failed (`!ok`) or unconfirmed record is NEVER persisted.
+pub(crate) fn should_persist_record_in_inconclusive_report(
+    rec: &ProbeResultRecord,
+    google_confirmed_clean: bool,
+    report_ip_risk: Option<&str>,
+    existing_has_risk: bool,
+) -> bool {
+    if !rec.ok {
+        return false;
+    }
+    if rec.probe_id == "builtin_latency" {
+        return true;
+    }
+    if existing_has_risk
+        || report_ip_risk == Some("proxy_risk")
+        || rec.ip_risk_level.as_deref() == Some("proxy_risk")
+    {
+        return false;
+    }
+    if is_blocked_country_code(rec.yt_gl.as_deref()) {
+        return false;
+    }
+    if rec.probe_id == "builtin_google_cn" {
+        return rec.google_clean == Some(true);
+    }
+    if rec.probe_id.starts_with("builtin_unlock_") {
+        let uninformative_unknown_ip = rec
+            .ip_risk_level
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("unknown"))
+            && rec.ip_clean.is_none();
+        if uninformative_unknown_ip {
+            return false;
+        }
+        if rec.probe_id == "builtin_unlock_gemini" {
+            return google_confirmed_clean;
+        }
+        return true;
+    }
+    false
+}
+
 /// Persist verified (`Clean` or `RiskDetected`) L1 records into SQLite, prune old rows, and
 /// notify frontend views.
-/// - `Inconclusive` node verdicts are intentionally NOT persisted so transient network blips
-///   never wipe valid green badges.
+/// - Within an `Inconclusive` node report, failed/timed-out records are intentionally NOT
+///   persisted so transient network blips never wipe valid green badges; individually confirmed
+///   `ok == true` L1 services are persisted ONLY for non-dirty nodes with informative non-risk
+///   IP signals (and Gemini gated behind confirmed `google_clean == Some(true)`), keeping healthy
+///   services fresh without ever whitewashing `proxy_risk` or stalling `dirty_recheck` cooldowns.
 /// - Within a `RiskDetected` node report, only records that are either `ok == true` OR belong to
 ///   `failed_services` (confirmed denial) are persisted, so a sibling service that coincidentally
 ///   hit a transient `request_failed` timeout during the same round is never written as red.
@@ -568,13 +821,23 @@ pub(super) fn persist_confirmed_reports(
     if let Ok(db) = st.storage.lock() {
         for report in reports.values() {
             match &report.verdict {
-                AccountGuardVerdict::Inconclusive { .. } => {
-                    // Never write inconclusive L1 records, but DO persist a confirmed ok L0
-                    // connectivity sample collected in the same pass.
+                AccountGuardVerdict::Inconclusive { ip_risk_level, .. } => {
+                    let existing_snap = db.get_probe_snapshot(&report.node_id, None).ok().flatten();
+                    let existing_has_risk =
+                        existing_snapshot_has_explicit_l1_risk(existing_snap.as_ref());
+                    let google_confirmed_clean = report.records.iter().any(|r| {
+                        r.probe_id == "builtin_google_cn"
+                            && r.ok
+                            && r.google_clean == Some(true)
+                            && !is_blocked_country_code(r.yt_gl.as_deref())
+                    });
                     for rec in &report.records {
-                        if rec.ok
-                            && rec.probe_id == "builtin_latency"
-                            && db.insert_probe_result(rec).is_ok()
+                        if should_persist_record_in_inconclusive_report(
+                            rec,
+                            google_confirmed_clean,
+                            ip_risk_level.as_deref(),
+                            existing_has_risk,
+                        ) && db.insert_probe_result(rec).is_ok()
                         {
                             written += 1;
                         }
