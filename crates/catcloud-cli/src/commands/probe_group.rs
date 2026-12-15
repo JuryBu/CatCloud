@@ -30,9 +30,9 @@ use catcloud_core::strategy::evaluator::{
     evaluate_dynamic_filter_for_probe, evaluate_group_candidates,
 };
 use catcloud_core::strategy::formula::validate_formula;
-use catcloud_core::strategy::health_pool::read_watchdog_state_snapshot;
+use catcloud_core::strategy::health_pool::{WatchdogStateSnapshot, read_watchdog_state_snapshot};
 use catcloud_core::AppPaths;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -2086,7 +2086,183 @@ pub(super) fn execute_group_policy(paths: &AppPaths, args: GroupPolicyArgs) -> R
     ))
 }
 
+/// Maximum age (seconds) for a stateless runtime `degraded`/`probation` entry in
+/// `watchdog-state.json` (matching the 2-hour runtime memory instability decay window) before
+/// `cli group eval` treats it as expired historical state.
+const GROUP_EVAL_RUNTIME_DEGRADED_MAX_AGE_SECS: u64 = 2 * 3600;
+const GROUP_EVAL_MAX_COOLDOWN_ENTRIES: usize = 256;
+const GROUP_EVAL_MAX_FUTURE_SKEW_SECS: i64 = 300;
+
+#[derive(Debug, Clone)]
+struct ActiveRuntimeCooldownInfo {
+    stage: String,
+    cooldown_remaining_sec: u64,
+    snapshot_remaining_sec: u64,
+    reason: String,
+}
+
+#[derive(Debug, Clone)]
+struct RuntimeCooldownOverlay {
+    snapshot_updated_at: String,
+    snapshot_age_sec: u64,
+    clock_skew: bool,
+    active_by_node_id: HashMap<String, ActiveRuntimeCooldownInfo>,
+}
+
+fn runtime_stage_severity(stage: &str) -> u8 {
+    match stage.trim().to_ascii_lowercase().as_str() {
+        "storm_cooldown" | "l1_stall_cooldown" => 5,
+        "cooldown" => 4,
+        s if s.starts_with("cooldown_s") => 4,
+        "probation" => 3,
+        "degraded" => 2,
+        "recovery_pending" => 1,
+        _ => 0,
+    }
+}
+
+fn is_stateless_runtime_cooling_stage(stage: &str) -> bool {
+    matches!(
+        stage.trim().to_ascii_lowercase().as_str(),
+        "degraded" | "probation" | "recovery_pending"
+    )
+}
+
+fn build_runtime_cooldown_overlay(
+    snapshot: Option<&WatchdogStateSnapshot>,
+    now: DateTime<Utc>,
+) -> Option<RuntimeCooldownOverlay> {
+    let snap = snapshot?;
+    let updated_raw = snap.updated_at.trim();
+    if updated_raw.is_empty() {
+        return None;
+    }
+    let updated_at = DateTime::parse_from_rfc3339(updated_raw)
+        .ok()?
+        .with_timezone(&Utc);
+    let raw_delta_sec = now.signed_duration_since(updated_at).num_seconds();
+    if raw_delta_sec < -GROUP_EVAL_MAX_FUTURE_SKEW_SECS {
+        return Some(RuntimeCooldownOverlay {
+            snapshot_updated_at: updated_raw.to_string(),
+            snapshot_age_sec: 0,
+            clock_skew: true,
+            active_by_node_id: HashMap::new(),
+        });
+    }
+    let snapshot_age_sec = raw_delta_sec.max(0) as u64;
+
+    let mut active_by_node_id: HashMap<String, ActiveRuntimeCooldownInfo> = HashMap::new();
+    for entry in snap.cooldown_nodes.iter().take(GROUP_EVAL_MAX_COOLDOWN_ENTRIES) {
+        let node_id = entry.node_id.trim();
+        if node_id.is_empty() {
+            continue;
+        }
+        let stage = entry.stage.trim();
+        let effective_remaining = if entry.cooldown_remaining_sec > 0 {
+            let rem = entry.cooldown_remaining_sec.saturating_sub(snapshot_age_sec);
+            if rem == 0 {
+                continue;
+            }
+            rem
+        } else {
+            if !is_stateless_runtime_cooling_stage(stage)
+                || snapshot_age_sec > GROUP_EVAL_RUNTIME_DEGRADED_MAX_AGE_SECS
+            {
+                continue;
+            }
+            0
+        };
+        let candidate = ActiveRuntimeCooldownInfo {
+            stage: stage.to_string(),
+            cooldown_remaining_sec: effective_remaining,
+            snapshot_remaining_sec: entry.cooldown_remaining_sec,
+            reason: entry.reason.clone(),
+        };
+        let replace = match active_by_node_id.get(node_id) {
+            None => true,
+            Some(prev) => {
+                (
+                    candidate.cooldown_remaining_sec,
+                    runtime_stage_severity(&candidate.stage),
+                ) > (
+                    prev.cooldown_remaining_sec,
+                    runtime_stage_severity(&prev.stage),
+                )
+            }
+        };
+        if replace {
+            active_by_node_id.insert(node_id.to_string(), candidate);
+        }
+    }
+
+    Some(RuntimeCooldownOverlay {
+        snapshot_updated_at: updated_raw.to_string(),
+        snapshot_age_sec,
+        clock_skew: false,
+        active_by_node_id,
+    })
+}
+
+fn annotate_single_eval_object(
+    obj: &mut serde_json::Map<String, Value>,
+    overlay: &RuntimeCooldownOverlay,
+    annotated_node_ids: &mut HashSet<String>,
+) {
+    let Some(nid) = obj
+        .get("node_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(ToString::to_string)
+    else {
+        return;
+    };
+    if let Some(info) = overlay.active_by_node_id.get(&nid) {
+        annotated_node_ids.insert(nid);
+        obj.insert("runtime_cooling".to_string(), json!(true));
+        obj.insert("runtime_stage".to_string(), json!(info.stage));
+        obj.insert(
+            "runtime_cooldown_remaining_sec".to_string(),
+            json!(info.cooldown_remaining_sec),
+        );
+        obj.insert("runtime_cooldown_reason".to_string(), json!(info.reason));
+    }
+}
+
+fn annotate_eval_candidates_with_runtime_cooldown(
+    eval_obj: &mut Value,
+    overlay: &RuntimeCooldownOverlay,
+) -> usize {
+    if overlay.active_by_node_id.is_empty() {
+        return 0;
+    }
+    let mut annotated_node_ids: HashSet<String> = HashSet::new();
+    if let Some(active_obj) = eval_obj
+        .get_mut("active_assessment")
+        .and_then(Value::as_object_mut)
+    {
+        annotate_single_eval_object(active_obj, overlay, &mut annotated_node_ids);
+    }
+    for field in ["gate_passed", "healthy_candidates", "gate_rejected"] {
+        if let Some(arr) = eval_obj.get_mut(field).and_then(Value::as_array_mut) {
+            for item in arr {
+                if let Some(obj) = item.as_object_mut() {
+                    annotate_single_eval_object(obj, overlay, &mut annotated_node_ids);
+                }
+            }
+        }
+    }
+    annotated_node_ids.len()
+}
+
 pub(super) fn build_group_eval_payload(paths: &AppPaths, group_id: &str) -> Result<(Value, String)> {
+    build_group_eval_payload_at(paths, group_id, Utc::now())
+}
+
+fn build_group_eval_payload_at(
+    paths: &AppPaths,
+    group_id: &str,
+    now_utc: DateTime<Utc>,
+) -> Result<(Value, String)> {
     let db = open_storage(paths)?;
     let group = db
         .get_multi_group(group_id)?
@@ -2097,24 +2273,67 @@ pub(super) fn build_group_eval_payload(paths: &AppPaths, group_id: &str) -> Resu
     let eval_report = evaluate_group_candidates(&group, &nodes, &snaps)?;
     let mut mem = ArbiterGroupMemory::default();
     let decision =
-        decide_group_action(&group, &nodes, &snaps, None, &mut mem, Utc::now().timestamp())?;
+        decide_group_action(&group, &nodes, &snaps, None, &mut mem, now_utc.timestamp())?;
     let watchdog_snapshot = read_watchdog_state_snapshot(&paths.root_data_dir);
+    let runtime_overlay = build_runtime_cooldown_overlay(watchdog_snapshot.as_ref(), now_utc);
+    let mut eval_val = serde_json::to_value(&eval_report)?;
+    let annotated_in_group = runtime_overlay
+        .as_ref()
+        .map(|overlay| annotate_eval_candidates_with_runtime_cooldown(&mut eval_val, overlay))
+        .unwrap_or(0);
+    let decision_target_id = decision.target_node_id.as_deref();
+    let runtime_overlay_json = runtime_overlay.as_ref().map(|overlay| {
+        let active_nodes: serde_json::Map<String, Value> = overlay
+            .active_by_node_id
+            .iter()
+            .map(|(nid, info)| {
+                (
+                    nid.clone(),
+                    json!({
+                        "stage": info.stage,
+                        "cooldown_remaining_sec": info.cooldown_remaining_sec,
+                        "snapshot_remaining_sec": info.snapshot_remaining_sec,
+                        "reason": info.reason,
+                    }),
+                )
+            })
+            .collect();
+        let decision_target_info =
+            decision_target_id.and_then(|tid| overlay.active_by_node_id.get(tid));
+        json!({
+            "snapshot_updated_at": overlay.snapshot_updated_at,
+            "snapshot_age_sec": overlay.snapshot_age_sec,
+            "clock_skew": overlay.clock_skew,
+            "active_cooldown_count": overlay.active_by_node_id.len(),
+            "active_in_group_count": annotated_in_group,
+            "decision_target_cooling": decision_target_info.is_some(),
+            "decision_target_stage": decision_target_info.map(|info| info.stage.as_str()),
+            "active_nodes": active_nodes,
+        })
+    });
     let mut out = json!({
         "ok": true,
         "sanitized": true,
         "evaluation_mode": "offline_dry_run",
-        "evaluation": eval_report,
+        "evaluation": eval_val,
         "decision": decision,
+        "runtime_cooldown_overlay": runtime_overlay_json,
         "watchdog_snapshot": watchdog_snapshot,
     });
     sanitize_json_value(&mut out);
-    let human = format!(
-        "Evaluated group `{group_id}` (offline_dry_run): {} gate-passed candidate(s) ranked.",
-        out["evaluation"]["gate_passed"]
-            .as_array()
-            .map(|a| a.len())
-            .unwrap_or(0)
-    );
+    let gate_passed_count = out["evaluation"]["gate_passed"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let human = if annotated_in_group > 0 {
+        format!(
+            "Evaluated group `{group_id}` (offline_dry_run): {gate_passed_count} gate-passed candidate(s) ranked; {annotated_in_group} candidate(s) in active runtime watchdog cooldown/degraded state."
+        )
+    } else {
+        format!(
+            "Evaluated group `{group_id}` (offline_dry_run): {gate_passed_count} gate-passed candidate(s) ranked."
+        )
+    };
     Ok((out, human))
 }
 
@@ -2489,6 +2708,199 @@ mod tests {
             )
             .is_err()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_group_eval_overlays_active_runtime_cooldown_and_filters_expired_entries() {
+        use catcloud_core::models::ProbeResultRecord;
+        use catcloud_core::strategy::health_pool::{
+            WatchdogCooldownNodeEntry, write_watchdog_state_snapshot,
+        };
+        use chrono::TimeDelta;
+
+        let dir = std::env::temp_dir().join(format!(
+            "catcloud-cli-group-eval-cd-{}",
+            &generate_controller_secret()[..12]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = AppPaths::from_data_dir(dir.clone(), true).unwrap();
+        let now = Utc::now();
+        {
+            let mut db = open_storage(&paths).unwrap();
+            db.upsert_subscription(&SubscriptionRecord {
+                id: "sub-1".to_string(),
+                name: "Sub 1".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let n_active_cd = make_node("node-cooling", "203.0.113.10");
+            let n_expired_cd = make_node("node-expired", "203.0.113.11");
+            let n_degraded = make_node("node-degraded", "203.0.113.12");
+            db.upsert_node(&n_active_cd).unwrap();
+            db.upsert_node(&n_expired_cd).unwrap();
+            db.upsert_node(&n_degraded).unwrap();
+            let probe_records: Vec<ProbeResultRecord> = [
+                ("node-cooling", 80.0),
+                ("node-expired", 100.0),
+                ("node-degraded", 120.0),
+            ]
+            .into_iter()
+            .map(|(nid, latency)| ProbeResultRecord {
+                node_id: nid.to_string(),
+                probe_id: "builtin_download".to_string(),
+                tested_at: now.to_rfc3339(),
+                ok: true,
+                latency_ms: Some(latency),
+                jitter_ms: Some(2.0),
+                loss_pct: Some(0.0),
+                up_mbps: Some(20.0),
+                down_mbps: Some(25.0),
+                cf_loc: Some("TW".to_string()),
+                yt_gl: Some("TW".to_string()),
+                google_clean: Some(true),
+                keepalive_60s_ok: Some(true),
+                unlocked_map: HashMap::new(),
+                detail: None,
+                ip_clean: Some(true),
+                ip_risk_level: None,
+                ip_asn: None,
+                ip_risk_flags: None,
+            })
+            .collect();
+            db.insert_probe_results_batch(&probe_records).unwrap();
+            db.upsert_multi_group(&MultiGroup {
+                id: "g-tw".to_string(),
+                name: "TW-Group".to_string(),
+                member_node_ids: vec![
+                    "node-cooling".to_string(),
+                    "node-expired".to_string(),
+                    "node-degraded".to_string(),
+                ],
+                active_node_id: Some("node-cooling".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        // Write a watchdog snapshot captured 120 seconds ago:
+        // - `node-cooling` appears twice (900s storm_cooldown + weaker 300s entry) -> deterministic merge keeps 780s;
+        // - `node-expired` has 60s remaining -> already expired (0s) and must NOT be flagged;
+        // - `node-degraded` is stateless `degraded` -> active within 2h window;
+        // - zero-remaining `"healthy"` / `"storm_cooldown"` entries MUST be rejected.
+        let snap_time = now - TimeDelta::seconds(120);
+        write_watchdog_state_snapshot(
+            &paths.root_data_dir,
+            &WatchdogStateSnapshot {
+                updated_at: snap_time.to_rfc3339(),
+                active_backoffs: Vec::new(),
+                cooldown_nodes: vec![
+                    WatchdogCooldownNodeEntry {
+                        node_id: "node-cooling".to_string(),
+                        node_name: "node-cooling".to_string(),
+                        stage: "storm_cooldown".to_string(),
+                        cooldown_remaining_sec: 900,
+                        reason: "近期高并发断流风暴，强冷却保护中".to_string(),
+                    },
+                    WatchdogCooldownNodeEntry {
+                        node_id: "node-cooling".to_string(),
+                        node_name: "node-cooling".to_string(),
+                        stage: "degraded".to_string(),
+                        cooldown_remaining_sec: 300,
+                        reason: "较弱重复条目不应覆盖".to_string(),
+                    },
+                    WatchdogCooldownNodeEntry {
+                        node_id: "node-expired".to_string(),
+                        node_name: "node-expired".to_string(),
+                        stage: "storm_cooldown".to_string(),
+                        cooldown_remaining_sec: 60,
+                        reason: "已过期冷却".to_string(),
+                    },
+                    WatchdogCooldownNodeEntry {
+                        node_id: "node-expired".to_string(),
+                        node_name: "node-expired".to_string(),
+                        stage: "storm_cooldown".to_string(),
+                        cooldown_remaining_sec: 0,
+                        reason: "归零定时冷却不应误标".to_string(),
+                    },
+                    WatchdogCooldownNodeEntry {
+                        node_id: "node-healthy-zero".to_string(),
+                        node_name: "node-healthy-zero".to_string(),
+                        stage: "healthy".to_string(),
+                        cooldown_remaining_sec: 0,
+                        reason: "健康条目不应误标".to_string(),
+                    },
+                    WatchdogCooldownNodeEntry {
+                        node_id: "node-degraded".to_string(),
+                        node_name: "node-degraded".to_string(),
+                        stage: "degraded".to_string(),
+                        cooldown_remaining_sec: 0,
+                        reason: "双源半残降权".to_string(),
+                    },
+                ],
+                recent_events: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let (out, human) = build_group_eval_payload_at(&paths, "g-tw", now).unwrap();
+        assert_eq!(out["runtime_cooldown_overlay"]["snapshot_age_sec"], json!(120));
+        assert_eq!(out["runtime_cooldown_overlay"]["clock_skew"], json!(false));
+        assert_eq!(out["runtime_cooldown_overlay"]["active_cooldown_count"], json!(2));
+        assert_eq!(out["runtime_cooldown_overlay"]["active_in_group_count"], json!(2));
+        assert_eq!(out["runtime_cooldown_overlay"]["decision_target_cooling"], json!(true));
+        assert_eq!(
+            out["runtime_cooldown_overlay"]["decision_target_stage"],
+            json!("storm_cooldown")
+        );
+        assert!(human.contains("2 candidate(s) in active runtime watchdog cooldown/degraded state"));
+
+        // `active_assessment` is also annotated consistently.
+        assert_eq!(out["evaluation"]["active_assessment"]["runtime_cooling"], json!(true));
+        assert_eq!(
+            out["evaluation"]["active_assessment"]["runtime_cooldown_remaining_sec"],
+            json!(780)
+        );
+
+        let gate_passed = out["evaluation"]["gate_passed"].as_array().unwrap();
+        let cooling = gate_passed
+            .iter()
+            .find(|c| c["node_id"] == "node-cooling")
+            .unwrap();
+        assert_eq!(cooling["runtime_cooling"], json!(true));
+        assert_eq!(cooling["runtime_stage"], json!("storm_cooldown"));
+        assert_eq!(cooling["runtime_cooldown_remaining_sec"], json!(780));
+
+        let expired = gate_passed
+            .iter()
+            .find(|c| c["node_id"] == "node-expired")
+            .unwrap();
+        assert!(expired.get("runtime_cooling").is_none());
+
+        let degraded = gate_passed
+            .iter()
+            .find(|c| c["node_id"] == "node-degraded")
+            .unwrap();
+        assert_eq!(degraded["runtime_cooling"], json!(true));
+        assert_eq!(degraded["runtime_stage"], json!("degraded"));
+        assert_eq!(degraded["runtime_cooldown_remaining_sec"], json!(0));
+
+        // Snapshot older than 2h expires stateless `degraded` entries too.
+        let stale_now = now + TimeDelta::seconds(3 * 3600);
+        let (stale_out, _) = build_group_eval_payload_at(&paths, "g-tw", stale_now).unwrap();
+        assert_eq!(stale_out["runtime_cooldown_overlay"]["active_cooldown_count"], json!(0));
+        assert_eq!(stale_out["runtime_cooldown_overlay"]["active_in_group_count"], json!(0));
+
+        // Future timestamp (> 5m clock skew) flags `clock_skew: true` and annotates zero nodes.
+        let past_now = snap_time - TimeDelta::seconds(600);
+        let (skew_out, _) = build_group_eval_payload_at(&paths, "g-tw", past_now).unwrap();
+        assert_eq!(skew_out["runtime_cooldown_overlay"]["clock_skew"], json!(true));
+        assert_eq!(skew_out["runtime_cooldown_overlay"]["active_cooldown_count"], json!(0));
+
+        // `cooldown_s*` stages outrank `degraded` and lose only to `storm_cooldown` / `l1_stall_cooldown`.
+        assert!(runtime_stage_severity("cooldown_s2") > runtime_stage_severity("degraded"));
+        assert!(runtime_stage_severity("storm_cooldown") > runtime_stage_severity("cooldown_s2"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

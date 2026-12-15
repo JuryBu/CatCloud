@@ -46,14 +46,21 @@ pub use dns_diag::{
     analyze_dns_tls_diagnostics_from_log_file,
 };
 pub use domestic_im_bypass::{
+    APPLIED_TUN_ROUTE_EXCLUDE_META_FILENAME, AppliedTunRouteExcludeMeta,
     DOMESTIC_IM_BYPASS_CACHE_FILENAME, DOMESTIC_IM_BYPASS_CACHE_TTL_SECS,
     DOMESTIC_IM_BYPASS_DOMAINS, DOMESTIC_IM_BYPASS_REFRESH_INTERVAL_SECS,
     DomesticImBypassCacheStatus, DomesticImBypassRefreshResult, MAX_DOMESTIC_IM_BYPASS_CIDRS,
+    adopt_live_im_bypass_cidrs_for_config, adopt_live_im_bypass_cidrs_with_meta,
+    applied_tun_route_exclude_meta_path, build_applied_tun_route_exclude_meta,
     cache_file_path as domestic_im_bypass_cache_path, config_fake_ip_ranges,
     filter_im_bypass_cidrs_matching_live, ipv4_to_validated_bypass_slash24,
-    is_ip_strictly_cn_for_tun_bypass, load_effective_domestic_im_bypass_cidrs,
-    load_effective_domestic_im_bypass_cidrs_for_config, read_domestic_im_bypass_cache_status,
-    refresh_domestic_im_bypass_cache,
+    is_ip_strictly_cn_for_tun_bypass, is_valid_cn_im_bypass_slash24,
+    is_valid_public_im_bypass_slash24, load_effective_domestic_im_bypass_cidrs,
+    load_effective_domestic_im_bypass_cidrs_for_config,
+    read_applied_tun_route_exclude_meta_for_sha, read_applied_tun_route_exclude_meta_matching_yaml,
+    read_domestic_im_bypass_cache_status, refresh_domestic_im_bypass_cache,
+    remove_applied_tun_route_exclude_meta, select_l2_safe_im_bypass_cidrs_for_cli,
+    write_applied_tun_route_exclude_meta,
 };
 pub use helper_service::{
     ClaimHandoffRpcParams, HELPER_BINARY_NAME, HELPER_MAX_RESPONSE_BYTES, HELPER_PROTOCOL_VERSION,
@@ -80,8 +87,9 @@ pub use hot_reload::{
     DiskReloadSnapshot, HotReloadCoordinator, HotReloadDebouncer, classify_config_diff,
     compiled_tun_inet4_address, compiled_tun_route_exclude, enforce_tun_disabled_on_compiled,
     has_core_config_changes, is_relay_only_tun_route_exclude_diff,
-    read_live_tun_inet4_address_from_path, read_live_tun_mtu_from_path,
-    read_live_tun_route_exclude_from_path, read_runtime_yaml_tun_mtu, tun_config_requires_l3_diff,
+    is_relay_only_tun_route_exclude_diff_with_meta, read_live_tun_inet4_address_from_path,
+    read_live_tun_mtu_from_path, read_live_tun_route_exclude_from_path, read_runtime_yaml_tun_mtu,
+    tun_config_requires_l3_diff,
 };
 pub use mihomo::{
     CORE_HANDOFF_TICKET_FILENAME, ControllerEndpointSource, CoreCrashEvidence, CoreHandoffMode,

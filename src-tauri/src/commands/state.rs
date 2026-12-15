@@ -821,13 +821,46 @@ impl AppState {
         let snap = slot.get_or_insert_with(|| {
             read_watchdog_state_snapshot(&self.paths.root_data_dir).unwrap_or_default()
         });
-        snap.updated_at = Utc::now().to_rfc3339();
+        let now_utc = Utc::now();
+        let prev_updated_at = chrono::DateTime::parse_from_rfc3339(snap.updated_at.trim())
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc));
+        let elapsed_since_prev_sec = prev_updated_at
+            .map(|prev| now_utc.signed_duration_since(prev).num_seconds().max(0) as u64)
+            .unwrap_or(0);
         if let Some(backoffs) = active_backoffs {
             snap.active_backoffs = backoffs;
+        } else if !snap.active_backoffs.is_empty() {
+            snap.active_backoffs.retain(|entry| {
+                entry
+                    .backoff_until
+                    .as_deref()
+                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
+                    .map(|dt| dt.with_timezone(&Utc) > now_utc)
+                    .unwrap_or(false)
+            });
         }
         if let Some(cooldowns) = cooldown_nodes {
             snap.cooldown_nodes = cooldowns;
+        } else if !snap.cooldown_nodes.is_empty() && elapsed_since_prev_sec > 0 {
+            // Decay preserved cooldown durations before advancing `snap.updated_at` so non-watchdog
+            // event writers (e.g. `account_guard`) never revive expired cooldown timers.
+            const STATELESS_STAGE_MAX_AGE_SECS: u64 = 2 * 3600;
+            snap.cooldown_nodes.retain_mut(|entry| {
+                if entry.cooldown_remaining_sec > 0 {
+                    entry.cooldown_remaining_sec =
+                        entry.cooldown_remaining_sec.saturating_sub(elapsed_since_prev_sec);
+                    entry.cooldown_remaining_sec > 0
+                } else {
+                    let stage = entry.stage.trim().to_ascii_lowercase();
+                    matches!(
+                        stage.as_str(),
+                        "degraded" | "probation" | "recovery_pending"
+                    ) && elapsed_since_prev_sec <= STATELESS_STAGE_MAX_AGE_SECS
+                }
+            });
         }
+        snap.updated_at = now_utc.to_rfc3339();
         snap.push_event(event);
         write_watchdog_state_snapshot(&self.paths.root_data_dir, snap).map_err(|e| e.to_string())
     }

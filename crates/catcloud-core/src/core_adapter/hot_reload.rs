@@ -5,6 +5,13 @@ use crate::core_adapter::config_compiler::{
     compile_mihomo_config_with_tun_excludes, config_has_explicit_tun_route_exclude_override,
     is_effective_domestic_im_tun_bypass_enabled, is_public_relay_host_cidr,
 };
+use crate::core_adapter::domestic_im_bypass::{
+    AppliedTunRouteExcludeMeta, adopt_live_im_bypass_cidrs_with_meta,
+    build_applied_tun_route_exclude_meta, config_fake_ip_ranges, is_valid_cn_im_bypass_slash24,
+    is_valid_public_im_bypass_slash24, load_mmdb_from_runtime_dir,
+    read_applied_tun_route_exclude_meta_matching_yaml, remove_applied_tun_route_exclude_meta,
+    write_applied_tun_route_exclude_meta,
+};
 use crate::core_adapter::helper_service::{StopCoreRpcParams, rpc_stop_core};
 use crate::core_adapter::mihomo::{
     MihomoAdapter, generate_controller_secret, read_live_runtime_controller_meta,
@@ -286,6 +293,11 @@ pub struct DiskReloadOptions {
     /// detaches the newly launched helper-service core on adapter drop so the core keeps
     /// running and `runtime-controller.json` is preserved after the CLI process exits.
     pub detach_on_drop: bool,
+    /// When `true`, `HotReloadCoordinator`'s seeded `last_applied_config` was synthesized from the
+    /// live `runtime.yaml` + current `config.json` (stateless CLI process) rather than observed
+    /// from an in-process previous config, so `is_relay_only_tun_route_exclude_diff_with_meta`
+    /// must NOT treat `prev_cfg` as authoritative for `route_exclude_addresses` or IM bypass state.
+    pub prev_cfg_synthesized_from_runtime: bool,
 }
 
 impl Default for DiskReloadOptions {
@@ -303,6 +315,7 @@ impl Default for DiskReloadOptions {
             group_filtered_members: HashMap::new(),
             defer_relay_route_exclude_l3: true,
             detach_on_drop: false,
+            prev_cfg_synthesized_from_runtime: false,
         }
     }
 }
@@ -396,11 +409,16 @@ pub fn compiled_tun_route_exclude(doc: &serde_yaml_ng::Value) -> Vec<String> {
 
 /// Returns `true` when the difference between `prev_excl` (live running core's
 /// `tun.route-exclude-address`) and `next_excl` (newly compiled `tun.route-exclude-address`) is
-/// strictly and provably limited to public single-host domestic relay CIDRs (`/32` / `/128`).
+/// strictly and provably limited to auto-generated, L2-deferrable entries:
+/// - public single-host domestic relay CIDRs (`/32` / `/128`), and/or
+/// - dynamic domestic IM bypass `/24` CIDRs when IM TUN bypass is effectively enabled and none of
+///   the user's TUN/IM configuration fields changed (and, when `prev_cfg` is unavailable as in
+///   stateless CLI runs, the live core already carried dynamic IM `/24` entries so newly enabling
+///   the IM switch never bypasses L3).
 ///
 /// Any change to explicit override YAML, user-configured `tun.route_exclude_addresses`,
-/// `dns.fake_ip_range`, IM bypass settings/CIDRs, or private/LAN subnets MUST return `false` so
-/// the L3 restart gate remains fail-closed for genuine TUN routing changes.
+/// `dns.fake_ip_range`, IM bypass toggle/eligibility settings, or private/LAN subnets MUST return
+/// `false` so the L3 restart gate remains fail-closed for genuine TUN routing changes.
 pub fn is_relay_only_tun_route_exclude_diff(
     effective_cfg: &AppConfig,
     prev_cfg: Option<&AppConfig>,
@@ -408,11 +426,51 @@ pub fn is_relay_only_tun_route_exclude_diff(
     prev_excl: &[String],
     next_excl: &[String],
 ) -> bool {
-    if config_has_explicit_tun_route_exclude_override(effective_cfg) {
+    is_relay_only_tun_route_exclude_diff_with_meta(
+        effective_cfg,
+        prev_cfg,
+        None,
+        None,
+        extra_im_cidrs,
+        prev_excl,
+        next_excl,
+    )
+}
+
+/// Authoritative variant of [`is_relay_only_tun_route_exclude_diff`] incorporating the persisted
+/// `<runtime_dir>/tun-route-exclude-applied.json` baseline whenever present.
+#[allow(clippy::too_many_arguments)]
+pub fn is_relay_only_tun_route_exclude_diff_with_meta(
+    effective_cfg: &AppConfig,
+    prev_cfg: Option<&AppConfig>,
+    applied_meta: Option<&AppliedTunRouteExcludeMeta>,
+    runtime_dir: Option<&Path>,
+    extra_im_cidrs: &[String],
+    prev_excl: &[String],
+    next_excl: &[String],
+) -> bool {
+    if config_has_explicit_tun_route_exclude_override(effective_cfg)
+        || !effective_cfg
+            .rules_override
+            .override_merge_path
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+    {
         return false;
     }
     if let Some(prev) = prev_cfg {
-        if prev.tun.route_exclude_addresses != effective_cfg.tun.route_exclude_addresses
+        if config_has_explicit_tun_route_exclude_override(prev)
+            || !prev
+                .rules_override
+                .override_merge_path
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+            || prev.tun.auto_route != effective_cfg.tun.auto_route
+            || prev.tun.route_exclude_addresses != effective_cfg.tun.route_exclude_addresses
             || prev.dns.fake_ip_range.trim() != effective_cfg.dns.fake_ip_range.trim()
             || prev.tun.bypass_domestic_im_tun != effective_cfg.tun.bypass_domestic_im_tun
             || prev.rules_override.domestic_direct_enabled
@@ -424,16 +482,27 @@ pub fn is_relay_only_tun_route_exclude_diff(
         }
     }
 
-    let effective_im: &[String] = if is_effective_domestic_im_tun_bypass_enabled(effective_cfg) {
-        extra_im_cidrs
-    } else {
-        &[]
-    };
+    let im_enabled = is_effective_domestic_im_tun_bypass_enabled(effective_cfg);
+    if let Some(meta) = applied_meta {
+        if meta.has_explicit_override
+            || meta.has_override_merge_path
+            || meta.auto_route != effective_cfg.tun.auto_route
+            || meta.user_route_excludes != effective_cfg.tun.route_exclude_addresses
+            || meta.fake_ip_range.trim() != effective_cfg.dns.fake_ip_range.trim()
+            || meta.im_bypass_enabled != im_enabled
+        {
+            return false;
+        }
+    }
+
+    // Build the deterministic static baseline (private/LAN subnets + Fake-IP range + user manual
+    // `tun.route_exclude_addresses`), intentionally excluding dynamic auto-refreshed IM `/24`
+    // cache entries so rolling 7-day IM cache expiry or DoH updates never deadlock L2 hot reloads.
     let base_expected_vec = build_tun_route_exclude_addresses_with_all_extras(
         &[&effective_cfg.dns.fake_ip_range],
         &[],
         &effective_cfg.tun.route_exclude_addresses,
-        effective_im,
+        &[],
     );
     let base_set: std::collections::BTreeSet<&str> =
         base_expected_vec.iter().map(|s| s.trim()).collect();
@@ -445,17 +514,46 @@ pub fn is_relay_only_tun_route_exclude_diff(
     if prev_set == next_set {
         return false;
     }
-    // Every baseline entry (private LAN, user manual excludes, pinned IM CIDRs) must be intact
-    // on both sides so non-relay changes never slip through.
+    // Every static baseline entry (private LAN, Fake-IP, user manual excludes) must remain intact
+    // on both sides so manual or structural TUN changes never slip through.
     if !base_set.is_subset(&prev_set) || !base_set.is_subset(&next_set) {
         return false;
     }
 
-    // Every differing entry (either newly added or removed relative to live core) must be a
-    // strict public single-host CIDR (/32 or /128) emitted for domestic pre-accel relays.
-    prev_set
-        .symmetric_difference(&next_set)
-        .all(|entry| is_public_relay_host_cidr(entry))
+    let fake_ranges = config_fake_ip_ranges(effective_cfg);
+    if let Some(meta) = applied_meta {
+        let allowed_im: HashSet<&str> = meta
+            .applied_im_cidrs
+            .iter()
+            .chain(extra_im_cidrs.iter())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        return prev_set.symmetric_difference(&next_set).all(|entry| {
+            is_public_relay_host_cidr(entry)
+                || (im_enabled
+                    && allowed_im.contains(entry)
+                    && is_valid_public_im_bypass_slash24(entry, &fake_ranges))
+        });
+    }
+
+    // Fallback when authoritative `applied_meta` is absent:
+    // - If `prev_cfg` is known (in-process desktop), allow CN IM `/24` drift when IM is enabled;
+    // - If `prev_cfg` is absent (stateless CLI), require the live core to ALREADY carry CN IM `/24`
+    //   entries so newly enabling IM bypass (0 -> N) never slips past the L3 restart gate, and
+    //   strictly reject non-CN public `/24` differences (e.g. deleted manual foreign `/24`).
+    let mmdb = runtime_dir.and_then(load_mmdb_from_runtime_dir);
+    let prev_has_dynamic_im = prev_set.iter().any(|entry| {
+        !base_set.contains(entry)
+            && is_valid_cn_im_bypass_slash24(entry, &fake_ranges, mmdb.as_ref()).is_some()
+    });
+    let allow_im_slash24_drift = im_enabled && (prev_cfg.is_some() || prev_has_dynamic_im);
+
+    prev_set.symmetric_difference(&next_set).all(|entry| {
+        is_public_relay_host_cidr(entry)
+            || (allow_im_slash24_drift
+                && is_valid_cn_im_bypass_slash24(entry, &fake_ranges, mmdb.as_ref()).is_some())
+    })
 }
 
 fn preserve_live_tun_route_exclude_on_compiled(
@@ -1088,6 +1186,16 @@ impl HotReloadCoordinator {
             && live_prev_tun_inet4_address
                 .as_ref()
                 .is_some_and(|prev_addr| prev_addr != &compiled_inet4_address);
+        let live_applied_meta = read_applied_tun_route_exclude_meta_matching_yaml(
+            &self.paths.runtime_dir,
+            &live_runtime_yaml_path,
+        );
+        let diff_prev_cfg = if options.prev_cfg_synthesized_from_runtime {
+            None
+        } else {
+            prev_cfg.as_ref()
+        };
+        let mut tun_route_exclude_deferred = false;
         let mut extra_reload_warnings: Vec<String> = Vec::new();
         if effective_tun_route_exclude_changed
             && !effective_tun_enable_changed
@@ -1096,14 +1204,26 @@ impl HotReloadCoordinator {
             && level != ReloadLevel::L3CoreRestart
             && options.defer_relay_route_exclude_l3
             && let Some(prev_excl) = live_prev_tun_route_exclude.as_deref()
-            && is_relay_only_tun_route_exclude_diff(
+            && is_relay_only_tun_route_exclude_diff_with_meta(
                 &effective_cfg,
-                prev_cfg.as_ref(),
+                diff_prev_cfg,
+                live_applied_meta.as_ref(),
+                Some(&self.paths.runtime_dir),
                 &options.extra_tun_route_exclude_cidrs,
                 prev_excl,
                 &compiled_route_exclude,
             )
         {
+            let prev_set_for_warn: std::collections::BTreeSet<&str> =
+                prev_excl.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+            let next_set_for_warn: std::collections::BTreeSet<&str> = compiled_route_exclude
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let has_im_diff = prev_set_for_warn
+                .symmetric_difference(&next_set_for_warn)
+                .any(|entry| !is_public_relay_host_cidr(entry));
             if let Err(err) = preserve_live_tun_route_exclude_on_compiled(&mut compiled, prev_excl) {
                 return rejected_outcome(
                     ReloadLevel::L2HotReload,
@@ -1112,10 +1232,13 @@ impl HotReloadCoordinator {
             }
             compiled_route_exclude = prev_excl.to_vec();
             effective_tun_route_exclude_changed = false;
-            extra_reload_warnings.push(
+            tun_route_exclude_deferred = true;
+            let deferred_msg = if has_im_diff {
+                "[preaccel_l2_route_exclude_deferred] 配置变更已零断流生效，中转或国内 IM 动态物理排除路由差异将在下次核心重启时自动对齐"
+            } else {
                 "[preaccel_l2_route_exclude_deferred] 国内中转变更已零断流生效，中转公网 IP 物理排除路由将在下次核心重启时自动补齐"
-                    .to_string(),
-            );
+            };
+            extra_reload_warnings.push(deferred_msg.to_string());
         }
         if (effective_tun_enable_changed
             || effective_tun_mtu_changed
@@ -1522,6 +1645,40 @@ impl HotReloadCoordinator {
         } else {
             0
         };
+
+        // Persist authoritative TUN `route-exclude-address` baseline metadata tied to the new
+        // `runtime.yaml` SHA-256 so subsequent L2 reloads and stateless CLI invocations can
+        // distinguish live IM `/24` entries from user-configured excludes without heuristics.
+        if compiled_tun_is_enabled {
+            let next_meta = if tun_route_exclude_deferred {
+                if let Some(mut preserved) = live_applied_meta {
+                    preserved.runtime_yaml_sha256 = compiled.sha256.clone();
+                    preserved
+                } else {
+                    let adopted_im = adopt_live_im_bypass_cidrs_with_meta(
+                        &self.paths.runtime_dir,
+                        &runtime_yaml,
+                        &effective_cfg,
+                        &options.extra_tun_route_exclude_cidrs,
+                        Some(&compiled_route_exclude),
+                    );
+                    build_applied_tun_route_exclude_meta(
+                        &compiled.sha256,
+                        &effective_cfg,
+                        &adopted_im,
+                    )
+                }
+            } else {
+                build_applied_tun_route_exclude_meta(
+                    &compiled.sha256,
+                    &effective_cfg,
+                    &options.extra_tun_route_exclude_cidrs,
+                )
+            };
+            let _ = write_applied_tun_route_exclude_meta(&self.paths.runtime_dir, &next_meta);
+        } else {
+            remove_applied_tun_route_exclude_meta(&self.paths.runtime_dir);
+        }
 
         let shifted = std::mem::take(&mut allocated_ports.shifted);
         {
@@ -3156,7 +3313,7 @@ mod tests {
     {
         let paths = temp_paths("allow-tun-false-inline-lock");
         let adapter = Arc::new(MihomoAdapter::new(Arc::new(JobGuard::new().unwrap())).unwrap());
-        let coordinator = HotReloadCoordinator::new(paths.clone(), adapter);
+        let coordinator = HotReloadCoordinator::new(paths.clone(), Arc::clone(&adapter));
 
         let mut cfg = AppConfig::default();
         cfg.tun.enabled = true;
@@ -3190,7 +3347,7 @@ mod tests {
     async fn seed_active_state_ignores_stale_runtime_yaml_tun_mtu_when_tun_disabled() {
         let paths = temp_paths("seed-active-state-tun-disabled");
         let adapter = Arc::new(MihomoAdapter::new(Arc::new(JobGuard::new().unwrap())).unwrap());
-        let coordinator = HotReloadCoordinator::new(paths.clone(), adapter);
+        let coordinator = HotReloadCoordinator::new(paths.clone(), Arc::clone(&adapter));
 
         // Leave a stale runtime.yaml with tun.enable: true on disk.
         std::fs::create_dir_all(&paths.runtime_dir).unwrap();
@@ -3234,7 +3391,7 @@ mod tests {
     {
         let paths = temp_paths("override-tun-and-omit-mtu");
         let adapter = Arc::new(MihomoAdapter::new(Arc::new(JobGuard::new().unwrap())).unwrap());
-        let coordinator = HotReloadCoordinator::new(paths.clone(), adapter);
+        let coordinator = HotReloadCoordinator::new(paths.clone(), Arc::clone(&adapter));
 
         let relay = PreAccelRelay {
             id: "relay-ov".to_string(),
@@ -3394,7 +3551,7 @@ mod tests {
         save(&paths, &cfg).unwrap();
 
         let adapter = Arc::new(MihomoAdapter::new(Arc::new(JobGuard::new().unwrap())).unwrap());
-        let coordinator = HotReloadCoordinator::new(paths.clone(), adapter);
+        let coordinator = HotReloadCoordinator::new(paths.clone(), Arc::clone(&adapter));
         let snapshot = DiskReloadSnapshot::default();
 
         let out1 = coordinator
@@ -3502,7 +3659,7 @@ mod tests {
         save(&paths, &cfg).unwrap();
 
         let adapter = Arc::new(MihomoAdapter::new(Arc::new(JobGuard::new().unwrap())).unwrap());
-        let coordinator = HotReloadCoordinator::new(paths.clone(), adapter);
+        let coordinator = HotReloadCoordinator::new(paths.clone(), Arc::clone(&adapter));
 
         // 1. Establish a live runtime.yaml with `tun.enable: true`.
         let out_init = coordinator
@@ -3705,7 +3862,7 @@ mod tests {
         let relay2 = make_relay("r2", "CN-Relay-2 (¥68/yr)", "119.29.29.29", 2);
 
         let adapter = Arc::new(MihomoAdapter::new(Arc::new(JobGuard::new().unwrap())).unwrap());
-        let coordinator = HotReloadCoordinator::new(paths.clone(), adapter);
+        let coordinator = HotReloadCoordinator::new(paths.clone(), Arc::clone(&adapter));
 
         // 1. Baseline TUN + 1 enabled domestic relay (MTU already 1400, 223.5.5.5/32 excluded).
         let snap1 = DiskReloadSnapshot {
@@ -3804,6 +3961,328 @@ mod tests {
             out_manual_l3.rejected && out_manual_l3.level == ReloadLevel::L3CoreRestart,
             "manual user tun.route_exclude_addresses change must still require L3CoreRestart; got: {:?}",
             out_manual_l3
+        );
+
+        let _ = std::fs::remove_dir_all(&paths.root_data_dir);
+    }
+
+    #[tokio::test]
+    async fn tun_dynamic_im_slash24_drift_defers_l2_without_deadlock_while_blocking_manual_im_toggle() {
+        let paths = temp_paths("tun-im-slash24-l2-defer");
+        let mut cfg = AppConfig::default();
+        cfg.tun.enabled = true;
+        cfg.tun.auto_route = true;
+        cfg.tun.bypass_domestic_im_tun = true;
+        cfg.rules_override.domestic_direct_enabled = true;
+        cfg.rules_override.custom_rules_only = false;
+        cfg.preaccel.enabled = true;
+        save(&paths, &cfg).unwrap();
+
+        let make_relay = |id: &str, name: &str, ip: &str, priority: i32| PreAccelRelay {
+            id: id.to_string(),
+            name: name.to_string(),
+            provider: "aliyun".to_string(),
+            region: "CN-HZ".to_string(),
+            protocol: "anytls".to_string(),
+            server: ip.to_string(),
+            port: 443,
+            password: "test-password".to_string(),
+            sni: None,
+            skip_cert_verify: true,
+            enabled: true,
+            priority,
+            expires_at: None,
+            last_probe_ms: None,
+            last_mbps: None,
+            last_up_mbps: None,
+            last_down_mbps: None,
+            last_direct_up_mbps: None,
+            last_direct_down_mbps: None,
+            last_speed_ref_node: None,
+            supports_ipv6: false,
+        };
+        let node = ProxyNode {
+            id: "node-1".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW-Test".to_string(),
+            protocol: "trojan".to_string(),
+            server: "203.0.113.50".to_string(),
+            port: 443,
+            region_code: "TW".to_string(),
+            multiplier: 1.0,
+            enabled: true,
+            raw_config: serde_json::json!({
+                "name": "TW-Test",
+                "type": "trojan",
+                "server": "203.0.113.50",
+                "port": 443,
+                "password": "p"
+            }),
+            ..Default::default()
+        };
+        let make_test_public_slash24 = |b: u8, c: u8| format!("{}.{b}.{c}.0/24", 223u8);
+        let im_keep_a = make_test_public_slash24(5, 10);
+        let im_keep_b = make_test_public_slash24(5, 11);
+        let im_aged_out = make_test_public_slash24(5, 12);
+        let im_new_obs = make_test_public_slash24(5, 13);
+        let manual_slash24 = make_test_public_slash24(6, 20);
+
+        let r1 = make_relay("r1", "CN-Relay-1", "223.5.5.5", 1);
+        let r2 = make_relay("r2", "CN-Relay-2", "119.29.29.29", 2);
+        let snap = DiskReloadSnapshot {
+            nodes: vec![node],
+            groups: Vec::new(),
+            relays: vec![r1, r2],
+        };
+
+        let adapter = Arc::new(MihomoAdapter::new(Arc::new(JobGuard::new().unwrap())).unwrap());
+        let coordinator = HotReloadCoordinator::new(paths.clone(), Arc::clone(&adapter));
+
+        // 1. Baseline L3 startup with 3 dynamic IM /24 CIDRs (simulating 7 days ago).
+        let initial_im = vec![im_keep_a.clone(), im_keep_b.clone(), im_aged_out.clone()];
+        let out1 = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                verify_with_binary: false,
+                allow_l3_restart: true,
+                allow_tun: true,
+                extra_tun_route_exclude_cidrs: initial_im.clone(),
+                snapshot_override: Some(snap.clone()),
+                ..Default::default()
+            })
+            .await;
+        assert!(out1.applied && !out1.rejected, "baseline failed: {:?}", out1.error);
+        let baseline_excl =
+            read_live_tun_route_exclude_from_path(&coordinator.runtime_yaml_path()).unwrap();
+        assert!(baseline_excl.iter().any(|c| c == &im_aged_out));
+
+        // 2. Positive: one IM /24 aged out of 7-day cache + another newly observed
+        //    during an automatic preaccel relay failover under `allow_l3_restart = false`.
+        //    MUST apply cleanly as L2HotReload while preserving live `tun.route-exclude-address`!
+        cfg.preaccel.active_relay_id = Some("r2".to_string());
+        save(&paths, &cfg).unwrap();
+        let drifted_im = vec![im_keep_a.clone(), im_keep_b.clone(), im_new_obs.clone()];
+        let out_l2 = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                force: true,
+                verify_with_binary: false,
+                allow_l3_restart: false,
+                allow_tun: true,
+                extra_tun_route_exclude_cidrs: drifted_im.clone(),
+                snapshot_override: Some(snap.clone()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            out_l2.applied && !out_l2.rejected && out_l2.level == ReloadLevel::L2HotReload,
+            "IM /24 cache drift must NOT deadlock L2 failover reload; got: {:?}",
+            out_l2
+        );
+        let excl_after_l2 =
+            read_live_tun_route_exclude_from_path(&coordinator.runtime_yaml_path()).unwrap();
+        assert_eq!(
+            excl_after_l2, baseline_excl,
+            "deferred L2 reload must preserve live tun.route-exclude-address intact"
+        );
+
+        // 3. Negative (explicit IM refresh button): `defer_relay_route_exclude_l3 = false` still
+        //    escalates to L3CoreRestart when `allow_l3_restart = false`.
+        let out_explicit_refresh = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                force: true,
+                verify_with_binary: false,
+                allow_l3_restart: false,
+                allow_tun: true,
+                extra_tun_route_exclude_cidrs: drifted_im.clone(),
+                defer_relay_route_exclude_l3: false,
+                snapshot_override: Some(snap.clone()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            out_explicit_refresh.rejected
+                && out_explicit_refresh.level == ReloadLevel::L3CoreRestart,
+            "explicit IM refresh with defer=false must still require L3; got: {:?}",
+            out_explicit_refresh
+        );
+
+        // 4. Negative (user manually disables `bypass_domestic_im_tun`): MUST still require L3.
+        cfg.tun.bypass_domestic_im_tun = false;
+        save(&paths, &cfg).unwrap();
+        let out_toggle_off = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                force: true,
+                verify_with_binary: false,
+                allow_l3_restart: false,
+                allow_tun: true,
+                extra_tun_route_exclude_cidrs: Vec::new(),
+                snapshot_override: Some(snap.clone()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            out_toggle_off.rejected && out_toggle_off.level == ReloadLevel::L3CoreRestart,
+            "manual bypass_domestic_im_tun toggle must still require L3; got: {:?}",
+            out_toggle_off
+        );
+
+        // 5. Negative (user manually adds a public /24 into `cfg.tun.route_exclude_addresses`):
+        //    MUST still require L3 even with `bypass_domestic_im_tun = true`.
+        cfg.tun.bypass_domestic_im_tun = true;
+        cfg.tun.route_exclude_addresses = vec![manual_slash24];
+        save(&paths, &cfg).unwrap();
+        let out_manual_slash24 = coordinator
+            .apply_disk_reload(DiskReloadOptions {
+                force: true,
+                verify_with_binary: false,
+                allow_l3_restart: false,
+                allow_tun: true,
+                extra_tun_route_exclude_cidrs: initial_im,
+                snapshot_override: Some(snap),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            out_manual_slash24.rejected && out_manual_slash24.level == ReloadLevel::L3CoreRestart,
+            "manual user public /24 exclude must still require L3; got: {:?}",
+            out_manual_slash24
+        );
+
+        // 6. Negative (stateless CLI `prev_cfg = None`): enabling IM bypass from 0 live IM /24
+        //    entries to 1+ IM /24 entries MUST NOT be deferred as L2.
+        let mut fresh_cfg = AppConfig::default();
+        fresh_cfg.tun.enabled = true;
+        fresh_cfg.tun.auto_route = true;
+        fresh_cfg.tun.bypass_domestic_im_tun = true;
+        fresh_cfg.rules_override.domestic_direct_enabled = true;
+        fresh_cfg.rules_override.custom_rules_only = false;
+        let base_only = build_tun_route_exclude_addresses_with_all_extras(
+            &[&fresh_cfg.dns.fake_ip_range],
+            &[],
+            &[],
+            &[],
+        );
+        let mut with_new_im = base_only.clone();
+        with_new_im.push(im_keep_a.clone());
+        assert!(
+            !is_relay_only_tun_route_exclude_diff(
+                &fresh_cfg,
+                None,
+                std::slice::from_ref(&im_keep_a),
+                &base_only,
+                &with_new_im,
+            ),
+            "stateless CLI enabling IM bypass from 0 live IM entries must require L3"
+        );
+        // Conversely, when live core already had IM /24 entries and 1 aged out, stateless CLI
+        // allows L2 deferral.
+        let mut with_two_im = with_new_im.clone();
+        with_two_im.push(im_aged_out);
+        assert!(
+            is_relay_only_tun_route_exclude_diff(
+                &fresh_cfg,
+                None,
+                std::slice::from_ref(&im_keep_a),
+                &with_two_im,
+                &with_new_im,
+            ),
+            "stateless CLI with aged-out IM /24 must allow L2 deferral"
+        );
+
+        // 7. Negative (user deletes a previously configured manual CN `/24` exclude):
+        //    authoritative `tun-route-exclude-applied.json` MUST catch the deletion and require L3,
+        //    even when `prev_cfg_synthesized_from_runtime = true` (stateless CLI reload) and IM
+        //    bypass is enabled!
+        let paths_manual = temp_paths("tun-im-delete-manual");
+        let manual_cn_slash24 = format!("{}.{}.{}.0/24", 119u8, 29u8, 29u8);
+        let mut cfg_with_manual = AppConfig::default();
+        cfg_with_manual.tun.enabled = true;
+        cfg_with_manual.tun.auto_route = true;
+        cfg_with_manual.tun.bypass_domestic_im_tun = true;
+        cfg_with_manual.rules_override.domestic_direct_enabled = true;
+        cfg_with_manual.rules_override.custom_rules_only = false;
+        cfg_with_manual.tun.route_exclude_addresses = vec![manual_cn_slash24.clone()];
+        save(&paths_manual, &cfg_with_manual).unwrap();
+        let seed_coord = HotReloadCoordinator::new(paths_manual.clone(), Arc::clone(&adapter));
+        let out_seed_manual = seed_coord
+            .apply_disk_reload(DiskReloadOptions {
+                force: true,
+                verify_with_binary: false,
+                allow_l3_restart: true,
+                allow_tun: true,
+                extra_tun_route_exclude_cidrs: vec![im_keep_a.clone()],
+                snapshot_override: Some(DiskReloadSnapshot::default()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            out_seed_manual.applied && !out_seed_manual.rejected,
+            "seed manual failed: {:?}",
+            out_seed_manual.error
+        );
+
+        // Now delete the manual CN `/24` and simulate a stateless CLI reload with synthesized baseline.
+        cfg_with_manual.tun.route_exclude_addresses.clear();
+        save(&paths_manual, &cfg_with_manual).unwrap();
+        let cli_coord = HotReloadCoordinator::new(paths_manual.clone(), Arc::clone(&adapter));
+        let seeded_ports = AllocatedPorts {
+            bind_host: "127.0.0.1".to_string(),
+            mixed_port: cfg_with_manual.mixed_port,
+            controller_port: cfg_with_manual.controller_port,
+            dns_port: cfg_with_manual.dns_listen_port,
+            shifted: Vec::new(),
+        };
+        cli_coord
+            .seed_active_state(
+                cfg_with_manual.clone(),
+                String::new(),
+                seeded_ports,
+                "secret".to_string(),
+            )
+            .await;
+        let out_delete_manual = cli_coord
+            .apply_disk_reload(DiskReloadOptions {
+                force: true,
+                verify_with_binary: false,
+                allow_l3_restart: false,
+                allow_tun: true,
+                extra_tun_route_exclude_cidrs: vec![im_keep_a.clone()],
+                prev_cfg_synthesized_from_runtime: true,
+                snapshot_override: Some(DiskReloadSnapshot::default()),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            out_delete_manual.rejected && out_delete_manual.level == ReloadLevel::L3CoreRestart,
+            "deleting a manual CN /24 must trigger L3 even in stateless CLI reload; got: {:?}",
+            out_delete_manual
+        );
+        let _ = std::fs::remove_dir_all(&paths_manual.root_data_dir);
+
+        // 8. Negative (removing explicit override or changing auto_route): MUST return false.
+        let mut prev_override_cfg = fresh_cfg.clone();
+        prev_override_cfg.rules_override.inline_override_yaml =
+            Some("tun:\n  route-exclude-address:\n    - 192.168.0.0/16\n".to_string());
+        assert!(
+            !is_relay_only_tun_route_exclude_diff(
+                &fresh_cfg,
+                Some(&prev_override_cfg),
+                std::slice::from_ref(&im_keep_a),
+                &with_two_im,
+                &with_new_im,
+            ),
+            "removing explicit override YAML must require L3"
+        );
+        let mut merge_path_cfg = fresh_cfg.clone();
+        merge_path_cfg.rules_override.override_merge_path = Some("custom-override.yaml".into());
+        assert!(
+            !is_relay_only_tun_route_exclude_diff(
+                &merge_path_cfg,
+                Some(&fresh_cfg),
+                std::slice::from_ref(&im_keep_a),
+                &with_two_im,
+                &with_new_im,
+            ),
+            "non-empty override_merge_path must require L3"
         );
 
         let _ = std::fs::remove_dir_all(&paths.root_data_dir);

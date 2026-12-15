@@ -227,6 +227,7 @@ impl Incidents {
 pub(crate) struct ChainRuntime {
     incidents: Mutex<Incidents>,
     unconfirmed_selection: Mutex<Option<(u64, String)>>,
+    emergency_pinned_backup: Mutex<Option<(u64, String, String)>>,
     resets: Mutex<HashMap<String, Instant>>,
     pairs: Mutex<HashMap<(String, String), Instant>>,
     relay: RwLock<Option<PreAccelLiveHealthSnapshot>>,
@@ -403,6 +404,61 @@ impl ChainRuntime {
             .is_some_and(|(previous, name)| *previous == session && name == target)
         {
             *slot = None;
+        }
+    }
+
+    pub(crate) fn record_emergency_pinned_backup(
+        &self,
+        core_session_id: u64,
+        backup_proxy: String,
+        departed_proxy: String,
+    ) {
+        if let Ok(mut slot) = self.emergency_pinned_backup.lock() {
+            *slot = Some((core_session_id, backup_proxy, departed_proxy));
+        }
+    }
+
+    /// Non-destructively inspect a pending emergency backup-pin handoff for `core_session_id`.
+    /// - When `core_session_id == 0` (live routing transition in progress), returns `None`
+    ///   without clearing the slot so concurrent reloads never drop an in-flight handoff.
+    /// - When a newer non-zero core session has started (`session != core_session_id`), discards
+    ///   the stale handoff from the superseded core session.
+    pub(super) fn peek_emergency_pinned_backup(
+        &self,
+        core_session_id: u64,
+    ) -> Option<(String, String)> {
+        if core_session_id == 0 {
+            return None;
+        }
+        let mut slot = self.emergency_pinned_backup.lock().ok()?;
+        match slot.as_ref() {
+            Some((session, backup, departed)) if *session == core_session_id => {
+                Some((backup.clone(), departed.clone()))
+            }
+            Some(_) => {
+                *slot = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Clear a consumed or confirmed-obsolete emergency backup-pin handoff only when it still
+    /// matches the exact `(core_session_id, expected_backup)` pair we inspected.
+    pub(super) fn clear_emergency_pinned_backup(
+        &self,
+        core_session_id: u64,
+        expected_backup: &str,
+    ) {
+        if let Ok(mut slot) = self.emergency_pinned_backup.lock() {
+            if slot
+                .as_ref()
+                .is_some_and(|(session, backup, _)| {
+                    *session == core_session_id && backup == expected_backup
+                })
+            {
+                *slot = None;
+            }
         }
     }
 

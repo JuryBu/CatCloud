@@ -23,6 +23,7 @@ use crate::preaccel::entry_geo::{
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,13 @@ static CACHE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Cache file name persisted under `<data_dir>`.
 pub const DOMESTIC_IM_BYPASS_CACHE_FILENAME: &str = "domestic-im-bypass-cache.json";
+
+/// Authoritative runtime TUN `route-exclude-address` baseline metadata persisted under
+/// `<runtime_dir>`, tied to the exact SHA-256 of the applied `runtime.yaml`.
+pub const APPLIED_TUN_ROUTE_EXCLUDE_META_FILENAME: &str = "tun-route-exclude-applied.json";
+
+const APPLIED_TUN_META_SCHEMA_VERSION: u32 = 1;
+const MAX_APPLIED_TUN_META_BYTES: u64 = 64 * 1024;
 
 /// Maximum number of `/24` CIDRs retained in the rolling domestic IM bypass cache.
 pub const MAX_DOMESTIC_IM_BYPASS_CIDRS: usize = 48;
@@ -120,9 +128,130 @@ struct DomesticImBypassCacheFile {
     entries: Vec<CachedBypassCidrEntry>,
 }
 
+/// Authoritative snapshot of the TUN `route-exclude-address` inputs that produced the currently
+/// active on-disk `runtime.yaml`, bound strictly to `runtime_yaml_sha256`.
+///
+/// This eliminates heuristic guessing across process boundaries (CLI reloads, zero-downtime shell
+/// hot-swaps): deleted manual `/24` entries can never be misclassified as expired IM cache entries,
+/// and newly enabling `bypass_domestic_im_tun` (0 -> N) is always detected cleanly.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AppliedTunRouteExcludeMeta {
+    pub version: u32,
+    pub runtime_yaml_sha256: String,
+    pub im_bypass_enabled: bool,
+    pub has_explicit_override: bool,
+    pub has_override_merge_path: bool,
+    pub auto_route: bool,
+    pub user_route_excludes: Vec<String>,
+    pub fake_ip_range: String,
+    pub applied_im_cidrs: Vec<String>,
+}
+
 /// Resolve the canonical cache file path `<data_dir>/domestic-im-bypass-cache.json`.
 pub fn cache_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join(DOMESTIC_IM_BYPASS_CACHE_FILENAME)
+}
+
+/// Resolve the authoritative applied TUN route-exclude metadata path under `<runtime_dir>`.
+pub fn applied_tun_route_exclude_meta_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join(APPLIED_TUN_ROUTE_EXCLUDE_META_FILENAME)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Build an authoritative [`AppliedTunRouteExcludeMeta`] record for a newly written `runtime.yaml`.
+pub fn build_applied_tun_route_exclude_meta(
+    runtime_yaml_sha256: &str,
+    cfg: &AppConfig,
+    applied_im_cidrs: &[String],
+) -> AppliedTunRouteExcludeMeta {
+    let fake_ranges = config_fake_ip_ranges(cfg);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut normalized_im: Vec<String> = Vec::new();
+    for raw in applied_im_cidrs {
+        if let Some(canonical) = validate_bypass_slash24_str(raw, &fake_ranges) {
+            if seen.insert(canonical.clone()) {
+                normalized_im.push(canonical);
+            }
+        }
+    }
+    AppliedTunRouteExcludeMeta {
+        version: APPLIED_TUN_META_SCHEMA_VERSION,
+        runtime_yaml_sha256: runtime_yaml_sha256.trim().to_ascii_lowercase(),
+        im_bypass_enabled:
+            crate::core_adapter::config_compiler::is_effective_domestic_im_tun_bypass_enabled(cfg),
+        has_explicit_override:
+            crate::core_adapter::config_compiler::config_has_explicit_tun_route_exclude_override(
+                cfg,
+            ),
+        has_override_merge_path: !cfg
+            .rules_override
+            .override_merge_path
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty(),
+        auto_route: cfg.tun.auto_route,
+        user_route_excludes: cfg.tun.route_exclude_addresses.clone(),
+        fake_ip_range: cfg.dns.fake_ip_range.trim().to_string(),
+        applied_im_cidrs: normalized_im,
+    }
+}
+
+/// Atomically persist `<runtime_dir>/tun-route-exclude-applied.json`.
+pub fn write_applied_tun_route_exclude_meta(
+    runtime_dir: &Path,
+    meta: &AppliedTunRouteExcludeMeta,
+) -> crate::CatResult<()> {
+    let path = applied_tun_route_exclude_meta_path(runtime_dir);
+    let bytes = serde_json::to_vec_pretty(meta)?;
+    AppPaths::atomic_write(&path, &bytes)
+}
+
+/// Remove any stale `<runtime_dir>/tun-route-exclude-applied.json` (e.g. when TUN is disabled).
+pub fn remove_applied_tun_route_exclude_meta(runtime_dir: &Path) {
+    let _ = std::fs::remove_file(applied_tun_route_exclude_meta_path(runtime_dir));
+}
+
+/// Read `<runtime_dir>/tun-route-exclude-applied.json` ONLY when it is bounded in size (`<= 64 KiB`)
+/// and its `runtime_yaml_sha256` matches `expected_runtime_yaml_sha` verbatim.
+pub fn read_applied_tun_route_exclude_meta_for_sha(
+    runtime_dir: &Path,
+    expected_runtime_yaml_sha: &str,
+) -> Option<AppliedTunRouteExcludeMeta> {
+    let expected = expected_runtime_yaml_sha.trim();
+    if expected.is_empty() {
+        return None;
+    }
+    let path = applied_tun_route_exclude_meta_path(runtime_dir);
+    let meta_len = std::fs::metadata(&path).ok()?.len();
+    if meta_len == 0 || meta_len > MAX_APPLIED_TUN_META_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let parsed: AppliedTunRouteExcludeMeta = serde_json::from_slice(&bytes).ok()?;
+    if parsed.version != APPLIED_TUN_META_SCHEMA_VERSION
+        || !parsed.runtime_yaml_sha256.eq_ignore_ascii_case(expected)
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Read `<runtime_dir>/tun-route-exclude-applied.json` ONLY when it matches the SHA-256 of the
+/// current on-disk `runtime_yaml_path`.
+pub fn read_applied_tun_route_exclude_meta_matching_yaml(
+    runtime_dir: &Path,
+    runtime_yaml_path: &Path,
+) -> Option<AppliedTunRouteExcludeMeta> {
+    let yaml_bytes = std::fs::read(runtime_yaml_path).ok()?;
+    let yaml_sha = sha256_hex(&yaml_bytes);
+    read_applied_tun_route_exclude_meta_for_sha(runtime_dir, &yaml_sha)
 }
 
 #[inline]
@@ -185,19 +314,22 @@ fn slash24_overlaps_any_range(net_u32: u32, fake_ip_ranges: &[&str]) -> bool {
 }
 
 /// Validate a cached or candidate `/24` string strictly:
-/// - must be a canonical IPv4 `/24` (`a.b.c.0/24`),
+/// - must be a canonical IPv4 `/24` (`a.b.c.0/24`) with no internal whitespace or leading zeros,
 /// - both `.0` and `.255` endpoints must be public routable addresses,
 /// - must not overlap any configured `fake_ip_ranges`.
 fn validate_bypass_slash24_str(raw: &str, fake_ip_ranges: &[&str]) -> Option<String> {
     let trimmed = raw.trim();
     let (ip_part, prefix_part) = trimmed.split_once('/')?;
-    let prefix = prefix_part.trim().parse::<u8>().ok()?;
-    if prefix != 24 {
+    if prefix_part != "24" {
         return None;
     }
-    let ip = ip_part.trim().parse::<Ipv4Addr>().ok()?;
+    let ip = ip_part.parse::<Ipv4Addr>().ok()?;
     let o = ip.octets();
     if o[3] != 0 {
+        return None;
+    }
+    let canonical = format!("{}.{}.{}.0/24", o[0], o[1], o[2]);
+    if trimmed != canonical {
         return None;
     }
     let net_addr = Ipv4Addr::new(o[0], o[1], o[2], 0);
@@ -208,7 +340,29 @@ fn validate_bypass_slash24_str(raw: &str, fake_ip_ranges: &[&str]) -> Option<Str
     if slash24_overlaps_any_range(u32::from(net_addr), fake_ip_ranges) {
         return None;
     }
-    Some(format!("{}.{}.{}.0/24", o[0], o[1], o[2]))
+    Some(canonical)
+}
+
+/// Strictly validate that `raw` is a canonical China Mainland public IPv4 `/24` safe for domestic
+/// IM TUN bypass (used as a defense-in-depth fallback only when authoritative applied metadata is
+/// absent during legacy-version upgrades).
+pub fn is_valid_cn_im_bypass_slash24(
+    raw: &str,
+    fake_ip_ranges: &[&str],
+    mmdb: Option<&MmdbCountryReader>,
+) -> Option<String> {
+    let canonical = validate_bypass_slash24_str(raw, fake_ip_ranges)?;
+    let (ip_part, _) = canonical.split_once('/')?;
+    let ip = ip_part.parse::<Ipv4Addr>().ok()?;
+    if !is_ip_strictly_cn_for_tun_bypass(ip, mmdb) {
+        return None;
+    }
+    Some(canonical)
+}
+
+/// Load `Country.mmdb` from `runtime_dir` when present and parseable.
+pub fn load_mmdb_from_runtime_dir(runtime_dir: &Path) -> Option<MmdbCountryReader> {
+    locate_mmdb_path(runtime_dir).and_then(|p| MmdbCountryReader::from_file(&p))
 }
 
 /// Strictly verify whether `ip` is eligible for China Mainland TUN route-exclude bypass.
@@ -461,6 +615,12 @@ pub fn load_effective_domestic_im_bypass_cidrs_for_config(
     )
 }
 
+/// Validate whether `raw` is a canonical public IPv4 `/24` CIDR safe for domestic IM TUN bypass
+/// (non-private, non-reserved, and disjoint from all configured `fake_ip_ranges`).
+pub fn is_valid_public_im_bypass_slash24(raw: &str, fake_ip_ranges: &[&str]) -> bool {
+    validate_bypass_slash24_str(raw, fake_ip_ranges).is_some()
+}
+
 /// Filter cached IM bypass CIDRs to the subset already present in the live `runtime.yaml`'s
 /// `tun.route-exclude-address` list. Used during zero-downtime handoff adoption and L2-only
 /// hot reloads so background cache updates never accidentally escalate an L2 reload to L3.
@@ -486,6 +646,178 @@ pub fn filter_im_bypass_cidrs_matching_live(
         }
     }
     out
+}
+
+fn adopt_live_im_bypass_cidrs_inner(
+    cfg: &AppConfig,
+    cached: &[String],
+    live_route_exclude: Option<&[String]>,
+    applied_meta: Option<&AppliedTunRouteExcludeMeta>,
+    mmdb: Option<&MmdbCountryReader>,
+) -> Vec<String> {
+    if !crate::core_adapter::config_compiler::is_effective_domestic_im_tun_bypass_enabled(cfg)
+        || crate::core_adapter::config_compiler::config_has_explicit_tun_route_exclude_override(cfg)
+        || !cfg
+            .rules_override
+            .override_merge_path
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+    {
+        return Vec::new();
+    }
+    let Some(live) = live_route_exclude else {
+        return Vec::new();
+    };
+    if live.is_empty() {
+        return Vec::new();
+    }
+    let fake_ranges = config_fake_ip_ranges(cfg);
+    let static_base_vec =
+        crate::core_adapter::config_compiler::build_tun_route_exclude_addresses_with_all_extras(
+            &[&cfg.dns.fake_ip_range],
+            &[],
+            &cfg.tun.route_exclude_addresses,
+            &[],
+        );
+    let static_base: HashSet<&str> = static_base_vec.iter().map(|s| s.trim()).collect();
+
+    if let Some(meta) = applied_meta {
+        if !meta.im_bypass_enabled || meta.has_explicit_override || meta.has_override_merge_path {
+            return Vec::new();
+        }
+        let meta_im_set: HashSet<&str> = meta.applied_im_cidrs.iter().map(|s| s.trim()).collect();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for entry in live {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() || static_base.contains(trimmed) {
+                continue;
+            }
+            let Some(canonical) = validate_bypass_slash24_str(trimmed, &fake_ranges) else {
+                continue;
+            };
+            if meta_im_set.contains(canonical.as_str()) && seen.insert(canonical.clone()) {
+                out.push(canonical);
+            }
+        }
+        return out;
+    }
+
+    // Legacy transition fallback (only when an older shell left `runtime.yaml` without
+    // `tun-route-exclude-applied.json`): strictly accept only validated China Mainland `/24`
+    // entries (never adopting non-CN public `/24` blocks that a user may have removed manually).
+    let cached_set: HashSet<&str> = cached.iter().map(|s| s.trim()).collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for entry in live {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || static_base.contains(trimmed) {
+            continue;
+        }
+        let Some(canonical) = validate_bypass_slash24_str(trimmed, &fake_ranges) else {
+            continue;
+        };
+        let is_eligible = cached_set.contains(canonical.as_str())
+            || is_valid_cn_im_bypass_slash24(&canonical, &fake_ranges, mmdb).is_some();
+        if is_eligible && seen.insert(canonical.clone()) {
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+/// Recover the exact dynamic domestic IM `/24` bypass CIDRs currently active in the live
+/// `runtime.yaml`'s `tun.route-exclude-address` list when IM TUN bypass is effectively enabled.
+///
+/// Prefer [`adopt_live_im_bypass_cidrs_with_meta`] whenever `runtime_dir` and `runtime.yaml` are
+/// available so authoritative applied metadata prevents resurrecting deleted manual `/24` blocks.
+pub fn adopt_live_im_bypass_cidrs_for_config(
+    cfg: &AppConfig,
+    cached: &[String],
+    live_route_exclude: Option<&[String]>,
+) -> Vec<String> {
+    adopt_live_im_bypass_cidrs_inner(cfg, cached, live_route_exclude, None, None)
+}
+
+/// Authoritative variant of [`adopt_live_im_bypass_cidrs_for_config`] backed by
+/// `<runtime_dir>/tun-route-exclude-applied.json` (falling back to strict `Country.mmdb` CN
+/// validation only when upgrading from a pre-metadata `runtime.yaml`).
+pub fn adopt_live_im_bypass_cidrs_with_meta(
+    runtime_dir: &Path,
+    runtime_yaml_path: &Path,
+    cfg: &AppConfig,
+    cached: &[String],
+    live_route_exclude: Option<&[String]>,
+) -> Vec<String> {
+    let applied_meta =
+        read_applied_tun_route_exclude_meta_matching_yaml(runtime_dir, runtime_yaml_path);
+    let mmdb = if applied_meta.is_none() {
+        load_mmdb_from_runtime_dir(runtime_dir)
+    } else {
+        None
+    };
+    adopt_live_im_bypass_cidrs_inner(
+        cfg,
+        cached,
+        live_route_exclude,
+        applied_meta.as_ref(),
+        mmdb.as_ref(),
+    )
+}
+
+/// Select the IM bypass CIDR list for stateless CLI L2-only (`!allow_l3_restart`) reloads and
+/// `--dry-run` classification:
+/// - Preserves the exact live-applied IM `/24` set (including entries that aged out of the 7-day
+///   disk cache) when IM bypass was already active on the running core.
+/// - Never suppresses `disk_im_cidrs` to empty when IM bypass is being newly enabled (`0 -> N`),
+///   ensuring `--dry-run` and `reload` accurately require `--allow-restart` (L3).
+pub fn select_l2_safe_im_bypass_cidrs_for_cli(
+    runtime_dir: &Path,
+    runtime_yaml_path: &Path,
+    cfg: &AppConfig,
+    disk_im_cidrs: &[String],
+    live_route_exclude: Option<&[String]>,
+) -> Vec<String> {
+    if !crate::core_adapter::config_compiler::is_effective_domestic_im_tun_bypass_enabled(cfg)
+        || crate::core_adapter::config_compiler::config_has_explicit_tun_route_exclude_override(cfg)
+        || !cfg
+            .rules_override
+            .override_merge_path
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+    {
+        return disk_im_cidrs.to_vec();
+    }
+    let applied_meta =
+        read_applied_tun_route_exclude_meta_matching_yaml(runtime_dir, runtime_yaml_path);
+    if let Some(ref meta) = applied_meta {
+        if !meta.im_bypass_enabled || meta.has_explicit_override || meta.has_override_merge_path {
+            return disk_im_cidrs.to_vec();
+        }
+        return adopt_live_im_bypass_cidrs_inner(
+            cfg,
+            disk_im_cidrs,
+            live_route_exclude,
+            Some(meta),
+            None,
+        );
+    }
+    let mmdb = load_mmdb_from_runtime_dir(runtime_dir);
+    let adopted = adopt_live_im_bypass_cidrs_inner(
+        cfg,
+        disk_im_cidrs,
+        live_route_exclude,
+        None,
+        mmdb.as_ref(),
+    );
+    if adopted.is_empty() && !disk_im_cidrs.is_empty() {
+        return disk_im_cidrs.to_vec();
+    }
+    adopted
 }
 
 fn locate_mmdb_path(runtime_dir: &Path) -> Option<PathBuf> {
@@ -1291,6 +1623,44 @@ mod tests {
             filter_im_bypass_cidrs_matching_live(&reordered_cache, Some(&live_order)),
             vec![cidr_b.clone(), cidr_a.clone()]
         );
+        // `adopt_live_im_bypass_cidrs_for_config` also preserves aged-out historical public `/24`
+        // IM entries still active in live `runtime.yaml`, while skipping static LAN / manual / relay `/32`.
+        let mut adopt_cfg = AppConfig::default();
+        adopt_cfg.tun.enabled = true;
+        adopt_cfg.tun.auto_route = true;
+        adopt_cfg.tun.bypass_domestic_im_tun = true;
+        adopt_cfg.rules_override.domestic_direct_enabled = true;
+        adopt_cfg.rules_override.custom_rules_only = false;
+        let manual_public_slash24 = make_public_slash24(7, 7);
+        adopt_cfg.tun.route_exclude_addresses = vec![manual_public_slash24.clone()];
+        let aged_out_im = make_public_slash24(5, 9);
+        let deleted_non_cn_manual = format!("{}/24", Ipv4Addr::new(1, 2, 3, 0));
+        let live_with_aged = vec![
+            "10.0.0.0/8".to_string(),
+            manual_public_slash24,
+            deleted_non_cn_manual,
+            "223.5.5.5/32".to_string(),
+            cidr_b.clone(),
+            aged_out_im.clone(),
+            cidr_a.clone(),
+        ];
+        assert_eq!(
+            adopt_live_im_bypass_cidrs_for_config(
+                &adopt_cfg,
+                &reordered_cache,
+                Some(&live_with_aged),
+            ),
+            vec![cidr_b.clone(), aged_out_im, cidr_a.clone()]
+        );
+        adopt_cfg.tun.bypass_domestic_im_tun = false;
+        assert!(
+            adopt_live_im_bypass_cidrs_for_config(
+                &adopt_cfg,
+                &reordered_cache,
+                Some(&live_with_aged),
+            )
+            .is_empty()
+        );
         let renewed_status = read_cache_status_at(tmp.path(), t_stale);
         assert!(!renewed_status.stale);
         assert_eq!(
@@ -1501,5 +1871,84 @@ mod tests {
         );
         assert!(!res_noop.changed);
         assert_eq!(res_noop.added_count, 0);
+    }
+
+    #[test]
+    fn applied_tun_meta_prevents_deleted_manual_slash24_resurrection_and_enforces_strict_cidr() {
+        // Strict CIDR format rejects whitespace around slash and leading zeros.
+        let cn_a = format!("{}/24", Ipv4Addr::new(223, 5, 5, 0));
+        let cn_manual = format!("{}/24", Ipv4Addr::new(119, 29, 29, 0));
+        let foreign_manual = format!("{}/24", Ipv4Addr::new(1, 2, 3, 0));
+        let bad_space = format!("{} / 24", Ipv4Addr::new(223, 5, 5, 0));
+        let bad_zero = format!("{}/024", Ipv4Addr::new(223, 5, 5, 0));
+        assert!(validate_bypass_slash24_str(&cn_a, &["198.18.0.0/15"]).is_some());
+        assert!(validate_bypass_slash24_str(&bad_space, &["198.18.0.0/15"]).is_none());
+        assert!(validate_bypass_slash24_str(&bad_zero, &["198.18.0.0/15"]).is_none());
+
+        let tmp = TempTestDir::new("applied-tun-meta");
+        let yaml_path = tmp.path().join("runtime.yaml");
+        let yaml_bytes = b"tun:\n  enable: true\n";
+        std::fs::write(&yaml_path, yaml_bytes).unwrap();
+        let yaml_sha = sha256_hex(yaml_bytes);
+
+        // Initial config had IM bypass (`cn_a`) PLUS manual excludes (`cn_manual`, `foreign_manual`).
+        let mut initial_cfg = AppConfig::default();
+        initial_cfg.tun.enabled = true;
+        initial_cfg.tun.auto_route = true;
+        initial_cfg.tun.bypass_domestic_im_tun = true;
+        initial_cfg.rules_override.domestic_direct_enabled = true;
+        initial_cfg.rules_override.custom_rules_only = false;
+        initial_cfg.tun.route_exclude_addresses = vec![cn_manual.clone(), foreign_manual.clone()];
+
+        let meta = build_applied_tun_route_exclude_meta(&yaml_sha, &initial_cfg, &[cn_a.clone()]);
+        write_applied_tun_route_exclude_meta(tmp.path(), &meta).unwrap();
+
+        let live_excl = vec![
+            "192.168.0.0/16".to_string(),
+            cn_manual.clone(),
+            foreign_manual.clone(),
+            cn_a.clone(),
+        ];
+
+        // User deletes BOTH manual `/24` entries from config.json, while `cn_a` aged out of cache.
+        let mut updated_cfg = initial_cfg.clone();
+        updated_cfg.tun.route_exclude_addresses.clear();
+
+        let adopted = adopt_live_im_bypass_cidrs_with_meta(
+            tmp.path(),
+            &yaml_path,
+            &updated_cfg,
+            &[],
+            Some(&live_excl),
+        );
+        // MUST keep aged-out IM `cn_a`, and MUST NOT resurrect deleted `cn_manual` or `foreign_manual`!
+        assert_eq!(adopted, vec![cn_a.clone()]);
+
+        // When user newly enables IM bypass (`meta.im_bypass_enabled == false` -> `true`),
+        // `select_l2_safe_im_bypass_cidrs_for_cli` MUST preserve `disk_im_cidrs` so L3 triggers.
+        let mut disabled_meta = meta.clone();
+        disabled_meta.im_bypass_enabled = false;
+        disabled_meta.applied_im_cidrs.clear();
+        write_applied_tun_route_exclude_meta(tmp.path(), &disabled_meta).unwrap();
+        let selected_on_enable = select_l2_safe_im_bypass_cidrs_for_cli(
+            tmp.path(),
+            &yaml_path,
+            &updated_cfg,
+            &[cn_a.clone()],
+            Some(&["192.168.0.0/16".to_string()]),
+        );
+        assert_eq!(selected_on_enable, vec![cn_a.clone()]);
+
+        // Stale meta (mismatched runtime.yaml SHA) is ignored; legacy fallback rejects foreign `/24`.
+        std::fs::write(&yaml_path, b"tun:\n  enable: true\n  mtu: 1400\n").unwrap();
+        assert!(read_applied_tun_route_exclude_meta_matching_yaml(tmp.path(), &yaml_path).is_none());
+        let fallback_adopted = adopt_live_im_bypass_cidrs_with_meta(
+            tmp.path(),
+            &yaml_path,
+            &updated_cfg,
+            &[],
+            Some(&["192.168.0.0/16".to_string(), foreign_manual, cn_a.clone()]),
+        );
+        assert_eq!(fallback_adopted, vec![cn_a]);
     }
 }

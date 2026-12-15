@@ -12,11 +12,14 @@ use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary_with_exe
 use catcloud_core::core_adapter::config_compiler::CompileInput;
 use catcloud_core::core_adapter::config_compiler::compile_mihomo_config_with_tun_excludes;
 use catcloud_core::core_adapter::config_compiler::is_effective_domestic_im_tun_bypass_enabled;
+use catcloud_core::core_adapter::domestic_im_bypass::adopt_live_im_bypass_cidrs_with_meta;
+use catcloud_core::core_adapter::domestic_im_bypass::build_applied_tun_route_exclude_meta;
 use catcloud_core::core_adapter::domestic_im_bypass::config_fake_ip_ranges;
-use catcloud_core::core_adapter::domestic_im_bypass::filter_im_bypass_cidrs_matching_live;
 use catcloud_core::core_adapter::domestic_im_bypass::load_effective_domestic_im_bypass_cidrs_for_config;
 use catcloud_core::core_adapter::domestic_im_bypass::read_domestic_im_bypass_cache_status;
 use catcloud_core::core_adapter::domestic_im_bypass::refresh_domestic_im_bypass_cache;
+use catcloud_core::core_adapter::domestic_im_bypass::remove_applied_tun_route_exclude_meta;
+use catcloud_core::core_adapter::domestic_im_bypass::write_applied_tun_route_exclude_meta;
 use catcloud_core::core_adapter::hot_reload::DiskReloadOptions;
 use catcloud_core::core_adapter::hot_reload::read_live_tun_route_exclude_from_path;
 use catcloud_core::core_adapter::mihomo::generate_controller_secret;
@@ -880,6 +883,11 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
     state.update_cached_runtime(status.clone());
     state.clear_app_error();
     let real_tun_active = status.running && eff_tun && status.tun_active_in_core;
+    let applied_im_cidrs_for_meta = if real_tun_active {
+        im_bypass_cidrs.clone()
+    } else {
+        Vec::new()
+    };
     if real_tun_active {
         state.set_active_im_bypass_cidrs(im_bypass_cidrs);
         state.set_tun_fallback_reason(None);
@@ -927,6 +935,16 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
     }
     state.set_last_effective_tun_mtu(Some(effective_tun_mtu));
     let applied_hash = compiled.sha256.clone();
+    if real_tun_active {
+        let meta = build_applied_tun_route_exclude_meta(
+            &applied_hash,
+            &eff_cfg,
+            &applied_im_cidrs_for_meta,
+        );
+        let _ = write_applied_tun_route_exclude_meta(&state.paths.runtime_dir, &meta);
+    } else {
+        remove_applied_tun_route_exclude_meta(&state.paths.runtime_dir);
+    }
     let applied_routing = AppliedRouting::from_compiled(&mut compiled, applied_hash);
     state.set_node_proxy_name_map(compiled.node_id_to_proxy_name);
     state.set_compiled_group_ids(Some(
@@ -1149,8 +1167,13 @@ pub async fn try_adopt_handoff_core_internal(
         load_effective_domestic_im_bypass_cidrs_for_config(&state.paths.root_data_dir, &eff_cfg);
     let live_route_exclude_for_im =
         read_live_tun_route_exclude_from_path(&runtime_yaml_path_for_im);
-    let adopted_im_cidrs =
-        filter_im_bypass_cidrs_matching_live(&disk_im_cidrs, live_route_exclude_for_im.as_deref());
+    let adopted_im_cidrs = adopt_live_im_bypass_cidrs_with_meta(
+        &state.paths.runtime_dir,
+        &runtime_yaml_path_for_im,
+        &eff_cfg,
+        &disk_im_cidrs,
+        live_route_exclude_for_im.as_deref(),
+    );
     state.set_active_im_bypass_cidrs(adopted_im_cidrs.clone());
     let mut compiled_for_diff = None;
     if let Ok((nodes, groups, relays)) = (|| -> Result<_, String> {
@@ -1240,10 +1263,25 @@ pub async fn try_adopt_handoff_core_internal(
                 .zip(std::fs::canonicalize(&runtime_yaml_path).ok())
                 .is_some_and(|(live, disk)| live == disk)
     });
-    let adopted_routing = if status.running && confirmed_runtime_path && !runtime_yaml_semantically_changed {
-        compiled_for_diff.filter(|compiled| compiled.validation.ok).map(|mut compiled| {
+    let live_tun_mtu_on_disk =
+        catcloud_core::core_adapter::read_live_tun_mtu_from_path(&runtime_yaml_path);
+    let routing_matches_live = compiled_for_diff.as_ref().is_some_and(|compiled| {
+        compiled.validation.ok
+            && (!runtime_yaml_semantically_changed
+                || disk_runtime_yaml.as_deref().is_some_and(|yaml| {
+                    super::state::routing::matches_applied_routing(
+                        compiled,
+                        yaml.as_bytes(),
+                        &disk_runtime_sha,
+                    )
+                }))
+    });
+    let adopted_routing = if status.running && confirmed_runtime_path && routing_matches_live {
+        compiled_for_diff.map(|mut compiled| {
             let applied = AppliedRouting::from_compiled(&mut compiled, disk_runtime_sha);
-            state.set_last_effective_tun_mtu(Some(compiled.stats.effective_tun_mtu));
+            state.set_last_effective_tun_mtu(
+                live_tun_mtu_on_disk.or(Some(compiled.stats.effective_tun_mtu)),
+            );
             state.set_node_proxy_name_map(compiled.node_id_to_proxy_name);
             state.set_compiled_group_ids(Some(
                 compiled.group_mappings.iter().map(|group| group.group_id.clone()).collect(),
@@ -1298,6 +1336,7 @@ pub async fn try_adopt_handoff_core_internal(
                 extra_prepend_rules: extra_rules,
                 extra_fake_ip_filters: extra_filters,
                 extra_tun_route_exclude_cidrs: adopted_im_cidrs,
+                prev_cfg_synthesized_from_runtime: true,
                 ..DiskReloadOptions::default()
             },
             &status,
@@ -1337,6 +1376,13 @@ pub async fn try_adopt_handoff_core_internal(
                 &format!("无感热切已保留现役连接，新版本配置变更暂缓自动重载（可按需手动重启核心生效）：{detail}"),
             );
         }
+    }
+    if status.running && !state.has_applied_routing() {
+        state.log_app_event(
+            "warning",
+            "核心",
+            "无感热切后检测到运行态路由拓扑暂未对齐（可能因新旧版本核心路由结构差异且自动重载被 L3 门禁暂缓），建议按需重启核心以完整恢复三层故障归因与跨云保护",
+        );
     }
 
     // Sync standalone global pre-acceleration coordination cleanly against the adopted live TUN

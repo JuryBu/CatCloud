@@ -2521,6 +2521,16 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
     }
 
     let prev_was_degraded_direct = is_live_preaccel_on_degraded_direct(state).await;
+    let prev_live_selected = if state.adapter.has_live_controller().await {
+        state
+            .adapter
+            .get_group_selected_proxy(catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     if state.adapter.has_live_controller().await {
         let mut faulty_to_drain: Vec<String> = vec![old_proxy_name.clone()];
         if prev_was_degraded_direct {
@@ -2552,10 +2562,6 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
                 departed_egresses.push(name.as_str());
             }
         }
-        state.reset_relay_path_storms_with_departed_list(
-            &pre_failover_affected,
-            &departed_egresses,
-        );
         state.suppress_planned_closes();
         if let Some(outcome) =
             trigger_reload_if_running_with_options(app, state, true, false).await
@@ -2566,11 +2572,100 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
                     *guard = Arc::clone(&prev_cfg);
                 }
                 sync_tray_and_window_side_effects(app, state, &prev_cfg);
+                // If an earlier tick already emergency-pinned the live controller onto this exact
+                // healthy backup relay, stay quiet and idempotent instead of bumping route
+                // generations or spamming duplicate warning logs every maintenance cycle.
+                if prev_live_selected.as_deref() == Some(new_proxy_name.as_str()) {
+                    return None;
+                }
                 let detail = outcome
                     .error
                     .as_deref()
                     .map(format_mihomo_error_for_user)
                     .unwrap_or_else(|| "未知原因".to_string());
+                // Last-resort emergency protection: if L2 hot reload was rejected (e.g. an
+                // unexpected L3 TUN gate) while the live controller is still reachable and already
+                // carries the healthy backup relay, switch `PREACCEL_SELECT_GROUP_NAME` directly
+                // via the controller and verify readback so traffic never remains deadlocked on a
+                // 0.00 Mbps stalled relay.
+                let emergency_switched = if !new_proxy_name.is_empty()
+                    && state.adapter.has_live_controller().await
+                    && state
+                        .adapter
+                        .select_group_proxy(
+                            catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
+                            &new_proxy_name,
+                        )
+                        .await
+                        .is_ok()
+                {
+                    state
+                        .adapter
+                        .get_group_selected_proxy(
+                            catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        == Some(new_proxy_name.as_str())
+                } else {
+                    false
+                };
+                if emergency_switched {
+                    state.bump_route_selection();
+                    let session_id = state.routing_snapshot().0.core_session_id;
+                    state.chain_runtime.record_emergency_pinned_backup(
+                        session_id,
+                        new_proxy_name.clone(),
+                        old_proxy_name.clone(),
+                    );
+                    state.chain_runtime.update_relay_selection(
+                        Some(new_proxy_name.clone()),
+                        false,
+                        true,
+                        std::slice::from_ref(&old_proxy_name),
+                        Duration::from_secs(300),
+                    );
+                    if state.has_applied_routing() {
+                        state.reset_relay_path_storms_with_departed_list(
+                            &pre_failover_affected,
+                            &departed_egresses,
+                        );
+                    } else {
+                        state.reset_all_session_storms_after_relay_failover();
+                    }
+                    drain_zombie_connections_for_faulty_relays(
+                        state,
+                        &faulty_to_drain,
+                        Some(&new_proxy_name),
+                        &departed_egresses,
+                        &format!("{trigger_source}应急控制器切备至「{}」", best_relay.name),
+                    )
+                    .await;
+                    state.reset_relay_low_down_streak(&current_primary.id);
+                    if in_two_layer_lb {
+                        for r in &host_selection.primary_host_relays {
+                            if is_relay_degraded_in_pool(r, &enabled_relays) {
+                                state.reset_relay_low_down_streak(&r.id);
+                            }
+                        }
+                    }
+                    sync_running_global_preaccel_if_active(state, &prev_cfg).await;
+                    state.log_app_event(
+                        "warning",
+                        "国内提速",
+                        &format!(
+                            "{trigger_source}检测到主力中转「{}」劣化（{degradation_reason}），热重载受限已保留原配置（{detail}），已通过运行时控制器应急锁定备线「{}」（{backup_brief}）止血并移交看门狗自动回切跟踪（按需重启核心可固化主配置）",
+                            current_primary.name, best_relay.name
+                        ),
+                    );
+                    emit_runtime_snapshot(app, state);
+                    return Some(PreAccelFailoverResult {
+                        departed_relay_id: current_primary.id.clone(),
+                        selected_relay_id: best_relay.id.clone(),
+                    });
+                }
                 state.log_app_event(
                     "warning",
                     "国内提速",
@@ -2581,6 +2676,14 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
                 );
                 return None;
             }
+        }
+        if state.has_applied_routing() {
+            state.reset_relay_path_storms_with_departed_list(
+                &pre_failover_affected,
+                &departed_egresses,
+            );
+        } else {
+            state.reset_all_session_storms_after_relay_failover();
         }
         if state
             .adapter

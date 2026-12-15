@@ -13,16 +13,18 @@ use crate::commands::{self, AppState};
 use super::route_guard;
 
 use super::policy::{
-    DualProbeHealth, PreSwitchGateAction, WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW,
+    DualProbeHealth, PreSwitchGateAction, WATCHDOG_BAD_BACKUP_ESCAPE_MIN_SECS,
+    WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW, WATCHDOG_BAD_BACKUP_MAX_ESCAPES_PER_WINDOW,
     WatchdogFailoverTrigger, WatchdogTickDecision, WatchdogTraceContext,
     build_watchdog_backoff_entries, build_watchdog_candidate_traces_with_context,
     build_watchdog_cooldown_entries_with_topology, choose_verified_candidate_from_probes,
-    collect_enabled_group_member_ids_from_summaries, disambiguate_node_display_name,
-    dual_health_to_runtime, evaluate_pre_switch_gate_for_trigger, evaluate_storm_assisted_tick,
-    evaluate_watchdog_active_health_tick, filter_l1_stall_failover_candidates,
-    format_dual_probe_summary, format_trigger_reason, format_watchdog_decision_log_line,
-    has_verified_fast_clean_standby, is_watchdog_high_throughput,
-    prioritize_with_topology_and_pool, resolve_effective_watchdog_cooldown_elapsed,
+    collect_enabled_group_member_ids_from_summaries, count_recent_bad_backup_escapes,
+    disambiguate_node_display_name, dual_health_to_runtime, evaluate_pre_switch_gate_for_trigger,
+    evaluate_storm_assisted_tick_with_context, evaluate_watchdog_active_health_tick,
+    filter_l1_stall_failover_candidates, format_dual_probe_summary, format_trigger_reason,
+    format_watchdog_decision_log_line, has_verified_fast_clean_standby,
+    is_watchdog_high_throughput, prioritize_with_topology_and_pool,
+    resolve_effective_watchdog_cooldown_elapsed_with_signal,
     resolve_effective_watchdog_switch_close_policy, resolve_l1_stall_override_trigger,
     resolve_node_compiled_proxy, should_skip_tick_after_wake,
     should_suppress_watchdog_for_high_throughput, trigger_allows_strict_circuit_break_reject,
@@ -871,17 +873,38 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             })
                             .count()
                     });
+                    let severe_session_create = storm_alert
+                        .as_ref()
+                        .is_some_and(|alert| alert.severe_session_create);
+                    let escape_budget_available = count_recent_bad_backup_escapes(
+                        emergency_escapes.get(&group.id),
+                        now_tick,
+                    ) < WATCHDOG_BAD_BACKUP_MAX_ESCAPES_PER_WINDOW;
+                    let exit_fault_attributable = charge_exit || upstream_verified_single_path;
+                    let recently_switched_in_dud_window = !in_group_backoff
+                        && escape_budget_available
+                        && exit_fault_attributable
+                        && switched_into_active_elapsed.is_some_and(|elapsed| {
+                            elapsed >= Duration::from_secs(WATCHDOG_BAD_BACKUP_ESCAPE_MIN_SECS)
+                                && elapsed <= WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW
+                        });
                     let (effective_cooldown_elapsed, used_emergency_escape) =
-                        resolve_effective_watchdog_cooldown_elapsed(
+                        resolve_effective_watchdog_cooldown_elapsed_with_signal(
                             cooldown_elapsed,
                             in_group_backoff,
                             switched_into_active_elapsed,
                             health,
                             storm_alert.is_some(),
+                            severe_session_create && exit_fault_attributable,
                             prior_valid_strikes,
                             emergency_escapes.get(&group.id),
                             now_tick,
                         );
+                    let used_immediate_dud_escape = recently_switched_in_dud_window
+                        && severe_session_create
+                        && matches!(health, DualProbeHealth::FullHealthy(_))
+                        && prior_valid_strikes == 0;
+                    let treat_as_rapid_dud = used_emergency_escape || used_immediate_dud_escape;
                     let tick_decision =
                         if gate == route_guard::Gate::ConfirmedLanding && effective_cooldown_elapsed
                         {
@@ -892,13 +915,14 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             })
                         } else if gate.may_recover() && storm_alert.is_some() {
                             let strikes_entry = storm_strikes.entry(strike_key).or_default();
-                            evaluate_storm_assisted_tick(
+                            evaluate_storm_assisted_tick_with_context(
                                 health,
                                 storm_alert.as_ref(),
                                 &mut cur_fails,
                                 &mut cur_degraded,
                                 required_failures,
                                 effective_cooldown_elapsed,
+                                recently_switched_in_dud_window,
                                 strikes_entry,
                                 now_tick,
                             )
@@ -1050,7 +1074,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 );
                             }
                             if let Ok(mut pool) = st.node_health_pool.write() {
-                                if used_emergency_escape {
+                                if treat_as_rapid_dud {
                                     pool.record_rapid_dud_storm_failure(
                                         &active_node.id,
                                         Instant::now(),
@@ -1579,7 +1603,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                 trigger,
                                 any_backup_dual_probe_passed,
                                 storm_alert.is_some(),
-                                used_emergency_escape,
+                                treat_as_rapid_dud,
                                 &trigger_reason_text,
                                 Instant::now(),
                             ) {
@@ -1609,7 +1633,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     health,
                                     trigger,
                                     storm_alert.is_some(),
-                                    used_emergency_escape,
+                                    treat_as_rapid_dud,
                                     &deferred_backup_probes,
                                     Instant::now(),
                                 );
@@ -1733,7 +1757,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                                     (next_id.clone(), now_inst),
                                                 );
                                                 st.record_group_auto_switch(&gid);
-                                                if used_emergency_escape
+                                                if treat_as_rapid_dud
                                                     && !matches!(
                                                         trigger,
                                                         WatchdogFailoverTrigger::L1StallBlackhole
@@ -2505,11 +2529,12 @@ mod tests {
             burst_count: 10,
             window_secs: 10,
             triggered_at: now,
+            severe_session_create: false,
         };
         let mut fails = 0u32;
         let mut degraded = 0u32;
         let mut strikes = VecDeque::new();
-        let tick = evaluate_storm_assisted_tick(
+        let tick = super::super::policy::evaluate_storm_assisted_tick(
             DualProbeHealth::TotalFailure,
             Some(&storm_alert),
             &mut fails,

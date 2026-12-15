@@ -207,27 +207,67 @@ pub(super) enum WatchdogTickDecision {
 /// Minimum elapsed time since switching into the current backup node before it is allowed to
 /// trigger an emergency escape out of a longer group cooldown (e.g. 90s) when it immediately
 /// suffers confirmed outage or severe session storms.
-const WATCHDOG_BAD_BACKUP_ESCAPE_MIN_SECS: u64 = 25;
+pub(super) const WATCHDOG_BAD_BACKUP_ESCAPE_MIN_SECS: u64 = 25;
 /// Sliding window bounding consecutive emergency bad-backup escapes to prevent cascade sweeps.
 pub(super) const WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW: Duration = Duration::from_secs(180);
 /// Maximum number of emergency bad-backup escapes permitted within `WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW`.
-const WATCHDOG_BAD_BACKUP_MAX_ESCAPES_PER_WINDOW: usize = 2;
+pub(super) const WATCHDOG_BAD_BACKUP_MAX_ESCAPES_PER_WINDOW: usize = 2;
+
+/// Count recent emergency bad-backup escapes still inside `WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW`.
+pub(super) fn count_recent_bad_backup_escapes(
+    recent_escapes: Option<&VecDeque<Instant>>,
+    now: Instant,
+) -> usize {
+    recent_escapes.map_or(0, |deque| {
+        deque
+            .iter()
+            .filter(|&&ts| now.saturating_duration_since(ts) <= WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW)
+            .count()
+    })
+}
 
 /// Determine effective cooldown satisfaction for an active-node watchdog tick.
 ///
 /// Normally honors the full group cooldown (`normal_cooldown_elapsed`). When `!in_group_backoff`
 /// and the current active node was genuinely switched into recently (`switched_into_active_elapsed`
-/// is `Some(elapsed)` with `elapsed >= 25s`), allows a bounded emergency escape (at most 2 escapes
-/// per 180s) ONLY on confirmed severe signals (`TotalFailure`, `Degraded + storm`, or repeated
-/// `>=2` storm strikes in window). All-candidates-failed 180s backoff, non-switch holds, and
-/// first self-healed `FullHealthy` jitter NEVER bypass full cooldown.
+/// is `Some(elapsed)` with `25s <= elapsed <= 180s`), allows a bounded emergency escape (at most
+/// 2 escapes per 180s) ONLY on confirmed severe signals (`TotalFailure`, `Degraded + storm`,
+/// repeated `>=2` storm strikes in window, or repeated `failed to create session` handshake
+/// blackholes). All-candidates-failed 180s backoff, non-switch holds, and first self-healed
+/// `FullHealthy` idle-close jitter NEVER bypass full cooldown.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn resolve_effective_watchdog_cooldown_elapsed(
     normal_cooldown_elapsed: bool,
     in_group_backoff: bool,
     switched_into_active_elapsed: Option<Duration>,
     health: DualProbeHealth,
     has_storm_alert: bool,
+    prior_valid_strikes: usize,
+    recent_escapes: Option<&VecDeque<Instant>>,
+    now: Instant,
+) -> (bool, bool) {
+    resolve_effective_watchdog_cooldown_elapsed_with_signal(
+        normal_cooldown_elapsed,
+        in_group_backoff,
+        switched_into_active_elapsed,
+        health,
+        has_storm_alert,
+        false,
+        prior_valid_strikes,
+        recent_escapes,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_effective_watchdog_cooldown_elapsed_with_signal(
+    normal_cooldown_elapsed: bool,
+    in_group_backoff: bool,
+    switched_into_active_elapsed: Option<Duration>,
+    health: DualProbeHealth,
+    has_storm_alert: bool,
+    severe_session_create: bool,
     prior_valid_strikes: usize,
     recent_escapes: Option<&VecDeque<Instant>>,
     now: Instant,
@@ -241,20 +281,18 @@ pub(super) fn resolve_effective_watchdog_cooldown_elapsed(
     let Some(elapsed) = switched_into_active_elapsed else {
         return (false, false);
     };
-    if elapsed < Duration::from_secs(WATCHDOG_BAD_BACKUP_ESCAPE_MIN_SECS) {
+    if elapsed < Duration::from_secs(WATCHDOG_BAD_BACKUP_ESCAPE_MIN_SECS)
+        || elapsed > WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW
+    {
         return (false, false);
     }
-    let recent_count = recent_escapes.map_or(0, |deque| {
-        deque
-            .iter()
-            .filter(|&&ts| now.saturating_duration_since(ts) <= WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW)
-            .count()
-    });
+    let recent_count = count_recent_bad_backup_escapes(recent_escapes, now);
     if recent_count >= WATCHDOG_BAD_BACKUP_MAX_ESCAPES_PER_WINDOW {
         return (false, false);
     }
     let severe_dud_signal = matches!(health, DualProbeHealth::TotalFailure)
         || (has_storm_alert && matches!(health, DualProbeHealth::Degraded { .. }))
+        || (has_storm_alert && severe_session_create)
         || (has_storm_alert
             && prior_valid_strikes.saturating_add(1) >= WATCHDOG_STORM_STRIKE_THRESHOLD as usize);
     if severe_dud_signal {
@@ -329,6 +367,7 @@ pub(super) fn evaluate_watchdog_active_health_tick(
 ///   strike: the first strike observes silently without flapping; the second strike within 15
 ///   minutes triggers `RepeatedSessionStorm` graceful migration.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn evaluate_storm_assisted_tick(
     health: DualProbeHealth,
     storm_alert: Option<&SessionStormAlert>,
@@ -336,6 +375,31 @@ pub(super) fn evaluate_storm_assisted_tick(
     consecutive_degraded: &mut u32,
     required_failures: u32,
     cooldown_elapsed: bool,
+    storm_strikes: &mut VecDeque<Instant>,
+    now: Instant,
+) -> WatchdogTickDecision {
+    evaluate_storm_assisted_tick_with_context(
+        health,
+        storm_alert,
+        consecutive_failures,
+        consecutive_degraded,
+        required_failures,
+        cooldown_elapsed,
+        false,
+        storm_strikes,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_storm_assisted_tick_with_context(
+    health: DualProbeHealth,
+    storm_alert: Option<&SessionStormAlert>,
+    consecutive_failures: &mut u32,
+    consecutive_degraded: &mut u32,
+    required_failures: u32,
+    cooldown_elapsed: bool,
+    recently_switched_in_dud_window: bool,
     storm_strikes: &mut VecDeque<Instant>,
     now: Instant,
 ) -> WatchdogTickDecision {
@@ -395,7 +459,13 @@ pub(super) fn evaluate_storm_assisted_tick(
             }
             storm_strikes.push_back(now);
             let strikes_in_window = storm_strikes.len() as u32;
-            if strikes_in_window < WATCHDOG_STORM_STRIKE_THRESHOLD {
+            // A freshly switched-in backup node that immediately suffers a storm dominated by
+            // `failed to create session` handshake errors (>= 4 in 180s) is a classic concurrency
+            // half-dead dud whose single-stream 204 may still flash green; escape immediately once
+            // cooldown / emergency-escape window is satisfied instead of waiting for a 2nd strike.
+            let immediate_dud_escape =
+                recently_switched_in_dud_window && alert.severe_session_create;
+            if !immediate_dud_escape && strikes_in_window < WATCHDOG_STORM_STRIKE_THRESHOLD {
                 WatchdogTickDecision::HoldStormFirstStrike {
                     burst_count: alert.burst_count,
                     window_secs: alert.window_secs,

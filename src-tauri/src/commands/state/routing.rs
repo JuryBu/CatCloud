@@ -177,6 +177,12 @@ impl AppState {
             .snapshot()
     }
 
+    pub(crate) fn has_applied_routing(&self) -> bool {
+        self.routing
+            .read()
+            .is_ok_and(|routing| !routing.transitioning && routing.current.is_some())
+    }
+
     pub(crate) fn is_routing_version(&self, version: TopologyVersion) -> bool {
         let running = self
             .cached_runtime
@@ -316,7 +322,7 @@ pub(in crate::commands) fn runtime_yaml_hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn matches_applied_routing(
+pub(in crate::commands) fn matches_applied_routing(
     compiled: &CompiledCoreConfig,
     applied_yaml: &[u8],
     expected_hash: &str,
@@ -327,7 +333,10 @@ fn matches_applied_routing(
     if compiled.sha256 == expected_hash {
         return true;
     }
-    let Some(yaml) = std::str::from_utf8(applied_yaml).ok() else {
+    let Some(yaml) = std::str::from_utf8(applied_yaml)
+        .ok()
+        .map(|s| s.strip_prefix('\u{feff}').unwrap_or(s))
+    else {
         return false;
     };
     let Ok(applied) = apply_yaml_merge_patch(&Default::default(), yaml) else {
@@ -658,6 +667,17 @@ mod tests {
             &compiled,
             dialer_changed.as_bytes(),
             &runtime_yaml_hash(dialer_changed.as_bytes()),
+        ));
+        // UTF-8 BOM + secret/TUN route-exclude drift must still match applied routing so
+        // zero-downtime handoff adoption never drops live `CompiledRoutingTopology`.
+        let bom_tun_drift = format!(
+            "\u{feff}secret: rotated-handoff-secret\nproxies: [{{name: exit, dialer-proxy: first}}]\ntun:\n  enable: true\n  route-exclude-address:\n    - 203.0.113.0/24\n"
+        );
+        let bom_receipt = runtime_yaml_hash(bom_tun_drift.as_bytes());
+        assert!(matches_applied_routing(
+            &compiled,
+            bom_tun_drift.as_bytes(),
+            &bom_receipt,
         ));
     }
 }

@@ -674,6 +674,7 @@ fn storm_assisted_tick_observes_first_self_healed_strike_and_migrates_gracefully
         burst_count: 14,
         window_secs: 10,
         triggered_at: t0,
+        severe_session_create: false,
     };
 
     // 1. First self-healed storm strike -> observe & hold, never flap on a one-off blip.
@@ -701,6 +702,7 @@ fn storm_assisted_tick_observes_first_self_healed_strike_and_migrates_gracefully
         burst_count: 18,
         window_secs: 180,
         triggered_at: t0 + Duration::from_secs(300),
+        severe_session_create: false,
     };
     assert_eq!(
         evaluate_storm_assisted_tick(
@@ -1940,6 +1942,7 @@ fn bad_backup_emergency_escape_breaks_90s_cooldown_trap_with_rate_limit_and_keep
         burst_count: 10,
         window_secs: 10,
         triggered_at: t0 + Duration::from_secs(21),
+        severe_session_create: false,
     };
     let (cd21, esc21) = resolve_effective_watchdog_cooldown_elapsed(
         false,
@@ -1971,6 +1974,7 @@ fn bad_backup_emergency_escape_breaks_90s_cooldown_trap_with_rate_limit_and_keep
         burst_count: 12,
         window_secs: 10,
         triggered_at: t0 + Duration::from_secs(25),
+        severe_session_create: false,
     };
     let (cd25, esc25) = resolve_effective_watchdog_cooldown_elapsed(
         false,
@@ -2282,4 +2286,235 @@ fn candidate_traces_explain_priority_keys_accurately_and_never_misattribute() {
         .find(|t| t.node_id == "tw-03-a")
         .unwrap();
     assert!(tw03_unblamed.reason.contains("暂未归责冷却"));
+}
+
+#[test]
+fn severe_session_create_burst_triggers_rapid_dud_escape_without_false_triggering_idle_closes() {
+    use super::policy::{
+        evaluate_storm_assisted_tick_with_context,
+        resolve_effective_watchdog_cooldown_elapsed_with_signal,
+    };
+
+    let t0 = Instant::now();
+    let mut tracker = SessionStormTracker::new();
+
+    // 1. Negative (zero false positives on benign sporadic idle mux closes):
+    //    8 `use of closed network connection` lines over 140s trigger sustained storm with
+    //    `severe_session_create = false`, never falsely classifying idle closes as handshake blackholes.
+    let idle_payload = "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:55140(agy.exe) --> daily-cloudcode-pa.googleapis.com:443 error: 2xp.example.com:22509 connect error: use of closed network connection";
+    for i in 0..7u64 {
+        assert!(
+            tracker
+                .observe_log("warning", idle_payload, t0 + Duration::from_secs(i * 20))
+                .is_none(),
+            "benign idle close #{i} must not fire before sustained threshold 8"
+        );
+    }
+    let idle_alert = tracker
+        .observe_log("warning", idle_payload, t0 + Duration::from_secs(140))
+        .expect("8th sustained idle close emits normal storm alert");
+    assert!(!idle_alert.severe_session_create);
+
+    // 2. Positive (concurrent half-dead backup blackhole, reproducing two 4-error bursts 60s apart):
+    //    Keeps the strict 6/10s & 8/180s trigger thresholds intact, and tags `severe_session_create = true`
+    //    once >= 4 non-relay `failed to create session` errors dominate the storm.
+    let mut sc_tracker = SessionStormTracker::new();
+    let t1 = t0 + Duration::from_secs(300);
+    let sc_payload = "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:56000(agy.exe) --> www.googleapis.com:443 error: hk.example.com:443 connect error: failed to create session: context deadline exceeded";
+    for i in 0..4u64 {
+        assert!(
+            sc_tracker
+                .observe_log("warning", sc_payload, t1 + Duration::from_secs(i * 2))
+                .is_none(),
+            "first 4 errors must respect standard 6/10s burst gate"
+        );
+    }
+    for i in 0..3u64 {
+        assert!(
+            sc_tracker
+                .observe_log("warning", sc_payload, t1 + Duration::from_secs(60 + i * 2))
+                .is_none()
+        );
+    }
+    let alert = sc_tracker
+        .observe_log("warning", sc_payload, t1 + Duration::from_secs(67))
+        .expect("8th sustained `failed to create session` within 180s must fire severe storm alert");
+    assert_eq!(alert.burst_count, 8);
+    assert_eq!(alert.window_secs, 180);
+    assert!(alert.severe_session_create);
+
+    // 3. Reset clears `session_create_errors` cleanly so post-switch logs never inherit stale count.
+    let t_reset = t1 + Duration::from_secs(80);
+    sc_tracker.reset_group_after_switch("台湾多选组", t_reset);
+    let t_after_cd = t_reset + WATCHDOG_STORM_WAKE_COOLDOWN + Duration::from_secs(1);
+    for i in 0..5u64 {
+        assert!(
+            sc_tracker
+                .observe_log("warning", sc_payload, t_after_cd + Duration::from_secs(i))
+                .is_none(),
+            "reset must clear prior burst & session_create_errors"
+        );
+    }
+
+    // 4. Policy adjudication: freshly switched-in backup (elapsed=30s) with `severe_session_create`
+    //    and flash-green single-stream 204 (`FullHealthy`) escapes immediately on strike #1;
+    //    whereas a long-running primary (`recently_switched_in_dud_window = false`) still observes
+    //    strike #1 without premature flapping.
+    let mut escapes = VecDeque::new();
+    let (cd_dud, esc_dud) = resolve_effective_watchdog_cooldown_elapsed_with_signal(
+        false,
+        false,
+        Some(Duration::from_secs(30)),
+        DualProbeHealth::FullHealthy(180),
+        true,
+        true,
+        0,
+        Some(&escapes),
+        t1 + Duration::from_secs(30),
+    );
+    assert_eq!((cd_dud, esc_dud), (true, true));
+    let mut fails = 0u32;
+    let mut deg = 0u32;
+    let mut strikes = VecDeque::new();
+    let dud_tick = evaluate_storm_assisted_tick_with_context(
+        DualProbeHealth::FullHealthy(180),
+        Some(&alert),
+        &mut fails,
+        &mut deg,
+        2,
+        cd_dud,
+        true,
+        &mut strikes,
+        t1 + Duration::from_secs(30),
+    );
+    assert!(
+        matches!(
+            dud_tick,
+            WatchdogTickDecision::Trigger(WatchdogFailoverTrigger::RepeatedSessionStorm {
+                burst_count: 8,
+                window_secs: 180,
+                strikes_in_window: 1,
+            })
+        ),
+        "fresh dud backup with severe_session_create must escape on strike #1, got {dud_tick:?}"
+    );
+    escapes.push_back(t1 + Duration::from_secs(30));
+
+    // Long-running steady primary (`recently_switched_in_dud_window = false`) with flash-green 204
+    // still obeys 1st-strike observation unless fast standby is ready.
+    let mut primary_strikes = VecDeque::new();
+    let primary_tick = evaluate_storm_assisted_tick_with_context(
+        DualProbeHealth::FullHealthy(110),
+        Some(&alert),
+        &mut fails,
+        &mut deg,
+        2,
+        true,
+        false,
+        &mut primary_strikes,
+        t1 + Duration::from_secs(30),
+    );
+    assert_eq!(
+        primary_tick,
+        WatchdogTickDecision::HoldStormFirstStrike {
+            burst_count: 8,
+            window_secs: 180,
+            strikes: 1,
+        }
+    );
+
+    // 5. Domestic relay `failed to create session` MUST NOT count toward `severe_session_create`
+    //    on business exit groups (only emits `relay_alert` so preaccel_guard handles the relay).
+    let mut relay_tracker = SessionStormTracker::new();
+    let relay_ep = "relay.example.invalid:443".to_string();
+    relay_tracker.set_known_relay_endpoints([relay_ep.clone()].into_iter().collect());
+    let relay_sc_payload = "[TCP] dial 台湾多选组 (match Match/) 127.0.0.1:56100(agy.exe) --> www.googleapis.com:443 error: dial tcp relay.example.invalid:443: failed to create session: i/o timeout";
+    let t_relay = t1 + Duration::from_secs(120);
+    let mut saw_relay_alert = false;
+    let mut relay_storm = None;
+    for i in 0..6u64 {
+        let (storm_opt, relay_opt) = relay_tracker.observe_log_with_relay(
+            "warning",
+            relay_sc_payload,
+            t_relay + Duration::from_secs(i),
+        );
+        if storm_opt.is_some() {
+            relay_storm = storm_opt;
+        }
+        if relay_opt.is_some() {
+            saw_relay_alert = true;
+        }
+    }
+    assert!(
+        saw_relay_alert,
+        "known domestic relay errors must still wake preaccel_guard via relay_alert"
+    );
+    assert!(
+        relay_storm.as_ref().is_some_and(|a| !a.severe_session_create),
+        "known domestic relay errors must NEVER set severe_session_create on exit groups"
+    );
+
+    // 6. Upper bound enforcement: elapsed > WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW (180s) MUST NOT
+    //    bypass a longer group cooldown via emergency escape, and exhausting the 2/180s budget
+    //    blocks further emergency escapes.
+    let (cd_over_window, esc_over_window) = resolve_effective_watchdog_cooldown_elapsed_with_signal(
+        false,
+        false,
+        Some(super::policy::WATCHDOG_BAD_BACKUP_ESCAPE_WINDOW + Duration::from_secs(1)),
+        DualProbeHealth::FullHealthy(180),
+        true,
+        true,
+        0,
+        None,
+        t1 + Duration::from_secs(200),
+    );
+    assert_eq!((cd_over_window, esc_over_window), (false, false));
+
+    escapes.push_back(t1 + Duration::from_secs(60));
+    assert_eq!(
+        super::policy::count_recent_bad_backup_escapes(Some(&escapes), t1 + Duration::from_secs(90)),
+        super::policy::WATCHDOG_BAD_BACKUP_MAX_ESCAPES_PER_WINDOW
+    );
+    let (cd_budget_exhausted, esc_budget_exhausted) =
+        resolve_effective_watchdog_cooldown_elapsed_with_signal(
+            false,
+            false,
+            Some(Duration::from_secs(30)),
+            DualProbeHealth::FullHealthy(180),
+            true,
+            true,
+            0,
+            Some(&escapes),
+            t1 + Duration::from_secs(90),
+        );
+    assert_eq!((cd_budget_exhausted, esc_budget_exhausted), (false, false));
+}
+
+#[test]
+fn emergency_pinned_backup_handoff_survives_transitioning_and_stale_session_cleanup() {
+    let rt = super::chain_runtime::ChainRuntime::default();
+    rt.record_emergency_pinned_backup(1, "backup-sh".to_string(), "faulty-hz".to_string());
+
+    // Transitioning snapshot (`core_session_id == 0`) MUST NOT destroy the pending handoff.
+    assert_eq!(rt.peek_emergency_pinned_backup(0), None);
+    assert_eq!(
+        rt.peek_emergency_pinned_backup(1),
+        Some(("backup-sh".to_string(), "faulty-hz".to_string()))
+    );
+    // Repeated peek (e.g. after transient controller timeout) still preserves the handoff.
+    assert_eq!(
+        rt.peek_emergency_pinned_backup(1),
+        Some(("backup-sh".to_string(), "faulty-hz".to_string()))
+    );
+    // Mismatched backup clear must NOT remove a newer handoff.
+    rt.clear_emergency_pinned_backup(1, "other-backup");
+    assert!(rt.peek_emergency_pinned_backup(1).is_some());
+    // Exact match clears cleanly.
+    rt.clear_emergency_pinned_backup(1, "backup-sh");
+    assert_eq!(rt.peek_emergency_pinned_backup(1), None);
+
+    // Newer non-zero core session cleanly retires a stale handoff from an earlier session.
+    rt.record_emergency_pinned_backup(1, "backup-sh".to_string(), "faulty-hz".to_string());
+    assert_eq!(rt.peek_emergency_pinned_backup(2), None);
+    assert_eq!(rt.peek_emergency_pinned_backup(1), None);
 }

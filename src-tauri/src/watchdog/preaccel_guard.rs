@@ -1898,6 +1898,38 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     let has_relay_dial_alerts = !relay_dial_alerts.is_empty();
 
     let now = Instant::now();
+    let current_session_id = st.routing_snapshot().0.core_session_id;
+    if let Some((backup_proxy, departed_proxy)) = st
+        .chain_runtime
+        .peek_emergency_pinned_backup(current_session_id)
+    {
+        match st
+            .adapter
+            .get_group_selected_proxy(PREACCEL_SELECT_GROUP)
+            .await
+        {
+            Ok(Some(selected)) if selected == backup_proxy => {
+                guard_state.pinned_backup_by_guard = Some(backup_proxy.clone());
+                guard_state.last_departed_relay = Some(departed_proxy);
+                guard_state.last_switch_at = Some(now);
+                guard_state.last_switch_was_restore = false;
+                guard_state.degraded_to_direct_by_guard = false;
+                guard_state.consecutive_recovery_rounds = 0;
+                guard_state.consecutive_high_latency_rounds = 0;
+                st.chain_runtime
+                    .clear_emergency_pinned_backup(current_session_id, &backup_proxy);
+            }
+            Ok(Some(_)) => {
+                // Controller definitively points elsewhere now; retire the handoff cleanly.
+                st.chain_runtime
+                    .clear_emergency_pinned_backup(current_session_id, &backup_proxy);
+            }
+            Ok(None) | Err(_) => {
+                // Transient controller timeout/unconfirmed readback: retain the handoff slot
+                // so the next tick can still take ownership and restore auto-recovery.
+            }
+        }
+    }
     let ordinary_due = should_run_preaccel_guard_check_with_relay_dial(
         cfg.preaccel.enabled,
         cfg.preaccel.auto_failover,

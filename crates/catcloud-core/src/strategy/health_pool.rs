@@ -1196,12 +1196,21 @@ pub fn write_watchdog_state_snapshot(
     Ok(())
 }
 
+const MAX_WATCHDOG_STATE_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_bounded_watchdog_snapshot_bytes(path: &Path) -> Option<Vec<u8>> {
+    let len = std::fs::metadata(path).ok()?.len();
+    if len == 0 || len > MAX_WATCHDOG_STATE_SNAPSHOT_BYTES {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
 /// Read the latest persisted [`WatchdogStateSnapshot`] from `<data_dir>/run/watchdog-state.json`.
 pub fn read_watchdog_state_snapshot(data_dir: &Path) -> Option<WatchdogStateSnapshot> {
     let primary = watchdog_state_snapshot_path(data_dir);
-    let bytes = std::fs::read(&primary)
-        .or_else(|_| std::fs::read(data_dir.join(WATCHDOG_STATE_FILENAME)))
-        .ok()?;
+    let bytes = read_bounded_watchdog_snapshot_bytes(&primary)
+        .or_else(|| read_bounded_watchdog_snapshot_bytes(&data_dir.join(WATCHDOG_STATE_FILENAME)))?;
     let mut snapshot: WatchdogStateSnapshot = serde_json::from_slice(&bytes).ok()?;
     snapshot.trim_recent_events();
     Some(snapshot)

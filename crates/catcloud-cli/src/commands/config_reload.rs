@@ -12,7 +12,8 @@ use catcloud_core::core_adapter::dns_diag::{
     DNS_TLS_STATUS_CERT_FAILED, DNS_TLS_STATUS_DEGRADED_RECOVERED,
 };
 use catcloud_core::core_adapter::domestic_im_bypass::{
-    filter_im_bypass_cidrs_matching_live, load_effective_domestic_im_bypass_cidrs_for_config,
+    load_effective_domestic_im_bypass_cidrs_for_config,
+    read_applied_tun_route_exclude_meta_matching_yaml, select_l2_safe_im_bypass_cidrs_for_cli,
 };
 use catcloud_core::core_adapter::port_guard::{
     AllocatedPorts, PortShiftNotice, allocate_safe_ports_for_hosts, is_port_available_tcp_udp,
@@ -1583,7 +1584,13 @@ pub(super) async fn run_config_reload_inner_with_options(
                 catcloud_core::core_adapter::read_live_tun_route_exclude_from_path(
                     &runtime_yaml_path,
                 );
-            filter_im_bypass_cidrs_matching_live(&disk_im_cidrs, live_exclude.as_deref())
+            select_l2_safe_im_bypass_cidrs_for_cli(
+                &paths.runtime_dir,
+                &runtime_yaml_path,
+                &effective_cfg,
+                &disk_im_cidrs,
+                live_exclude.as_deref(),
+            )
         } else {
             disk_im_cidrs
         };
@@ -1638,10 +1645,16 @@ pub(super) async fn run_config_reload_inner_with_options(
                 let next_set: std::collections::BTreeSet<&str> =
                     next_route_exclude.iter().map(|s| s.trim()).collect();
                 if live_set != next_set {
+                    let live_applied_meta = read_applied_tun_route_exclude_meta_matching_yaml(
+                        &paths.runtime_dir,
+                        &runtime_yaml_path,
+                    );
                     let relay_only_deferred = !effective_allow_l3_restart
-                        && catcloud_core::core_adapter::is_relay_only_tun_route_exclude_diff(
+                        && catcloud_core::core_adapter::is_relay_only_tun_route_exclude_diff_with_meta(
                             &effective_cfg,
                             None,
+                            live_applied_meta.as_ref(),
+                            Some(&paths.runtime_dir),
                             &dry_run_im_cidrs,
                             &live_route_exclude,
                             &next_route_exclude,
@@ -1873,6 +1886,7 @@ pub(super) async fn run_config_reload_inner_with_options(
         Arc::new(MihomoAdapter::new(Arc::clone(&job_guard))?)
     };
     let coordinator = HotReloadCoordinator::new(paths.clone(), Arc::clone(&adapter));
+    let baseline_was_synthesized = live_baseline_cfg.is_some();
     if let Some(baseline_cfg) = live_baseline_cfg {
         let seeded_ports = AllocatedPorts {
             bind_host: if baseline_cfg.allow_lan {
@@ -1953,7 +1967,13 @@ pub(super) async fn run_config_reload_inner_with_options(
     let reload_im_cidrs = if core_running && !effective_allow_l3_restart {
         let live_exclude =
             catcloud_core::core_adapter::read_live_tun_route_exclude_from_path(&runtime_yaml_path);
-        filter_im_bypass_cidrs_matching_live(&disk_im_cidrs, live_exclude.as_deref())
+        select_l2_safe_im_bypass_cidrs_for_cli(
+            &paths.runtime_dir,
+            &runtime_yaml_path,
+            &effective_cfg,
+            &disk_im_cidrs,
+            live_exclude.as_deref(),
+        )
     } else {
         disk_im_cidrs
     };
@@ -1966,6 +1986,7 @@ pub(super) async fn run_config_reload_inner_with_options(
         detach_on_drop,
         extra_tun_route_exclude_cidrs: reload_im_cidrs,
         defer_relay_route_exclude_l3: !effective_allow_l3_restart,
+        prev_cfg_synthesized_from_runtime: baseline_was_synthesized,
         ..DiskReloadOptions::default()
     }))
     .await;

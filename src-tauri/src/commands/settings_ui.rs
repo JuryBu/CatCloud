@@ -33,7 +33,6 @@ use crate::commands::core_lifecycle::stop_core_for_rollback_internal;
 use crate::commands::core_lifecycle::stop_core_internal;
 use crate::commands::core_lifecycle::stop_core_preserving_tun_intent_internal;
 use crate::commands::core_lifecycle::trigger_reload_if_running_impl;
-use crate::commands::core_lifecycle::trigger_reload_if_running_with_options;
 use crate::commands::hotkeys::sync_app_side_effects;
 use crate::commands::preaccel::spawn_refresh_443_entry_geo;
 use crate::commands::state::AppState;
@@ -1402,9 +1401,16 @@ pub async fn refresh_domestic_im_bypass_cidrs(
                 let next_set: std::collections::BTreeSet<&str> =
                     effective_cidrs.iter().map(String::as_str).collect();
                 if prev_set != next_set {
-                    state.set_active_im_bypass_cidrs(effective_cidrs.clone());
-                    if let Some(outcome) =
-                        trigger_reload_if_running_with_options(&app, &state, true, true).await
+                    if let Some(outcome) = trigger_reload_if_running_impl(
+                        &app,
+                        &state,
+                        true,
+                        true,
+                        false,
+                        true,
+                        Some(&live_cfg),
+                    )
+                    .await
                     {
                         if outcome.applied {
                             applied_live = true;
@@ -1413,7 +1419,6 @@ pub async fn refresh_domestic_im_bypass_cidrs(
                                 effective_cidrs.len()
                             ));
                         } else {
-                            state.set_active_im_bypass_cidrs(prev_cidrs);
                             let detail = outcome
                                 .error
                                 .as_deref()
@@ -1421,8 +1426,6 @@ pub async fn refresh_domestic_im_bypass_cidrs(
                                 .unwrap_or_else(|| "已保留当前运行配置".to_string());
                             message = Some(format!("已更新本地缓存，但热切生效失败：{detail}"));
                         }
-                    } else {
-                        state.set_active_im_bypass_cidrs(prev_cidrs);
                     }
                 }
             }

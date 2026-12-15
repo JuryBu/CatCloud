@@ -8,6 +8,7 @@ use super::{
     WATCHDOG_STORM_BURST_THRESHOLD, WATCHDOG_STORM_BURST_WINDOW,
     WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD, WATCHDOG_STORM_DIRECT_OUTAGE_WINDOW,
     WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP, WATCHDOG_STORM_MAX_TRACKED_GROUPS,
+    WATCHDOG_STORM_SESSION_CREATE_THRESHOLD, WATCHDOG_STORM_SESSION_CREATE_WINDOW,
     WATCHDOG_STORM_SUSTAINED_THRESHOLD, WATCHDOG_STORM_SUSTAINED_WINDOW,
     WATCHDOG_STORM_WAKE_COOLDOWN,
 };
@@ -85,6 +86,10 @@ pub struct SessionStormAlert {
     pub burst_count: usize,
     pub window_secs: u64,
     pub triggered_at: Instant,
+    /// True when the storm included repeated `failed to create session` handshake failures
+    /// (>= 4 within 15s), distinguishing concurrent session-creation blackholes from benign
+    /// idle multiplexed connection closes (`use of closed network connection`).
+    pub severe_session_create: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +114,10 @@ fn is_direct_network_error_payload(lower: &str) -> bool {
     ]
     .iter()
     .any(|kw| lower.contains(kw))
+}
+
+fn is_severe_session_create_payload(lower: &str) -> bool {
+    lower.contains("failed to create session")
 }
 
 fn is_proxy_session_storm_payload(lower: &str) -> bool {
@@ -194,6 +203,7 @@ struct RelayErrorWindow {
 pub struct SessionStormTracker {
     direct_errors: VecDeque<Instant>,
     group_errors: HashMap<String, VecDeque<Instant>>,
+    session_create_errors: HashMap<String, VecDeque<Instant>>,
     sustained_group_errors: HashMap<String, VecDeque<Instant>>,
     last_triggered_at: HashMap<String, Instant>,
     pending_alerts: HashMap<String, SessionStormAlert>,
@@ -289,6 +299,7 @@ impl SessionStormTracker {
                 // Physical upstream internet outage detected: suppress proxy-group storm and
                 // relay-dial triggers so we never blame healthy relays/nodes for ISP disconnects.
                 self.group_errors.clear();
+                self.session_create_errors.clear();
                 self.sustained_group_errors.clear();
                 self.pending_alerts.clear();
                 self.relay_dial_errors.clear();
@@ -341,6 +352,7 @@ impl SessionStormTracker {
                             .map(|(k, _)| k.clone())
                         {
                             self.group_errors.remove(&oldest_key);
+                            self.session_create_errors.remove(&oldest_key);
                             self.sustained_group_errors.remove(&oldest_key);
                         }
                     }
@@ -365,6 +377,7 @@ impl SessionStormTracker {
                         {
                             self.sustained_group_errors.remove(&oldest_key);
                             self.group_errors.remove(&oldest_key);
+                            self.session_create_errors.remove(&oldest_key);
                         }
                     }
                 }
@@ -384,6 +397,25 @@ impl SessionStormTracker {
                     }
                 }
 
+                if !self.session_create_errors.contains_key(&group_name)
+                    && self.session_create_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS
+                {
+                    self.session_create_errors.retain(|_, q| {
+                        Self::prune_deque(q, now, WATCHDOG_STORM_SESSION_CREATE_WINDOW);
+                        !q.is_empty()
+                    });
+                    if self.session_create_errors.len() >= WATCHDOG_STORM_MAX_TRACKED_GROUPS {
+                        if let Some(oldest_key) = self
+                            .session_create_errors
+                            .iter()
+                            .min_by_key(|(_, q)| q.back().copied())
+                            .map(|(k, _)| k.clone())
+                        {
+                            self.session_create_errors.remove(&oldest_key);
+                        }
+                    }
+                }
+
                 let deque = self.group_errors.entry(group_name.clone()).or_default();
                 Self::prune_deque(deque, now, WATCHDOG_STORM_BURST_WINDOW);
                 if deque.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
@@ -391,6 +423,31 @@ impl SessionStormTracker {
                 }
                 deque.push_back(now);
                 let burst_count = deque.len();
+
+                let hits_known_relay = transport_error
+                    .and_then(|err| err.relay_endpoint())
+                    .is_some_and(|ep| self.known_relay_endpoints.contains(&ep));
+
+                let session_create_count =
+                    if is_severe_session_create_payload(&lower) && !hits_known_relay {
+                        let sc_deque = self
+                            .session_create_errors
+                            .entry(group_name.clone())
+                            .or_default();
+                        Self::prune_deque(sc_deque, now, WATCHDOG_STORM_SESSION_CREATE_WINDOW);
+                        if sc_deque.len() >= WATCHDOG_STORM_MAX_TIMESTAMPS_PER_GROUP {
+                            sc_deque.pop_front();
+                        }
+                        sc_deque.push_back(now);
+                        sc_deque.len()
+                    } else if let Some(sc_deque) = self.session_create_errors.get_mut(&group_name) {
+                        Self::prune_deque(sc_deque, now, WATCHDOG_STORM_SESSION_CREATE_WINDOW);
+                        sc_deque.len()
+                    } else {
+                        0
+                    };
+                let severe_session_create =
+                    session_create_count >= WATCHDOG_STORM_SESSION_CREATE_THRESHOLD;
 
                 let sustained = self
                     .sustained_group_errors
@@ -418,12 +475,16 @@ impl SessionStormTracker {
                 self.last_triggered_at.insert(group_name.clone(), now);
                 deque.clear();
                 sustained.clear();
+                if let Some(sc_deque) = self.session_create_errors.get_mut(&group_name) {
+                    sc_deque.clear();
+                }
 
                 let alert = SessionStormAlert {
                     group_name: group_name.clone(),
                     burst_count: effective_count,
                     window_secs,
                     triggered_at: now,
+                    severe_session_create,
                 };
                 self.pending_alerts
                     .entry(group_name)
@@ -434,6 +495,7 @@ impl SessionStormTracker {
                             existing.burst_count = alert.burst_count;
                             existing.window_secs = alert.window_secs;
                         }
+                        existing.severe_session_create |= alert.severe_session_create;
                         existing.triggered_at = alert.triggered_at;
                     })
                     .or_insert_with(|| alert.clone());
@@ -545,6 +607,7 @@ impl SessionStormTracker {
             return;
         }
         self.group_errors.remove(key);
+        self.session_create_errors.remove(key);
         self.sustained_group_errors.remove(key);
         self.pending_alerts.remove(key);
         self.last_triggered_at.insert(key.to_string(), now);
@@ -557,6 +620,7 @@ impl SessionStormTracker {
     /// exit nodes.
     pub fn reset_all_groups_after_relay_failover(&mut self, now: Instant) {
         self.group_errors.clear();
+        self.session_create_errors.clear();
         self.sustained_group_errors.clear();
         self.pending_alerts.clear();
         self.relay_dial_errors.clear();
