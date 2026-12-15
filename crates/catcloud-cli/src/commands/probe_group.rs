@@ -2840,6 +2840,7 @@ mod tests {
                     },
                 ],
                 recent_events: Vec::new(),
+                ..WatchdogStateSnapshot::default()
             },
         )
         .unwrap();

@@ -474,6 +474,8 @@ pub(super) async fn reconcile_live_group_active_nodes(
         target.active_node_id_in_db = Some(live_node.id.clone());
         group.active_node_id = Some(live_node.id.clone());
         target.prewarm_candidates.retain(|p| p.id != live_node.id);
+        st.record_group_manual_selection(&group.id, &live_node.id);
+        st.clear_group_auto_switch_into(&group.id);
         reconciled_any = true;
         st.log_app_event(
             "info",
@@ -1715,7 +1717,7 @@ pub(super) async fn run_guard_cycle(
                             &all_nodes,
                             Some(&compiled_name_map_for_log),
                         );
-                    let switch_res = commands::select_group_node_in_place_checked_internal(
+                    let switch_res = commands::select_group_node_in_place_checked_with_origin_internal(
                         app,
                         st,
                         group.id.clone(),
@@ -1723,6 +1725,7 @@ pub(super) async fn run_guard_cycle(
                         Some(guard_cfg.force_close_old_on_risk),
                         Some(active_display_name.clone()),
                         target.active_node_id_in_db.as_deref(),
+                        commands::SwitchOriginIntent::AutoFailover,
                     )
                     .await;
 

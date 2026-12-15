@@ -584,6 +584,14 @@ pub async fn apply_disk_config_hot_reload_internal(
     }
 
     prune_node_health_pool_from_db(state);
+    let reloaded_groups = state
+        .storage
+        .lock()
+        .ok()
+        .and_then(|db| db.list_multi_groups().ok());
+    if let Some(groups) = reloaded_groups {
+        state.reconcile_group_selection_origins_after_external_reload(&groups);
+    }
     sync_autostart_if_changed(&old_cfg, &final_cfg);
     sync_app_side_effects(app, state, &final_cfg);
     emit_config_updated(app, &final_cfg);

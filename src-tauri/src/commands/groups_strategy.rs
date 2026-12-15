@@ -273,6 +273,7 @@ pub async fn switch_next_best_internal(
         Some(true),
         None,
         false,
+        SwitchOriginIntent::Manual,
     )
     .await
 }
@@ -806,6 +807,23 @@ fn normalize_endpoint_host(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Explicit provenance & rapid-dud-timer intent applied atomically inside `config_transition_lock`
+/// once a group node switch succeeds, eliminating post-unlock TOCTOU races against concurrent manual
+/// user selections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwitchOriginIntent {
+    /// Explicit user / hotkey / clean-switch / manual reconcile selection: marks `Manual` and
+    /// clears `group_last_auto_switch_into`.
+    Manual,
+    /// Automatic failover / risk eviction / subscription guard onto a fallback candidate: marks
+    /// `AutoFailover` and arms `group_last_auto_switch_into` for 25s bad-backup escape.
+    AutoFailover,
+    /// Automatic background return (preaccel return / cheap-first return / slow-speed rescue onto
+    /// a non-fallback node): marks `Manual` (disarms further preaccel return) while arming
+    /// `group_last_auto_switch_into` for 25s bad-backup escape.
+    AutoReturnManual,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn select_group_node_core(
     app: &AppHandle,
@@ -817,12 +835,22 @@ async fn select_group_node_core(
     activate_group: Option<bool>,
     expected_active_node_id: Option<Option<&str>>,
     clear_runtime_cooldown: bool,
+    origin_intent: SwitchOriginIntent,
 ) -> Result<SwitchResultDto, String> {
     let _switching_guard = SwitchingActiveGuard::enter(app, state);
     let _cfg_guard = state.config_transition_lock.lock().await;
     select_group_node_locked(
-        app, state, group_id, node_id, close_old, prev_node_name_hint, activate_group,
-        expected_active_node_id, clear_runtime_cooldown, None,
+        app,
+        state,
+        group_id,
+        node_id,
+        close_old,
+        prev_node_name_hint,
+        activate_group,
+        expected_active_node_id,
+        clear_runtime_cooldown,
+        None,
+        origin_intent,
     )
     .await
 }
@@ -839,6 +867,7 @@ async fn select_group_node_locked(
     expected_active_node_id: Option<Option<&str>>,
     clear_runtime_cooldown: bool,
     expected_version: Option<TopologyVersion>,
+    origin_intent: SwitchOriginIntent,
 ) -> Result<SwitchResultDto, String> {
     let prev_cfg = state.snapshot_config();
     let (version, topology) = state.routing_snapshot();
@@ -1228,11 +1257,29 @@ async fn select_group_node_locked(
         }
     }
 
-    if clear_runtime_cooldown && !persist_only {
-        // Explicit user manual selection lifts in-memory storm/backoff cooldown for immediate
-        // use without erasing persisted 24-hour SQLite instability history.
-        if let Ok(mut pool) = state.node_health_pool.write() {
-            pool.force_clear_node(&target_node.id);
+    if !persist_only {
+        if clear_runtime_cooldown {
+            // Explicit user manual selection lifts in-memory storm/backoff cooldown for immediate
+            // use without erasing persisted 24-hour SQLite instability history.
+            if let Ok(mut pool) = state.node_health_pool.write() {
+                pool.force_clear_node(&target_node.id);
+            }
+        }
+        // Atomically apply provenance & rapid-dud state while still holding `config_transition_lock`,
+        // preventing any TOCTOU overwrite against a concurrent manual selection right after unlock.
+        match origin_intent {
+            SwitchOriginIntent::Manual => {
+                state.record_group_manual_selection(&group.id, &target_node.id);
+                state.clear_group_auto_switch_into(&group.id);
+            }
+            SwitchOriginIntent::AutoFailover => {
+                state.record_group_auto_failover_node(&group.id, &target_node.id);
+                state.record_group_auto_switch_into(&group.id, &target_node.id);
+            }
+            SwitchOriginIntent::AutoReturnManual => {
+                state.record_group_manual_selection(&group.id, &target_node.id);
+                state.record_group_auto_switch_into(&group.id, &target_node.id);
+            }
         }
     }
 
@@ -1301,6 +1348,7 @@ pub async fn select_group_node_internal(
         Some(true),
         None,
         true,
+        SwitchOriginIntent::Manual,
     )
     .await
 }
@@ -1326,15 +1374,16 @@ pub async fn select_group_node_in_place_internal(
         Some(false),
         None,
         false,
+        SwitchOriginIntent::Manual,
     )
     .await
 }
 
 
-/// Atomic compare-and-swap variant of `select_group_node_in_place_internal` that verifies
-/// `group.active_node_id == expected_active_node_id` AFTER acquiring `config_transition_lock`,
-/// preventing TOCTOU races against concurrent manual node switches.
-pub async fn select_group_node_in_place_checked_internal(
+/// Atomic compare-and-swap variant of `select_group_node_in_place_internal` with explicit
+/// `origin_intent` applied inside `config_transition_lock`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn select_group_node_in_place_checked_with_origin_internal(
     app: &AppHandle,
     state: &AppState,
     group_id: String,
@@ -1342,6 +1391,7 @@ pub async fn select_group_node_in_place_checked_internal(
     close_old: Option<bool>,
     prev_node_name_hint: Option<String>,
     expected_active_node_id: Option<&str>,
+    origin_intent: SwitchOriginIntent,
 ) -> Result<SwitchResultDto, String> {
     select_group_node_core(
         app,
@@ -1353,6 +1403,7 @@ pub async fn select_group_node_in_place_checked_internal(
         Some(false),
         Some(expected_active_node_id),
         false,
+        origin_intent,
     )
     .await
 }
@@ -1382,6 +1433,7 @@ pub(crate) async fn switch_watchdog_route_checked(
         Some(expected_active_node_id),
         false,
         Some(version),
+        SwitchOriginIntent::AutoFailover,
     )
     .await
 }
@@ -1493,6 +1545,8 @@ pub async fn circuit_break_group_to_reject_internal(
     }
 
     state.reset_session_storm_for_group(&compiled_group_name);
+    state.clear_group_selection_origin(group_id);
+    state.clear_group_auto_switch_into(group_id);
     emit_groups_updated(app);
     crate::commands::emit_runtime_snapshot(app, state);
     crate::commands::refresh_tray(app, state);
@@ -1727,6 +1781,7 @@ pub async fn switch_to_clean_node(
                 Some(true),
                 None,
                 false,
+                SwitchOriginIntent::Manual,
             )
             .await?
         };
@@ -1894,6 +1949,7 @@ pub async fn reconcile_group_best_node_internal(
         None,
         None,
         false,
+        SwitchOriginIntent::Manual,
     )
     .await
 }
@@ -1920,6 +1976,7 @@ pub async fn reconcile_group_best_node_for_subscription_guard_internal(
         None,
         Some(reason_zh),
         true,
+        SwitchOriginIntent::AutoFailover,
     )
     .await
 }
@@ -1934,6 +1991,7 @@ async fn reconcile_group_best_node_locked(
     close_old: Option<bool>,
     reason_override: Option<&str>,
     allow_unavailable_shared_front: bool,
+    origin_intent: SwitchOriginIntent,
 ) -> Result<Option<SwitchResultDto>, String> {
     let live = sync_live_core && state.adapter.has_live_controller().await;
     let (_, topology) = state.routing_snapshot();
@@ -2041,9 +2099,24 @@ async fn reconcile_group_best_node_locked(
             Some(decision.from_node_id.as_deref()),
             false,
             None,
+            origin_intent,
         )
         .await?
     } else {
+        match origin_intent {
+            SwitchOriginIntent::Manual => {
+                state.record_group_manual_selection(group_id, &decision.to_node_id);
+                state.clear_group_auto_switch_into(group_id);
+            }
+            SwitchOriginIntent::AutoFailover => {
+                state.record_group_auto_failover_node(group_id, &decision.to_node_id);
+                state.record_group_auto_switch_into(group_id, &decision.to_node_id);
+            }
+            SwitchOriginIntent::AutoReturnManual => {
+                state.record_group_manual_selection(group_id, &decision.to_node_id);
+                state.record_group_auto_switch_into(group_id, &decision.to_node_id);
+            }
+        }
         result
     };
     let closed_connections = result.closed_connections;
@@ -2159,6 +2232,7 @@ pub async fn select_group_node(
         activate_group,
         None,
         true,
+        SwitchOriginIntent::Manual,
     )
     .await
 }
@@ -2204,7 +2278,18 @@ pub async fn set_active_group(
     let reconciled = if chain_switch::has_live_dependents(&topology, &trimmed) {
         None
     } else {
-        reconcile_group_best_node_locked(&app, &state, &trimmed, !changed, false, Some(false), None, false).await?
+        reconcile_group_best_node_locked(
+            &app,
+            &state,
+            &trimmed,
+            !changed,
+            false,
+            Some(false),
+            None,
+            false,
+            SwitchOriginIntent::Manual,
+        )
+        .await?
     };
 
     let (prev_main_route, target_active_node_id) = {
@@ -2483,6 +2568,14 @@ pub async fn upsert_multi_group(
             ));
         }
     }
+    if group.active_node_id != prev_active_id {
+        if let Some(ref nid) = group.active_node_id {
+            state.record_group_manual_selection(&group.id, nid);
+        } else {
+            state.clear_group_selection_origin(&group.id);
+        }
+        state.clear_group_auto_switch_into(&group.id);
+    }
     let (_, topology) = state.routing_snapshot();
     if group.active_node_id != prev_active_id
         && !chain_switch::has_live_dependents(&prev_topology, group.id.trim())
@@ -2677,6 +2770,8 @@ pub async fn delete_multi_group(
         if let Ok(mut pool) = state.node_health_pool.write() {
             pool.remove_group_cursor(&group_id);
         }
+        state.clear_group_selection_origin(&group_id);
+        state.clear_group_auto_switch_into(&group_id);
         let latest_cfg = state.snapshot_config();
         emit_config_updated(&app, &latest_cfg);
         emit_groups_updated(&app);
@@ -2925,6 +3020,14 @@ pub async fn update_multi_group_members(
                 .close_connections_for_group_or_node(Some(&updated.name), prev_target)
                 .await;
         }
+    }
+    if active_changed {
+        if let Some(ref nid) = updated.active_node_id {
+            state.record_group_manual_selection(&updated.id, nid);
+        } else {
+            state.clear_group_selection_origin(&updated.id);
+        }
+        state.clear_group_auto_switch_into(&updated.id);
     }
     let cfg = state.snapshot_config();
     sync_tray_and_window_side_effects(&app, &state, &cfg);

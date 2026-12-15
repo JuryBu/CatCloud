@@ -21,7 +21,10 @@ mod tests;
 
 pub(crate) use preaccel_guard::sync_enabled_relay_endpoints_from_db;
 pub(crate) use chain_runtime::{ChainRuntime, LivePreAccelRelayGuidance};
-pub(crate) use policy::disambiguate_node_display_name_with_map;
+pub(crate) use policy::{
+    disambiguate_node_display_name_with_map, first_route_entry, is_unaccelerated_fallback_active,
+    node_uses_domestic_preaccel,
+};
 pub(crate) use runner::spawn_group_strategy_watchdog;
 pub use storm::{RelayDialAlert, SessionStormAlert, SessionStormTracker};
 

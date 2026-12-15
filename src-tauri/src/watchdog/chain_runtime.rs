@@ -575,6 +575,17 @@ impl ChainRuntime {
         }
     }
 
+    /// Return `true` if the latest recorded pre-acceleration guard state is `degraded_direct`,
+    /// regardless of snapshot age so stale guidance (> 180s) can never fail-open and whitewash a
+    /// live `DIRECT` fallback into "healthy preaccel".
+    pub(crate) fn last_known_degraded_direct(&self) -> bool {
+        self.relay
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|snap| snap.degraded_direct))
+            .unwrap_or(false)
+    }
+
     /// Return fresh (`<= max_age`) runtime domestic relay guidance for isolated probes, or `None`
     /// if neither selection state nor samples are fresh. Expired samples are never trusted even
     /// when a recent selection transition occurred.

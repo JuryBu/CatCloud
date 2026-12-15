@@ -32,6 +32,7 @@ use catcloud_core::models::AppConfig;
 use catcloud_core::models::CoreLogLevel;
 use catcloud_core::models::GlobalPreAccelScope;
 use catcloud_core::models::MemoryLimitTier;
+use catcloud_core::models::MultiGroup;
 use catcloud_core::models::PersonalizationConfig;
 use catcloud_core::models::PreAccelConfig;
 use catcloud_core::models::PreAccelDispatchStrategy;
@@ -51,6 +52,7 @@ use catcloud_core::preaccel::global_tunnel::GlobalPreAccelManager;
 use catcloud_core::preaccel::global_tunnel::GlobalPreAccelStatus;
 use catcloud_core::process_guard::JobGuard;
 use catcloud_core::storage::Storage;
+use catcloud_core::strategy::health_pool::GroupSelectionOriginRecord;
 use catcloud_core::strategy::health_pool::NodeHealthHintDto;
 use catcloud_core::strategy::health_pool::NodeHealthPool;
 use catcloud_core::strategy::health_pool::RuntimeDualHealth;
@@ -210,6 +212,17 @@ pub struct AppState {
     pub third_party_tun_conflict: RwLock<Option<String>>,
     /// Shared per-group automatic switch cooldown timestamps across watchdog & storm-guard paths.
     pub group_last_auto_switch_at: RwLock<HashMap<String, Instant>>,
+    /// Shared per-group `(node_id, switched_at)` timestamp written by ALL automatic switch paths
+    /// (`watchdog`, `account_guard`, `pool_maintenance`) so watchdog's 25s rapid bad-backup escape
+    /// remains armed immediately after background preaccel return or slow-speed switches.
+    pub group_last_auto_switch_into: RwLock<HashMap<String, (String, Instant)>>,
+    /// Persisted provenance of each group's active node selection (`AutoFailover` vs `Manual`),
+    /// loaded once from `watchdog-state.json` at startup and synced atomically on every transition.
+    pub group_selection_origins: RwLock<HashMap<String, GroupSelectionOriginRecord>>,
+    /// Monotonic revision assigned under `group_selection_origins.write()` so concurrent disk
+    /// writes under `watchdog_snapshot.lock()` never overwrite newer origin state out-of-order.
+    group_selection_origins_rev: AtomicU64,
+    group_selection_origins_persisted_rev: AtomicU64,
     pub started_at: Instant,
     pub app_started_at: Instant,
     /// In-memory `(was_sys_proxy, was_eff_tun)` takeover combination captured before power-off
@@ -473,6 +486,11 @@ impl AppState {
         let initial_log_level = cfg.log_level.clone();
         let initial_guard_status = AccountGuardStatusDto::initial_for_config(&cfg.account_guard);
         let (account_guard_round_tx, _account_guard_round_rx) = tokio::sync::watch::channel(0u64);
+        let initial_watchdog_snapshot = read_watchdog_state_snapshot(&paths.root_data_dir);
+        let initial_selection_origins = initial_watchdog_snapshot
+            .as_ref()
+            .map(|s| s.group_selection_origins.clone())
+            .unwrap_or_default();
         let started_now = Instant::now();
         Self {
             paths,
@@ -530,6 +548,10 @@ impl AppState {
             tun_fallback_reason: RwLock::new(None),
             third_party_tun_conflict: RwLock::new(None),
             group_last_auto_switch_at: RwLock::new(HashMap::new()),
+            group_last_auto_switch_into: RwLock::new(HashMap::new()),
+            group_selection_origins: RwLock::new(initial_selection_origins),
+            group_selection_origins_rev: AtomicU64::new(0),
+            group_selection_origins_persisted_rev: AtomicU64::new(0),
             started_at: started_now,
             app_started_at: started_now,
             power_off_takeover_memory: Mutex::new(None),
@@ -555,7 +577,7 @@ impl AppState {
             account_guard_round_tx,
             account_guard_manual_waiters: Mutex::new(Vec::new()),
             account_guard_status: RwLock::new(initial_guard_status),
-            watchdog_snapshot: Mutex::new(None),
+            watchdog_snapshot: Mutex::new(initial_watchdog_snapshot),
             recently_switched_out_until: RwLock::new(HashMap::new()),
             active_im_bypass_cidrs: RwLock::new(Vec::new()),
         }
@@ -1150,6 +1172,250 @@ impl AppState {
             .ok()
             .and_then(|guard| guard.get(trimmed).copied())
             .map(|ts| ts.elapsed())
+    }
+
+    pub fn record_group_auto_switch_into(&self, group_id: &str, node_id: &str) {
+        let gid = group_id.trim();
+        let nid = node_id.trim();
+        if gid.is_empty() || nid.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.group_last_auto_switch_into.write() {
+            guard.insert(gid.to_string(), (nid.to_string(), Instant::now()));
+        }
+    }
+
+    pub fn clear_group_auto_switch_into(&self, group_id: &str) {
+        let gid = group_id.trim();
+        if gid.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.group_last_auto_switch_into.write() {
+            guard.remove(gid);
+        }
+    }
+
+    pub fn group_last_auto_switch_into_elapsed(
+        &self,
+        group_id: &str,
+        active_node_id: &str,
+        now: Instant,
+    ) -> Option<Duration> {
+        let gid = group_id.trim();
+        let nid = active_node_id.trim();
+        if gid.is_empty() || nid.is_empty() {
+            return None;
+        }
+        self.group_last_auto_switch_into
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(gid).cloned())
+            .filter(|(recorded, _)| recorded == nid)
+            .map(|(_, ts)| now.saturating_duration_since(ts))
+    }
+
+    /// Persist the authoritative `group_selection_origins` map into `watchdog-state.json` WITHOUT
+    /// touching `updated_at` or `cooldown_nodes` so non-watchdog writes never revive expired
+    /// cooldown timers. Always called strictly AFTER releasing `self.group_selection_origins` lock,
+    /// using the monotonic `rev` assigned under the write lock to discard stale out-of-order writes.
+    fn persist_group_selection_origins(
+        &self,
+        rev: u64,
+        origins: HashMap<String, GroupSelectionOriginRecord>,
+    ) {
+        let Ok(mut slot) = self.watchdog_snapshot.lock() else {
+            return;
+        };
+        if rev <= self
+            .group_selection_origins_persisted_rev
+            .load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let snap = slot.get_or_insert_with(|| {
+            read_watchdog_state_snapshot(&self.paths.root_data_dir).unwrap_or_default()
+        });
+        if snap.group_selection_origins != origins {
+            snap.group_selection_origins = origins;
+            let _ = write_watchdog_state_snapshot(&self.paths.root_data_dir, snap);
+        }
+        self.group_selection_origins_persisted_rev
+            .store(rev, Ordering::SeqCst);
+    }
+
+    pub fn record_group_auto_failover_node(&self, group_id: &str, node_id: &str) {
+        let gid = group_id.trim();
+        let nid = node_id.trim();
+        if gid.is_empty() || nid.is_empty() {
+            return;
+        }
+        let next = GroupSelectionOriginRecord::AutoFailover(nid.to_string());
+        let (rev, snapshot) = {
+            let Ok(mut guard) = self.group_selection_origins.write() else {
+                return;
+            };
+            if guard.get(gid) == Some(&next) {
+                return;
+            }
+            guard.insert(gid.to_string(), next);
+            let rev = self
+                .group_selection_origins_rev
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            (rev, guard.clone())
+        };
+        self.persist_group_selection_origins(rev, snapshot);
+    }
+
+    pub fn record_group_manual_selection(&self, group_id: &str, node_id: &str) {
+        let gid = group_id.trim();
+        let nid = node_id.trim();
+        if gid.is_empty() || nid.is_empty() {
+            return;
+        }
+        let next = GroupSelectionOriginRecord::Manual(nid.to_string());
+        let (rev, snapshot) = {
+            let Ok(mut guard) = self.group_selection_origins.write() else {
+                return;
+            };
+            if guard.get(gid) == Some(&next) {
+                return;
+            }
+            guard.insert(gid.to_string(), next);
+            let rev = self
+                .group_selection_origins_rev
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            (rev, guard.clone())
+        };
+        self.persist_group_selection_origins(rev, snapshot);
+    }
+
+    pub fn clear_group_selection_origin(&self, group_id: &str) {
+        let gid = group_id.trim();
+        if gid.is_empty() {
+            return;
+        }
+        let (rev, snapshot) = {
+            let Ok(mut guard) = self.group_selection_origins.write() else {
+                return;
+            };
+            if guard.remove(gid).is_none() {
+                return;
+            }
+            let rev = self
+                .group_selection_origins_rev
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            (rev, guard.clone())
+        };
+        self.persist_group_selection_origins(rev, snapshot);
+    }
+
+    /// Reconcile persisted selection origins after an external disk/CLI hot reload (must be called
+    /// strictly AFTER releasing `storage.lock()`): any group whose persisted `active_node_id`
+    /// differs from an existing `AutoFailover` node — or has no recorded origin — is marked
+    /// `Manual` and persisted so external CLI overrides are never reverted by preaccel return.
+    pub fn reconcile_group_selection_origins_after_external_reload(&self, groups: &[MultiGroup]) {
+        let changed_snapshot = {
+            let Ok(mut guard) = self.group_selection_origins.write() else {
+                return;
+            };
+            let before = guard.clone();
+            let valid_ids: HashSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
+            guard.retain(|gid, _| valid_ids.contains(gid.as_str()));
+            for g in groups {
+                let Some(active_id) = g
+                    .active_node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    guard.remove(&g.id);
+                    continue;
+                };
+                match guard.get(&g.id) {
+                    Some(GroupSelectionOriginRecord::AutoFailover(nid)) if nid == active_id => {}
+                    Some(GroupSelectionOriginRecord::Manual(nid)) if nid == active_id => {}
+                    _ => {
+                        guard.insert(
+                            g.id.clone(),
+                            GroupSelectionOriginRecord::Manual(active_id.to_string()),
+                        );
+                    }
+                }
+            }
+            (*guard != before).then(|| {
+                let rev = self
+                    .group_selection_origins_rev
+                    .fetch_add(1, Ordering::SeqCst)
+                    .wrapping_add(1);
+                (rev, guard.clone())
+            })
+        };
+        if let Some((rev, snapshot)) = changed_snapshot {
+            self.persist_group_selection_origins(rev, snapshot);
+        }
+    }
+
+    /// O(1) lock-light fast-path check indicating whether ANY multi-group currently has an
+    /// `AutoFailover` active-node provenance, avoiding unnecessary SQLite scans during steady state.
+    pub fn has_any_auto_failover_group(&self) -> bool {
+        self.group_selection_origins.read().ok().is_some_and(|guard| {
+            guard
+                .values()
+                .any(|origin| matches!(origin, GroupSelectionOriginRecord::AutoFailover(_)))
+        })
+    }
+
+    /// Return the currently recorded `AutoFailover` node ID for `group_id`, if any.
+    pub fn group_auto_failover_node(&self, group_id: &str) -> Option<String> {
+        let gid = group_id.trim();
+        if gid.is_empty() {
+            return None;
+        }
+        self.group_selection_origins.read().ok().and_then(|guard| {
+            match guard.get(gid) {
+                Some(GroupSelectionOriginRecord::AutoFailover(nid)) => Some(nid.clone()),
+                _ => None,
+            }
+        })
+    }
+
+    /// Snapshot all `(group_id, node_id)` pairs currently in `AutoFailover` provenance.
+    pub fn auto_failover_group_nodes(&self) -> HashMap<String, String> {
+        self.group_selection_origins
+            .read()
+            .ok()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter_map(|(gid, origin)| match origin {
+                        GroupSelectionOriginRecord::AutoFailover(nid) => {
+                            Some((gid.clone(), nid.clone()))
+                        }
+                        GroupSelectionOriginRecord::Manual(_) => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` ONLY when `group_id`'s authoritative persisted provenance matches
+    /// `AutoFailover(active_node_id)`. Fails closed (`false`) on `Manual`, `None`, or mismatched
+    /// node IDs — never guessing from historical decision logs.
+    pub fn is_group_active_auto_failover(&self, group_id: &str, active_node_id: &str) -> bool {
+        let gid = group_id.trim();
+        let nid = active_node_id.trim();
+        if gid.is_empty() || nid.is_empty() {
+            return false;
+        }
+        self.group_selection_origins.read().ok().is_some_and(|guard| {
+            matches!(
+                guard.get(gid),
+                Some(GroupSelectionOriginRecord::AutoFailover(recorded)) if recorded == nid
+            )
+        })
     }
 
     pub fn core_session_generation(&self) -> u64 {

@@ -722,7 +722,7 @@ pub(super) fn prioritize_watchdog_failover_candidates_with_relays(
     )
 }
 
-fn first_route_entry<'a>(
+pub(crate) fn first_route_entry<'a>(
     candidate: &'a ProxyNode,
     nodes: &HashMap<&str, &'a ProxyNode>,
     topology: &CompiledRoutingTopology,
@@ -747,6 +747,69 @@ fn first_route_entry<'a>(
         }
     }
     None
+}
+
+/// Returns `true` when `candidate` (or its resolved chain-entry front node) is actively bound to
+/// domestic pre-acceleration (`GlobalPreAccel` or `AffinityPreAccel`) in the compiled routing
+/// topology. Returns `false` fail-closed when `topology.bindings` is empty or the entry resolves
+/// to `Direct` / `Unresolved`.
+pub(crate) fn node_uses_domestic_preaccel(
+    candidate: &ProxyNode,
+    nodes: &HashMap<&str, &ProxyNode>,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+) -> bool {
+    if topology.bindings.is_empty() {
+        return false;
+    }
+    let Some(entry) = first_route_entry(candidate, nodes, topology, groups) else {
+        return false;
+    };
+    matches!(
+        topology.bindings.get(&entry.id),
+        Some(CompiledDialerBinding::GlobalPreAccel | CompiledDialerBinding::AffinityPreAccel(_))
+    )
+}
+
+/// Returns `true` when domestic pre-acceleration is live & healthy, `topology` is populated, and
+/// `active_node` currently bypasses pre-acceleration as an unaccelerated fallback (e.g.
+/// `entry_direct_verified` bare-direct `[A]` node or UDP-only fallback), while strictly:
+/// - failing closed (`false`) on empty topology, missing binding, or `Unresolved` binding;
+/// - respecting explicit user opt-out (`preaccel_override == Some(false)`) on EITHER `active_node`
+///   or its resolved entry node;
+/// - protecting true domestic `:443` IEPL/IPLC entries (`is_443_native && entry_is_cn == Some(true)
+///   && !entry_direct_verified && !is_udp_only_transport()`), which intentionally skip domestic
+///   pre-acceleration and share first-tier priority with pre-accelerated primaries.
+pub(crate) fn is_unaccelerated_fallback_active(
+    active_node: &ProxyNode,
+    nodes: &HashMap<&str, &ProxyNode>,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+    preaccel_live_healthy: bool,
+) -> bool {
+    if !preaccel_live_healthy || topology.bindings.is_empty() {
+        return false;
+    }
+    if active_node.preaccel_override == Some(false) {
+        return false;
+    }
+    let Some(entry) = first_route_entry(active_node, nodes, topology, groups) else {
+        return false;
+    };
+    if entry.preaccel_override == Some(false) {
+        return false;
+    }
+    if !matches!(
+        topology.bindings.get(&entry.id),
+        Some(CompiledDialerBinding::Direct)
+    ) {
+        return false;
+    }
+    let is_native_cn_443_iepl = entry.is_443_native
+        && entry.entry_is_cn == Some(true)
+        && !entry.entry_direct_verified
+        && !entry.is_udp_only_transport();
+    !is_native_cn_443_iepl
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

@@ -761,6 +761,12 @@ pub async fn delete_node(
         }
     }
     let cleaned_count = deleted.affected_chain_refs.len();
+    for prev_group in &deleted.prev_affected_groups {
+        if prev_group.active_node_id.as_deref() == Some(deleted.old_node.id.as_str()) {
+            state.clear_group_selection_origin(&prev_group.id);
+            state.clear_group_auto_switch_into(&prev_group.id);
+        }
+    }
     prune_node_health_pool_from_db(&state);
     state.log_app_event(
         "info",
@@ -3229,7 +3235,7 @@ fn reconcile_groups_off_unavailable_active_before_reload(state: &AppState) {
     let health_pool = state.snapshot_node_health_pool();
     let now_inst = std::time::Instant::now();
     let now_utc = Utc::now();
-    let rotated: Vec<(String, String, String, String)> = {
+    let rotated: Vec<(String, String, String, String, Option<String>, String)> = {
         let Ok(db) = state.storage.lock() else {
             return;
         };
@@ -3290,9 +3296,11 @@ fn reconcile_groups_off_unavailable_active_before_reload(state: &AppState) {
                         .is_ok()
                 {
                     rotated.push((
+                        group.id.clone(),
                         group.name.clone(),
                         dec.from_node_name,
                         dec.to_node_name,
+                        group.active_node_id.clone(),
                         reason_zh,
                     ));
                 }
@@ -3300,7 +3308,14 @@ fn reconcile_groups_off_unavailable_active_before_reload(state: &AppState) {
         }
         rotated
     };
-    for (gname, from_name, to_name, reason_zh) in rotated {
+    for (gid, gname, from_name, to_name, next_id, reason_zh) in rotated {
+        if let Some(nid) = next_id {
+            state.record_group_auto_failover_node(&gid, &nid);
+            state.record_group_auto_switch_into(&gid, &nid);
+        } else {
+            state.clear_group_selection_origin(&gid);
+            state.clear_group_auto_switch_into(&gid);
+        }
         state.log_app_event(
             "info",
             "订阅守护",

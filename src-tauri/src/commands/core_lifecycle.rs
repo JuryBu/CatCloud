@@ -381,12 +381,14 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
         msg
     })?;
 
-    let (nodes, groups, relays) = {
+    let (nodes, groups, relays, startup_switches) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
         let nodes = db.list_nodes().map_err(|e| e.to_string())?;
         let mut groups = db.list_multi_groups().map_err(|e| e.to_string())?;
         let relays = db.list_preaccel_relays(false).map_err(|e| e.to_string())?;
 
+        let mut startup_switches: Vec<(String, String, String, String, Option<String>, String)> =
+            Vec::new();
         // Before compiling runtime YAML, sanitize ghost active_node_id on all groups and
         // reconcile best healthy candidates for the active group & independent-routing groups.
         if !nodes.is_empty() && !groups.is_empty() {
@@ -407,7 +409,6 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
             let subs = db.list_subscriptions().unwrap_or_default();
             let all_groups_snap = groups.clone();
             let now_utc = chrono::Utc::now();
-            let mut startup_switches: Vec<(String, String, String, String)> = Vec::new();
             for group in &mut groups {
                 let (effective_nodes, _) = effective_nodes_for_group_selection(
                     group,
@@ -476,14 +477,16 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                         .map(|n| n.name.clone())
                         .unwrap_or_else(|| "未选".to_string());
                     startup_switches.push((
+                        group.id.clone(),
                         group.name.clone(),
                         from_name,
                         to_name,
+                        group.active_node_id.clone(),
                         switch_reason.unwrap_or_else(|| "启动时按组策略校正最优节点".to_string()),
                     ));
                 }
             }
-            for (gname, from_name, to_name, reason) in &startup_switches {
+            for (_, gname, from_name, to_name, _, reason) in &startup_switches {
                 state.log_app_event(
                     "info",
                     "节点切换",
@@ -494,8 +497,16 @@ async fn start_core_locked(app: &AppHandle, state: &AppState) -> Result<CoreRunt
                 emit_groups_updated(app);
             }
         }
-        (nodes, groups, relays)
+        (nodes, groups, relays, startup_switches)
     };
+    for (gid, _, _, _, next_id, _) in startup_switches {
+        if let Some(nid) = next_id {
+            state.record_group_manual_selection(&gid, &nid);
+        } else {
+            state.clear_group_selection_origin(&gid);
+        }
+        state.clear_group_auto_switch_into(&gid);
+    }
     let (extra_rules, extra_filters) = {
         let tracker = state.campus_tracker.lock().map_err(|e| e.to_string())?;
         (

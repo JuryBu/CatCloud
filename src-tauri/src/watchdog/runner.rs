@@ -852,10 +852,22 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     let local_cooldown_elapsed = local_elapsed.is_none_or(|e| e >= cooldown);
                     let shared_cooldown_elapsed = shared_elapsed.is_none_or(|e| e >= cooldown);
                     let cooldown_elapsed = local_cooldown_elapsed && shared_cooldown_elapsed;
-                    let switched_into_active_elapsed = last_actual_switch_into_node
+                    let local_switched_in_elapsed = last_actual_switch_into_node
                         .get(&group.id)
                         .filter(|(nid, _)| nid == &active_node.id)
                         .map(|(_, ts)| now_tick.saturating_duration_since(*ts));
+                    let shared_switched_in_elapsed = st.group_last_auto_switch_into_elapsed(
+                        &group.id,
+                        &active_node.id,
+                        now_tick,
+                    );
+                    let switched_into_active_elapsed =
+                        match (local_switched_in_elapsed, shared_switched_in_elapsed) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
                     let required_failures = commands::group_watchdog_failure_threshold(&group);
 
                     let mut cur_fails = consecutive_fail_counts.get(&group.id).copied().unwrap_or(0);
@@ -1269,6 +1281,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     let now_utc = chrono::Utc::now();
                                     last_auto_switch_at.insert(gid.clone(), now_inst);
                                     last_actual_switch_into_node.remove(&gid);
+                                    st.clear_group_auto_switch_into(&gid);
                                     storm_strikes.remove(&(gid.clone(), active_node.id.clone()));
                                     st.record_group_auto_switch(&gid);
                                     if latest_group.fallback_policy
@@ -1959,6 +1972,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     // passed right now. Enter regular cooldown instead.
                                     last_auto_switch_at.insert(gid.clone(), Instant::now());
                                     last_actual_switch_into_node.remove(&gid);
+                                    st.clear_group_auto_switch_into(&gid);
                                     storm_strikes.remove(&(gid.clone(), active_node.id.clone()));
                                     st.record_group_auto_switch(&gid);
                                     st.log_app_event(
@@ -1973,6 +1987,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     consecutive_degraded_counts.remove(&gid);
                                     storm_strikes.remove(&(gid.clone(), active_node.id.clone()));
                                     last_actual_switch_into_node.remove(&gid);
+                                    st.clear_group_auto_switch_into(&gid);
                                     let now = Instant::now();
                                     let now_utc = chrono::Utc::now();
                                     let backoff_until = now + ALL_CANDIDATES_FAILED_BACKOFF;
@@ -2062,6 +2077,7 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                                     || !rejected_dirty_backup_ids.is_empty())
                             {
                                 last_actual_switch_into_node.remove(&gid);
+                                st.clear_group_auto_switch_into(&gid);
                                 storm_strikes.remove(&(gid.clone(), active_node.id.clone()));
                                 st.log_app_event(
                                     "info",

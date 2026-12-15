@@ -1139,6 +1139,16 @@ pub struct WatchdogCooldownNodeEntry {
     pub reason: String,
 }
 
+/// Persisted provenance of a multi-group's active node selection so zero-downtime shell swaps
+/// and restarts strictly preserve manual user selections while retaining auto-failover eligibility
+/// for graceful pre-acceleration return without guessing from historical decision logs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "node_id", rename_all = "snake_case")]
+pub enum GroupSelectionOriginRecord {
+    AutoFailover(String),
+    Manual(String),
+}
+
 /// Persisted observability snapshot of background watchdog state and recent decisions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct WatchdogStateSnapshot {
@@ -1151,6 +1161,9 @@ pub struct WatchdogStateSnapshot {
     /// Most recent watchdog decision events, capped at [`MAX_WATCHDOG_RECENT_EVENTS`] (20).
     #[serde(default)]
     pub recent_events: Vec<WatchdogDecisionEvent>,
+    /// Persisted per-group active-node selection provenance (`group_id -> origin`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub group_selection_origins: HashMap<String, GroupSelectionOriginRecord>,
 }
 
 impl WatchdogStateSnapshot {
@@ -1540,6 +1553,7 @@ mod tests {
                 reason: "连续探测超时，冷却退避中（第 1 阶，剩余 55s）".to_string(),
             }],
             recent_events: Vec::new(),
+            ..WatchdogStateSnapshot::default()
         };
 
         for idx in 0..25 {
