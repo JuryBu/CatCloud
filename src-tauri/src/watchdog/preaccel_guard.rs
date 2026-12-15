@@ -1206,6 +1206,7 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
     healthy_affinity_relays: &HashSet<String>,
     context_label: &str,
     always_second_pass: bool,
+    departed_global_egresses: &[&str],
 ) -> usize {
     if !st.adapter.has_live_controller().await {
         return 0;
@@ -1226,7 +1227,8 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
     }
 
     let affected: HashSet<String> = effective_faulty.iter().cloned().collect();
-    st.reset_relay_path_storms(&affected);
+    st.reset_relay_path_storms_with_departed_list(&affected, departed_global_egresses);
+    st.suppress_planned_closes();
     let mut already_closed: HashSet<String> = HashSet::new();
     let first_pass = close_guard_zombie_connections_once(
         st,
@@ -1260,7 +1262,7 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
     let closed = first_pass + second_pass;
 
     if closed > 0 {
-        st.reset_relay_path_storms(&affected);
+        st.reset_relay_path_storms_with_departed_list(&affected, departed_global_egresses);
         let only_degraded_direct = effective_faulty
             .iter()
             .all(|name| name == PREACCEL_DEGRADED_DIRECT_TOKEN);
@@ -2466,6 +2468,19 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     } else {
                         "检测到备用/亲和中转已超时失效".to_string()
                     };
+                    let mut departed_hints: Vec<&str> = Vec::new();
+                    if faulty_relays
+                        .iter()
+                        .any(|r| r == PREACCEL_DEGRADED_DIRECT_TOKEN)
+                    {
+                        departed_hints.push("DIRECT");
+                    }
+                    if let Some(prev) = prev_observed_actual_relay
+                        .as_deref()
+                        .filter(|name| !is_control_proxy_entry(name))
+                    {
+                        departed_hints.push(prev);
+                    }
                     let closed = drain_guard_zombie_connections_for_faulty_relays(
                         st,
                         &faulty_relays,
@@ -2473,6 +2488,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         &healthy_affinity_relays,
                         &context_label,
                         only_degraded_direct,
+                        &departed_hints,
                     )
                     .await;
                     if closed > 0 {
@@ -2517,6 +2533,35 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             true,
                         );
                     guard_state.last_observed_actual_relay = Some(to_relay.clone());
+                    let mut departed_hints: Vec<&str> = Vec::new();
+                    if from_degraded_direct {
+                        departed_hints.push("DIRECT");
+                    } else {
+                        for cand in [
+                            (!is_control_proxy_entry(&from_target)).then_some(from_target.as_str()),
+                            snapshot
+                                .effective_relay_name
+                                .as_deref()
+                                .filter(|name| !is_control_proxy_entry(name)),
+                            prev_observed_actual_relay
+                                .as_deref()
+                                .filter(|name| !is_control_proxy_entry(name)),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            if !departed_hints.contains(&cand) {
+                                departed_hints.push(cand);
+                            }
+                        }
+                    }
+                    if !faulty_relays.is_empty() {
+                        let pre_affected: HashSet<String> = faulty_relays.iter().cloned().collect();
+                        st.reset_relay_path_storms_with_departed_list(
+                            &pre_affected,
+                            &departed_hints,
+                        );
+                    }
                     st.chain_runtime.update_relay_selection(
                         Some(to_relay.clone()),
                         false,
@@ -2537,6 +2582,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             &healthy_affinity_relays,
                             &drain_label,
                             from_faulty_relay || from_degraded_direct,
+                            &departed_hints,
                         )
                         .await;
                         if closed > 0 && (from_faulty_relay || from_degraded_direct) {
@@ -2595,6 +2641,43 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             &healthy_affinity_relays,
                             false,
                         );
+                    let mut departed_hints: Vec<&str> = Vec::new();
+                    for cand in [
+                        snapshot
+                            .effective_relay_name
+                            .as_deref()
+                            .filter(|name| !is_control_proxy_entry(name)),
+                        prev_observed_actual_relay
+                            .as_deref()
+                            .filter(|name| !is_control_proxy_entry(name)),
+                        (!is_control_proxy_entry(&from_target)).then_some(from_target.as_str()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if !departed_hints.contains(&cand) {
+                            departed_hints.push(cand);
+                        }
+                    }
+                    // Entire physical relay pool is degrading to DIRECT: include all concrete
+                    // faulty relay names so post-switch drain storm resets remain confirmed even
+                    // after `live_observed_egress` transitions to `DIRECT`.
+                    for faulty in &faulty_relays {
+                        let name = faulty.as_str();
+                        if !is_control_proxy_entry(name)
+                            && name != PREACCEL_DEGRADED_DIRECT_TOKEN
+                            && !departed_hints.contains(&name)
+                        {
+                            departed_hints.push(name);
+                        }
+                    }
+                    if !faulty_relays.is_empty() {
+                        let pre_affected: HashSet<String> = faulty_relays.iter().cloned().collect();
+                        st.reset_relay_path_storms_with_departed_list(
+                            &pre_affected,
+                            &departed_hints,
+                        );
+                    }
                     guard_state.last_observed_actual_relay = None;
                     st.chain_runtime.update_relay_selection(
                         None,
@@ -2611,6 +2694,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             &healthy_affinity_relays,
                             "国内提速全池中转不可达已降级 DIRECT",
                             true,
+                            &departed_hints,
                         )
                         .await;
                     }
@@ -2670,6 +2754,22 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             .clone()
                             .or_else(|| Some(recovered_relay.clone()))
                     };
+                    let mut departed_hints: Vec<&str> = Vec::new();
+                    if from_target.trim().eq_ignore_ascii_case("DIRECT") {
+                        departed_hints.push("DIRECT");
+                    } else if let Some(prev) = prev_observed_actual_relay
+                        .as_deref()
+                        .filter(|name| !is_control_proxy_entry(name))
+                    {
+                        departed_hints.push(prev);
+                    }
+                    if !faulty_relays.is_empty() {
+                        let pre_affected: HashSet<String> = faulty_relays.iter().cloned().collect();
+                        st.reset_relay_path_storms_with_departed_list(
+                            &pre_affected,
+                            &departed_hints,
+                        );
+                    }
                     st.chain_runtime.update_relay_selection(
                         guard_state.last_observed_actual_relay.clone(),
                         false,
@@ -2687,6 +2787,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                                 "国内提速中转已恢复（{recovered_relay}）并切回「{PREACCEL_FALLBACK_GROUP}」"
                             ),
                             true,
+                            &departed_hints,
                         )
                         .await;
                     }

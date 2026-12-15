@@ -563,6 +563,9 @@ catcloud group eval grp-ai --json
 catcloud group switch grp-ai --json
 catcloud group switch grp-ai --node <node_id> --json
 
+# 一键开启省流低倍率优先（按倍率优先选便宜节点，便宜故障自动借高倍率顶班，恢复后后台温和无感回切）
+catcloud group policy grp-ai --preset cheap_first --json
+
 # 更新评分公式、兜底、硬门禁、独立分流开关与分流规则
 catcloud group policy grp-ai --formula "(up_mbps * 35 + min(down_mbps, 200) * 0.25 - ping_ms * 0.08) / max(multiplier, 0.25) + ip_clean * 120" --fallback degrade_best_warn --hard-gate "google_clean == 1" --independent-routing true --add-match-rule "DOMAIN-SUFFIX,openai.com" --json
 catcloud group policy grp-ai --match-rules "DOMAIN-SUFFIX,openai.com;DOMAIN-SUFFIX,claude.ai" --json
@@ -971,6 +974,8 @@ catcloud group members --id grp-ai set --nodes node_1,node_3 --json
 catcloud group eval grp-ai --json
 catcloud group switch grp-ai --json
 catcloud group switch grp-ai --node <node_id> --json
+# One-click cheap-first (low-multiplier data-saver + graceful auto-return when cheaper nodes recover)
+catcloud group policy grp-ai --preset cheap_first --json
 catcloud group policy grp-ai --formula "(up_mbps * 35 + min(down_mbps, 200) * 0.25 - ping_ms * 0.08) / max(multiplier, 0.25) + ip_clean * 120" --fallback degrade_best_warn --independent-routing true --add-match-rule "DOMAIN-SUFFIX,openai.com" --json
 ```
 

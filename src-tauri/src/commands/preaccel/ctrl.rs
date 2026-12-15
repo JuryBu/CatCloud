@@ -1525,6 +1525,7 @@ pub(crate) async fn drain_zombie_connections_for_faulty_relays(
     state: &AppState,
     faulty_relay_names: &[String],
     keep_relay_name: Option<&str>,
+    departed_global_egresses: &[&str],
     context_label: &str,
 ) -> usize {
     if !state.adapter.has_live_controller().await {
@@ -1571,10 +1572,14 @@ pub(crate) async fn drain_zombie_connections_for_faulty_relays(
         is_drainable_preaccel_faulty_target(trimmed) && Some(trimmed) != keep_trimmed
     });
     if has_effective_faulty {
-        let affected = faulty_relay_names.iter().filter(|name| {
-            is_drainable_preaccel_faulty_target(name.trim()) && Some(name.trim()) != keep_trimmed
-        }).cloned().collect();
-        state.reset_relay_path_storms(&affected);
+        let affected: HashSet<String> = faulty_relay_names
+            .iter()
+            .filter(|name| {
+                is_drainable_preaccel_faulty_target(name.trim()) && Some(name.trim()) != keep_trimmed
+            })
+            .cloned()
+            .collect();
+        state.reset_relay_path_storms_with_departed_list(&affected, departed_global_egresses);
         state.suppress_planned_closes();
     }
 
@@ -1587,7 +1592,8 @@ pub(crate) async fn drain_zombie_connections_for_faulty_relays(
     )
     .await;
     if closed > 0 {
-        state.reset_relay_path_storms(&effective_faulty.iter().cloned().collect());
+        let eff_set: HashSet<String> = effective_faulty.iter().cloned().collect();
+        state.reset_relay_path_storms_with_departed_list(&eff_set, departed_global_egresses);
         let only_degraded_direct = effective_faulty
             .iter()
             .all(|name| name == PREACCEL_DEGRADED_DIRECT_TOKEN);
@@ -2047,6 +2053,23 @@ async fn select_preaccel_relay_locked(
             *guard = Arc::new(cfg.clone());
         }
         if state.adapter.has_live_controller().await {
+            let mut departed_egresses: Vec<&str> =
+                prev_live_relays.iter().map(String::as_str).collect();
+            if prev_was_degraded_direct && !departed_egresses.contains(&"DIRECT") {
+                departed_egresses.push("DIRECT");
+            }
+            if !faulty_departed.is_empty() || prev_was_degraded_direct {
+                let mut pre_affected: HashSet<String> =
+                    faulty_departed.iter().cloned().collect();
+                if prev_was_degraded_direct {
+                    pre_affected.insert(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+                }
+                state.reset_relay_path_storms_with_departed_list(
+                    &pre_affected,
+                    &departed_egresses,
+                );
+                state.suppress_planned_closes();
+            }
             if let Some(outcome) =
                 trigger_reload_if_running_with_options(app, state, true, false).await
             {
@@ -2092,6 +2115,7 @@ async fn select_preaccel_relay_locked(
                     state,
                     &faulty_departed,
                     post_live_relay.as_deref(),
+                    &departed_egresses,
                     "恢复国内提速自动多云调度并切离故障中转",
                 )
                 .await;
@@ -2197,6 +2221,19 @@ async fn select_preaccel_relay_locked(
         // Trigger L2 hot reload (`allow_l3_restart = false`) so `PREACCEL_FALLBACK_GROUP` promotes
         // this relay to index 0 while `PREACCEL_SELECT_GROUP` continues pointing to
         // `PREACCEL_FALLBACK_GROUP` for automatic failover + DIRECT safety net.
+        let mut departed_egresses: Vec<&str> =
+            prev_live_relays.iter().map(String::as_str).collect();
+        if prev_was_degraded_direct && !departed_egresses.contains(&"DIRECT") {
+            departed_egresses.push("DIRECT");
+        }
+        if !faulty_departed.is_empty() || prev_was_degraded_direct {
+            let mut pre_affected: HashSet<String> = faulty_departed.iter().cloned().collect();
+            if prev_was_degraded_direct {
+                pre_affected.insert(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+            }
+            state.reset_relay_path_storms_with_departed_list(&pre_affected, &departed_egresses);
+            state.suppress_planned_closes();
+        }
         if let Some(outcome) =
             trigger_reload_if_running_with_options(app, state, true, false).await
         {
@@ -2243,6 +2280,7 @@ async fn select_preaccel_relay_locked(
                 state,
                 &faulty_departed,
                 Some(&new_proxy_name),
+                &departed_egresses,
                 &format!("切换国内提速优先中转至「{}」", relay.name),
             )
             .await;
@@ -2400,11 +2438,29 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
                 }
             }
             if !degraded_lb_members.is_empty() {
+                let live_active_relays = resolve_live_active_preaccel_relays(
+                    state,
+                    &enabled_relays,
+                    &id_to_proxy_name,
+                )
+                .await;
+                let lb_affected: HashSet<String> =
+                    degraded_lb_proxy_names.iter().cloned().collect();
+                let lb_departed: Vec<&str> = degraded_lb_proxy_names
+                    .iter()
+                    .filter(|name| live_active_relays.iter().any(|live| live == *name))
+                    .map(String::as_str)
+                    .collect();
+                if !lb_departed.is_empty() {
+                    state.reset_relay_path_storms_with_departed_list(&lb_affected, &lb_departed);
+                }
+                state.suppress_planned_closes();
                 let _ = trigger_reload_if_running(app, state, false).await;
                 drain_zombie_connections_for_faulty_relays(
                     state,
                     &degraded_lb_proxy_names,
                     None,
+                    &lb_departed,
                     &format!("{trigger_source}将劣化中转移出多云均衡主池"),
                 )
                 .await;
@@ -2466,6 +2522,41 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
 
     let prev_was_degraded_direct = is_live_preaccel_on_degraded_direct(state).await;
     if state.adapter.has_live_controller().await {
+        let mut faulty_to_drain: Vec<String> = vec![old_proxy_name.clone()];
+        if prev_was_degraded_direct {
+            faulty_to_drain.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+        }
+        if in_two_layer_lb {
+            for r in &host_selection.primary_host_relays {
+                if is_relay_degraded_in_pool(r, &enabled_relays) {
+                    let compiled_name = id_to_proxy_name
+                        .get(&r.id)
+                        .cloned()
+                        .unwrap_or_else(|| r.name.trim().to_string());
+                    if compiled_name != new_proxy_name
+                        && !faulty_to_drain.contains(&compiled_name)
+                    {
+                        faulty_to_drain.push(compiled_name);
+                    }
+                }
+            }
+        }
+        let pre_failover_affected: HashSet<String> = faulty_to_drain.iter().cloned().collect();
+        let mut departed_egresses: Vec<&str> = vec![old_proxy_name.as_str()];
+        if prev_was_degraded_direct {
+            departed_egresses.push("DIRECT");
+        }
+        for name in &faulty_to_drain {
+            if name != PREACCEL_DEGRADED_DIRECT_TOKEN && !departed_egresses.contains(&name.as_str())
+            {
+                departed_egresses.push(name.as_str());
+            }
+        }
+        state.reset_relay_path_storms_with_departed_list(
+            &pre_failover_affected,
+            &departed_egresses,
+        );
+        state.suppress_planned_closes();
         if let Some(outcome) =
             trigger_reload_if_running_with_options(app, state, true, false).await
         {
@@ -2500,29 +2591,11 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
             .await.is_ok() {
             state.bump_route_selection();
         }
-        let mut faulty_to_drain: Vec<String> = vec![old_proxy_name];
-        if prev_was_degraded_direct {
-            faulty_to_drain.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
-        }
-        if in_two_layer_lb {
-            for r in &host_selection.primary_host_relays {
-                if is_relay_degraded_in_pool(r, &enabled_relays) {
-                    let compiled_name = id_to_proxy_name
-                        .get(&r.id)
-                        .cloned()
-                        .unwrap_or_else(|| r.name.trim().to_string());
-                    if compiled_name != new_proxy_name
-                        && !faulty_to_drain.contains(&compiled_name)
-                    {
-                        faulty_to_drain.push(compiled_name);
-                    }
-                }
-            }
-        }
         drain_zombie_connections_for_faulty_relays(
             state,
             &faulty_to_drain,
             Some(&new_proxy_name),
+            &departed_egresses,
             &format!("{trigger_source}自动熔断切备至「{}」", best_relay.name),
         )
         .await;
@@ -2733,10 +2806,16 @@ pub async fn reorder_preaccel_relays(
             faulty_departed.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
         }
         if !faulty_departed.is_empty() {
+            let mut departed_egresses: Vec<&str> =
+                prev_live_relays.iter().map(String::as_str).collect();
+            if prev_was_degraded_direct && !departed_egresses.contains(&"DIRECT") {
+                departed_egresses.push("DIRECT");
+            }
             drain_zombie_connections_for_faulty_relays(
                 &state,
                 &faulty_departed,
                 next_primary_proxy_name.as_deref(),
+                &departed_egresses,
                 "调整国内中转顺位并切离故障中转",
             )
             .await;

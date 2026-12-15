@@ -11,9 +11,10 @@ use catcloud_core::core_adapter::{
     resolve_mihomo_binary,
 };
 use catcloud_core::models::{
-    ChainResolutionIndex, DEFAULT_COST_EFFECTIVE_FORMULA, FallbackPolicy, HostRelayAffinity,
-    MultiGroup, MultiGroupMode, PreAccelRelay, ProbeDefinition, ProbeKind, ProxyNode, SwitchMode,
-    is_ipv6_only_node, resolve_effective_domestic_entry_node_in_slice, validate_group_chain_safety,
+    ChainResolutionIndex, DEFAULT_CHEAP_FIRST_FORMULA, DEFAULT_COST_EFFECTIVE_FORMULA,
+    DEFAULT_MAX_PERF_FORMULA, FallbackPolicy, HostRelayAffinity, MultiGroup, MultiGroupMode,
+    PreAccelRelay, ProbeDefinition, ProbeKind, ProxyNode, SwitchMode, is_ipv6_only_node,
+    resolve_effective_domestic_entry_node_in_slice, validate_group_chain_safety,
 };
 use catcloud_core::preaccel::generator::{NodePreAccelTarget, resolve_node_preaccel_target};
 use catcloud_core::preaccel::schema::normalize_relay_host_key;
@@ -1766,10 +1767,38 @@ pub(super) fn build_probe_run_missing_binary_payload(
     (out, human)
 }
 
+fn resolve_group_formula_preset(
+    preset: Option<&str>,
+    formula: Option<String>,
+) -> Result<Option<String>> {
+    if preset.is_some() && formula.is_some() {
+        anyhow::bail!("--preset 与 --formula 不能同时指定，请二选一");
+    }
+    if let Some(raw_preset) = preset {
+        let resolved = match raw_preset.trim().to_ascii_lowercase().as_str() {
+            "cheap_first" | "cheap-first" | "data_saver" | "data-saver" | "cheap" => {
+                DEFAULT_CHEAP_FIRST_FORMULA
+            }
+            "cost_effective" | "cost-effective" | "balanced" => DEFAULT_COST_EFFECTIVE_FORMULA,
+            "max_perf" | "max-perf" | "performance" => DEFAULT_MAX_PERF_FORMULA,
+            other => anyhow::bail!(
+                "不支持的评分预设「{other}」，可选：cheap_first（省流便宜优先）| cost_effective（性价比均衡）| max_perf（纯性能最快）"
+            ),
+        };
+        return Ok(Some(resolved.to_string()));
+    }
+    if let Some(expr) = formula {
+        validate_formula(&expr)?;
+        return Ok(Some(expr));
+    }
+    Ok(None)
+}
+
 pub(super) fn execute_group_create(paths: &AppPaths, args: GroupCreateArgs) -> Result<(Value, String)> {
     for gate in &args.hard_gate {
         validate_formula(gate)?;
     }
+    let resolved_formula = resolve_group_formula_preset(args.preset.as_deref(), args.formula)?;
 
     let db = open_storage(paths)?;
     let existing = db.get_multi_group(&args.id)?;
@@ -1786,8 +1815,7 @@ pub(super) fn execute_group_create(paths: &AppPaths, args: GroupCreateArgs) -> R
         if let Some(mode_raw) = args.mode {
             existing_group.mode = parse_group_mode(&mode_raw)?;
         }
-        if let Some(formula) = args.formula {
-            validate_formula(&formula)?;
+        if let Some(formula) = resolved_formula {
             existing_group.formula_expr = formula;
         }
         if let Some(fb_raw) = args.fallback {
@@ -1834,8 +1862,7 @@ pub(super) fn execute_group_create(paths: &AppPaths, args: GroupCreateArgs) -> R
             Some(ref m) => parse_group_mode(m)?,
             None => MultiGroupMode::StickyBest,
         };
-        let formula = args
-            .formula
+        let formula = resolved_formula
             .unwrap_or_else(|| DEFAULT_COST_EFFECTIVE_FORMULA.to_string());
         validate_formula(&formula)?;
         let fallback_policy = match args.fallback {
@@ -2006,12 +2033,12 @@ pub(super) fn execute_group_members(paths: &AppPaths, args: GroupMembersArgs) ->
 }
 
 pub(super) fn execute_group_policy(paths: &AppPaths, args: GroupPolicyArgs) -> Result<(Value, String)> {
+    let resolved_formula = resolve_group_formula_preset(args.preset.as_deref(), args.formula)?;
     let db = open_storage(paths)?;
     let mut group = db
         .get_multi_group(&args.group_id)?
         .with_context(|| format!("multi-group `{}` not found", args.group_id))?;
-    if let Some(expr) = args.formula {
-        validate_formula(&expr)?;
+    if let Some(expr) = resolved_formula {
         group.formula_expr = expr;
     }
     if let Some(fb) = args.fallback {
@@ -2449,6 +2476,7 @@ mod tests {
                     id: "g-hk".to_string(),
                     name: None,
                     mode: None,
+                    preset: None,
                     formula: None,
                     fallback: None,
                     switch_mode: None,

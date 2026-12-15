@@ -9,7 +9,9 @@ use crate::error::{CatError, CatResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub use crate::models::{DEFAULT_COST_EFFECTIVE_FORMULA, DEFAULT_MAX_PERF_FORMULA};
+pub use crate::models::{
+    DEFAULT_CHEAP_FIRST_FORMULA, DEFAULT_COST_EFFECTIVE_FORMULA, DEFAULT_MAX_PERF_FORMULA,
+};
 
 /// Hard cap on formula expression byte length to prevent pathological inputs.
 pub const MAX_EXPR_LEN: usize = 2048;
@@ -256,6 +258,11 @@ pub fn validate_formula(expr: &str) -> CatResult<()> {
 /// Parse the built-in cost-effective default weighting formula.
 pub fn default_cost_effective_formula() -> CatResult<FormulaExpr> {
     FormulaExpr::parse(DEFAULT_COST_EFFECTIVE_FORMULA)
+}
+
+/// Parse the built-in cheap-first (low-multiplier data-saver) weighting formula.
+pub fn default_cheap_first_formula() -> CatResult<FormulaExpr> {
+    FormulaExpr::parse(DEFAULT_CHEAP_FIRST_FORMULA)
 }
 
 /// Parse the built-in maximum-performance default weighting formula.

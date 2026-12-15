@@ -18,7 +18,10 @@ enum SingleFetchError {
 
 fn strip_clash_install_config_query(s: &str) -> Option<&str> {
     let (scheme, rest) = s.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("clash") && !scheme.eq_ignore_ascii_case("clashmeta") {
+    if !scheme.eq_ignore_ascii_case("clash")
+        && !scheme.eq_ignore_ascii_case("clashmeta")
+        && !scheme.eq_ignore_ascii_case("mihomo")
+    {
         return None;
     }
     let (authority_path, query) = rest.split_once('?')?;

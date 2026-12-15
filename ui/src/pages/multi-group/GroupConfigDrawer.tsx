@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Coins,
   Plus,
   RotateCcw,
   Save,
@@ -26,6 +27,7 @@ import type {
 import { AppSelect } from "../../components/AppSelect";
 import type { useUiDict } from "../../i18n";
 import {
+  FORMULA_CHEAP_FIRST,
   FORMULA_COST_EFFECTIVE,
   FORMULA_MAX_PERF,
   FORMULA_VARIABLES,
@@ -33,6 +35,7 @@ import {
   HARD_GATE_PRESETS,
   LEGACY_GEMINI_GATE_EXPR,
   PROBE_ADDRESS_SNIPPETS,
+  detectFormulaPreset,
 } from "../../utils/formulaEvaluator";
 import { formatMatchRuleChip } from "../../utils/mihomoRuleParser";
 import { formatGroupDisplayName } from "../../utils/releaseUrl";
@@ -358,6 +361,8 @@ export function GroupConfigDrawer({
   onEvaluateBackend,
   onSaveSelectedGroup,
 }: GroupConfigDrawerProps) {
+  const activeFormulaPreset = detectFormulaPreset(selectedGroup.formula_expr);
+
   const strategyDrawerBody = (
     <>
       {/* Drawer Header */}
@@ -426,6 +431,110 @@ export function GroupConfigDrawer({
               </button>
             </div>
           )}
+
+          {/* 省流与速度偏好（直接前置，一键切按倍率省流） */}
+          <div className="space-y-1.5 pt-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                倍率与速度偏好
+              </span>
+              {activeFormulaPreset === "custom" && (
+                <button
+                  type="button"
+                  onClick={() => setAdvancedOpen(true)}
+                  className="text-[10px] font-medium text-[var(--accent)] hover:underline"
+                >
+                  自定义公式中
+                </button>
+              )}
+            </div>
+            <div
+              className="grid grid-cols-3 gap-1.5"
+              role="radiogroup"
+              aria-label="倍率与速度偏好"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={activeFormulaPreset === "cheap_first"}
+                data-testid="group-preset-cheap-first"
+                onClick={() =>
+                  updateSelectedGroup((g) => ({
+                    ...g,
+                    formula_expr: FORMULA_CHEAP_FIRST,
+                  }))
+                }
+                className={`flex flex-col items-start gap-1 rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                  activeFormulaPreset === "cheap_first"
+                    ? "border-[var(--green)]/70 bg-[var(--green-soft)] text-[var(--green)]"
+                    : "border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--line-strong)]"
+                }`}
+              >
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold">
+                  <Coins className="h-3 w-3 shrink-0" />
+                  <span>省流优先</span>
+                </span>
+                <span className="text-[10px] leading-snug opacity-80">按倍率优先便宜</span>
+              </button>
+
+              <button
+                type="button"
+                role="radio"
+                aria-checked={activeFormulaPreset === "cost_effective"}
+                data-testid="group-preset-cost-effective"
+                onClick={() =>
+                  updateSelectedGroup((g) => ({
+                    ...g,
+                    formula_expr: FORMULA_COST_EFFECTIVE,
+                  }))
+                }
+                className={`flex flex-col items-start gap-1 rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                  activeFormulaPreset === "cost_effective"
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--line-strong)]"
+                }`}
+              >
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold">
+                  <Sparkles className="h-3 w-3 shrink-0" />
+                  <span>性价比</span>
+                </span>
+                <span className="text-[10px] leading-snug opacity-80">速度与倍率兼顾</span>
+              </button>
+
+              <button
+                type="button"
+                role="radio"
+                aria-checked={activeFormulaPreset === "max_perf"}
+                data-testid="group-preset-max-perf"
+                onClick={() =>
+                  updateSelectedGroup((g) => ({
+                    ...g,
+                    formula_expr: FORMULA_MAX_PERF,
+                  }))
+                }
+                className={`flex flex-col items-start gap-1 rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                  activeFormulaPreset === "max_perf"
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--line-strong)]"
+                }`}
+              >
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold">
+                  <Zap className="h-3 w-3 shrink-0" />
+                  <span>纯性能</span>
+                </span>
+                <span className="text-[10px] leading-snug opacity-80">不计倍率挑最快</span>
+              </button>
+            </div>
+            <p className="text-[10px] leading-relaxed text-[var(--muted)]">
+              {activeFormulaPreset === "cheap_first"
+                ? "优先选 0.1x / 0.5x / 1x 等便宜倍率节点；便宜线路故障时自动借高倍率顶班，便宜恢复后后台无感切回省流量（不踢断当前连接）。"
+                : activeFormulaPreset === "max_perf"
+                  ? "忽略节点倍率，优先挑选上行最快、延迟最低且最稳定的高速线路。"
+                  : activeFormulaPreset === "cost_effective"
+                    ? "按速度除以倍率综合打分，在流畅度与流量消耗之间保持均衡。"
+                    : "当前使用自定义公式评分，可在下方「高级设置」中查看或恢复预设。"}
+            </p>
+          </div>
         </div>
 
         {/* 2. 必须满足的要求（门槛） */}
@@ -882,11 +991,28 @@ export function GroupConfigDrawer({
                     onClick={() =>
                       updateSelectedGroup((g) => ({
                         ...g,
+                        formula_expr: FORMULA_CHEAP_FIRST,
+                      }))
+                    }
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-medium ${
+                      activeFormulaPreset === "cheap_first"
+                        ? "border-[var(--green)]/70 bg-[var(--green-soft)] text-[var(--green)]"
+                        : "border-[var(--line)] bg-[var(--card)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    <Coins className="h-3 w-3" />
+                    <span>省流便宜优先</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateSelectedGroup((g) => ({
+                        ...g,
                         formula_expr: FORMULA_COST_EFFECTIVE,
                       }))
                     }
                     className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-medium ${
-                      selectedGroup.formula_expr.trim() === FORMULA_COST_EFFECTIVE
+                      activeFormulaPreset === "cost_effective"
                         ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
                         : "border-[var(--line)] bg-[var(--card)] text-[var(--text-secondary)]"
                     }`}
@@ -900,7 +1026,7 @@ export function GroupConfigDrawer({
                       updateSelectedGroup((g) => ({ ...g, formula_expr: FORMULA_MAX_PERF }))
                     }
                     className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-medium ${
-                      selectedGroup.formula_expr.trim() === FORMULA_MAX_PERF
+                      activeFormulaPreset === "max_perf"
                         ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
                         : "border-[var(--line)] bg-[var(--card)] text-[var(--text-secondary)]"
                     }`}

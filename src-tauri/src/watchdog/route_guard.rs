@@ -356,7 +356,7 @@ async fn refresh_affinity(
         return Some(false);
     }
     state.bump_route_selection();
-    state.reset_relay_path_storms(&[current.clone()].into_iter().collect());
+    state.reset_affinity_group_path_storms(group, current);
     let Ok(snapshot) = state.adapter.list_connections().await else {
         return Some(true);
     };

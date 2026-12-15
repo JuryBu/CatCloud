@@ -26,6 +26,7 @@ use catcloud_core::storage::MergeSubscriptionsResult;
 use catcloud_core::storage::Storage;
 use catcloud_core::storage::SubscriptionNodesUpdateResult;
 use catcloud_core::storage::SubscriptionUpdateMode;
+use catcloud_core::storage::is_valid_http_subscription_url;
 use catcloud_core::subscription::live_capture::DesktopAppCandidate;
 use catcloud_core::subscription::live_capture::LiveCaptureOutcomeDto;
 use catcloud_core::subscription::live_capture::LiveCaptureStartDto;
@@ -1179,12 +1180,28 @@ pub async fn update_subscription_settings(
 
     let normalized_url: Option<String> = match url_or_cmd {
         Some(raw) => {
-            if existing.kind == SubscriptionKind::Url {
+            let trimmed_raw = raw.trim();
+            let lower_raw = trimmed_raw.to_ascii_lowercase();
+            let wants_http_url = existing.kind == SubscriptionKind::Url
+                || (matches!(
+                    existing.kind,
+                    SubscriptionKind::Migrated | SubscriptionKind::File
+                ) && (lower_raw.starts_with("http://")
+                    || lower_raw.starts_with("https://")
+                    || lower_raw.starts_with("clash://")
+                    || lower_raw.starts_with("clashmeta://")
+                    || lower_raw.starts_with("mihomo://")));
+            if wants_http_url {
                 let unwrapped = normalize_subscription_input_url(&raw);
                 let trimmed = unwrapped.trim();
                 if trimmed.is_empty() {
                     return Err(
                         "订阅链接不能为空，请填写有效的 http:// 或 https:// 订阅地址".to_string(),
+                    );
+                }
+                if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return Err(
+                        "订阅链接不能包含空格或换行等控制字符，请检查后重试".to_string(),
                     );
                 }
                 let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
@@ -1207,11 +1224,10 @@ pub async fn update_subscription_settings(
                 }
                 Some(trimmed.to_string())
             } else {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
+                if trimmed_raw.is_empty() {
                     return Err("订阅来源路径或命令不能为空".to_string());
                 }
-                Some(trimmed.to_string())
+                Some(trimmed_raw.to_string())
             }
         }
         None => None,
@@ -1227,8 +1243,9 @@ pub async fn update_subscription_settings(
         )
         .map_err(|e| e.to_string())?
     };
+    let kind_upgraded = existing.kind != updated.kind;
 
-    if url_changed {
+    if url_changed || kind_upgraded {
         state.clear_sub_traffic_backoff_for_sub(&updated.id);
         // When nodes are unlocked, suppress background/on-page-visit auto traffic probes for the
         // new URL until the user explicitly triggers "Update Nodes" or manual "Refresh Traffic",
@@ -1247,9 +1264,10 @@ pub async fn update_subscription_settings(
         "info",
         "订阅",
         &format!(
-            "已更新订阅「{}」设置（链接变更：{}，节点锁定：{}）",
+            "已更新订阅「{}」设置（链接变更：{}，{}节点锁定：{}）",
             updated.name,
             if url_changed { "是" } else { "否" },
+            if kind_upgraded { "已升级为远程订阅，" } else { "" },
             if updated.nodes_locked { "已锁定" } else { "未锁定" }
         ),
     );
@@ -2429,11 +2447,21 @@ pub async fn refresh_subscription_traffic(
         return Err("该订阅正在同步流量中，请稍候完成后再试".to_string());
     };
 
-    let sub = {
+    let (sub, promoted) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
-        db.get_subscription(&trimmed_id)
+        let mut found = db
+            .get_subscription(&trimmed_id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("未找到指定订阅（{trimmed_id}）"))?
+            .ok_or_else(|| format!("未找到指定订阅（{trimmed_id}）"))?;
+        let mut promoted = false;
+        if found.kind == SubscriptionKind::Migrated
+            && is_valid_http_subscription_url(&found.url_or_cmd)
+            && let Ok(Some(upgraded)) = db.promote_migrated_subscription_to_url_if_http(&found.id)
+        {
+            found = upgraded;
+            promoted = true;
+        }
+        (found, promoted)
     };
     if sub.kind != SubscriptionKind::Url {
         return Err("仅支持对网络链接订阅同步流量与到期信息".to_string());
@@ -2472,7 +2500,7 @@ pub async fn refresh_subscription_traffic(
         }
     }
 
-    if db_mutated {
+    if db_mutated || promoted {
         emit_subscriptions_updated(&app);
         refresh_tray(&app, &state);
     }
@@ -2529,9 +2557,22 @@ pub async fn refresh_all_subscription_traffic_internal(
         }
     }
 
-    let subs = {
+    let (subs, mut any_db_mutated) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
-        db.list_subscriptions().map_err(|e| e.to_string())?
+        let mut list = db.list_subscriptions().map_err(|e| e.to_string())?;
+        let mut promoted_any = false;
+        for s in &mut list {
+            if s.enabled
+                && !is_local_chain_clones_sub(&s.id)
+                && s.kind == SubscriptionKind::Migrated
+                && is_valid_http_subscription_url(&s.url_or_cmd)
+                && let Ok(Some(promoted)) = db.promote_migrated_subscription_to_url_if_http(&s.id)
+            {
+                *s = promoted;
+                promoted_any = true;
+            }
+        }
+        (list, promoted_any)
     };
     let candidates: Vec<SubscriptionRecord> = subs
         .into_iter()
@@ -2551,6 +2592,10 @@ pub async fn refresh_all_subscription_traffic_internal(
 
     let total = candidates.len();
     if total == 0 {
+        if any_db_mutated && !state.shutting_down.load(Ordering::SeqCst) {
+            emit_subscriptions_updated(app);
+            refresh_tray(app, state);
+        }
         if log_summary {
             state.log_app_event(
                 "info",
@@ -2636,8 +2681,6 @@ pub async fn refresh_all_subscription_traffic_internal(
         queued_subs.push((sub.id.clone(), sub.url_or_cmd.clone()));
         active_jobs.insert(sub.id.clone(), (sub, refresh_guard, traffic_guard));
     }
-
-    let mut any_db_mutated = false;
 
     if !queued_subs.is_empty() {
         let proxy_candidates = Arc::new(build_live_subscription_proxy_candidates(state).await);
@@ -2881,19 +2924,33 @@ pub async fn refresh_subscription(
     else {
         return Err("该订阅正在同步流量中，请稍候完成后再试".to_string());
     };
-    let (sub, prev_node_count) = {
+    let (sub, prev_node_count, promoted) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
-        let found = db
+        let mut found = db
             .get_subscription(&sub_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("未找到指定订阅（{sub_id}）"))?;
+        let mut promoted = false;
+        if found.kind == SubscriptionKind::Migrated
+            && is_valid_http_subscription_url(&found.url_or_cmd)
+            && let Ok(Some(upgraded)) = db.promote_migrated_subscription_to_url_if_http(&found.id)
+        {
+            found = upgraded;
+            promoted = true;
+        }
         let prev_cnt = db
             .list_nodes()
             .map(|list| list.iter().filter(|n| n.sub_id == found.id).count())
             .unwrap_or(0);
-        (found, prev_cnt)
+        (found, prev_cnt, promoted)
     };
-    ensure_subscription_nodes_unlocked(&sub)?;
+    if let Err(err) = ensure_subscription_nodes_unlocked(&sub) {
+        if promoted {
+            emit_subscriptions_updated(&app);
+            refresh_tray(&app, &state);
+        }
+        return Err(err);
+    }
     state.clear_pending_manual_node_refresh(&sub.id);
     let result = refresh_single_subscription_inner(&state, &sub).await;
     match result {
@@ -2916,6 +2973,9 @@ pub async fn refresh_subscription(
                 &format!("刷新订阅「{}」失败：{sanitized_err}", sub.name),
             );
             emit_subscriptions_updated(&app);
+            if promoted {
+                refresh_tray(&app, &state);
+            }
             Err(sanitized_err)
         }
         Ok(val) => {
@@ -2986,16 +3046,28 @@ pub async fn refresh_all_subscriptions(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<RefreshAllResult, String> {
-    let subs = {
+    let (subs, mut any_sub_meta_mutated) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
-        db.list_subscriptions().map_err(|e| e.to_string())?
+        let mut list = db.list_subscriptions().map_err(|e| e.to_string())?;
+        let mut promoted_any = false;
+        for s in &mut list {
+            if s.enabled
+                && !is_local_chain_clones_sub(&s.id)
+                && s.kind == SubscriptionKind::Migrated
+                && is_valid_http_subscription_url(&s.url_or_cmd)
+                && let Ok(Some(promoted)) = db.promote_migrated_subscription_to_url_if_http(&s.id)
+            {
+                *s = promoted;
+                promoted_any = true;
+            }
+        }
+        (list, promoted_any)
     };
     let mut refreshed = 0usize;
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut traffic_only_locked = 0usize;
     let mut nodes_updated_subs = 0usize;
-    let mut any_sub_meta_mutated = false;
     let mut total_nodes = 0usize;
     let mut broken_chain_names_seen: HashSet<String> = HashSet::new();
     let mut broken_chain_node_names: Vec<String> = Vec::new();

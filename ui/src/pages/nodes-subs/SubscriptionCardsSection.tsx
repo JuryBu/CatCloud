@@ -101,9 +101,17 @@ export function SubscriptionCardsSection({
   onRequestDelete,
   onViewSubNodes,
 }: SubscriptionCardsSectionProps) {
-  const hasUrlSub = subscriptions.some(
-    (s) => s.kind === "url" && s.id !== LOCAL_CHAIN_CLONES_SUB_ID
-  );
+  const isTrafficRefreshableSub = (s: SubscriptionRecord) => {
+    if (s.id === LOCAL_CHAIN_CLONES_SUB_ID) return false;
+    if (s.kind === "url") return true;
+    const raw = (s.url_or_cmd ?? "").trim();
+    return (
+      s.kind === "migrated" &&
+      /^https?:\/\/\S+$/i.test(raw) &&
+      !/[\s\u0000-\u001f]/.test(raw)
+    );
+  };
+  const hasUrlSub = subscriptions.some(isTrafficRefreshableSub);
   const hasExpiringSub = useMemo(
     () =>
       subscriptions.some(
@@ -279,7 +287,7 @@ export function SubscriptionCardsSection({
             const availability = isLocalChainClones
               ? "healthy"
               : getSubscriptionAvailability(sub, nowMs);
-            const isUrlSub = sub.kind === "url" && !isLocalChainClones;
+            const isUrlSub = isTrafficRefreshableSub(sub);
             const isLocked = Boolean(sub.nodes_locked) || isLocalChainClones;
             const isRefreshingNodes = refreshingIdSet.has(sub.id) || refreshingAll;
             const isRefreshingTraffic =

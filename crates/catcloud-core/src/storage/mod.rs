@@ -20,6 +20,7 @@ pub use preaccel_rules::{
     is_relay_failed_speed_sentinel, normalize_affinity_host_key,
 };
 pub use probes::is_confirmed_google_dirty_record;
+pub use subscriptions::is_valid_http_subscription_url;
 
 /// Current SQLite schema version tracked via `PRAGMA user_version`.
 pub const CURRENT_SCHEMA_VERSION: u32 = 12;

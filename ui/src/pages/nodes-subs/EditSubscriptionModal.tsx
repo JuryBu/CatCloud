@@ -47,7 +47,9 @@ export function EditSubscriptionModal({
   useEffect(() => {
     if (!open || !subscription) return;
     setName(subscription.name ?? "");
-    setUrlOrCmd(subscription.kind === "url" ? (subscription.url_or_cmd ?? "") : "");
+    const rawSource = (subscription.url_or_cmd ?? "").trim();
+    const isHttpSource = /^https?:\/\/\S+$/i.test(rawSource) && !/[\s\u0000-\u001f]/.test(rawSource);
+    setUrlOrCmd(subscription.kind === "url" || isHttpSource ? rawSource : "");
     setNodesLocked(Boolean((subscription as SubscriptionWithLock).nodes_locked));
     setLocalError(null);
     setUnwrappedClashHint(false);
@@ -67,9 +69,15 @@ export function EditSubscriptionModal({
   if (!open || !subscription || subscription.id === LOCAL_CHAIN_CLONES_SUB_ID || typeof document === "undefined") return null;
 
   const isUrlSub = subscription.kind === "url";
+  const canBindRemoteUrl =
+    subscription.kind === "migrated" || subscription.kind === "file";
+  const showUrlField = isUrlSub || canBindRemoteUrl;
   const originalUrl = (subscription.url_or_cmd ?? "").trim();
   const trimmedUrl = urlOrCmd.trim();
-  const urlChanged = isUrlSub && trimmedUrl.length > 0 && trimmedUrl !== originalUrl;
+  const urlChanged =
+    showUrlField &&
+    trimmedUrl.length > 0 &&
+    (trimmedUrl !== originalUrl || !isUrlSub);
   const displayError = localError ?? error;
 
   const handleUrlChange = (rawValue: string) => {
@@ -101,16 +109,16 @@ export function EditSubscriptionModal({
       nodes_locked: nodesLocked,
     };
 
-    if (isUrlSub) {
+    if (isUrlSub || (canBindRemoteUrl && trimmedUrl.length > 0)) {
       if (!trimmedUrl) {
         setLocalError("请输入订阅链接");
         return;
       }
       const parsedClash = parseClashInstallConfigUrl(trimmedUrl);
       const resolvedUrl = (parsedClash?.url ?? trimmedUrl).trim();
-      if (!/^https?:\/\/\S+/i.test(resolvedUrl)) {
+      if (!/^https?:\/\/\S+$/i.test(resolvedUrl) || /[\s\u0000-\u001f]/.test(resolvedUrl)) {
         setLocalError(
-          "请输入有效的 http(s):// 订阅链接或 clash://install-config 一键订阅链接"
+          "请输入有效的 http(s):// 订阅链接（不含空格）或 clash://install-config 一键订阅链接"
         );
         return;
       }
@@ -124,7 +132,7 @@ export function EditSubscriptionModal({
         setLocalError("订阅链接格式无效，请检查是否完整粘贴");
         return;
       }
-      if (resolvedUrl !== originalUrl) {
+      if (!isUrlSub || resolvedUrl !== originalUrl) {
         patch.url_or_cmd = resolvedUrl;
       }
     }
@@ -162,7 +170,9 @@ export function EditSubscriptionModal({
               <p className="mt-0.5 text-[11px] text-[var(--muted)]">
                 {isUrlSub
                   ? "原地修改订阅名称、更换机场新链接或锁定现有节点"
-                  : "修改分组名称或锁定现有节点以防误覆盖"}
+                  : canBindRemoteUrl
+                    ? "可修改名称、锁定节点，或补填远程链接升级为可自动刷新的远程订阅"
+                    : "修改分组名称或锁定现有节点以防误覆盖"}
               </p>
             </div>
           </div>
@@ -199,8 +209,8 @@ export function EditSubscriptionModal({
             />
           </label>
 
-          {/* 2. 订阅链接（仅 URL 订阅显示） */}
-          {isUrlSub && (
+          {/* 2. 订阅链接（URL 订阅必填；迁移/本地订阅可选补填以升级为远程订阅） */}
+          {showUrlField && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <label
@@ -209,7 +219,13 @@ export function EditSubscriptionModal({
                 >
                   <Link2 className="h-3.5 w-3.5 text-[var(--accent)]" />
                   <span>
-                    订阅链接 <span className="text-[var(--red)]">*</span>
+                    {isUrlSub ? (
+                      <>
+                        订阅链接 <span className="text-[var(--red)]">*</span>
+                      </>
+                    ) : (
+                      "补充远程订阅链接（可选 · 填后可自动刷新）"
+                    )}
                   </span>
                 </label>
                 {urlChanged && (
@@ -217,14 +233,14 @@ export function EditSubscriptionModal({
                     type="button"
                     disabled={busy}
                     onClick={() => {
-                      setUrlOrCmd(originalUrl);
+                      setUrlOrCmd(isUrlSub ? originalUrl : "");
                       setUnwrappedClashHint(false);
                       setLocalError(null);
                     }}
                     className="inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[11px] font-medium text-[var(--muted)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--text)] disabled:opacity-50"
                   >
                     <RotateCcw className="h-3 w-3" />
-                    <span>还原原链接</span>
+                    <span>{isUrlSub ? "还原原链接" : "清空链接"}</span>
                   </button>
                 )}
               </div>
@@ -242,7 +258,11 @@ export function EditSubscriptionModal({
                     e.currentTarget.form?.requestSubmit();
                   }
                 }}
-                placeholder="https://... 或 clash://install-config?url=..."
+                placeholder={
+                  isUrlSub
+                    ? "https://... 或 clash://install-config?url=..."
+                    : "粘贴 http(s):// 或 clash:// 订阅链接即可升级为远程订阅（留空保持不变）"
+                }
                 aria-label="订阅链接"
                 className="w-full resize-none break-all rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-2 cc-mono text-xs leading-relaxed text-[var(--text)] outline-none focus:border-[var(--accent)] disabled:opacity-60"
               />
@@ -259,9 +279,13 @@ export function EditSubscriptionModal({
                   urlChanged ? "text-[var(--accent)]" : "text-[var(--muted)]"
                 }`}
               >
-                {nodesLocked
-                  ? "更换新链接后将保留现有节点、测速和多选组，并自动校验同步一次流量"
-                  : "更换新链接后将保留现有节点、测速和多选组（不会提前消耗一次性链接；保存后请按需点「更新节点」或「刷流量」）"}
+                {!isUrlSub
+                  ? trimmedUrl
+                    ? "保存后将自动把该订阅升级为「远程链接」订阅，保留原有节点与多选组，之后可直接「刷流量」或「更新节点」"
+                    : "留空则保留现有迁移/本地来源不变；填入有效远程订阅链接后可升级为支持自动刷新的远程订阅"
+                  : nodesLocked
+                    ? "更换新链接后将保留现有节点、测速和多选组，并自动校验同步一次流量"
+                    : "更换新链接后将保留现有节点、测速和多选组（不会提前消耗一次性链接；保存后请按需点「更新节点」或「刷流量」）"}
               </p>
             </div>
           )}

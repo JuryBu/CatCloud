@@ -612,6 +612,9 @@ pub struct GroupCreateArgs {
     pub name: Option<String>,
     #[arg(long)]
     pub mode: Option<String>,
+    /// Scoring preset: cheap_first (auto-prefer low multiplier & return when recovered) | cost_effective | max_perf
+    #[arg(long)]
+    pub preset: Option<String>,
     #[arg(long)]
     pub formula: Option<String>,
     #[arg(long)]
@@ -650,6 +653,9 @@ pub struct GroupMembersArgs {
 #[derive(Args, Debug)]
 pub struct GroupPolicyArgs {
     pub group_id: String,
+    /// Scoring preset: cheap_first (auto-prefer low multiplier & return when recovered) | cost_effective | max_perf
+    #[arg(long)]
+    pub preset: Option<String>,
     #[arg(long)]
     pub formula: Option<String>,
     #[arg(long)]

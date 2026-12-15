@@ -21,9 +21,10 @@ pub use evaluator::{
     evaluate_group_candidates, evaluate_group_candidates_with_runtime,
 };
 pub use formula::{
-    DEFAULT_COST_EFFECTIVE_FORMULA, DEFAULT_MAX_PERF_FORMULA, DEFAULT_MISSING_PING_MS, EvalContext,
-    FormulaExpr, MAX_AST_DEPTH, MAX_AST_NODES, MAX_EXPR_LEN, default_cost_effective_formula,
-    default_max_perf_formula, validate_formula,
+    DEFAULT_CHEAP_FIRST_FORMULA, DEFAULT_COST_EFFECTIVE_FORMULA, DEFAULT_MAX_PERF_FORMULA,
+    DEFAULT_MISSING_PING_MS, EvalContext, FormulaExpr, MAX_AST_DEPTH, MAX_AST_NODES, MAX_EXPR_LEN,
+    default_cheap_first_formula, default_cost_effective_formula, default_max_perf_formula,
+    validate_formula,
 };
 pub use health_pool::{
     BACKOFF_COOLDOWN_SECS, BACKGROUND_SWEEP_MIN_INTERVAL, DEGRADED_PENALTY_CAP,
@@ -605,5 +606,139 @@ mod tests {
         assert_eq!(lb_dec.target_node_id.as_deref(), Some(BUILTIN_REJECT_TARGET));
         assert!(lb_dec.balance_candidate_ids.is_empty());
         assert!(lb_dec.should_close_old_connections);
+    }
+
+    #[test]
+    fn cheap_first_formula_avoids_negative_inversion_and_ranks_cheaper_tiers_strictly_higher() {
+        let cheap = default_cheap_first_formula().expect("parse DEFAULT_CHEAP_FIRST_FORMULA");
+        assert!(cheap.uses_multiplier());
+        assert!(crate::models::is_cheap_multiplier_priority_formula(
+            DEFAULT_CHEAP_FIRST_FORMULA
+        ));
+        assert!(!crate::models::is_cheap_multiplier_priority_formula(
+            DEFAULT_COST_EFFECTIVE_FORMULA
+        ));
+        assert!(!crate::models::is_cheap_multiplier_priority_formula(
+            DEFAULT_MAX_PERF_FORMULA
+        ));
+
+        // 1. Latency-only nodes (`up_mbps=0, down_mbps=0, ping_ms=120`): cheap multipliers MUST
+        //    strictly beat expensive multipliers (never inverted by negative numerator!).
+        let base_latency_only = EvalContext {
+            up_mbps: 0.0,
+            down_mbps: 0.0,
+            ping_ms: 120.0,
+            jitter_ms: 5.0,
+            ok: true,
+            ..Default::default()
+        };
+        let s_02 = cheap
+            .eval_f64(&EvalContext {
+                multiplier: 0.2,
+                ..base_latency_only.clone()
+            })
+            .unwrap();
+        let s_10 = cheap
+            .eval_f64(&EvalContext {
+                multiplier: 1.0,
+                ..base_latency_only.clone()
+            })
+            .unwrap();
+        let s_30 = cheap
+            .eval_f64(&EvalContext {
+                multiplier: 3.0,
+                ..base_latency_only
+            })
+            .unwrap();
+        assert!(
+            s_02 > s_10 && s_10 > s_30,
+            "latency-only cheap_first must satisfy 0.2x ({s_02}) > 1x ({s_10}) > 3x ({s_30})"
+        );
+
+        // 2. Within same multiplier tier, faster/lower-latency node wins.
+        let s_05_slow = cheap
+            .eval_f64(&EvalContext {
+                multiplier: 0.5,
+                up_mbps: 6.0,
+                down_mbps: 20.0,
+                ping_ms: 150.0,
+                ok: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let s_05_fast = cheap
+            .eval_f64(&EvalContext {
+                multiplier: 0.5,
+                up_mbps: 18.0,
+                down_mbps: 60.0,
+                ping_ms: 60.0,
+                ok: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(s_05_fast > s_05_slow);
+
+        // 3. High-upload expensive node MUST NOT invert a healthy cheaper node (capped up_mbps).
+        let s_05_healthy = cheap
+            .eval_f64(&EvalContext {
+                multiplier: 0.5,
+                up_mbps: 8.0,
+                down_mbps: 40.0,
+                ping_ms: 80.0,
+                jitter_ms: 5.0,
+                ok: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let s_20_fast = cheap
+            .eval_f64(&EvalContext {
+                multiplier: 2.0,
+                up_mbps: 80.0,
+                down_mbps: 200.0,
+                ping_ms: 30.0,
+                jitter_ms: 1.0,
+                ok: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let s_10_healthy = cheap
+            .eval_f64(&EvalContext {
+                multiplier: 1.0,
+                up_mbps: 8.0,
+                down_mbps: 40.0,
+                ping_ms: 80.0,
+                jitter_ms: 5.0,
+                ok: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let s_10_fast = cheap
+            .eval_f64(&EvalContext {
+                multiplier: 1.0,
+                up_mbps: 100.0,
+                down_mbps: 200.0,
+                ping_ms: 20.0,
+                jitter_ms: 1.0,
+                ok: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            s_05_healthy > s_10_fast && s_10_healthy > s_20_fast,
+            "cheap_first must prevent cross-multiplier upload inversion: 0.5x({s_05_healthy}) > 1x_fast({s_10_fast}) and 1x({s_10_healthy}) > 2x_fast({s_20_fast})"
+        );
+
+        // 4. Zero / negative / NaN multipliers remain finite without panicking or producing NaN/Inf.
+        for bad_mult in [0.0, -1.0, f64::NAN] {
+            let ctx = build_eval_context(
+                &ProxyNode {
+                    multiplier: bad_mult,
+                    ..make_node("n-edge", "TW", 1.0)
+                },
+                Some(&make_snapshot("n-edge", true, 10.0, 50.0, 60.0, true)),
+            );
+            let score = cheap.eval_f64(&ctx).expect("edge multiplier evaluates cleanly");
+            assert!(score.is_finite(), "multiplier={bad_mult:?} produced non-finite {score}");
+        }
     }
 }

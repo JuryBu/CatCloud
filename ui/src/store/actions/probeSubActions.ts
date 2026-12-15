@@ -973,13 +973,21 @@ export function createProbeSubActions(core: StoreCore) {
       const nextUrl = (patch.url_or_cmd ?? "").trim();
       const urlChanged =
         patch.url_or_cmd !== undefined && nextUrl.length > 0 && nextUrl !== prevUrl;
-      if (urlChanged && updated.kind === "url") {
+      const kindUpgraded = prevSub !== undefined && prevSub.kind !== "url" && updated.kind === "url";
+      if ((urlChanged || kindUpgraded) && updated.kind === "url") {
         if (updated.nodes_locked) {
-          core.pushToast(`已保存「${updated.name}」，正在自动校验新链接流量…`, "ok");
+          core.pushToast(
+            kindUpgraded
+              ? `已将「${updated.name}」升级为远程订阅，正在自动校验流量…`
+              : `已保存「${updated.name}」，正在自动校验新链接流量…`,
+            "ok"
+          );
           void refreshSingleSubscriptionTraffic(subId, { silent: true });
         } else {
           core.pushToast(
-            `已保存「${updated.name}」新链接（未提前消耗链接，请按需点「更新节点」或「刷流量」）`,
+            kindUpgraded
+              ? `已将「${updated.name}」升级为远程订阅（保留原节点，请按需点「更新节点」或「刷流量」）`
+              : `已保存「${updated.name}」新链接（未提前消耗链接，请按需点「更新节点」或「刷流量」）`,
             "ok"
           );
         }

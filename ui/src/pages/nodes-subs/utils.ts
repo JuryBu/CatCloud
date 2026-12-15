@@ -189,7 +189,7 @@ export function parseClashInstallConfigUrl(
   raw: string
 ): { url: string; name?: string } | null {
   const trimmed = raw.trim();
-  if (!/^(?:clash|clashmeta):\/\/install-config\b/i.test(trimmed)) {
+  if (!/^(?:clash|clashmeta|mihomo):\/\/install-config\b/i.test(trimmed)) {
     return null;
   }
   const queryIdx = trimmed.indexOf("?");

@@ -15,10 +15,27 @@ import { hasRealProbeData } from "./probeSnapshotMerge.ts";
 export const FORMULA_COST_EFFECTIVE =
   "(up_mbps * 35 + min(down_mbps, 200) * 0.25 - ping_ms * 0.08 - jitter_ms * 0.15) / max(multiplier, 0.25)";
 
+export const FORMULA_CHEAP_FIRST =
+  "1000 / max(multiplier, 0.1) + (min(up_mbps, 40) * 2.5 + min(down_mbps, 200) * 0.1 - ping_ms * 0.05 - jitter_ms * 0.1) / max(multiplier, 0.25)";
+
 export const FORMULA_MAX_PERF =
   "up_mbps * 45 + min(down_mbps, 200) * 0.35 - ping_ms * 0.1";
 
 export const FORMULA_WSF_CLEAN = `${FORMULA_COST_EFFECTIVE} + ip_clean * 120`;
+
+export type FormulaPresetKind = "cheap_first" | "cost_effective" | "max_perf" | "custom";
+
+function normalizeFormulaPresetExpr(expr: string): string {
+  return expr.replace(/\s+/g, "");
+}
+
+export function detectFormulaPreset(expr: string): FormulaPresetKind {
+  const norm = normalizeFormulaPresetExpr(expr);
+  if (norm === normalizeFormulaPresetExpr(FORMULA_CHEAP_FIRST)) return "cheap_first";
+  if (norm === normalizeFormulaPresetExpr(FORMULA_COST_EFFECTIVE)) return "cost_effective";
+  if (norm === normalizeFormulaPresetExpr(FORMULA_MAX_PERF)) return "max_perf";
+  return "custom";
+}
 
 export const DEFAULT_MISSING_PING_MS = MISSING_LATENCY_PENALTY_MS;
 export const EPSILON_ZERO = 1e-12;

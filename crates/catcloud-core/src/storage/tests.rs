@@ -5280,8 +5280,134 @@ fn delayed_cross_sub_and_group_creation_backfill_and_preexisting_broken_chain_no
         &all_groups,
         &["land-cross".to_string()],
         Some(&ChainDialerTarget::Node {
-            node_id: "hop-a".into(),
+            node_id: "hop-a".to_string(),
         }),
     )
     .expect("unrelated healthy binding must NOT be blocked by pre-existing bad cycle");
+}
+
+#[test]
+fn update_subscription_settings_upgrades_migrated_to_url_on_http_link_and_heals_legacy_rows() {
+    let mut storage = Storage::open_in_memory().expect("open in-memory db");
+    let migrated_sub = SubscriptionRecord {
+        id: "migrated-sub-1".into(),
+        name: "Migrated Airport".into(),
+        kind: SubscriptionKind::Migrated,
+        url_or_cmd: "C:\\legacy\\profile.yaml".into(),
+        refresh_interval_sec: 0,
+        traffic_used_bytes: 0,
+        traffic_total_bytes: 0,
+        expires_at: None,
+        etag: Some("\"old-etag\"".into()),
+        last_ok_at: None,
+        last_error: Some("old err".into()),
+        enabled: true,
+        traffic_updated_at: None,
+        traffic_error: Some("old traffic err".into()),
+        nodes_locked: false,
+    };
+    storage.upsert_subscription(&migrated_sub).unwrap();
+    let node = sample_node("n-mig-1", "migrated-sub-1", "TW", 1.0, "trojan", false, &[]);
+    storage.upsert_nodes_batch(&[node]).unwrap();
+
+    // 1. Updating a migrated sub with a local path keeps kind=migrated.
+    let (still_mig, changed) = storage
+        .update_subscription_settings(
+            "migrated-sub-1",
+            None,
+            Some("C:\\legacy\\profile2.yaml"),
+            None,
+        )
+        .unwrap();
+    assert!(changed);
+    assert_eq!(still_mig.kind, SubscriptionKind::Migrated);
+
+    // 2. Providing a valid https:// URL upgrades kind=migrated -> url, clears stale errors,
+    //    and preserves existing nodes.
+    let (upgraded, changed_url) = storage
+        .update_subscription_settings(
+            "migrated-sub-1",
+            None,
+            Some("https://example.com/sub?token=abc"),
+            None,
+        )
+        .unwrap();
+    assert!(changed_url);
+    assert_eq!(upgraded.kind, SubscriptionKind::Url);
+    assert_eq!(upgraded.url_or_cmd, "https://example.com/sub?token=abc");
+    assert!(upgraded.etag.is_none());
+    assert!(upgraded.last_error.is_none());
+    assert!(upgraded.traffic_error.is_none());
+    assert_eq!(storage.list_nodes().unwrap().len(), 1);
+
+    // 3. ProcessAdapter with http:// controller URL MUST NEVER be upgraded to kind=url.
+    let proc_sub = SubscriptionRecord {
+        id: "proc-adapter-1".into(),
+        name: "External Mihomo".into(),
+        kind: SubscriptionKind::ProcessAdapter,
+        url_or_cmd: "http://127.0.0.1:9090".into(),
+        ..migrated_sub.clone()
+    };
+    storage.upsert_subscription(&proc_sub).unwrap();
+    let (proc_updated, proc_changed) = storage
+        .update_subscription_settings(
+            "proc-adapter-1",
+            None,
+            Some("http://127.0.0.1:9091"),
+            None,
+        )
+        .unwrap();
+    assert!(proc_changed);
+    assert_eq!(proc_updated.kind, SubscriptionKind::ProcessAdapter);
+    assert_eq!(proc_updated.url_or_cmd, "http://127.0.0.1:9091");
+
+    // 4. Legacy dirty row (kind=migrated already holding https:// URL from an older CLI version):
+    //    both `promote_migrated_subscription_to_url_if_http` and idempotent `update_subscription_settings`
+    //    must heal it to kind=url.
+    let legacy_dirty = SubscriptionRecord {
+        id: "migrated-legacy-http".into(),
+        name: "Legacy Dirty".into(),
+        kind: SubscriptionKind::Migrated,
+        url_or_cmd: "  https://example.org/legacy  ".into(),
+        ..migrated_sub.clone()
+    };
+    storage.upsert_subscription(&legacy_dirty).unwrap();
+    let healed = storage
+        .promote_migrated_subscription_to_url_if_http("migrated-legacy-http")
+        .unwrap()
+        .expect("legacy migrated sub with https url must self-heal");
+    assert_eq!(healed.kind, SubscriptionKind::Url);
+    assert_eq!(healed.url_or_cmd, "https://example.org/legacy");
+
+    let legacy_dirty2 = SubscriptionRecord {
+        id: "migrated-legacy-http-2".into(),
+        name: "Legacy Dirty 2".into(),
+        kind: SubscriptionKind::Migrated,
+        url_or_cmd: "https://example.org/legacy2".into(),
+        ..migrated_sub.clone()
+    };
+    storage.upsert_subscription(&legacy_dirty2).unwrap();
+    let (healed2, url_changed2) = storage
+        .update_subscription_settings(
+            "migrated-legacy-http-2",
+            None,
+            Some("https://example.org/legacy2"),
+            None,
+        )
+        .unwrap();
+    assert!(!url_changed2);
+    assert_eq!(healed2.kind, SubscriptionKind::Url);
+
+    // 5. Managed local-chain-clones subscription must reject URL tampering.
+    storage.ensure_local_chain_clones_subscription().unwrap();
+    assert!(
+        storage
+            .update_subscription_settings(
+                crate::models::LOCAL_CHAIN_CLONES_SUB_ID,
+                None,
+                Some("https://example.com/hijack"),
+                None,
+            )
+            .is_err()
+    );
 }

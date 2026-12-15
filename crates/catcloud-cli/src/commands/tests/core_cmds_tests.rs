@@ -768,6 +768,7 @@ fn issue3_group_create_preserves_fields_and_group_members_and_policy_match_rules
             id: "grp-issue3".to_string(),
             name: None,
             mode: None,
+            preset: None,
             formula: None,
             fallback: None,
             switch_mode: None,
@@ -847,6 +848,7 @@ fn issue3_group_create_preserves_fields_and_group_members_and_policy_match_rules
         &paths,
         GroupPolicyArgs {
             group_id: "grp-issue3".to_string(),
+            preset: None,
             formula: None,
             fallback: None,
             switch_mode: None,
@@ -867,6 +869,7 @@ fn issue3_group_create_preserves_fields_and_group_members_and_policy_match_rules
         &paths,
         GroupPolicyArgs {
             group_id: "grp-issue3".to_string(),
+            preset: None,
             formula: None,
             fallback: None,
             switch_mode: None,
@@ -887,6 +890,7 @@ fn issue3_group_create_preserves_fields_and_group_members_and_policy_match_rules
         &paths,
         GroupPolicyArgs {
             group_id: "grp-issue3".to_string(),
+            preset: None,
             formula: None,
             fallback: None,
             switch_mode: None,
@@ -2615,4 +2619,165 @@ fn stage40_cli_bounded_log_reader_strips_power_loss_nul_bytes() {
         "2026-12-07T07:53:09Z [info] [core] truncated before power loss"
     );
     assert_eq!(lines[1], "2026-12-07T08:01:00Z [warning] [tun] after reboot");
+}
+
+#[test]
+fn sub_update_url_upgrades_migrated_to_url_and_group_preset_cheap_first_works() {
+    let temp_root = std::env::temp_dir().join(format!(
+        "catcloud-cli-v0311-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let paths = AppPaths::from_data_dir(temp_root.clone(), true).expect("init temp paths");
+    let db = open_storage(&paths).expect("open db");
+
+    // 1. Seed a migrated subscription + node.
+    db.upsert_subscription(&SubscriptionRecord {
+        id: "migrated-1".to_string(),
+        name: "Migrated Sub".to_string(),
+        kind: SubscriptionKind::Migrated,
+        url_or_cmd: "C:\\legacy\\verge.yaml".to_string(),
+        refresh_interval_sec: 0,
+        traffic_used_bytes: 0,
+        traffic_total_bytes: 0,
+        expires_at: None,
+        etag: None,
+        last_ok_at: None,
+        last_error: None,
+        enabled: true,
+        traffic_updated_at: None,
+        traffic_error: None,
+        nodes_locked: false,
+    })
+    .unwrap();
+    drop(db);
+
+    // Invalid https URL must fail cleanly before touching DB.
+    assert!(
+        execute_sub_update(
+            &paths,
+            "migrated-1".to_string(),
+            None,
+            Some("https://bad host/sub".to_string()),
+            None,
+        )
+        .is_err()
+    );
+
+    // Valid mihomo:// install-config deep link unwraps and upgrades kind=migrated -> url.
+    let (upd_out, upd_human) = execute_sub_update(
+        &paths,
+        "migrated-1".to_string(),
+        None,
+        Some("mihomo://install-config?url=https%3A%2F%2Fexample.com%2Fsub%3Ftoken%3D123".to_string()),
+        None,
+    )
+    .expect("upgrade migrated sub with mihomo:// url");
+    assert_eq!(upd_out["kind_upgraded"], json!(true));
+    assert_eq!(upd_out["subscription"]["kind"], json!("url"));
+    assert!(upd_human.contains("升级为远程订阅"));
+
+    // ProcessAdapter with local controller URL + secret MUST NOT be rejected or promoted to url.
+    let db_proc = open_storage(&paths).expect("reopen db");
+    db_proc
+        .upsert_subscription(&SubscriptionRecord {
+            id: "proc-1".to_string(),
+            name: "Local Controller".to_string(),
+            kind: SubscriptionKind::ProcessAdapter,
+            url_or_cmd: "http://127.0.0.1:9090".to_string(),
+            refresh_interval_sec: 0,
+            traffic_used_bytes: 0,
+            traffic_total_bytes: 0,
+            expires_at: None,
+            etag: None,
+            last_ok_at: None,
+            last_error: None,
+            enabled: true,
+            traffic_updated_at: None,
+            traffic_error: None,
+            nodes_locked: false,
+        })
+        .unwrap();
+    drop(db_proc);
+    let (proc_out, _) = execute_sub_update(
+        &paths,
+        "proc-1".to_string(),
+        None,
+        Some("http://127.0.0.1:9091|secret=demo".to_string()),
+        None,
+    )
+    .expect("process_adapter controller url update must succeed without upgrading kind");
+    assert_eq!(proc_out["kind_upgraded"], json!(false));
+    assert_eq!(proc_out["subscription"]["kind"], json!("process_adapter"));
+
+    // 2. Group `--preset cheap_first` on create & policy + reject mutually exclusive `--formula`.
+    assert!(
+        execute_group_create(
+            &paths,
+            GroupCreateArgs {
+                id: "grp-bad-preset".to_string(),
+                name: None,
+                mode: None,
+                preset: Some("cheap_first".to_string()),
+                formula: Some("up_mbps".to_string()),
+                fallback: None,
+                switch_mode: None,
+                nodes: None,
+                independent_routing: None,
+                match_rules: None,
+                add_match_rule: Vec::new(),
+                hard_gate: Vec::new(),
+            },
+        )
+        .is_err()
+    );
+
+    let (grp_out, _) = execute_group_create(
+        &paths,
+        GroupCreateArgs {
+            id: "grp-cheap".to_string(),
+            name: Some("省流组".to_string()),
+            mode: None,
+            preset: Some("cheap_first".to_string()),
+            formula: None,
+            fallback: None,
+            switch_mode: None,
+            nodes: None,
+            independent_routing: None,
+            match_rules: None,
+            add_match_rule: Vec::new(),
+            hard_gate: Vec::new(),
+        },
+    )
+    .expect("create cheap_first group");
+    assert_eq!(
+        grp_out["group"]["formula_expr"],
+        json!(catcloud_core::models::DEFAULT_CHEAP_FIRST_FORMULA)
+    );
+
+    let (pol_out, _) = execute_group_policy(
+        &paths,
+        GroupPolicyArgs {
+            group_id: "grp-cheap".to_string(),
+            preset: Some("max_perf".to_string()),
+            formula: None,
+            fallback: None,
+            switch_mode: None,
+            hard_gate: Vec::new(),
+            match_rules: None,
+            add_match_rule: Vec::new(),
+            clear_match_rules: false,
+            independent_routing: None,
+        },
+    )
+    .expect("switch preset to max_perf");
+    assert_eq!(
+        pol_out["group"]["formula_expr"],
+        json!(catcloud_core::models::DEFAULT_MAX_PERF_FORMULA)
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_root);
 }

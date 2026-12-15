@@ -4,9 +4,30 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_COST_EFFECTIVE_FORMULA: &str =
     "(up_mbps * 35 + min(down_mbps, 200) * 0.25 - ping_ms * 0.08 - jitter_ms * 0.15) / max(multiplier, 0.25)";
 
+/// Cheap-first (data-saver) weighting formula that strictly prioritizes lower billing multipliers
+/// (including latency-only nodes without speed samples, avoiding negative-numerator inversion,
+/// and capping upload throughput so high-upload expensive nodes do not invert healthy cheaper ones)
+/// while ranking speed/latency within the same multiplier tier and enabling graceful return to
+/// recovered cheaper nodes during background maintenance.
+pub const DEFAULT_CHEAP_FIRST_FORMULA: &str =
+    "1000 / max(multiplier, 0.1) + (min(up_mbps, 40) * 2.5 + min(down_mbps, 200) * 0.1 - ping_ms * 0.05 - jitter_ms * 0.1) / max(multiplier, 0.25)";
+
 /// Default raw-performance weighting formula ignoring billing multiplier.
 pub const DEFAULT_MAX_PERF_FORMULA: &str =
     "up_mbps * 45 + min(down_mbps, 200) * 0.35 - ping_ms * 0.1";
+
+/// Normalize whitespace around operators/tokens to compare preset formulas reliably.
+fn normalize_formula_for_preset_match(expr: &str) -> String {
+    expr.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Return `true` when `formula_expr` matches the official cheap-first (low-multiplier priority)
+/// preset formula, enabling automatic graceful return from higher-multiplier standbys once a
+/// strictly cheaper healthy node recovers.
+pub fn is_cheap_multiplier_priority_formula(formula_expr: &str) -> bool {
+    let norm = normalize_formula_for_preset_match(formula_expr);
+    !norm.is_empty() && norm == normalize_formula_for_preset_match(DEFAULT_CHEAP_FIRST_FORMULA)
+}
 
 /// Standard schema identifier for domestic pre-acceleration relay bundles.
 pub const MMRELAY_SCHEMA_V1: &str = "mmrelay/v1";

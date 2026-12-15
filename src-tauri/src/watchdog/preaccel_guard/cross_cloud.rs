@@ -747,8 +747,16 @@ pub(super) async fn run_forced_tick(
     guard.last_observed_actual_relay = Some(verified.name.clone());
     guard.consecutive_recovery_rounds = 0;
     guard.consecutive_high_latency_rounds = 0;
-    let affected = HashSet::from([current.clone()]);
-    st.reset_relay_path_storms(&affected);
+    let mut affected = HashSet::from([current.clone()]);
+    let mut departed: Vec<&str> = vec![current.as_str()];
+    if selected == "DIRECT" {
+        affected.insert(
+            catcloud_core::preaccel::generator::PREACCEL_DEGRADED_DIRECT_TOKEN.to_string(),
+        );
+        departed.push("DIRECT");
+    }
+    st.reset_relay_path_storms_with_departed_list(&affected, &departed);
+    st.suppress_planned_closes();
     st.chain_runtime.update_relay_selection(
         Some(verified.name.clone()),
         false,

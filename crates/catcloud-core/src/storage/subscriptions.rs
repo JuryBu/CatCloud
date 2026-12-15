@@ -20,6 +20,24 @@ use crate::models::{
 use crate::subscription::parser::node_dedup_fingerprint;
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
+use url::Url;
+
+/// Return `true` if `raw` is a well-formed `http://` or `https://` remote subscription URL
+/// with a non-empty host and no whitespace or control characters.
+pub fn is_valid_http_subscription_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed
+            .host_str()
+            .map(str::trim)
+            .is_some_and(|h| !h.is_empty())
+}
 
 impl Storage {
     // -------------------------------------------------------------------------
@@ -1122,8 +1140,10 @@ impl Storage {
     /// Update editable settings of an existing subscription (`name`, `url_or_cmd`, `nodes_locked`)
     /// in place without touching its nodes, probe results, or multi-group memberships.
     ///
-    /// When `url_or_cmd` changes, automatically clears stale `etag`, `last_error`, and
-    /// `traffic_error`, returning `(updated_record, url_changed)`.
+    /// When `url_or_cmd` changes—or when a `migrated` / `file` subscription is updated with
+    /// a valid `http://` or `https://` URL and upgraded to `kind = url`—automatically clears
+    /// stale `etag`, `last_error`, and `traffic_error`, returning `(updated_record, url_changed)`.
+    /// `process_adapter` subscriptions are intentionally never promoted to `url`.
     pub fn update_subscription_settings(
         &self,
         sub_id: &str,
@@ -1138,6 +1158,21 @@ impl Storage {
         let existing = self
             .get_subscription(id)?
             .ok_or_else(|| CatError::NotFound(format!("未找到订阅：{id}")))?;
+
+        if id == LOCAL_CHAIN_CLONES_SUB_ID {
+            if nodes_locked == Some(false) {
+                return Err(CatError::Validation(
+                    "「链式节点副本」为本地托管订阅，不允许取消节点锁定".into(),
+                ));
+            }
+            if let Some(raw) = url_or_cmd
+                && raw.trim() != LOCAL_CHAIN_CLONES_SUB_URL
+            {
+                return Err(CatError::Validation(
+                    "「链式节点副本」为本地托管订阅，不允许修改来源地址".into(),
+                ));
+            }
+        }
 
         let next_name = match name {
             Some(raw) => {
@@ -1163,14 +1198,25 @@ impl Storage {
 
         let url_changed = next_url != existing.url_or_cmd;
         let next_locked = nodes_locked.unwrap_or(existing.nodes_locked);
+        let should_upgrade_to_url = id != LOCAL_CHAIN_CLONES_SUB_ID
+            && matches!(existing.kind, SubscriptionKind::Migrated | SubscriptionKind::File)
+            && url_or_cmd.is_some()
+            && is_valid_http_subscription_url(&next_url);
+        let next_kind = if should_upgrade_to_url {
+            SubscriptionKind::Url
+        } else {
+            existing.kind.clone()
+        };
+        let kind_upgraded = next_kind != existing.kind;
 
-        if url_changed {
+        if url_changed || kind_upgraded {
             self.conn.execute(
                 "
                 UPDATE subscriptions
                 SET name = ?2,
-                    url_or_cmd = ?3,
-                    nodes_locked = ?4,
+                    kind = ?3,
+                    url_or_cmd = ?4,
+                    nodes_locked = ?5,
                     etag = NULL,
                     last_error = NULL,
                     traffic_updated_at = NULL,
@@ -1178,7 +1224,13 @@ impl Storage {
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
                 WHERE id = ?1
                 ",
-                params![id, next_name, next_url, bool_to_int(next_locked)],
+                params![
+                    id,
+                    next_name,
+                    next_kind.as_str(),
+                    next_url,
+                    bool_to_int(next_locked)
+                ],
             )?;
         } else {
             self.conn.execute(
@@ -1197,5 +1249,41 @@ impl Storage {
             .get_subscription(id)?
             .ok_or_else(|| CatError::NotFound(format!("未找到订阅：{id}")))?;
         Ok((updated, url_changed))
+    }
+
+    /// Auto-heal legacy `migrated` subscriptions whose `url_or_cmd` was already populated with
+    /// a valid `http(s)://` URL by an earlier version before `kind` auto-promotion existed.
+    pub fn promote_migrated_subscription_to_url_if_http(
+        &self,
+        sub_id: &str,
+    ) -> CatResult<Option<SubscriptionRecord>> {
+        let id = sub_id.trim();
+        if id.is_empty() || id == LOCAL_CHAIN_CLONES_SUB_ID {
+            return Ok(None);
+        }
+        let Some(existing) = self.get_subscription(id)? else {
+            return Ok(None);
+        };
+        if existing.kind != SubscriptionKind::Migrated
+            || !is_valid_http_subscription_url(&existing.url_or_cmd)
+        {
+            return Ok(None);
+        }
+        let trimmed_url = existing.url_or_cmd.trim().to_string();
+        self.conn.execute(
+            "
+            UPDATE subscriptions
+            SET kind = ?2,
+                url_or_cmd = ?3,
+                etag = NULL,
+                last_error = NULL,
+                traffic_updated_at = NULL,
+                traffic_error = NULL,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+            WHERE id = ?1
+            ",
+            params![id, SubscriptionKind::Url.as_str(), trimmed_url],
+        )?;
+        self.get_subscription(id)
     }
 }

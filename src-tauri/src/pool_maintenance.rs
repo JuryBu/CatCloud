@@ -27,7 +27,7 @@ use catcloud_core::core_adapter::binary_resolver::resolve_mihomo_binary;
 use catcloud_core::models::{
     MultiGroup, MultiGroupMode, MultiGroupState, PreAccelRelay, ProbeDefinition, ProbeKind,
     ProbeResultRecord, ProbeSnapshot, ProxyMode, ProxyNode, RouteTargetMode, SwitchMode,
-    is_ipv6_only_node, node_instability_tier,
+    is_cheap_multiplier_priority_formula, is_ipv6_only_node, node_instability_tier,
 };
 use catcloud_core::preaccel::generator::RELAY_HIGH_LATENCY_DEGRADED_MS;
 use catcloud_core::probe::account_guard::AccountGuardService;
@@ -36,8 +36,12 @@ use catcloud_core::probe::{
     build_isolated_http_client, run_download_probe_with_config, run_upload_probe_with_config,
 };
 use catcloud_core::storage::RELAY_FAILED_SPEED_SENTINEL_MBPS;
-use catcloud_core::strategy::evaluator::evaluate_group_candidates_with_runtime;
-use catcloud_core::strategy::health_pool::{NodeHealthPool, WatchdogDecisionEvent};
+use catcloud_core::strategy::evaluator::{
+    evaluate_dynamic_filter_for_probe, evaluate_group_candidates_with_runtime,
+};
+use catcloud_core::strategy::health_pool::{
+    NodeHealthPool, RuntimeDualHealth, WatchdogDecisionEvent,
+};
 use chrono::{DateTime, Utc};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -85,6 +89,14 @@ const POOL_MAINT_SUSTAINED_SLOW_UP_MBPS: f64 = 2.5;
 /// Replacement standby must measure at least this sustained upload AND `>= 3x` the active node.
 const POOL_MAINT_FAST_BACKUP_MIN_UP_MBPS: f64 = 10.0;
 const POOL_MAINT_FAST_BACKUP_MIN_RATIO: f64 = 3.0;
+/// Minimum sustained upload (Mbps) required before gracefully returning from a higher-multiplier
+/// active node back to a recovered strictly-cheaper standby in cheap-first (data-saver) groups.
+const POOL_MAINT_CHEAP_RETURN_MIN_UP_MBPS: f64 = 5.0;
+/// Minimum sustained download (Mbps) required before gracefully returning to a strictly-cheaper
+/// standby so download-crippled cheap nodes are never selected during background recovery.
+const POOL_MAINT_CHEAP_RETURN_MIN_DOWN_MBPS: f64 = 4.0;
+/// Minimum billing multiplier delta required to treat a standby as strictly cheaper.
+const POOL_MAINT_CHEAP_MULTIPLIER_EPS: f64 = 0.05;
 /// Minimum anti-ping-pong interval between slow-speed smooth switches on the same group.
 const POOL_MAINT_SLOW_SWITCH_COOLDOWN_SECS: u64 = 600;
 const POOL_MAINT_PRUNE_KEEP_PER_PROBE: usize = 20;
@@ -247,12 +259,16 @@ pub(crate) fn select_l2_maintenance_candidates(
     }
 
     let mut active_ids: HashSet<&str> = HashSet::new();
+    let mut cheap_return_priority_ids: HashSet<String> = HashSet::new();
     // Map each candidate node ID to all owning group required-service lists; a shared node is
     // eligible as long as it is clean in at least one active owning group.
     let mut member_service_lists: HashMap<String, Vec<&[AccountGuardService]>> = HashMap::new();
     let mut member_order: Vec<String> = Vec::new();
 
     for (group, active_node, req_svcs) in active_groups {
+        let cheap_first_group = is_cheap_multiplier_priority_formula(&group.formula_expr)
+            && active_node.multiplier.is_finite()
+            && active_node.multiplier > 0.0;
         active_ids.insert(active_node.id.as_str());
         member_service_lists
             .entry(active_node.id.clone())
@@ -267,6 +283,24 @@ pub(crate) fn select_l2_maintenance_candidates(
                 continue;
             }
             if commands::is_valid_group_member(group, &node.id, all_nodes) {
+                if let Some(ref filter) = group.dynamic_filter
+                    && !evaluate_dynamic_filter_for_probe(
+                        node,
+                        snaps.get(&node.id),
+                        filter,
+                        group.primary_probe_id.as_deref(),
+                    )
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                if cheap_first_group
+                    && node.multiplier.is_finite()
+                    && node.multiplier >= 0.0
+                    && node.multiplier + POOL_MAINT_CHEAP_MULTIPLIER_EPS < active_node.multiplier
+                {
+                    cheap_return_priority_ids.insert(node.id.clone());
+                }
                 member_service_lists
                     .entry(node.id.clone())
                     .or_insert_with(|| {
@@ -278,7 +312,7 @@ pub(crate) fn select_l2_maintenance_candidates(
         }
     }
 
-    let mut scored: Vec<(u8, u8, i64, String, ProxyNode)> = Vec::new();
+    let mut scored: Vec<(u8, u8, u8, i64, String, ProxyNode)> = Vec::new();
     for nid in member_order {
         let Some(node) = all_nodes.iter().find(|n| n.id == nid && n.enabled) else {
             continue;
@@ -320,10 +354,16 @@ pub(crate) fn select_l2_maintenance_candidates(
         }
 
         let active_rank = if is_active { 0u8 } else { 1u8 };
+        let cheap_priority_rank = if !is_active && cheap_return_priority_ids.contains(&node.id) {
+            0u8
+        } else {
+            1u8
+        };
         let missing_rank = if oldest_l2.is_none() { 0u8 } else { 1u8 };
         let oldest_ts = oldest_l2.map(|t| t.timestamp()).unwrap_or(i64::MIN);
         scored.push((
             active_rank,
+            cheap_priority_rank,
             missing_rank,
             oldest_ts,
             node.id.clone(),
@@ -336,11 +376,12 @@ pub(crate) fn select_l2_maintenance_candidates(
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
     });
     scored
         .into_iter()
         .take(max_nodes)
-        .map(|(_, _, _, _, n)| n)
+        .map(|(_, _, _, _, _, n)| n)
         .collect()
 }
 
@@ -416,6 +457,7 @@ pub(crate) struct SustainedUploadSample {
     pub ok: bool,
     pub up_mbps: Option<f64>,
     pub down_ok: bool,
+    pub down_mbps: Option<f64>,
     pub latency_ms: Option<f64>,
     /// True only after a slow/failed active sample was re-verified on a second upload check.
     pub confirmed_slow: bool,
@@ -483,11 +525,12 @@ pub(crate) fn decide_slow_active_smooth_switch(
         _ => POOL_MAINT_FAST_BACKUP_MIN_UP_MBPS,
     };
 
-    // Enforce group hard_gates when configured so smooth slow-speed switches never violate
-    // latency, download, or custom formula gates.
-    let gate_passed_ids: Option<HashSet<String>> = if group.hard_gates.is_empty() {
-        None
-    } else {
+    // Enforce group hard_gates and dynamic_filter when configured so smooth slow-speed switches
+    // never violate latency, download, region, or custom formula filters.
+    let gate_passed_ids: Option<HashSet<String>> =
+        if group.hard_gates.is_empty() && group.dynamic_filter.is_none() {
+            None
+        } else {
         let eval =
             evaluate_group_candidates_with_runtime(group, all_nodes, snaps, health_pool, now_inst)
                 .ok()?;
@@ -597,6 +640,209 @@ pub(crate) fn decide_slow_active_smooth_switch(
         to_node_name: best_node.name.clone(),
         active_up_mbps: active_up,
         backup_up_mbps,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CheapReturnDecision {
+    pub from_node_id: String,
+    pub from_node_name: String,
+    pub from_multiplier: f64,
+    pub to_node_id: String,
+    pub to_node_name: String,
+    pub to_multiplier: f64,
+    pub to_up_mbps: f64,
+}
+
+/// Pure decision function for cheap-first (`DEFAULT_CHEAP_FIRST_FORMULA`) multi-groups:
+/// when the active node currently sits on a higher billing multiplier (e.g. after temporary
+/// failover from a cheaper node), gracefully migrate new traffic back to the cheapest recovered
+/// Tier-0 clean standby that passes all `hard_gates`, has zero instability/cooldown, preserves
+/// non-UDP transport capability, and sustains `>= POOL_MAINT_CHEAP_RETURN_MIN_UP_MBPS` upload.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_cheaper_multiplier_smooth_switch(
+    group: &MultiGroup,
+    active_node: &ProxyNode,
+    all_nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    fresh_samples: &HashMap<String, SustainedUploadSample>,
+    health_pool: Option<&NodeHealthPool>,
+    required_services: &[AccountGuardService],
+    stale_snapshot_min: u32,
+    switch_cooldowns: &HashSet<String>,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+) -> Option<CheapReturnDecision> {
+    if group.state == MultiGroupState::CircuitOpen
+        || group.active_node_id.as_deref().map(str::trim) != Some(active_node.id.as_str())
+    {
+        return None;
+    }
+    if !matches!(
+        group.mode,
+        MultiGroupMode::StickyBest | MultiGroupMode::ConditionalPool
+    ) {
+        return None;
+    }
+    if !is_cheap_multiplier_priority_formula(&group.formula_expr) {
+        return None;
+    }
+    if !active_node.multiplier.is_finite() || active_node.multiplier <= 0.0 {
+        return None;
+    }
+
+    let gate_passed_ids: Option<HashSet<String>> =
+        if group.hard_gates.is_empty() && group.dynamic_filter.is_none() {
+            None
+        } else {
+            let eval = evaluate_group_candidates_with_runtime(
+                group,
+                all_nodes,
+                snaps,
+                health_pool,
+                now_inst,
+            )
+            .ok()?;
+            Some(
+                eval.healthy_candidates
+                    .into_iter()
+                    .chain(eval.gate_passed.into_iter())
+                    .filter(|c| c.ok && c.passed_hard_gates)
+                    .map(|c| c.node_id)
+                    .collect(),
+            )
+        };
+
+    let active_is_udp_only = active_node.is_udp_only_transport();
+    let mut best: Option<(f64, f64, f64, &ProxyNode)> = None;
+
+    for cnode in all_nodes {
+        if !cnode.enabled || cnode.id == active_node.id || switch_cooldowns.contains(&cnode.id) {
+            continue;
+        }
+        if !cnode.multiplier.is_finite()
+            || cnode.multiplier < 0.0
+            || cnode.multiplier + POOL_MAINT_CHEAP_MULTIPLIER_EPS >= active_node.multiplier
+        {
+            continue;
+        }
+        if !commands::is_valid_group_member(group, &cnode.id, all_nodes) {
+            continue;
+        }
+        if !active_is_udp_only && cnode.is_udp_only_transport() {
+            continue;
+        }
+        if let Some(ref allowed) = gate_passed_ids
+            && !allowed.contains(&cnode.id)
+        {
+            continue;
+        }
+        if health_pool.and_then(|pool| pool.get(&cnode.id)).is_some_and(|h| {
+            h.is_in_cooldown(now_inst)
+                || h.is_in_l1_stall_cooldown(now_inst)
+                || h.needs_recovery_attention()
+                || matches!(
+                    h.last_health,
+                    Some(RuntimeDualHealth::Degraded | RuntimeDualHealth::Failed)
+                )
+        }) {
+            continue;
+        }
+
+        let csnap = snaps.get(&cnode.id);
+        if csnap.is_some_and(|s| !s.ok || s.per_probe_ok.get("builtin_latency") == Some(&false)) {
+            continue;
+        }
+        if node_instability_tier(csnap) > 0
+            || health_pool.is_some_and(|p| p.runtime_instability_tier(&cnode.id, now_inst) > 0)
+        {
+            continue;
+        }
+        if commands::google_purity_tier(csnap) != 0 {
+            continue;
+        }
+        if !matches!(
+            evaluate_pre_switch_fresh_snapshot(csnap, required_services, stale_snapshot_min, now_utc),
+            Some(PreSwitchVerifyOutcome::Clean)
+        ) {
+            continue;
+        }
+
+        let (cand_up, cand_lat) = if let Some(sample) = fresh_samples.get(&cnode.id) {
+            if !sample.ok || !sample.down_ok {
+                continue;
+            }
+            let Some(up) = sample
+                .up_mbps
+                .filter(|v| v.is_finite() && *v >= POOL_MAINT_CHEAP_RETURN_MIN_UP_MBPS)
+            else {
+                continue;
+            };
+            if !sample
+                .down_mbps
+                .is_some_and(|v| v.is_finite() && v >= POOL_MAINT_CHEAP_RETURN_MIN_DOWN_MBPS)
+            {
+                continue;
+            }
+            (up, sample.latency_ms)
+        } else {
+            let Some(snap) = csnap else {
+                continue;
+            };
+            let Some(oldest_l2) = oldest_l2_speed_tested_at(Some(snap)) else {
+                continue;
+            };
+            if now_utc.signed_duration_since(oldest_l2).num_seconds() >= POOL_MAINT_STALE_SPEED_SECS
+            {
+                continue;
+            }
+            if snap.per_probe_ok.get("builtin_upload") != Some(&true)
+                || snap.per_probe_ok.get("builtin_download") != Some(&true)
+            {
+                continue;
+            }
+            let Some(up) = snap
+                .up_mbps
+                .filter(|v| v.is_finite() && *v >= POOL_MAINT_CHEAP_RETURN_MIN_UP_MBPS)
+            else {
+                continue;
+            };
+            if !snap
+                .down_mbps
+                .is_some_and(|v| v.is_finite() && v >= POOL_MAINT_CHEAP_RETURN_MIN_DOWN_MBPS)
+            {
+                continue;
+            }
+            (up, snap.latency_ms)
+        };
+
+        let lat = cand_lat
+            .or_else(|| csnap.and_then(|s| s.latency_ms))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(9999.0);
+        let replace = match best {
+            None => true,
+            Some((best_mult, best_up, best_lat, _)) => {
+                cnode.multiplier + POOL_MAINT_CHEAP_MULTIPLIER_EPS < best_mult
+                    || ((cnode.multiplier - best_mult).abs() <= POOL_MAINT_CHEAP_MULTIPLIER_EPS
+                        && (cand_up > best_up + 0.05
+                            || ((cand_up - best_up).abs() <= 0.05 && lat < best_lat)))
+            }
+        };
+        if replace {
+            best = Some((cnode.multiplier, cand_up, lat, cnode));
+        }
+    }
+
+    let (to_multiplier, to_up_mbps, _, best_node) = best?;
+    Some(CheapReturnDecision {
+        from_node_id: active_node.id.clone(),
+        from_node_name: active_node.name.clone(),
+        from_multiplier: active_node.multiplier,
+        to_node_id: best_node.id.clone(),
+        to_node_name: best_node.name.clone(),
+        to_multiplier,
+        to_up_mbps,
     })
 }
 
@@ -1424,12 +1670,16 @@ async fn run_pool_maintenance_pass(
                 }
 
                 let down_ok = dl_rec.as_ref().is_none_or(|d| d.ok);
+                let down_mbps = dl_rec
+                    .as_ref()
+                    .and_then(|d| d.down_mbps.filter(|v| d.ok && v.is_finite() && *v > 0.0));
                 fresh_samples.insert(
                     node.id.clone(),
                     SustainedUploadSample {
                         ok: up_rec.ok,
                         up_mbps: up_rec.up_mbps,
                         down_ok,
+                        down_mbps,
                         latency_ms: up_rec.latency_ms,
                         confirmed_slow,
                     },
@@ -1488,7 +1738,7 @@ async fn run_pool_maintenance_pass(
     // all group gates measures >= 10 Mbps (>= 3x). Note: smooth switch preserves all in-flight
     // connections (`close_old_override = Some(false)`) and never checks main-core `/traffic` right
     // after our own probe just pushed 2 MiB through TUN-DIRECT.
-    if !fresh_samples.is_empty() && !yielded_early {
+    if !yielded_early && !active_group_specs.is_empty() {
         let latest_snaps = st
             .storage
             .lock()
@@ -1511,19 +1761,127 @@ async fn run_pool_maintenance_pass(
             if last_slow_switch_by_group
                 .get(&group.id)
                 .is_some_and(|t| now_switch_inst.saturating_duration_since(*t) < cool_dur)
+                || st
+                    .group_last_auto_switch_elapsed(&group.id)
+                    .is_some_and(|elapsed| elapsed < cool_dur)
             {
                 continue;
             }
             let switch_cooldowns =
                 st.active_recently_switched_out_for_group(&group.id, now_switch_inst);
-            let (effective_switch_nodes, _) = commands::effective_nodes_for_group_selection(
+            let (effective_switch_nodes, exclusion) = commands::effective_nodes_for_group_selection(
                 group,
                 &all_nodes,
                 &all_subs,
                 &all_groups,
                 now_switch_utc,
             );
-            let Some(decision) = decide_slow_active_smooth_switch(
+            if let Some(decision) = decide_slow_active_smooth_switch(
+                group,
+                active_node,
+                &effective_switch_nodes,
+                &latest_snaps,
+                &fresh_samples,
+                Some(&latest_pool),
+                required_services,
+                cfg.account_guard.stale_snapshot_min,
+                &switch_cooldowns,
+                now_switch_inst,
+                now_switch_utc,
+            ) {
+                if st.shutting_down.load(Ordering::SeqCst)
+                    || st.probe_running.load(Ordering::SeqCst)
+                    || st.account_guard_running.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+
+                let keep_existing = matches!(group.switch_mode, SwitchMode::GracefulNewOnly);
+                let switch_res = commands::select_group_node_in_place_checked_internal(
+                    app,
+                    st,
+                    group.id.clone(),
+                    decision.to_node_id.clone(),
+                    None, // Honor group switch_mode (ForceCloseOld drains slow legacy connections on the demoted node).
+                    Some(decision.from_node_name.clone()),
+                    group.active_node_id.as_deref(),
+                )
+                .await;
+
+                match switch_res {
+                    Ok(_) => {
+                        last_slow_switch_by_group.insert(group.id.clone(), Instant::now());
+                        st.record_group_auto_switch(&group.id);
+                        st.record_recently_switched_out(&group.id, &decision.from_node_id, cool_dur);
+                        let active_desc = decision
+                            .active_up_mbps
+                            .map(|v| format!("{v:.2} Mbps"))
+                            .unwrap_or_else(|| "连发超时/失速".to_string());
+                        let conn_policy_desc = if keep_existing {
+                            "不断开存量连接"
+                        } else {
+                            "已按组策略清理旧慢节点残留连接"
+                        };
+                        let msg = format!(
+                            "分组「{}」后台持续上行体检二次确认现役节点「{}」严重限速（{active_desc}），已切换至已验净高速热备「{}」（持续上行 {:.2} Mbps，{conn_policy_desc}）",
+                            group.name,
+                            decision.from_node_name,
+                            decision.to_node_name,
+                            decision.backup_up_mbps
+                        );
+                        st.log_app_event("warning", "后台体检", &msg);
+                        let wd_event = WatchdogDecisionEvent {
+                            timestamp: Utc::now().to_rfc3339(),
+                            group_id: group.id.clone(),
+                            group_name: group.name.clone(),
+                            trigger_reason: format!(
+                                "后台错峰持续上行体检二次确认现役限速（{active_desc}）"
+                            ),
+                            action: "background_sustained_speed_switch".to_string(),
+                            from_node_id: Some(decision.from_node_id.clone()),
+                            from_node_name: Some(decision.from_node_name.clone()),
+                            to_node_id: Some(decision.to_node_id.clone()),
+                            to_node_name: Some(decision.to_node_name.clone()),
+                            current_probe_summary: format!(
+                                "原持续上行 {active_desc} -> 热备 {:.2} Mbps",
+                                decision.backup_up_mbps
+                            ),
+                            candidates: Vec::new(),
+                            next_recheck_at: None,
+                            keep_existing_connections: keep_existing,
+                        };
+                        let _ = st.record_watchdog_decision_event(wd_event, None, None);
+                        let _ = app.emit(
+                            EVENT_STRATEGY_SWITCH,
+                            serde_json::json!({
+                                "group_name": group.name,
+                                "from_node": decision.from_node_name,
+                                "to_node": decision.to_node_name,
+                                "reason": format!("后台持续上行体检二次确认现役限速（{active_desc}），已切至高速热备（{conn_policy_desc}）"),
+                            }),
+                        );
+                    }
+                    Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                        st.log_app_event(
+                            "info",
+                            "后台体检",
+                            &format!("分组「{}」已手动切线，跳过后台慢速平滑切优", group.name),
+                        );
+                    }
+                    Err(err) => {
+                        tracing::debug!("pool maintenance smooth switch failed: {err}");
+                    }
+                }
+                continue;
+            }
+
+            // Cheap-first (data-saver) groups: when active sits on a higher multiplier,
+            // gracefully migrate new traffic back to a recovered strictly-cheaper standby
+            // without severing any in-flight streams (`close_old_override = Some(false)`).
+            if exclusion.all_excluded_fallback {
+                continue;
+            }
+            let Some(cheap_dec) = decide_cheaper_multiplier_smooth_switch(
                 group,
                 active_node,
                 &effective_switch_nodes,
@@ -1546,14 +1904,13 @@ async fn run_pool_maintenance_pass(
                 break;
             }
 
-            let keep_existing = matches!(group.switch_mode, SwitchMode::GracefulNewOnly);
             let switch_res = commands::select_group_node_in_place_checked_internal(
                 app,
                 st,
                 group.id.clone(),
-                decision.to_node_id.clone(),
-                None, // Honor group switch_mode (ForceCloseOld drains slow legacy connections on the demoted node).
-                Some(decision.from_node_name.clone()),
+                cheap_dec.to_node_id.clone(),
+                Some(false), // Graceful new-only: never disrupt active streams when returning to cheaper node.
+                Some(cheap_dec.from_node_name.clone()),
                 group.active_node_id.as_deref(),
             )
             .await;
@@ -1562,64 +1919,60 @@ async fn run_pool_maintenance_pass(
                 Ok(_) => {
                     last_slow_switch_by_group.insert(group.id.clone(), Instant::now());
                     st.record_group_auto_switch(&group.id);
-                    st.record_recently_switched_out(&group.id, &decision.from_node_id, cool_dur);
-                    let active_desc = decision
-                        .active_up_mbps
-                        .map(|v| format!("{v:.2} Mbps"))
-                        .unwrap_or_else(|| "连发超时/失速".to_string());
-                    let conn_policy_desc = if keep_existing {
-                        "不断开存量连接"
-                    } else {
-                        "已按组策略清理旧慢节点残留连接"
-                    };
                     let msg = format!(
-                        "分组「{}」后台持续上行体检二次确认现役节点「{}」严重限速（{active_desc}），已切换至已验净高速热备「{}」（持续上行 {:.2} Mbps，{conn_policy_desc}）",
+                        "分组「{}」开启省流优先：检测到更低倍率健康节点「{}」（{:.2}x，持续上行 {:.2} Mbps）已就绪，已温和从「{}」（{:.2}x）回切省流（不中断存量连接）",
                         group.name,
-                        decision.from_node_name,
-                        decision.to_node_name,
-                        decision.backup_up_mbps
+                        cheap_dec.to_node_name,
+                        cheap_dec.to_multiplier,
+                        cheap_dec.to_up_mbps,
+                        cheap_dec.from_node_name,
+                        cheap_dec.from_multiplier
                     );
-                    st.log_app_event("warning", "后台体检", &msg);
+                    st.log_app_event("info", "省流切优", &msg);
                     let wd_event = WatchdogDecisionEvent {
                         timestamp: Utc::now().to_rfc3339(),
                         group_id: group.id.clone(),
                         group_name: group.name.clone(),
                         trigger_reason: format!(
-                            "后台错峰持续上行体检二次确认现役限速（{active_desc}）"
+                            "省流低倍率优先：更便宜健康节点（{:.2}x）已恢复可用",
+                            cheap_dec.to_multiplier
                         ),
-                        action: "background_sustained_speed_switch".to_string(),
-                        from_node_id: Some(decision.from_node_id.clone()),
-                        from_node_name: Some(decision.from_node_name.clone()),
-                        to_node_id: Some(decision.to_node_id.clone()),
-                        to_node_name: Some(decision.to_node_name.clone()),
+                        action: "background_cheap_multiplier_return".to_string(),
+                        from_node_id: Some(cheap_dec.from_node_id.clone()),
+                        from_node_name: Some(cheap_dec.from_node_name.clone()),
+                        to_node_id: Some(cheap_dec.to_node_id.clone()),
+                        to_node_name: Some(cheap_dec.to_node_name.clone()),
                         current_probe_summary: format!(
-                            "原持续上行 {active_desc} -> 热备 {:.2} Mbps",
-                            decision.backup_up_mbps
+                            "{:.2}x -> {:.2}x（持续上行 {:.2} Mbps，温和不踢断旧连）",
+                            cheap_dec.from_multiplier, cheap_dec.to_multiplier, cheap_dec.to_up_mbps
                         ),
                         candidates: Vec::new(),
                         next_recheck_at: None,
-                        keep_existing_connections: keep_existing,
+                        keep_existing_connections: true,
                     };
                     let _ = st.record_watchdog_decision_event(wd_event, None, None);
                     let _ = app.emit(
                         EVENT_STRATEGY_SWITCH,
                         serde_json::json!({
                             "group_name": group.name,
-                            "from_node": decision.from_node_name,
-                            "to_node": decision.to_node_name,
-                            "reason": format!("后台持续上行体检二次确认现役限速（{active_desc}），已切至高速热备（{conn_policy_desc}）"),
+                            "from_node": cheap_dec.from_node_name,
+                            "to_node": cheap_dec.to_node_name,
+                            "reason": format!(
+                                "省流低倍率优先：已温和切回更便宜健康节点（{:.2}x，不断开存量连接）",
+                                cheap_dec.to_multiplier
+                            ),
                         }),
                     );
                 }
                 Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
                     st.log_app_event(
                         "info",
-                        "后台体检",
-                        &format!("分组「{}」已手动切线，跳过后台慢速平滑切优", group.name),
+                        "省流切优",
+                        &format!("分组「{}」已手动切线，跳过省流低倍率回切", group.name),
                     );
                 }
                 Err(err) => {
-                    tracing::debug!("pool maintenance smooth switch failed: {err}");
+                    tracing::debug!("pool maintenance cheap-return smooth switch failed: {err}");
                 }
             }
         }
@@ -2317,6 +2670,7 @@ mod tests {
                 ok: false,
                 up_mbps: None,
                 down_ok: true,
+                down_mbps: Some(30.0),
                 latency_ms: Some(180.0),
                 confirmed_slow: false,
             },
@@ -2327,6 +2681,7 @@ mod tests {
                 ok: true,
                 up_mbps: Some(90.0),
                 down_ok: true,
+                down_mbps: Some(60.0),
                 latency_ms: Some(80.0),
                 confirmed_slow: false,
             },
@@ -2337,6 +2692,7 @@ mod tests {
                 ok: true,
                 up_mbps: Some(85.0),
                 down_ok: false,
+                down_mbps: None,
                 latency_ms: Some(80.0),
                 confirmed_slow: false,
             },
@@ -2966,6 +3322,7 @@ mod tests {
                 ok: true,
                 up_mbps: Some(1.2),
                 down_ok: true,
+                down_mbps: Some(25.0),
                 latency_ms: Some(60.0),
                 confirmed_slow: true,
             },
@@ -2976,6 +3333,7 @@ mod tests {
                 ok: true,
                 up_mbps: Some(45.0),
                 down_ok: true,
+                down_mbps: Some(80.0),
                 latency_ms: Some(40.0),
                 confirmed_slow: false,
             },
@@ -3161,5 +3519,245 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn cheap_first_group_smoothly_returns_to_recovered_cheaper_node_while_guarding_invariants() {
+        use catcloud_core::models::DynamicFilterSpec;
+
+        let now_inst = Instant::now();
+        let now_utc = Utc::now();
+
+        let make_node = |id: &str, name: &str, mult: f64, proto: &str, region: &str| ProxyNode {
+            id: id.into(),
+            sub_id: "sub-1".into(),
+            name: name.into(),
+            protocol: proto.into(),
+            server: "203.0.113.10".into(),
+            port: 443,
+            raw_config: serde_json::json!({}),
+            region_code: region.into(),
+            multiplier: mult,
+            is_443_native: true,
+            preaccel_eligible: false,
+            preaccel_override: None,
+            entry_direct_verified: true,
+            tags: Vec::new(),
+            enabled: true,
+            chain_dialer: None,
+            ..ProxyNode::default()
+        };
+
+        let active_2x = make_node("n-2x", "TW 2x", 2.0, "trojan", "TW");
+        let cheap_05x_clean = make_node("n-05x", "TW 0.5x", 0.5, "trojan", "TW");
+        let cheap_02x_slow = make_node("n-02x-slow", "TW 0.2x Slow", 0.2, "trojan", "TW");
+        let cheap_02x_low_dl = make_node("n-02x-lowdl", "TW 0.2x LowDL", 0.2, "trojan", "TW");
+        let cheap_02x_udp = make_node("n-02x-udp", "TW 0.2x HY2", 0.2, "hysteria2", "TW");
+        let cheap_02x_dirty = make_node("n-02x-dirty", "TW 0.2x Dirty", 0.2, "trojan", "TW");
+        let cheap_02x_bad_ok = make_node("n-02x-badok", "TW 0.2x BadOk", 0.2, "trojan", "TW");
+        let cheap_02x_degraded = make_node("n-02x-deg", "TW 0.2x Deg", 0.2, "trojan", "TW");
+        let cheap_02x_l1 = make_node("n-02x-l1", "TW 0.2x L1", 0.2, "trojan", "TW");
+        let cheap_01x_jp = make_node("n-01x-jp", "JP 0.1x", 0.1, "trojan", "JP");
+        let nodes = vec![
+            active_2x.clone(),
+            cheap_05x_clean.clone(),
+            cheap_02x_slow.clone(),
+            cheap_02x_low_dl.clone(),
+            cheap_02x_udp.clone(),
+            cheap_02x_dirty.clone(),
+            cheap_02x_bad_ok.clone(),
+            cheap_02x_degraded.clone(),
+            cheap_02x_l1.clone(),
+            cheap_01x_jp.clone(),
+        ];
+
+        let make_clean_snap = |id: &str, up: f64, down: f64, google_clean: bool, ok: bool| {
+            let mut snap = mk_clean_fresh_snap(id, now_utc, Some(5));
+            snap.ok = ok;
+            snap.latency_ms = Some(80.0);
+            snap.up_mbps = Some(up);
+            snap.down_mbps = Some(down);
+            snap.google_clean = Some(google_clean);
+            snap
+        };
+
+        let mut snaps = HashMap::new();
+        snaps.insert("n-2x".into(), make_clean_snap("n-2x", 20.0, 60.0, true, true));
+        snaps.insert("n-05x".into(), make_clean_snap("n-05x", 8.5, 30.0, true, true));
+        snaps.insert(
+            "n-02x-slow".into(),
+            make_clean_snap("n-02x-slow", 2.0, 30.0, true, true),
+        );
+        snaps.insert(
+            "n-02x-lowdl".into(),
+            make_clean_snap("n-02x-lowdl", 15.0, 2.0, true, true),
+        );
+        snaps.insert(
+            "n-02x-udp".into(),
+            make_clean_snap("n-02x-udp", 15.0, 30.0, true, true),
+        );
+        snaps.insert(
+            "n-02x-dirty".into(),
+            make_clean_snap("n-02x-dirty", 15.0, 30.0, false, true),
+        );
+        snaps.insert(
+            "n-02x-badok".into(),
+            make_clean_snap("n-02x-badok", 15.0, 30.0, true, false),
+        );
+        snaps.insert(
+            "n-02x-deg".into(),
+            make_clean_snap("n-02x-deg", 15.0, 30.0, true, true),
+        );
+        snaps.insert(
+            "n-02x-l1".into(),
+            make_clean_snap("n-02x-l1", 15.0, 30.0, true, true),
+        );
+        snaps.insert(
+            "n-01x-jp".into(),
+            make_clean_snap("n-01x-jp", 18.0, 50.0, true, true),
+        );
+
+        let mut pool = NodeHealthPool::default();
+        // Degraded runtime health must block cheap return.
+        pool.record_probe_result("n-02x-deg", RuntimeDualHealth::Degraded, Some(90.0), now_inst);
+        // Unrecovered L1 stall cooldown / recovery-attention state must block cheap return even after expiry.
+        pool.record_l1_stall_cooldown("n-02x-l1", now_inst - Duration::from_secs(1200));
+
+        let req = vec![AccountGuardService::GoogleClean];
+        let mut group = MultiGroup {
+            id: "grp-cheap".into(),
+            name: "省流组".into(),
+            mode: MultiGroupMode::ConditionalPool,
+            dynamic_filter: Some(DynamicFilterSpec {
+                region_codes: vec!["TW".into()],
+                ..DynamicFilterSpec::default()
+            }),
+            member_node_ids: Vec::new(),
+            active_node_id: Some("n-2x".into()),
+            formula_expr: catcloud_core::models::DEFAULT_CHEAP_FIRST_FORMULA.into(),
+            ..MultiGroup::default()
+        };
+
+        // 1. Cheap-first ConditionalPool respects `dynamic_filter` (excludes `n-01x-jp`), skips
+        //    slow upload, low download (<4M), UDP downgrade, Google-dirty, `ok=false`,
+        //    `RuntimeDualHealth::Degraded`, and `needs_recovery_attention`, selecting `n-05x`.
+        let dec = decide_cheaper_multiplier_smooth_switch(
+            &group,
+            &active_2x,
+            &nodes,
+            &snaps,
+            &HashMap::new(),
+            Some(&pool),
+            &req,
+            30,
+            &HashSet::new(),
+            now_inst,
+            now_utc,
+        )
+        .expect("cheap_first group must return to recovered clean 0.5x TW node");
+        assert_eq!(dec.to_node_id, "n-05x");
+        assert!((dec.to_multiplier - 0.5).abs() < 1e-6);
+
+        // 2. Fresh sample with low download (`2.0 < 4.0`) or missing download (`None`) MUST block
+        //    even when DB still holds an older high download reading (`30.0 Mbps`) — never whitewash!
+        for bad_fresh_dl in [Some(2.0), None] {
+            let mut fresh_bad_dl = HashMap::new();
+            fresh_bad_dl.insert(
+                "n-05x".into(),
+                SustainedUploadSample {
+                    ok: true,
+                    up_mbps: Some(12.0),
+                    down_ok: true,
+                    down_mbps: bad_fresh_dl,
+                    latency_ms: Some(70.0),
+                    confirmed_slow: false,
+                },
+            );
+            assert!(
+                decide_cheaper_multiplier_smooth_switch(
+                    &group,
+                    &active_2x,
+                    &nodes,
+                    &snaps, // Intentionally keeps DB `down_mbps = Some(30.0)`!
+                    &fresh_bad_dl,
+                    Some(&pool),
+                    &req,
+                    30,
+                    &HashSet::new(),
+                    now_inst,
+                    now_utc,
+                )
+                .is_none(),
+                "fresh download={bad_fresh_dl:?} must NOT be whitewashed by stale DB 30.0 Mbps"
+            );
+        }
+
+        // 3. Mismatched `group.active_node_id` vs `active_node.id` MUST return None.
+        let mut mismatched_group = group.clone();
+        mismatched_group.active_node_id = Some("other-node".into());
+        assert!(
+            decide_cheaper_multiplier_smooth_switch(
+                &mismatched_group,
+                &active_2x,
+                &nodes,
+                &snaps,
+                &HashMap::new(),
+                Some(&pool),
+                &req,
+                30,
+                &HashSet::new(),
+                now_inst,
+                now_utc,
+            )
+            .is_none()
+        );
+
+        // 4. Non-cheap-first groups (e.g., max_perf or experience-first) MUST NEVER trigger cheap return.
+        group.formula_expr = catcloud_core::models::DEFAULT_MAX_PERF_FORMULA.into();
+        assert!(
+            decide_cheaper_multiplier_smooth_switch(
+                &group,
+                &active_2x,
+                &nodes,
+                &snaps,
+                &HashMap::new(),
+                Some(&pool),
+                &req,
+                30,
+                &HashSet::new(),
+                now_inst,
+                now_utc,
+            )
+            .is_none()
+        );
+
+        // 5. L2 candidate selector respects `dynamic_filter` (excludes `JP`) and prioritizes
+        //    strictly-cheaper standbys ahead of same/higher-multiplier ones.
+        group.formula_expr = catcloud_core::models::DEFAULT_CHEAP_FIRST_FORMULA.into();
+        let active_high = make_node("n-high-active", "TW 2x Active", 2.0, "trojan", "TW");
+        let same_mult_standby = make_node("a-same-2x", "TW 2x Standby", 2.0, "trojan", "TW");
+        let cheap_standby = make_node("z-cheap-05x", "TW 0.5x Standby", 0.5, "trojan", "TW");
+        let filtered_out_jp = make_node("a-cheap-jp", "JP 0.1x Filtered", 0.1, "trojan", "JP");
+        let sel_nodes = vec![
+            active_high.clone(),
+            same_mult_standby.clone(),
+            cheap_standby.clone(),
+            filtered_out_jp.clone(),
+        ];
+        let mut sel_group = group.clone();
+        sel_group.active_node_id = Some(active_high.id.clone());
+        let picked = select_l2_maintenance_candidates(
+            &[(&sel_group, &active_high, req)],
+            &sel_nodes,
+            &HashMap::new(),
+            None,
+            now_inst,
+            now_utc,
+            1800,
+            2,
+        );
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[0].id, "n-high-active");
+        assert_eq!(picked[1].id, "z-cheap-05x");
     }
 }

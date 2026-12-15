@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   ChevronDown,
+  Coins,
   Link2,
   Loader2,
   Pencil,
@@ -41,6 +42,7 @@ import {
   HARD_GATE_PRESETS,
   LEGACY_GEMINI_GATE_EXPR,
   assessNodeAgainstGates,
+  detectFormulaPreset,
   evaluateFormulaSafely,
 } from "../utils/formulaEvaluator";
 import {
@@ -1944,6 +1946,19 @@ export function MultiGroupPage() {
                       <Link2 className="h-3 w-3 shrink-0" />
                       <span>前置池 · {selectedGroupDependentLandings.length} 落地</span>
                     </span>
+                  )}
+
+                  {detectFormulaPreset(selectedGroup.formula_expr) === "cheap_first" && (
+                    <button
+                      type="button"
+                      data-testid="group-cheap-first-badge"
+                      onClick={() => setDrawerOpen(true)}
+                      title="已开启按倍率省流优先：低倍率节点优先，故障借高倍率兜底，便宜恢复后后台无感切回"
+                      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--green)]/50 bg-[var(--green-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--green)] transition-colors hover:border-[var(--green)]"
+                    >
+                      <Coins className="h-3 w-3 shrink-0" />
+                      <span>省流优先</span>
+                    </button>
                   )}
 
                   {/* Persistent Independent Routing Status Capsule */}

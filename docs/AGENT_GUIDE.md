@@ -56,6 +56,7 @@ catcloud [--data-dir <PATH>] [--json] <SUBCOMMAND> [ARGS...]
 | **订阅组** | `catcloud sub list --json` | 列出全部已导入订阅组与流量/到期统计（默认脱敏订阅 URL） |
 | | `catcloud sub rename <sub_id> --name "新名称" --json` | 原地重命名已有订阅组（不改变组 ID 与多选组绑定） |
 | | `catcloud sub merge --source <src_sub_id> --target <dst_sub_id> --json` | 事务级合并两个订阅组（按指纹去重、迁探针记录并重映射单节点/多选组引用） |
+| | `catcloud sub update <sub_id> --url <URL> [--name "..."] [--lock-nodes true\|false] --json` | 原地更新订阅设置；给 `migrated`/`file` 订阅补填有效 `http(s)://` 或 `clash://` 链接时自动升级为远程订阅（`kind=url`），保留原节点与多选组引用，随后可直接 `sub refresh` / `sub refresh-traffic` |
 | | `catcloud sub refresh <sub_id> --json` | 刷新指定订阅组（直连失败自动代理回退，0 节点或异常原子拒载） |
 | | `catcloud sub remove <sub_id> --json` | 安全移除指定订阅组及其归属节点 |
 | **节点与源** | `catcloud node list --region TW --max-multiplier 1.0 --json` | 支持 `--sub`、`--region`、`--max-multiplier`、`--protocol`、`--only-443`、`--only-google-clean`、`--query` 筛选节点（默认脱敏） |
@@ -63,9 +64,9 @@ catcloud [--data-dir <PATH>] [--json] <SUBCOMMAND> [ARGS...]
 | | `catcloud node migrate --scan --json` | 只读扫描常见开源客户端明文配置或解析 `--file <PATH>`，仅显式传 `--apply` 时写入节点库 |
 | | `catcloud node attach-process --list --json` | 只读枚举运行中代理进程（可选 `--all` 或 `--pid <PID>` 检查参数与控制口） |
 | **多选组** | `catcloud group list --json` | 列出全部智能多选组配置与持久化选点状态 |
-| | `catcloud group create --id grp-ai --name AI --mode sticky_best --json` | 创建或更新多选组（支持 `--formula`、`--fallback`、`--switch-mode`、`--nodes id1,id2`） |
+| | `catcloud group create --id grp-ai --name AI --mode sticky_best [--preset cheap_first\|cost_effective\|max_perf] --json` | 创建或更新多选组（支持 `--preset`、`--formula`、`--fallback`、`--switch-mode`、`--nodes id1,id2`） |
 | | `catcloud group switch <group_id> [--node <node_id>] --json` | 切换多选组持久化 `active_node_id`（位置参数 `<group_id>`，可指定 `--node` 或轮换下一启用候选） |
-| | `catcloud group policy <group_id> --formula "..." --fallback degrade_best_warn --json` | 校验并更新安全 AST 公式、`--fallback`、`--switch-mode` 与可重复 `--hard-gate` 门禁 |
+| | `catcloud group policy <group_id> --preset cheap_first --json` | 一键切换评分预设（`cheap_first` 省流按倍率优先并在便宜节点恢复后温和无感回切 / `cost_effective` / `max_perf`）或传自定义 `--formula`、`--fallback`、`--switch-mode` 与可重复 `--hard-gate` 门禁 |
 | | `catcloud group eval <group_id> --json` | 基于最新测速快照计算候选得分排行与仲裁器决策 |
 | **零干扰测速** | `catcloud probe list --json` | 列出内置 9 项与自定义探针定义 |
 | | `catcloud probe add --id custom_api --name "Custom API Upload" --kind upload --url https://example.com/up --json` | 注册或更新自定义探针（必填 `--id`、`--name`、`--kind`、`--url`） |

@@ -10,7 +10,7 @@ use catcloud_core::models::{
 use catcloud_core::probe::generate_controller_secret;
 use catcloud_core::process_guard::signal_config_reload_for_data_dir;
 use catcloud_core::sanitize::{redact_node_for_readonly, redact_path_for_display, sanitize_log_line};
-use catcloud_core::storage::Storage;
+use catcloud_core::storage::{Storage, is_valid_http_subscription_url};
 use catcloud_core::subscription::migrator::{
     MigrationDanglingRulePolicy, MigrationImportOptions, MigrationPreview,
     apply_migration_rules_for_subscription, generate_migration_subscription_id,
@@ -1388,11 +1388,17 @@ pub(super) async fn execute_sub_refresh_with_candidates(
         if single_id.is_empty() {
             anyhow::bail!("订阅 ID 不能为空");
         }
-        let sub = db
+        let mut sub = db
             .get_subscription(single_id)?
             .with_context(|| format!("subscription `{single_id}` not found"))?;
         if sub.id == LOCAL_CHAIN_CLONES_SUB_ID {
             anyhow::bail!("「链式节点副本」为本地托管订阅，始终保持锁定且无远端源，不支持刷新覆盖");
+        }
+        if sub.kind == SubscriptionKind::Migrated
+            && is_valid_http_subscription_url(&sub.url_or_cmd)
+            && let Some(promoted) = db.promote_migrated_subscription_to_url_if_http(&sub.id)?
+        {
+            sub = promoted;
         }
         if sub.nodes_locked && !force {
             anyhow::bail!(
@@ -1461,19 +1467,27 @@ pub(super) async fn execute_sub_refresh_with_candidates(
         let mut backfill_warnings: Vec<String> = Vec::new();
         let mut results = Vec::with_capacity(enabled_subs.len());
 
-        for sub in &enabled_subs {
-            if sub.id == LOCAL_CHAIN_CLONES_SUB_ID {
+        for sub_raw in &enabled_subs {
+            if sub_raw.id == LOCAL_CHAIN_CLONES_SUB_ID {
                 skipped += 1;
                 results.push(json!({
-                    "sub_id": sub.id,
-                    "name": sub.name,
-                    "kind": sub.kind.as_str(),
+                    "sub_id": sub_raw.id,
+                    "name": sub_raw.name,
+                    "kind": sub_raw.kind.as_str(),
                     "nodes_locked": true,
                     "status": "skipped",
                     "reason": "local chain clones subscription",
                 }));
                 continue;
             }
+            let promoted_sub = if sub_raw.kind == SubscriptionKind::Migrated
+                && is_valid_http_subscription_url(&sub_raw.url_or_cmd)
+            {
+                db.promote_migrated_subscription_to_url_if_http(&sub_raw.id)?
+            } else {
+                None
+            };
+            let sub = promoted_sub.as_ref().unwrap_or(sub_raw);
             if sub.nodes_locked {
                 traffic_only_locked += 1;
                 if sub.kind == SubscriptionKind::Url {
@@ -1645,11 +1659,17 @@ pub(super) async fn execute_sub_refresh_traffic_with_candidates(
         if single_id.is_empty() {
             anyhow::bail!("订阅 ID 不能为空");
         }
-        let sub = db
+        let mut sub = db
             .get_subscription(single_id)?
             .with_context(|| format!("未找到订阅 `{single_id}`"))?;
         if sub.id == LOCAL_CHAIN_CLONES_SUB_ID {
             anyhow::bail!("「链式节点副本」为本地托管订阅，无远端流量统计信息，不支持同步流量");
+        }
+        if sub.kind == SubscriptionKind::Migrated
+            && is_valid_http_subscription_url(&sub.url_or_cmd)
+            && let Some(promoted) = db.promote_migrated_subscription_to_url_if_http(&sub.id)?
+        {
+            sub = promoted;
         }
         if sub.kind != SubscriptionKind::Url {
             anyhow::bail!(
@@ -1707,10 +1727,16 @@ pub(super) async fn execute_sub_refresh_traffic_with_candidates(
         let subs = db.list_subscriptions()?;
         let mut enabled_url_subs = Vec::new();
         let mut skipped_non_url = 0usize;
-        for sub in subs.into_iter().filter(|s| s.enabled) {
+        for mut sub in subs.into_iter().filter(|s| s.enabled) {
             if sub.id == LOCAL_CHAIN_CLONES_SUB_ID {
                 skipped_non_url += 1;
                 continue;
+            }
+            if sub.kind == SubscriptionKind::Migrated
+                && is_valid_http_subscription_url(&sub.url_or_cmd)
+                && let Some(promoted) = db.promote_migrated_subscription_to_url_if_http(&sub.id)?
+            {
+                sub = promoted;
             }
             if sub.kind == SubscriptionKind::Url {
                 enabled_url_subs.push(sub);
@@ -1847,10 +1873,20 @@ pub(super) fn execute_sub_update(
 
     let normalized_url = match url {
         Some(raw) => {
-            if existing.kind == SubscriptionKind::Url {
+            let trimmed = raw.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let can_upgrade_http =
+                matches!(existing.kind, SubscriptionKind::Migrated | SubscriptionKind::File);
+            let wants_http_url = existing.kind == SubscriptionKind::Url
+                || (can_upgrade_http
+                    && (lower.starts_with("http://")
+                        || lower.starts_with("https://")
+                        || lower.starts_with("clash://")
+                        || lower.starts_with("clashmeta://")
+                        || lower.starts_with("mihomo://")));
+            if wants_http_url {
                 Some(validate_http_subscription_url(&raw)?)
             } else {
-                let trimmed = raw.trim();
                 if trimmed.is_empty() {
                     anyhow::bail!("订阅来源路径或命令不能为空");
                 }
@@ -1866,12 +1902,14 @@ pub(super) fn execute_sub_update(
         normalized_url.as_deref(),
         lock_nodes,
     )?;
+    let kind_upgraded = existing.kind != updated.kind;
     let redacted = redact_subscription_for_readonly(&updated);
     let out = json!({
         "ok": true,
         "sanitized": true,
         "subscription": redacted,
         "url_changed": url_changed,
+        "kind_upgraded": kind_upgraded,
         "nodes_locked": updated.nodes_locked,
         "live_reload_signaled": false,
     });
@@ -1880,7 +1918,16 @@ pub(super) fn execute_sub_update(
     } else {
         "未锁定"
     };
-    let human = if url_changed {
+    let human = if kind_upgraded {
+        format!(
+            "已原地更新订阅「{}」（{}，节点状态：{lock_label}），并已自动将订阅类型从 {} 升级为远程订阅（url）（原有节点保持不变；现在可直接运行 `catcloud sub refresh-traffic --id {}` 同步流量，或 `catcloud sub refresh --id {}` 刷新节点）。",
+            updated.name,
+            updated.id,
+            existing.kind.as_str(),
+            updated.id,
+            updated.id
+        )
+    } else if url_changed {
         format!(
             "已原地更新订阅「{}」（{}，节点状态：{lock_label}），订阅链接已变更（原有节点保持不变；如需同步流量请运行 `catcloud sub refresh-traffic --id {}`，如需刷新节点请运行 `catcloud sub refresh --id {}`）。",
             updated.name, updated.id, updated.id, updated.id

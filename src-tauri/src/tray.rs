@@ -936,7 +936,11 @@ pub fn build_tray_menu<R: Runtime>(
                     .map(|subs| {
                         subs.iter().any(|s| {
                             s.enabled
-                                && s.kind == catcloud_core::models::SubscriptionKind::Url
+                                && (s.kind == catcloud_core::models::SubscriptionKind::Url
+                                    || (s.kind == catcloud_core::models::SubscriptionKind::Migrated
+                                        && catcloud_core::storage::is_valid_http_subscription_url(
+                                            &s.url_or_cmd,
+                                        )))
                         })
                     })
                     .unwrap_or(false)

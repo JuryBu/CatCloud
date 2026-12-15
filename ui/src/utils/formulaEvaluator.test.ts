@@ -5,12 +5,14 @@ import assert from "node:assert/strict";
 
 import type { ProbeSnapshot, ProxyNode } from "../api/types.ts";
 import {
+  FORMULA_CHEAP_FIRST,
   FORMULA_COST_EFFECTIVE,
   FORMULA_MAX_PERF,
   FORMULA_WSF_CLEAN,
   assessNodeAgainstGates,
   buildEvalContextForNode,
   checkHardGate,
+  detectFormulaPreset,
   evaluateFormulaSafely,
   lookupSiteUnlockedRaw,
   tokenizeFormula,
@@ -120,6 +122,35 @@ describe("formulaEvaluator - tokenizer & AST evaluation", () => {
     assert.equal(perfRes.ok, true);
     // 20*45 + 160*0.35 - 80*0.1 = 900 + 56 - 8 = 948
     assert.ok(Math.abs(perfRes.value - 948) < 1e-6);
+
+    // Cheap-first preset detection & latency-only monotonicity (0.2x > 1x > 3x, zero negative inversion)
+    assert.equal(detectFormulaPreset(FORMULA_CHEAP_FIRST), "cheap_first");
+    assert.equal(detectFormulaPreset(FORMULA_COST_EFFECTIVE), "cost_effective");
+    assert.equal(detectFormulaPreset(FORMULA_MAX_PERF), "max_perf");
+    assert.equal(detectFormulaPreset("up_mbps * 10"), "custom");
+
+    const latencyOnlySnap = makeSnap({
+      latency_ms: 120,
+      jitter_ms: 5,
+      up_mbps: null,
+      down_mbps: null,
+      per_probe_up_mbps: {},
+      per_probe_down_mbps: {},
+    });
+    const cheap02 = evaluateFormulaSafely(
+      FORMULA_CHEAP_FIRST,
+      buildEvalContextForNode(makeNode({ multiplier: 0.2 }), latencyOnlySnap)
+    );
+    const cheap10 = evaluateFormulaSafely(
+      FORMULA_CHEAP_FIRST,
+      buildEvalContextForNode(makeNode({ multiplier: 1.0 }), latencyOnlySnap)
+    );
+    const cheap30 = evaluateFormulaSafely(
+      FORMULA_CHEAP_FIRST,
+      buildEvalContextForNode(makeNode({ multiplier: 3.0 }), latencyOnlySnap)
+    );
+    assert.equal(cheap02.ok && cheap10.ok && cheap30.ok, true);
+    assert.ok(cheap02.value > cheap10.value && cheap10.value > cheap30.value);
   });
 
   it("handles probe/site addressing with aliases and safe fallback values", () => {
@@ -343,5 +374,73 @@ describe("formulaEvaluator - hard gates & neutral untested semantics", () => {
       buildEvalContextForNode(node, syntheticStormSnap),
       buildEvalContextForNode(node, undefined)
     );
+  });
+});
+
+describe("formulaEvaluator - cheap_first preset alignment", () => {
+  it("detects presets and prevents both latency-only and high-upload cross-multiplier inversions", () => {
+    assert.equal(detectFormulaPreset(FORMULA_CHEAP_FIRST), "cheap_first");
+    assert.equal(detectFormulaPreset(FORMULA_COST_EFFECTIVE), "cost_effective");
+    assert.equal(detectFormulaPreset(FORMULA_MAX_PERF), "max_perf");
+    assert.equal(detectFormulaPreset("up_mbps * 10"), "custom");
+
+    // 1. Latency-only nodes (`up=0, down=0, ping=120`) must still rank 0.2x > 1.0x > 3.0x.
+    const latSnap = makeSnap({ up_mbps: null, down_mbps: null, latency_ms: 120, jitter_ms: 5 });
+    const s02 = evaluateFormulaSafely(
+      FORMULA_CHEAP_FIRST,
+      buildEvalContextForNode(makeNode({ multiplier: 0.2 }), latSnap)
+    );
+    const s10 = evaluateFormulaSafely(
+      FORMULA_CHEAP_FIRST,
+      buildEvalContextForNode(makeNode({ multiplier: 1.0 }), latSnap)
+    );
+    const s30 = evaluateFormulaSafely(
+      FORMULA_CHEAP_FIRST,
+      buildEvalContextForNode(makeNode({ multiplier: 3.0 }), latSnap)
+    );
+    assert.equal(s02.ok && s10.ok && s30.ok, true);
+    assert.ok(s02.value > s10.value && s10.value > s30.value);
+
+    // 2. High-upload expensive node must NOT invert a healthy cheaper node.
+    const cheapHealthy = evaluateFormulaSafely(
+      FORMULA_CHEAP_FIRST,
+      buildEvalContextForNode(
+        makeNode({ multiplier: 0.5 }),
+        makeSnap({ up_mbps: 8, down_mbps: 40, latency_ms: 80, jitter_ms: 5 })
+      )
+    );
+    const expensiveFast = evaluateFormulaSafely(
+      FORMULA_CHEAP_FIRST,
+      buildEvalContextForNode(
+        makeNode({ multiplier: 1.0 }),
+        makeSnap({ up_mbps: 100, down_mbps: 200, latency_ms: 20, jitter_ms: 1 })
+      )
+    );
+    const oneHealthy = evaluateFormulaSafely(
+      FORMULA_CHEAP_FIRST,
+      buildEvalContextForNode(
+        makeNode({ multiplier: 1.0 }),
+        makeSnap({ up_mbps: 8, down_mbps: 40, latency_ms: 80, jitter_ms: 5 })
+      )
+    );
+    const twoFast = evaluateFormulaSafely(
+      FORMULA_CHEAP_FIRST,
+      buildEvalContextForNode(
+        makeNode({ multiplier: 2.0 }),
+        makeSnap({ up_mbps: 80, down_mbps: 200, latency_ms: 30, jitter_ms: 1 })
+      )
+    );
+    assert.ok(cheapHealthy.value > expensiveFast.value);
+    assert.ok(oneHealthy.value > twoFast.value);
+
+    // 3. Zero / negative multipliers stay finite.
+    for (const mult of [0, -1]) {
+      const res = evaluateFormulaSafely(
+        FORMULA_CHEAP_FIRST,
+        buildEvalContextForNode(makeNode({ multiplier: mult }), makeSnap())
+      );
+      assert.equal(res.ok, true);
+      assert.equal(Number.isFinite(res.value), true);
+    }
   });
 });

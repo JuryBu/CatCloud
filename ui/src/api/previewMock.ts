@@ -2734,7 +2734,15 @@ export const previewApi = {
         throw new Error("订阅链接不能为空");
       }
       target.url_or_cmd = trimmedUrl;
+      if (
+        (target.kind === "migrated" || target.kind === "file") &&
+        /^https?:\/\/\S+$/i.test(trimmedUrl) &&
+        !/[\s\u0000-\u001f]/.test(trimmedUrl)
+      ) {
+        target.kind = "url";
+      }
       target.traffic_error = null;
+      target.last_error = null;
     }
     if (patch.nodes_locked !== undefined) {
       target.nodes_locked = Boolean(patch.nodes_locked);
