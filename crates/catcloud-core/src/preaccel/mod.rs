@@ -3,6 +3,7 @@ pub mod campus;
 pub mod entry_geo;
 pub mod generator;
 pub mod global_tunnel;
+pub mod relay_probe;
 pub mod schema;
 #[cfg(target_os = "windows")]
 mod windivert_win;
@@ -24,10 +25,13 @@ pub use generator::{
     AffinityGroupPoolBuilder, BuiltPreAccelGroups, DEFAULT_DOMESTIC_204_FALLBACK,
     DEFAULT_DOMESTIC_204_PRIMARY, NodePreAccelTarget, PREACCEL_AFFINITY_GROUP_PREFIX,
     PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, PreAccelCompilePlan,
-    build_preaccel_compile_plan, build_preaccel_compile_plan_with_affinity,
-    build_preaccel_proxy_groups, compile_relay_to_mihomo_yaml, expected_probe_status_for_url,
-    host_to_direct_rule, host_to_fake_ip_filter, is_disallowed_domestic_probe_host,
-    is_preaccel_dialer_target, list_direct_hosts_eligible_for_relay_reprobe,
+    RelayBatchReferenceVerdict, RelayBatchSpeedObservation, build_preaccel_compile_plan,
+    build_preaccel_compile_plan_with_affinity, build_preaccel_proxy_groups,
+    compile_relay_to_mihomo_yaml, evaluate_relay_batch_reference_health,
+    expected_probe_status_for_url, host_to_direct_rule, host_to_fake_ip_filter,
+    is_disallowed_domestic_probe_host, is_likely_upstream_http_status_error,
+    is_preaccel_dialer_target, is_relay_observation_individually_dead,
+    list_direct_hosts_eligible_for_relay_reprobe,
     resolve_effective_affinity_relays, resolve_effective_affinity_relays_for_fields,
     resolve_node_preaccel_target, validate_domestic_probe_url,
 };
@@ -53,6 +57,11 @@ pub use global_tunnel::{
 };
 #[cfg(target_os = "windows")]
 pub(crate) use windivert_win::detect_active_third_party_tun_windows;
+pub use relay_probe::{
+    format_tcp_host_port, measure_relay_real_rtt_ms, relay_allows_plain_fallback,
+    relay_is_udp_quic_protocol, relay_uses_tls_probe, resolve_relay_probe_sni_or_host,
+    select_stable_relay_rtt_ms,
+};
 pub use schema::{
     EXPIRY_SOON_THRESHOLD_DAYS, MMRELAY_URI_PREFIX, PREACCEL_LB_GROUP_NAME, PhysicalRelaySelection,
     RelayExpiryStatus, RelayProtocol, RelayValidationCode, RelayValidationIssue,

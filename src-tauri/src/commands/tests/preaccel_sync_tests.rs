@@ -645,6 +645,8 @@ fn relay_speed_latency_split_never_pollutes_last_probe_ms_with_two_hop_latency()
         mode: "via_node".to_string(),
         reference_node_name: Some("TW 台北 01".to_string()),
         error: None,
+        reference_suspect: false,
+        reference_suspect_reason: None,
     };
     let serialized = serde_json::to_value(&dto).expect("serialize speed dto");
     assert_eq!(serialized["latency_ms"], 34.7);

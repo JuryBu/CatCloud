@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.14] - 2026-12-16
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.14-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.14-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.14-windows-arm64-setup.exe` 或 `CatCloud-0.3.14-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.14-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.14-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 根修国内中转全员误标劣化永久自锁、现役中转 E2E 黑洞盲区与参考节点异常免责
+- **统一国内中转测速的「坏参考节点」批次免责裁决与健康参考节点优选**：
+  - 在 `catcloud-core` 中建立统一的批量中转测速参考节点健康裁决（覆盖全员直连可达但双跳全挂、可达中转单向/双向集体跌入 `< 3.0 Mbps` 瓶颈天花板，以及中转直连可达但上游返回 HTTP `403`/`429`/`5xx` 拦截），在桌面端一键测速、CLI `catcloud preaccel test --speed` 与后台错峰中转体检三条路径全面共用；当判定为海外参考节点自身异常或限速瓶颈时，完整保留可达国内中转既有健康速度基线并仍如实标记自身彻底失联的死中转，杜绝将健康国内中转误清零为 `0.0/0.0` 或触发误切备。
+  - 优化桌面端一键测速、CLI 与后台中转体检的自动参考节点选取：优先从近期有效快照中挑选双向高速且非冷门高倍率、非嵌套 AnyTLS 的海外参考节点，避开近期已知低速（`< 4.0 Mbps`）或失败的首页节点，同时在全池已标劣化自愈时保留安全试探回退以杜绝单节点模式死锁，并尊重显式 `--node-id` 指定。
+- **打破全中转 `throughput_degraded` 永久自锁与解除现役中转 E2E 黑洞巡检盲区**：
+  - 修复现役国内中转被标为 `throughput_degraded` 后直接跳过主动 E2E 黑洞巡检的盲区：当存在断流风暴/端点告警、或因全池劣化/切换冷却导致无法直接切走时，强制保持现役 E2E 黑洞验证并跳过 550ms 单源快检防 59 KB/s 假通滞留；同步补齐空备线拦截、无定论探活冷却推进及例行巡检礼让后台恢复测速保护，杜绝高频冷启与抢占活锁。
+  - 新增全可达国内中转均标 `throughput_degraded`（且未全池降级直连）时的快速真实吞吐体检自愈唤醒机制：由看门狗边沿触发首次 60 秒加速复测，连续未恢复时严格服从 `180s -> 360s -> 720s -> 1440s -> 1800s` 指数退避，彻底打破全池标 `0.0/0.0` 后苦等 30 分钟且无法切回满血主力的永久自锁。
+
 ## [0.3.13] - 2026-12-16
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

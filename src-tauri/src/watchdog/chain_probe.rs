@@ -58,15 +58,20 @@ pub(super) async fn compare_paths(
     paths: Vec<ProbePath>,
     deadline: Instant,
 ) -> Vec<PathObservation> {
-    compare_paths_detailed(st, paths, deadline).await.0
+    compare_paths_detailed_with_preempt(st, paths, deadline, true)
+        .await
+        .0
 }
 
 /// Same as [`compare_paths`], additionally reporting `true` when the isolated probe lock was busy
 /// so callers avoid burning retry cooldowns or mistaking lock contention for a routing verdict.
-pub(super) async fn compare_paths_detailed(
+/// Routine periodic checks pass `preempt_pool_maintenance = false` so they yield politely to an
+/// in-flight domestic relay speed recovery check instead of repeatedly cancelling it.
+pub(super) async fn compare_paths_detailed_with_preempt(
     st: &AppState,
     paths: Vec<ProbePath>,
     deadline: Instant,
+    preempt_pool_maintenance: bool,
 ) -> (Vec<PathObservation>, bool) {
     let (mut observations, paths): (Vec<_>, Vec<_>) = paths
         .into_iter()
@@ -92,8 +97,11 @@ pub(super) async fn compare_paths_detailed(
     if paths.is_empty() || sample_window(time_left(sample_by)).is_none() {
         return (observations, false);
     }
-    // Preempt low-priority background pool maintenance before contending for the isolated core.
-    st.cancel_in_flight_pool_maintenance();
+    // Only preempt low-priority background pool maintenance for urgent/forced checks; routine
+    // periodic E2E checks yield to an in-flight relay speed benchmark to avoid killing recovery.
+    if preempt_pool_maintenance {
+        st.cancel_in_flight_pool_maintenance();
+    }
     let Ok(iso_guard) = st.isolated_probe_lock.try_lock() else {
         return (observations, true);
     };

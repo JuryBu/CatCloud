@@ -32,7 +32,9 @@ use catcloud_core::models::{
 };
 use catcloud_core::preaccel::generator::{
     PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP,
-    RELAY_HIGH_LATENCY_DEGRADED_MS, build_compiled_relay_id_to_proxy_name,
+    RELAY_HIGH_LATENCY_DEGRADED_MS, RelayBatchSpeedObservation,
+    build_compiled_relay_id_to_proxy_name, evaluate_relay_batch_reference_health,
+    is_likely_upstream_http_status_error, is_relay_observation_individually_dead,
     is_relay_throughput_degraded,
 };
 use catcloud_core::probe::account_guard::AccountGuardService;
@@ -85,6 +87,13 @@ const POOL_MAINT_RELAY_REF_ACTIVE_MIN_UP_MBPS: f64 = 6.0;
 /// Minimum known download speed (Mbps) required for a reference overseas node so a half-dead
 /// download-throttled node (e.g. `0.7 Mbps`) can never serve as a relay degradation judge.
 const POOL_MAINT_RELAY_REF_MIN_DOWN_MBPS: f64 = 4.0;
+/// Minimum known upload speed (Mbps) required by the fallback reference selector so a recently
+/// upload-collapsed node (`< 4.0 Mbps`) is not chosen to judge healthy domestic relays.
+const POOL_MAINT_RELAY_REF_FALLBACK_MIN_UP_MBPS: f64 = 4.0;
+/// Maximum age (6 hours) for treating a historical degraded/slow node snapshot as a recent disqualifier
+/// in the fallback reference selector; older bad snapshots naturally expire so Single-mode pools never
+/// deadlock permanently after a past outage.
+const POOL_MAINT_RELAY_REF_RECENT_BAD_AGE_SECS: i64 = 6 * 3600;
 /// Freshness window (6 hours) for preferring active-group relay reference snapshots.
 const POOL_MAINT_RELAY_REF_FRESH_ACTIVE_SECS: i64 = 6 * 3600;
 /// Strict maximum age (24 hours) for selecting an outside-active-group relay reference snapshot
@@ -120,6 +129,12 @@ const POOL_MAINT_PREACCEL_RETURN_INTERVAL_SECS: u64 = 180;
 /// Minimum anti-ping-pong cooldown (3 minutes) before gracefully returning from an auto-failover
 /// bare-direct fallback back onto a healthy domestic pre-accelerated primary.
 const POOL_MAINT_PREACCEL_RETURN_COOLDOWN_SECS: u64 = 180;
+/// Base interval (3 minutes) for expedited domestic relay throughput recovery checks when EVERY
+/// enabled domestic relay is currently flagged throughput-degraded (breaking the 30-minute deadlock).
+const POOL_MAINT_FAST_RELAY_RECOVERY_BASE_SECS: u64 = 180;
+/// Minimum spacing (60 seconds) when `preaccel_guard` explicitly requests an expedited relay
+/// throughput recovery check after all relays became throughput-degraded.
+const POOL_MAINT_FAST_RELAY_RECOVERY_EXPLICIT_MIN_SECS: u64 = 60;
 /// Active bare-direct fallback L2 snapshot age (5 minutes) considered stale during fast preaccel
 /// return checks so severely download-throttled bare-direct fallbacks are detected promptly.
 const POOL_MAINT_PREACCEL_ACTIVE_RECHECK_SECS: i64 = 300;
@@ -872,6 +887,94 @@ pub(crate) fn collect_pending_preaccel_return_group_ids(
 }
 
 /// Spawn the low-frequency off-peak background L2 throughput & relay health maintenance loop.
+/// Exponential backoff interval (3m -> 6m -> 12m -> 30m) for expedited domestic relay throughput
+/// recovery checks when all enabled domestic relays are currently marked throughput-degraded.
+pub(crate) fn compute_fast_relay_recovery_interval_secs(consecutive_no_recovery: u32) -> u64 {
+    let shift = consecutive_no_recovery.min(4);
+    POOL_MAINT_FAST_RELAY_RECOVERY_BASE_SECS
+        .saturating_mul(1u64 << shift)
+        .min(POOL_MAINT_INTERVAL_SECS)
+}
+
+/// Return `true` when there is at least one valid enabled domestic relay and EVERY reachable such
+/// relay (excluding relays already marked `hard_unhealthy` by fresh live `preaccel_guard` probes)
+/// is currently classified as throughput-degraded (e.g. `0.0 Mbps` sentinels or `< 3.0 Mbps`).
+/// Aligns `pool_maintenance` with `preaccel_guard` when one relay is offline (with stale healthy DB
+/// metrics) while every live reachable relay is degraded.
+pub(crate) fn all_reachable_enabled_relays_throughput_degraded(
+    enabled_relays: &[PreAccelRelay],
+    fresh_guidance: Option<&LivePreAccelRelayGuidance>,
+) -> bool {
+    let mut valid_relays: Vec<PreAccelRelay> = enabled_relays
+        .iter()
+        .filter(|r| r.enabled && !r.server.trim().is_empty() && r.port > 0)
+        .cloned()
+        .collect();
+    if valid_relays.is_empty() {
+        return false;
+    }
+    valid_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    let name_by_id = build_compiled_relay_id_to_proxy_name(&valid_relays);
+    let mut reachable_count = 0usize;
+    for r in &valid_relays {
+        let hard_unhealthy = fresh_guidance.is_some_and(|g| {
+            name_by_id
+                .get(&r.id)
+                .is_some_and(|name| g.hard_unhealthy_relay_names.contains(name))
+        });
+        if hard_unhealthy {
+            continue;
+        }
+        reachable_count += 1;
+        if !is_relay_throughput_degraded(r) {
+            return false;
+        }
+    }
+    reachable_count > 0
+}
+
+/// Return `true` when there is at least one valid enabled domestic relay and EVERY such relay is
+/// currently classified as throughput-degraded (e.g. `0.0 Mbps` sentinels or `< 3.0 Mbps`).
+#[cfg(test)]
+pub(crate) fn all_enabled_relays_throughput_degraded(enabled_relays: &[PreAccelRelay]) -> bool {
+    all_reachable_enabled_relays_throughput_degraded(enabled_relays, None)
+}
+
+/// Pure gate deciding whether `spawn_pool_maintenance` should run an expedited real domestic relay
+/// speed check between 30-minute full passes to break an all-degraded relay pool deadlock.
+/// `explicit_requested` accelerates the first attempt (`consecutive_no_recovery == 0`) down to 60s;
+/// once one or more recovery runs failed to clear the pool, exponential backoff (`180s -> 1800s`)
+/// strictly governs subsequent retries so repeated watchdog ticks can never trigger a 60s probe loop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_trigger_fast_relay_recovery(
+    cfg: &AppConfig,
+    enabled_relays: &[PreAccelRelay],
+    last_known_degraded_direct: bool,
+    fresh_guidance: Option<&LivePreAccelRelayGuidance>,
+    explicit_requested: bool,
+    last_attempt_at: Option<Instant>,
+    consecutive_no_recovery: u32,
+    now: Instant,
+) -> bool {
+    if !cfg.preaccel.enabled || cfg.proxy_mode == ProxyMode::Direct {
+        return false;
+    }
+    if last_known_degraded_direct || fresh_guidance.is_some_and(|g| g.degraded_direct) {
+        return false;
+    }
+    if !all_reachable_enabled_relays_throughput_degraded(enabled_relays, fresh_guidance) {
+        return false;
+    }
+    let required_wait = if explicit_requested && consecutive_no_recovery == 0 {
+        Duration::from_secs(POOL_MAINT_FAST_RELAY_RECOVERY_EXPLICIT_MIN_SECS)
+    } else {
+        Duration::from_secs(compute_fast_relay_recovery_interval_secs(
+            consecutive_no_recovery,
+        ))
+    };
+    last_attempt_at.is_none_or(|prev| now.saturating_duration_since(prev) >= required_wait)
+}
+
 pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
     let app_h = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -886,6 +989,8 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
         // `AutoFailover`, switches to a different active node, or completes a return switch.
         let mut fast_return_backoff_by_group: HashMap<String, (String, Instant, u32)> =
             HashMap::new();
+        let mut last_relay_recovery_attempt_at: Option<Instant> = None;
+        let mut fast_relay_recovery_streak: u32 = 0;
         let mut last_slow_switch_by_group: HashMap<String, Instant> = HashMap::new();
         let mut last_preaccel_return_by_group: HashMap<String, Instant> = HashMap::new();
         let mut relay_cursor: usize = 0;
@@ -915,7 +1020,45 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
                 .map(|last| now_inst.saturating_duration_since(last) >= interval)
                 .unwrap_or(true);
 
-            let fast_return_gids = if !full_due {
+            let fast_relay_recovery_due = if !cfg.preaccel.enabled {
+                fast_relay_recovery_streak = 0;
+                let _ = st.take_fast_relay_recovery_requested();
+                false
+            } else if !full_due {
+                let enabled_relays = st
+                    .storage
+                    .lock()
+                    .ok()
+                    .and_then(|db| db.list_preaccel_relays(true).ok())
+                    .unwrap_or_default();
+                let fresh_guidance = st
+                    .chain_runtime
+                    .live_preaccel_relay_guidance(POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE);
+                if !all_reachable_enabled_relays_throughput_degraded(
+                    &enabled_relays,
+                    fresh_guidance.as_ref(),
+                ) {
+                    fast_relay_recovery_streak = 0;
+                    let _ = st.take_fast_relay_recovery_requested();
+                    false
+                } else {
+                    let last_known_degraded = st.chain_runtime.last_known_degraded_direct();
+                    should_trigger_fast_relay_recovery(
+                        &cfg,
+                        &enabled_relays,
+                        last_known_degraded,
+                        fresh_guidance.as_ref(),
+                        st.has_fast_relay_recovery_requested(),
+                        last_relay_recovery_attempt_at,
+                        fast_relay_recovery_streak,
+                        now_inst,
+                    )
+                }
+            } else {
+                false
+            };
+
+            let fast_return_gids = if !full_due && !fast_relay_recovery_due {
                 if !st.has_any_auto_failover_group() {
                     fast_return_backoff_by_group.clear();
                     HashSet::new()
@@ -952,9 +1095,9 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
             } else {
                 HashSet::new()
             };
-            let fast_due = !full_due && !fast_return_gids.is_empty();
+            let fast_due = !full_due && !fast_relay_recovery_due && !fast_return_gids.is_empty();
 
-            if !full_due && !fast_due {
+            if !full_due && !fast_relay_recovery_due && !fast_due {
                 let wait = last_full_run_at
                     .map(|last| (last + interval).saturating_duration_since(now_inst))
                     .unwrap_or(interval)
@@ -981,6 +1124,62 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
                 continue;
             }
 
+            if fast_relay_recovery_due {
+                let completed =
+                    run_background_relay_speed_check(&app_h, &st, &cfg, &mut relay_cursor, true)
+                        .await;
+                if completed {
+                    let _ = st.take_fast_relay_recovery_requested();
+                    let done_at = Instant::now();
+                    last_relay_recovery_attempt_at = Some(done_at);
+                    let fresh_guidance = st
+                        .chain_runtime
+                        .live_preaccel_relay_guidance(POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE);
+                    let still_all_degraded = st
+                        .storage
+                        .lock()
+                        .ok()
+                        .and_then(|db| db.list_preaccel_relays(true).ok())
+                        .is_some_and(|relays| {
+                            all_reachable_enabled_relays_throughput_degraded(
+                                &relays,
+                                fresh_guidance.as_ref(),
+                            )
+                        });
+                    if still_all_degraded {
+                        fast_relay_recovery_streak = fast_relay_recovery_streak.saturating_add(1);
+                    } else {
+                        fast_relay_recovery_streak = 0;
+                    }
+                } else if !sleep_interruptible(
+                    &app_h,
+                    Duration::from_secs(POOL_MAINT_BUSY_DEFER_SECS),
+                )
+                .await
+                {
+                    break;
+                }
+                continue;
+            }
+
+            let was_all_degraded_before_full = if full_due && cfg.preaccel.enabled {
+                let fresh_guidance = st
+                    .chain_runtime
+                    .live_preaccel_relay_guidance(POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE);
+                st.storage
+                    .lock()
+                    .ok()
+                    .and_then(|db| db.list_preaccel_relays(true).ok())
+                    .is_some_and(|relays| {
+                        all_reachable_enabled_relays_throughput_degraded(
+                            &relays,
+                            fresh_guidance.as_ref(),
+                        )
+                    })
+            } else {
+                false
+            };
+
             let fast_filter = if full_due {
                 None
             } else {
@@ -1000,6 +1199,35 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
                 let live_auto_nodes = st.auto_failover_group_nodes();
                 if full_due {
                     last_full_run_at = Some(done_at);
+                    last_relay_recovery_attempt_at = Some(done_at);
+                    let _ = st.take_fast_relay_recovery_requested();
+                    let fresh_guidance = st
+                        .chain_runtime
+                        .live_preaccel_relay_guidance(POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE);
+                    let still_all_degraded = st
+                        .storage
+                        .lock()
+                        .ok()
+                        .and_then(|db| db.list_preaccel_relays(true).ok())
+                        .is_some_and(|relays| {
+                            all_reachable_enabled_relays_throughput_degraded(
+                                &relays,
+                                fresh_guidance.as_ref(),
+                            )
+                        });
+                    if still_all_degraded {
+                        // Preserve first-round 60s/180s fast recovery (`streak = 0`) when this
+                        // full pass was the one that first moved the pool into all-degraded; only
+                        // increment backoff when the pool was ALREADY all-degraded beforehand.
+                        if was_all_degraded_before_full {
+                            fast_relay_recovery_streak =
+                                fast_relay_recovery_streak.saturating_add(1);
+                        } else {
+                            fast_relay_recovery_streak = 0;
+                        }
+                    } else {
+                        fast_relay_recovery_streak = 0;
+                    }
                     fast_return_backoff_by_group.clear();
                     // Seed a fresh 180s baseline (`streak = 0`) for any AutoFailover group that
                     // was just evaluated during the full pass without switching so the next 30s
@@ -2231,6 +2459,7 @@ pub(crate) struct RelayMaintObservation {
     pub chain_ok: bool,
     pub chain_up_mbps: Option<f64>,
     pub chain_down_mbps: Option<f64>,
+    pub chain_http_status_error: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2267,45 +2496,38 @@ pub(crate) fn classify_background_relay_batch(
         return Vec::new();
     }
     let any_chain_ok = observations.iter().any(|o| o.chain_ok);
-    let healthy_rtt_count = observations
+    let shared_obs: Vec<RelayBatchSpeedObservation> = observations
         .iter()
-        .filter(|o| o.direct_rtt_ms.is_some_and(|v| v.is_finite() && v > 0.0))
-        .count();
-    let any_direct_rtt_ok = healthy_rtt_count > 0;
-    let any_up_healthy = observations.iter().any(|o| {
-        o.chain_up_mbps
-            .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS)
-    });
-    let any_down_healthy = observations.iter().any(|o| {
-        o.chain_down_mbps
-            .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS)
-    });
-    let any_up_collapsed = observations.iter().any(|o| {
-        o.chain_up_mbps
-            .is_none_or(|v| !v.is_finite() || v < RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS)
-    });
-    let any_down_collapsed = observations.iter().any(|o| {
-        o.chain_down_mbps
-            .is_none_or(|v| !v.is_finite() || v < RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS)
-    });
-    let reference_half_dead_collapse = observations.len() >= 2
-        && healthy_rtt_count >= 2
-        && ((!any_up_healthy && any_up_collapsed) || (!any_down_healthy && any_down_collapsed));
+        .map(|o| RelayBatchSpeedObservation {
+            direct_ok: o.direct_rtt_ms.is_some_and(|v| v.is_finite() && v > 0.0),
+            chain_ok: o.chain_ok,
+            chain_up_mbps: o.chain_up_mbps,
+            chain_down_mbps: o.chain_down_mbps,
+            chain_http_status_error: o.chain_http_status_error,
+        })
+        .collect();
     let reference_node_suspect =
-        (!any_chain_ok && observations.len() >= 2 && any_direct_rtt_ok)
-            || reference_half_dead_collapse;
+        evaluate_relay_batch_reference_health(&shared_obs).reference_suspect;
 
     observations
         .iter()
-        .map(|obs| {
+        .zip(shared_obs.iter())
+        .map(|(obs, shared)| {
             let valid_rtt = obs.direct_rtt_ms.filter(|v| v.is_finite() && *v > 0.0);
             if reference_node_suspect {
-                match valid_rtt {
-                    Some(rtt) => RelayMaintAction::UpdateDirectRttOnly {
+                if is_relay_observation_individually_dead(shared) {
+                    RelayMaintAction::MarkFailed {
                         relay_id: obs.relay_id.clone(),
-                        direct_rtt_ms: rtt,
-                    },
-                    None => RelayMaintAction::NoOp,
+                        failed_probe_ms: None,
+                    }
+                } else {
+                    match valid_rtt {
+                        Some(rtt) => RelayMaintAction::UpdateDirectRttOnly {
+                            relay_id: obs.relay_id.clone(),
+                            direct_rtt_ms: rtt,
+                        },
+                        None => RelayMaintAction::NoOp,
+                    }
                 }
             } else if obs.chain_ok {
                 let up = obs
@@ -2468,14 +2690,45 @@ pub(crate) fn select_healthy_relay_reference_node(
     active_group_id: Option<&str>,
     relays_support_ipv6: bool,
 ) -> Option<ProxyNode> {
+    select_healthy_relay_reference_node_with_recovery_mode(
+        groups,
+        nodes,
+        snaps,
+        route_mode,
+        active_single_node_id,
+        active_group_id,
+        relays_support_ipv6,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_healthy_relay_reference_node_with_recovery_mode(
+    groups: &[MultiGroup],
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    route_mode: RouteTargetMode,
+    active_single_node_id: Option<&str>,
+    active_group_id: Option<&str>,
+    relays_support_ipv6: bool,
+    allow_degraded_fallback_for_recovery: bool,
+) -> Option<ProxyNode> {
     let is_eligible_ref = |n: &ProxyNode| -> bool {
-        if !n.enabled || n.is_udp_only_transport() || n.has_effective_chain_dialer() {
+        if !n.enabled
+            || n.is_udp_only_transport()
+            || n.has_effective_chain_dialer()
+            || commands::is_info_placeholder_node(n)
+            || commands::is_obscure_high_multiplier_node(n)
+        {
             return false;
         }
         if !relays_support_ipv6 && is_ipv6_only_node(n) && n.preaccel_override != Some(true) {
             return false;
         }
         if n.preaccel_override == Some(false) {
+            return false;
+        }
+        if n.is_443_native && n.entry_is_cn == Some(true) && n.preaccel_override != Some(true) {
             return false;
         }
         if n.entry_direct_verified && n.preaccel_override != Some(true) {
@@ -2570,7 +2823,19 @@ pub(crate) fn select_healthy_relay_reference_node(
             .unwrap_or(0.0)
             .min(50.0)
             * 0.5;
-        let score = tier_bonus + up.min(100.0) + down_bonus;
+        // Apply a modest non-AnyTLS tie-break bonus ONLY when the node is already proven fast
+        // bidirectionally (`up >= 15M && down >= 10M`), so a slow/unverified/stale non-AnyTLS node
+        // can NEVER outrank a fast fresh bidirectional AnyTLS node.
+        let non_anytls_bonus = if !n.protocol.eq_ignore_ascii_case("anytls")
+            && proven_down_ok
+            && up >= 15.0
+            && snap.down_mbps.is_some_and(|d| d.is_finite() && d >= 10.0)
+        {
+            25.0
+        } else {
+            0.0
+        };
+        let score = tier_bonus + non_anytls_bonus + up.min(100.0) + down_bonus;
         if best_fast.is_none_or(|(best_s, _)| score > best_s) {
             best_fast = Some((score, n));
         }
@@ -2580,26 +2845,65 @@ pub(crate) fn select_healthy_relay_reference_node(
         return Some(fast_node.clone());
     }
 
-    let non_chain_healthy_down_nodes: Vec<ProxyNode> = nodes
+    // Three-tier fallback path:
+    // 1. Prefer eligible nodes with NO known degraded snapshot at any age (so healthy/untested
+    //    nodes always beat 5-day-old half-dead download nodes).
+    // 2. If none remain, allow nodes whose bad snapshot expired (> 6h old) so Single-mode pools
+    //    recover naturally after past outages without letting fresh (<6h) collapsed nodes judge.
+    // 3. If all eligible nodes have recent (<6h) bad snapshots AND we are in all-degraded recovery
+    //    mode (`allow_degraded_fallback_for_recovery`), fall back to any eligible non-chained node
+    //    so recovery can never deadlock permanently (batch reference guard still protects DB).
+    let is_any_degraded_ref = |snap: &ProbeSnapshot| -> bool {
+        !snap.ok
+            || snap.per_probe_ok.get("builtin_upload") == Some(&false)
+            || snap.per_probe_ok.get("builtin_download") == Some(&false)
+            || snap
+                .up_mbps
+                .is_some_and(|u| !u.is_finite() || u < POOL_MAINT_RELAY_REF_FALLBACK_MIN_UP_MBPS)
+            || is_known_half_dead_down(snap)
+    };
+    let is_recently_degraded_ref = |snap: &ProbeSnapshot| -> bool {
+        let recent = snapshot_age_secs(snap)
+            .is_none_or(|age| age <= POOL_MAINT_RELAY_REF_RECENT_BAD_AGE_SECS);
+        recent && is_any_degraded_ref(snap)
+    };
+    let tier1_never_degraded: Vec<ProxyNode> = nodes
         .iter()
         .filter(|n| {
-            !n.has_effective_chain_dialer()
-                && snaps.get(&n.id).is_none_or(|s| !is_known_half_dead_down(s))
+            is_eligible_ref(n)
+                && snaps.get(&n.id).is_none_or(|s| !is_any_degraded_ref(s))
         })
         .cloned()
         .collect();
-    let fallback_pool: Vec<ProxyNode> = if !non_chain_healthy_down_nodes.is_empty() {
-        non_chain_healthy_down_nodes
+    let fallback_pool = if !tier1_never_degraded.is_empty() {
+        tier1_never_degraded
     } else {
-        nodes
+        let tier2_expired_bad_ok: Vec<ProxyNode> = nodes
             .iter()
-            .filter(|n| !n.has_effective_chain_dialer())
+            .filter(|n| {
+                is_eligible_ref(n)
+                    && snaps
+                        .get(&n.id)
+                        .is_none_or(|s| !is_recently_degraded_ref(s))
+            })
             .cloned()
-            .collect()
+            .collect();
+        if !tier2_expired_bad_ok.is_empty() {
+            tier2_expired_bad_ok
+        } else if allow_degraded_fallback_for_recovery {
+            let eligible_any: Vec<ProxyNode> = nodes
+                .iter()
+                .filter(|n| is_eligible_ref(n))
+                .cloned()
+                .collect();
+            if eligible_any.is_empty() {
+                return None;
+            }
+            eligible_any
+        } else {
+            return None;
+        }
     };
-    if fallback_pool.is_empty() {
-        return None;
-    }
 
     commands::select_comparison_overseas_node(
         groups,
@@ -2759,7 +3063,7 @@ async fn run_pool_maintenance_pass(
             return (true, HashSet::new());
         }
         return (
-            run_background_relay_speed_check(app, st, &cfg, relay_cursor).await,
+            run_background_relay_speed_check(app, st, &cfg, relay_cursor, false).await,
             HashSet::new(),
         );
     }
@@ -3695,7 +3999,7 @@ async fn run_pool_maintenance_pass(
 
     // Part 2: Off-peak domestic pre-acceleration relay end-to-end throughput health check.
     (
-        run_background_relay_speed_check(app, st, &latest_cfg, relay_cursor).await,
+        run_background_relay_speed_check(app, st, &latest_cfg, relay_cursor, false).await,
         switched_group_ids,
     )
 }
@@ -3705,10 +4009,14 @@ async fn run_background_relay_speed_check(
     st: &AppState,
     cfg: &catcloud_core::models::AppConfig,
     relay_cursor: &mut usize,
+    expedited_recovery: bool,
 ) -> bool {
     if !cfg.preaccel.enabled || cfg.proxy_mode == ProxyMode::Direct {
         return true;
     }
+    let fresh_guidance = st
+        .chain_runtime
+        .live_preaccel_relay_guidance(POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE);
     let (enabled_relays, reference_node) = {
         let Ok(db) = st.storage.lock() else {
             return false;
@@ -3716,6 +4024,8 @@ async fn run_background_relay_speed_check(
         let mut relays = db.list_preaccel_relays(true).unwrap_or_default();
         relays.retain(|r| !r.server.trim().is_empty() && r.port > 0);
         relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+        let allow_recovery_fallback = expedited_recovery
+            || all_reachable_enabled_relays_throughput_degraded(&relays, fresh_guidance.as_ref());
         let batch_relays =
             select_rotating_relay_batch(&relays, relay_cursor, POOL_MAINT_RELAY_MAX_PER_RUN);
         if batch_relays.is_empty() {
@@ -3728,7 +4038,7 @@ async fn run_background_relay_speed_check(
         let snaps = db
             .get_probe_snapshots_batch(&node_ids, None)
             .unwrap_or_default();
-        let ref_node = select_healthy_relay_reference_node(
+        let ref_node = select_healthy_relay_reference_node_with_recovery_mode(
             &groups,
             &nodes,
             &snaps,
@@ -3736,11 +4046,17 @@ async fn run_background_relay_speed_check(
             cfg.active_single_node_id.as_deref(),
             cfg.active_group_id.as_deref(),
             relays_support_ipv6,
+            allow_recovery_fallback,
         );
         (batch_relays, ref_node)
     };
 
     let Some(ref_node) = reference_node else {
+        st.log_app_event(
+            "warning",
+            "后台体检",
+            "跳过本轮国内提速中转错峰上下行体检：暂无近期双向健康的海外参考节点，避免用低速节点误判健康中转",
+        );
         return true;
     };
 
@@ -3867,6 +4183,7 @@ async fn run_background_relay_speed_check(
                 chain_ok: false,
                 chain_up_mbps: None,
                 chain_down_mbps: None,
+                chain_http_status_error: false,
             });
             continue;
         };
@@ -3938,6 +4255,11 @@ async fn run_background_relay_speed_check(
             .as_ref()
             .and_then(|d| d.down_mbps.filter(|v| d.ok && v.is_finite() && *v > 0.0));
         let chain_ok = up_mbps.is_some() || down_mbps.is_some();
+        let chain_http_status_error = (!up_rec.ok
+            && is_likely_upstream_http_status_error(up_rec.detail.as_deref()))
+            || dl_rec.as_ref().is_some_and(|d| {
+                !d.ok && is_likely_upstream_http_status_error(d.detail.as_deref())
+            });
 
         observations.push(RelayMaintObservation {
             relay_id: relay.id.clone(),
@@ -3946,6 +4268,7 @@ async fn run_background_relay_speed_check(
             chain_ok,
             chain_up_mbps: up_mbps,
             chain_down_mbps: down_mbps,
+            chain_http_status_error,
         });
     }
 
@@ -3960,6 +4283,7 @@ async fn run_background_relay_speed_check(
 
     let actions = classify_background_relay_batch(&observations);
     let mut any_updated = false;
+    let mut any_substantive_health_change = false;
     let mut summary_parts: Vec<String> = Vec::with_capacity(observations.len());
     let mut debounce_observe_logs: Vec<String> = Vec::new();
 
@@ -4088,7 +4412,8 @@ async fn run_background_relay_speed_check(
                 relay_id,
                 direct_rtt_ms,
             } => {
-                st.reset_relay_low_down_streak(relay_id);
+                // Do NOT reset `relay_low_down_streak` during a reference-node exemption pass
+                // (no valid throughput verdict was produced this round).
                 persist_ops.push(ResolvedRelayPersistOp::UpdateDirectRttOnly {
                     relay_id: relay_id.as_str(),
                     direct_rtt_ms: *direct_rtt_ms,
@@ -4122,6 +4447,7 @@ async fn run_background_relay_speed_check(
                         .is_ok()
                     {
                         any_updated = true;
+                        any_substantive_health_change = true;
                     }
                 }
                 ResolvedRelayPersistOp::MarkFailed {
@@ -4133,6 +4459,7 @@ async fn run_background_relay_speed_check(
                         .is_ok()
                     {
                         any_updated = true;
+                        any_substantive_health_change = true;
                     }
                 }
                 ResolvedRelayPersistOp::UpdateDirectRttOnly {
@@ -4169,7 +4496,7 @@ async fn run_background_relay_speed_check(
             ),
         );
     }
-    if any_updated {
+    if any_substantive_health_change {
         if let Some(failover) =
             commands::maybe_auto_failover_degraded_preaccel_relay(app, st, "后台错峰中转体检").await
         {
@@ -4476,6 +4803,7 @@ mod tests {
             chain_ok: true,
             chain_up_mbps: None,
             chain_down_mbps: Some(12.0),
+            chain_http_status_error: false,
         }];
         let act = classify_background_relay_batch(&one_way);
         assert_eq!(
@@ -4497,6 +4825,7 @@ mod tests {
                 chain_ok: false,
                 chain_up_mbps: None,
                 chain_down_mbps: None,
+                chain_http_status_error: false,
             },
             RelayMaintObservation {
                 relay_id: "r2".into(),
@@ -4505,6 +4834,7 @@ mod tests {
                 chain_ok: false,
                 chain_up_mbps: None,
                 chain_down_mbps: None,
+                chain_http_status_error: false,
             },
         ];
         let safe = classify_background_relay_batch(&ref_down);
@@ -4522,6 +4852,7 @@ mod tests {
                 chain_ok: true,
                 chain_up_mbps: Some(1.2),
                 chain_down_mbps: Some(0.7),
+                chain_http_status_error: false,
             },
             RelayMaintObservation {
                 relay_id: "r-sh".into(),
@@ -4530,6 +4861,7 @@ mod tests {
                 chain_ok: true,
                 chain_up_mbps: Some(0.52),
                 chain_down_mbps: None,
+                chain_http_status_error: false,
             },
         ];
         let half_dead_safe = classify_background_relay_batch(&ref_half_dead);
@@ -4552,6 +4884,7 @@ mod tests {
                 chain_ok: true,
                 chain_up_mbps: Some(18.0),
                 chain_down_mbps: Some(8.5),
+                chain_http_status_error: false,
             },
             RelayMaintObservation {
                 relay_id: "r-sh".into(),
@@ -4560,6 +4893,7 @@ mod tests {
                 chain_ok: true,
                 chain_up_mbps: Some(0.52),
                 chain_down_mbps: None,
+                chain_http_status_error: false,
             },
         ];
         let single_fail_act = classify_background_relay_batch(&real_single_fail);
@@ -4583,6 +4917,7 @@ mod tests {
                 chain_ok: true,
                 chain_up_mbps: Some(18.0),
                 chain_down_mbps: Some(2.1),
+                chain_http_status_error: false,
             },
             RelayMaintObservation {
                 relay_id: "r-sh".into(),
@@ -4591,6 +4926,7 @@ mod tests {
                 chain_ok: true,
                 chain_up_mbps: Some(20.0),
                 chain_down_mbps: Some(1.8),
+                chain_http_status_error: false,
             },
         ];
         let mod_act = classify_background_relay_batch(&moderate_both);
@@ -7425,5 +7761,320 @@ mod tests {
         );
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fast_relay_recovery_breaks_all_degraded_deadlock_and_ref_selector_rejects_slow_nodes() {
+        let now = Instant::now();
+        let mut cfg = AppConfig::default();
+        cfg.preaccel.enabled = true;
+        cfg.proxy_mode = ProxyMode::Rule;
+
+        let mk_relay = |id: &str, up: Option<f64>, down: Option<f64>| PreAccelRelay {
+            id: id.into(),
+            name: id.into(),
+            server: "198.51.100.10".into(),
+            port: 443,
+            protocol: "anytls".into(),
+            enabled: true,
+            last_up_mbps: up,
+            last_down_mbps: down,
+            ..Default::default()
+        };
+
+        // 1. All 4 enabled relays marked 0.0/0.0 -> expedited recovery triggers on first check
+        //    and follows 180s -> 360s -> 720s -> 1800s backoff; explicit request triggers at 60s.
+        let all_zero = vec![
+            mk_relay("r1", Some(0.0), Some(0.0)),
+            mk_relay("r2", Some(0.0), Some(0.0)),
+            mk_relay("r3", Some(0.0), Some(0.0)),
+            mk_relay("r4", Some(0.0), Some(0.0)),
+        ];
+        assert!(all_enabled_relays_throughput_degraded(&all_zero));
+        assert_eq!(compute_fast_relay_recovery_interval_secs(0), 180);
+        assert_eq!(compute_fast_relay_recovery_interval_secs(1), 360);
+        assert_eq!(compute_fast_relay_recovery_interval_secs(2), 720);
+        assert_eq!(compute_fast_relay_recovery_interval_secs(3), 1440);
+        assert_eq!(compute_fast_relay_recovery_interval_secs(4), 1800);
+
+        assert!(should_trigger_fast_relay_recovery(
+            &cfg, &all_zero, false, None, false, None, 0, now
+        ));
+        assert!(!should_trigger_fast_relay_recovery(
+            &cfg,
+            &all_zero,
+            false,
+            None,
+            false,
+            Some(now),
+            0,
+            now + Duration::from_secs(179)
+        ));
+        assert!(should_trigger_fast_relay_recovery(
+            &cfg,
+            &all_zero,
+            false,
+            None,
+            false,
+            Some(now),
+            0,
+            now + Duration::from_secs(180)
+        ));
+        // Explicit wake from preaccel_guard accelerates ONLY the first attempt (`streak == 0`) to
+        // 60s; once recovery failed (`streak >= 1`), exponential backoff strictly governs so
+        // repeated ticks can NEVER devolve into a 60s probe loop!
+        assert!(!should_trigger_fast_relay_recovery(
+            &cfg,
+            &all_zero,
+            false,
+            None,
+            true,
+            Some(now),
+            0,
+            now + Duration::from_secs(59)
+        ));
+        assert!(should_trigger_fast_relay_recovery(
+            &cfg,
+            &all_zero,
+            false,
+            None,
+            true,
+            Some(now),
+            0,
+            now + Duration::from_secs(60)
+        ));
+        assert!(
+            !should_trigger_fast_relay_recovery(
+                &cfg,
+                &all_zero,
+                false,
+                None,
+                true,
+                Some(now),
+                2,
+                now + Duration::from_secs(719)
+            ),
+            "streak=2 must enforce 720s exponential backoff even when explicit_requested is true"
+        );
+        assert!(should_trigger_fast_relay_recovery(
+            &cfg,
+            &all_zero,
+            false,
+            None,
+            true,
+            Some(now),
+            2,
+            now + Duration::from_secs(720)
+        ));
+
+        // 1b. Alignment with preaccel_guard: 1 dead relay with stale healthy DB speed + 1 live
+        //     reachable relay at 0.0/0.0 MUST trigger recovery when fresh_guidance marks dead relay
+        //     hard_unhealthy!
+        let mut mixed_one_dead = vec![
+            mk_relay("r1", Some(0.0), Some(0.0)),
+            mk_relay("r2", Some(30.0), Some(30.0)),
+        ];
+        mixed_one_dead[0].name = "Ali-SH".into();
+        mixed_one_dead[1].name = "Ali-HZ".into();
+        let name_map = build_compiled_relay_id_to_proxy_name(&mixed_one_dead);
+        let dead_guidance = LivePreAccelRelayGuidance {
+            degraded_direct: false,
+            pinned_single_relay: false,
+            active_relay_name: Some(name_map["r1"].clone()),
+            hard_unhealthy_relay_names: HashSet::from([name_map["r2"].clone()]),
+            soft_degraded_relay_names: HashSet::from([name_map["r1"].clone()]),
+        };
+        assert!(all_reachable_enabled_relays_throughput_degraded(
+            &mixed_one_dead,
+            Some(&dead_guidance)
+        ));
+        assert!(should_trigger_fast_relay_recovery(
+            &cfg,
+            &mixed_one_dead,
+            false,
+            Some(&dead_guidance),
+            true,
+            None,
+            0,
+            now
+        ));
+
+        // Must NEVER fire while degraded to DIRECT or when at least 1 reachable relay is healthy!
+        assert!(!should_trigger_fast_relay_recovery(
+            &cfg, &all_zero, true, None, true, None, 0, now
+        ));
+        let mut one_recovered = all_zero.clone();
+        one_recovered[0].last_up_mbps = Some(21.6);
+        one_recovered[0].last_down_mbps = Some(9.69);
+        assert!(!all_enabled_relays_throughput_degraded(&one_recovered));
+        assert!(!should_trigger_fast_relay_recovery(
+            &cfg,
+            &one_recovered,
+            false,
+            None,
+            true,
+            None,
+            0,
+            now
+        ));
+
+        // 2. Reference node selector:
+        //    - Routine mode rejects recently (<= 6h) collapsed (<4M) nodes so they never condemn
+        //      healthy domestic relays;
+        //    - Recovery mode (`allow_degraded_fallback_for_recovery = true`) breaks Single-mode
+        //      deadlock when all relays are already 0.0/0.0;
+        //    - Bad snapshots older than 6h expire cleanly;
+        //    - 6M/4M non-AnyTLS NEVER outranks 100M/100M AnyTLS.
+        let now_utc = Utc::now();
+        let slow_tw = mk_node("tw-06", "TW-06");
+        let mut slow_snap = mk_clean_fresh_snap("tw-06", now_utc, Some(5));
+        slow_snap.up_mbps = Some(1.2);
+        slow_snap.down_mbps = Some(0.82);
+        let mut snaps = HashMap::new();
+        snaps.insert("tw-06".to_string(), slow_snap);
+        let picked = select_healthy_relay_reference_node(
+            &[],
+            &[slow_tw.clone()],
+            &snaps,
+            RouteTargetMode::Single,
+            Some("tw-06"),
+            None,
+            false,
+        );
+        assert!(
+            picked.is_none(),
+            "routine mode must NOT select a recently collapsed (<4M) node as relay judge"
+        );
+        let picked_recovery = select_healthy_relay_reference_node_with_recovery_mode(
+            &[],
+            &[slow_tw.clone()],
+            &snaps,
+            RouteTargetMode::Single,
+            Some("tw-06"),
+            None,
+            false,
+            true,
+        );
+        assert_eq!(
+            picked_recovery.as_ref().map(|n| n.id.as_str()),
+            Some("tw-06"),
+            "all-degraded recovery mode must break Single-mode deadlock"
+        );
+        let mut expired_bad_snaps = HashMap::new();
+        let mut old_bad = mk_clean_fresh_snap("tw-06", now_utc, Some(8 * 60));
+        old_bad.up_mbps = Some(1.2);
+        old_bad.down_mbps = Some(0.82);
+        expired_bad_snaps.insert("tw-06".to_string(), old_bad);
+        assert_eq!(
+            select_healthy_relay_reference_node(
+                &[],
+                &[slow_tw],
+                &expired_bad_snaps,
+                RouteTargetMode::Single,
+                Some("tw-06"),
+                None,
+                false,
+            )
+            .as_ref()
+            .map(|n| n.id.as_str()),
+            Some("tw-06"),
+            "bad snapshot older than 6h must expire so fallback can recover"
+        );
+
+        let mut fast_anytls = mk_node("sg-anytls", "SG AnyTLS");
+        fast_anytls.protocol = "anytls".into();
+        let mut slow_trojan = mk_node("hk-trojan", "HK Trojan");
+        slow_trojan.protocol = "trojan".into();
+        let g = MultiGroup {
+            id: "g-rank".into(),
+            name: "Rank".into(),
+            member_node_ids: vec!["sg-anytls".into(), "hk-trojan".into()],
+            active_node_id: Some("sg-anytls".into()),
+            ..Default::default()
+        };
+        let mut rank_snaps = HashMap::new();
+        let mut s_anytls = mk_clean_fresh_snap("sg-anytls", now_utc, Some(10));
+        s_anytls.up_mbps = Some(100.0);
+        s_anytls.down_mbps = Some(100.0);
+        let mut s_trojan = mk_clean_fresh_snap("hk-trojan", now_utc, Some(10));
+        s_trojan.up_mbps = Some(6.0);
+        s_trojan.down_mbps = Some(4.0);
+        rank_snaps.insert("sg-anytls".into(), s_anytls);
+        rank_snaps.insert("hk-trojan".into(), s_trojan);
+        assert_eq!(
+            select_healthy_relay_reference_node(
+                &[g],
+                &[fast_anytls, slow_trojan],
+                &rank_snaps,
+                RouteTargetMode::Group,
+                None,
+                Some("g-rank"),
+                false,
+            )
+            .as_ref()
+            .map(|n| n.id.as_str()),
+            Some("sg-anytls"),
+            "6M/4M non-AnyTLS must NOT outrank 100M/100M AnyTLS"
+        );
+
+        // 3. Classify batch low-speed ceiling, upstream HTTP 502 exemption, and NO whitewashing of
+        //    an individually unreachable dead relay inside a reference-suspect batch!
+        let ceiling_obs = vec![
+            RelayMaintObservation {
+                relay_id: "r1".into(),
+                relay_name: "Ali-SH".into(),
+                direct_rtt_ms: Some(18.0),
+                chain_ok: true,
+                chain_up_mbps: Some(1.5),
+                chain_down_mbps: Some(1.8),
+                chain_http_status_error: false,
+            },
+            RelayMaintObservation {
+                relay_id: "r2".into(),
+                relay_name: "Ali-HZ".into(),
+                direct_rtt_ms: Some(20.0),
+                chain_ok: true,
+                chain_up_mbps: Some(2.1),
+                chain_down_mbps: Some(1.9),
+                chain_http_status_error: false,
+            },
+        ];
+        let actions = classify_background_relay_batch(&ceiling_obs);
+        assert!(
+            actions
+                .iter()
+                .all(|a| matches!(a, RelayMaintAction::UpdateDirectRttOnly { .. })),
+            "shared low-speed ceiling across all relays must preserve existing DB baselines"
+        );
+
+        let mixed_dead_and_ref_fail = vec![
+            RelayMaintObservation {
+                relay_id: "r-dead".into(),
+                relay_name: "Dead-Relay".into(),
+                direct_rtt_ms: None,
+                chain_ok: false,
+                chain_up_mbps: None,
+                chain_down_mbps: None,
+                chain_http_status_error: false,
+            },
+            RelayMaintObservation {
+                relay_id: "r-alive".into(),
+                relay_name: "Alive-Relay".into(),
+                direct_rtt_ms: Some(19.0),
+                chain_ok: false,
+                chain_up_mbps: None,
+                chain_down_mbps: None,
+                chain_http_status_error: true,
+            },
+        ];
+        let mixed_act = classify_background_relay_batch(&mixed_dead_and_ref_fail);
+        assert!(
+            matches!(mixed_act[0], RelayMaintAction::MarkFailed { ref relay_id, .. } if relay_id == "r-dead"),
+            "individually dead relay (direct_rtt=None, no HTTP err) must STILL be marked failed"
+        );
+        assert!(matches!(
+            mixed_act[1],
+            RelayMaintAction::UpdateDirectRttOnly { ref relay_id, .. } if relay_id == "r-alive"
+        ));
     }
 }

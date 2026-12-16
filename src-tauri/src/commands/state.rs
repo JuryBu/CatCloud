@@ -242,6 +242,10 @@ pub struct AppState {
     /// Consecutive moderate download-only low-speed streak per domestic pre-accel relay ID
     /// (`1.0 <= down < 3.0 Mbps` while `up >= 3.0 Mbps`), debouncing evening download blips.
     pub relay_low_down_streaks: Mutex<HashMap<String, u32>>,
+    /// Coalesced flag signaling `pool_maintenance` to accelerate a real domestic relay speed
+    /// re-probe (e.g. when every enabled relay is currently flagged throughput-degraded or an
+    /// E2E blackhole failover left no non-degraded relays, breaking the 30-minute deadlock).
+    pub fast_relay_recovery_requested: AtomicBool,
     /// Pending active-node L1 TLS-stall blackhole alerts (`group_id -> active_node_id`) raised by
     /// `account_guard` for consumption by the multi-group `watchdog`.
     pub l1_stall_alerts: Mutex<HashMap<String, String>>,
@@ -562,6 +566,7 @@ impl AppState {
             session_storm_tracker: Mutex::new(crate::watchdog::SessionStormTracker::new()),
             chain_runtime: crate::watchdog::ChainRuntime::default(),
             relay_low_down_streaks: Mutex::new(HashMap::new()),
+            fast_relay_recovery_requested: AtomicBool::new(false),
             l1_stall_alerts: Mutex::new(HashMap::new()),
             watchdog_wake_notify: Arc::new(tokio::sync::Notify::new()),
             watchdog_sub_reconcile_pending: AtomicBool::new(false),
@@ -1010,6 +1015,24 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.clear();
+    }
+
+    /// Signal `pool_maintenance` to run an expedited real domestic relay speed recovery check
+    /// (subject to cooldown/backoff) so an all-degraded relay pool does not wait 30 minutes.
+    pub fn request_fast_relay_recovery(&self) {
+        self.fast_relay_recovery_requested
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Peek whether an expedited relay speed recovery check has been requested.
+    pub fn has_fast_relay_recovery_requested(&self) -> bool {
+        self.fast_relay_recovery_requested.load(Ordering::SeqCst)
+    }
+
+    /// Consume the coalesced fast relay recovery request flag.
+    pub fn take_fast_relay_recovery_requested(&self) -> bool {
+        self.fast_relay_recovery_requested
+            .swap(false, Ordering::SeqCst)
     }
 
     /// Queue an active-node L1 TLS-stall blackhole alert (`group_id -> active_node_id`) and wake

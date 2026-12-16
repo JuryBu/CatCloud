@@ -863,6 +863,8 @@ export interface PreAccelSpeedTestResult {
   mode: "via_node" | "relay_direct";
   reference_node_name: string | null;
   error: string | null;
+  reference_suspect?: boolean;
+  reference_suspect_reason?: string | null;
 }
 
 export type PreAccelRelaySpeedResult = PreAccelSpeedTestResult;

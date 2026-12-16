@@ -186,6 +186,10 @@ pub(crate) struct PreAccelGuardState {
     pub last_hold_drain_at: Option<Instant>,
     last_cross_cloud_start: Option<(String, Instant)>,
     cross_cloud_retry_pending: bool,
+    /// Edge-trigger latch ensuring `request_fast_relay_recovery()` is signaled ONCE when the
+    /// reachable relay pool transitions into all-degraded state (reset once any reachable relay
+    /// recovers), preventing 45s level-triggered pings from defeating exponential backoff.
+    all_degraded_recovery_signaled: bool,
 }
 
 impl PreAccelGuardState {
@@ -208,6 +212,7 @@ impl PreAccelGuardState {
         self.last_hold_drain_at = None;
         self.last_cross_cloud_start = None;
         self.cross_cloud_retry_pending = false;
+        self.all_degraded_recovery_signaled = false;
     }
 
     pub(crate) fn cross_cloud_retry_pending(&self) -> bool {
@@ -1305,6 +1310,74 @@ pub(crate) fn is_live_sample_faulty(sample: &RelayLiveSample) -> bool {
             .is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS)
 }
 
+/// Pure edge-trigger latch deciding whether `run_preaccel_guard_tick` should signal an expedited
+/// background domestic relay recovery check (`(emit_now, next_signaled_latch)`):
+/// - Never signals while `select_target == "DIRECT"` or guard degraded to `DIRECT` (clears latch).
+/// - Signals ONCE when at least one domestic relay is reachable on single-hop 204 AND every
+///   reachable relay is currently `throughput_degraded`; stays latched across subsequent 45s ticks
+///   until at least one reachable relay recovers (or all relays go offline), preserving
+///   `pool_maintenance`'s 3m -> 6m -> 12m -> 30m exponential backoff.
+pub(crate) fn should_signal_fast_relay_recovery_edge(
+    samples: &[RelayLiveSample],
+    select_target: &str,
+    degraded_to_direct_by_guard: bool,
+    already_signaled: bool,
+) -> (bool, bool) {
+    if select_target.trim().eq_ignore_ascii_case("DIRECT") || degraded_to_direct_by_guard {
+        return (false, false);
+    }
+    let all_reachable_degraded = samples.iter().any(|s| s.live_delay_ms.is_some())
+        && samples
+            .iter()
+            .all(|s| s.throughput_degraded || s.live_delay_ms.is_none());
+    if all_reachable_degraded {
+        (!already_signaled, true)
+    } else {
+        (false, false)
+    }
+}
+
+/// Pure eligibility gate deciding whether the currently active domestic relay is allowed to enter
+/// isolated A/B E2E blackhole verification (`cross_cloud::verify_ordinary`):
+/// - Requires the active relay to be alive on single-hop domestic 204 (`live_delay_ms.is_some()`).
+/// - Always allows verification when the active relay is not throughput-degraded or already marked
+///   `e2e_blackhole`.
+/// - When the active relay IS marked `throughput_degraded` (e.g. DB `0.0/0.0`), ONLY skip E2E
+///   verification when Subcase 3c is permitted to switch (`subcase_3c_switch_allowed`) AND has a
+///   healthy non-degraded `< 60ms` backup AND no live endpoint alert or session storm is firing.
+///   When Subcase 3c would `Hold` (all backups degraded/slow or switch cooldown active), NEVER
+///   blind-skip E2E blackhole verification!
+pub(crate) fn should_allow_active_relay_e2e_verify(
+    samples: &[RelayLiveSample],
+    active_name: &str,
+    active_endpoint_hit: bool,
+    has_pending_storms: bool,
+    subcase_3c_switch_allowed: bool,
+) -> bool {
+    let Some(active) = samples.iter().find(|s| s.proxy_name == active_name) else {
+        return false;
+    };
+    if active.live_delay_ms.is_none() {
+        return false;
+    }
+    if !active.throughput_degraded || active.e2e_blackhole {
+        return true;
+    }
+    if active_endpoint_hit || has_pending_storms {
+        return true;
+    }
+    if !subcase_3c_switch_allowed {
+        return true;
+    }
+    pick_fastest_backup(
+        samples,
+        Some(active_name),
+        Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
+        true,
+    )
+    .is_none()
+}
+
 /// Pure cadence/trigger gate deciding whether to run lightweight overseas E2E verification on an
 /// active relay that still flashed green on single-hop domestic 204.
 pub(crate) fn should_run_active_relay_e2e_check(
@@ -1459,25 +1532,28 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick_with_context(
             recovered_relay,
             ..
         } => {
+            let keep = snapshot
+                .fallback_group_now
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !is_control_proxy_entry(n))
+                .or_else(|| {
+                    let r = recovered_relay.trim();
+                    (!is_control_proxy_entry(r)).then_some(r)
+                })
+                .map(ToString::to_string);
             if from_target.trim().eq_ignore_ascii_case("DIRECT") {
-                let keep = snapshot
-                    .fallback_group_now
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|n| !is_control_proxy_entry(n))
-                    .or_else(|| {
-                        let r = recovered_relay.trim();
-                        (!is_control_proxy_entry(r)).then_some(r)
-                    })
-                    .map(ToString::to_string);
                 if keep.is_some() {
                     push_target(PREACCEL_DEGRADED_DIRECT_TOKEN);
                     drained_degraded_relays.insert(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
                     return (targets, keep);
                 }
+                return (Vec::new(), None);
             }
-            // Healthy smooth recovery back to `PREACCEL_FALLBACK_GROUP` from a healthy pinned
-            // backup relay must never sever active connections.
+            // Smooth recovery back to `PREACCEL_FALLBACK_GROUP` from a healthy pinned backup
+            // relay (Subcase 3d; faulty pinned backups always exit earlier via Subcase 3a/3b/3c
+            // `SwitchToBackup` which drains them with `MitigatedFaultyRelay`) never severs active
+            // connections.
             (Vec::new(), None)
         }
         PreAccelGuardDecision::SwitchToBackup {
@@ -2261,20 +2337,38 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     let mut e2e_config_guard = None;
     if let Some(active_name) = provisional_active_name.as_deref()
         && let Some(&active_relay) = relay_lookup.get(active_name)
-        && samples.iter().find(|sample| sample.proxy_name == active_name)
-            .is_some_and(|sample| sample.live_delay_ms.is_some()
-                && (!sample.throughput_degraded || sample.e2e_blackhole))
     {
-        let active_endpoint_hit = relay_endpoints_by_id.get(&active_relay.id)
-            .is_some_and(|endpoints| endpoints.iter().any(|endpoint| relay_dial_alerts.contains_key(endpoint)));
-        if should_run_active_relay_e2e_check(
-            active_endpoint_hit, has_pending_storms, high_throughput,
-            guard_state.last_e2e_verify_at, Instant::now(),
+        let active_endpoint_hit = relay_endpoints_by_id
+            .get(&active_relay.id)
+            .is_some_and(|endpoints| {
+                endpoints
+                    .iter()
+                    .any(|endpoint| relay_dial_alerts.contains_key(endpoint))
+            });
+        let active_throughput_degraded = samples
+            .iter()
+            .find(|sample| sample.proxy_name == active_name)
+            .is_some_and(|sample| sample.throughput_degraded);
+        let e2e_now = Instant::now();
+        let subcase_3c_switch_allowed =
+            guard_state.is_cooldown_elapsed(e2e_now) || guard_state.last_switch_was_restore;
+        if should_allow_active_relay_e2e_verify(
+            &samples,
+            active_name,
+            active_endpoint_hit,
+            has_pending_storms,
+            subcase_3c_switch_allowed,
+        ) && should_run_active_relay_e2e_check(
+            active_endpoint_hit,
+            has_pending_storms,
+            high_throughput,
+            guard_state.last_e2e_verify_at,
+            e2e_now,
         ) {
             let mut ranked = samples.iter().filter(|sample| {
                 sample.proxy_name != active_name && sample.live_delay_ms.is_some()
                     && !sample.e2e_blackhole
-                    && cross_cloud::backup_allowed(guard_state, &sample.proxy_name, Instant::now())
+                    && cross_cloud::backup_allowed(guard_state, &sample.proxy_name, e2e_now)
             }).collect::<Vec<_>>();
             ranked.sort_by(|left, right| {
                 (left.throughput_degraded, left.live_delay_ms, &left.proxy_name)
@@ -2286,44 +2380,66 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     relay: *relay_lookup.get(&sample.proxy_name)?,
                 })
             }).collect();
-            let result = cross_cloud::verify_ordinary(
-                st, cfg, controller, guard_state, &select_target, fallback_now_raw.as_deref(),
-                cross_cloud::Candidate { name: active_name, relay: active_relay },
-                &backups, active_endpoint_hit, has_pending_storms,
-            ).await;
-            match result.filter(|_| st.is_routing_version(version)) {
-                Some((None, _)) => {
-                    guard_state.last_e2e_verify_at = Some(Instant::now());
-                }
-                Some((Some(verified), ref_node_name)) => {
-                    let Ok(config_guard) = st.config_transition_lock.try_lock() else {
-                        return PreAccelGuardTickOutcome::Noop;
-                    };
-                    if !st.is_routing_version(version) {
-                        return PreAccelGuardTickOutcome::Noop;
-                    }
-                    e2e_config_guard = Some(config_guard);
-                    let verified_at = Instant::now();
-                    guard_state.last_e2e_verify_at = Some(verified_at);
-                    for sample in &mut samples {
-                        if sample.proxy_name == active_name || verified.also_failed.contains(&sample.proxy_name) {
-                            sample.e2e_blackhole = true;
-                            guard_state.e2e_blackholed_relays.insert(sample.proxy_name.clone(), verified_at);
+            if !backups.is_empty() {
+                let result = cross_cloud::verify_ordinary(
+                    st, cfg, controller, guard_state, &select_target, fallback_now_raw.as_deref(),
+                    cross_cloud::Candidate { name: active_name, relay: active_relay },
+                    &backups, active_endpoint_hit, has_pending_storms, active_throughput_degraded,
+                ).await;
+                if st.is_routing_version(version) {
+                    match result {
+                        cross_cloud::OrdinaryVerifyOutcome::ControlHealthy
+                        | cross_cloud::OrdinaryVerifyOutcome::Inconclusive => {
+                            guard_state.last_e2e_verify_at = Some(Instant::now());
+                        }
+                        cross_cloud::OrdinaryVerifyOutcome::Verified {
+                            backup: verified,
+                            reference_node_name: ref_node_name,
+                        } => {
+                            let Ok(config_guard) = st.config_transition_lock.try_lock() else {
+                                return PreAccelGuardTickOutcome::Noop;
+                            };
+                            if !st.is_routing_version(version) {
+                                return PreAccelGuardTickOutcome::Noop;
+                            }
+                            e2e_config_guard = Some(config_guard);
+                            let verified_at = Instant::now();
+                            guard_state.last_e2e_verify_at = Some(verified_at);
+                            for sample in &mut samples {
+                                if sample.proxy_name == active_name
+                                    || verified.also_failed.contains(&sample.proxy_name)
+                                {
+                                    sample.e2e_blackhole = true;
+                                    if sample.proxy_name == active_name {
+                                        sample.throughput_degraded = true;
+                                    }
+                                    guard_state
+                                        .e2e_blackholed_relays
+                                        .insert(sample.proxy_name.clone(), verified_at);
+                                }
+                            }
+                            let active_rtt = samples
+                                .iter()
+                                .find(|sample| sample.proxy_name == active_name)
+                                .and_then(|sample| sample.live_delay_ms)
+                                .map(|ms| ms as f64);
+                            if let Ok(db) = st.storage.lock() {
+                                let _ = db.replace_preaccel_e2e_speed_metrics(
+                                    &active_relay.id,
+                                    active_rtt,
+                                    Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+                                    Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+                                    Some(Some(ref_node_name.as_str())),
+                                );
+                            }
+                            commands::emit_relays_updated(app_h);
+                            e2e_verified_backup = Some(verified.name);
+                        }
+                        cross_cloud::OrdinaryVerifyOutcome::Busy => {
+                            e2e_ab_skipped_busy = active_endpoint_hit;
                         }
                     }
-                    let active_rtt = samples.iter().find(|sample| sample.proxy_name == active_name)
-                        .and_then(|sample| sample.live_delay_ms).map(|ms| ms as f64);
-                    if let Ok(db) = st.storage.lock() {
-                        let _ = db.replace_preaccel_e2e_speed_metrics(
-                            &active_relay.id, active_rtt,
-                            Some(RELAY_FAILED_SPEED_SENTINEL_MBPS), Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
-                            Some(Some(ref_node_name.as_str())),
-                        );
-                    }
-                    commands::emit_relays_updated(app_h);
-                    e2e_verified_backup = Some(verified.name);
                 }
-                None => e2e_ab_skipped_busy = active_endpoint_hit,
             }
         }
     }
@@ -2368,6 +2484,21 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         samples,
     };
     st.chain_runtime.update_relay_health(&snapshot);
+
+    // Publish live relay health FIRST, then edge-trigger an expedited background real throughput
+    // recovery check ONCE when every reachable domestic relay transitions into throughput-degraded
+    // state — eliminating any publish-order race where `pool_maintenance` reads stale guidance
+    // before `hard_unhealthy_relay_names` is updated and prematurely drops the 60s fast wake.
+    let (emit_recovery, next_signaled) = should_signal_fast_relay_recovery_edge(
+        &snapshot.samples,
+        &snapshot.select_target,
+        guard_state.degraded_to_direct_by_guard,
+        guard_state.all_degraded_recovery_signaled,
+    );
+    guard_state.all_degraded_recovery_signaled = next_signaled;
+    if emit_recovery {
+        st.request_fast_relay_recovery();
+    }
 
     let affinity_relay_names: HashSet<String> = relay_lookup
         .iter()
@@ -2786,15 +2917,12 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             .clone()
                             .or_else(|| Some(recovered_relay.clone()))
                     };
-                    let mut departed_hints: Vec<&str> = Vec::new();
-                    if from_target.trim().eq_ignore_ascii_case("DIRECT") {
-                        departed_hints.push("DIRECT");
-                    } else if let Some(prev) = prev_observed_actual_relay
-                        .as_deref()
-                        .filter(|name| !is_control_proxy_entry(name))
-                    {
-                        departed_hints.push(prev);
-                    }
+                    let departed_hints: Vec<&str> =
+                        if from_target.trim().eq_ignore_ascii_case("DIRECT") {
+                            vec!["DIRECT"]
+                        } else {
+                            Vec::new()
+                        };
                     if !faulty_relays.is_empty() {
                         let pre_affected: HashSet<String> = faulty_relays.iter().cloned().collect();
                         st.reset_relay_path_storms_with_departed_list(
@@ -4453,5 +4581,153 @@ mod tests {
             Some(t0 + Duration::from_secs(2)),
             t0 + Duration::from_secs(5),
         ));
+    }
+
+    #[test]
+    fn e2e_verify_gate_edge_recovery_latch_and_faulty_pinned_backup_switch_drain_end_to_end() {
+        // 1. All 4 relays marked throughput_degraded (0.0 Mbps in DB): Subcase 3c cannot migrate,
+        //    so active relay MUST remain eligible for E2E blackhole verification!
+        let all_degraded = vec![
+            sample("Tx-SH-AnyTLS", Some(18), true),
+            sample("Ali-SH-AnyTLS", Some(46), true),
+            sample("Ali-HZ-AnyTLS", Some(22), true),
+            sample("Ali-HZ-Main", Some(39), true),
+        ];
+        assert!(
+            should_allow_active_relay_e2e_verify(&all_degraded, "Tx-SH-AnyTLS", false, false, true),
+            "must NOT blind-skip E2E verification when all relays are throughput-degraded"
+        );
+
+        // 2. When a fast (<60ms) non-degraded backup exists, no storm/alert is firing, AND
+        //    Subcase 3c switch cooldown has elapsed -> skip redundant E2E check;
+        //    when inside 120s cooldown (`subcase_3c_switch_allowed = false`), still allow E2E!
+        let has_healthy_backup = vec![
+            sample("Tx-SH-AnyTLS", Some(18), true),
+            sample("Ali-SH-AnyTLS", Some(35), false),
+        ];
+        assert!(
+            !should_allow_active_relay_e2e_verify(
+                &has_healthy_backup,
+                "Tx-SH-AnyTLS",
+                false,
+                false,
+                true
+            ),
+            "redundant E2E check should be skipped when 3c can immediately switch to a healthy backup"
+        );
+        assert!(
+            should_allow_active_relay_e2e_verify(
+                &has_healthy_backup,
+                "Tx-SH-AnyTLS",
+                false,
+                false,
+                false
+            ),
+            "during 120s switch cooldown where 3c holds, E2E verification must stay enabled"
+        );
+        assert!(should_allow_active_relay_e2e_verify(
+            &has_healthy_backup,
+            "Tx-SH-AnyTLS",
+            true,
+            false,
+            true
+        ));
+        assert!(should_allow_active_relay_e2e_verify(
+            &has_healthy_backup,
+            "Tx-SH-AnyTLS",
+            false,
+            true,
+            true
+        ));
+
+        // 3. Edge-trigger latch for `request_fast_relay_recovery`:
+        //    fires ONCE on transition into all-reachable-degraded, stays silent on subsequent 45s
+        //    ticks so exponential backoff is preserved, stays off on DIRECT, and resets upon recovery.
+        assert_eq!(
+            should_signal_fast_relay_recovery_edge(
+                &all_degraded,
+                PREACCEL_FALLBACK_GROUP,
+                false,
+                false
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            should_signal_fast_relay_recovery_edge(
+                &all_degraded,
+                PREACCEL_FALLBACK_GROUP,
+                false,
+                true
+            ),
+            (false, true)
+        );
+        assert_eq!(
+            should_signal_fast_relay_recovery_edge(&all_degraded, "DIRECT", false, false),
+            (false, false)
+        );
+        assert_eq!(
+            should_signal_fast_relay_recovery_edge(
+                &all_degraded,
+                PREACCEL_FALLBACK_GROUP,
+                true,
+                true
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            should_signal_fast_relay_recovery_edge(
+                &has_healthy_backup,
+                PREACCEL_FALLBACK_GROUP,
+                false,
+                true
+            ),
+            (false, false)
+        );
+
+        // 4. End-to-end state machine check: when a guard-pinned backup turns throughput-degraded
+        //    while the primary relay is healthy, `evaluate_with_fallback_context` exits via
+        //    Subcase 3c `SwitchToBackup` and drains the faulty departed backup relay.
+        let t0 = Instant::now();
+        let mut state = PreAccelGuardState::default();
+        state.pinned_backup_by_guard = Some("Ali-SH-AnyTLS".into());
+        state.last_switch_at = Some(t0);
+        let snap_faulty_pinned = PreAccelGuardSnapshot {
+            select_target: "Ali-SH-AnyTLS".into(),
+            effective_relay_name: Some("Ali-SH-AnyTLS".into()),
+            fallback_group_now: Some("Ali-HZ-AnyTLS".into()),
+            samples: vec![
+                sample("Ali-HZ-AnyTLS", Some(22), false),
+                sample("Ali-SH-AnyTLS", Some(41), true),
+            ],
+        };
+        let decision = state.evaluate_with_fallback_context(
+            &snap_faulty_pinned,
+            &["Ali-HZ-AnyTLS".into(), "Ali-SH-AnyTLS".into()],
+            false,
+            t0 + Duration::from_secs(130),
+        );
+        assert!(
+            matches!(
+                decision,
+                PreAccelGuardDecision::SwitchToBackup {
+                    ref from_target,
+                    ref to_relay,
+                    ..
+                } if from_target == "Ali-SH-AnyTLS" && to_relay == "Ali-HZ-AnyTLS"
+            ),
+            "faulty pinned backup must transition via SwitchToBackup, got {decision:?}"
+        );
+        let mut drained = HashSet::new();
+        let (targets_faulty, keep_faulty) = detect_zombie_relays_to_drain_after_tick_with_context(
+            Some("Ali-SH-AnyTLS"),
+            &mut drained,
+            &snap_faulty_pinned,
+            &decision,
+            &[],
+            &HashSet::new(),
+            false,
+        );
+        assert_eq!(targets_faulty, vec!["Ali-SH-AnyTLS".to_string()]);
+        assert_eq!(keep_faulty.as_deref(), Some("Ali-HZ-AnyTLS"));
     }
 }

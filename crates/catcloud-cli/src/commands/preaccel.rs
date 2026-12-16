@@ -11,20 +11,24 @@ use catcloud_core::core_adapter::{
 };
 use catcloud_core::models::{
     AppConfig, HostRelayAffinity, MultiGroup, PreAccelDispatchStrategy, PreAccelRelay,
-    ProbeDefinition, ProbeKind, ProxyMode, ProxyNode, RouteTargetMode, is_ipv6_only_node,
+    ProbeDefinition, ProbeKind, ProbeSnapshot, ProxyMode, ProxyNode, RouteTargetMode,
+    is_ipv6_only_node,
 };
 use catcloud_core::platform::{
     PortListenerOwner, default_platform, get_process_start_time_unix, list_listening_port_owners,
 };
 use catcloud_core::preaccel::campus::{CampusBypassTracker, probe_campus_portal};
 use catcloud_core::preaccel::generator::{
-    NodePreAccelTarget, build_preaccel_compile_plan_with_affinity, is_relay_degraded_in_pool,
+    NodePreAccelTarget, RelayBatchSpeedObservation, build_preaccel_compile_plan_with_affinity,
+    evaluate_relay_batch_reference_health, is_likely_upstream_http_status_error,
+    is_relay_degraded_in_pool, is_relay_observation_individually_dead,
     list_direct_hosts_eligible_for_relay_reprobe, pick_best_healthy_relay_id,
     resolve_node_preaccel_target, validate_domestic_probe_url,
 };
 use catcloud_core::preaccel::global_tunnel::{
     GlobalPreAccelRuntimeMeta, locate_windivert_files, read_global_preaccel_runtime_meta,
 };
+use catcloud_core::preaccel::relay_probe::measure_relay_real_rtt_ms;
 use catcloud_core::preaccel::schema::{
     evaluate_expiry, normalize_relay_host_key, parse_mmrelay_clipboard, select_physical_host_relays,
 };
@@ -39,7 +43,7 @@ use catcloud_core::sanitize::{
 };
 use catcloud_core::storage::normalize_affinity_host_key;
 use catcloud_core::AppPaths;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -321,7 +325,7 @@ async fn execute_preaccel_test(
     } else {
         None
     };
-    let warnings: Vec<String> = plan.warnings.iter().map(|w| sanitize_log_line(w)).collect();
+    let mut warnings: Vec<String> = plan.warnings.iter().map(|w| sanitize_log_line(w)).collect();
 
     if !speed {
         let out = json!({
@@ -358,10 +362,15 @@ async fn execute_preaccel_test(
         .collect();
     let relays_support_ipv6 =
         !target_relays.is_empty() && target_relays.iter().all(|r| r.supports_ipv6);
-    let (reference_node, ref_note) = select_preaccel_speed_reference_node(
+    let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    let probe_snaps = db
+        .get_probe_snapshots_batch(&node_ids, None)
+        .unwrap_or_default();
+    let (reference_node, ref_note) = select_preaccel_speed_reference_node_with_snapshots(
         &cfg,
         &groups,
         &nodes,
+        &probe_snaps,
         node_id.as_deref(),
         relays_support_ipv6,
     )?;
@@ -450,6 +459,19 @@ async fn execute_preaccel_test(
         .iter()
         .map(|r| (r.id.as_str(), r))
         .collect();
+    struct PendingCliRelayResult {
+        relay_id: String,
+        actually_dual_hop: bool,
+        observation: Option<RelayBatchSpeedObservation>,
+        sample_passed: bool,
+        rounded_chain_lat: Option<f64>,
+        rounded_up: Option<f64>,
+        rounded_down: Option<f64>,
+        clean_err: Option<String>,
+    }
+    let mut pending_samples: Vec<PendingCliRelayResult> = Vec::with_capacity(relay_ports.len());
+    let mut batch_observations: Vec<RelayBatchSpeedObservation> =
+        Vec::with_capacity(relay_ports.len());
     let mut speed_results: Vec<Value> = Vec::with_capacity(relay_ports.len());
     let mut human_lines: Vec<String> = Vec::with_capacity(relay_ports.len() + 2);
     let mut passed_count = 0usize;
@@ -457,8 +479,24 @@ async fn execute_preaccel_test(
     let mut failed_relay_ids: HashSet<String> = HashSet::new();
     let mut persist_err: Option<anyhow::Error> = None;
 
-    // Measure relays strictly one-by-one to prevent bandwidth contention.
+    // Measure relays strictly one-by-one to prevent bandwidth contention, deferring DB persistence
+    // until the full batch completes so a broken/403/throttled shared reference node never
+    // condemns healthy domestic relays to `0.0/0.0`.
     for (relay_id, proxy_port) in relay_ports {
+        let relay_opt = relay_by_id.get(relay_id.as_str()).copied();
+        let actually_dual_hop = reference_node.as_ref().is_some_and(|ref_n| {
+            !ref_n.is_udp_only_transport()
+                && (relay_opt.is_some_and(|r| r.supports_ipv6) || !is_ipv6_only_node(ref_n))
+        });
+        let direct_probe_ok = if actually_dual_hop {
+            if let Some(relay) = relay_opt {
+                measure_relay_real_rtt_ms(relay).await.is_ok()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let sample = Box::pin(measure_single_preaccel_relay_speed(proxy_port, &relay_id)).await;
         let rounded_chain_lat = sample
             .chain_latency_ms
@@ -473,29 +511,96 @@ async fn execute_preaccel_test(
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| (v * 100.0).round() / 100.0);
         let sample_passed = sample.ok && (rounded_up.is_some() || rounded_down.is_some());
-        // Never overwrite domestic direct `last_probe_ms` with dual-hop overseas latency on
-        // pass; on explicit failure, purge stale positive metrics and mark degraded so dead
-        // relays can never bounce back to rank #1 on reload.
         if sample_passed {
-            if let Err(err) = db.replace_preaccel_e2e_speed_metrics(
-                &relay_id,
-                None,
-                rounded_up,
-                rounded_down,
-                Some(reference_node.as_ref().map(|n| n.name.as_str())),
-            ) {
-                persist_err = Some(err.into());
-                break;
-            }
-            persisted_speed_updates += 1;
             passed_count += 1;
+        }
+        let clean_err = sample.error.as_deref().map(sanitize_multiline_text);
+        let observation = if actually_dual_hop {
+            let obs = RelayBatchSpeedObservation {
+                direct_ok: direct_probe_ok || rounded_chain_lat.is_some() || sample_passed,
+                chain_ok: sample_passed,
+                chain_up_mbps: rounded_up,
+                chain_down_mbps: rounded_down,
+                chain_http_status_error: is_likely_upstream_http_status_error(
+                    sample.error.as_deref(),
+                ),
+            };
+            batch_observations.push(obs.clone());
+            Some(obs)
         } else {
-            if let Err(err) = db.mark_preaccel_relay_probe_failed(&relay_id, None) {
-                persist_err = Some(err.into());
-                break;
+            None
+        };
+        pending_samples.push(PendingCliRelayResult {
+            relay_id,
+            actually_dual_hop,
+            observation,
+            sample_passed,
+            rounded_chain_lat,
+            rounded_up,
+            rounded_down,
+            clean_err,
+        });
+    }
+
+    let reference_verdict = if !batch_observations.is_empty() {
+        evaluate_relay_batch_reference_health(&batch_observations)
+    } else {
+        catcloud_core::preaccel::generator::RelayBatchReferenceVerdict {
+            reference_suspect: false,
+            reason: None,
+        }
+    };
+    if reference_verdict.reference_suspect {
+        warnings.push(format!(
+            "overseas reference node appears degraded/rejected ({}); preserved existing domestic relay speed baselines without overwriting to 0.0 Mbps",
+            reference_verdict.reason.unwrap_or("reference_suspect")
+        ));
+    }
+
+    for item in pending_samples {
+        let PendingCliRelayResult {
+            relay_id,
+            actually_dual_hop,
+            observation,
+            sample_passed,
+            rounded_chain_lat,
+            rounded_up,
+            rounded_down,
+            clean_err,
+        } = item;
+        let individually_dead = observation
+            .as_ref()
+            .is_some_and(is_relay_observation_individually_dead);
+        let exempt_for_suspect_ref =
+            actually_dual_hop && reference_verdict.reference_suspect && !individually_dead;
+        // Never overwrite domestic direct `last_probe_ms` with dual-hop overseas latency on
+        // pass; when the shared overseas reference node is suspect, preserve existing DB
+        // baselines for reachable relays while still marking individually unreachable relays failed.
+        if !exempt_for_suspect_ref {
+            if sample_passed {
+                if let Err(err) = db.replace_preaccel_e2e_speed_metrics(
+                    &relay_id,
+                    None,
+                    rounded_up,
+                    rounded_down,
+                    Some(if actually_dual_hop {
+                        reference_node.as_ref().map(|n| n.name.as_str())
+                    } else {
+                        None
+                    }),
+                ) {
+                    persist_err = Some(err.into());
+                    break;
+                }
+                persisted_speed_updates += 1;
+            } else {
+                if let Err(err) = db.mark_preaccel_relay_probe_failed(&relay_id, None) {
+                    persist_err = Some(err.into());
+                    break;
+                }
+                persisted_speed_updates += 1;
+                failed_relay_ids.insert(relay_id.clone());
             }
-            persisted_speed_updates += 1;
-            failed_relay_ids.insert(relay_id.clone());
         }
 
         let relay_opt = relay_by_id.get(relay_id.as_str()).copied();
@@ -503,7 +608,6 @@ async fn execute_preaccel_test(
             .map(|r| r.name.as_str())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(relay_id.as_str());
-        let clean_err = sample.error.as_deref().map(sanitize_multiline_text);
 
         speed_results.push(json!({
             "relay_id": &relay_id,
@@ -514,7 +618,7 @@ async fn execute_preaccel_test(
             "server": relay_opt.map(|r| redact_ip_or_host(&r.server)).unwrap_or_default(),
             "port": relay_opt.map(|r| r.port).unwrap_or(0),
             "ok": sample_passed,
-            "last_probe_ms": if sample_passed {
+            "last_probe_ms": if sample_passed || exempt_for_suspect_ref {
                 relay_opt.and_then(|r| r.last_probe_ms)
             } else {
                 None
@@ -564,9 +668,32 @@ async fn execute_preaccel_test(
         return Err(err);
     }
 
-    let active_relay_failover = refreshed_relays.as_deref().and_then(|list| {
-        reconcile_active_relay_after_cli_speed_test(&mut cfg, list, &failed_relay_ids, passed_count)
-    });
+    let active_relay_failover = if reference_verdict.reference_suspect {
+        if failed_relay_ids.is_empty() {
+            None
+        } else {
+            refreshed_relays.as_deref().and_then(|list| {
+                let surviving_healthy = list
+                    .iter()
+                    .filter(|r| {
+                        r.enabled
+                            && !failed_relay_ids.contains(&r.id)
+                            && !is_relay_degraded_in_pool(r, list)
+                    })
+                    .count();
+                reconcile_active_relay_after_cli_speed_test(
+                    &mut cfg,
+                    list,
+                    &failed_relay_ids,
+                    surviving_healthy,
+                )
+            })
+        }
+    } else {
+        refreshed_relays.as_deref().and_then(|list| {
+            reconcile_active_relay_after_cli_speed_test(&mut cfg, list, &failed_relay_ids, passed_count)
+        })
+    };
     if active_relay_failover.is_some() {
         config::save(paths, &cfg)?;
     }
@@ -594,6 +721,8 @@ async fn execute_preaccel_test(
             "region_code": n.region_code,
         })),
         "reference_note": &ref_note,
+        "reference_node_suspect": reference_verdict.reference_suspect,
+        "reference_suspect_reason": reference_verdict.reason,
         "tested_count": speed_results.len(),
         "passed_count": passed_count,
         "active_relay_failover": active_relay_failover.as_ref().map(|fo| json!({
@@ -618,20 +747,28 @@ async fn execute_preaccel_test(
         "speed_test": speed_test,
         "live_reload_signaled": live_reload_signaled,
     });
+    let suspect_suffix = if reference_verdict.reference_suspect {
+        " [reference suspect; existing DB baselines preserved]"
+    } else {
+        ""
+    };
     let header = match &reference_node {
         Some(n) => format!(
-            "Pre-acceleration speed test ({mode_label} via `{}`, unit: Mbps): {passed_count}/{} relay(s) passed.",
+            "Pre-acceleration speed test ({mode_label} via `{}`, unit: Mbps): {passed_count}/{} relay(s) passed.{suspect_suffix}",
             n.name,
             speed_results.len()
         ),
         None => format!(
-            "Pre-acceleration speed test ({mode_label}, unit: Mbps): {passed_count}/{} relay(s) passed.",
+            "Pre-acceleration speed test ({mode_label}, unit: Mbps): {passed_count}/{} relay(s) passed.{suspect_suffix}",
             speed_results.len()
         ),
     };
     let mut summary_lines = vec![header];
     if let Some(note) = ref_note {
         summary_lines.push(format!("Note: {}", sanitize_log_line(&note)));
+    }
+    for w in &warnings {
+        summary_lines.push(format!("Warning: {}", sanitize_log_line(w)));
     }
     if let Some(ref fo) = active_relay_failover {
         summary_lines.push(format!(
@@ -1493,10 +1630,30 @@ async fn execute_preaccel_probe_affinity(
     emit_output(as_json, &out, &lines.join("\n"))
 }
 
+#[cfg(test)]
 pub(super) fn select_preaccel_speed_reference_node(
     cfg: &AppConfig,
     groups: &[MultiGroup],
     nodes: &[ProxyNode],
+    requested_node_id: Option<&str>,
+    relay_supports_ipv6: bool,
+) -> Result<(Option<ProxyNode>, Option<String>)> {
+    let empty_snaps = HashMap::new();
+    select_preaccel_speed_reference_node_with_snapshots(
+        cfg,
+        groups,
+        nodes,
+        &empty_snaps,
+        requested_node_id,
+        relay_supports_ipv6,
+    )
+}
+
+pub(super) fn select_preaccel_speed_reference_node_with_snapshots(
+    cfg: &AppConfig,
+    groups: &[MultiGroup],
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
     requested_node_id: Option<&str>,
     relay_supports_ipv6: bool,
 ) -> Result<(Option<ProxyNode>, Option<String>)> {
@@ -1556,6 +1713,15 @@ pub(super) fn select_preaccel_speed_reference_node(
             n.entry_direct_verified
         }
     };
+    let is_known_slow_or_broken = |n: &ProxyNode| -> bool {
+        snaps.get(&n.id).is_some_and(|s| {
+            !s.ok
+                || s.per_probe_ok.get("builtin_upload") == Some(&false)
+                || s.per_probe_ok.get("builtin_download") == Some(&false)
+                || s.up_mbps.is_some_and(|u| !u.is_finite() || u < 4.0)
+                || s.down_mbps.is_some_and(|d| !d.is_finite() || d < 4.0)
+        })
+    };
 
     if let Some(home) = homepage_node {
         if home.enabled
@@ -1563,6 +1729,7 @@ pub(super) fn select_preaccel_speed_reference_node(
             && !home.is_udp_only_transport()
             && !is_ipv6_incompatible(home)
             && !is_domestic_entry(home)
+            && !is_known_slow_or_broken(home)
         {
             return Ok((Some(home.clone()), None));
         }
@@ -1606,21 +1773,96 @@ pub(super) fn select_preaccel_speed_reference_node(
         })
         .collect();
 
-    let picked = tcp_enabled
-        .iter()
-        .find(|n| !is_domestic_entry(n) && !n.is_443_native && !is_info_placeholder_node(n))
-        .or_else(|| tcp_enabled.iter().find(|n| !is_domestic_entry(n) && !is_info_placeholder_node(n)))
-        .or_else(|| tcp_enabled.iter().find(|n| !is_domestic_entry(n)))
-        .or_else(|| tcp_enabled.iter().find(|n| !n.is_443_native && !is_info_placeholder_node(n)))
-        .or_else(|| tcp_enabled.iter().find(|n| !n.is_443_native))
-        .or_else(|| tcp_enabled.iter().find(|n| !is_info_placeholder_node(n)))
-        .or_else(|| tcp_enabled.first())
-        .copied()
-        .cloned();
+    // When probe snapshots are available, prefer a fresh (<= 24h) proven fast bidirectional
+    // overseas reference node (`up >= 6.0 && down >= 4.0`) over a known slow/throttled homepage
+    // node, applying a modest non-AnyTLS tie-break bonus only to genuinely fast nodes so a 6 Mbps
+    // non-AnyTLS node never beats a 100 Mbps AnyTLS node.
+    const CLI_REF_MAX_SNAPSHOT_AGE_SECS: i64 = 24 * 3600;
+    let now_utc = Utc::now();
+    let best_proven_fast = if !snaps.is_empty() {
+        tcp_enabled
+            .iter()
+            .copied()
+            .filter(|n| !is_domestic_entry(n) && !is_info_placeholder_node(n))
+            .filter_map(|n| {
+                let s = snaps.get(&n.id)?;
+                if !s.ok
+                    || s.per_probe_ok.get("builtin_upload") == Some(&false)
+                    || s.per_probe_ok.get("builtin_download") == Some(&false)
+                    || s.google_clean == Some(false)
+                    || s.ip_risk_level.as_deref() == Some("proxy_risk")
+                {
+                    return None;
+                }
+                let raw_ts = s
+                    .per_probe_tested_at
+                    .get("builtin_upload")
+                    .or_else(|| s.per_probe_tested_at.get("builtin_download"))
+                    .map(String::as_str)
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| {
+                        let t = s.tested_at.trim();
+                        (!t.is_empty()).then_some(t)
+                    });
+                if let Some(ts_str) = raw_ts {
+                    if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
+                        let age_secs = now_utc
+                            .signed_duration_since(dt.with_timezone(&Utc))
+                            .num_seconds()
+                            .max(0);
+                        if age_secs > CLI_REF_MAX_SNAPSHOT_AGE_SECS {
+                            return None;
+                        }
+                    }
+                }
+                let up = s.up_mbps.filter(|v| v.is_finite() && *v >= 6.0)?;
+                let down = s.down_mbps.filter(|v| v.is_finite() && *v >= 4.0)?;
+                let non_anytls_bonus =
+                    if !n.protocol.eq_ignore_ascii_case("anytls") && up >= 15.0 && down >= 10.0 {
+                        25.0
+                    } else {
+                        0.0
+                    };
+                let score = non_anytls_bonus + up.min(100.0) + down.min(100.0) * 0.5;
+                Some((score, n))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.id.cmp(&a.1.id)))
+            .map(|(_, n)| n.clone())
+    } else {
+        None
+    };
+
+    let picked = best_proven_fast.or_else(|| {
+        tcp_enabled
+            .iter()
+            .find(|n| {
+                !is_domestic_entry(n)
+                    && !n.is_443_native
+                    && !is_info_placeholder_node(n)
+                    && !is_known_slow_or_broken(n)
+            })
+            .or_else(|| {
+                tcp_enabled
+                    .iter()
+                    .find(|n| !is_domestic_entry(n) && !n.is_443_native && !is_info_placeholder_node(n))
+            })
+            .or_else(|| tcp_enabled.iter().find(|n| !is_domestic_entry(n) && !is_info_placeholder_node(n)))
+            .or_else(|| tcp_enabled.iter().find(|n| !is_domestic_entry(n)))
+            .or_else(|| tcp_enabled.iter().find(|n| !n.is_443_native && !is_info_placeholder_node(n)))
+            .or_else(|| tcp_enabled.iter().find(|n| !n.is_443_native))
+            .or_else(|| tcp_enabled.iter().find(|n| !is_info_placeholder_node(n)))
+            .or_else(|| tcp_enabled.first())
+            .copied()
+            .cloned()
+    });
 
     match picked {
         Some(node) => {
             let note = match homepage_node {
+                Some(home) if home.id != node.id && is_known_slow_or_broken(home) => Some(format!(
+                    "homepage node `{}` recently measured slow/failed; auto-selected healthier `{}` as reference node",
+                    home.name, node.name
+                )),
                 Some(home) if home.has_effective_chain_dialer() => Some(format!(
                     "homepage node `{}` uses an upstream chain dialer; auto-selected `{}` as reference node",
                     home.name, node.name
@@ -2804,6 +3046,151 @@ mod tests {
             pick_representative_node_for_host(&mixed, "203.0.113.32")
                 .map(|n| n.id.as_str()),
             Some("n-plain-jp")
+        );
+    }
+
+    #[test]
+    fn cli_preaccel_speed_reference_node_skips_known_slow_homepage_and_honors_explicit_id() {
+        let slow_home = ProxyNode {
+            id: "n-tw-slow".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "TW Slow Homepage".to_string(),
+            protocol: "anytls".to_string(),
+            server: "198.51.100.10".to_string(),
+            port: 8443,
+            enabled: true,
+            ..ProxyNode::default()
+        };
+        let fast_anytls = ProxyNode {
+            id: "n-sg-anytls".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "SG Fast AnyTLS".to_string(),
+            protocol: "anytls".to_string(),
+            server: "198.51.100.11".to_string(),
+            port: 8443,
+            enabled: true,
+            ..ProxyNode::default()
+        };
+        let fast_trojan = ProxyNode {
+            id: "n-hk-trojan".to_string(),
+            sub_id: "sub-1".to_string(),
+            name: "HK Fast Trojan".to_string(),
+            protocol: "trojan".to_string(),
+            server: "198.51.100.12".to_string(),
+            port: 8443,
+            enabled: true,
+            ..ProxyNode::default()
+        };
+
+        let group = MultiGroup {
+            id: "g-main".to_string(),
+            name: "Main".to_string(),
+            member_node_ids: vec!["n-tw-slow".to_string()],
+            active_node_id: Some("n-tw-slow".to_string()),
+            ..MultiGroup::default()
+        };
+        let mut cfg = AppConfig::default();
+        cfg.route_mode = RouteTargetMode::Group;
+        cfg.active_group_id = Some("g-main".to_string());
+
+        let mut snaps = HashMap::new();
+        snaps.insert(
+            "n-tw-slow".to_string(),
+            ProbeSnapshot {
+                node_id: "n-tw-slow".to_string(),
+                ok: true,
+                latency_ms: Some(120.0),
+                up_mbps: Some(0.82),
+                down_mbps: Some(0.95),
+                ..ProbeSnapshot::default()
+            },
+        );
+        snaps.insert(
+            "n-sg-anytls".to_string(),
+            ProbeSnapshot {
+                node_id: "n-sg-anytls".to_string(),
+                ok: true,
+                latency_ms: Some(70.0),
+                up_mbps: Some(25.0),
+                down_mbps: Some(28.0),
+                ..ProbeSnapshot::default()
+            },
+        );
+        snaps.insert(
+            "n-hk-trojan".to_string(),
+            ProbeSnapshot {
+                node_id: "n-hk-trojan".to_string(),
+                ok: true,
+                latency_ms: Some(60.0),
+                up_mbps: Some(22.0),
+                down_mbps: Some(24.0),
+                ..ProbeSnapshot::default()
+            },
+        );
+
+        let all_nodes = vec![slow_home, fast_anytls, fast_trojan];
+        // Auto selection skips the 0.82M slow homepage node and prefers the fast non-AnyTLS node.
+        let (picked, note) = select_preaccel_speed_reference_node_with_snapshots(
+            &cfg,
+            &[group.clone()],
+            &all_nodes,
+            &snaps,
+            None,
+            false,
+        )
+        .expect("select fast non-AnyTLS overseas reference node");
+        assert_eq!(picked.as_ref().map(|n| n.id.as_str()), Some("n-hk-trojan"));
+        assert!(note.is_some());
+
+        // Explicit --node-id still respects the caller's choice even if its snapshot was slow.
+        let (explicit, explicit_note) = select_preaccel_speed_reference_node_with_snapshots(
+            &cfg,
+            &[group.clone()],
+            &all_nodes,
+            &snaps,
+            Some("n-tw-slow"),
+            false,
+        )
+        .expect("explicit --node-id honored");
+        assert_eq!(explicit.as_ref().map(|n| n.id.as_str()), Some("n-tw-slow"));
+        assert!(explicit_note.is_none());
+
+        // A 6M/4M non-AnyTLS node must NEVER outrank a 100M/100M AnyTLS node, and stale (>24h)
+        // snapshots must be excluded from `best_proven_fast`.
+        let mut snaps_tier = snaps.clone();
+        snaps_tier.get_mut("n-sg-anytls").unwrap().up_mbps = Some(100.0);
+        snaps_tier.get_mut("n-sg-anytls").unwrap().down_mbps = Some(100.0);
+        snaps_tier.get_mut("n-hk-trojan").unwrap().up_mbps = Some(6.0);
+        snaps_tier.get_mut("n-hk-trojan").unwrap().down_mbps = Some(4.0);
+        let (picked_fast_anytls, _) = select_preaccel_speed_reference_node_with_snapshots(
+            &cfg,
+            &[group.clone()],
+            &all_nodes,
+            &snaps_tier,
+            None,
+            false,
+        )
+        .expect("select 100M AnyTLS over 6M Trojan");
+        assert_eq!(
+            picked_fast_anytls.as_ref().map(|n| n.id.as_str()),
+            Some("n-sg-anytls")
+        );
+
+        let mut snaps_stale = snaps.clone();
+        let three_days_ago = (Utc::now() - chrono::Duration::days(3)).to_rfc3339();
+        snaps_stale.get_mut("n-hk-trojan").unwrap().tested_at = three_days_ago;
+        let (picked_fresh, _) = select_preaccel_speed_reference_node_with_snapshots(
+            &cfg,
+            &[group],
+            &all_nodes,
+            &snaps_stale,
+            None,
+            false,
+        )
+        .expect("stale non-AnyTLS snapshot excluded in favor of fresh AnyTLS");
+        assert_eq!(
+            picked_fresh.as_ref().map(|n| n.id.as_str()),
+            Some("n-sg-anytls")
         );
     }
 }

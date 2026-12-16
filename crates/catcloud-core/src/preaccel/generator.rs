@@ -407,6 +407,166 @@ const EXTRA_FORBIDDEN_OVERSEAS_PROBE_SUFFIXES: &[&str] = &[
 /// Minimum healthy end-to-end bandwidth (Mbps) measured through an overseas reference node.
 pub const RELAY_E2E_MIN_MBPS: f64 = 3.0;
 
+/// Severe directional collapse floor (Mbps) used by shared batch reference-node anomaly guards.
+pub const RELAY_BATCH_COLLAPSE_FLOOR_MBPS: f64 = 1.0;
+
+/// Single-relay observation fed into [`evaluate_relay_batch_reference_health`] so CLI speed tests,
+/// desktop manual benchmarks, and background staggered maintenance share one authoritative guard
+/// against condemning healthy domestic relays when the shared overseas reference node is broken,
+/// returning HTTP 403/5xx, one-way dead, or severely ceiling-throttled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelayBatchSpeedObservation {
+    /// True when direct connectivity to the domestic relay itself succeeded (valid direct RTT,
+    /// direct single-hop speed, or valid chain handshake latency).
+    pub direct_ok: bool,
+    /// True when the end-to-end two-hop speed probe produced at least one valid positive speed.
+    pub chain_ok: bool,
+    pub chain_up_mbps: Option<f64>,
+    pub chain_down_mbps: Option<f64>,
+    /// True when the two-hop probe failed specifically with an upstream/target HTTP status code
+    /// error (e.g. `403`, `429`, `5xx`), indicating exit-IP rejection rather than relay outage.
+    pub chain_http_status_error: bool,
+}
+
+/// Batch adjudication verdict produced by [`evaluate_relay_batch_reference_health`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayBatchReferenceVerdict {
+    pub reference_suspect: bool,
+    pub reason: Option<&'static str>,
+}
+
+/// Parse a 3-digit HTTP status code right after known status prefixes (`http status `,
+/// `status code `, `status `) and return `true` when it is `403`, `429`, or `5xx` (`500..=599`).
+/// Enforces digit boundaries so substrings like `status 5000ms` never falsely match.
+pub fn is_likely_upstream_http_status_error(err: Option<&str>) -> bool {
+    let Some(raw) = err else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for prefix in ["http status ", "status code ", "status "] {
+        let mut search_from = 0usize;
+        while let Some(pos) = lower[search_from..].find(prefix) {
+            let start = search_from + pos + prefix.len();
+            if start + 3 <= bytes.len()
+                && bytes[start..start + 3].iter().all(u8::is_ascii_digit)
+                && !bytes.get(start + 3).is_some_and(u8::is_ascii_digit)
+            {
+                if let Ok(code) = lower[start..start + 3].parse::<u16>() {
+                    if code == 403 || code == 429 || (500..=599).contains(&code) {
+                        return true;
+                    }
+                }
+            }
+            search_from = start;
+        }
+    }
+    false
+}
+
+/// Return `true` when an individual relay observation failed BOTH direct reachability and
+/// two-hop connectivity with no upstream HTTP status rejection — meaning the relay itself is
+/// genuinely unreachable and must NOT be whitewashed when a batch verdict flags the shared
+/// overseas reference node as suspect.
+pub fn is_relay_observation_individually_dead(obs: &RelayBatchSpeedObservation) -> bool {
+    !obs.direct_ok && !obs.chain_ok && !obs.chain_http_status_error
+}
+
+/// Evaluate a two-hop domestic-relay speed batch to determine whether the shared overseas
+/// reference node (or host uplink ceiling) is suspect rather than every domestic relay failing:
+/// - Single-relay batches (`len == 1`) ONLY flag suspect when direct connectivity passed AND
+///   the overseas exit explicitly returned an upstream HTTP rejection (`403`/`429`/`5xx`);
+///   timeouts or low speeds on a single relay never suppress failure.
+/// - Multi-relay batches (`len >= 2`):
+///   - All relays failed E2E (`!any_chain_ok`) while at least 1 relay has healthy direct
+///     connectivity OR at least 2 relays hit upstream HTTP rejections (`403`/`429`/`5xx`) => suspect.
+///   - Directional collapse and shared low-speed ceiling are evaluated STRICTLY across reachable
+///     relays (`direct_ok || chain_ok`, count >= 2) so an individually dead relay (`direct_ok ==
+///     false`) never contaminates healthy/reachable peers.
+/// - Never suppresses genuine total relay outage (`direct_ok == false` across all relays and no
+///   upstream HTTP status errors).
+pub fn evaluate_relay_batch_reference_health(
+    observations: &[RelayBatchSpeedObservation],
+) -> RelayBatchReferenceVerdict {
+    if observations.is_empty() {
+        return RelayBatchReferenceVerdict {
+            reference_suspect: false,
+            reason: None,
+        };
+    }
+    if observations.len() == 1 {
+        let obs = &observations[0];
+        if obs.direct_ok && !obs.chain_ok && obs.chain_http_status_error {
+            return RelayBatchReferenceVerdict {
+                reference_suspect: true,
+                reason: Some("single_relay_upstream_http_rejected"),
+            };
+        }
+        return RelayBatchReferenceVerdict {
+            reference_suspect: false,
+            reason: None,
+        };
+    }
+
+    let any_chain_ok = observations.iter().any(|o| o.chain_ok);
+    let reachable: Vec<&RelayBatchSpeedObservation> = observations
+        .iter()
+        .filter(|o| o.direct_ok || o.chain_ok)
+        .collect();
+    let direct_ok_count = reachable.len();
+    let http_status_err_count = observations
+        .iter()
+        .filter(|o| !o.chain_ok && o.chain_http_status_error)
+        .count();
+
+    if !any_chain_ok && (direct_ok_count >= 1 || http_status_err_count >= 2) {
+        return RelayBatchReferenceVerdict {
+            reference_suspect: true,
+            reason: Some(if http_status_err_count >= 2 {
+                "all_relays_upstream_http_rejected"
+            } else {
+                "all_relays_e2e_failed_with_direct_alive"
+            }),
+        };
+    }
+
+    if direct_ok_count >= 2 {
+        let any_up_healthy = reachable
+            .iter()
+            .any(|o| o.chain_up_mbps.is_some_and(|v| v.is_finite() && v >= RELAY_E2E_MIN_MBPS));
+        let any_down_healthy = reachable
+            .iter()
+            .any(|o| o.chain_down_mbps.is_some_and(|v| v.is_finite() && v >= RELAY_E2E_MIN_MBPS));
+        let any_up_collapsed = reachable.iter().any(|o| {
+            o.chain_up_mbps
+                .is_none_or(|v| !v.is_finite() || v < RELAY_BATCH_COLLAPSE_FLOOR_MBPS)
+        });
+        let any_down_collapsed = reachable.iter().any(|o| {
+            o.chain_down_mbps
+                .is_none_or(|v| !v.is_finite() || v < RELAY_BATCH_COLLAPSE_FLOOR_MBPS)
+        });
+
+        if (!any_up_healthy && any_up_collapsed) || (!any_down_healthy && any_down_collapsed) {
+            return RelayBatchReferenceVerdict {
+                reference_suspect: true,
+                reason: Some("reference_directional_collapse"),
+            };
+        }
+
+        if !any_up_healthy && !any_down_healthy {
+            return RelayBatchReferenceVerdict {
+                reference_suspect: true,
+                reason: Some("reference_low_speed_ceiling"),
+            };
+        }
+    }
+
+    RelayBatchReferenceVerdict {
+        reference_suspect: false,
+        reason: None,
+    }
+}
+
 /// Minimum healthy single-hop upload bandwidth (Mbps) when no end-to-end record exists.
 pub const RELAY_DIRECT_MIN_UP_MBPS: f64 = 3.0;
 
@@ -2445,5 +2605,188 @@ mod degradation_tests {
             format_preaccel_drain_target_label("Ali-SH-AnyTLS"),
             "Ali-SH-AnyTLS"
         );
+    }
+
+    #[test]
+    fn evaluate_relay_batch_reference_health_protects_relays_from_broken_reference_and_preserves_real_outages() {
+        // 1. All 4 relays hit upstream HTTP 403 on the shared overseas reference node -> suspect!
+        let all_403 = vec![
+            RelayBatchSpeedObservation {
+                direct_ok: false,
+                chain_ok: false,
+                chain_up_mbps: None,
+                chain_down_mbps: None,
+                chain_http_status_error: true,
+            };
+            4
+        ];
+        let v_403 = evaluate_relay_batch_reference_health(&all_403);
+        assert!(v_403.reference_suspect);
+        assert_eq!(v_403.reason, Some("all_relays_upstream_http_rejected"));
+        assert!(is_likely_upstream_http_status_error(Some(
+            "connectivity probe failed: all 2 samples failed: unexpected HTTP status 403"
+        )));
+
+        // 2. 15:12 field regression: 4 relays all reachable directly/chained, yet EVERY relay
+        //    timed out on upload (`up=None`) while 1 passed low/mid download -> directional collapse!
+        let one_way_up_dead = vec![
+            RelayBatchSpeedObservation {
+                direct_ok: true,
+                chain_ok: false,
+                chain_up_mbps: None,
+                chain_down_mbps: None,
+                chain_http_status_error: false,
+            },
+            RelayBatchSpeedObservation {
+                direct_ok: true,
+                chain_ok: false,
+                chain_up_mbps: None,
+                chain_down_mbps: None,
+                chain_http_status_error: false,
+            },
+            RelayBatchSpeedObservation {
+                direct_ok: true,
+                chain_ok: true,
+                chain_up_mbps: None,
+                chain_down_mbps: Some(5.33),
+                chain_http_status_error: false,
+            },
+            RelayBatchSpeedObservation {
+                direct_ok: true,
+                chain_ok: true,
+                chain_up_mbps: None,
+                chain_down_mbps: Some(0.53),
+                chain_http_status_error: false,
+            },
+        ];
+        let v_up = evaluate_relay_batch_reference_health(&one_way_up_dead);
+        assert!(v_up.reference_suspect);
+        assert_eq!(v_up.reason, Some("reference_directional_collapse"));
+
+        // 3. Shared low-speed ceiling: all relays alive directly yet every relay < 3.0 Mbps both ways.
+        let low_ceiling = vec![
+            RelayBatchSpeedObservation {
+                direct_ok: true,
+                chain_ok: true,
+                chain_up_mbps: Some(1.8),
+                chain_down_mbps: Some(2.1),
+                chain_http_status_error: false,
+            },
+            RelayBatchSpeedObservation {
+                direct_ok: true,
+                chain_ok: true,
+                chain_up_mbps: Some(2.4),
+                chain_down_mbps: Some(1.6),
+                chain_http_status_error: false,
+            },
+        ];
+        let v_ceil = evaluate_relay_batch_reference_health(&low_ceiling);
+        assert!(v_ceil.reference_suspect);
+        assert_eq!(v_ceil.reason, Some("reference_low_speed_ceiling"));
+
+        // 4. Negative case: genuine total relay outage (all direct_ok=false, no HTTP 403/5xx) -> NOT suspect!
+        let true_all_dead = vec![
+            RelayBatchSpeedObservation {
+                direct_ok: false,
+                chain_ok: false,
+                chain_up_mbps: None,
+                chain_down_mbps: None,
+                chain_http_status_error: false,
+            };
+            3
+        ];
+        assert!(!evaluate_relay_batch_reference_health(&true_all_dead).reference_suspect);
+
+        // 5. Negative case: 1 relay genuinely healthy (21/18 Mbps) and 1 relay genuinely dead -> NOT suspect!
+        let mixed_real = vec![
+            RelayBatchSpeedObservation {
+                direct_ok: true,
+                chain_ok: true,
+                chain_up_mbps: Some(21.6),
+                chain_down_mbps: Some(9.69),
+                chain_http_status_error: false,
+            },
+            RelayBatchSpeedObservation {
+                direct_ok: true,
+                chain_ok: false,
+                chain_up_mbps: None,
+                chain_down_mbps: None,
+                chain_http_status_error: false,
+            },
+        ];
+        assert!(!evaluate_relay_batch_reference_health(&mixed_real).reference_suspect);
+
+        // 6. Single-relay batch:
+        //    - direct_ok=false + 403 OR timeout/low speed -> NOT suspect;
+        //    - direct_ok=true + explicit upstream HTTP 403/429/5xx -> suspect.
+        assert!(!evaluate_relay_batch_reference_health(&all_403[..1]).reference_suspect);
+        let single_direct_ok_403 = vec![RelayBatchSpeedObservation {
+            direct_ok: true,
+            chain_ok: false,
+            chain_up_mbps: None,
+            chain_down_mbps: None,
+            chain_http_status_error: true,
+        }];
+        let v_single_403 = evaluate_relay_batch_reference_health(&single_direct_ok_403);
+        assert!(v_single_403.reference_suspect);
+        assert_eq!(v_single_403.reason, Some("single_relay_upstream_http_rejected"));
+        let single_direct_ok_timeout = vec![RelayBatchSpeedObservation {
+            direct_ok: true,
+            chain_ok: false,
+            chain_up_mbps: None,
+            chain_down_mbps: None,
+            chain_http_status_error: false,
+        }];
+        assert!(!evaluate_relay_batch_reference_health(&single_direct_ok_timeout).reference_suspect);
+
+        // 7. Upload/download 5xx & 429 HTTP status parsing with strict 3-digit boundary checks.
+        assert!(is_likely_upstream_http_status_error(Some(
+            "上行测速节点返回异常状态码（unexpected upload HTTP status 502）"
+        )));
+        assert!(is_likely_upstream_http_status_error(Some(
+            "unexpected download HTTP status 503"
+        )));
+        assert!(is_likely_upstream_http_status_error(Some(
+            "probe failed: status 429 too many requests"
+        )));
+        assert!(!is_likely_upstream_http_status_error(Some(
+            "probe status 5000ms timeout"
+        )));
+        assert!(!is_likely_upstream_http_status_error(Some(
+            "unexpected HTTP status 200"
+        )));
+
+        // 8. An individually dead relay (direct_ok=false, chain_ok=false) MUST NOT contaminate
+        //    reachable peers into false directional collapse, AND must be recognized as dead.
+        let two_moderate_one_dead = vec![
+            RelayBatchSpeedObservation {
+                direct_ok: true,
+                chain_ok: true,
+                chain_up_mbps: Some(20.0),
+                chain_down_mbps: Some(2.2),
+                chain_http_status_error: false,
+            },
+            RelayBatchSpeedObservation {
+                direct_ok: true,
+                chain_ok: true,
+                chain_up_mbps: Some(18.0),
+                chain_down_mbps: Some(2.4),
+                chain_http_status_error: false,
+            },
+            RelayBatchSpeedObservation {
+                direct_ok: false,
+                chain_ok: false,
+                chain_up_mbps: None,
+                chain_down_mbps: None,
+                chain_http_status_error: false,
+            },
+        ];
+        assert!(
+            !evaluate_relay_batch_reference_health(&two_moderate_one_dead).reference_suspect,
+            "an unreachable dead relay must not trigger directional collapse across moderate peers"
+        );
+        assert!(is_relay_observation_individually_dead(&two_moderate_one_dead[2]));
+        assert!(!is_relay_observation_individually_dead(&two_moderate_one_dead[0]));
+        assert!(!is_relay_observation_individually_dead(&all_403[0]));
     }
 }

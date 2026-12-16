@@ -13,7 +13,8 @@ use tokio::time::{Instant as Deadline, timeout_at};
 use super::old_sessions::FrozenGlobal;
 use crate::commands::{self, AppState};
 use crate::watchdog::chain_probe::{
-    PathObservation, ProbePath, compare_paths, compare_paths_detailed, live_control_failed,
+    PathObservation, ProbePath, compare_paths, compare_paths_detailed_with_preempt,
+    live_control_failed,
 };
 
 use super::super::WATCHDOG_PROBE_PRIMARY_URL;
@@ -200,6 +201,39 @@ fn comparison_paths(
         .collect()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum OrdinaryVerifyOutcome {
+    /// Lock busy, routing changed mid-flight, or controller state drifted; do not advance
+    /// routine E2E cooldown.
+    Busy,
+    /// Isolated verification ran (or budget elapsed / no backup exists) without proving a
+    /// single-cloud blackhole; advance routine E2E cooldown to prevent 45s probe loops.
+    Inconclusive,
+    /// Control relay passed live quick check or isolated A/B verification.
+    ControlHealthy,
+    /// Confirmed single-cloud E2E blackhole with at least one verified healthy backup relay.
+    Verified {
+        backup: VerifiedBackup,
+        reference_node_name: String,
+    },
+}
+
+pub(super) fn should_skip_ordinary_quick_shortcut(
+    active_endpoint_hit: bool,
+    has_pending_storms: bool,
+    active_throughput_degraded: bool,
+) -> bool {
+    active_endpoint_hit || has_pending_storms || active_throughput_degraded
+}
+
+pub(super) fn should_preempt_pool_maintenance_for_ordinary_verify(
+    active_endpoint_hit: bool,
+    has_pending_storms: bool,
+) -> bool {
+    active_endpoint_hit || has_pending_storms
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn verify(
     st: &AppState,
     guard: &mut PreAccelGuardState,
@@ -207,7 +241,12 @@ async fn verify(
     control: Candidate<'_>,
     backups: &[Candidate<'_>],
     deadline: Deadline,
+    preempt_pool_maintenance: bool,
+    require_backup: bool,
 ) -> VerifyOutcome {
+    if require_backup && backups.is_empty() {
+        return VerifyOutcome::NotCloudFault;
+    }
     let Some(sample_by) = comparison_deadline(deadline, Deadline::now()) else {
         return VerifyOutcome::Busy;
     };
@@ -228,11 +267,15 @@ async fn verify(
         .copied()
         .filter(|cloud| topology.matches_probe_relay(cloud.name, cloud.relay))
         .collect();
-    let paths = comparison_paths(reference, control, &backups);
-    if paths.is_empty() {
+    if require_backup && backups.is_empty() {
         return VerifyOutcome::NotCloudFault;
     }
-    let (samples, lock_busy) = compare_paths_detailed(st, paths, sample_by).await;
+    let paths = comparison_paths(reference, control, &backups);
+    if paths.is_empty() || (require_backup && paths.len() < 2) {
+        return VerifyOutcome::NotCloudFault;
+    }
+    let (samples, lock_busy) =
+        compare_paths_detailed_with_preempt(st, paths, sample_by, preempt_pool_maintenance).await;
     if lock_busy {
         return VerifyOutcome::Busy;
     }
@@ -258,46 +301,68 @@ pub(super) async fn verify_ordinary(
     backups: &[Candidate<'_>],
     active_endpoint_hit: bool,
     has_pending_storms: bool,
-) -> Option<(Option<VerifiedBackup>, String)> {
+    active_throughput_degraded: bool,
+) -> OrdinaryVerifyOutcome {
+    if backups.is_empty() {
+        return OrdinaryVerifyOutcome::Inconclusive;
+    }
     let deadline = Deadline::now() + BUDGET;
+    let preempt_pool_maintenance = should_preempt_pool_maintenance_for_ordinary_verify(
+        active_endpoint_hit,
+        has_pending_storms,
+    );
     timeout_at(deadline, async {
-        let reference = reference::select(st, cfg, control.relay.supports_ipv6, false, None)?;
-        if !controller.confirms_reference(&reference).await {
-            return None;
-        }
-        // Skip the single-source 550ms shortcut whenever a live relay endpoint alert OR session
-        // storm is active so intermittent jitter never falsely clears a dying relay for 6 minutes.
-        if !(active_endpoint_hit || has_pending_storms)
-            && timeout_at(
-                Deadline::now() + Duration::from_millis(650),
-                probe_relay_domestic_delay_ms(
-                    controller.client,
-                    controller.host,
-                    controller.port,
-                    controller.secret,
-                    &reference.compiled,
-                    WATCHDOG_PROBE_PRIMARY_URL,
-                    550,
-                ),
-            )
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            return Some((None, reference.node.name));
-        }
-        let VerifyOutcome::Decided(comparison) =
-            verify(st, guard, &reference.node, control, backups, deadline).await
+        let Some(reference) = reference::select(st, cfg, control.relay.supports_ipv6, false, None)
         else {
-            return None;
+            return OrdinaryVerifyOutcome::Inconclusive;
         };
-        let verified = match comparison {
-            Comparison::ControlHealthy => None,
-            Comparison::Verified(verified) => Some(verified),
+        if !controller.confirms_reference(&reference).await {
+            return OrdinaryVerifyOutcome::Inconclusive;
+        }
+        // Skip the single-source 550ms shortcut whenever a live relay endpoint alert, session
+        // storm, OR persisted throughput-degraded state is active on the current relay so a
+        // 59 KB/s half-dead relay passing a quick 204 cannot evade A/B verification for 6 minutes.
+        if !should_skip_ordinary_quick_shortcut(
+            active_endpoint_hit,
+            has_pending_storms,
+            active_throughput_degraded,
+        ) && timeout_at(
+            Deadline::now() + Duration::from_millis(650),
+            probe_relay_domestic_delay_ms(
+                controller.client,
+                controller.host,
+                controller.port,
+                controller.secret,
+                &reference.compiled,
+                WATCHDOG_PROBE_PRIMARY_URL,
+                550,
+            ),
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+        {
+            return OrdinaryVerifyOutcome::ControlHealthy;
+        }
+        let comparison = match verify(
+            st,
+            guard,
+            &reference.node,
+            control,
+            backups,
+            deadline,
+            preempt_pool_maintenance,
+            true,
+        )
+        .await
+        {
+            VerifyOutcome::Busy => return OrdinaryVerifyOutcome::Busy,
+            VerifyOutcome::NotCloudFault => return OrdinaryVerifyOutcome::Inconclusive,
+            VerifyOutcome::Decided(comparison) => comparison,
         };
         if !controller.confirms_selection(selected).await {
-            return None;
+            return OrdinaryVerifyOutcome::Busy;
         }
         if selected == PREACCEL_FALLBACK_GROUP
             && (fallback_active.is_none()
@@ -308,13 +373,18 @@ pub(super) async fn verify_ordinary(
                     .as_deref()
                     != fallback_active)
         {
-            return None;
+            return OrdinaryVerifyOutcome::Busy;
         }
-        Some((verified, reference.node.name))
+        match comparison {
+            Comparison::ControlHealthy => OrdinaryVerifyOutcome::ControlHealthy,
+            Comparison::Verified(backup) => OrdinaryVerifyOutcome::Verified {
+                backup,
+                reference_node_name: reference.node.name,
+            },
+        }
     })
     .await
-    .ok()
-    .flatten()
+    .unwrap_or(OrdinaryVerifyOutcome::Inconclusive)
 }
 
 fn first_reachable(samples: &[PathObservation], require_binding: bool) -> Option<&str> {
@@ -591,6 +661,10 @@ pub(super) async fn run_forced_tick(
             (None, Some(at)) => (Some(at), true),
             (None, None) => (None, false),
         };
+        let require_backup = io_report.is_none();
+        if require_backup && alternatives.is_empty() {
+            return ForcedEvidence::NotCloudFault;
+        }
         let live_test = async {
             let reported = io_report?;
             let name = commands::percent_encode_path_segment(&reference.compiled);
@@ -608,7 +682,16 @@ pub(super) async fn run_forced_tick(
             .then_some(reported)
         };
         let (verify_outcome, stale_at) = tokio::join!(
-            verify(st, guard, &reference.node, control, &alternatives, deadline),
+            verify(
+                st,
+                guard,
+                &reference.node,
+                control,
+                &alternatives,
+                deadline,
+                true,
+                require_backup,
+            ),
             live_test,
         );
         match verify_outcome {
@@ -1128,5 +1211,23 @@ mod tests {
         ];
         assert!(adjudicate(&control_dead, &backups_dead).is_none());
         assert!(adjudicate(&control_dead, &[]).is_none());
+    }
+
+    #[test]
+    fn ordinary_verify_skips_shortcut_on_degraded_active_and_only_preempts_maintenance_on_alerts() {
+        // Routine healthy active relay: allow 550ms quick shortcut, never preempt pool_maintenance.
+        assert!(!should_skip_ordinary_quick_shortcut(false, false, false));
+        assert!(!should_preempt_pool_maintenance_for_ordinary_verify(false, false));
+
+        // Routine degraded active relay (no alert/storm): skip 550ms shortcut (avoid 59 KB/s false
+        // green), yet STILL yield to an in-flight pool_maintenance relay recovery benchmark!
+        assert!(should_skip_ordinary_quick_shortcut(false, false, true));
+        assert!(!should_preempt_pool_maintenance_for_ordinary_verify(false, false));
+
+        // Urgent endpoint alert or session storm: skip shortcut AND preempt pool_maintenance.
+        assert!(should_skip_ordinary_quick_shortcut(true, false, false));
+        assert!(should_preempt_pool_maintenance_for_ordinary_verify(true, false));
+        assert!(should_skip_ordinary_quick_shortcut(false, true, false));
+        assert!(should_preempt_pool_maintenance_for_ordinary_verify(false, true));
     }
 }

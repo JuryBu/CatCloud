@@ -953,7 +953,13 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
                 if (speedParts.length > 0) {
                   summaryChunks.push(`${speedParts.join(" · ")}${refHint}`);
                 }
-                if (summaryChunks.length > 0) {
+                if (item.reference_suspect) {
+                  core.pushToast(
+                    `「${relayName}」测速完成（参考节点异常/限速已保留原端到端速度基线）：${summaryChunks.length > 0 ? summaryChunks.join(" ｜ ") : "仅更新直连"}${msText}`,
+                    "warn",
+                    5600
+                  );
+                } else if (summaryChunks.length > 0) {
                   core.pushToast(
                     `「${relayName}」测速完成：${summaryChunks.join(" ｜ ")}${msText}`,
                     "ok",
@@ -968,6 +974,7 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
                 }
               }
             } else {
+              const referenceSuspect = results.some((r) => Boolean(r.reference_suspect));
               const measuredCount = results.filter(
                 (r) => r.ok && (hasValidSpeed(r.up_mbps) || hasValidSpeed(r.down_mbps))
               ).length;
@@ -976,11 +983,19 @@ export function createPreAccelActions(core: StoreCore, deps: PreAccelActionDeps)
               const batchRefHint = batchSample
                 ? formatSpeedRefHint(batchSample.mode, batchSample.reference_node_name)
                 : "";
-              core.pushToast(
-                `中转上下行测速完成：${measuredCount}/${results.length} 条已测出速率${batchRefHint}`,
-                measuredCount > 0 ? "ok" : "warn",
-                4600
-              );
+              if (referenceSuspect) {
+                core.pushToast(
+                  `中转测速完成：海外参考节点${batchRefHint}异常或限速，已保留可达中转原有端到端速度基线（仅更新直连延迟与单跳速率）`,
+                  "warn",
+                  5800
+                );
+              } else {
+                core.pushToast(
+                  `中转上下行测速完成：${measuredCount}/${results.length} 条已测出速率${batchRefHint}`,
+                  measuredCount > 0 ? "ok" : "warn",
+                  4600
+                );
+              }
             }
 
             return results;
