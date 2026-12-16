@@ -307,3 +307,49 @@ test("untested synthetic instability snapshot ranks behind untested clean node a
   // while synthetic untested storm node stays ahead of a genuinely probe-failed node.
   assert.deepEqual(ordered, ["real-ok", "untested-clean", "untested-storm", "real-failed"]);
 });
+
+test("sortQuickPickerNodes never rewards 13-day-old stale AI green badges over freshly verified nodes", () => {
+  const nowMs = Date.parse("2026-12-17T04:00:00Z");
+  const oldTs = "2026-12-04T04:00:00Z";
+  const freshTs = "2026-12-17T03:58:00Z";
+  const nodes = [
+    makeNode("stale-four", "四标旧绿"),
+    makeNode("fresh-one", "单标新绿"),
+  ];
+  const probes: Record<string, ProbeSnapshot> = {
+    "stale-four": makeSnap({
+      node_id: "stale-four",
+      latency_ms: 200,
+      google_clean: true,
+      unlocked_sites: { gemini: true, chatgpt: true, claude: true, windsurf: true },
+      per_probe_tested_at: {
+        builtin_latency: freshTs,
+        builtin_google_cn: freshTs,
+        builtin_unlock_gemini: oldTs,
+        builtin_unlock_chatgpt: oldTs,
+        builtin_unlock_claude: oldTs,
+        builtin_unlock_windsurf: oldTs,
+      },
+    }),
+    "fresh-one": makeSnap({
+      node_id: "fresh-one",
+      latency_ms: 20,
+      google_clean: true,
+      unlocked_sites: { chatgpt: true },
+      per_probe_tested_at: {
+        builtin_latency: freshTs,
+        builtin_google_cn: freshTs,
+        builtin_unlock_chatgpt: freshTs,
+      },
+    }),
+  };
+  const ordered = sortQuickPickerNodes({
+    nodes,
+    probes,
+    currentNodeId: "",
+    sortKey: "recommended",
+    sortDir: "desc",
+    nowMs,
+  }).map((n) => n.id);
+  assert.deepEqual(ordered, ["fresh-one", "stale-four"]);
+});

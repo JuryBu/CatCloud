@@ -897,17 +897,19 @@ pub(super) async fn run_forced_tick(
         guard.e2e_blackholed_relays.insert(name.clone(), now);
         newly_blackholed.push(name.clone());
     }
-    st.chain_runtime.update_relay_selection(
-        None,
-        selected == "DIRECT",
-        false,
-        &newly_blackholed,
-        Duration::from_secs(180),
-    );
     if select_guard_target_confirmed(st, controller, &verified.name)
         .await
         .is_err()
     {
+        // Keep the actual current relay recorded instead of clearing `active_relay` to `None`
+        // when the controller switch fails, while still persisting the newly blackholed relays.
+        st.chain_runtime.update_relay_selection(
+            (selected != "DIRECT").then(|| current.clone()),
+            selected == "DIRECT",
+            false,
+            &newly_blackholed,
+            Duration::from_secs(180),
+        );
         update_action("reconcile_cloud");
         return PreAccelGuardTickOutcome::FaultyRelayObserved;
     }

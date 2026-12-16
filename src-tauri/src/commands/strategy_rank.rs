@@ -455,7 +455,7 @@ pub(crate) fn is_explicitly_google_or_gemini_restricted(
         || requires_ip_clean;
 
     if (requires_google && google_bad)
-        || (requires_gemini && gemini_bad)
+        || (requires_gemini && (gemini_bad || google_bad))
         || (requires_claude && claude_bad)
         || (requires_chatgpt && chatgpt_bad)
         || (requires_windsurf && windsurf_bad)
@@ -488,6 +488,101 @@ pub(in crate::commands) fn is_softly_google_or_gemini_restricted(snap: Option<&P
 ///   Google dirty incidents within the last 24 hours (`recent_google_dirty_count > 0`).
 /// - `2` (Tier 2 — Currently dirty or restricted): `google_clean == Some(false)`, confirmed
 ///   Gemini/Claude/ChatGPT denial, or `ip_risk_level == "proxy_risk"`.
+fn group_requires_windsurf_gate(group: &MultiGroup) -> bool {
+    group.hard_gates.iter().any(|g| {
+        let lower = g.to_ascii_lowercase();
+        lower.contains("windsurf")
+    })
+}
+
+fn is_l1_green_stale_24h_with_windsurf(snap: Option<&ProbeSnapshot>, include_windsurf: bool) -> bool {
+    const STALE_SECS: i64 = 24 * 60 * 60;
+    const FUTURE_SKEW_SECS: i64 = 5 * 60;
+    let Some(s) = snap else {
+        return false;
+    };
+    if s.per_probe_tested_at.is_empty() {
+        return false;
+    }
+    let now = chrono::Utc::now();
+    let mut keys: Vec<&'static str> = Vec::with_capacity(5);
+    if s.google_clean == Some(true) {
+        keys.push("builtin_google_cn");
+    }
+    if s.unlocked_sites.get("gemini") == Some(&true) {
+        keys.push("builtin_unlock_gemini");
+    }
+    if s.unlocked_sites.get("claude") == Some(&true) {
+        keys.push("builtin_unlock_claude");
+    }
+    if s.unlocked_sites.get("chatgpt") == Some(&true) {
+        keys.push("builtin_unlock_chatgpt");
+    }
+    if include_windsurf && s.unlocked_sites.get("windsurf") == Some(&true) {
+        keys.push("builtin_unlock_windsurf");
+    }
+    if keys.is_empty() {
+        return false;
+    }
+    let mut oldest: Option<chrono::DateTime<chrono::Utc>> = None;
+    for pid in keys {
+        // When `per_probe_tested_at` is non-empty, ANY claimed positive L1 field missing its
+        // own probe timestamp (e.g. legacy cached `google_clean=true` alongside a freshly run
+        // single probe) MUST be treated as stale rather than skipped.
+        let Some(raw) = s.per_probe_tested_at.get(pid) else {
+            return true;
+        };
+        let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw.trim()) else {
+            return true;
+        };
+        let utc = parsed.with_timezone(&chrono::Utc);
+        if utc.signed_duration_since(now) > chrono::Duration::seconds(FUTURE_SKEW_SECS) {
+            return true;
+        }
+        oldest = Some(match oldest {
+            Some(cur) if cur <= utc => cur,
+            _ => utc,
+        });
+    }
+    oldest.is_some_and(|ts| now.signed_duration_since(ts).num_seconds() >= STALE_SECS)
+}
+
+/// Return `true` when `snap` carries positive core Google/AI L1 results whose recorded per-probe
+/// L1 timestamps are >= 24 hours old, unparseable, significantly in the future (> 5 minutes), or
+/// missing from a non-empty `per_probe_tested_at` map (e.g. only fresh L0 `builtin_latency` ran).
+/// Excludes `windsurf` by default so background account-guard refreshes (Google + Gemini/Claude/
+/// ChatGPT) are never falsely aged out by an older historical Windsurf check.
+pub(crate) fn is_l1_green_stale_24h(snap: Option<&ProbeSnapshot>) -> bool {
+    is_l1_green_stale_24h_with_windsurf(snap, false)
+}
+
+/// Stratify Tier-0 candidates by L1 verification freshness within the same `(purity, transport,
+/// instability, bucket)` stratum so freshly verified nodes strictly beat >24h stale cached green
+/// nodes, and verified nodes strictly beat never-L1-probed (L0-only) nodes:
+/// - `0`: Has positive L1 evidence (`google_clean == Some(true)` or unlocked AI) verified within 24h
+///   (or legacy snapshot with empty `per_probe_tested_at`).
+/// - `1`: Has positive L1 evidence, but L1 timestamps are >= 24h stale / missing / invalid.
+/// - `2`: No positive L1 evidence at all (L0-only / unprobed).
+pub(crate) fn l1_freshness_tier_for_group(snap: Option<&ProbeSnapshot>, group: &MultiGroup) -> u8 {
+    let Some(s) = snap else {
+        return 2;
+    };
+    let include_windsurf = group_requires_windsurf_gate(group);
+    let has_positive_l1 = s.google_clean == Some(true)
+        || s.unlocked_sites.get("gemini") == Some(&true)
+        || s.unlocked_sites.get("claude") == Some(&true)
+        || s.unlocked_sites.get("chatgpt") == Some(&true)
+        || (include_windsurf && s.unlocked_sites.get("windsurf") == Some(&true));
+    if !has_positive_l1 {
+        return 2;
+    }
+    if is_l1_green_stale_24h_with_windsurf(Some(s), include_windsurf) {
+        1
+    } else {
+        0
+    }
+}
+
 pub(crate) fn google_purity_tier(snap: Option<&ProbeSnapshot>) -> u8 {
     let Some(s) = snap else {
         return 0;
@@ -578,25 +673,34 @@ pub fn pick_best_group_candidate_with_runtime(
         for target_tier in [0u8, 1u8, 2u8] {
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
-                    if let Some(best) = report.healthy_candidates.iter().find(|c| {
-                        let snap = snaps.get(&c.node_id);
-                        c.ok && fallback_allowed(&c.node_id)
-                            && google_purity_tier(snap) == target_tier
-                            && is_udp_only(&c.node_id) == want_udp_only
-                            && effective_node_instability_tier(snap, health_pool, &c.node_id, now)
-                                == target_instability
-                    }) {
-                        return Some(best.node_id.clone());
+                    let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
+                    for &want_freshness in freshness_passes {
+                        if let Some(best) = report.healthy_candidates.iter().find(|c| {
+                            let snap = snaps.get(&c.node_id);
+                            c.ok && fallback_allowed(&c.node_id)
+                                && google_purity_tier(snap) == target_tier
+                                && is_udp_only(&c.node_id) == want_udp_only
+                                && effective_node_instability_tier(snap, health_pool, &c.node_id, now)
+                                    == target_instability
+                                && (target_tier != 0
+                                    || l1_freshness_tier_for_group(snap, group) == want_freshness)
+                        }) {
+                            return Some(best.node_id.clone());
+                        }
                     }
-                    if let Some(best) = report.gate_passed.iter().find(|c| {
-                        let snap = snaps.get(&c.node_id);
-                        c.ok && fallback_allowed(&c.node_id)
-                            && google_purity_tier(snap) == target_tier
-                            && is_udp_only(&c.node_id) == want_udp_only
-                            && effective_node_instability_tier(snap, health_pool, &c.node_id, now)
-                                == target_instability
-                    }) {
-                        return Some(best.node_id.clone());
+                    for &want_freshness in freshness_passes {
+                        if let Some(best) = report.gate_passed.iter().find(|c| {
+                            let snap = snaps.get(&c.node_id);
+                            c.ok && fallback_allowed(&c.node_id)
+                                && google_purity_tier(snap) == target_tier
+                                && is_udp_only(&c.node_id) == want_udp_only
+                                && effective_node_instability_tier(snap, health_pool, &c.node_id, now)
+                                    == target_instability
+                                && (target_tier != 0
+                                    || l1_freshness_tier_for_group(snap, group) == want_freshness)
+                        }) {
+                            return Some(best.node_id.clone());
+                        }
                     }
                 }
             }
@@ -630,15 +734,20 @@ pub fn pick_best_group_candidate_with_runtime(
         for target_tier in [0u8, 1u8, 2u8] {
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
-                    if let Some(best) = report.gate_rejected.iter().find(|c| {
-                        let snap = snaps.get(&c.node_id);
-                        c.ok && fallback_allowed(&c.node_id)
-                            && google_purity_tier(snap) == target_tier
-                            && is_udp_only(&c.node_id) == want_udp_only
-                            && effective_node_instability_tier(snap, health_pool, &c.node_id, now)
-                                == target_instability
-                    }) {
-                        return Some(best.node_id.clone());
+                    let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
+                    for &want_freshness in freshness_passes {
+                        if let Some(best) = report.gate_rejected.iter().find(|c| {
+                            let snap = snaps.get(&c.node_id);
+                            c.ok && fallback_allowed(&c.node_id)
+                                && google_purity_tier(snap) == target_tier
+                                && is_udp_only(&c.node_id) == want_udp_only
+                                && effective_node_instability_tier(snap, health_pool, &c.node_id, now)
+                                    == target_instability
+                                && (target_tier != 0
+                                    || l1_freshness_tier_for_group(snap, group) == want_freshness)
+                        }) {
+                            return Some(best.node_id.clone());
+                        }
                     }
                 }
             }
@@ -837,30 +946,39 @@ fn collect_ranked_group_candidates_with_buckets(
         for target_tier in [0u8, 1u8, 2u8] {
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
-                    for c in report.healthy_candidates.iter().filter(|c| c.ok) {
-                        let snap = snaps.get(&c.node_id);
-                        if google_purity_tier(snap) != target_tier
-                            || is_udp_only(&c.node_id) != want_udp_only
-                            || effective_node_instability_tier(snap, health_pool, &c.node_id, now)
-                                != target_instability
-                        {
-                            continue;
-                        }
-                        if push_candidate(&c.node_id, true, 0) {
-                            return out;
+                    let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
+                    for &want_freshness in freshness_passes {
+                        for c in report.healthy_candidates.iter().filter(|c| c.ok) {
+                            let snap = snaps.get(&c.node_id);
+                            if google_purity_tier(snap) != target_tier
+                                || is_udp_only(&c.node_id) != want_udp_only
+                                || effective_node_instability_tier(snap, health_pool, &c.node_id, now)
+                                    != target_instability
+                                || (target_tier == 0
+                                    && l1_freshness_tier_for_group(snap, group) != want_freshness)
+                            {
+                                continue;
+                            }
+                            if push_candidate(&c.node_id, true, 0) {
+                                return out;
+                            }
                         }
                     }
-                    for c in report.gate_passed.iter().filter(|c| c.ok) {
-                        let snap = snaps.get(&c.node_id);
-                        if google_purity_tier(snap) != target_tier
-                            || is_udp_only(&c.node_id) != want_udp_only
-                            || effective_node_instability_tier(snap, health_pool, &c.node_id, now)
-                                != target_instability
-                        {
-                            continue;
-                        }
-                        if push_candidate(&c.node_id, true, 1) {
-                            return out;
+                    for &want_freshness in freshness_passes {
+                        for c in report.gate_passed.iter().filter(|c| c.ok) {
+                            let snap = snaps.get(&c.node_id);
+                            if google_purity_tier(snap) != target_tier
+                                || is_udp_only(&c.node_id) != want_udp_only
+                                || effective_node_instability_tier(snap, health_pool, &c.node_id, now)
+                                    != target_instability
+                                || (target_tier == 0
+                                    && l1_freshness_tier_for_group(snap, group) != want_freshness)
+                            {
+                                continue;
+                            }
+                            if push_candidate(&c.node_id, true, 1) {
+                                return out;
+                            }
                         }
                     }
                 }
@@ -899,17 +1017,22 @@ fn collect_ranked_group_candidates_with_buckets(
         for target_tier in [0u8, 1u8, 2u8] {
             for want_udp_only in [false, true] {
                 for target_instability in [0u8, 1u8] {
-                    for c in report.gate_rejected.iter().filter(|c| c.ok) {
-                        let snap = snaps.get(&c.node_id);
-                        if google_purity_tier(snap) != target_tier
-                            || is_udp_only(&c.node_id) != want_udp_only
-                            || effective_node_instability_tier(snap, health_pool, &c.node_id, now)
-                                != target_instability
-                        {
-                            continue;
-                        }
-                        if push_candidate(&c.node_id, true, 3) {
-                            return out;
+                    let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
+                    for &want_freshness in freshness_passes {
+                        for c in report.gate_rejected.iter().filter(|c| c.ok) {
+                            let snap = snaps.get(&c.node_id);
+                            if google_purity_tier(snap) != target_tier
+                                || is_udp_only(&c.node_id) != want_udp_only
+                                || effective_node_instability_tier(snap, health_pool, &c.node_id, now)
+                                    != target_instability
+                                || (target_tier == 0
+                                    && l1_freshness_tier_for_group(snap, group) != want_freshness)
+                            {
+                                continue;
+                            }
+                            if push_candidate(&c.node_id, true, 3) {
+                                return out;
+                            }
                         }
                     }
                 }
@@ -1481,26 +1604,12 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
         .find_map(|target_tier| {
             [false, true].into_iter().find_map(|want_udp_only| {
                 [0u8, 1u8].into_iter().find_map(|target_instability| {
-                    report
-                        .healthy_candidates
+                    let freshness_passes: &[u8] = if target_tier == 0 { &[0, 1, 2] } else { &[0] };
+                    freshness_passes
                         .iter()
-                        .find(|c| {
-                            let snap = snaps.get(&c.node_id);
-                            c.ok && is_valid_group_member(group, &c.node_id, nodes)
-                                && !health_pool
-                                    .is_some_and(|p| p.is_in_l1_stall_cooldown(&c.node_id, now))
-                                && !is_explicitly_google_or_gemini_restricted(group, snap)
-                                && google_purity_tier(snap) == target_tier
-                                && is_udp_only(&c.node_id) == want_udp_only
-                                && effective_node_instability_tier(
-                                    snap,
-                                    health_pool,
-                                    &c.node_id,
-                                    now,
-                                ) == target_instability
-                        })
-                        .or_else(|| {
-                            report.gate_passed.iter().find(|c| {
+                        .copied()
+                        .find_map(|want_freshness| {
+                            report.healthy_candidates.iter().find(|c| {
                                 let snap = snaps.get(&c.node_id);
                                 c.ok && is_valid_group_member(group, &c.node_id, nodes)
                                     && !health_pool
@@ -1514,6 +1623,32 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
                                         &c.node_id,
                                         now,
                                     ) == target_instability
+                                    && (target_tier != 0
+                                        || l1_freshness_tier_for_group(snap, group)
+                                            == want_freshness)
+                            })
+                        })
+                        .or_else(|| {
+                            freshness_passes.iter().copied().find_map(|want_freshness| {
+                                report.gate_passed.iter().find(|c| {
+                                    let snap = snaps.get(&c.node_id);
+                                    c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                                        && !health_pool.is_some_and(|p| {
+                                            p.is_in_l1_stall_cooldown(&c.node_id, now)
+                                        })
+                                        && !is_explicitly_google_or_gemini_restricted(group, snap)
+                                        && google_purity_tier(snap) == target_tier
+                                        && is_udp_only(&c.node_id) == want_udp_only
+                                        && effective_node_instability_tier(
+                                            snap,
+                                            health_pool,
+                                            &c.node_id,
+                                            now,
+                                        ) == target_instability
+                                        && (target_tier != 0
+                                            || l1_freshness_tier_for_group(snap, group)
+                                                == want_freshness)
+                                })
                             })
                         })
                 })
@@ -1523,20 +1658,27 @@ pub(in crate::commands) fn reconcile_group_best_node_in_memory_with_runtime(
             [0u8, 1u8, 2u8].into_iter().find_map(|target_tier| {
                 [false, true].into_iter().find_map(|want_udp_only| {
                     [0u8, 1u8].into_iter().find_map(|target_instability| {
-                        report.gate_rejected.iter().find(|c| {
-                            let snap = snaps.get(&c.node_id);
-                            c.ok && is_valid_group_member(group, &c.node_id, nodes)
-                                && !health_pool
-                                    .is_some_and(|p| p.is_in_l1_stall_cooldown(&c.node_id, now))
-                                && !is_explicitly_google_or_gemini_restricted(group, snap)
-                                && google_purity_tier(snap) == target_tier
-                                && is_udp_only(&c.node_id) == want_udp_only
-                                && effective_node_instability_tier(
-                                    snap,
-                                    health_pool,
-                                    &c.node_id,
-                                    now,
-                                ) == target_instability
+                        let freshness_passes: &[u8] =
+                            if target_tier == 0 { &[0, 1, 2] } else { &[0] };
+                        freshness_passes.iter().copied().find_map(|want_freshness| {
+                            report.gate_rejected.iter().find(|c| {
+                                let snap = snaps.get(&c.node_id);
+                                c.ok && is_valid_group_member(group, &c.node_id, nodes)
+                                    && !health_pool
+                                        .is_some_and(|p| p.is_in_l1_stall_cooldown(&c.node_id, now))
+                                    && !is_explicitly_google_or_gemini_restricted(group, snap)
+                                    && google_purity_tier(snap) == target_tier
+                                    && is_udp_only(&c.node_id) == want_udp_only
+                                    && effective_node_instability_tier(
+                                        snap,
+                                        health_pool,
+                                        &c.node_id,
+                                        now,
+                                    ) == target_instability
+                                    && (target_tier != 0
+                                        || l1_freshness_tier_for_group(snap, group)
+                                            == want_freshness)
+                            })
                         })
                     })
                 })
@@ -2946,6 +3088,183 @@ mod tests {
         assert!(
             !eff_fallback.iter().find(|n| n.id == "n-broken").unwrap().enabled,
             "all-excluded fallback must keep broken-chain node disabled when non-broken member exists"
+        );
+    }
+
+    #[test]
+    fn l1_freshness_respects_transport_stability_and_windsurf_gate_scope() {
+        let fresh_ts = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        let stale_ts = (Utc::now() - chrono::Duration::hours(48)).to_rfc3339();
+
+        // 1. Guard-refreshed node (fresh Google+3AI, stale historical Windsurf) must stay FRESH
+        //    for normal groups without a Windsurf gate, and turn STALE only if Windsurf is gated.
+        let mut snap_guard_refreshed = ProbeSnapshot {
+            node_id: "n-tcp-stale".to_string(),
+            tested_at: fresh_ts.clone(),
+            ok: true,
+            latency_ms: Some(80.0),
+            up_mbps: Some(30.0),
+            down_mbps: Some(30.0),
+            google_clean: Some(true),
+            ..Default::default()
+        };
+        snap_guard_refreshed
+            .unlocked_sites
+            .insert("gemini".to_string(), true);
+        snap_guard_refreshed
+            .unlocked_sites
+            .insert("windsurf".to_string(), true);
+        snap_guard_refreshed
+            .per_probe_tested_at
+            .insert("builtin_google_cn".to_string(), fresh_ts.clone());
+        snap_guard_refreshed
+            .per_probe_tested_at
+            .insert("builtin_unlock_gemini".to_string(), fresh_ts.clone());
+        snap_guard_refreshed
+            .per_probe_tested_at
+            .insert("builtin_unlock_windsurf".to_string(), stale_ts.clone());
+
+        assert!(
+            !is_l1_green_stale_24h(Some(&snap_guard_refreshed)),
+            "default guard refresh must not be aged out by unrefreshed windsurf"
+        );
+        let g_no_ws = MultiGroup {
+            id: "g-no-ws".to_string(),
+            name: "常规组".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            ..Default::default()
+        };
+        let g_with_ws = MultiGroup {
+            id: "g-ws".to_string(),
+            name: "WS组".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            hard_gates: vec!["site_unlocked(\"windsurf\") == 1".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(l1_freshness_tier_for_group(Some(&snap_guard_refreshed), &g_no_ws), 0);
+        assert_eq!(l1_freshness_tier_for_group(Some(&snap_guard_refreshed), &g_with_ws), 1);
+
+        // 2. Non-empty per_probe_tested_at missing `builtin_google_cn` must NOT be whitewashed
+        //    by a fresh single AI probe timestamp.
+        let mut snap_missing_google_ts = snap_guard_refreshed.clone();
+        snap_missing_google_ts
+            .per_probe_tested_at
+            .remove("builtin_google_cn");
+        assert!(is_l1_green_stale_24h(Some(&snap_missing_google_ts)));
+
+        // 3. Outer stratification invariant: UDP-only fresh node and L0-only unprobed TCP node
+        //    must NEVER outrank a stable TCP node with stale (>24h) verified L1, while a fresh
+        //    stable TCP node strictly beats the stale stable TCP node.
+        let mut n_tcp_stale = ProxyNode::default();
+        n_tcp_stale.id = "n-tcp-stale".to_string();
+        n_tcp_stale.name = "TCP-旧绿".to_string();
+        n_tcp_stale.protocol = "vless".to_string();
+        n_tcp_stale.enabled = true;
+
+        let mut n_tcp_l0_only = ProxyNode::default();
+        n_tcp_l0_only.id = "n-tcp-l0".to_string();
+        n_tcp_l0_only.name = "TCP-仅L0".to_string();
+        n_tcp_l0_only.protocol = "vless".to_string();
+        n_tcp_l0_only.enabled = true;
+
+        let mut n_udp_fresh = ProxyNode::default();
+        n_udp_fresh.id = "n-udp-fresh".to_string();
+        n_udp_fresh.name = "UDP-新鲜".to_string();
+        n_udp_fresh.protocol = "hysteria2".to_string();
+        n_udp_fresh.enabled = true;
+
+        let mut s_tcp_stale = ProbeSnapshot {
+            node_id: "n-tcp-stale".to_string(),
+            tested_at: fresh_ts.clone(),
+            ok: true,
+            latency_ms: Some(120.0),
+            up_mbps: Some(20.0),
+            down_mbps: Some(20.0),
+            google_clean: Some(true),
+            ..Default::default()
+        };
+        s_tcp_stale
+            .per_probe_tested_at
+            .insert("builtin_google_cn".to_string(), stale_ts.clone());
+
+        let mut s_tcp_l0 = ProbeSnapshot {
+            node_id: "n-tcp-l0".to_string(),
+            tested_at: fresh_ts.clone(),
+            ok: true,
+            latency_ms: Some(30.0),
+            up_mbps: Some(80.0),
+            down_mbps: Some(80.0),
+            google_clean: None,
+            ..Default::default()
+        };
+        s_tcp_l0
+            .per_probe_tested_at
+            .insert("builtin_latency".to_string(), fresh_ts.clone());
+
+        let mut s_udp_fresh = ProbeSnapshot {
+            node_id: "n-udp-fresh".to_string(),
+            tested_at: fresh_ts.clone(),
+            ok: true,
+            latency_ms: Some(40.0),
+            up_mbps: Some(80.0),
+            down_mbps: Some(80.0),
+            google_clean: Some(true),
+            ..Default::default()
+        };
+        s_udp_fresh
+            .per_probe_tested_at
+            .insert("builtin_google_cn".to_string(), fresh_ts.clone());
+
+        let nodes = vec![n_tcp_stale.clone(), n_tcp_l0_only, n_udp_fresh];
+        let mut snaps = HashMap::new();
+        snaps.insert("n-tcp-stale".to_string(), s_tcp_stale);
+        snaps.insert("n-tcp-l0".to_string(), s_tcp_l0);
+        snaps.insert("n-udp-fresh".to_string(), s_udp_fresh);
+
+        let g = MultiGroup {
+            id: "g-strat".to_string(),
+            name: "分层组".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            member_node_ids: vec![
+                "n-tcp-stale".to_string(),
+                "n-tcp-l0".to_string(),
+                "n-udp-fresh".to_string(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            pick_best_group_candidate(&g, &nodes, &snaps, None).as_deref(),
+            Some("n-tcp-stale"),
+            "verified stable TCP node (even >24h stale) must beat both L0-only unprobed TCP and UDP-only fresh node"
+        );
+
+        // 4. Gemini-gated non-strict group must hard-exclude a node whose Google check is dirty
+        //    even if cached `unlocked_sites["gemini"] == true` and it is the sole member.
+        let mut s_google_dirty_gemini_true = ProbeSnapshot {
+            node_id: "n-tcp-stale".to_string(),
+            tested_at: fresh_ts.clone(),
+            ok: true,
+            latency_ms: Some(60.0),
+            google_clean: Some(false),
+            ..Default::default()
+        };
+        s_google_dirty_gemini_true
+            .unlocked_sites
+            .insert("gemini".to_string(), true);
+        let mut dirty_snaps = HashMap::new();
+        dirty_snaps.insert("n-tcp-stale".to_string(), s_google_dirty_gemini_true);
+        let g_gemini_only = MultiGroup {
+            id: "g-gemini-only".to_string(),
+            name: "Gemini单门禁组".to_string(),
+            mode: MultiGroupMode::StickyBest,
+            hard_gates: vec!["site_unlocked(\"gemini\") == 1".to_string()],
+            member_node_ids: vec!["n-tcp-stale".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            pick_best_group_candidate(&g_gemini_only, &[n_tcp_stale], &dirty_snaps, None),
+            None,
+            "Google-dirty node with cached gemini=true must be hard-excluded by Gemini gate"
         );
     }
 }

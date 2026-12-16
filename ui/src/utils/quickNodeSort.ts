@@ -1,5 +1,10 @@
 import type { NodeHealthHint, ProbeSnapshot, ProxyNode } from "../api/tauri";
 import {
+  countVerifiedAiUnlocks,
+  getGooglePurityState,
+  isProxyRiskSnapshot,
+} from "./aiUnlockDisplay.ts";
+import {
   hasValidDownMbps,
   hasValidUpMbps,
   resolveNodeDisplayLatency,
@@ -34,11 +39,14 @@ export function defaultQuickNodeSortDir(key: QuickNodeSortKey): QuickNodeSortDir
   }
 }
 
-function googleCleanTier(snap: ProbeSnapshot | undefined): number {
+function googleCleanTier(snap: ProbeSnapshot | undefined, nowMs: number): number {
   if (!snap || !hasRealProbeData(snap)) return 1;
-  if (snap.google_clean === false) return 0;
-  if ((snap.recent_google_dirty_count ?? 0) > 0) return 1;
-  if (snap.google_clean === true) return 3;
+  if (isProxyRiskSnapshot(snap)) return 0;
+  const gp = getGooglePurityState(snap, nowMs);
+  if (gp.state === "cn") return 0;
+  if (gp.state === "flaky") return 1;
+  if (gp.state === "clean") return 3;
+  // Both untested and >24h stale_clean rank strictly behind freshly verified clean nodes.
   return 2;
 }
 
@@ -95,15 +103,8 @@ export function getNodeInstabilityBadgeInfo(
   };
 }
 
-function aiUnlockCount(snap: ProbeSnapshot | undefined): number {
-  const sites = snap?.unlocked_sites;
-  if (!sites) return 0;
-  let count = 0;
-  if (sites.gemini === true) count += 1;
-  if (sites.chatgpt === true) count += 1;
-  if (sites.claude === true) count += 1;
-  if (sites.windsurf === true) count += 1;
-  return count;
+function aiUnlockCount(snap: ProbeSnapshot | undefined, nowMs: number): number {
+  return countVerifiedAiUnlocks(snap, nowMs);
 }
 
 function compareNullableMetric(
@@ -129,6 +130,7 @@ export interface SortQuickPickerNodesParams {
   currentNodeId: string;
   sortKey: QuickNodeSortKey;
   sortDir: QuickNodeSortDir;
+  nowMs?: number;
 }
 
 export function sortQuickPickerNodes({
@@ -138,6 +140,7 @@ export function sortQuickPickerNodes({
   currentNodeId,
   sortKey,
   sortDir,
+  nowMs = Date.now(),
 }: SortQuickPickerNodesParams): ProxyNode[] {
   const metrics = new Map<
     string,
@@ -163,9 +166,9 @@ export function sortQuickPickerNodes({
       latency: ok ? resolved.latencyMs : null,
       down: hasValidDownMbps(snap) ? snap!.down_mbps! : null,
       up: hasValidUpMbps(snap) ? snap!.up_mbps! : null,
-      googleTier: googleCleanTier(snap),
+      googleTier: googleCleanTier(snap, nowMs),
       instabilityTier: instabilityObservationTier(snap),
-      aiCount: aiUnlockCount(snap),
+      aiCount: aiUnlockCount(snap, nowMs),
     });
   }
 

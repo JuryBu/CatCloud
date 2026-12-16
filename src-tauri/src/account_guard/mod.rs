@@ -176,7 +176,7 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
             let manual_requested = st.account_guard_manual_pending.swap(false, Ordering::SeqCst);
 
             if manual_requested {
-                backoffs.clear_all();
+                backoffs.clear_backoffs_only();
                 pending_switch_debounce_until = None;
                 busy_deferred_since = None;
                 let res = run_guard_cycle(
@@ -348,15 +348,15 @@ pub(crate) fn spawn_account_guard(app: &AppHandle) {
             let debounce_waiting = pending_switch_debounce_until
                 .is_some_and(|deadline| now_inst < deadline);
 
-            // If a user switched to a node already prewarmed/fresh, expire the debounce cleanly
-            // without spawning a redundant probe core.
-            if debounce_ready && !any_target_stale && !periodic_due && !inconclusive_retry_due {
-                pending_switch_debounce_until = None;
-            }
-
+            // Whenever a route switch finishes its 12s debounce (`debounce_ready`), run a targeted
+            // cycle even if all active targets already have fresh cached snapshots (`!any_target_stale`):
+            // `run_guard_cycle` spawns ZERO probes when `batch_items.is_empty()` and cleanly
+            // recomputes `AccountGuardStatusDto` symmetrically in BOTH directions (dirty -> fresh
+            // clean clears `risk_alert`; clean -> freshly known-dirty immediately raises `risk_alert`),
+            // while clearing `pending_switch_debounce_until = None` so it runs exactly once.
             let should_run_now = !debounce_waiting
                 && !targets.is_empty()
-                && ((debounce_ready && any_target_stale)
+                && (debounce_ready
                     || periodic_due
                     || inconclusive_retry_due
                     || (last_periodic_run_at.is_none() && any_target_stale));

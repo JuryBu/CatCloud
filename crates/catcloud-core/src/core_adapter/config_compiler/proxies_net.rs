@@ -679,6 +679,81 @@ pub(super) fn build_sniffer_section(
     map
 }
 
+pub(super) const DOMESTIC_DNS_FAKE_IP_FILTERS: &[&str] =
+    &["dns.alidns.com", "doh.pub", "dot.pub", "dns.pub"];
+
+pub(super) const SYSTEM_CERT_FAKE_IP_FILTERS: &[&str] = &["ctldl.windowsupdate.com"];
+
+pub(super) const TUNNEL_EDGE_FAKE_IP_FILTERS: &[&str] =
+    &["+.argotunnel.com", "+.cftunnel.com"];
+
+pub(super) fn enforce_mandatory_fake_ip_filters(
+    root: &mut Value,
+    anti_loop_fake_ip_domains: &[String],
+    extra_fake_ip_filters: &[String],
+    override_explicit_fake_ip_filter: bool,
+) {
+    let Some(root_map) = root.as_mapping_mut() else {
+        return;
+    };
+    let Some(dns_map) = root_map
+        .get_mut(&str_val("dns"))
+        .and_then(Value::as_mapping_mut)
+    else {
+        return;
+    };
+    // Respect explicit `fake-ip-filter-mode: whitelist` overrides:
+    // - If the override also supplied its own `fake-ip-filter` list, keep it untouched;
+    // - If the override ONLY flipped `fake-ip-filter-mode: whitelist` without providing a list,
+    //   drop the generated blacklist so Mihomo never interprets blacklist bypass domains as a whitelist.
+    if dns_map
+        .get(&str_val("fake-ip-filter-mode"))
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("whitelist"))
+    {
+        if !override_explicit_fake_ip_filter {
+            dns_map.remove(&str_val("fake-ip-filter"));
+        }
+        return;
+    }
+    let mut filters: Vec<String> = dns_map
+        .get(&str_val("fake-ip-filter"))
+        .and_then(Value::as_sequence)
+        .map(|seq| {
+            seq.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    for item in DOMESTIC_DNS_FAKE_IP_FILTERS {
+        push_unique(&mut filters, (*item).to_string());
+    }
+    for item in SYSTEM_CERT_FAKE_IP_FILTERS {
+        push_unique(&mut filters, (*item).to_string());
+    }
+    for item in TUNNEL_EDGE_FAKE_IP_FILTERS {
+        push_unique(&mut filters, (*item).to_string());
+    }
+    for item in anti_loop_fake_ip_domains {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() {
+            push_unique(&mut filters, trimmed.to_string());
+        }
+    }
+    for item in extra_fake_ip_filters {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() {
+            push_unique(&mut filters, trimmed.to_string());
+        }
+    }
+    dns_map.insert(
+        str_val("fake-ip-filter"),
+        string_seq(filters.iter().map(String::as_str)),
+    );
+}
+
 pub(super) fn build_dns_section(
     cfg: &AppConfig,
     allocated_ports: &AllocatedPorts,
@@ -819,8 +894,6 @@ pub(super) fn build_dns_section(
         push_unique(&mut merged_fake_ip_filter, "geosite:cn".to_string());
         push_unique(&mut merged_fake_ip_filter, "geosite:private".to_string());
     }
-    const DOMESTIC_DNS_FAKE_IP_FILTERS: &[&str] =
-        &["dns.alidns.com", "doh.pub", "dot.pub", "dns.pub"];
     for item in DOMESTIC_DNS_FAKE_IP_FILTERS {
         push_unique(&mut merged_fake_ip_filter, (*item).to_string());
     }
@@ -845,8 +918,13 @@ pub(super) fn build_dns_section(
     for item in DOMESTIC_IM_FAKE_IP_FILTERS {
         push_unique(&mut merged_fake_ip_filter, (*item).to_string());
     }
-    const SYSTEM_CERT_FAKE_IP_FILTERS: &[&str] = &["ctldl.windowsupdate.com"];
     for item in SYSTEM_CERT_FAKE_IP_FILTERS {
+        push_unique(&mut merged_fake_ip_filter, (*item).to_string());
+    }
+    // Long-lived Cloudflare Tunnel daemons (`cloudflared`) cache edge IPs aggressively; issuing
+    // real IPs via `fake-ip-filter` prevents 530 deadlocks after Fake-IP pool churn/reloads while
+    // keeping tunnel traffic routed through the configured proxy group under `respect-rules`.
+    for item in TUNNEL_EDGE_FAKE_IP_FILTERS {
         push_unique(&mut merged_fake_ip_filter, (*item).to_string());
     }
     for item in anti_loop_fake_ip_domains {
@@ -933,6 +1011,8 @@ pub(super) fn build_dns_section(
         "+.twitter.com",
         "+.twimg.com",
         "+.t.co",
+        "+.argotunnel.com",
+        "+.cftunnel.com",
     ];
     if !cfg.rules_override.custom_rules_only {
         for &domain in AI_DNS_POLICY_DOMAINS {

@@ -59,6 +59,7 @@ import {
 } from "../store/appStore";
 import {
   countVerifiedAiUnlocks,
+  getGooglePurityState,
   hasVerifiedAiUnlock,
   isProxyRiskSnapshot,
 } from "../utils/aiUnlockDisplay";
@@ -509,18 +510,35 @@ function nodeBelongsToGroup(
   return node.enabled;
 }
 
-function hasAnyAiUnlocked(snap: ProbeSnapshot | undefined): boolean {
-  return hasVerifiedAiUnlock(snap);
+function hasAnyAiUnlocked(snap: ProbeSnapshot | undefined, nowMs: number): boolean {
+  return hasVerifiedAiUnlock(snap, nowMs);
 }
 
-function isGoldenCore(snap: ProbeSnapshot | undefined): boolean {
+function isGoldenCore(snap: ProbeSnapshot | undefined, nowMs: number): boolean {
   return Boolean(
     snap &&
       snap.ok &&
-      snap.google_clean === true &&
+      getGooglePurityState(snap, nowMs).state === "clean" &&
       !isProxyRiskSnapshot(snap) &&
-      hasAnyAiUnlocked(snap)
+      hasAnyAiUnlocked(snap, nowMs)
   );
+}
+
+function googlePuritySortRank(
+  state: ReturnType<typeof getGooglePurityState>["state"]
+): number {
+  switch (state) {
+    case "clean":
+      return 4;
+    case "stale_clean":
+      return 3;
+    case "flaky":
+      return 2;
+    case "cn":
+      return 1;
+    default:
+      return 0;
+  }
 }
 
 function hasMeasuredSpeed(snap: ProbeSnapshot | undefined): boolean {
@@ -1341,6 +1359,7 @@ export function SpeedTestPage({
   const baseFilteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const healthHints = runtime.node_health_hints;
+    const rowNowMs = Date.now();
     return nodes
       .map((node) => {
         const snap = probes[node.id];
@@ -1359,9 +1378,10 @@ export function SpeedTestPage({
               snap.ip_risk_level != null ||
               snap.google_clean !== null)
         );
-        const unlockScore = countVerifiedAiUnlocks(snap);
-        const isGoogleClean = snap?.google_clean === true;
-        const goldenCore = isGoldenCore(snap);
+        const unlockScore = countVerifiedAiUnlocks(snap, rowNowMs);
+        const googlePurityState = getGooglePurityState(snap, rowNowMs).state;
+        const isGoogleClean = googlePurityState === "clean";
+        const goldenCore = isGoldenCore(snap, rowNowMs);
         const measuredSpeed = hasMeasuredSpeed(snap);
         const isGolden = goldenCore && measuredSpeed;
         return {
@@ -1376,6 +1396,7 @@ export function SpeedTestPage({
           regionLabel,
           hasUnlockData,
           unlockScore,
+          googlePurityState,
           isGoogleClean,
           isGoldenCore: goldenCore,
           hasMeasuredSpeed: measuredSpeed,
@@ -1532,11 +1553,13 @@ export function SpeedTestPage({
           break;
         }
         case "google": {
-          const aHas = a.snap?.google_clean !== null && a.snap?.google_clean !== undefined;
-          const bHas = b.snap?.google_clean !== null && b.snap?.google_clean !== undefined;
+          const aRank = googlePuritySortRank(a.googlePurityState);
+          const bRank = googlePuritySortRank(b.googlePurityState);
+          const aHas = aRank > 0;
+          const bHas = bRank > 0;
           if (aHas !== bHas) return aHas ? -1 : 1;
           if (!aHas && !bHas) return a.node.name.localeCompare(b.node.name);
-          diff = (a.snap?.google_clean ? 1 : 0) - (b.snap?.google_clean ? 1 : 0);
+          diff = aRank - bRank;
           break;
         }
         case "unlocks": {

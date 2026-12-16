@@ -5,11 +5,68 @@ export type AiBadgeTone = "green" | "amber" | "red" | "muted";
 export type AiUnlockState =
   | "clean"
   | "datacenter"
+  | "flaky"
+  | "stale"
   | "proxy_risk"
   | "blocked"
   | "legacy_retest"
   | "untested";
 export type WindsurfUnlockState = AiUnlockState;
+
+/**
+ * L1 Google cleanliness & AI unlock snapshots older than 24 hours are downgraded to muted stale
+ * badges so a recent L0 latency click never presents a days-old cached green badge as freshly clean.
+ */
+export const L1_UNLOCK_STALE_MS = 24 * 60 * 60 * 1000;
+export const L1_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+export function formatStaleAgeCompact(ageMs: number): string {
+  const safeMs = Math.max(0, ageMs);
+  const hours = Math.floor(safeMs / (60 * 60 * 1000));
+  if (hours >= 48) {
+    return `${Math.floor(hours / 24)} 天前`;
+  }
+  return `${Math.max(24, hours)} 小时前`;
+}
+
+/**
+ * Resolve how stale specific L1 probes are strictly from `snap.per_probe_tested_at` (never fooled
+ * by top-level `snap.tested_at` which L0 latency checks overwrite).
+ * - Returns `null` when fresh (< 24h and within clock-skew tolerance) or when the snapshot predates
+ *   `per_probe_tested_at` instrumentation (missing or empty map).
+ * - Treats invalid timestamps, significant future timestamps (> 5m ahead of `nowMs`), non-finite
+ *   `nowMs`, or a populated map missing all target L1 keys (e.g. only fresh L0 `builtin_latency`
+ *   exists) as stale so unverified/untrustworthy timestamps are never promoted as freshly clean.
+ */
+export function resolveL1ProbeStaleAgeMs(
+  snap: ProbeSnapshot | undefined,
+  probeIds: readonly string[],
+  nowMs: number = Date.now()
+): number | null {
+  if (!Number.isFinite(nowMs)) return L1_UNLOCK_STALE_MS;
+  if (probeIds.length === 0) return null;
+  const map = snap?.per_probe_tested_at;
+  if (!map) return null;
+  const allKeys = Object.keys(map);
+  if (allKeys.length === 0) return null;
+  let oldestTsMs: number | null = null;
+  for (const pid of probeIds) {
+    if (!Object.prototype.hasOwnProperty.call(map, pid)) {
+      return L1_UNLOCK_STALE_MS;
+    }
+    const raw = map[pid];
+    if (typeof raw !== "string" || !raw.trim()) return L1_UNLOCK_STALE_MS;
+    const parsed = Date.parse(raw.trim());
+    if (!Number.isFinite(parsed)) return L1_UNLOCK_STALE_MS;
+    if (parsed - nowMs > L1_FUTURE_CLOCK_SKEW_MS) return L1_UNLOCK_STALE_MS;
+    if (oldestTsMs === null || parsed < oldestTsMs) {
+      oldestTsMs = parsed;
+    }
+  }
+  if (oldestTsMs === null) return L1_UNLOCK_STALE_MS;
+  const ageMs = nowMs - oldestTsMs;
+  return ageMs >= L1_UNLOCK_STALE_MS ? ageMs : null;
+}
 
 export interface WindsurfUnlockDisplay {
   state: WindsurfUnlockState;
@@ -22,6 +79,8 @@ export interface WindsurfUnlockDisplay {
   isClean: boolean;
   isRisk: boolean;
   isLegacyRetest: boolean;
+  stale?: boolean;
+  staleAgeMs?: number | null;
   tooltip: string;
 }
 
@@ -35,6 +94,8 @@ export interface AiSiteBadgeDisplay {
   state: AiUnlockState;
   measured: boolean;
   unlocked: boolean;
+  stale?: boolean;
+  staleAgeMs?: number | null;
   tooltip: string;
   windsurfState?: WindsurfUnlockState;
 }
@@ -87,7 +148,8 @@ export function isProxyRiskSnapshot(
 }
 
 export function resolveWindsurfUnlockDisplay(
-  snap: ProbeSnapshot | undefined
+  snap: ProbeSnapshot | undefined,
+  nowMs: number = Date.now()
 ): WindsurfUnlockDisplay {
   const detailRaw = snap?.per_probe_detail?.builtin_unlock_windsurf?.trim() ?? "";
   const hasSemanticMarker = detailRaw.toLowerCase().includes("semantic_windsurf");
@@ -173,6 +235,26 @@ export function resolveWindsurfUnlockDisplay(
     };
   }
 
+  const wsfStaleAgeMs = resolveL1ProbeStaleAgeMs(snap, ["builtin_unlock_windsurf"], nowMs);
+  if (wsfStaleAgeMs !== null) {
+    const ageLabel = formatStaleAgeCompact(wsfStaleAgeMs);
+    return {
+      state: "stale",
+      tone: "muted",
+      label: "WSF·旧",
+      shortLabel: "WSF·旧",
+      dotLabel: "WSF·旧",
+      measured: true,
+      unlocked: false,
+      isClean: false,
+      isRisk: false,
+      isLegacyRetest: false,
+      stale: true,
+      staleAgeMs: wsfStaleAgeMs,
+      tooltip: `Windsurf / Devin 旧结果（测于 ${ageLabel}，已超 24 小时）：仅测延迟不会刷新解锁状态，请运行「测延迟 + 送中/AI」复核。${extraSuffix}`,
+    };
+  }
+
   if (riskLevel === "clean" || (riskLevel === null && snap?.ip_clean === true)) {
     return {
       state: "clean",
@@ -249,6 +331,8 @@ function resolveStandardAiBadge(params: {
   snap: ProbeSnapshot | undefined;
   extraLines?: string[];
   forceBlockedReason?: string | null;
+  flakyReason?: string | null;
+  staleAgeMs?: number | null;
   datacenterRiskHint: string;
   proxyRiskHint: string;
 }): AiSiteBadgeDisplay {
@@ -263,6 +347,8 @@ function resolveStandardAiBadge(params: {
     snap,
     extraLines = [],
     forceBlockedReason = null,
+    flakyReason = null,
+    staleAgeMs = null,
     datacenterRiskHint,
     proxyRiskHint,
   } = params;
@@ -330,6 +416,39 @@ function resolveStandardAiBadge(params: {
     };
   }
 
+  if (flakyReason) {
+    return {
+      id,
+      name,
+      label: `${shortPrefix}·偶送中`,
+      shortLabel: `${shortPrefix}·偶送中`,
+      dotLabel: `${dotPrefix}!`,
+      tone: "amber",
+      state: "flaky",
+      measured: true,
+      unlocked: false,
+      tooltip: `${appLabel} 风险提示：${flakyReason}${metaSuffix}`,
+    };
+  }
+
+  if (staleAgeMs !== null) {
+    const ageLabel = formatStaleAgeCompact(staleAgeMs);
+    return {
+      id,
+      name,
+      label: `${shortPrefix}·旧`,
+      shortLabel: `${shortPrefix}·旧`,
+      dotLabel: `${dotPrefix}·旧`,
+      tone: "muted",
+      state: "stale",
+      measured: true,
+      unlocked: false,
+      stale: true,
+      staleAgeMs,
+      tooltip: `${appLabel} 旧结果（测于 ${ageLabel}，已超 24 小时）：仅测延迟不会刷新 AI 解锁与防送中状态，请运行「测延迟 + 送中/AI」复核后再加入主力组。${metaSuffix}`,
+    };
+  }
+
   if (riskLevel === "datacenter" || snap?.ip_clean === false) {
     return {
       id,
@@ -360,7 +479,8 @@ function resolveStandardAiBadge(params: {
 }
 
 export function getNodeAiBadgeDisplays(
-  snap: ProbeSnapshot | undefined
+  snap: ProbeSnapshot | undefined,
+  nowMs: number = Date.now()
 ): AiSiteBadgeDisplay[] {
   const sites = snap?.unlocked_sites ?? {};
   const details = snap?.per_probe_detail ?? {};
@@ -379,12 +499,30 @@ export function getNodeAiBadgeDisplays(
       `地区参考：CF=${snap.cf_loc ?? "--"} · YT=${snap.yt_gl ?? "--"}`
     );
   }
-  const wsf = resolveWindsurfUnlockDisplay(snap);
+  const wsf = resolveWindsurfUnlockDisplay(snap, nowMs);
 
   const geminiForceBlocked =
     snap?.google_clean === false
       ? "当前节点谷歌送中或处于受限地区，无法正常使用 Gemini / 反重力（Antigravity）。"
       : null;
+
+  const recentGoogleDirtyCount =
+    typeof snap?.recent_google_dirty_count === "number" &&
+    Number.isFinite(snap.recent_google_dirty_count) &&
+    snap.recent_google_dirty_count > 0
+      ? Math.floor(snap.recent_google_dirty_count)
+      : 0;
+  const geminiFlakyReason =
+    !geminiForceBlocked && recentGoogleDirtyCount > 0
+      ? `近 24 小时已检出 ${recentGoogleDirtyCount} 次谷歌送中，动态出口池随时可能触发 Gemini / 反重力 API LOCATION (HTTP 400) 地区拦截，已压制绿灯并建议勿加入主力多选组。`
+      : null;
+
+  const geminiProbeIds: string[] = [];
+  if (geminiVal === true) geminiProbeIds.push("builtin_unlock_gemini");
+  if (snap?.google_clean === true) geminiProbeIds.push("builtin_google_cn");
+  const geminiStaleAgeMs = resolveL1ProbeStaleAgeMs(snap, geminiProbeIds, nowMs);
+  const chatgptStaleAgeMs = resolveL1ProbeStaleAgeMs(snap, ["builtin_unlock_chatgpt"], nowMs);
+  const claudeStaleAgeMs = resolveL1ProbeStaleAgeMs(snap, ["builtin_unlock_claude"], nowMs);
 
   return [
     resolveStandardAiBadge({
@@ -398,6 +536,8 @@ export function getNodeAiBadgeDisplays(
       snap,
       extraLines: geminiExtras,
       forceBlockedReason: geminiForceBlocked,
+      flakyReason: geminiFlakyReason,
+      staleAgeMs: geminiStaleAgeMs,
       datacenterRiskHint:
         "Gemini 与反重力接口可达，但出口为数据中心/机房段，高峰期可能触发验证码或地区漂移，优先选纯净住宅节点。",
       proxyRiskHint:
@@ -412,6 +552,7 @@ export function getNodeAiBadgeDisplays(
       val: chatgptVal,
       detail: details.builtin_unlock_chatgpt,
       snap,
+      staleAgeMs: chatgptStaleAgeMs,
       datacenterRiskHint:
         "OpenAI 与 Codex 接口可达，但出口为机房段，高频调用可能触发降级或人机验证，建议优先选纯净住宅节点。",
       proxyRiskHint:
@@ -426,6 +567,7 @@ export function getNodeAiBadgeDisplays(
       val: claudeVal,
       detail: details.builtin_unlock_claude,
       snap,
+      staleAgeMs: claudeStaleAgeMs,
       datacenterRiskHint:
         "Anthropic Messages/Models 接口可达，但出口属于机房/托管 IP，Claude Code 高频使用存在风控封号风险，建议优先纯净家宽节点。",
       proxyRiskHint:
@@ -441,26 +583,39 @@ export function getNodeAiBadgeDisplays(
       state: wsf.state,
       measured: wsf.measured,
       unlocked: wsf.unlocked,
+      stale: wsf.stale,
+      staleAgeMs: wsf.staleAgeMs,
       tooltip: wsf.tooltip,
       windsurfState: wsf.state,
     },
   ];
 }
 
-export function hasVerifiedAiUnlock(snap: ProbeSnapshot | undefined): boolean {
+export function hasVerifiedAiUnlock(
+  snap: ProbeSnapshot | undefined,
+  nowMs: number = Date.now()
+): boolean {
   if (!snap) return false;
-  return getNodeAiBadgeDisplays(snap).some((b) => b.unlocked);
+  return getNodeAiBadgeDisplays(snap, nowMs).some((b) => b.unlocked);
 }
 
-export function countVerifiedAiUnlocks(snap: ProbeSnapshot | undefined): number {
+export function countVerifiedAiUnlocks(
+  snap: ProbeSnapshot | undefined,
+  nowMs: number = Date.now()
+): number {
   if (!snap) return 0;
-  return getNodeAiBadgeDisplays(snap).filter((b) => b.unlocked).length;
+  return getNodeAiBadgeDisplays(snap, nowMs).filter((b) => b.unlocked).length;
 }
 
 export function getGooglePurityState(
-  snap: ProbeSnapshot | undefined
-): { state: "clean" | "flaky" | "cn" | "unknown"; recentDirtyCount: number } {
-  if (!snap) return { state: "unknown", recentDirtyCount: 0 };
+  snap: ProbeSnapshot | undefined,
+  nowMs: number = Date.now()
+): {
+  state: "clean" | "stale_clean" | "flaky" | "cn" | "unknown";
+  recentDirtyCount: number;
+  staleAgeMs: number | null;
+} {
+  if (!snap) return { state: "unknown", recentDirtyCount: 0, staleAgeMs: null };
   const recentDirtyCount =
     typeof snap.recent_google_dirty_count === "number" &&
     Number.isFinite(snap.recent_google_dirty_count) &&
@@ -468,31 +623,40 @@ export function getGooglePurityState(
       ? Math.floor(snap.recent_google_dirty_count)
       : 0;
   if (snap.google_clean === false) {
-    return { state: "cn", recentDirtyCount };
+    return { state: "cn", recentDirtyCount, staleAgeMs: null };
+  }
+  if (recentDirtyCount > 0) {
+    return { state: "flaky", recentDirtyCount, staleAgeMs: null };
   }
   if (snap.google_clean === true) {
-    return {
-      state: recentDirtyCount > 0 ? "flaky" : "clean",
-      recentDirtyCount,
-    };
+    const staleAgeMs = resolveL1ProbeStaleAgeMs(snap, ["builtin_google_cn"], nowMs);
+    if (staleAgeMs !== null) {
+      return { state: "stale_clean", recentDirtyCount: 0, staleAgeMs };
+    }
+    return { state: "clean", recentDirtyCount: 0, staleAgeMs: null };
   }
-  return { state: "unknown", recentDirtyCount };
+  return { state: "unknown", recentDirtyCount: 0, staleAgeMs: null };
 }
 
 export function formatGoogleRegionTooltip(
   snap: ProbeSnapshot | undefined,
-  nodeRegionCode?: string
+  nodeRegionCode?: string,
+  nowMs: number = Date.now()
 ): string {
   if (!snap) return "谷歌地区：尚未测速";
-  const purity = getGooglePurityState(snap);
+  const purity = getGooglePurityState(snap, nowMs);
   const status =
     purity.state === "flaky"
-      ? `谷歌偶发送中（当前暂通，近 24 小时已检出 ${purity.recentDirtyCount} 次送中）`
-      : purity.state === "clean"
-        ? "谷歌地区正常（未送中）"
-        : purity.state === "cn"
-          ? "谷歌送中 / 地区受限"
-          : "谷歌地区：尚未测速";
+      ? snap.google_clean === true
+        ? `谷歌偶发送中（当前暂通，近 24 小时已检出 ${purity.recentDirtyCount} 次送中）`
+        : `谷歌偶发送中（本轮未复核，近 24 小时已检出 ${purity.recentDirtyCount} 次送中）`
+      : purity.state === "stale_clean"
+        ? `谷歌地区旧结果（测于 ${formatStaleAgeCompact(purity.staleAgeMs ?? L1_UNLOCK_STALE_MS)}，已超 24 小时过期；仅测延迟不会刷新防送中状态，请运行「测延迟 + 送中/AI」复核）`
+        : purity.state === "clean"
+          ? "谷歌地区正常（未送中）"
+          : purity.state === "cn"
+            ? "谷歌送中 / 地区受限"
+            : "谷歌地区：尚未测速";
   const lines = [status];
   if (purity.recentDirtyCount > 0) {
     const lastAt = snap.last_google_dirty_at?.trim();

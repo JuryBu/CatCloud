@@ -90,6 +90,8 @@ fn compiles_full_dns_tun_and_domestic_preaccel_chain_with_anti_loop() {
     assert!(fake_filters.contains(&"relay-b.example.test"));
     assert!(fake_filters.contains(&"portal.campus.test"));
     assert!(fake_filters.contains(&"captive.campus.test"));
+    assert!(fake_filters.contains(&"+.argotunnel.com"));
+    assert!(fake_filters.contains(&"+.cftunnel.com"));
     // Without runtime_dir geodata files on disk, fallback-filter safely disables geoip & omits geosite.
     assert_eq!(dns["fallback-filter"]["geoip"], Value::Bool(false));
     assert_eq!(dns["fallback-filter"]["geoip-code"], "CN");
@@ -97,7 +99,38 @@ fn compiles_full_dns_tun_and_domestic_preaccel_chain_with_anti_loop() {
     assert!(dns.get("direct-nameserver").is_some());
     assert!(dns["nameserver-policy"].get("+.anthropic.com").is_some());
     assert!(dns["nameserver-policy"].get("+.antigravity.google").is_some());
+    assert!(dns["nameserver-policy"].get("+.argotunnel.com").is_some());
+    assert!(dns["nameserver-policy"].get("+.cftunnel.com").is_some());
     assert!(dns["nameserver-policy"].get("+.cn").is_some());
+
+    // Inline YAML override replacing `dns.fake-ip-filter` must still retain mandatory safety & tunnel entries.
+    let mut cfg_override = cfg.clone();
+    cfg_override.rules_override.inline_override_yaml = Some(
+        "dns:\n  fake-ip-filter:\n    - \"*.custom.example\"\n".to_string(),
+    );
+    let compiled_override = compile_mihomo_config(&CompileInput {
+        config: &cfg_override,
+        nodes: &nodes,
+        groups: &[],
+        relays: &relays,
+        controller_secret: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        allocated_ports: &ports,
+        extra_prepend_rules: &extra_rules,
+        extra_fake_ip_filters: &extra_fake,
+        group_filtered_members: &empty_filtered,
+    })
+    .unwrap();
+    let override_filters: Vec<&str> = compiled_override.value["dns"]["fake-ip-filter"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(override_filters.contains(&"*.custom.example"));
+    assert!(override_filters.contains(&"+.argotunnel.com"));
+    assert!(override_filters.contains(&"+.cftunnel.com"));
+    assert!(override_filters.contains(&"relay-b.example.test"));
+    assert!(override_filters.contains(&"captive.campus.test"));
 
     // Sniffer & geox-url sections
     assert_eq!(compiled.value["sniffer"]["enable"], Value::Bool(true));
@@ -2202,4 +2235,74 @@ fn v0213_qqex_github_dns_and_dynamic_im_tun_bypass_reconciliation_guards() {
         .filter_map(Value::as_str)
         .collect();
     assert!(!off_excludes.contains(&"203.0.113.0/24"));
+}
+
+#[test]
+fn fake_ip_filter_whitelist_mode_override_is_never_inverted_by_mandatory_blacklist_injection() {
+    let dir = std::env::temp_dir().join(format!(
+        "catcloud-fakeip-whitelist-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let patch_path = dir.join("merge.yaml");
+    std::fs::write(
+        &patch_path,
+        "dns:\n  fake-ip-filter-mode: whitelist\n  fake-ip-filter:\n    - \"+.example.test\"\n",
+    )
+    .unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.rules_override.override_mode = crate::models::OverrideMode::MergePatch;
+    cfg.rules_override.override_merge_path = Some(patch_path.to_string_lossy().to_string());
+    let ports = sample_ports();
+    let nodes = vec![sample_node("n1", "Node-TW-01", 443, true)];
+    let empty_filtered = HashMap::new();
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &[],
+        relays: &[],
+        controller_secret: "abcdef0123456789abcdef0123456789",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty_filtered,
+    })
+    .expect("compile with whitelist fake-ip-filter-mode override");
+    let filters: Vec<&str> = compiled.value["dns"]["fake-ip-filter"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(filters, vec!["+.example.test"]);
+
+    // Mode-only whitelist override without an explicit `fake-ip-filter` list must NOT inherit
+    // the generated blacklist (which would invert semantics into a whitelist).
+    let mode_only_path = dir.join("mode-only.yaml");
+    std::fs::write(&mode_only_path, "dns:\n  fake-ip-filter-mode: whitelist\n").unwrap();
+    let mut cfg_mode_only = AppConfig::default();
+    cfg_mode_only.rules_override.override_mode = crate::models::OverrideMode::MergePatch;
+    cfg_mode_only.rules_override.override_merge_path =
+        Some(mode_only_path.to_string_lossy().to_string());
+    let compiled_mode_only = compile_mihomo_config(&CompileInput {
+        config: &cfg_mode_only,
+        nodes: &nodes,
+        groups: &[],
+        relays: &[],
+        controller_secret: "abcdef0123456789abcdef0123456789",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty_filtered,
+    })
+    .expect("compile with mode-only whitelist override");
+    assert!(
+        compiled_mode_only.value["dns"]
+            .as_mapping()
+            .and_then(|d| d.get("fake-ip-filter"))
+            .is_none(),
+        "mode-only whitelist override must drop inherited generated blacklist"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -5,6 +5,9 @@ use catcloud_core::models::{MultiGroup, ProbeSnapshot, ProxyNode};
 use catcloud_core::probe::account_guard::{
     AccountGuardNodeCheckReport, AccountGuardService, AccountGuardVerdict,
 };
+use catcloud_core::strategy::{
+    NodeHealthPool, RuntimeDualHealth, evaluate_group_candidates_with_runtime,
+};
 use chrono::{DateTime, Utc};
 
 use crate::commands::{
@@ -417,17 +420,248 @@ pub(crate) fn select_pool_sweep_candidates(
     selected
 }
 
-/// Return `true` when `snap` lacks any required L1 check or its oldest required L1 record is
-/// at least `stale_snapshot_min` minutes old.
+/// Count valid enabled standby members in `group` that were excluded from the current sweep batch
+/// (`probed_ids`), yet genuinely qualify as healthy, freshly verified clean standbys right now:
+/// - `snap.ok == true` (never counts L0-offline dead nodes);
+/// - not in `cooldowns` and not marked failed/cooling in `health_pool`;
+/// - passes `group.hard_gates` when configured (via real strategy evaluator);
+/// - every service in `required_services` holds explicit positive evidence (`Some(true)`), zero 24h
+///   Google dirty incidents, zero `proxy_risk`, and all required L1 timestamps are fresh (< `stale_snapshot_min`
+///   and not significantly in the future).
+pub(crate) fn count_fresh_clean_standby_skipped(
+    group: &MultiGroup,
+    nodes: &[ProxyNode],
+    snaps: &HashMap<String, ProbeSnapshot>,
+    required_services: &[AccountGuardService],
+    active_node_id: &str,
+    probed_ids: &HashSet<&str>,
+    cooldowns: &HashSet<String>,
+    health_pool: Option<&NodeHealthPool>,
+    stale_snapshot_min: u32,
+    now_inst: Instant,
+    now_utc: DateTime<Utc>,
+) -> usize {
+    let gate_passed_ids: Option<HashSet<String>> = if !group.hard_gates.is_empty() {
+        evaluate_group_candidates_with_runtime(group, nodes, snaps, health_pool, now_inst)
+            .ok()
+            .map(|report| {
+                report
+                    .healthy_candidates
+                    .into_iter()
+                    .chain(report.gate_passed)
+                    .map(|c| c.node_id)
+                    .collect()
+            })
+    } else {
+        None
+    };
+
+    let mut fresh_clean = 0usize;
+    for node in nodes {
+        if !node.enabled || node.id == active_node_id || probed_ids.contains(node.id.as_str()) {
+            continue;
+        }
+        if cooldowns.contains(&node.id) {
+            continue;
+        }
+        if let Some(pool) = health_pool {
+            if let Some(rt) = pool.get(&node.id) {
+                if rt.is_in_cooldown(now_inst)
+                    || rt.is_in_l1_stall_cooldown(now_inst)
+                    || rt.last_health == Some(RuntimeDualHealth::Failed)
+                {
+                    continue;
+                }
+            }
+        }
+        if !commands::is_valid_group_member(group, &node.id, nodes) {
+            continue;
+        }
+        if let Some(ref allowed_ids) = gate_passed_ids {
+            if !allowed_ids.contains(&node.id) {
+                continue;
+            }
+        }
+        let Some(snap) = snaps.get(&node.id) else {
+            continue;
+        };
+        if !snap.ok {
+            continue;
+        }
+        if evaluate_fresh_snapshot_risk(snap, required_services).is_some() {
+            continue;
+        }
+        if !has_positive_evidence_for_all_services(snap, required_services) {
+            continue;
+        }
+        if is_l1_snapshot_stale(Some(snap), required_services, stale_snapshot_min, now_utc) {
+            continue;
+        }
+        fresh_clean += 1;
+    }
+    fresh_clean
+}
+
+fn has_positive_evidence_for_all_services(
+    snap: &ProbeSnapshot,
+    required_services: &[AccountGuardService],
+) -> bool {
+    if required_services.is_empty() || snap.ip_risk_level.as_deref() == Some("proxy_risk") {
+        return false;
+    }
+    for svc in required_services {
+        let ok = match svc {
+            AccountGuardService::GoogleClean => {
+                snap.google_clean == Some(true) && snap.recent_google_dirty_count == 0
+            }
+            AccountGuardService::Gemini => snap.unlocked_sites.get("gemini") == Some(&true),
+            AccountGuardService::Claude => snap.unlocked_sites.get("claude") == Some(&true),
+            AccountGuardService::ChatGpt => snap.unlocked_sites.get("chatgpt") == Some(&true),
+            AccountGuardService::Windsurf => snap.unlocked_sites.get("windsurf") == Some(&true),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Build an authoritative target status strictly from the target's own current active node and its
+/// cached `ProbeSnapshot` when a `TargetedRetryOrStale` cycle skips re-probing a fresh target
+/// (`!was_selected`). Guarantees:
+/// - Switching back to a group still pointing at the same dirty node NEVER drops `risk_alert`;
+/// - Switching onto a freshly prewarmed clean node IMMEDIATELY transitions `risk_alert -> protected`;
+/// - Missing positive evidence never fabricates `protected` (falls back to `inconclusive`).
+pub(super) fn build_target_status_from_cached_snapshot(
+    target: &GuardTargetSpec,
+    snap: Option<&ProbeSnapshot>,
+    display_name: &str,
+    stale_snapshot_min: u32,
+    now_utc: DateTime<Utc>,
+) -> AccountGuardTargetStatusDto {
+    let checked_services: Vec<String> = target
+        .required_services
+        .iter()
+        .map(|s| s.as_str().to_string())
+        .collect();
+    let exit_country = snap.and_then(|s| s.yt_gl.clone().or_else(|| s.cf_loc.clone()));
+    let ip_risk_level = snap.and_then(|s| s.ip_risk_level.clone());
+    let checked_at = snap
+        .and_then(|s| oldest_required_l1_tested_at(Some(s), &target.required_services))
+        .map(|ts| ts.to_rfc3339())
+        .or_else(|| {
+            snap.map(|s| s.tested_at.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    if let Some(s) = snap {
+        if let Some(reasons) = evaluate_fresh_snapshot_risk(s, &target.required_services) {
+            let mut failed_services = Vec::new();
+            for svc in &target.required_services {
+                let bad = match svc {
+                    AccountGuardService::GoogleClean => s.google_clean == Some(false),
+                    AccountGuardService::Gemini => s.unlocked_sites.get("gemini") == Some(&false),
+                    AccountGuardService::Claude => s.unlocked_sites.get("claude") == Some(&false),
+                    AccountGuardService::ChatGpt => s.unlocked_sites.get("chatgpt") == Some(&false),
+                    AccountGuardService::Windsurf => {
+                        s.unlocked_sites.get("windsurf") == Some(&false)
+                    }
+                };
+                if bad {
+                    failed_services.push(svc.as_str().to_string());
+                }
+            }
+            return AccountGuardTargetStatusDto {
+                target_kind: target.target_kind.to_string(),
+                group_id: target.group.as_ref().map(|g| g.id.clone()),
+                group_name: target.group.as_ref().map(|g| g.name.clone()),
+                node_id: Some(target.active_node.id.clone()),
+                node_name: Some(display_name.to_string()),
+                state: "risk_alert".to_string(),
+                exit_country,
+                ip_risk_level,
+                checked_services,
+                failed_services,
+                reasons,
+                checked_at,
+                last_switched_from: None,
+                last_switched_to: None,
+                closed_connections: 0,
+            };
+        }
+        if s.ok
+            && has_positive_evidence_for_all_services(s, &target.required_services)
+            && !is_l1_snapshot_stale(Some(s), &target.required_services, stale_snapshot_min, now_utc)
+        {
+            return AccountGuardTargetStatusDto {
+                target_kind: target.target_kind.to_string(),
+                group_id: target.group.as_ref().map(|g| g.id.clone()),
+                group_name: target.group.as_ref().map(|g| g.name.clone()),
+                node_id: Some(target.active_node.id.clone()),
+                node_name: Some(display_name.to_string()),
+                state: "protected".to_string(),
+                exit_country,
+                ip_risk_level,
+                checked_services,
+                failed_services: Vec::new(),
+                reasons: Vec::new(),
+                checked_at,
+                last_switched_from: None,
+                last_switched_to: None,
+                closed_connections: 0,
+            };
+        }
+    }
+
+    AccountGuardTargetStatusDto {
+        target_kind: target.target_kind.to_string(),
+        group_id: target.group.as_ref().map(|g| g.id.clone()),
+        group_name: target.group.as_ref().map(|g| g.name.clone()),
+        node_id: Some(target.active_node.id.clone()),
+        node_name: Some(display_name.to_string()),
+        state: "inconclusive".to_string(),
+        exit_country,
+        ip_risk_level,
+        checked_services,
+        failed_services: Vec::new(),
+        reasons: vec!["缓存状态待复核".to_string()],
+        checked_at,
+        last_switched_from: None,
+        last_switched_to: None,
+        closed_connections: 0,
+    }
+}
+
+/// Return `true` when `snap` lacks any required L1 check, carries a timestamp significantly in the
+/// future (> 5 minutes ahead of `now`), or its oldest required L1 record is at least
+/// `stale_snapshot_min` minutes old.
 pub(crate) fn is_l1_snapshot_stale(
     snap: Option<&ProbeSnapshot>,
     required_services: &[AccountGuardService],
     stale_snapshot_min: u32,
     now: DateTime<Utc>,
 ) -> bool {
+    const FUTURE_CLOCK_SKEW_SECS: i64 = 5 * 60;
     let Some(oldest) = oldest_required_l1_tested_at(snap, required_services) else {
         return true;
     };
+    if oldest.signed_duration_since(now).num_seconds() > FUTURE_CLOCK_SKEW_SECS {
+        return true;
+    }
+    // Also reject any single required service timestamp significantly in the future.
+    if let Some(s) = snap {
+        for svc in required_services {
+            if let Some(raw) = s.per_probe_tested_at.get(svc.probe_id()) {
+                if let Ok(parsed) = DateTime::parse_from_rfc3339(raw.trim()) {
+                    if parsed.with_timezone(&Utc).signed_duration_since(now).num_seconds()
+                        > FUTURE_CLOCK_SKEW_SECS
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     let threshold = chrono::Duration::minutes(stale_snapshot_min.clamp(5, 1440) as i64);
     now.signed_duration_since(oldest) >= threshold
 }
@@ -687,6 +921,8 @@ pub(super) struct GuardBackoffTracker {
     pub(super) inconclusive_until: HashMap<String, Instant>,
     pub(super) all_dirty_group_until: HashMap<String, Instant>,
     pub(super) last_l1_stall_alert_at: HashMap<(String, String), Instant>,
+    unsettled_risk_alert: bool,
+    pending_recheck_summary: bool,
 }
 
 #[cfg(test)]
@@ -725,13 +961,29 @@ impl GuardBackoffTracker {
         true
     }
 
-    pub(super) fn clear_all(&mut self) {
+    pub(super) fn clear_backoffs_only(&mut self) {
         self.standby_warnings.clear();
         self.inconclusive_counts.clear();
         self.l1_stall_counts.clear();
         self.inconclusive_until.clear();
         self.all_dirty_group_until.clear();
         self.last_l1_stall_alert_at.clear();
+    }
+
+    pub(super) fn has_unsettled_risk_alert(&self) -> bool {
+        self.unsettled_risk_alert
+    }
+
+    pub(super) fn set_unsettled_risk_alert(&mut self, active: bool) {
+        self.unsettled_risk_alert = active;
+    }
+
+    pub(super) fn has_pending_recheck_summary(&self) -> bool {
+        self.pending_recheck_summary
+    }
+
+    pub(super) fn set_pending_recheck_summary(&mut self, pending: bool) {
+        self.pending_recheck_summary = pending;
     }
 
     pub(super) fn clear_node(&mut self, node_id: &str) {

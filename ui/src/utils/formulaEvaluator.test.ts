@@ -308,19 +308,153 @@ describe("formulaEvaluator - hard gates & neutral untested semantics", () => {
   });
 
   it("reports allMeasuredAndPassed === true when every hard gate is measured and passes", () => {
-    const res = assessNodeAgainstGates(makeNode(), makeSnap(), [
-      "google_clean == 1",
-      "keepalive_ok == 1",
-      "ip_clean == 1",
-      'site_unlocked("chatgpt") == 1',
-      'site_unlocked("gemini") == 1',
-      'site_unlocked("windsurf") == 1',
-    ]);
+    const nowMs = Date.parse("2026-12-17T04:00:00Z");
+    const freshTs = "2026-12-17T03:58:00Z";
+    const freshSnap = makeSnap({
+      tested_at: freshTs,
+      per_probe_tested_at: {
+        builtin_latency: freshTs,
+        builtin_google_cn: freshTs,
+        builtin_unlock_chatgpt: freshTs,
+        builtin_unlock_gemini: freshTs,
+        builtin_unlock_claude: freshTs,
+        builtin_unlock_windsurf: freshTs,
+      },
+    });
+    const res = assessNodeAgainstGates(
+      makeNode(),
+      freshSnap,
+      [
+        "google_clean == 1",
+        "keepalive_ok == 1",
+        "ip_clean == 1",
+        'site_unlocked("chatgpt") == 1',
+        'site_unlocked("gemini") == 1',
+        'site_unlocked("windsurf") == 1',
+      ],
+      nowMs
+    );
     assert.deepEqual(res, {
       hasMeasuredFailure: false,
       failedReasons: [],
       allMeasuredAndPassed: true,
     });
+  });
+
+  it("treats >24h stale Windsurf/Google/AI green snapshots as pending retest instead of false red failures or fresh pass", () => {
+    const nowMs = Date.parse("2026-12-17T04:00:00Z");
+    const oldTs = "2026-12-04T04:00:00Z";
+    const freshTs = "2026-12-17T03:58:00Z";
+    const staleSnap = makeSnap({
+      tested_at: freshTs,
+      per_probe_tested_at: {
+        builtin_latency: freshTs,
+        builtin_google_cn: oldTs,
+        builtin_unlock_chatgpt: oldTs,
+        builtin_unlock_gemini: oldTs,
+        builtin_unlock_claude: oldTs,
+        builtin_unlock_windsurf: oldTs,
+      },
+    });
+    const res = assessNodeAgainstGates(
+      makeNode(),
+      staleSnap,
+      [
+        "google_clean == 1",
+        'site_unlocked("gemini") == 1',
+        'site_unlocked("chatgpt") == 1',
+        'site_unlocked("windsurf") == 1',
+      ],
+      nowMs
+    );
+    assert.equal(res.hasMeasuredFailure, false);
+    assert.deepEqual(res.failedReasons, []);
+    assert.equal(res.allMeasuredAndPassed, false);
+  });
+
+  it("fails AI site_unlocked gates when proxy_risk or Google CN cascade blocks an otherwise true site flag", () => {
+    const nowMs = Date.parse("2026-12-17T04:00:00Z");
+    const freshTs = "2026-12-17T03:58:00Z";
+    const proxyRiskSnap = makeSnap({
+      tested_at: freshTs,
+      ip_risk_level: "proxy_risk",
+      ip_clean: false,
+      unlocked_sites: { gemini: true, chatgpt: true, claude: true },
+      per_probe_tested_at: {
+        builtin_google_cn: freshTs,
+        builtin_unlock_gemini: freshTs,
+        builtin_unlock_chatgpt: freshTs,
+        builtin_unlock_claude: freshTs,
+      },
+    });
+    const riskRes = assessNodeAgainstGates(
+      makeNode(),
+      proxyRiskSnap,
+      ['site_unlocked("gemini") == 1', 'site_unlocked("chatgpt") == 1'],
+      nowMs
+    );
+    assert.equal(riskRes.hasMeasuredFailure, true);
+    assert.equal(riskRes.allMeasuredAndPassed, false);
+    assert.ok(riskRes.failedReasons.some((r) => r.includes("出口代理风控")));
+
+    const googleCnSnap = makeSnap({
+      tested_at: freshTs,
+      google_clean: false,
+      cf_loc: "CN",
+      unlocked_sites: { gemini: true },
+      per_probe_tested_at: {
+        builtin_google_cn: freshTs,
+        builtin_unlock_gemini: freshTs,
+      },
+    });
+    const cnRes = assessNodeAgainstGates(
+      makeNode(),
+      googleCnSnap,
+      ['site_unlocked("gemini") == 1', 'site_unlocked("google_ai") == 1'],
+      nowMs
+    );
+    assert.equal(cnRes.hasMeasuredFailure, true);
+    assert.equal(cnRes.allMeasuredAndPassed, false);
+    assert.equal(cnRes.failedReasons.length, 2);
+
+    const aliasRiskRes = assessNodeAgainstGates(
+      makeNode(),
+      proxyRiskSnap,
+      ['site_unlocked("gemini_aistudio") == 1'],
+      nowMs
+    );
+    assert.equal(aliasRiskRes.hasMeasuredFailure, true);
+    assert.equal(aliasRiskRes.allMeasuredAndPassed, false);
+    assert.ok(aliasRiskRes.failedReasons.some((r) => r.includes("出口代理风控")));
+
+    // Parenthesized / compound expressions must match simple gate branches (no bypass).
+    const compoundCnRes = assessNodeAgainstGates(
+      makeNode(),
+      googleCnSnap,
+      ['(site_unlocked("google_ai") == 1) && ok == 1', 'site_unlocked("gemini") == 1 && ok == 1'],
+      nowMs
+    );
+    assert.equal(compoundCnRes.hasMeasuredFailure, true);
+    assert.equal(compoundCnRes.allMeasuredAndPassed, false);
+    assert.equal(compoundCnRes.failedReasons.length, 2);
+
+    const oldTs = "2026-12-04T04:00:00Z";
+    const staleCompoundSnap = makeSnap({
+      tested_at: freshTs,
+      per_probe_tested_at: {
+        builtin_latency: freshTs,
+        builtin_google_cn: oldTs,
+        builtin_unlock_gemini: oldTs,
+      },
+    });
+    const staleCompoundRes = assessNodeAgainstGates(
+      makeNode(),
+      staleCompoundSnap,
+      ['(site_unlocked("gemini") == 1) && ok == 1'],
+      nowMs
+    );
+    assert.equal(staleCompoundRes.hasMeasuredFailure, false);
+    assert.equal(staleCompoundRes.allMeasuredAndPassed, false);
   });
 
   it("treats pure runtime-instability synthetic snapshots as untested in assessNodeAgainstGates and buildEvalContextForNode", () => {

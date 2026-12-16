@@ -8,7 +8,11 @@
  */
 
 import type { ProbeSnapshot, ProxyNode } from "../api/types.ts";
-import { resolveWindsurfUnlockDisplay } from "./aiUnlockDisplay.ts";
+import {
+  getGooglePurityState,
+  getNodeAiBadgeDisplays,
+  resolveWindsurfUnlockDisplay,
+} from "./aiUnlockDisplay.ts";
 import { MISSING_LATENCY_PENALTY_MS } from "./latencyDisplay.ts";
 import { hasRealProbeData } from "./probeSnapshotMerge.ts";
 
@@ -607,7 +611,8 @@ export function checkHardGate(gate: string, ctx: EvalContext): boolean {
 export function assessNodeAgainstGates(
   node: ProxyNode,
   snap: ProbeSnapshot | undefined,
-  hardGates: string[]
+  hardGates: string[],
+  nowMs: number = Date.now()
 ): NodeGateAssessment {
   if (hardGates.length === 0 || !snap || !hasRealProbeData(snap)) {
     return { hasMeasuredFailure: false, failedReasons: [], allMeasuredAndPassed: false };
@@ -616,14 +621,16 @@ export function assessNodeAgainstGates(
   const failedReasons: string[] = [];
   let untestedCount = 0;
   let lazyCtx: EvalContext | null = null;
+  let lazyAiBadges: ReturnType<typeof getNodeAiBadgeDisplays> | null = null;
 
   for (const gate of hardGates) {
     const compact = gate.replace(/\s+/g, "");
     if (compact === "google_clean==1") {
-      if (snap.google_clean === null || snap.google_clean === undefined) {
-        untestedCount += 1;
-      } else if (snap.google_clean === false) {
+      const purity = getGooglePurityState(snap, nowMs);
+      if (purity.state === "cn") {
         failedReasons.push("谷歌地区异常");
+      } else if (purity.state !== "clean") {
+        untestedCount += 1;
       }
       continue;
     }
@@ -648,12 +655,10 @@ export function assessNodeAgainstGates(
     const siteMatch = /^site_unlocked\(["']([^"']+)["']\)==1$/.exec(compact);
     if (siteMatch) {
       const siteKey = siteMatch[1];
-      if (
-        siteKey.toLowerCase() === "windsurf" ||
-        siteKey.toLowerCase() === "builtin_unlock_windsurf"
-      ) {
-        const ws = resolveWindsurfUnlockDisplay(snap);
-        if (ws.state === "untested" || ws.state === "legacy_retest") {
+      const lowerKey = siteKey.toLowerCase();
+      if (lowerKey === "windsurf" || lowerKey === "builtin_unlock_windsurf") {
+        const ws = resolveWindsurfUnlockDisplay(snap, nowMs);
+        if (ws.state === "untested" || ws.state === "legacy_retest" || ws.state === "stale") {
           untestedCount += 1;
         } else if (!ws.unlocked) {
           failedReasons.push(
@@ -663,35 +668,136 @@ export function assessNodeAgainstGates(
         continue;
       }
       const measured = lookupSiteUnlockedRaw(snap.unlocked_sites ?? {}, siteKey);
+      const canonicalAiKey =
+        lowerKey === "google_ai" || lowerKey === "gemini_aistudio" ? "gemini" : lowerKey;
       if (measured === null) {
         untestedCount += 1;
       } else if (measured === false) {
-        const label = SITE_FRIENDLY_NAMES[siteKey.toLowerCase()] ?? siteKey;
+        const label = SITE_FRIENDLY_NAMES[canonicalAiKey] ?? SITE_FRIENDLY_NAMES[lowerKey] ?? siteKey;
         failedReasons.push(`${label} 未解锁`);
+      } else if (
+        canonicalAiKey === "gemini" ||
+        canonicalAiKey === "chatgpt" ||
+        canonicalAiKey === "claude"
+      ) {
+        if (!lazyAiBadges) {
+          lazyAiBadges = getNodeAiBadgeDisplays(snap, nowMs);
+        }
+        const badge = lazyAiBadges.find((b) => b.id === canonicalAiKey);
+        if (
+          badge &&
+          (badge.state === "stale" || badge.state === "flaky" || badge.state === "untested")
+        ) {
+          untestedCount += 1;
+        } else if (badge && !badge.unlocked) {
+          const label = SITE_FRIENDLY_NAMES[canonicalAiKey] ?? SITE_FRIENDLY_NAMES[lowerKey] ?? siteKey;
+          failedReasons.push(
+            badge.state === "proxy_risk" ? `${label} 出口代理风控` : `${label} 受限不可用`
+          );
+        }
       }
       continue;
     }
-    // Custom / compound gate expression: neutrally allow untested keepalive_ok & ip_clean independently (matching Rust evaluator)
+    // Custom / compound gate expression: align badge semantics (google_clean + AI sites +
+    // Windsurf) with simple gate branches so parenthesized or combined expressions like
+    // `(site_unlocked("google_ai") == 1) && ok == 1` never bypass proxy_risk / Google-CN cascade
+    // or stale-pending classification.
     if (!lazyCtx) {
       lazyCtx = buildEvalContextForNode(node, snap);
     }
     let patchedVars = lazyCtx.vars;
-    let patched = false;
+    let patchedUnlocked = lazyCtx.unlockedSites;
+    let patchedVarsCopy = false;
+    let patchedUnlockedCopy = false;
+    const ensureVars = () => {
+      if (!patchedVarsCopy) {
+        patchedVars = { ...patchedVars };
+        patchedVarsCopy = true;
+      }
+    };
+    const ensureUnlocked = () => {
+      if (!patchedUnlockedCopy) {
+        patchedUnlocked = { ...patchedUnlocked };
+        patchedUnlockedCopy = true;
+      }
+    };
     if (
       (snap.keepalive_60s_ok === null || snap.keepalive_60s_ok === undefined) &&
       gate.includes("keepalive_ok")
     ) {
-      patchedVars = { ...patchedVars, keepalive_ok: 1 };
-      patched = true;
+      ensureVars();
+      patchedVars.keepalive_ok = 1;
     }
     if (
       (snap.ip_clean === null || snap.ip_clean === undefined) &&
       gate.includes("ip_clean")
     ) {
-      patchedVars = { ...patchedVars, ip_clean: 1 };
-      patched = true;
+      ensureVars();
+      patchedVars.ip_clean = 1;
     }
-    const evalCtx = patched ? { ...lazyCtx, vars: patchedVars } : lazyCtx;
+    if (/\bgoogle_clean\b/.test(gate)) {
+      const purity = getGooglePurityState(snap, nowMs);
+      ensureVars();
+      if (purity.state === "cn") {
+        patchedVars.google_clean = 0;
+      } else if (purity.state !== "clean") {
+        untestedCount += 1;
+        patchedVars.google_clean = 1;
+      } else {
+        patchedVars.google_clean = 1;
+      }
+    }
+    const compoundSiteRegex = /site_unlocked\s*\(\s*["']([^"']+)["']\s*\)/g;
+    let compoundMatch: RegExpExecArray | null;
+    while ((compoundMatch = compoundSiteRegex.exec(gate)) !== null) {
+      const refSite = compoundMatch[1];
+      const refLower = refSite.toLowerCase();
+      const canonical =
+        refLower === "google_ai" || refLower === "gemini_aistudio"
+          ? "gemini"
+          : refLower === "builtin_unlock_windsurf"
+            ? "windsurf"
+            : refLower;
+      if (canonical === "windsurf") {
+        const ws = resolveWindsurfUnlockDisplay(snap, nowMs);
+        ensureUnlocked();
+        if (ws.state === "untested" || ws.state === "legacy_retest" || ws.state === "stale") {
+          untestedCount += 1;
+          patchedUnlocked[refSite] = true;
+          patchedUnlocked.windsurf = true;
+        } else {
+          patchedUnlocked[refSite] = ws.unlocked;
+          patchedUnlocked.windsurf = ws.unlocked;
+        }
+      } else if (
+        canonical === "gemini" ||
+        canonical === "chatgpt" ||
+        canonical === "claude"
+      ) {
+        if (!lazyAiBadges) {
+          lazyAiBadges = getNodeAiBadgeDisplays(snap, nowMs);
+        }
+        const badge = lazyAiBadges.find((b) => b.id === canonical);
+        ensureUnlocked();
+        if (
+          !badge ||
+          badge.state === "stale" ||
+          badge.state === "flaky" ||
+          badge.state === "untested"
+        ) {
+          untestedCount += 1;
+          patchedUnlocked[refSite] = true;
+          patchedUnlocked[canonical] = true;
+        } else {
+          patchedUnlocked[refSite] = badge.unlocked;
+          patchedUnlocked[canonical] = badge.unlocked;
+        }
+      }
+    }
+    const evalCtx =
+      patchedVarsCopy || patchedUnlockedCopy
+        ? { ...lazyCtx, vars: patchedVars, unlockedSites: patchedUnlocked }
+        : lazyCtx;
     if (!checkHardGate(gate, evalCtx)) {
       failedReasons.push(gate);
     }

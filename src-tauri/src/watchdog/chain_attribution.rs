@@ -353,7 +353,16 @@ async fn collect(
         if !snapshot.matches_groups(&readback, &matrix.observed_groups)
             || !stable(st, expected, cfg_gen)
         {
-            return inconclusive("实际前置、云或业务组选择已变化，丢弃对照结果");
+            let changes = snapshot.describe_group_changes(&readback, &matrix.observed_groups);
+            let note = if changes.is_empty() {
+                "取证复核期间路由代次或探测状态已变化，丢弃对照结果".to_string()
+            } else {
+                format!(
+                    "实际前置、云或业务组选择已变化（{}），丢弃对照结果",
+                    changes.join("；")
+                )
+            };
+            return inconclusive(&note);
         }
         let mut upstream_selections: Vec<(String, String)> = routes
             .current

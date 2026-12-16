@@ -3,7 +3,14 @@ import assert from "node:assert/strict";
 // @ts-expect-error Node 24 built-in test runner (no @types/node in frontend tsconfig)
 import { describe, it } from "node:test";
 import type { ProbeSnapshot } from "../api/types.ts";
-import { getNodeAiBadgeDisplays } from "./aiUnlockDisplay.ts";
+import {
+  L1_UNLOCK_STALE_MS,
+  countVerifiedAiUnlocks,
+  formatGoogleRegionTooltip,
+  getGooglePurityState,
+  getNodeAiBadgeDisplays,
+  hasVerifiedAiUnlock,
+} from "./aiUnlockDisplay.ts";
 
 function makeSnap(patch: Partial<ProbeSnapshot> = {}): ProbeSnapshot {
   return {
@@ -146,5 +153,185 @@ describe("aiUnlockDisplay - 4-state real software badges", () => {
     });
     const badges = getNodeAiBadgeDisplays(snap);
     assert.ok(badges.every((b) => b.tone === "muted" && !b.measured && !b.unlocked));
+  });
+
+  it("downgrades >24h cached Google & AI green badges to muted stale even after a fresh latency test", () => {
+    const nowMs = Date.parse("2026-12-17T04:00:00Z");
+    const staleTs = "2026-12-04T04:00:00Z"; // 13 days ago
+    const freshLatencyTs = "2026-12-17T03:58:00Z"; // 2 minutes ago
+    const snap = makeSnap({
+      tested_at: freshLatencyTs,
+      per_probe_tested_at: {
+        builtin_latency: freshLatencyTs,
+        builtin_google_cn: staleTs,
+        builtin_unlock_gemini: staleTs,
+        builtin_unlock_chatgpt: staleTs,
+        builtin_unlock_claude: staleTs,
+        builtin_unlock_windsurf: staleTs,
+      },
+    });
+    const purity = getGooglePurityState(snap, nowMs);
+    assert.equal(purity.state, "stale_clean");
+    assert.ok((purity.staleAgeMs ?? 0) >= 13 * L1_UNLOCK_STALE_MS);
+    assert.match(formatGoogleRegionTooltip(snap, "TW", nowMs), /13 天前.*已超 24 小时/);
+
+    const badges = getNodeAiBadgeDisplays(snap, nowMs);
+    assert.deepEqual(
+      badges.map((b) => ({
+        id: b.id,
+        tone: b.tone,
+        state: b.state,
+        label: b.label,
+        unlocked: b.unlocked,
+        stale: b.stale,
+      })),
+      [
+        { id: "gemini", tone: "muted", state: "stale", label: "Gemini·旧", unlocked: false, stale: true },
+        { id: "chatgpt", tone: "muted", state: "stale", label: "GPT·旧", unlocked: false, stale: true },
+        { id: "claude", tone: "muted", state: "stale", label: "Claude·旧", unlocked: false, stale: true },
+        { id: "windsurf", tone: "muted", state: "stale", label: "WSF·旧", unlocked: false, stale: true },
+      ]
+    );
+    assert.equal(hasVerifiedAiUnlock(snap, nowMs), false);
+  });
+
+  it("respects exact 24h boundary: 23h59m stays green while 24h01m becomes stale", () => {
+    const baseTs = Date.parse("2026-12-16T00:00:00Z");
+    const snap = makeSnap({
+      per_probe_tested_at: {
+        builtin_google_cn: "2026-12-16T00:00:00Z",
+        builtin_unlock_gemini: "2026-12-16T00:00:00Z",
+        builtin_unlock_chatgpt: "2026-12-16T00:00:00Z",
+        builtin_unlock_claude: "2026-12-16T00:00:00Z",
+        builtin_unlock_windsurf: "2026-12-16T00:00:00Z",
+      },
+    });
+    const justFresh = baseTs + L1_UNLOCK_STALE_MS - 60_000;
+    const justStale = baseTs + L1_UNLOCK_STALE_MS + 60_000;
+    assert.equal(getGooglePurityState(snap, justFresh).state, "clean");
+    assert.equal(getNodeAiBadgeDisplays(snap, justFresh)[0].tone, "green");
+    assert.equal(getGooglePurityState(snap, justStale).state, "stale_clean");
+    assert.equal(getNodeAiBadgeDisplays(snap, justStale)[0].state, "stale");
+  });
+
+  it("suppresses Gemini green to amber flaky warning when recent_google_dirty_count > 0", () => {
+    const nowMs = Date.parse("2026-12-17T04:00:00Z");
+    const snap = makeSnap({
+      google_clean: true,
+      recent_google_dirty_count: 3,
+      last_google_dirty_at: "2026-12-17T03:09:06Z",
+      per_probe_tested_at: {
+        builtin_google_cn: "2026-12-17T03:55:00Z",
+        builtin_unlock_gemini: "2026-12-17T03:55:00Z",
+      },
+    });
+    assert.equal(getGooglePurityState(snap, nowMs).state, "flaky");
+    const gemini = getNodeAiBadgeDisplays(snap, nowMs).find((b) => b.id === "gemini")!;
+    assert.equal(gemini.tone, "amber");
+    assert.equal(gemini.state, "flaky");
+    assert.equal(gemini.label, "Gemini·偶送中");
+    assert.equal(gemini.unlocked, false);
+    assert.match(gemini.tooltip, /API LOCATION/);
+  });
+
+  it("never whitewashes stale blocked or proxy_risk badges into muted stale", () => {
+    const nowMs = Date.parse("2026-12-17T04:00:00Z");
+    const oldTs = "2026-12-01T00:00:00Z";
+    const blockedSnap = makeSnap({
+      google_clean: false,
+      unlocked_sites: { gemini: false, chatgpt: false, claude: false, windsurf: false },
+      per_probe_tested_at: {
+        builtin_google_cn: oldTs,
+        builtin_unlock_gemini: oldTs,
+        builtin_unlock_chatgpt: oldTs,
+        builtin_unlock_claude: oldTs,
+        builtin_unlock_windsurf: oldTs,
+      },
+    });
+    assert.equal(getGooglePurityState(blockedSnap, nowMs).state, "cn");
+    assert.ok(getNodeAiBadgeDisplays(blockedSnap, nowMs).every((b) => b.tone === "red" && b.state === "blocked"));
+  });
+
+  it("treats invalid, future (>5m), NaN now, or L0-only missing-key maps as stale instead of fresh", () => {
+    const nowMs = Date.parse("2026-12-17T04:00:00Z");
+    const invalidTsSnap = makeSnap({
+      google_clean: true,
+      unlocked_sites: { gemini: true, chatgpt: true, claude: true, windsurf: true },
+      per_probe_tested_at: {
+        builtin_google_cn: "not-a-timestamp",
+        builtin_unlock_gemini: "not-a-timestamp",
+        builtin_unlock_chatgpt: "2026-12-19T04:00:00Z", // 2 days in the future
+        builtin_unlock_claude: "2026-12-17T03:58:00Z",
+        builtin_unlock_windsurf: "2026-12-18T00:00:00Z", // future
+      },
+    });
+    assert.equal(getGooglePurityState(invalidTsSnap, nowMs).state, "stale_clean");
+    const badges = getNodeAiBadgeDisplays(invalidTsSnap, nowMs);
+    assert.equal(badges.find((b) => b.id === "gemini")?.state, "stale");
+    assert.equal(badges.find((b) => b.id === "chatgpt")?.state, "stale");
+    assert.equal(badges.find((b) => b.id === "claude")?.state, "clean");
+    assert.equal(badges.find((b) => b.id === "windsurf")?.state, "stale");
+
+    // Populated map with only fresh L0 latency lacks L1 timestamp proof -> stale
+    const l0OnlyMapSnap = makeSnap({
+      google_clean: true,
+      unlocked_sites: { gemini: true, chatgpt: true, claude: true, windsurf: true },
+      per_probe_tested_at: {
+        builtin_latency: "2026-12-17T03:59:00Z",
+      },
+    });
+    assert.equal(getGooglePurityState(l0OnlyMapSnap, nowMs).state, "stale_clean");
+    assert.equal(countVerifiedAiUnlocks(l0OnlyMapSnap, nowMs), 0);
+    assert.equal(getGooglePurityState(l0OnlyMapSnap, Number.NaN).state, "stale_clean");
+  });
+
+  it("still marks flaky and suppresses Gemini green when google_clean is null but recent_google_dirty_count > 0", () => {
+    const nowMs = Date.parse("2026-12-17T04:00:00Z");
+    const snap = makeSnap({
+      google_clean: null,
+      recent_google_dirty_count: 2,
+      unlocked_sites: { gemini: true, chatgpt: true, claude: true, windsurf: true },
+      per_probe_tested_at: {
+        builtin_unlock_gemini: "2026-12-17T03:58:00Z",
+        builtin_unlock_chatgpt: "2026-12-17T03:58:00Z",
+        builtin_unlock_claude: "2026-12-17T03:58:00Z",
+        builtin_unlock_windsurf: "2026-12-17T03:58:00Z",
+      },
+    });
+    assert.equal(getGooglePurityState(snap, nowMs).state, "flaky");
+    const gemini = getNodeAiBadgeDisplays(snap, nowMs).find((b) => b.id === "gemini")!;
+    assert.equal(gemini.state, "flaky");
+    assert.equal(gemini.unlocked, false);
+    assert.equal(countVerifiedAiUnlocks(snap, nowMs), 3);
+  });
+
+  it("requires every claimed positive L1 probe timestamp in a non-empty per_probe_tested_at map", () => {
+    const nowMs = Date.parse("2026-12-17T04:00:00Z");
+    const freshTs = "2026-12-17T03:58:00Z";
+    const missingGoogleTs = makeSnap({
+      google_clean: true,
+      unlocked_sites: { gemini: true },
+      per_probe_tested_at: {
+        builtin_unlock_gemini: freshTs,
+      },
+    });
+    assert.equal(getGooglePurityState(missingGoogleTs, nowMs).state, "stale_clean");
+    assert.equal(
+      getNodeAiBadgeDisplays(missingGoogleTs, nowMs).find((b) => b.id === "gemini")?.state,
+      "stale"
+    );
+
+    const missingGeminiTs = makeSnap({
+      google_clean: true,
+      unlocked_sites: { gemini: true },
+      per_probe_tested_at: {
+        builtin_google_cn: freshTs,
+      },
+    });
+    assert.equal(getGooglePurityState(missingGeminiTs, nowMs).state, "clean");
+    assert.equal(
+      getNodeAiBadgeDisplays(missingGeminiTs, nowMs).find((b) => b.id === "gemini")?.state,
+      "stale"
+    );
   });
 });

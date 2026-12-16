@@ -522,6 +522,8 @@ impl Default for DnsConfig {
                 "dns.msftncsi.com".to_string(),
                 "connectivitycheck.platform.hicloud.com".to_string(),
                 "connect.rom.miui.com".to_string(),
+                "+.argotunnel.com".to_string(),
+                "+.cftunnel.com".to_string(),
             ],
             default_nameserver: default_direct_nameserver(),
             direct_nameserver: default_direct_nameserver(),

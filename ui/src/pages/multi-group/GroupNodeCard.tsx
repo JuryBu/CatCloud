@@ -6,6 +6,7 @@ import {
   type AiBadgeTone,
   formatGoogleRegionTooltip,
   getAiBadgeToneClass,
+  getGooglePurityState,
   getNodeAiBadgeDisplays,
 } from "../../utils/aiUnlockDisplay";
 import { assessNodeAgainstGates } from "../../utils/formulaEvaluator";
@@ -39,7 +40,10 @@ export function formatMultiplierLabel(multiplier: number): string {
   return Number.isInteger(multiplier) ? `${multiplier}x` : `${Number(multiplier.toFixed(2))}x`;
 }
 
-export function extractCardAiDots(snap: ProbeSnapshot | undefined): Array<{
+export function extractCardAiDots(
+  snap: ProbeSnapshot | undefined,
+  nowMs: number = Date.now()
+): Array<{
   id: string;
   label: string;
   short: string;
@@ -47,10 +51,12 @@ export function extractCardAiDots(snap: ProbeSnapshot | undefined): Array<{
   isLegacy: boolean;
 }> {
   if (!snap) return [];
-  return getNodeAiBadgeDisplays(snap)
+  return getNodeAiBadgeDisplays(snap, nowMs)
     .filter(
       (b) =>
         b.unlocked ||
+        b.state === "flaky" ||
+        b.state === "stale" ||
         b.state === "proxy_risk" ||
         b.windsurfState === "legacy_retest"
     )
@@ -59,7 +65,7 @@ export function extractCardAiDots(snap: ProbeSnapshot | undefined): Array<{
       label: b.tooltip,
       short: b.dotLabel,
       tone: b.tone,
-      isLegacy: b.windsurfState === "legacy_retest",
+      isLegacy: b.windsurfState === "legacy_retest" || b.state === "stale",
     }));
 }
 
@@ -183,10 +189,10 @@ export const GroupNodeCard = memo(function GroupNodeCard({
   const testedAtMs = resolveLatencyTestedAtMs(snap, healthHint, resolvedLat);
   const testedRelative = formatRelativeTestedAt(testedAtMs, lang, nowMs);
   const gateEval = useMemo(
-    () => assessNodeAgainstGates(node, snap, hardGates),
-    [node, snap, hardGates]
+    () => assessNodeAgainstGates(node, snap, hardGates, nowMs),
+    [node, snap, hardGates, nowMs]
   );
-  const aiDots = useMemo(() => extractCardAiDots(snap), [snap]);
+  const aiDots = useMemo(() => extractCardAiDots(snap, nowMs), [snap, nowMs]);
   const preaccelDisp = useMemo(
     () =>
       preaccelEnabled && hasEnabledRelay
@@ -354,32 +360,52 @@ export const GroupNodeCard = memo(function GroupNodeCard({
           <span className="cc-mono text-[10px] text-[var(--muted)]/80">1x</span>
         )}
 
-        {snap?.google_clean === true && (snap.recent_google_dirty_count ?? 0) === 0 && (
-          <span
-            title={formatGoogleRegionTooltip(snap, regionCode)}
-            className="rounded-full bg-[var(--green-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--green)]"
-          >
-            谷歌正常
-          </span>
-        )}
-        {snap?.google_clean === true && (snap.recent_google_dirty_count ?? 0) > 0 && (
-          <span
-            title={formatGoogleRegionTooltip(snap, regionCode)}
-            className="rounded-full bg-[var(--amber-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--amber)]"
-          >
-            {formatI18nTemplate(dict.home.googleFlakyBadge, {
-              count: snap.recent_google_dirty_count ?? 0,
-            })}
-          </span>
-        )}
-        {snap?.google_clean === false && (
-          <span
-            title={formatGoogleRegionTooltip(snap, regionCode)}
-            className="rounded-full bg-[var(--red-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--red)]"
-          >
-            送中
-          </span>
-        )}
+        {(() => {
+          const gp = getGooglePurityState(snap, nowMs);
+          if (gp.state === "clean") {
+            return (
+              <span
+                title={formatGoogleRegionTooltip(snap, regionCode, nowMs)}
+                className="rounded-full bg-[var(--green-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--green)]"
+              >
+                谷歌正常
+              </span>
+            );
+          }
+          if (gp.state === "stale_clean") {
+            return (
+              <span
+                title={formatGoogleRegionTooltip(snap, regionCode, nowMs)}
+                className="rounded-full border border-dashed border-[var(--line-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--muted)]"
+              >
+                谷歌旧标
+              </span>
+            );
+          }
+          if (gp.state === "flaky") {
+            return (
+              <span
+                title={formatGoogleRegionTooltip(snap, regionCode, nowMs)}
+                className="rounded-full bg-[var(--amber-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--amber)]"
+              >
+                {formatI18nTemplate(dict.home.googleFlakyBadge, {
+                  count: gp.recentDirtyCount,
+                })}
+              </span>
+            );
+          }
+          if (gp.state === "cn") {
+            return (
+              <span
+                title={formatGoogleRegionTooltip(snap, regionCode)}
+                className="rounded-full bg-[var(--red-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--red)]"
+              >
+                送中
+              </span>
+            );
+          }
+          return null;
+        })()}
         {snap?.google_risk_mismatch && (
           <span
             className="rounded-full bg-[var(--amber-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--amber)]"

@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 use catcloud_core::config;
 use catcloud_core::core_adapter::ReloadLevel;
+use catcloud_core::core_adapter::SINGLE_NODE_GROUP_NAME;
 use catcloud_core::models::AppConfig;
 use catcloud_core::models::RouteTargetMode;
 use catcloud_core::process_guard::ConfigReloadAck;
@@ -24,7 +26,10 @@ use crate::commands::core_lifecycle::prewarm_domestic_im_bypass_cache_if_needed;
 use crate::commands::core_lifecycle::start_core_internal;
 use crate::commands::core_lifecycle::stop_core_locked;
 use crate::commands::core_lifecycle::trigger_reload_if_running_impl;
-use crate::commands::groups_strategy::switch_next_best_internal;
+use crate::commands::groups_strategy::{
+    PrevMainRouteSnapshot, resolve_prev_main_route_close_spec, snapshot_prev_main_route,
+    switch_next_best_internal,
+};
 use crate::commands::state::AppState;
 use crate::commands::state::current_unix_ms;
 use crate::commands::state::prune_node_health_pool_from_db;
@@ -264,6 +269,12 @@ pub async fn apply_disk_config_hot_reload_internal(
     };
 
     let old_cfg = state.snapshot_config();
+    let (_, old_topology) = state.routing_snapshot();
+    let prev_main_route = state
+        .storage
+        .lock()
+        .ok()
+        .and_then(|db| snapshot_prev_main_route(&old_cfg, &db, &old_topology));
     let enabled_relay_ids: HashSet<String> = state
         .storage
         .lock()
@@ -560,6 +571,65 @@ pub async fn apply_disk_config_hot_reload_internal(
     let final_cfg = state.snapshot_config();
     let final_rt = state.snapshot_runtime();
     let now_core_running = final_rt.running || state.adapter.has_live_controller().await;
+    // When a same-session L2 hot-reload switches the effective primary outbound route (Single <-> Group,
+    // Single A -> Single B, or Group A -> Group B), drain ONLY the departed route's lingering
+    // connections (scoped to the exact previous proxy name when staying inside `单节点直选` so fresh
+    // connections on the new node are NEVER disturbed), with planned-close storm suppression and a
+    // bounded timeout so CLI reload ACKs never stall.
+    if was_core_running
+        && ack_applied
+        && now_core_running
+        && ack_level.as_deref() == Some("l2_hot_reload")
+    {
+        let (_, new_topology) = state.routing_snapshot();
+        let next_main_route = state
+            .storage
+            .lock()
+            .ok()
+            .and_then(|db| snapshot_prev_main_route(&final_cfg, &db, &new_topology));
+        if let Some((old_group, old_node)) = resolve_external_reload_close_spec(
+            prev_main_route.as_ref(),
+            next_main_route.as_ref(),
+        ) {
+            state.suppress_planned_closes();
+            match tokio::time::timeout(
+                Duration::from_millis(1800),
+                state.adapter.close_connections_for_group_or_node(
+                    Some(old_group.as_str()),
+                    old_node.as_deref(),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(closed)) if closed > 0 => {
+                    state.log_app_event(
+                        "info",
+                        "热重载",
+                        &format!(
+                            "外部热重载已切换主路由，已清理原路由「{old_group}」残留旧连接 {closed} 条"
+                        ),
+                    );
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    state.log_app_event(
+                        "warning",
+                        "热重载",
+                        &format!("外部热重载后清理原路由「{old_group}」旧连接失败：{err}"),
+                    );
+                }
+                Err(_) => {
+                    state.log_app_event(
+                        "warning",
+                        "热重载",
+                        &format!(
+                            "外部热重载后清理原路由「{old_group}」旧连接超时（1.8s），已先返回热切确认"
+                        ),
+                    );
+                }
+            }
+        }
+    }
     let now_tun_active = is_live_tun_active(state, &final_cfg, &final_rt, now_core_running);
     if !final_cfg.preaccel.wants_standalone_windivert() || enabled_relay_ids.is_empty() {
         if state.global_preaccel.status().running
@@ -625,5 +695,109 @@ pub async fn apply_disk_config_hot_reload_internal(
     };
     persist_ack(&ack);
     Ok(ack)
+}
+
+pub(in crate::commands) fn resolve_external_reload_close_spec(
+    prev: Option<&PrevMainRouteSnapshot>,
+    next: Option<&PrevMainRouteSnapshot>,
+) -> Option<(String, Option<String>)> {
+    let prev = prev?;
+    let next = next?;
+    let spec = resolve_prev_main_route_close_spec(
+        prev,
+        next.route_mode,
+        &next.group_name,
+        next.active_node_id.as_deref(),
+    )?;
+    // Safety guard: when staying on `SINGLE_NODE_GROUP_NAME` (Single A -> Single B), NEVER sweep
+    // with `node_filter = None` OR when the new node B reuses the exact same compiled proxy name as
+    // A (e.g. cross-subscription duplicate display name after deleting A's subscription), which
+    // could close newly established connections on B.
+    if prev.route_mode == RouteTargetMode::Single
+        && next.route_mode == RouteTargetMode::Single
+        && spec.0 == SINGLE_NODE_GROUP_NAME
+        && (spec.1.is_none()
+            || (prev.active_proxy_name.is_some()
+                && prev.active_proxy_name == next.active_proxy_name))
+    {
+        return None;
+    }
+    Some(spec)
+}
+
+#[cfg(test)]
+mod external_reload_single_cleanup_tests {
+    use super::*;
+
+    fn mk_single(id: &str, proxy_name: Option<&str>) -> PrevMainRouteSnapshot {
+        PrevMainRouteSnapshot {
+            route_mode: RouteTargetMode::Single,
+            group_name: SINGLE_NODE_GROUP_NAME.to_string(),
+            independent_routing: false,
+            active_node_id: Some(id.to_string()),
+            active_proxy_name: proxy_name.map(str::to_string),
+        }
+    }
+
+    fn mk_group(name: &str, active_id: &str, proxy_name: &str) -> PrevMainRouteSnapshot {
+        PrevMainRouteSnapshot {
+            route_mode: RouteTargetMode::Group,
+            group_name: name.to_string(),
+            independent_routing: false,
+            active_node_id: Some(active_id.to_string()),
+            active_proxy_name: Some(proxy_name.to_string()),
+        }
+    }
+
+    #[test]
+    fn closes_departed_route_accurately_without_sweeping_new_single_node_connections() {
+        let single_a = mk_single("node-jp", Some("JP-01"));
+        let single_a_no_name = mk_single("node-jp", None);
+        let single_b = mk_single("node-tw", Some("TW-01"));
+        let group_tw = mk_group("台湾多选组", "node-tw", "TW-01");
+        let group_same_exit = mk_group("台湾多选组", "node-jp", "JP-01");
+        let group_jp = mk_group("日本备用组", "node-jp2", "JP-02");
+
+        // Single A -> Group (different exit): drains old SINGLE_NODE_GROUP_NAME.
+        assert_eq!(
+            resolve_external_reload_close_spec(Some(&single_a), Some(&group_tw)),
+            Some((SINGLE_NODE_GROUP_NAME.to_string(), None))
+        );
+        // Single A -> Single B: strictly narrows close to old proxy name "JP-01" (never None).
+        assert_eq!(
+            resolve_external_reload_close_spec(Some(&single_a), Some(&single_b)),
+            Some((SINGLE_NODE_GROUP_NAME.to_string(), Some("JP-01".to_string())))
+        );
+        // Single A (unknown proxy name) -> Single B: refuses wildcard sweep that could hit B.
+        assert_eq!(
+            resolve_external_reload_close_spec(Some(&single_a_no_name), Some(&single_b)),
+            None
+        );
+        // Cross-subscription Single A -> Single B reusing identical compiled proxy name "JP-01":
+        // refuses name-based close so newly opened connections on B are never interrupted.
+        let single_b_same_name = mk_single("node-jp-other-sub", Some("JP-01"));
+        assert_eq!(
+            resolve_external_reload_close_spec(Some(&single_a), Some(&single_b_same_name)),
+            None
+        );
+        // Same exit node (Single A -> Single A or Single A -> Group with same exit A): no close.
+        assert_eq!(
+            resolve_external_reload_close_spec(Some(&single_a), Some(&single_a)),
+            None
+        );
+        assert_eq!(
+            resolve_external_reload_close_spec(Some(&single_a), Some(&group_same_exit)),
+            None
+        );
+        // Symmetric Group -> Single & Group A -> Group B transitions.
+        assert_eq!(
+            resolve_external_reload_close_spec(Some(&group_tw), Some(&single_a)),
+            Some(("台湾多选组".to_string(), None))
+        );
+        assert_eq!(
+            resolve_external_reload_close_spec(Some(&group_tw), Some(&group_jp)),
+            Some(("台湾多选组".to_string(), None))
+        );
+    }
 }
 

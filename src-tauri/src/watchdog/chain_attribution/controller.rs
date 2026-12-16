@@ -39,6 +39,31 @@ pub(super) struct ControllerSnapshot {
     pub proxies: HashMap<String, ProxyView>,
 }
 
+fn truncate_proxy_name_for_note(name: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let mut iter = name.chars();
+    let prefix: String = iter.by_ref().take(MAX_CHARS).collect();
+    if iter.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn format_raw_selection_for_note(view: &ProxyView) -> String {
+    match view.now.as_deref() {
+        None => "<未选中>".to_string(),
+        Some(raw) => {
+            let safe = truncate_proxy_name_for_note(raw);
+            if view.all.iter().any(|m| m == raw) {
+                safe
+            } else {
+                format!("{safe}(非现成员)")
+            }
+        }
+    }
+}
+
 impl ControllerSnapshot {
     pub(super) fn matches_groups(&self, after: &Self, names: &HashSet<String>) -> bool {
         names.iter().all(|name| {
@@ -49,6 +74,51 @@ impl ControllerSnapshot {
                     .is_some_and(|current| before == current)
             })
         })
+    }
+
+    pub(super) fn describe_group_changes(&self, after: &Self, names: &HashSet<String>) -> Vec<String> {
+        let mut sorted: Vec<&String> = names.iter().collect();
+        sorted.sort();
+        let mut changes = Vec::new();
+        for name in sorted {
+            let safe_group = truncate_proxy_name_for_note(name);
+            match (self.proxies.get(name), after.proxies.get(name)) {
+                (Some(before), Some(current)) if before == current => {}
+                (Some(before), Some(current)) => {
+                    if before.now != current.now {
+                        changes.push(format!(
+                            "{safe_group}: {} → {}",
+                            format_raw_selection_for_note(before),
+                            format_raw_selection_for_note(current),
+                        ));
+                    } else if before.kind != current.kind {
+                        changes.push(format!(
+                            "{safe_group}: 类型变更({}→{})",
+                            truncate_proxy_name_for_note(&before.kind),
+                            truncate_proxy_name_for_note(&current.kind),
+                        ));
+                    } else {
+                        changes.push(format!("{safe_group}: 成员列表已变化"));
+                    }
+                }
+                (Some(before), None) => {
+                    changes.push(format!(
+                        "{safe_group}: 已移除(原={})",
+                        format_raw_selection_for_note(before),
+                    ));
+                }
+                (None, Some(current)) => {
+                    changes.push(format!(
+                        "{safe_group}: 新增(现={})",
+                        format_raw_selection_for_note(current),
+                    ));
+                }
+                (None, None) => {
+                    changes.push(format!("{safe_group}: 快照缺失"));
+                }
+            }
+        }
+        changes
     }
 }
 
@@ -251,5 +321,52 @@ mod tests {
 
         let both_unknown = combine_delays(DelayResult::Unknown, DelayResult::Unknown);
         assert_eq!(both_unknown.status, SegmentStatus::NotProbed);
+    }
+
+    #[test]
+    fn describe_group_changes_formats_selection_and_removal_diffs_deterministically() {
+        let mut before_map = HashMap::new();
+        before_map.insert(
+            "🔄 预加速自动双活".to_string(),
+            ProxyView {
+                kind: "Fallback".to_string(),
+                now: Some("杭州443".to_string()),
+                all: vec!["杭州443".to_string(), "上海443".to_string()],
+            },
+        );
+        before_map.insert(
+            "台湾多选组".to_string(),
+            ProxyView {
+                kind: "Selector".to_string(),
+                now: Some("TW-01".to_string()),
+                all: vec!["TW-01".to_string()],
+            },
+        );
+        let mut after_map = HashMap::new();
+        after_map.insert(
+            "🔄 预加速自动双活".to_string(),
+            ProxyView {
+                kind: "Fallback".to_string(),
+                now: Some("上海443".to_string()),
+                all: vec!["杭州443".to_string(), "上海443".to_string()],
+            },
+        );
+        after_map.insert(
+            "台湾多选组".to_string(),
+            ProxyView {
+                kind: "Selector".to_string(),
+                now: Some("TW-01".to_string()),
+                all: vec!["TW-01".to_string()],
+            },
+        );
+        let before = ControllerSnapshot { proxies: before_map };
+        let after = ControllerSnapshot { proxies: after_map };
+        let mut names = HashSet::new();
+        names.insert("🔄 预加速自动双活".to_string());
+        names.insert("台湾多选组".to_string());
+
+        assert!(!before.matches_groups(&after, &names));
+        let diffs = before.describe_group_changes(&after, &names);
+        assert_eq!(diffs, vec!["🔄 预加速自动双活: 杭州443 → 上海443".to_string()]);
     }
 }

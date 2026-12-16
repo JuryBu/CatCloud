@@ -264,8 +264,9 @@ const MOCK_UNLOCKED_ALL: Record<string, boolean> = {
   claude: true,
   windsurf: true,
 };
+const MOCK_FRESH_TESTED_AT = new Date(Date.now() - 2 * 60_000).toISOString();
 const MOCK_PROBE_BASE = {
-  tested_at: "2026-11-23T04:48:00+08:00",
+  tested_at: MOCK_FRESH_TESTED_AT,
   ok: true,
   loss_pct: 0,
   google_clean: true,
@@ -306,6 +307,11 @@ const makeMockProbe = (
     builtin_latency: MOCK_PROBE_BASE.tested_at,
     builtin_upload: MOCK_PROBE_BASE.tested_at,
     builtin_download: MOCK_PROBE_BASE.tested_at,
+    builtin_google_cn: MOCK_PROBE_BASE.tested_at,
+    builtin_unlock_gemini: MOCK_PROBE_BASE.tested_at,
+    builtin_unlock_chatgpt: MOCK_PROBE_BASE.tested_at,
+    builtin_unlock_claude: MOCK_PROBE_BASE.tested_at,
+    builtin_unlock_windsurf: MOCK_PROBE_BASE.tested_at,
   },
 });
 

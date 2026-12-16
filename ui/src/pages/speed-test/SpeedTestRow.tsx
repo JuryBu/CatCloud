@@ -36,6 +36,7 @@ import {
   formatGoogleRegionTooltip,
   formatIpPurityBadge,
   getAiBadgeToneClass,
+  getGooglePurityState,
   getNodeAiBadgeDisplays,
 } from "../../utils/aiUnlockDisplay";
 import {
@@ -579,6 +580,7 @@ function SpeedTestRowInner({
         ? true
         : undefined;
   const aiBadges = getNodeAiBadgeDisplays(snap);
+  const googlePurity = getGooglePurityState(snap);
   const hasUnlockData = Boolean(
     snap &&
       (Object.keys(snap.unlocked_sites ?? {}).length > 0 ||
@@ -1044,19 +1046,26 @@ function SpeedTestRowInner({
         title={formatGoogleRegionTooltip(snap, regionCode)}
       >
         <div className="flex flex-col items-start gap-1">
-          {snap?.google_clean === true && (snap.recent_google_dirty_count ?? 0) > 0 ? (
+          {googlePurity.state === "flaky" ? (
             <span className="inline-flex items-center gap-0.5 whitespace-nowrap rounded-full bg-[var(--amber-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--amber)]">
               <AlertTriangle className="h-3 w-3 shrink-0" />
               {formatI18nTemplate(dict.home.googleFlakyShortBadge, {
-                count: snap.recent_google_dirty_count ?? 0,
+                count: googlePurity.recentDirtyCount,
               })}
             </span>
-          ) : snap?.google_clean === true ? (
+          ) : googlePurity.state === "clean" ? (
             <span className="inline-flex items-center gap-0.5 whitespace-nowrap rounded-full bg-[var(--green-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--green)]">
               <CheckCircle2 className="h-3 w-3 shrink-0" />
               正常
             </span>
-          ) : snap?.google_clean === false ? (
+          ) : googlePurity.state === "stale_clean" ? (
+            <span
+              data-testid="speedtest-google-stale-badge"
+              className="inline-flex items-center gap-0.5 whitespace-nowrap rounded-full border border-dashed border-[var(--line-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--muted)]"
+            >
+              旧·正常
+            </span>
+          ) : googlePurity.state === "cn" ? (
             <span className="inline-flex items-center gap-0.5 whitespace-nowrap rounded-full bg-[var(--red-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--red)]">
               <XCircle className="h-3 w-3 shrink-0" />
               送中
@@ -1082,7 +1091,8 @@ function SpeedTestRowInner({
         {hasUnlockData ? (
           <div className="grid w-full grid-cols-2 gap-0.5">
             {aiBadges.map((badge) => {
-              const isLegacy = badge.windsurfState === "legacy_retest";
+              const isLegacy =
+                badge.windsurfState === "legacy_retest" || badge.state === "stale";
               const isDimmed =
                 !isLegacy &&
                 badge.tone === "muted" &&
@@ -1093,6 +1103,7 @@ function SpeedTestRowInner({
               return (
                 <span
                   key={badge.id}
+                  data-ai-state={badge.state}
                   title={badge.tooltip}
                   className={`truncate whitespace-nowrap rounded-md px-0.5 py-0.5 text-center text-[9.5px] font-medium leading-tight ${toneCls} ${
                     isDimmed ? "opacity-55" : ""

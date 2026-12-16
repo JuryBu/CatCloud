@@ -1321,6 +1321,7 @@ pub fn compile_mihomo_config_with_tun_excludes(
     let mut applied_override_patch = false;
     let mut override_explicit_route_exclude = false;
     let mut override_explicit_tun_inet4 = false;
+    let mut override_explicit_fake_ip_filter = false;
     if matches!(
         cfg.rules_override.override_mode,
         OverrideMode::MergePatch | OverrideMode::Both
@@ -1345,6 +1346,9 @@ pub fn compile_mihomo_config_with_tun_excludes(
             if override_yaml_specifies_tun_inet4_address(&patch_yaml) {
                 override_explicit_tun_inet4 = true;
             }
+            if override_yaml_specifies_dns_fake_ip_filter(&patch_yaml) {
+                override_explicit_fake_ip_filter = true;
+            }
             final_value = apply_yaml_merge_patch(&final_value, &patch_yaml)?;
             applied_override_patch = true;
         }
@@ -1365,6 +1369,9 @@ pub fn compile_mihomo_config_with_tun_excludes(
         if override_yaml_specifies_tun_inet4_address(inline_yaml) {
             override_explicit_tun_inet4 = true;
         }
+        if override_yaml_specifies_dns_fake_ip_filter(inline_yaml) {
+            override_explicit_fake_ip_filter = true;
+        }
         final_value = apply_yaml_merge_patch(&final_value, inline_yaml).map_err(|e| {
             CatError::Validation(format!(
                 "内联 YAML 覆写片段应用失败（基础配置未被破坏）：{e}"
@@ -1375,8 +1382,15 @@ pub fn compile_mihomo_config_with_tun_excludes(
 
     // Re-prepend mandatory anti-loop, isolated probe core bypass, and private LAN/DNS safety rules
     // at the top of final `rules` so RFC 7396 sequence replacement can never wipe the safety base.
+    // Likewise re-enforce mandatory anti-loop & tunnel edge entries in `dns.fake-ip-filter`.
     if applied_override_patch {
         enforce_mandatory_safety_rules_at_top(&mut final_value, &mandatory_safety_rules);
+        super::proxies_net::enforce_mandatory_fake_ip_filters(
+            &mut final_value,
+            &anti_loop_fake_ip_domains,
+            input.extra_fake_ip_filters,
+            override_explicit_fake_ip_filter,
+        );
     }
 
     // Re-scan final `proxies[].dialer-proxy` and `proxy-providers.*.override.dialer-proxy` after
@@ -1815,6 +1829,22 @@ pub(crate) fn override_yaml_specifies_tun_route_exclude(raw_yaml: &str) -> bool 
         .and_then(|root| root.get("tun"))
         .and_then(Value::as_mapping)
         .is_some_and(|tun| tun.contains_key("route-exclude-address"))
+}
+
+pub(crate) fn override_yaml_specifies_dns_fake_ip_filter(raw_yaml: &str) -> bool {
+    let trimmed = raw_yaml.strip_prefix('\u{feff}').unwrap_or(raw_yaml).trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(mut parsed) = serde_yaml_ng::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    let _ = parsed.apply_merge();
+    parsed
+        .as_mapping()
+        .and_then(|root| root.get("dns"))
+        .and_then(Value::as_mapping)
+        .is_some_and(|dns| dns.contains_key("fake-ip-filter"))
 }
 
 /// Returns `true` when the user's configured override merge file or inline YAML explicitly sets

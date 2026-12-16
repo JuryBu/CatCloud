@@ -507,19 +507,19 @@ pub(in crate::commands) fn rank_switch_next_group_candidates<'a>(
 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PrevMainRouteSnapshot {
-    pub(super) route_mode: RouteTargetMode,
-    pub(super) group_name: String,
-    pub(super) independent_routing: bool,
-    pub(super) active_node_id: Option<String>,
-    pub(super) active_proxy_name: Option<String>,
+pub(in crate::commands) struct PrevMainRouteSnapshot {
+    pub(in crate::commands) route_mode: RouteTargetMode,
+    pub(in crate::commands) group_name: String,
+    pub(in crate::commands) independent_routing: bool,
+    pub(in crate::commands) active_node_id: Option<String>,
+    pub(in crate::commands) active_proxy_name: Option<String>,
 }
 
 /// Determine which lingering connections on the previous main route must be closed when the
 /// user switches the primary outbound route (Single <-> Group, Group A -> Group B, or Single A -> B).
 /// Returns `Some((group_name, optional_node_name))` only when the effective exit node actually changes,
 /// and never closes connections belonging to unrelated `independent_routing` groups.
-pub(super) fn resolve_prev_main_route_close_spec(
+pub(in crate::commands) fn resolve_prev_main_route_close_spec(
     prev: &PrevMainRouteSnapshot,
     next_mode: RouteTargetMode,
     next_group_name: &str,
@@ -562,7 +562,7 @@ pub(super) fn resolve_prev_main_route_close_spec(
     }
 }
 
-fn snapshot_prev_main_route(
+pub(in crate::commands) fn snapshot_prev_main_route(
     prev_cfg: &AppConfig,
     db: &catcloud_core::storage::Storage,
     topology: &CompiledRoutingTopology,
@@ -1627,7 +1627,7 @@ pub(in crate::commands) fn rank_switch_to_clean_single_candidates<'a>(
     health_pool: &NodeHealthPool,
     now: Instant,
 ) -> Vec<&'a ProxyNode> {
-    let mut candidates: Vec<(u8, u8, u8, f64, usize, &ProxyNode)> = nodes
+    let mut candidates: Vec<(u8, u8, u8, u8, u8, f64, usize, &ProxyNode)> = nodes
         .iter()
         .enumerate()
         .filter(|(_, n)| n.enabled && prev_id != Some(n.id.as_str()))
@@ -1647,7 +1647,20 @@ pub(in crate::commands) fn rank_switch_to_clean_single_candidates<'a>(
                     return None;
                 }
             }
+            // Known L0-offline nodes (`snap.ok == false`) must ALWAYS rank behind reachable or
+            // untested nodes regardless of historical purity tier.
+            let l0_failed_tier = if real_snap.is_some_and(|s| !s.ok) {
+                1u8
+            } else {
+                0u8
+            };
             let purity_tier = google_purity_tier(snap);
+            // Further demote chronic dirty pools (>= 3 24h Google dirty hits) behind occasional 1-2 hit nodes.
+            let chronic_dirty_tier = if real_snap.is_some_and(|s| s.recent_google_dirty_count >= 3) {
+                1u8
+            } else {
+                0u8
+            };
             let instability_tier = super::strategy_rank::effective_node_instability_tier(
                 snap,
                 Some(health_pool),
@@ -1662,11 +1675,13 @@ pub(in crate::commands) fn rank_switch_to_clean_single_candidates<'a>(
                     && s.unlocked_sites.get("windsurf") != Some(&false)
                     && s.ip_risk_level.as_deref() != Some("proxy_risk")
             });
-            let tier = if verified_clean && real_snap.is_some_and(|s| s.ok) {
+            let verified_l1_stale = super::strategy_rank::is_l1_green_stale_24h(real_snap);
+            let is_l0_ok = real_snap.is_some_and(|s| s.ok);
+            let tier = if verified_clean && !verified_l1_stale && is_l0_ok {
                 0u8
-            } else if verified_clean {
+            } else if verified_clean && is_l0_ok {
                 1u8
-            } else if real_snap.is_some_and(|s| s.ok) {
+            } else if is_l0_ok {
                 2u8
             } else if real_snap.is_none() {
                 3u8
@@ -1676,7 +1691,16 @@ pub(in crate::commands) fn rank_switch_to_clean_single_candidates<'a>(
             let latency = resolve_node_latency_ms_with_pool(health_pool, &n.id, real_snap, now)
                 .filter(|v| v.is_finite())
                 .unwrap_or(f64::INFINITY);
-            Some((purity_tier, tier, instability_tier, latency, idx, n))
+            Some((
+                l0_failed_tier,
+                purity_tier,
+                chronic_dirty_tier,
+                tier,
+                instability_tier,
+                latency,
+                idx,
+                n,
+            ))
         })
         .collect();
 
@@ -1684,10 +1708,15 @@ pub(in crate::commands) fn rank_switch_to_clean_single_candidates<'a>(
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.3.total_cmp(&b.3))
+            .then_with(|| a.3.cmp(&b.3))
             .then_with(|| a.4.cmp(&b.4))
+            .then_with(|| a.5.total_cmp(&b.5))
+            .then_with(|| a.6.cmp(&b.6))
     });
-    candidates.into_iter().map(|(_, _, _, _, _, n)| n).collect()
+    candidates
+        .into_iter()
+        .map(|(_, _, _, _, _, _, _, n)| n)
+        .collect()
 }
 
 /// One-click clean-node failover IPC for single-node mode or any multi-group (including
@@ -1713,22 +1742,30 @@ pub async fn switch_to_clean_node(
         let target_gid = risk_group_id
             .or_else(|| cfg.active_group_id.clone())
             .unwrap_or_else(|| "default".to_string());
-        let (group, nodes, snaps) = {
+        let (group, all_nodes, effective_nodes, snaps) = {
             let db = state.storage.lock().map_err(|e| e.to_string())?;
-            let nodes = db.list_nodes().map_err(|e| e.to_string())?;
+            let all_nodes = db.list_nodes().map_err(|e| e.to_string())?;
+            let subs = db.list_subscriptions().map_err(|e| e.to_string())?;
             let groups = db.list_multi_groups().map_err(|e| e.to_string())?;
             let stored_chain_only =
-                catcloud_core::storage::Storage::chain_only_group_ids(&groups, &nodes, Some(&cfg));
+                catcloud_core::storage::Storage::chain_only_group_ids(&groups, &all_nodes, Some(&cfg));
             let group = groups.iter()
                 .find(|group| group.id == target_gid && !group_is_chain_only(group, &topology, &stored_chain_only))
                 .or_else(|| groups.iter().find(|group| !group_is_chain_only(group, &topology, &stored_chain_only)))
                 .cloned()
                 .ok_or_else(|| "暂无可切换的路线分组".to_string())?;
-            let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+            let (effective_nodes, _) = effective_nodes_for_group_selection(
+                &group,
+                &all_nodes,
+                &subs,
+                &groups,
+                chrono::Utc::now(),
+            );
+            let ids: Vec<String> = effective_nodes.iter().map(|n| n.id.clone()).collect();
             let snaps = db
                 .get_probe_snapshots_batch(&ids, group.primary_probe_id.as_deref())
                 .map_err(|e| e.to_string())?;
-            (group, nodes, snaps)
+            (group, all_nodes, effective_nodes, snaps)
         };
         if matches!(
             group.mode,
@@ -1743,13 +1780,13 @@ pub async fn switch_to_clean_node(
         let prev_id = group.active_node_id.clone();
         let prev_name = prev_id
             .as_deref()
-            .and_then(|id| nodes.iter().find(|n| n.id == id))
+            .and_then(|id| all_nodes.iter().find(|n| n.id == id))
             .map(|n| n.name.clone());
         let health_pool = state.snapshot_node_health_pool();
         let empty_cooldowns = HashSet::new();
         let next_id = crate::commands::strategy_rank::pick_strictly_clean_group_candidates_with_runtime(
             &group,
-            &nodes,
+            &effective_nodes,
             &snaps,
             prev_id.as_deref(),
             &empty_cooldowns,
@@ -1798,22 +1835,30 @@ pub async fn switch_to_clean_node(
         return Ok(res);
     }
 
-    let (nodes, snaps) = {
+    let (all_nodes, nodes, snaps) = {
         let db = state.storage.lock().map_err(|e| e.to_string())?;
-        let nodes = db.list_nodes().map_err(|e| e.to_string())?;
-        if nodes.is_empty() {
+        let all_nodes = db.list_nodes().map_err(|e| e.to_string())?;
+        if all_nodes.is_empty() {
             return Err("暂无可用节点，请先导入订阅".to_string());
         }
+        let subs = db.list_subscriptions().map_err(|e| e.to_string())?;
+        let groups = db.list_multi_groups().map_err(|e| e.to_string())?;
+        let nodes = effective_nodes_for_single_selection(
+            &all_nodes,
+            &subs,
+            &groups,
+            chrono::Utc::now(),
+        );
         let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         let snaps = db
             .get_probe_snapshots_batch(&ids, None)
             .map_err(|e| e.to_string())?;
-        (nodes, snaps)
+        (all_nodes, nodes, snaps)
     };
     let prev_id = cfg.active_single_node_id.clone();
     let prev_name = prev_id
         .as_deref()
-        .and_then(|id| nodes.iter().find(|n| n.id == id))
+        .and_then(|id| all_nodes.iter().find(|n| n.id == id))
         .map(|n| n.name.clone());
     let health_pool = state.snapshot_node_health_pool();
     let now = Instant::now();
@@ -3665,6 +3710,123 @@ mod tests {
             &unnamed_relay_group,
             std::slice::from_ref(&id_legacy_landing),
         ));
+    }
+
+    #[test]
+    fn rank_switch_to_clean_single_prefers_fresh_l1_over_24h_stale_cached_green() {
+        let now_utc = chrono::Utc::now();
+        let fresh_ts = (now_utc - chrono::Duration::minutes(10)).to_rfc3339();
+        let stale_ts = (now_utc - chrono::Duration::days(13)).to_rfc3339();
+        let fresh_lat_ts = (now_utc - chrono::Duration::minutes(2)).to_rfc3339();
+
+        let stale_faster = ProxyNode {
+            id: "node-stale-fast".into(),
+            name: "13天前旧绿但延迟更低".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let fresh_slower = ProxyNode {
+            id: "node-fresh-clean".into(),
+            name: "刚刚验绿真家宽".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let nodes = vec![stale_faster, fresh_slower];
+
+        let mut s_stale = ProbeSnapshot {
+            node_id: "node-stale-fast".into(),
+            tested_at: fresh_lat_ts.clone(),
+            ok: true,
+            latency_ms: Some(45.0),
+            google_clean: Some(true),
+            ip_risk_level: Some("clean".into()),
+            ..Default::default()
+        };
+        s_stale.unlocked_sites.insert("gemini".into(), true);
+        s_stale.per_probe_tested_at.insert("builtin_latency".into(), fresh_lat_ts);
+        s_stale.per_probe_tested_at.insert("builtin_google_cn".into(), stale_ts.clone());
+        s_stale.per_probe_tested_at.insert("builtin_unlock_gemini".into(), stale_ts);
+
+        let mut s_fresh = ProbeSnapshot {
+            node_id: "node-fresh-clean".into(),
+            tested_at: fresh_ts.clone(),
+            ok: true,
+            latency_ms: Some(120.0),
+            google_clean: Some(true),
+            ip_risk_level: Some("clean".into()),
+            ..Default::default()
+        };
+        s_fresh.unlocked_sites.insert("gemini".into(), true);
+        s_fresh.per_probe_tested_at.insert("builtin_google_cn".into(), fresh_ts.clone());
+        s_fresh.per_probe_tested_at.insert("builtin_unlock_gemini".into(), fresh_ts.clone());
+
+        let mut snaps = HashMap::new();
+        snaps.insert("node-stale-fast".into(), s_stale);
+        snaps.insert("node-fresh-clean".into(), s_fresh);
+
+        let pool = NodeHealthPool::new();
+        let ranked = rank_switch_to_clean_single_candidates(
+            &nodes,
+            &snaps,
+            None,
+            &pool,
+            Instant::now(),
+        );
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(
+            ranked[0].id, "node-fresh-clean",
+            "fresh <24h verified clean node must outrank 13-day-old stale cached green even with higher latency"
+        );
+
+        // An L0-offline node (ok=false) with historical green L1 must NEVER beat a live node (ok=true).
+        let dead_historical = ProxyNode {
+            id: "node-dead-green".into(),
+            name: "已离线历史绿".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let live_unverified_l1 = ProxyNode {
+            id: "node-live-l0".into(),
+            name: "在线存活待复核".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let mut s_dead = ProbeSnapshot {
+            node_id: "node-dead-green".into(),
+            tested_at: fresh_ts.clone(),
+            ok: false,
+            latency_ms: None,
+            google_clean: Some(true),
+            ip_risk_level: Some("clean".into()),
+            ..Default::default()
+        };
+        s_dead.unlocked_sites.insert("gemini".into(), true);
+        s_dead.per_probe_tested_at.insert("builtin_google_cn".into(), fresh_ts.clone());
+        let mut s_live = ProbeSnapshot {
+            node_id: "node-live-l0".into(),
+            tested_at: fresh_ts,
+            ok: true,
+            latency_ms: Some(95.0),
+            google_clean: Some(true),
+            recent_google_dirty_count: 1,
+            ..Default::default()
+        };
+        s_live.unlocked_sites.insert("gemini".into(), true);
+        let mut snaps2 = HashMap::new();
+        snaps2.insert("node-dead-green".into(), s_dead);
+        snaps2.insert("node-live-l0".into(), s_live);
+        let nodes2 = [dead_historical, live_unverified_l1];
+        let ranked2 = rank_switch_to_clean_single_candidates(
+            &nodes2,
+            &snaps2,
+            None,
+            &pool,
+            Instant::now(),
+        );
+        assert_eq!(
+            ranked2[0].id, "node-live-l0",
+            "L0-offline node (ok=false) must never outrank a live reachable candidate even with purity_tier=1"
+        );
     }
 }
 

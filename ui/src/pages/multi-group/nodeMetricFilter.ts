@@ -1,5 +1,9 @@
 import type { NodeHealthHint, ProbeSnapshot, ProxyNode } from "../../api/types.ts";
-import { getNodeAiBadgeDisplays, hasVerifiedAiUnlock } from "../../utils/aiUnlockDisplay.ts";
+import {
+  getGooglePurityState,
+  getNodeAiBadgeDisplays,
+  hasVerifiedAiUnlock,
+} from "../../utils/aiUnlockDisplay.ts";
 import {
   hasValidDownMbps,
   hasValidUpMbps,
@@ -55,7 +59,8 @@ export function isAllFourAiUnlocked(snap: ProbeSnapshot | undefined): boolean {
 
 export function hasNoGoogleRegionMismatch(snap: ProbeSnapshot | undefined): boolean {
   if (!snap) return false;
-  if (snap.google_clean !== true) return false;
+  const gp = getGooglePurityState(snap);
+  if (gp.state !== "clean") return false;
   return !snap.google_risk_mismatch;
 }
 
@@ -71,7 +76,7 @@ export function nodeMatchesMetricCriteria(
     enabledRelays?: readonly PreAccelAffinityRelayRef[];
   }
 ): boolean {
-  if (criteria.googleClean && snap?.google_clean !== true) {
+  if (criteria.googleClean && getGooglePurityState(snap).state !== "clean") {
     return false;
   }
   if (criteria.noRegionMismatch && !hasNoGoogleRegionMismatch(snap)) {

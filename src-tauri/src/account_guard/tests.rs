@@ -1901,3 +1901,170 @@ fn disambiguate_node_display_name_handles_whitespace_duplicates_and_disabled_tar
         " 台湾 07 | 2x (#bbbbbb)"
     );
 }
+
+#[test]
+fn count_fresh_clean_standby_skipped_counts_only_fresh_zero_dirty_standbys() {
+    use chrono::Duration as ChronoDuration;
+
+    let now = Utc::now();
+    let now_inst = Instant::now();
+    let fresh_ts = (now - ChronoDuration::minutes(5)).to_rfc3339();
+    let stale_ts = (now - ChronoDuration::minutes(120)).to_rfc3339();
+    let future_ts = (now + ChronoDuration::hours(2)).to_rfc3339();
+    let services = vec![AccountGuardService::GoogleClean, AccountGuardService::Gemini];
+
+    let mk_node = |id: &str, enabled: bool| ProxyNode {
+        id: id.into(),
+        name: id.into(),
+        enabled,
+        ..Default::default()
+    };
+    let nodes = vec![
+        mk_node("n-active", true),
+        mk_node("n-fresh-clean", true),
+        mk_node("n-prewarmed", true),
+        mk_node("n-dirty-history", true),
+        mk_node("n-explicit-risk", true),
+        mk_node("n-stale", true),
+        mk_node("n-disabled", false),
+        mk_node("n-l0-offline", true),
+        mk_node("n-in-cooldown", true),
+        mk_node("n-missing-positive-gemini", true),
+        mk_node("n-future-clock", true),
+    ];
+    let group = MultiGroup {
+        id: "grp-tw".into(),
+        name: "台湾多选组".into(),
+        member_node_ids: nodes.iter().map(|n| n.id.clone()).collect(),
+        active_node_id: Some("n-active".into()),
+        ..Default::default()
+    };
+    let mk_snap = |id: &str, ts: &str, ok: bool, clean: bool, dirty_cnt: u32| {
+        let mut s = ProbeSnapshot {
+            node_id: id.into(),
+            tested_at: ts.into(),
+            ok,
+            google_clean: Some(clean),
+            recent_google_dirty_count: dirty_cnt,
+            ..Default::default()
+        };
+        s.unlocked_sites.insert("gemini".into(), clean);
+        s.per_probe_tested_at.insert("builtin_google_cn".into(), ts.into());
+        s.per_probe_tested_at.insert("builtin_unlock_gemini".into(), ts.into());
+        s
+    };
+    let mut snaps = HashMap::new();
+    snaps.insert("n-fresh-clean".into(), mk_snap("n-fresh-clean", &fresh_ts, true, true, 0));
+    snaps.insert("n-prewarmed".into(), mk_snap("n-prewarmed", &fresh_ts, true, true, 0));
+    snaps.insert("n-dirty-history".into(), mk_snap("n-dirty-history", &fresh_ts, true, true, 2));
+    snaps.insert("n-explicit-risk".into(), mk_snap("n-explicit-risk", &fresh_ts, true, false, 1));
+    snaps.insert("n-stale".into(), mk_snap("n-stale", &stale_ts, true, true, 0));
+    snaps.insert("n-disabled".into(), mk_snap("n-disabled", &fresh_ts, true, true, 0));
+    snaps.insert("n-l0-offline".into(), mk_snap("n-l0-offline", &fresh_ts, false, true, 0));
+    snaps.insert("n-in-cooldown".into(), mk_snap("n-in-cooldown", &fresh_ts, true, true, 0));
+    let mut missing_gemini = mk_snap("n-missing-positive-gemini", &fresh_ts, true, true, 0);
+    missing_gemini.unlocked_sites.remove("gemini");
+    snaps.insert("n-missing-positive-gemini".into(), missing_gemini);
+    snaps.insert("n-future-clock".into(), mk_snap("n-future-clock", &future_ts, true, true, 0));
+
+    let probed_ids: HashSet<&str> = ["n-prewarmed"].into_iter().collect();
+    let cooldowns: HashSet<String> = ["n-in-cooldown".to_string()].into_iter().collect();
+    let health_pool = catcloud_core::strategy::NodeHealthPool::new();
+    let skipped = super::policy::count_fresh_clean_standby_skipped(
+        &group,
+        &nodes,
+        &snaps,
+        &services,
+        "n-active",
+        &probed_ids,
+        &cooldowns,
+        Some(&health_pool),
+        30,
+        now_inst,
+        now,
+    );
+    assert_eq!(
+        skipped, 1,
+        "only n-fresh-clean should be counted; offline, cooling, unverified, and future-clock standbys must be excluded"
+    );
+}
+
+#[test]
+fn build_target_status_from_cached_snapshot_preserves_risk_clears_on_fresh_clean_and_marks_incomplete_inconclusive() {
+    use chrono::Duration as ChronoDuration;
+
+    let now = Utc::now();
+    let fresh_ts = (now - ChronoDuration::minutes(5)).to_rfc3339();
+    let services = vec![AccountGuardService::GoogleClean, AccountGuardService::Gemini];
+    let target = GuardTargetSpec {
+        target_kind: "primary_group",
+        group: Some(MultiGroup {
+            id: "grp-tw".into(),
+            name: "台湾多选组".into(),
+            ..Default::default()
+        }),
+        active_node: ProxyNode {
+            id: "n-cur".into(),
+            name: "TW-01".into(),
+            enabled: true,
+            ..Default::default()
+        },
+        active_node_id_in_db: Some("n-cur".into()),
+        required_services: services,
+        prewarm_candidates: Vec::new(),
+    };
+
+    // 1) Switching back to a group still pointing at a dirty node MUST retain `risk_alert`.
+    let mut dirty = ProbeSnapshot {
+        node_id: "n-cur".into(),
+        tested_at: fresh_ts.clone(),
+        ok: true,
+        google_clean: Some(false),
+        ..Default::default()
+    };
+    dirty.unlocked_sites.insert("gemini".into(), false);
+    dirty.per_probe_tested_at.insert("builtin_google_cn".into(), fresh_ts.clone());
+    dirty.per_probe_tested_at.insert("builtin_unlock_gemini".into(), fresh_ts.clone());
+    let st_risk = super::policy::build_target_status_from_cached_snapshot(
+        &target,
+        Some(&dirty),
+        "TW-01",
+        30,
+        now,
+    );
+    assert_eq!(st_risk.state, "risk_alert");
+    assert!(!st_risk.reasons.is_empty());
+
+    // 2) Freshly prewarmed clean node transitions cleanly to `protected`.
+    let mut clean = ProbeSnapshot {
+        node_id: "n-cur".into(),
+        tested_at: fresh_ts.clone(),
+        ok: true,
+        google_clean: Some(true),
+        ..Default::default()
+    };
+    clean.unlocked_sites.insert("gemini".into(), true);
+    clean.per_probe_tested_at.insert("builtin_google_cn".into(), fresh_ts.clone());
+    clean.per_probe_tested_at.insert("builtin_unlock_gemini".into(), fresh_ts.clone());
+    let st_clean = super::policy::build_target_status_from_cached_snapshot(
+        &target,
+        Some(&clean),
+        "TW-01",
+        30,
+        now,
+    );
+    assert_eq!(st_clean.state, "protected");
+    assert!(st_clean.reasons.is_empty());
+
+    // 3) Missing positive Gemini evidence must NOT fabricate `protected`.
+    let mut incomplete = clean.clone();
+    incomplete.unlocked_sites.remove("gemini");
+    let st_inc = super::policy::build_target_status_from_cached_snapshot(
+        &target,
+        Some(&incomplete),
+        "TW-01",
+        30,
+        now,
+    );
+    assert_eq!(st_inc.state, "inconclusive");
+}

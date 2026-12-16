@@ -74,6 +74,7 @@ import {
   formatGoogleRegionTooltip,
   formatIpPurityBadge,
   getAiBadgeToneClass,
+  getGooglePurityState,
   getNodeAiBadgeDisplays,
   isProxyRiskSnapshot,
 } from "../utils/aiUnlockDisplay";
@@ -200,13 +201,10 @@ function formatUptime(sec: number): string {
   return `${s} 秒`;
 }
 
-function getProbeGoogleState(snap: ProbeSnapshot | undefined): "clean" | "flaky" | "cn" | "unknown" {
-  if (!snap) return "unknown";
-  if (snap.google_clean === false) return "cn";
-  if (snap.google_clean === true) {
-    return (snap.recent_google_dirty_count ?? 0) > 0 ? "flaky" : "clean";
-  }
-  return "unknown";
+function getProbeGoogleState(
+  snap: ProbeSnapshot | undefined
+): "clean" | "stale_clean" | "flaky" | "cn" | "unknown" {
+  return getGooglePurityState(snap).state;
 }
 
 function getProbeAiBadges(snap: ProbeSnapshot | undefined): {
@@ -221,6 +219,8 @@ function getProbeAiBadges(snap: ProbeSnapshot | undefined): {
   const display = measured.filter(
     (item) =>
       item.unlocked ||
+      item.state === "flaky" ||
+      item.state === "stale" ||
       item.state === "proxy_risk" ||
       item.windsurfState === "legacy_retest"
   );
@@ -738,6 +738,7 @@ export function HomePage() {
   const [pendingRemoveSite, setPendingRemoveSite] = useState<SiteCheckItem | null>(null);
   const [removingSite, setRemovingSite] = useState(false);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [returningToGroup, setReturningToGroup] = useState(false);
 
   const nodeDropdownRef = useRef<HTMLDivElement | null>(null);
   const nodeMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -917,6 +918,46 @@ export function HomePage() {
 
   const activeGroupId = activeGroup?.id ?? runtime.active_group_id ?? "";
 
+  const safeBackToGroup = useMemo(() => {
+    if (groups.length === 0) return null;
+    const chainOnlyGroupIds = new Set<string>();
+    for (const n of nodes) {
+      if (n.chain_dialer?.kind === "group" && n.chain_dialer.group_id?.trim()) {
+        chainOnlyGroupIds.add(n.chain_dialer.group_id.trim());
+      }
+    }
+    const enabledIdSet = new Set<string>();
+    for (const n of nodes) {
+      if (n.enabled) enabledIdSet.add(n.id);
+    }
+    const isUsableBusinessGroup = (g: (typeof groups)[number] | undefined): boolean => {
+      if (!g || chainOnlyGroupIds.has(g.id)) return false;
+      if (g.member_node_ids.length > 0) {
+        return g.member_node_ids.some((id) => enabledIdSet.has(id));
+      }
+      return Boolean(g.dynamic_filter || g.mode === "conditional_pool") && enabledIdSet.size > 0;
+    };
+    const configuredId = (runtime.active_group_id ?? "").trim();
+    if (configuredId) {
+      const configured = groups.find((g) => g.id === configuredId);
+      if (isUsableBusinessGroup(configured)) {
+        return configured!;
+      }
+    }
+    return groups.find((g) => isUsableBusinessGroup(g)) ?? null;
+  }, [groups, nodes, runtime.active_group_id]);
+
+  const redAlertActionBusy = switchingCleanNode || returningToGroup;
+  const handleBackToSafeGroup = useCallback(async () => {
+    if (!safeBackToGroup || redAlertActionBusy) return;
+    setReturningToGroup(true);
+    try {
+      await appActions.setActiveGroup(safeBackToGroup.id);
+    } finally {
+      setReturningToGroup(false);
+    }
+  }, [redAlertActionBusy, safeBackToGroup]);
+
   const allIndependentGroups = useMemo(
     () =>
       groups.filter(
@@ -984,6 +1025,7 @@ export function HomePage() {
       currentNodeId,
       sortKey: quickSortKey,
       sortDir: quickSortDir,
+      nowMs: relativeNowMs,
     });
   }, [
     currentNodeId,
@@ -993,6 +1035,7 @@ export function HomePage() {
     probes,
     quickSortDir,
     quickSortKey,
+    relativeNowMs,
     runtime.node_health_hints,
   ]);
 
@@ -2592,6 +2635,15 @@ export function HomePage() {
                               谷歌正常
                             </span>
                           )}
+                          {activeGoogleState === "stale_clean" && (
+                            <span
+                              data-testid="home-google-stale-badge"
+                              title={formatGoogleRegionTooltip(activeNodeProbe, displayRegionCode)}
+                              className="rounded-full border border-dashed border-[var(--line-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--muted)]"
+                            >
+                              谷歌旧标
+                            </span>
+                          )}
                           {activeGoogleState === "flaky" && (
                             <span
                               title={formatGoogleRegionTooltip(activeNodeProbe, displayRegionCode)}
@@ -2647,7 +2699,8 @@ export function HomePage() {
                             );
                           })()}
                           {activeAiBadges.display.map((ai) => {
-                            const isLegacy = ai.windsurfState === "legacy_retest";
+                            const isLegacy =
+                              ai.windsurfState === "legacy_retest" || ai.state === "stale";
                             const toneCls = isLegacy
                               ? getAiBadgeToneClass("muted", "legacy")
                               : ai.tone === "green"
@@ -2656,6 +2709,7 @@ export function HomePage() {
                             return (
                               <span
                                 key={ai.id}
+                                data-ai-state={ai.state}
                                 title={ai.tooltip}
                                 className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${toneCls}`}
                               >
@@ -2869,6 +2923,15 @@ export function HomePage() {
                               谷歌正常
                             </span>
                           )}
+                          {activeGoogleState === "stale_clean" && (
+                            <span
+                              data-testid="home-google-stale-badge"
+                              title={formatGoogleRegionTooltip(activeNodeProbe, displayRegionCode)}
+                              className="shrink-0 whitespace-nowrap rounded-full border border-dashed border-[var(--line-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--muted)]"
+                            >
+                              谷歌旧标
+                            </span>
+                          )}
                           {activeGoogleState === "flaky" && (
                             <span
                               title={formatGoogleRegionTooltip(activeNodeProbe, displayRegionCode)}
@@ -2896,7 +2959,8 @@ export function HomePage() {
                             </span>
                           )}
                           {activeAiBadges.display.map((ai) => {
-                            const isLegacy = ai.windsurfState === "legacy_retest";
+                            const isLegacy =
+                              ai.windsurfState === "legacy_retest" || ai.state === "stale";
                             const toneCls = isLegacy
                               ? getAiBadgeToneClass("muted", "legacy")
                               : ai.tone === "green"
@@ -2905,6 +2969,7 @@ export function HomePage() {
                             return (
                               <span
                                 key={ai.id}
+                                data-ai-state={ai.state}
                                 title={ai.tooltip}
                                 className={`shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[10px] font-medium ${toneCls}`}
                               >
@@ -3262,6 +3327,7 @@ export function HomePage() {
                                 Boolean(nodePreAccelDisp?.shortTag) ||
                                 Boolean(nodeInstability) ||
                                 googleState === "clean" ||
+                                googleState === "stale_clean" ||
                                 googleState === "flaky" ||
                                 googleState === "cn" ||
                                 Boolean(snap?.google_risk_mismatch) ||
@@ -3382,9 +3448,17 @@ export function HomePage() {
                                           正常
                                         </span>
                                       )}
+                                      {googleState === "stale_clean" && (
+                                        <span
+                                          title={formatGoogleRegionTooltip(snap, nodeRegionCode, relativeNowMs)}
+                                          className="shrink-0 whitespace-nowrap rounded-full border border-dashed border-[var(--line-strong)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-medium text-[var(--muted)]"
+                                        >
+                                          旧·正常
+                                        </span>
+                                      )}
                                       {googleState === "flaky" && (
                                         <span
-                                          title={formatGoogleRegionTooltip(snap, nodeRegionCode)}
+                                          title={formatGoogleRegionTooltip(snap, nodeRegionCode, relativeNowMs)}
                                           className="shrink-0 whitespace-nowrap rounded-full bg-[var(--amber-soft)] px-1.5 py-0.5 font-medium text-[var(--amber)]"
                                         >
                                           {formatI18nTemplate(dict.home.googleFlakyShortBadge, {
@@ -3408,7 +3482,9 @@ export function HomePage() {
                                       {aiInfo.display.length > 0 && (
                                         <span className="inline-flex shrink-0 flex-wrap items-center gap-1">
                                           {aiInfo.display.map((ai) => {
-                                            const isLegacy = ai.windsurfState === "legacy_retest";
+                                            const isLegacy =
+                                              ai.windsurfState === "legacy_retest" ||
+                                              ai.state === "stale";
                                             const toneCls = isLegacy
                                               ? getAiBadgeToneClass("muted", "legacy")
                                               : ai.tone === "green"
@@ -3600,11 +3676,28 @@ export function HomePage() {
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1.5">
+                          {isRisk && isSingleMode && safeBackToGroup && (
+                            <button
+                              type="button"
+                              data-testid="home-account-guard-back-to-group-btn"
+                              disabled={redAlertActionBusy}
+                              onClick={() => void handleBackToSafeGroup()}
+                              title={`单节点模式下无法自动容灾切换，点击一键切回业务多选组「${safeBackToGroup.name}」止血`}
+                              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-[var(--red)]/45 bg-[var(--card)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--red)] transition-colors hover:bg-[var(--red-soft)] disabled:opacity-55"
+                            >
+                              <ArrowRight className="h-3 w-3 shrink-0" />
+                              <span>
+                                {returningToGroup
+                                  ? "回切中..."
+                                  : `回切「${safeBackToGroup.name}」`}
+                              </span>
+                            </button>
+                          )}
                           {isRisk && (
                             <button
                               type="button"
                               data-testid="home-account-guard-switch-clean-btn"
-                              disabled={switchingCleanNode || nodes.length === 0}
+                              disabled={redAlertActionBusy || nodes.length === 0}
                               onClick={() => void appActions.switchToCleanNode()}
                               className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-[var(--red)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-55"
                             >

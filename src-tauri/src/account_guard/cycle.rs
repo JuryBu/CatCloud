@@ -623,6 +623,161 @@ pub(super) fn classify_in_round_backup_report(
     }
 }
 
+fn build_active_node_changed_target_status(
+    st: &AppState,
+    target: &GuardTargetSpec,
+    group: &MultiGroup,
+    all_nodes: &[ProxyNode],
+    compiled_name_map: &HashMap<String, String>,
+    fallback_display_name: &str,
+) -> (String, AccountGuardTargetStatusDto) {
+    let latest_node_id = st
+        .storage
+        .lock()
+        .ok()
+        .and_then(|db| db.get_multi_group(&group.id).ok().flatten())
+        .and_then(|g| g.active_node_id)
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| target.active_node.id.clone());
+    let latest_display_name = if latest_node_id == target.active_node.id {
+        fallback_display_name.to_string()
+    } else {
+        crate::watchdog::disambiguate_node_display_name_with_map(
+            &latest_node_id,
+            all_nodes,
+            Some(compiled_name_map),
+        )
+    };
+    let dto = AccountGuardTargetStatusDto {
+        target_kind: target.target_kind.to_string(),
+        group_id: Some(group.id.clone()),
+        group_name: Some(group.name.clone()),
+        node_id: Some(latest_node_id.clone()),
+        node_name: Some(latest_display_name),
+        state: "inconclusive".to_string(),
+        exit_country: None,
+        ip_risk_level: None,
+        checked_services: Vec::new(),
+        failed_services: Vec::new(),
+        reasons: vec!["复核期间已手动切换节点，待下一轮验净".to_string()],
+        checked_at: Some(Utc::now().to_rfc3339()),
+        last_switched_from: None,
+        last_switched_to: None,
+        closed_connections: 0,
+    };
+    (latest_node_id, dto)
+}
+
+fn format_target_label_for_summary(pt: &AccountGuardTargetStatusDto) -> String {
+    if let Some(gname) = pt.group_name.as_deref().filter(|s| !s.is_empty()) {
+        format!("分组「{gname}」")
+    } else if pt.group_id.is_some()
+        || pt.target_kind == "primary_group"
+        || pt.target_kind == "independent_group"
+    {
+        "多选组".to_string()
+    } else {
+        "单节点模式".to_string()
+    }
+}
+
+fn resolve_post_cycle_summary(
+    had_unsettled_risk_alert: bool,
+    had_pending_recheck_summary: bool,
+    expected_target_count: usize,
+    target_statuses: &[AccountGuardTargetStatusDto],
+    prev_targets: &[AccountGuardTargetStatusDto],
+    cycle_risk_summary: Option<&str>,
+    cycle_emitted_switch_summary: bool,
+    cycle_emitted_pending_summary: bool,
+) -> (Option<String>, bool, bool) {
+    if expected_target_count == 0 {
+        return (None, had_unsettled_risk_alert, had_pending_recheck_summary);
+    }
+
+    // 1. Active risk ALWAYS supersedes single-target green / recovery summaries regardless of
+    //    iteration order (whether red ran before green or green ran before cache-red).
+    if let Some(alert_t) = target_statuses.iter().find(|t| t.state == "risk_alert") {
+        let risk_msg = if let Some(explicit) = cycle_risk_summary {
+            explicit.to_string()
+        } else {
+            let label = format_target_label_for_summary(alert_t);
+            let display_name = alert_t.node_name.as_deref().unwrap_or("");
+            let reasons_joined = if alert_t.reasons.is_empty() {
+                "最新缓存快照存在风险".to_string()
+            } else {
+                alert_t.reasons.join("；")
+            };
+            format!(
+                "{label}当前节点「{display_name}」检出账号风险（{reasons_joined}），请及时切换干净节点"
+            )
+        };
+        return (Some(risk_msg), true, false);
+    }
+
+    // 2. Any missing target or non-clean (`inconclusive` / `ACTIVE_NODE_CHANGED`) target preserves
+    //    unsettled risk & pending-recheck flags across rounds without falsely declaring cleared.
+    let all_targets_clean = target_statuses.len() == expected_target_count
+        && target_statuses
+            .iter()
+            .all(|t| t.state == "protected" || t.state == "switched");
+    if !all_targets_clean {
+        return (
+            None,
+            had_unsettled_risk_alert,
+            had_pending_recheck_summary || cycle_emitted_pending_summary,
+        );
+    }
+
+    // 3. Every current target is verified clean this cycle -> settle both flags.
+    if cycle_emitted_switch_summary {
+        return (None, false, false);
+    }
+    if had_unsettled_risk_alert {
+        let summary = if target_statuses.len() == 1 {
+            let pt = &target_statuses[0];
+            let target_label = format_target_label_for_summary(pt);
+            let display_name = pt.node_name.as_deref().unwrap_or("");
+            let prev_same_scope = prev_targets
+                .iter()
+                .find(|t| t.target_kind == pt.target_kind && t.group_id == pt.group_id);
+            match prev_same_scope {
+                Some(prev_t) if prev_t.state == "risk_alert" => {
+                    match (&prev_t.node_id, &pt.node_id) {
+                        (Some(old_id), Some(new_id)) if old_id != new_id => format!(
+                            "已切至{target_label}近期已验净节点「{display_name}」，原账号风险警报已解除"
+                        ),
+                        (Some(old_id), Some(new_id)) if old_id == new_id => format!(
+                            "{target_label}节点「{display_name}」最新复核已恢复纯净，原账号风险警报已解除"
+                        ),
+                        _ => format!(
+                            "{target_label}当前节点「{display_name}」已确认纯净，原账号风险警报已解除"
+                        ),
+                    }
+                }
+                _ => format!(
+                    "{target_label}当前节点「{display_name}」已确认纯净，原账号风险警报已解除"
+                ),
+            }
+        } else {
+            "当前全部受保护目标均已恢复纯净，原账号风险警报已解除".to_string()
+        };
+        return (Some(summary), false, false);
+    }
+    if had_pending_recheck_summary {
+        let summary = if target_statuses.len() == 1 {
+            let pt = &target_statuses[0];
+            let target_label = format_target_label_for_summary(pt);
+            let display_name = pt.node_name.as_deref().unwrap_or("");
+            format!("{target_label}当前节点「{display_name}」已验净通过")
+        } else {
+            "当前全部受保护目标已验净通过".to_string()
+        };
+        return (Some(summary), false, false);
+    }
+    (None, false, false)
+}
+
 /// Execute one complete runtime account-guard inspection cycle (shared by periodic rounds,
 /// targeted retry / stale-snapshot rounds, and manual `run_account_guard_now` calls).
 /// Returns `Ok(GuardCycleOutcome)` on completion or `Err(reason)` when skipped/cancelled/failed so
@@ -673,7 +828,7 @@ pub(super) async fn run_guard_cycle(
     }
 
     let now_utc = Utc::now();
-    let (mut targets, all_nodes, all_snaps, probe_defs) =
+    let (mut targets, all_nodes, mut all_snaps, probe_defs) =
         collect_active_guard_targets(st, &cfg, now_utc, mode);
     if targets.is_empty() {
         return Err("暂无活跃代理节点可供验净".to_string());
@@ -715,6 +870,10 @@ pub(super) async fn run_guard_cycle(
         .unwrap_or_default();
 
     st.account_guard_running.store(true, Ordering::SeqCst);
+
+    // Capture the pre-cycle aggregate state BEFORE emitting `"checking"`, so post-cycle alert
+    // transitions (`risk_alert -> protected`) accurately update `last_action_summary`.
+    let pre_cycle_guard_state = st.snapshot_account_guard_status().state;
 
     // Emit `checking` status immediately so the home pill provides instant feedback.
     {
@@ -962,6 +1121,31 @@ pub(super) async fn run_guard_cycle(
     };
 
     persist_confirmed_reports(app, st, &reports);
+    if !reports.is_empty() {
+        let updated_ids: Vec<String> = reports.keys().cloned().collect();
+        if let Ok(db) = st.storage.lock() {
+            if let Ok(fresh_snaps) = db.get_probe_snapshots_batch(&updated_ids, None) {
+                all_snaps.extend(fresh_snaps);
+            }
+        }
+    }
+
+    let batch_probed_ids: HashSet<&str> =
+        batch_items.iter().map(|(n, _, _)| n.id.as_str()).collect();
+    let summary_health_pool = st.snapshot_node_health_pool();
+    let summary_now_inst = Instant::now();
+    let summary_now_utc = Utc::now();
+    let (summary_subs, summary_groups) = st
+        .storage
+        .lock()
+        .ok()
+        .map(|db| {
+            (
+                db.list_subscriptions().unwrap_or_default(),
+                db.list_multi_groups().unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default();
 
     // Log a concise per-group standby sweep summary when background candidate pool checks ran.
     if !bypass_busy_active_only {
@@ -970,7 +1154,12 @@ pub(super) async fn run_guard_cycle(
             let Some(ref group) = target.group else {
                 continue;
             };
-            if target.prewarm_candidates.is_empty() {
+            let actually_probed_cands: Vec<&ProxyNode> = target
+                .prewarm_candidates
+                .iter()
+                .filter(|c| batch_probed_ids.contains(c.id.as_str()))
+                .collect();
+            if actually_probed_cands.is_empty() {
                 continue;
             }
             let mut clean_n = 0usize;
@@ -979,7 +1168,7 @@ pub(super) async fn run_guard_cycle(
             let mut risk_names: Vec<String> = Vec::new();
             let mut single_service = Vec::new();
             let mut always_report = manual;
-            for cand in &target.prewarm_candidates {
+            for cand in &actually_probed_cands {
                 match reports.get(&cand.id).map(|r| &r.verdict) {
                     Some(AccountGuardVerdict::Clean { .. }) => clean_n += 1,
                     Some(AccountGuardVerdict::RiskDetected { failed_services, reasons, .. }) => {
@@ -1000,7 +1189,34 @@ pub(super) async fn run_guard_cycle(
                     _ => inc_n += 1,
                 }
             }
-            let total = target.prewarm_candidates.len();
+            let total = actually_probed_cands.len();
+            let (eff_nodes_now, _) = commands::effective_nodes_for_group_selection(
+                group,
+                &all_nodes,
+                &summary_subs,
+                &summary_groups,
+                summary_now_utc,
+            );
+            let group_cooldowns =
+                st.active_recently_switched_out_for_group(&group.id, summary_now_inst);
+            let skipped_clean = super::policy::count_fresh_clean_standby_skipped(
+                group,
+                &eff_nodes_now,
+                &all_snaps,
+                &target.required_services,
+                &target.active_node.id,
+                &batch_probed_ids,
+                &group_cooldowns,
+                Some(&summary_health_pool),
+                guard_cfg.stale_snapshot_min,
+                summary_now_inst,
+                summary_now_utc,
+            );
+            let scope_label = if skipped_clean > 0 {
+                format!("本轮复检 {total} 个，另有 {skipped_clean} 个缓存近期已验绿备用未入本轮")
+            } else {
+                format!("{total} 个备用")
+            };
             if !backoffs.changed_standby_warning(&group.id, single_service, always_report || inc_n > 0) {
                 continue;
             }
@@ -1009,7 +1225,7 @@ pub(super) async fn run_guard_cycle(
                     "warning",
                     "保号守卫",
                     &format!(
-                        "分组「{}」后台候选池巡检完成（{total} 个备用）：纯净热备 {clean_n}、检出送中/受限 {risk_n}（{}）、待复核 {inc_n}",
+                        "分组「{}」后台候选池巡检完成（{scope_label}）：纯净热备 {clean_n}、检出送中/受限 {risk_n}（{}）、待复核 {inc_n}",
                         group.name,
                         risk_names.join("、")
                     ),
@@ -1019,7 +1235,7 @@ pub(super) async fn run_guard_cycle(
                     "info",
                     "保号守卫",
                     &format!(
-                        "分组「{}」后台候选池巡检完成（{total} 个备用）：纯净热备 {clean_n}、待复核 {inc_n}",
+                        "分组「{}」后台候选池巡检完成（{scope_label}）：纯净热备 {clean_n}、待复核 {inc_n}",
                         group.name
                     ),
                 );
@@ -1065,6 +1281,9 @@ pub(super) async fn run_guard_cycle(
     let mut last_switched_to: Option<String> = prev_status.last_switched_to.clone();
     let mut total_closed_connections: usize = 0;
     let mut notified_preaccel_this_cycle = false;
+    let mut cycle_risk_summary: Option<String> = None;
+    let mut cycle_emitted_switch_summary = false;
+    let mut cycle_emitted_pending_summary = false;
 
     for (idx, target) in targets.iter().enumerate() {
         let was_selected = selected_target_set.contains(&idx);
@@ -1074,16 +1293,43 @@ pub(super) async fn run_guard_cycle(
             .map(|g| g.id.as_str())
             .unwrap_or("__single__");
         if !was_selected {
-            // Skipped in `TargetedRetryOrStale` or still inside inconclusive backoff: preserve prior
-            // target status without consuming another group's partial probe report on a shared node.
+            // Skipped in `TargetedRetryOrStale` or still inside inconclusive backoff: always
+            // classify the target strictly from its current active node's latest cached snapshot
+            // so BOTH transitions (`risk_alert -> protected` after a manual probe refresh or
+            // switching to a clean group, and `protected -> risk_alert` when switching onto a
+            // freshly known-dirty node) stay 100% authoritative. Preserve prior switch history
+            // metadata when the active node identity and classified state are unchanged.
             final_active_node_ids.push(target.active_node.id.clone());
             final_active_scopes.push((scope_id.to_string(), target.active_node.id.clone()));
-            if let Some(prev_t) = prev_status.targets.iter().find(|t| {
+            let cached_snap = all_snaps.get(&target.active_node.id);
+            let same_identity_prev = prev_status.targets.iter().find(|t| {
                 t.target_kind == target.target_kind
                     && t.group_id == target.group.as_ref().map(|g| g.id.clone())
-            }) {
-                target_statuses.push(prev_t.clone());
+                    && t.node_id.as_deref() == Some(target.active_node.id.as_str())
+            });
+            let display_name = crate::watchdog::disambiguate_node_display_name_with_map(
+                &target.active_node.id,
+                &all_nodes,
+                Some(&compiled_name_map_for_log),
+            );
+            let mut recomputed = super::policy::build_target_status_from_cached_snapshot(
+                target,
+                cached_snap,
+                &display_name,
+                guard_cfg.stale_snapshot_min,
+                Utc::now(),
+            );
+            if let Some(prev_t) = same_identity_prev {
+                if prev_t.state == recomputed.state
+                    || (prev_t.state == "switched" && recomputed.state == "protected")
+                {
+                    recomputed.state = prev_t.state.clone();
+                    recomputed.last_switched_from = prev_t.last_switched_from.clone();
+                    recomputed.last_switched_to = prev_t.last_switched_to.clone();
+                    recomputed.closed_connections = prev_t.closed_connections;
+                }
             }
+            target_statuses.push(recomputed);
             continue;
         }
         let Some(report) = reports.get(&target.active_node.id) else {
@@ -1378,6 +1624,7 @@ pub(super) async fn run_guard_cycle(
                         "当前单节点「{active_display_name}」已变脏（{reasons_joined}），请立即切至干净节点保护账号"
                     );
                     last_action_summary = Some(summary.clone());
+                    cycle_risk_summary = Some(summary.clone());
                     let mut t_dto = build_target_status_from_verdict(
                         target,
                         &report.verdict,
@@ -1411,6 +1658,7 @@ pub(super) async fn run_guard_cycle(
                         "{target_label}节点「{active_display_name}」已检出异常（{reasons_joined}），当前已关闭自动切离"
                     );
                     last_action_summary = Some(summary.clone());
+                    cycle_risk_summary = Some(summary.clone());
                     let mut t_dto = build_target_status_from_verdict(
                         target,
                         &report.verdict,
@@ -1479,6 +1727,7 @@ pub(super) async fn run_guard_cycle(
                                     "{target_label}（负载均衡组）检出账号风险（{reasons_joined}），已按严格熔断策略重载切至 REJECT 并断开 {closed} 条旧连"
                                 );
                                 last_action_summary = Some(summary.clone());
+                                cycle_risk_summary = Some(summary.clone());
                                 last_switched_from = Some(active_display_name.clone());
                                 last_switched_to = Some("REJECT".to_string());
                                 st.log_app_event("warning", "保号守卫", &summary);
@@ -1494,7 +1743,29 @@ pub(super) async fn run_guard_cycle(
                                 target_statuses.push(t_dto);
                             }
                             Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                                let (latest_node_id, t_dto) =
+                                    build_active_node_changed_target_status(
+                                        st,
+                                        target,
+                                        group,
+                                        &all_nodes,
+                                        &compiled_name_map_for_log,
+                                        &active_display_name,
+                                    );
+                                if let Some(last) = final_active_node_ids.last_mut() {
+                                    *last = latest_node_id.clone();
+                                }
+                                if let Some(last) = final_active_scopes.last_mut() {
+                                    *last = (scope_id.to_string(), latest_node_id);
+                                }
+                                if last_action_summary == prev_status.last_action_summary {
+                                    last_action_summary = Some(format!(
+                                        "{target_label}在保号复核期间已手动切换节点，待下一轮验净"
+                                    ));
+                                    cycle_emitted_pending_summary = true;
+                                }
                                 st.log_app_event("info", "保号守卫", &format!("{target_label}：{err}"));
+                                target_statuses.push(t_dto);
                             }
                             Err(err) => {
                                 st.log_app_event(
@@ -1519,6 +1790,7 @@ pub(super) async fn run_guard_cycle(
                             "{target_label}（负载均衡组）成员「{active_display_name}」检出账号风险（{reasons_joined}），请到「智能多选组」移出该成员"
                         );
                         last_action_summary = Some(summary.clone());
+                        cycle_risk_summary = Some(summary.clone());
                         st.log_app_event("warning", "保号守卫", &summary);
                         let mut t_dto = build_target_status_from_verdict(
                             target,
@@ -1877,6 +2149,7 @@ pub(super) async fn run_guard_cycle(
                                 sw.closed_connections
                             );
                             last_action_summary = Some(summary.clone());
+                            cycle_emitted_switch_summary = true;
                             last_switched_from = Some(active_display_name.clone());
                             last_switched_to = Some(clean_display_name.clone());
                             st.log_app_event("warning", "保号守卫", &summary);
@@ -1950,9 +2223,22 @@ pub(super) async fn run_guard_cycle(
                             );
                         }
                         Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
-                            final_active_node_ids.push(target.active_node.id.clone());
-                            final_active_scopes
-                                .push((scope_id.to_string(), target.active_node.id.clone()));
+                            let (latest_node_id, t_dto) = build_active_node_changed_target_status(
+                                st,
+                                target,
+                                group,
+                                &all_nodes,
+                                &compiled_name_map_for_log,
+                                &active_display_name,
+                            );
+                            final_active_node_ids.push(latest_node_id.clone());
+                            final_active_scopes.push((scope_id.to_string(), latest_node_id));
+                            if last_action_summary == prev_status.last_action_summary {
+                                last_action_summary = Some(format!(
+                                    "{target_label}在保号复核期间已手动切换节点，待下一轮验净"
+                                ));
+                                cycle_emitted_pending_summary = true;
+                            }
                             st.log_app_event(
                                 "info",
                                 "保号守卫",
@@ -1960,6 +2246,7 @@ pub(super) async fn run_guard_cycle(
                                     "{target_label}在保号复核期间已手动切换节点，放弃覆盖原自动切换"
                                 ),
                             );
+                            target_statuses.push(t_dto);
                         }
                         Err(err) => {
                             final_active_node_ids.push(target.active_node.id.clone());
@@ -1969,6 +2256,7 @@ pub(super) async fn run_guard_cycle(
                                 "{target_label}检出风险但自动切离至「{clean_display_name}」失败：{err}"
                             );
                             last_action_summary = Some(summary.clone());
+                            cycle_risk_summary = Some(summary.clone());
                             st.log_app_event("error", "保号守卫", &summary);
                             let mut t_dto = build_target_status_from_verdict(
                                 target,
@@ -2003,6 +2291,7 @@ pub(super) async fn run_guard_cycle(
                                 "{target_label}当前节点与全部候选备用均未通过保号验净，已按严格熔断策略切至 REJECT 并断开 {closed} 条旧连保护账号"
                             );
                             last_action_summary = Some(summary.clone());
+                            cycle_risk_summary = Some(summary.clone());
                             last_switched_from = Some(active_display_name.clone());
                             last_switched_to = Some("REJECT".to_string());
                             st.log_app_event("warning", "保号守卫", &summary);
@@ -2049,11 +2338,32 @@ pub(super) async fn run_guard_cycle(
                             );
                         }
                         Err(err) if err.starts_with("ACTIVE_NODE_CHANGED") => {
+                            let (latest_node_id, t_dto) = build_active_node_changed_target_status(
+                                st,
+                                target,
+                                group,
+                                &all_nodes,
+                                &compiled_name_map_for_log,
+                                &active_display_name,
+                            );
+                            if let Some(last) = final_active_node_ids.last_mut() {
+                                *last = latest_node_id.clone();
+                            }
+                            if let Some(last) = final_active_scopes.last_mut() {
+                                *last = (scope_id.to_string(), latest_node_id);
+                            }
+                            if last_action_summary == prev_status.last_action_summary {
+                                last_action_summary = Some(format!(
+                                    "{target_label}在保号复核期间已手动切换节点，待下一轮验净"
+                                ));
+                                cycle_emitted_pending_summary = true;
+                            }
                             st.log_app_event(
                                 "info",
                                 "保号守卫",
                                 &format!("{target_label}在熔断前已由用户手动切换，跳过 REJECT 熔断"),
                             );
+                            target_statuses.push(t_dto);
                         }
                         Err(err) => {
                             st.log_app_event(
@@ -2089,6 +2399,7 @@ pub(super) async fn run_guard_cycle(
                         )
                     };
                     last_action_summary = Some(summary.clone());
+                    cycle_risk_summary = Some(summary.clone());
                     st.log_app_event("warning", "保号守卫", &summary);
                     let mut t_dto = build_target_status_from_verdict(
                         target,
@@ -2126,6 +2437,24 @@ pub(super) async fn run_guard_cycle(
         .iter()
         .max_by_key(|t| state_severity(&t.state))
         .or_else(|| target_statuses.first());
+    let had_unsettled_risk_alert =
+        pre_cycle_guard_state == "risk_alert" || backoffs.has_unsettled_risk_alert();
+    let (updated_summary, next_unsettled_risk_alert, next_pending_recheck) =
+        resolve_post_cycle_summary(
+            had_unsettled_risk_alert,
+            backoffs.has_pending_recheck_summary(),
+            targets.len(),
+            &target_statuses,
+            &prev_status.targets,
+            cycle_risk_summary.as_deref(),
+            cycle_emitted_switch_summary,
+            cycle_emitted_pending_summary,
+        );
+    backoffs.set_unsettled_risk_alert(next_unsettled_risk_alert);
+    backoffs.set_pending_recheck_summary(next_pending_recheck);
+    if let Some(summary) = updated_summary {
+        last_action_summary = Some(summary);
+    }
     let interval = Duration::from_secs((guard_cfg.interval_min.clamp(3, 120) as u64) * 60);
     let now_after = Instant::now();
     let final_active_set: HashSet<&str> = final_active_node_ids
@@ -2235,5 +2564,327 @@ mod widespread_escalation_tests {
         assert!(!should_escalate_widespread_l1_timeout_to_preaccel(
             &cfg, false, 4, true, false
         ));
+    }
+
+    fn make_target_dto(
+        target_kind: &str,
+        group_id: Option<&str>,
+        group_name: Option<&str>,
+        node_id: &str,
+        node_name: &str,
+        state: &str,
+    ) -> AccountGuardTargetStatusDto {
+        AccountGuardTargetStatusDto {
+            target_kind: target_kind.to_string(),
+            group_id: group_id.map(str::to_string),
+            group_name: group_name.map(str::to_string),
+            node_id: Some(node_id.to_string()),
+            node_name: Some(node_name.to_string()),
+            state: state.to_string(),
+            exit_country: None,
+            ip_risk_level: None,
+            checked_services: Vec::new(),
+            failed_services: Vec::new(),
+            reasons: Vec::new(),
+            checked_at: None,
+            last_switched_from: None,
+            last_switched_to: None,
+            closed_connections: 0,
+        }
+    }
+
+    #[test]
+    fn post_cycle_alert_clear_summary_handles_group_kinds_switched_state_and_incomplete_targets() {
+        // 1. Primary group target must be labeled as 分组「...」, never 单节点模式;
+        //    missing previous scope must NOT falsely claim a switch.
+        let single_group = vec![make_target_dto(
+            "primary_group",
+            Some("grp-tw"),
+            Some("台湾多选组"),
+            "n-clean",
+            "台湾HiNet",
+            "protected",
+        )];
+        let (msg_no_prev, next_unsettled, _) =
+            resolve_post_cycle_summary(true, false, 1, &single_group, &[], None, false, false);
+        assert!(!next_unsettled);
+        let msg_no_prev = msg_no_prev.expect("should clear when single group is clean");
+        assert!(msg_no_prev.contains("分组「台湾多选组」"));
+        assert!(!msg_no_prev.contains("单节点模式"));
+        assert!(msg_no_prev.contains("当前节点「台湾HiNet」已确认纯净"));
+
+        // 1b. Same group scope with prior `risk_alert` and changed node_id accurately reports switch.
+        let prev_same_group_diff_node = vec![make_target_dto(
+            "primary_group",
+            Some("grp-tw"),
+            Some("台湾多选组"),
+            "n-dirty",
+            "脏节点",
+            "risk_alert",
+        )];
+        let (msg_switched, next_unsettled, _) = resolve_post_cycle_summary(
+            true,
+            false,
+            1,
+            &single_group,
+            &prev_same_group_diff_node,
+            None,
+            false,
+            false,
+        );
+        assert!(!next_unsettled);
+        assert!(msg_switched
+            .unwrap()
+            .contains("已切至分组「台湾多选组」近期已验净节点「台湾HiNet」"));
+
+        // 1c. When old red group A leaves scope and only always-green group B remains,
+        //     B must use neutral wording rather than claiming B itself "recovered".
+        let prev_always_green_b = vec![make_target_dto(
+            "primary_group",
+            Some("grp-tw"),
+            Some("台湾多选组"),
+            "n-clean",
+            "台湾HiNet",
+            "protected",
+        )];
+        let (msg_neutral, next_unsettled, _) = resolve_post_cycle_summary(
+            true,
+            false,
+            1,
+            &single_group,
+            &prev_always_green_b,
+            None,
+            false,
+            false,
+        );
+        assert!(!next_unsettled);
+        let msg_neutral = msg_neutral.unwrap();
+        assert!(msg_neutral.contains("当前节点「台湾HiNet」已确认纯净"));
+        assert!(!msg_neutral.contains("恢复纯净"));
+
+        // 2. Multi-target where one sibling retains historical `switched` while the alerted group
+        //    recovers to `protected` must STILL clear the stale alert summary.
+        let multi_with_hist_switched = vec![
+            make_target_dto(
+                "primary_group",
+                Some("grp-a"),
+                Some("主组"),
+                "n-a",
+                "节点A",
+                "protected",
+            ),
+            make_target_dto(
+                "independent_group",
+                Some("grp-b"),
+                Some("独立组"),
+                "n-b",
+                "节点B",
+                "switched",
+            ),
+        ];
+        let (msg_multi, next_unsettled, _) = resolve_post_cycle_summary(
+            true,
+            false,
+            2,
+            &multi_with_hist_switched,
+            &prev_same_group_diff_node,
+            None,
+            false,
+            false,
+        );
+        assert!(!next_unsettled);
+        assert!(msg_multi.unwrap().contains("当前全部受保护目标均已恢复纯净"));
+
+        // 3. Incomplete target_statuses or ANY inconclusive target preserves unsettled state and
+        //    must NEVER declare alert cleared.
+        let (msg_incomplete, still_unsettled, _) = resolve_post_cycle_summary(
+            true,
+            false,
+            2,
+            &single_group,
+            &prev_same_group_diff_node,
+            None,
+            false,
+            false,
+        );
+        assert!(msg_incomplete.is_none());
+        assert!(still_unsettled);
+
+        let with_inconclusive = vec![
+            make_target_dto(
+                "primary_group",
+                Some("grp-a"),
+                Some("主组"),
+                "n-a",
+                "节点A",
+                "protected",
+            ),
+            make_target_dto(
+                "independent_group",
+                Some("grp-b"),
+                Some("独立组"),
+                "n-b",
+                "节点B",
+                "inconclusive",
+            ),
+        ];
+        let (msg_inc, still_unsettled, _) = resolve_post_cycle_summary(
+            true,
+            false,
+            2,
+            &with_inconclusive,
+            &prev_same_group_diff_node,
+            None,
+            false,
+            false,
+        );
+        assert!(msg_inc.is_none());
+        assert!(still_unsettled);
+
+        // 4. Mixed-group same-cycle conflict in BOTH actual target orders (`[green_b, red_a]` and
+        //    `[red_a, green_b]`): active risk ALWAYS supersedes B's green summary.
+        let mut red_a = make_target_dto(
+            "primary_group",
+            Some("grp-a"),
+            Some("主组A"),
+            "n-dirty",
+            "送中节点",
+            "risk_alert",
+        );
+        red_a.reasons = vec!["Google 疑似送中（CN）".to_string()];
+        let green_b = make_target_dto(
+            "independent_group",
+            Some("grp-b"),
+            Some("独立组B"),
+            "n-b",
+            "健康节点B",
+            "protected",
+        );
+        let (msg_mixed_green_first, unsettled_after_red, _) = resolve_post_cycle_summary(
+            false,
+            false,
+            2,
+            &[green_b.clone(), red_a.clone()],
+            &multi_with_hist_switched,
+            None,
+            false,
+            false,
+        );
+        assert!(unsettled_after_red);
+        let msg_mixed_green_first =
+            msg_mixed_green_first.expect("cache-red target A must override B's green summary");
+        assert!(msg_mixed_green_first.contains("分组「主组A」"));
+        assert!(msg_mixed_green_first.contains("检出账号风险"));
+
+        let explicit_a_risk = "分组「主组A」节点「送中节点」已检出异常（Google 疑似送中（CN）），当前已关闭自动切离";
+        let (msg_mixed_red_first, unsettled_red_first, _) = resolve_post_cycle_summary(
+            false,
+            false,
+            2,
+            &[red_a, green_b.clone()],
+            &multi_with_hist_switched,
+            Some(explicit_a_risk),
+            false,
+            false,
+        );
+        assert!(unsettled_red_first);
+        assert_eq!(msg_mixed_red_first.as_deref(), Some(explicit_a_risk));
+
+        // 5. Cross-round mixed-group handoff + manual backoff clear preserves unsettled risk alert:
+        let mut tracker = GuardBackoffTracker::default();
+        tracker.set_unsettled_risk_alert(unsettled_after_red);
+        tracker.clear_backoffs_only();
+        assert!(
+            tracker.has_unsettled_risk_alert(),
+            "manual round backoff reset must preserve unsettled_risk_alert"
+        );
+        let round2_targets = vec![
+            make_target_dto(
+                "primary_group",
+                Some("grp-a"),
+                Some("主组A"),
+                "n-a-new",
+                "手动新节点A",
+                "inconclusive",
+            ),
+            green_b.clone(),
+        ];
+        let (msg_r2, unsettled_after_r2, pending_after_r2) = resolve_post_cycle_summary(
+            tracker.has_unsettled_risk_alert(),
+            false,
+            2,
+            &round2_targets,
+            &multi_with_hist_switched,
+            None,
+            false,
+            true,
+        );
+        assert!(msg_r2.is_none());
+        assert!(unsettled_after_r2);
+        assert!(pending_after_r2);
+
+        let round3_targets = vec![
+            make_target_dto(
+                "primary_group",
+                Some("grp-a"),
+                Some("主组A"),
+                "n-a-new",
+                "手动新节点A",
+                "protected",
+            ),
+            green_b,
+        ];
+        let (msg_r3, unsettled_after_r3, pending_after_r3) = resolve_post_cycle_summary(
+            unsettled_after_r2,
+            pending_after_r2,
+            2,
+            &round3_targets,
+            &round2_targets,
+            None,
+            false,
+            false,
+        );
+        assert!(!unsettled_after_r3);
+        assert!(!pending_after_r3);
+        assert!(msg_r3.unwrap().contains("原账号风险警报已解除"));
+
+        // 6. ACTIVE_NODE_CHANGED with NO prior risk alert emits neutral pass summary next round
+        //    (clearing stale "待下一轮验净" without fabricating a prior risk alert).
+        let (msg_pending_only, u_p, p_p) = resolve_post_cycle_summary(
+            false,
+            false,
+            1,
+            &[make_target_dto(
+                "primary_group",
+                Some("grp-tw"),
+                Some("台湾多选组"),
+                "n-clean",
+                "台湾HiNet",
+                "inconclusive",
+            )],
+            &single_group,
+            None,
+            false,
+            true,
+        );
+        assert!(msg_pending_only.is_none());
+        assert!(!u_p);
+        assert!(p_p);
+        let (msg_pending_resolved, u_res, p_res) = resolve_post_cycle_summary(
+            u_p,
+            p_p,
+            1,
+            &single_group,
+            &single_group,
+            None,
+            false,
+            false,
+        );
+        assert!(!u_res);
+        assert!(!p_res);
+        let msg_pending_resolved =
+            msg_pending_resolved.expect("pending-recheck summary must clear to neutral pass");
+        assert!(msg_pending_resolved.contains("已验净通过"));
+        assert!(!msg_pending_resolved.contains("警报已解除"));
     }
 }
