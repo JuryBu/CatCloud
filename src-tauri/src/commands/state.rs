@@ -114,6 +114,22 @@ pub const NO_ENABLED_RELAY_ERROR: &str = "NO_ENABLED_RELAY: 请先添加并启�
 pub const TUN_SERVICE_SNAPSHOT_TTL: Duration = Duration::from_secs(2);
 
 
+/// Pending expedited domestic relay throughput audit request consumed by `pool_maintenance`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveRelayAuditRequest {
+    /// Monotonic sequence number preventing stale `pool_maintenance` completions from clearing a
+    /// newer failover/suspect audit request that arrived while benchmarking was in flight.
+    pub seq: u64,
+    /// Compiled proxy name or relay ID of the active/newly-pinned domestic relay to prioritize.
+    pub relay_hint: Option<String>,
+    /// Monotonic timestamp when this audit request was recorded.
+    pub requested_at: Instant,
+    /// True when triggered right after a guard failover into a backup relay (applies a brief
+    /// post-switch stabilization delay before probing); false when triggered by live widespread
+    /// L1 timeouts over domestic pre-acceleration.
+    pub from_backup_pin: bool,
+}
+
 /// Physical-pixel anchor tracked during custom Win32 floating capsule dragging (zero HTCAPTION / Aero Snap).
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -246,6 +262,22 @@ pub struct AppState {
     /// re-probe (e.g. when every enabled relay is currently flagged throughput-degraded or an
     /// E2E blackhole failover left no non-degraded relays, breaking the 30-minute deadlock).
     pub fast_relay_recovery_requested: AtomicBool,
+    /// Coalesced flag signaling `preaccel_guard` to run an expedited cross-cloud E2E verification
+    /// (bypassing the 6-minute routine interval and 550ms single-source shortcut, subject to its
+    /// own rate limit) when `account_guard` observes widespread channel-level L1 timeouts across a
+    /// pre-accelerated multi-group.
+    pub preaccel_suspect_e2e_requested: AtomicBool,
+    /// Coalesced flag signaling `preaccel_guard` to run an immediate health/DB recheck after
+    /// `pool_maintenance` persists substantive domestic relay throughput changes (so a guard-pinned
+    /// backup newly proven degraded does not wait another 45s tick).
+    pub preaccel_health_recheck_requested: AtomicBool,
+    /// Pending expedited active-relay throughput audit request raised either right after
+    /// `preaccel_guard` / `cross_cloud` fails over onto a backup relay (catching green-204
+    /// throughput-collapsed backups within ~90–120s instead of 30 minutes) or when `account_guard`
+    /// observes widespread channel-level L1 timeouts over domestic pre-acceleration.
+    pub active_relay_audit_request: Mutex<Option<ActiveRelayAuditRequest>>,
+    /// Monotonic sequence counter for `active_relay_audit_request` (prevents TOCTOU clear races).
+    pub active_relay_audit_seq: AtomicU64,
     /// Pending active-node L1 TLS-stall blackhole alerts (`group_id -> active_node_id`) raised by
     /// `account_guard` for consumption by the multi-group `watchdog`.
     pub l1_stall_alerts: Mutex<HashMap<String, String>>,
@@ -567,6 +599,10 @@ impl AppState {
             chain_runtime: crate::watchdog::ChainRuntime::default(),
             relay_low_down_streaks: Mutex::new(HashMap::new()),
             fast_relay_recovery_requested: AtomicBool::new(false),
+            preaccel_suspect_e2e_requested: AtomicBool::new(false),
+            preaccel_health_recheck_requested: AtomicBool::new(false),
+            active_relay_audit_request: Mutex::new(None),
+            active_relay_audit_seq: AtomicU64::new(0),
             l1_stall_alerts: Mutex::new(HashMap::new()),
             watchdog_wake_notify: Arc::new(tokio::sync::Notify::new()),
             watchdog_sub_reconcile_pending: AtomicBool::new(false),
@@ -614,12 +650,14 @@ impl AppState {
 
     /// Abort any in-flight low-priority background `pool_maintenance` L2 probe immediately so
     /// high-priority account-guard, watchdog pre-switch verification, or manual probes never wait.
-    pub fn cancel_in_flight_pool_maintenance(&self) {
+    /// Returns `true` if an active `pool_maintenance` cancellation channel was signaled.
+    pub fn cancel_in_flight_pool_maintenance(&self) -> bool {
         if let Ok(guard) = self.pool_maintenance_cancel_tx.lock() {
             if let Some(tx) = guard.as_ref() {
-                let _ = tx.send(true);
+                return tx.send(true).is_ok();
             }
         }
+        false
     }
 
     /// Abort any in-flight runtime account-guard (and low-priority pool maintenance) isolated probe
@@ -1033,6 +1071,144 @@ impl AppState {
     pub fn take_fast_relay_recovery_requested(&self) -> bool {
         self.fast_relay_recovery_requested
             .swap(false, Ordering::SeqCst)
+    }
+
+    /// Signal `preaccel_guard` to perform a rate-limited expedited cross-cloud E2E verification
+    /// when `account_guard` detects widespread channel-level timeouts over domestic pre-accel.
+    pub fn request_preaccel_suspect_e2e_check(&self) {
+        self.preaccel_suspect_e2e_requested
+            .store(true, Ordering::SeqCst);
+        self.watchdog_wake_notify.notify_one();
+    }
+
+    /// Re-arm `preaccel_suspect_e2e_requested` silently without firing `watchdog_wake_notify`,
+    /// avoiding busy-wait spin when a transient lock/probe busy condition defers the check until
+    /// the next watchdog tick.
+    pub fn requeue_preaccel_suspect_e2e_silent(&self) {
+        if !self.shutting_down.load(Ordering::SeqCst) {
+            self.preaccel_suspect_e2e_requested
+                .store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Consume the coalesced expedited suspect-E2E verification request flag.
+    pub fn take_preaccel_suspect_e2e_check(&self) -> bool {
+        self.preaccel_suspect_e2e_requested
+            .swap(false, Ordering::SeqCst)
+    }
+
+    /// Signal `preaccel_guard` to re-evaluate domestic relay health immediately after background
+    /// throughput measurements update persisted relay metrics.
+    pub fn request_preaccel_health_recheck(&self) {
+        self.preaccel_health_recheck_requested
+            .store(true, Ordering::SeqCst);
+        self.watchdog_wake_notify.notify_one();
+    }
+
+    /// Re-arm `preaccel_health_recheck_requested` silently without firing `watchdog_wake_notify`,
+    /// preserving the recheck across transient lock/reconcile skips until the next watchdog tick.
+    pub fn requeue_preaccel_health_recheck_silent(&self) {
+        if !self.shutting_down.load(Ordering::SeqCst) {
+            self.preaccel_health_recheck_requested
+                .store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Consume the coalesced immediate domestic relay health recheck flag.
+    pub fn take_preaccel_health_recheck(&self) -> bool {
+        self.preaccel_health_recheck_requested
+            .swap(false, Ordering::SeqCst)
+    }
+
+    /// Queue or upgrade an expedited active domestic relay throughput audit request for
+    /// `pool_maintenance`.
+    /// - `from_backup_pin == true` waits a brief post-switch stabilization delay (~90s) before
+    ///   measuring the newly pinned backup against high-priority control relays.
+    /// - `from_backup_pin == false` (e.g. widespread `account_guard` L1 channel timeout) upgrades
+    ///   any pending backup-pin wait so `pool_maintenance` can audit promptly once backoff allows,
+    ///   while never resetting an already-urgent request's timestamp for the same relay.
+    pub fn request_active_relay_throughput_audit(
+        &self,
+        relay_hint: Option<String>,
+        from_backup_pin: bool,
+    ) {
+        let cleaned_hint = relay_hint
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let now = Instant::now();
+        let next_seq = self
+            .active_relay_audit_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        let mut guard = self
+            .active_relay_audit_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(existing) if !existing.from_backup_pin && !from_backup_pin => {
+                existing.seq = next_seq;
+                if existing.relay_hint != cleaned_hint && cleaned_hint.is_some() {
+                    existing.relay_hint = cleaned_hint;
+                }
+            }
+            Some(existing) if existing.from_backup_pin && !from_backup_pin => {
+                // Upgrade a delayed backup-pin audit into an urgent suspect-relay audit.
+                existing.seq = next_seq;
+                existing.from_backup_pin = false;
+                if cleaned_hint.is_some() {
+                    existing.relay_hint = cleaned_hint;
+                }
+            }
+            Some(existing) if !existing.from_backup_pin && from_backup_pin => {
+                // A brand-new failover switched to a different relay: track the new relay.
+                if cleaned_hint.is_some() && existing.relay_hint != cleaned_hint {
+                    *existing = ActiveRelayAuditRequest {
+                        seq: next_seq,
+                        relay_hint: cleaned_hint,
+                        requested_at: now,
+                        from_backup_pin: true,
+                    };
+                }
+            }
+            _ => {
+                *guard = Some(ActiveRelayAuditRequest {
+                    seq: next_seq,
+                    relay_hint: cleaned_hint,
+                    requested_at: now,
+                    from_backup_pin,
+                });
+            }
+        }
+    }
+
+    /// Peek any pending expedited active-relay throughput audit request.
+    pub fn peek_active_relay_throughput_audit(&self) -> Option<ActiveRelayAuditRequest> {
+        self.active_relay_audit_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Clear the pending active-relay throughput audit request ONLY if its sequence number still
+    /// matches `expected_seq`, preventing a finished benchmark from erasing a newer failover audit.
+    pub fn clear_active_relay_throughput_audit_if_seq(&self, expected_seq: u64) {
+        let mut guard = self
+            .active_relay_audit_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|req| req.seq == expected_seq) {
+            *guard = None;
+        }
+    }
+
+    /// Unconditionally clear any pending expedited active-relay throughput audit request
+    /// (e.g. on Direct mode, core stop, or disabling pre-acceleration).
+    pub fn clear_active_relay_throughput_audit(&self) {
+        let mut guard = self
+            .active_relay_audit_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
     }
 
     /// Queue an active-node L1 TLS-stall blackhole alert (`group_id -> active_node_id`) and wake

@@ -20,7 +20,7 @@ use catcloud_core::models::{AppConfig, PreAccelRelay};
 use catcloud_core::preaccel::expected_probe_status_for_url;
 use catcloud_core::preaccel::generator::{
     DEFAULT_DOMESTIC_204_PRIMARY, PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_DEGRADED_DIRECT_TOKEN,
-    PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP,
+    PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, cmp_healthy_relays,
     format_preaccel_drain_target_label, is_preaccel_degraded_direct_chain,
     is_preaccel_dialer_target, is_relay_throughput_degraded, validate_domestic_probe_url,
 };
@@ -73,6 +73,10 @@ const PREACCEL_GUARD_ACTIVE_RETRY_DELAY: Duration = Duration::from_millis(800);
 /// Quick confirmation delay when Mihomo fallback just demoted a higher-priority relay during an
 /// active session storm yet its single-shot 204 probe briefly flashed green.
 const PREACCEL_GUARD_DEMOTED_REPROBE_DELAY: Duration = Duration::from_millis(500);
+
+/// Minimum spacing (3 minutes) between `account_guard`-triggered suspect domestic-relay E2E
+/// verifications so upstream/target outages never cause rapid E2E probe storms.
+pub(crate) const PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL: Duration = Duration::from_secs(180);
 
 /// Periodic lightweight end-to-end 204 verification interval (6 minutes) closing the 30-minute
 /// blind window when a half-dead domestic relay keeps flashing green on single-hop domestic 204.
@@ -155,6 +159,9 @@ pub(crate) struct PreAccelGuardState {
     /// Independent timestamp for live relay-dial-triggered probes so non-active/one-off relay
     /// timeouts never consume the 10s storm cadence slot.
     pub last_relay_dial_check_at: Option<Instant>,
+    /// Independent timestamp for `account_guard`-triggered suspect domestic-relay E2E checks
+    /// (throttled to >= 180s).
+    pub last_suspect_e2e_check_at: Option<Instant>,
     pub last_switch_at: Option<Instant>,
     /// Concrete relay name most recently departed due to a fault/degradation failover, used so the
     /// 120s anti-ping-pong cooldown blocks bouncing back to the broken relay without blocking
@@ -197,6 +204,7 @@ impl PreAccelGuardState {
         self.last_check_at = None;
         self.last_storm_check_at = None;
         self.last_relay_dial_check_at = None;
+        self.last_suspect_e2e_check_at = None;
         self.last_switch_at = None;
         self.last_departed_relay = None;
         self.last_switch_was_restore = false;
@@ -273,13 +281,27 @@ impl PreAccelGuardState {
         fallback_is_lb: bool,
         now: Instant,
     ) -> PreAccelGuardDecision {
-        self.evaluate_with_e2e_backup(snapshot, fallback_order, fallback_is_lb, now, None, false)
+        // In multi-cloud LB mode, `fallback_order` only lists secondary-protocol fallbacks after
+        // `PREACCEL_LB_GROUP`, omitting healthy LB primary members; fall back to `snapshot.samples`
+        // ordering so LB primary members are never ranked behind secondary fallbacks.
+        let backup_order: &[String] = if fallback_is_lb { &[] } else { fallback_order };
+        self.evaluate_with_e2e_backup(
+            snapshot,
+            fallback_order,
+            backup_order,
+            fallback_is_lb,
+            now,
+            None,
+            false,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_with_e2e_backup(
         &mut self,
         snapshot: &PreAccelGuardSnapshot,
         fallback_order: &[String],
+        backup_priority_order: &[String],
         fallback_is_lb: bool,
         now: Instant,
         verified_backup: Option<&str>,
@@ -336,8 +358,9 @@ impl PreAccelGuardState {
                 && let Some(fb_sample) = snapshot.samples.iter().find(|s| &s.proxy_name == fb_now)
             {
                 if is_live_sample_faulty(fb_sample)
-                    && let Some(clean_fast) = pick_fastest_backup(
+                    && let Some(clean_fast) = pick_preferred_backup(
                         &snapshot.samples,
+                        backup_priority_order,
                         Some(fb_now.as_str()),
                         Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
                         true,
@@ -439,16 +462,18 @@ impl PreAccelGuardState {
             let emergency_third_relay_only = !cooldown_elapsed && !self.last_switch_was_restore;
             let target = if emergency_third_relay_only {
                 let avoid_departed = self.last_departed_relay.as_deref();
-                pick_fastest_backup_excluding_two(
+                pick_preferred_backup_excluding_two(
                     &snapshot.samples,
+                    backup_priority_order,
                     Some(active_name),
                     avoid_departed,
                     None,
                     true,
                 )
                 .or_else(|| {
-                    pick_fastest_backup_excluding_two(
+                    pick_preferred_backup_excluding_two(
                         &snapshot.samples,
+                        backup_priority_order,
                         Some(active_name),
                         avoid_departed,
                         None,
@@ -456,9 +481,22 @@ impl PreAccelGuardState {
                     )
                 })
             } else {
-                pick_fastest_backup(&snapshot.samples, Some(active_name), None, true).or_else(
-                    || pick_fastest_backup(&snapshot.samples, Some(active_name), None, false),
+                pick_preferred_backup(
+                    &snapshot.samples,
+                    backup_priority_order,
+                    Some(active_name),
+                    None,
+                    true,
                 )
+                .or_else(|| {
+                    pick_preferred_backup(
+                        &snapshot.samples,
+                        backup_priority_order,
+                        Some(active_name),
+                        None,
+                        false,
+                    )
+                })
             };
             let Some(target) = target else {
                 return PreAccelGuardDecision::Hold;
@@ -501,16 +539,18 @@ impl PreAccelGuardState {
                 })
             } else if emergency_third_relay_only {
                 let avoid_departed = self.last_departed_relay.as_deref();
-                pick_fastest_backup_excluding_two(
+                pick_preferred_backup_excluding_two(
                     &snapshot.samples,
+                    backup_priority_order,
                     Some(active_name),
                     avoid_departed,
                     None,
                     true,
                 )
                 .or_else(|| {
-                    pick_fastest_backup_excluding_two(
+                    pick_preferred_backup_excluding_two(
                         &snapshot.samples,
+                        backup_priority_order,
                         Some(active_name),
                         avoid_departed,
                         None,
@@ -518,9 +558,22 @@ impl PreAccelGuardState {
                     )
                 })
             } else {
-                pick_fastest_backup(&snapshot.samples, Some(active_name), None, true).or_else(
-                    || pick_fastest_backup(&snapshot.samples, Some(active_name), None, false),
+                pick_preferred_backup(
+                    &snapshot.samples,
+                    backup_priority_order,
+                    Some(active_name),
+                    None,
+                    true,
                 )
+                .or_else(|| {
+                    pick_preferred_backup(
+                        &snapshot.samples,
+                        backup_priority_order,
+                        Some(active_name),
+                        None,
+                        false,
+                    )
+                })
             };
             let Some(target) = target else {
                 return PreAccelGuardDecision::Hold;
@@ -551,8 +604,9 @@ impl PreAccelGuardState {
             if self.consecutive_high_latency_rounds < PREACCEL_GUARD_HIGH_LATENCY_ROUNDS {
                 return PreAccelGuardDecision::Hold;
             }
-            let Some(target) = pick_fastest_backup(
+            let Some(target) = pick_preferred_backup(
                 &snapshot.samples,
+                backup_priority_order,
                 Some(active_name),
                 Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
                 true,
@@ -586,15 +640,32 @@ impl PreAccelGuardState {
 
         // Subcase 3c: Active relay has low 204 RTT (green light) yet is flagged throughput-degraded
         // (e.g. 19.1ms RTT with 0.7 Mbps collapse) while a healthy non-degraded < 60ms backup exists.
+        // Symmetric with Subcase 3a / 3a-e2e: during the 120s anti-ping-pong cooldown, NEVER bounce
+        // back to `last_departed_relay`, yet allow immediate escape onto an uninvolved 3rd healthy
+        // < 60ms backup so a newly audited slow backup (e.g. 90s post-failover audit) exits promptly.
         if active_sample.is_some_and(|s| s.throughput_degraded) {
             self.consecutive_recovery_rounds = 0;
-            if let Some(target) = pick_fastest_backup(
-                &snapshot.samples,
-                Some(active_name),
-                Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
-                true,
-            ) && (cooldown_elapsed || self.last_switch_was_restore)
-            {
+            let emergency_third_relay_only = !cooldown_elapsed && !self.last_switch_was_restore;
+            let target = if emergency_third_relay_only {
+                let avoid_departed = self.last_departed_relay.as_deref();
+                pick_preferred_backup_excluding_two(
+                    &snapshot.samples,
+                    backup_priority_order,
+                    Some(active_name),
+                    avoid_departed,
+                    Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
+                    true,
+                )
+            } else {
+                pick_preferred_backup(
+                    &snapshot.samples,
+                    backup_priority_order,
+                    Some(active_name),
+                    Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
+                    true,
+                )
+            };
+            if let Some(target) = target {
                 let to_name = target.proxy_name.clone();
                 let to_ms = target.live_delay_ms.unwrap_or(1);
                 self.pinned_backup_by_guard = Some(to_name.clone());
@@ -816,6 +887,188 @@ fn has_higher_priority_faulty_relay(
         .is_some_and(|idx| find_first_faulty_higher_priority_relay(snapshot, fallback_order, idx).is_some())
 }
 
+/// Classify a domestic relay's live 204 RTT into coarse health tiers so healthy low-latency
+/// relays (`< 60ms`) stay strictly ranked by user `priority` rather than getting hijacked by a
+/// 0.6ms cross-city RTT difference on a lower-priority fallback relay, while genuinely sluggish
+/// (`60..120ms`) or high-latency (`>= 120ms`) relays still yield to healthy `< 60ms` alternatives.
+pub(super) fn relay_live_delay_tier(live_delay_ms: Option<u64>) -> u8 {
+    match live_delay_ms {
+        Some(ms) if ms < PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS => 0,
+        Some(ms) if ms < PREACCEL_GUARD_HIGH_LATENCY_MS => 1,
+        Some(_) => 2,
+        None => 3,
+    }
+}
+
+fn priority_rank_in_order(
+    proxy_name: &str,
+    priority_order: &[String],
+    samples: &[RelayLiveSample],
+) -> usize {
+    if !priority_order.is_empty() {
+        priority_order
+            .iter()
+            .position(|name| name == proxy_name)
+            .unwrap_or(usize::MAX)
+    } else {
+        samples
+            .iter()
+            .position(|s| s.proxy_name == proxy_name)
+            .unwrap_or(usize::MAX)
+    }
+}
+
+/// Shared backup eligibility predicate ensuring `pick_preferred_backup`, `pick_fastest_backup`,
+/// and `cross_cloud::eligible_replacement` never drift on exclusion/health/latency bounds.
+pub(super) fn is_sample_eligible_backup(
+    s: &RelayLiveSample,
+    exclude_a: Option<&str>,
+    exclude_b: Option<&str>,
+    max_delay_exclusive_ms: Option<u64>,
+    require_not_throughput_degraded: bool,
+) -> bool {
+    if exclude_a.is_some_and(|ex| ex == s.proxy_name)
+        || exclude_b.is_some_and(|ex| ex == s.proxy_name)
+    {
+        return false;
+    }
+    if s.e2e_blackhole {
+        return false;
+    }
+    if require_not_throughput_degraded && s.throughput_degraded {
+        return false;
+    }
+    let Some(ms) = s.live_delay_ms else {
+        return false;
+    };
+    max_delay_exclusive_ms.is_none_or(|limit| ms < limit)
+}
+
+fn relay_has_any_persisted_quality_metric(relay: &PreAccelRelay) -> bool {
+    [
+        relay.last_up_mbps,
+        relay.last_mbps,
+        relay.last_down_mbps,
+        relay.last_direct_up_mbps,
+        relay.last_direct_down_mbps,
+        relay.last_probe_ms,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|v| v.is_finite() && v > 0.0)
+}
+
+/// Single-source backup relay comparator shared by `verify_ordinary`, `check_switch_destination`,
+/// and `evaluate_with_e2e_backup` (strict total order — guaranteed transitive for Rust 1.81+
+/// driftsort even when `relay_lookup` omits a stale Mihomo proxy name):
+/// 1. Non-degraded throughput strictly beats `throughput_degraded`.
+/// 2. Healthy live latency tier (`< 60ms` < `60..120ms` < `>= 120ms` < `None`).
+/// 3. Active DB-registered relays (`Some`) strictly precede stale/unlisted names (`None`):
+///    - `(Some(lr), Some(rr))`: strictly follow `cmp_healthy_relays` (`priority ASC` first; equal
+///      priorities with no persisted DB metrics tie-break by current live RTT before `id ASC`).
+///    - `(None, None)`: follow `priority_order` (or `samples` order).
+/// 4. Tie-break by live RTT ASC, then `proxy_name ASC`.
+pub(super) fn compare_backup_relay_samples(
+    left: &RelayLiveSample,
+    right: &RelayLiveSample,
+    relay_lookup: &HashMap<String, &PreAccelRelay>,
+    priority_order: &[String],
+    samples: &[RelayLiveSample],
+) -> std::cmp::Ordering {
+    left.throughput_degraded
+        .cmp(&right.throughput_degraded)
+        .then_with(|| {
+            relay_live_delay_tier(left.live_delay_ms)
+                .cmp(&relay_live_delay_tier(right.live_delay_ms))
+        })
+        .then_with(|| {
+            match (
+                relay_lookup.get(&left.proxy_name).copied(),
+                relay_lookup.get(&right.proxy_name).copied(),
+            ) {
+                (Some(lr), Some(rr)) => {
+                    // Preserve strict equivalence class for equal-priority untested relays so live
+                    // 204 RTT breaks ties ahead of arbitrary UUID ordering without breaking
+                    // transitivity (both sides must lack persisted metrics).
+                    if lr.priority == rr.priority
+                        && !relay_has_any_persisted_quality_metric(lr)
+                        && !relay_has_any_persisted_quality_metric(rr)
+                    {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        cmp_healthy_relays(lr, rr)
+                    }
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => priority_rank_in_order(&left.proxy_name, priority_order, samples)
+                    .cmp(&priority_rank_in_order(
+                        &right.proxy_name,
+                        priority_order,
+                        samples,
+                    )),
+            }
+        })
+        .then_with(|| {
+            left.live_delay_ms
+                .unwrap_or(u64::MAX)
+                .cmp(&right.live_delay_ms.unwrap_or(u64::MAX))
+        })
+        .then_with(|| left.proxy_name.cmp(&right.proxy_name))
+}
+
+fn pick_preferred_backup<'a>(
+    samples: &'a [RelayLiveSample],
+    priority_order: &[String],
+    exclude_name: Option<&str>,
+    max_delay_exclusive_ms: Option<u64>,
+    require_not_throughput_degraded: bool,
+) -> Option<&'a RelayLiveSample> {
+    pick_preferred_backup_excluding_two(
+        samples,
+        priority_order,
+        exclude_name,
+        None,
+        max_delay_exclusive_ms,
+        require_not_throughput_degraded,
+    )
+}
+
+fn pick_preferred_backup_excluding_two<'a>(
+    samples: &'a [RelayLiveSample],
+    priority_order: &[String],
+    exclude_a: Option<&str>,
+    exclude_b: Option<&str>,
+    max_delay_exclusive_ms: Option<u64>,
+    require_not_throughput_degraded: bool,
+) -> Option<&'a RelayLiveSample> {
+    samples
+        .iter()
+        .filter(|s| {
+            is_sample_eligible_backup(
+                s,
+                exclude_a,
+                exclude_b,
+                max_delay_exclusive_ms,
+                require_not_throughput_degraded,
+            )
+        })
+        .min_by(|a, b| {
+            relay_live_delay_tier(a.live_delay_ms)
+                .cmp(&relay_live_delay_tier(b.live_delay_ms))
+                .then_with(|| {
+                    priority_rank_in_order(&a.proxy_name, priority_order, samples)
+                        .cmp(&priority_rank_in_order(&b.proxy_name, priority_order, samples))
+                })
+                .then_with(|| {
+                    a.live_delay_ms
+                        .unwrap_or(u64::MAX)
+                        .cmp(&b.live_delay_ms.unwrap_or(u64::MAX))
+                })
+                .then_with(|| a.proxy_name.cmp(&b.proxy_name))
+        })
+}
+
 fn pick_fastest_backup<'a>(
     samples: &'a [RelayLiveSample],
     exclude_name: Option<&str>,
@@ -841,21 +1094,13 @@ fn pick_fastest_backup_excluding_two<'a>(
     samples
         .iter()
         .filter(|s| {
-            if exclude_a.is_some_and(|ex| ex == s.proxy_name)
-                || exclude_b.is_some_and(|ex| ex == s.proxy_name)
-            {
-                return false;
-            }
-            if s.e2e_blackhole {
-                return false;
-            }
-            if require_not_throughput_degraded && s.throughput_degraded {
-                return false;
-            }
-            let Some(ms) = s.live_delay_ms else {
-                return false;
-            };
-            max_delay_exclusive_ms.is_none_or(|limit| ms < limit)
+            is_sample_eligible_backup(
+                s,
+                exclude_a,
+                exclude_b,
+                max_delay_exclusive_ms,
+                require_not_throughput_degraded,
+            )
         })
         .min_by(|a, b| {
             a.live_delay_ms
@@ -865,10 +1110,98 @@ fn pick_fastest_backup_excluding_two<'a>(
         })
 }
 
-/// Pure cadence gate deciding whether the domestic pre-acceleration guard should run on this tick,
-/// keeping routine (45s), storm (10s), and live relay-dial (10s) cadences independently throttled so
-/// a non-active relay dial warning can never starve a genuine group session storm.
 #[allow(clippy::too_many_arguments)]
+fn record_preaccel_guard_check_timestamps(
+    guard_state: &mut PreAccelGuardState,
+    has_pending_storms: bool,
+    has_relay_dial_alerts: bool,
+    has_health_recheck_request: bool,
+    suspect_e2e_due: bool,
+    suspect_e2e_completed: bool,
+    e2e_ab_skipped_busy: bool,
+    probe_done_at: Instant,
+) {
+    if suspect_e2e_completed {
+        guard_state.last_suspect_e2e_check_at = Some(probe_done_at);
+    }
+    if has_pending_storms {
+        guard_state.last_storm_check_at = Some(probe_done_at);
+    }
+    if has_relay_dial_alerts && !e2e_ab_skipped_busy {
+        guard_state.last_relay_dial_check_at = Some(probe_done_at);
+    }
+    let routine_tick = !has_pending_storms
+        && !has_relay_dial_alerts
+        && !has_health_recheck_request
+        && !suspect_e2e_due;
+    let routine_overdue = !(has_relay_dial_alerts && e2e_ab_skipped_busy)
+        && guard_state.last_check_at.is_none_or(|prev| {
+            probe_done_at.saturating_duration_since(prev) >= PREACCEL_GUARD_CHECK_INTERVAL
+        });
+    if routine_tick || routine_overdue {
+        guard_state.last_check_at = Some(probe_done_at);
+    }
+}
+
+/// Pure cadence gate deciding whether the domestic pre-acceleration guard should run on this tick,
+/// keeping routine (45s), storm (10s), live relay-dial (10s), suspect-E2E (180s), and immediate
+/// post-benchmark health recheck cadences independently throttled so a non-active relay dial
+/// warning never starves a genuine group session storm and widespread L1 timeouts never cause
+/// probe storms.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_run_preaccel_guard_check_with_signals(
+    preaccel_enabled: bool,
+    auto_failover: bool,
+    has_pending_storms: bool,
+    has_relay_dial_alerts: bool,
+    has_suspect_e2e_request: bool,
+    has_health_recheck_request: bool,
+    high_throughput: bool,
+    degraded_to_direct: bool,
+    last_routine_check_at: Option<Instant>,
+    last_storm_check_at: Option<Instant>,
+    last_relay_dial_check_at: Option<Instant>,
+    last_suspect_e2e_check_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !preaccel_enabled || !auto_failover {
+        return false;
+    }
+    if has_health_recheck_request {
+        return true;
+    }
+    if has_pending_storms
+        && last_storm_check_at.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= PREACCEL_GUARD_STORM_MIN_INTERVAL
+        })
+    {
+        return true;
+    }
+    if has_relay_dial_alerts
+        && last_relay_dial_check_at.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= PREACCEL_GUARD_STORM_MIN_INTERVAL
+        })
+    {
+        return true;
+    }
+    if has_suspect_e2e_request && !high_throughput {
+        if last_suspect_e2e_check_at.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL
+        }) {
+            return true;
+        }
+    }
+    if high_throughput && !degraded_to_direct {
+        return false;
+    }
+    last_routine_check_at.is_none_or(|prev| {
+        now.saturating_duration_since(prev) >= PREACCEL_GUARD_CHECK_INTERVAL
+    })
+}
+
+/// Backward-compatible cadence gate delegating to [`should_run_preaccel_guard_check_with_signals`].
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn should_run_preaccel_guard_check_with_relay_dial(
     preaccel_enabled: bool,
     auto_failover: bool,
@@ -881,25 +1214,21 @@ pub(crate) fn should_run_preaccel_guard_check_with_relay_dial(
     last_relay_dial_check_at: Option<Instant>,
     now: Instant,
 ) -> bool {
-    if !preaccel_enabled || !auto_failover {
-        return false;
-    }
-    if has_pending_storms {
-        return last_storm_check_at.is_none_or(|prev| {
-            now.saturating_duration_since(prev) >= PREACCEL_GUARD_STORM_MIN_INTERVAL
-        });
-    }
-    if has_relay_dial_alerts {
-        return last_relay_dial_check_at.is_none_or(|prev| {
-            now.saturating_duration_since(prev) >= PREACCEL_GUARD_STORM_MIN_INTERVAL
-        });
-    }
-    if high_throughput && !degraded_to_direct {
-        return false;
-    }
-    last_routine_check_at.is_none_or(|prev| {
-        now.saturating_duration_since(prev) >= PREACCEL_GUARD_CHECK_INTERVAL
-    })
+    should_run_preaccel_guard_check_with_signals(
+        preaccel_enabled,
+        auto_failover,
+        has_pending_storms,
+        has_relay_dial_alerts,
+        false,
+        false,
+        high_throughput,
+        degraded_to_direct,
+        last_routine_check_at,
+        last_storm_check_at,
+        last_relay_dial_check_at,
+        None,
+        now,
+    )
 }
 
 /// Backward-compatible cadence gate delegating to [`should_run_preaccel_guard_check_with_relay_dial`].
@@ -1347,12 +1676,13 @@ pub(crate) fn should_signal_fast_relay_recovery_edge(
 ///   healthy non-degraded `< 60ms` backup AND no live endpoint alert or session storm is firing.
 ///   When Subcase 3c would `Hold` (all backups degraded/slow or switch cooldown active), NEVER
 ///   blind-skip E2E blackhole verification!
-pub(crate) fn should_allow_active_relay_e2e_verify(
+pub(crate) fn should_allow_active_relay_e2e_verify_with_departed(
     samples: &[RelayLiveSample],
     active_name: &str,
     active_endpoint_hit: bool,
     has_pending_storms: bool,
     subcase_3c_switch_allowed: bool,
+    last_departed_relay: Option<&str>,
 ) -> bool {
     let Some(active) = samples.iter().find(|s| s.proxy_name == active_name) else {
         return false;
@@ -1366,23 +1696,56 @@ pub(crate) fn should_allow_active_relay_e2e_verify(
     if active_endpoint_hit || has_pending_storms {
         return true;
     }
-    if !subcase_3c_switch_allowed {
-        return true;
+    // Mirror Subcase 3c exact migration eligibility: inside 120s cooldown, Subcase 3c can still
+    // migrate immediately when an uninvolved 3rd healthy <60ms backup exists (excluding
+    // `last_departed_relay`); only when Subcase 3c would Hold do we keep E2E enabled.
+    if subcase_3c_switch_allowed {
+        pick_fastest_backup(
+            samples,
+            Some(active_name),
+            Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
+            true,
+        )
+        .is_none()
+    } else if last_departed_relay.is_some() {
+        pick_fastest_backup_excluding_two(
+            samples,
+            Some(active_name),
+            last_departed_relay,
+            Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
+            true,
+        )
+        .is_none()
+    } else {
+        true
     }
-    pick_fastest_backup(
+}
+
+#[cfg(test)]
+pub(crate) fn should_allow_active_relay_e2e_verify(
+    samples: &[RelayLiveSample],
+    active_name: &str,
+    active_endpoint_hit: bool,
+    has_pending_storms: bool,
+    subcase_3c_switch_allowed: bool,
+) -> bool {
+    should_allow_active_relay_e2e_verify_with_departed(
         samples,
-        Some(active_name),
-        Some(PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
-        true,
+        active_name,
+        active_endpoint_hit,
+        has_pending_storms,
+        subcase_3c_switch_allowed,
+        None,
     )
-    .is_none()
 }
 
 /// Pure cadence/trigger gate deciding whether to run lightweight overseas E2E verification on an
-/// active relay that still flashed green on single-hop domestic 204.
-pub(crate) fn should_run_active_relay_e2e_check(
+/// active relay that still flashed green on single-hop domestic 204, additionally honoring a
+/// rate-limited `suspect_e2e_due` escalation from `account_guard` widespread L1 timeouts.
+pub(crate) fn should_run_active_relay_e2e_check_with_suspect(
     active_relay_endpoint_hit: bool,
     has_pending_storms: bool,
+    suspect_e2e_due: bool,
     high_throughput: bool,
     last_e2e_verify_at: Option<Instant>,
     now: Instant,
@@ -1393,9 +1756,32 @@ pub(crate) fn should_run_active_relay_e2e_check(
     if high_throughput {
         return false;
     }
+    if suspect_e2e_due {
+        return true;
+    }
     last_e2e_verify_at.is_none_or(|prev| {
         now.saturating_duration_since(prev) >= PREACCEL_GUARD_E2E_VERIFY_INTERVAL
     })
+}
+
+/// Backward-compatible cadence/trigger gate delegating to
+/// [`should_run_active_relay_e2e_check_with_suspect`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn should_run_active_relay_e2e_check(
+    active_relay_endpoint_hit: bool,
+    has_pending_storms: bool,
+    high_throughput: bool,
+    last_e2e_verify_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    should_run_active_relay_e2e_check_with_suspect(
+        active_relay_endpoint_hit,
+        has_pending_storms,
+        false,
+        high_throughput,
+        last_e2e_verify_at,
+        now,
+    )
 }
 
 /// Strict A/B adjudication preventing false blame on healthy domestic relays: an active relay is
@@ -1962,6 +2348,8 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     force_cross_cloud: bool,
     requested: Option<&super::chain_runtime::CrossCloudTarget>,
     relay_dial_alerts: &HashMap<String, RelayDialAlert>,
+    has_suspect_e2e_request: bool,
+    has_health_recheck_request: bool,
     high_throughput: bool,
     guard_state: &mut PreAccelGuardState,
 ) -> PreAccelGuardTickOutcome {
@@ -2006,16 +2394,24 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             }
         }
     }
-    let ordinary_due = should_run_preaccel_guard_check_with_relay_dial(
+    let suspect_e2e_due = has_suspect_e2e_request
+        && !high_throughput
+        && guard_state.last_suspect_e2e_check_at.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL
+        });
+    let ordinary_due = should_run_preaccel_guard_check_with_signals(
         cfg.preaccel.enabled,
         cfg.preaccel.auto_failover,
         has_pending_storms,
         has_relay_dial_alerts,
+        has_suspect_e2e_request,
+        has_health_recheck_request,
         high_throughput,
         guard_state.degraded_to_direct_by_guard,
         guard_state.last_check_at,
         guard_state.last_storm_check_at,
         guard_state.last_relay_dial_check_at,
+        guard_state.last_suspect_e2e_check_at,
         now,
     );
     let fast_review = force_cross_cloud || has_relay_dial_alerts;
@@ -2025,9 +2421,18 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         port: controller_port,
         secret,
     };
+    let requeue_transient_signals = || {
+        if has_health_recheck_request {
+            st.requeue_preaccel_health_recheck_silent();
+        }
+        if suspect_e2e_due {
+            st.requeue_preaccel_suspect_e2e_silent();
+        }
+    };
     if let Some(target) = st.chain_runtime.pending_selector(st.routing_snapshot().0.core_session_id) {
         reconcile_selector(st, controller, guard_state, &target).await;
         guard_state.cross_cloud_retry_pending = fast_review;
+        requeue_transient_signals();
         return PreAccelGuardTickOutcome::Noop;
     }
     if !cross_cloud::should_enter(fast_review, ordinary_due) {
@@ -2051,6 +2456,9 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             || guard_state.cross_cloud_retry_pending
             || !ordinary_due
         {
+            if guard_state.cross_cloud_retry_pending && ordinary_due {
+                requeue_transient_signals();
+            }
             return forced_outcome;
         }
     }
@@ -2183,6 +2591,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     let mut samples: Vec<RelayLiveSample> = Vec::with_capacity(relay_names.len());
     for chunk in relay_names.chunks(4) {
         if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
+            requeue_transient_signals();
             return PreAccelGuardTickOutcome::Noop;
         }
         let mut batch = tokio::task::JoinSet::new();
@@ -2224,6 +2633,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     }
 
     if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
+        requeue_transient_signals();
         return PreAccelGuardTickOutcome::Noop;
     }
 
@@ -2248,6 +2658,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     {
         tokio::time::sleep(PREACCEL_GUARD_ACTIVE_RETRY_DELAY).await;
         if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
+            requeue_transient_signals();
             return PreAccelGuardTickOutcome::Noop;
         }
         if let Some(retry_ms) = probe_relay_domestic_delay_ms(
@@ -2301,6 +2712,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         {
             tokio::time::sleep(PREACCEL_GUARD_DEMOTED_REPROBE_DELAY).await;
             if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
+                requeue_transient_signals();
                 return PreAccelGuardTickOutcome::Noop;
             }
             let recheck_ms = probe_relay_domestic_delay_ms(
@@ -2333,6 +2745,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     }
 
     let mut e2e_ab_skipped_busy = false;
+    let mut suspect_e2e_completed = false;
     let mut e2e_verified_backup = None;
     let mut e2e_config_guard = None;
     if let Some(active_name) = provisional_active_name.as_deref()
@@ -2352,15 +2765,17 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         let e2e_now = Instant::now();
         let subcase_3c_switch_allowed =
             guard_state.is_cooldown_elapsed(e2e_now) || guard_state.last_switch_was_restore;
-        if should_allow_active_relay_e2e_verify(
+        if should_allow_active_relay_e2e_verify_with_departed(
             &samples,
             active_name,
             active_endpoint_hit,
             has_pending_storms,
             subcase_3c_switch_allowed,
-        ) && should_run_active_relay_e2e_check(
+            guard_state.last_departed_relay.as_deref(),
+        ) && should_run_active_relay_e2e_check_with_suspect(
             active_endpoint_hit,
             has_pending_storms,
+            suspect_e2e_due,
             high_throughput,
             guard_state.last_e2e_verify_at,
             e2e_now,
@@ -2371,8 +2786,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     && cross_cloud::backup_allowed(guard_state, &sample.proxy_name, e2e_now)
             }).collect::<Vec<_>>();
             ranked.sort_by(|left, right| {
-                (left.throughput_degraded, left.live_delay_ms, &left.proxy_name)
-                    .cmp(&(right.throughput_degraded, right.live_delay_ms, &right.proxy_name))
+                compare_backup_relay_samples(left, right, &relay_lookup, &fallback_order, &samples)
             });
             let backups: Vec<_> = ranked.iter().filter_map(|sample| {
                 Some(cross_cloud::Candidate {
@@ -2380,31 +2794,42 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     relay: *relay_lookup.get(&sample.proxy_name)?,
                 })
             }).collect();
-            if !backups.is_empty() {
+            if backups.is_empty() {
+                // No viable backup relay to compare right now: still advance suspect-E2E throttle
+                // timestamp so repeated alerts cannot bypass the 180s independent rate limit.
+                if suspect_e2e_due {
+                    suspect_e2e_completed = true;
+                }
+            } else {
                 let result = cross_cloud::verify_ordinary(
                     st, cfg, controller, guard_state, &select_target, fallback_now_raw.as_deref(),
                     cross_cloud::Candidate { name: active_name, relay: active_relay },
                     &backups, active_endpoint_hit, has_pending_storms, active_throughput_degraded,
+                    suspect_e2e_due,
                 ).await;
                 if st.is_routing_version(version) {
                     match result {
                         cross_cloud::OrdinaryVerifyOutcome::ControlHealthy
                         | cross_cloud::OrdinaryVerifyOutcome::Inconclusive => {
                             guard_state.last_e2e_verify_at = Some(Instant::now());
+                            suspect_e2e_completed = suspect_e2e_due;
                         }
                         cross_cloud::OrdinaryVerifyOutcome::Verified {
                             backup: verified,
                             reference_node_name: ref_node_name,
                         } => {
                             let Ok(config_guard) = st.config_transition_lock.try_lock() else {
+                                requeue_transient_signals();
                                 return PreAccelGuardTickOutcome::Noop;
                             };
                             if !st.is_routing_version(version) {
+                                requeue_transient_signals();
                                 return PreAccelGuardTickOutcome::Noop;
                             }
                             e2e_config_guard = Some(config_guard);
                             let verified_at = Instant::now();
                             guard_state.last_e2e_verify_at = Some(verified_at);
+                            suspect_e2e_completed = suspect_e2e_due;
                             for sample in &mut samples {
                                 if sample.proxy_name == active_name
                                     || verified.also_failed.contains(&sample.proxy_name)
@@ -2437,31 +2862,39 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         }
                         cross_cloud::OrdinaryVerifyOutcome::Busy => {
                             e2e_ab_skipped_busy = active_endpoint_hit;
+                            if suspect_e2e_due {
+                                st.requeue_preaccel_suspect_e2e_silent();
+                            }
                         }
                     }
                 }
             }
+        } else if suspect_e2e_due {
+            suspect_e2e_completed = true;
         }
     }
 
     if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst)
         || !st.is_routing_version(version)
     {
+        requeue_transient_signals();
         return PreAccelGuardTickOutcome::Noop;
     }
 
-    // Record check completion timestamp strictly in the matching cadence bucket so non-active
-    // relay dial alerts never consume the storm slot and busy `try_lock` skips retry promptly.
+    // Record check completion timestamp across all independent cadence buckets (updating an
+    // already-overdue 45s `last_check_at` too so fall-through in `should_run_preaccel_guard_check_with_signals`
+    // can NEVER bypass the 10s storm/relay-dial flood throttle).
     let probe_done_at = Instant::now();
-    if has_pending_storms {
-        guard_state.last_storm_check_at = Some(probe_done_at);
-    } else if has_relay_dial_alerts {
-        if !e2e_ab_skipped_busy {
-            guard_state.last_relay_dial_check_at = Some(probe_done_at);
-        }
-    } else {
-        guard_state.last_check_at = Some(probe_done_at);
-    }
+    record_preaccel_guard_check_timestamps(
+        guard_state,
+        has_pending_storms,
+        has_relay_dial_alerts,
+        has_health_recheck_request,
+        suspect_e2e_due,
+        suspect_e2e_completed,
+        e2e_ab_skipped_busy,
+        probe_done_at,
+    );
 
     let resolved_fallback_now = match fallback_now_raw.as_deref() {
         Some(PREACCEL_LB_GROUP) => pick_worst_lb_member_name(&lb_members, &samples),
@@ -2508,12 +2941,22 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     let healthy_affinity_relays =
         collect_healthy_affinity_relay_names(&snapshot.samples, &affinity_relay_names);
 
+    let mut backup_priority_samples: Vec<&RelayLiveSample> = snapshot.samples.iter().collect();
+    backup_priority_samples.sort_by(|left, right| {
+        compare_backup_relay_samples(left, right, &relay_lookup, &fallback_order, &snapshot.samples)
+    });
+    let backup_priority_order: Vec<String> = backup_priority_samples
+        .into_iter()
+        .map(|s| s.proxy_name.clone())
+        .collect();
+
     let eval_now = Instant::now();
     let prev_state = guard_state.clone();
     let prev_observed_actual_relay = guard_state.last_observed_actual_relay.clone();
     let mut decision = guard_state.evaluate_with_e2e_backup(
         &snapshot,
         &fallback_order,
+        &backup_priority_order,
         fallback_is_lb,
         eval_now,
         e2e_verified_backup.as_deref(),
@@ -2528,7 +2971,8 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             return PreAccelGuardTickOutcome::Noop;
         }
         let Some(verified) = cross_cloud::check_switch_destination(
-            st, cfg, controller, &snapshot, fallback_now_raw.as_deref(), to_relay, &prev_state, &relay_lookup,
+            st, cfg, controller, &snapshot, &fallback_order, fallback_now_raw.as_deref(), to_relay,
+            &prev_state, &relay_lookup,
         ).await else {
             *guard_state = prev_state;
             return PreAccelGuardTickOutcome::Noop;
@@ -2545,10 +2989,12 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     } else {
         let Ok(config_guard) = st.config_transition_lock.try_lock() else {
             *guard_state = prev_state;
+            requeue_transient_signals();
             return PreAccelGuardTickOutcome::Noop;
         };
         if !st.is_routing_version(version) {
             *guard_state = prev_state;
+            requeue_transient_signals();
             return PreAccelGuardTickOutcome::Noop;
         }
         Some(config_guard)
@@ -2762,6 +3208,9 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             PREACCEL_GUARD_SWITCH_COOLDOWN.as_secs()
                         ),
                     );
+                    if from_faulty_relay && enabled_relays.len() >= 2 {
+                        st.request_active_relay_throughput_audit(Some(to_relay.clone()), true);
+                    }
                     commands::emit_runtime_snapshot(app_h, st);
                     commands::emit_relays_updated(app_h);
                     commands::refresh_tray(app_h, st);
@@ -2842,6 +3291,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         );
                     }
                     guard_state.last_observed_actual_relay = None;
+                    st.clear_active_relay_throughput_audit();
                     st.chain_runtime.update_relay_selection(
                         None,
                         true,
@@ -2910,7 +3360,22 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     guard_state.last_observed_actual_relay = if fallback_is_lb {
                         None
                     } else if from_target.trim().eq_ignore_ascii_case("DIRECT") {
-                        Some(recovered_relay.clone())
+                        // Prefer the actual healthy fallback head when present so live runtime
+                        // selection tracking matches what `PREACCEL_FALLBACK_GROUP` really routes
+                        // through instead of a lower-priority relay with slightly lower RTT.
+                        snapshot
+                            .fallback_group_now
+                            .as_deref()
+                            .filter(|fb_name| {
+                                !is_control_proxy_entry(fb_name)
+                                    && snapshot
+                                        .samples
+                                        .iter()
+                                        .find(|s| s.proxy_name == *fb_name)
+                                        .is_some_and(|s| !is_live_sample_faulty(s))
+                            })
+                            .map(str::to_string)
+                            .or_else(|| Some(recovered_relay.clone()))
                     } else {
                         snapshot
                             .fallback_group_now
@@ -4729,5 +5194,352 @@ mod tests {
         );
         assert_eq!(targets_faulty, vec!["Ali-SH-AnyTLS".to_string()]);
         assert_eq!(keep_faulty.as_deref(), Some("Ali-HZ-AnyTLS"));
+    }
+
+    #[test]
+    fn backup_ranking_honors_user_priority_within_healthy_tier_and_suspect_e2e_signals_are_bounded()
+    {
+        // 1. Reproduce 18:20:21 4-relay incident: P1 Shanghai Self blackholed; P2 Hangzhou Self
+        //    (17ms) and P3 Hangzhou Main (17ms) MUST strictly beat P4 Tencent Shanghai (16ms)
+        //    instead of getting hijacked by a 1ms cross-city RTT difference!
+        let mk_relay = |id: &str, name: &str, priority: i32, up: f64, down: f64| PreAccelRelay {
+            id: id.into(),
+            name: name.into(),
+            server: format!("{id}.example.invalid"),
+            port: 443,
+            priority,
+            enabled: true,
+            last_probe_ms: Some(17.0),
+            last_up_mbps: Some(up),
+            last_down_mbps: Some(down),
+            ..Default::default()
+        };
+        let p1 = mk_relay("r1", "Ali-SH-Self", 1, 30.0, 20.0);
+        let p2 = mk_relay("r2", "Ali-HZ-Self", 2, 16.7, 5.6);
+        let p3 = mk_relay("r3", "Ali-HZ-Main", 3, 25.0, 12.8);
+        let p4 = mk_relay("r4", "Tx-SH-Backup", 4, 10.0, 10.0);
+        let all_relays = vec![p1, p2, p3, p4];
+        let lookup = build_compiled_relay_lookup(&all_relays);
+
+        let mut s_p1 = sample("Ali-SH-Self", Some(45), false);
+        s_p1.e2e_blackhole = true;
+        let samples = vec![
+            s_p1,
+            sample("Ali-HZ-Self", Some(17), false),
+            sample("Ali-HZ-Main", Some(17), false),
+            sample("Tx-SH-Backup", Some(16), false),
+        ];
+        let mut backups: Vec<&RelayLiveSample> = samples
+            .iter()
+            .filter(|s| s.proxy_name != "Ali-SH-Self")
+            .collect();
+        backups.sort_by(|a, b| compare_backup_relay_samples(a, b, &lookup, &[], &samples));
+        let ranked_names: Vec<&str> = backups.iter().map(|s| s.proxy_name.as_str()).collect();
+        assert_eq!(
+            ranked_names,
+            vec!["Ali-HZ-Self", "Ali-HZ-Main", "Tx-SH-Backup"],
+            "healthy <60ms relays must strictly follow user priority P2 -> P3 -> P4 despite P4 being 1ms lower RTT"
+        );
+
+        // 2. State machine SwitchToBackup (Subcase 3a) must pick P2 over P4 despite 16ms < 17ms.
+        let t0 = Instant::now();
+        let mut st = PreAccelGuardState::default();
+        let snap_p1_dead = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.into(),
+            effective_relay_name: Some("Ali-SH-Self".into()),
+            fallback_group_now: Some("Ali-SH-Self".into()),
+            samples: vec![
+                sample("Ali-SH-Self", None, false),
+                sample("Ali-HZ-Self", Some(17), false),
+                sample("Ali-HZ-Main", Some(17), false),
+                sample("Tx-SH-Backup", Some(16), false),
+            ],
+        };
+        assert!(matches!(
+            st.evaluate_with_fallback_context(&snap_p1_dead, &[], false, t0),
+            PreAccelGuardDecision::SwitchToBackup { ref to_relay, .. } if to_relay == "Ali-HZ-Self"
+        ));
+
+        // 3. If higher-priority P2 itself spikes to sluggish/high-latency (>=60ms or >=120ms),
+        //    healthy <60ms P3 MUST beat P2!
+        let snap_p2_sluggish = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.into(),
+            effective_relay_name: Some("Ali-SH-Self".into()),
+            fallback_group_now: Some("Ali-SH-Self".into()),
+            samples: vec![
+                sample("Ali-SH-Self", None, false),
+                sample("Ali-HZ-Self", Some(145), false),
+                sample("Ali-HZ-Main", Some(18), false),
+                sample("Tx-SH-Backup", Some(16), false),
+            ],
+        };
+        let mut st2 = PreAccelGuardState::default();
+        assert!(matches!(
+            st2.evaluate_with_fallback_context(&snap_p2_sluggish, &[], false, t0),
+            PreAccelGuardDecision::SwitchToBackup { ref to_relay, .. } if to_relay == "Ali-HZ-Main"
+        ));
+
+        // 4. Equal-priority relays break ties via `cmp_healthy_relays` (measured throughput quality).
+        let eq_slow = mk_relay("eq-a", "Eq-Slow", 1, 5.0, 4.0);
+        let eq_fast = mk_relay("eq-b", "Eq-Fast", 1, 30.0, 28.0);
+        let eq_relays = vec![eq_slow, eq_fast];
+        let eq_lookup = build_compiled_relay_lookup(&eq_relays);
+        let eq_samples = vec![
+            sample("Eq-Slow", Some(16), false),
+            sample("Eq-Fast", Some(18), false),
+        ];
+        assert_eq!(
+            compare_backup_relay_samples(
+                &eq_samples[1],
+                &eq_samples[0],
+                &eq_lookup,
+                &[],
+                &eq_samples
+            ),
+            std::cmp::Ordering::Less,
+            "equal-priority relays must prefer higher measured throughput over 2ms RTT delta"
+        );
+
+        // 5. Suspect-E2E signal bypasses 6-minute routine E2E cooldown while strictly enforcing
+        //    its 180s throttle and respecting high-throughput suppression; health-recheck wakes
+        //    immediately so a newly-degraded pinned backup switches without waiting 45s.
+        assert!(should_run_preaccel_guard_check_with_signals(
+            true,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            Some(t0),
+            None,
+            None,
+            None,
+            t0 + Duration::from_secs(5),
+        ));
+        assert!(!should_run_preaccel_guard_check_with_signals(
+            true,
+            true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            Some(t0),
+            None,
+            None,
+            Some(t0),
+            t0 + Duration::from_secs(30),
+        ));
+        assert!(should_run_preaccel_guard_check_with_signals(
+            true,
+            true,
+            false,
+            false,
+            false,
+            true,
+            true,
+            false,
+            Some(t0),
+            None,
+            None,
+            None,
+            t0 + Duration::from_secs(2),
+        ));
+        assert!(should_run_active_relay_e2e_check_with_suspect(
+            false,
+            false,
+            true,
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(20),
+        ));
+        assert!(!should_run_active_relay_e2e_check_with_suspect(
+            false,
+            false,
+            true,
+            true,
+            Some(t0),
+            t0 + Duration::from_secs(20),
+        ));
+
+        // 6. Strict total order regression (Rust 1.92 driftsort panic guard): when a stale Mihomo
+        //    proxy `C` is absent from `relay_lookup` while `A (p1)` and `B (p2)` are present and
+        //    `fallback_order = [B, C, A]`, pairwise comparison MUST remain strictly transitive
+        //    (`A < B < C`), never forming a cycle `A < B < C < A`!
+        let ra = mk_relay("ra", "Relay-A", 1, 20.0, 20.0);
+        let rb = mk_relay("rb", "Relay-B", 2, 20.0, 20.0);
+        let partial_relays = vec![ra, rb];
+        let partial_lookup = build_compiled_relay_lookup(&partial_relays);
+        let stale_samples = vec![
+            sample("Relay-B", Some(17), false),
+            sample("Relay-C-Stale", Some(16), false),
+            sample("Relay-A", Some(18), false),
+        ];
+        let stale_fallback = vec![
+            "Relay-B".to_string(),
+            "Relay-C-Stale".to_string(),
+            "Relay-A".to_string(),
+        ];
+        let mut partial_vec: Vec<&RelayLiveSample> = stale_samples.iter().collect();
+        partial_vec.sort_by(|x, y| {
+            compare_backup_relay_samples(x, y, &partial_lookup, &stale_fallback, &stale_samples)
+        });
+        let sorted_partial: Vec<&str> = partial_vec.iter().map(|s| s.proxy_name.as_str()).collect();
+        assert_eq!(sorted_partial, vec!["Relay-A", "Relay-B", "Relay-C-Stale"]);
+        // Verify full antisymmetry & transitivity across all pairs.
+        for x in &stale_samples {
+            for y in &stale_samples {
+                let xy = compare_backup_relay_samples(
+                    x,
+                    y,
+                    &partial_lookup,
+                    &stale_fallback,
+                    &stale_samples,
+                );
+                let yx = compare_backup_relay_samples(
+                    y,
+                    x,
+                    &partial_lookup,
+                    &stale_fallback,
+                    &stale_samples,
+                );
+                assert_eq!(xy, yx.reverse());
+            }
+        }
+
+        // 7. Subcase 3c emergency 3rd-relay escape during 120s cooldown: if P1 failed into P4 at
+        //    t0 and 90s audit proves P4 throughput-degraded at t0+105s, Subcase 3c MUST NOT bounce
+        //    back to departed P1, yet MUST immediately escape to uninvolved healthy P2!
+        let mut st_3c = PreAccelGuardState {
+            pinned_backup_by_guard: Some("Tx-SH-Backup".into()),
+            last_switch_at: Some(t0),
+            last_departed_relay: Some("Ali-SH-Self".into()),
+            last_switch_was_restore: false,
+            ..Default::default()
+        };
+        let snap_3c_escape = PreAccelGuardSnapshot {
+            select_target: "Tx-SH-Backup".into(),
+            effective_relay_name: Some("Tx-SH-Backup".into()),
+            fallback_group_now: Some("Ali-HZ-Self".into()),
+            samples: vec![
+                sample("Ali-SH-Self", Some(16), false),
+                sample("Ali-HZ-Self", Some(18), false),
+                sample("Tx-SH-Backup", Some(28), true),
+            ],
+        };
+        assert!(matches!(
+            st_3c.evaluate_with_fallback_context(
+                &snap_3c_escape,
+                &[],
+                false,
+                t0 + Duration::from_secs(105)
+            ),
+            PreAccelGuardDecision::SwitchToBackup {
+                ref from_target,
+                ref to_relay,
+                ..
+            } if from_target == "Tx-SH-Backup" && to_relay == "Ali-HZ-Self"
+        ));
+        // With only departed P1 available (2-relay pool), Subcase 3c still holds during 120s cooldown.
+        let mut st_3c_two = PreAccelGuardState {
+            pinned_backup_by_guard: Some("Tx-SH-Backup".into()),
+            last_switch_at: Some(t0),
+            last_departed_relay: Some("Ali-SH-Self".into()),
+            last_switch_was_restore: false,
+            ..Default::default()
+        };
+        let snap_3c_two = PreAccelGuardSnapshot {
+            select_target: "Tx-SH-Backup".into(),
+            effective_relay_name: Some("Tx-SH-Backup".into()),
+            fallback_group_now: Some("Ali-SH-Self".into()),
+            samples: vec![
+                sample("Ali-SH-Self", Some(16), false),
+                sample("Tx-SH-Backup", Some(28), true),
+            ],
+        };
+        assert_eq!(
+            st_3c_two.evaluate_with_fallback_context(
+                &snap_3c_two,
+                &[],
+                false,
+                t0 + Duration::from_secs(105)
+            ),
+            PreAccelGuardDecision::Hold
+        );
+        // Storm within 10s cooldown must fall through rather than swallowing `has_suspect_e2e_request`.
+        assert!(should_run_preaccel_guard_check_with_signals(
+            true,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            Some(t0),
+            Some(t0 + Duration::from_secs(2)),
+            None,
+            None,
+            t0 + Duration::from_secs(5),
+        ));
+
+        // 8. Storm/relay-dial 10s flood throttle must survive overdue 45s `last_check_at`:
+        //    completing a storm at t0+50s stamps both `last_storm_check_at` and overdue
+        //    `last_check_at`, so a repeated storm 1s later at t0+51s is blocked rather than
+        //    falling through to an overdue routine check.
+        let mut st_flood = PreAccelGuardState {
+            last_check_at: Some(t0),
+            ..Default::default()
+        };
+        let t_storm = t0 + Duration::from_secs(50);
+        record_preaccel_guard_check_timestamps(
+            &mut st_flood,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            t_storm,
+        );
+        assert_eq!(st_flood.last_storm_check_at, Some(t_storm));
+        assert_eq!(st_flood.last_relay_dial_check_at, Some(t_storm));
+        assert_eq!(st_flood.last_check_at, Some(t_storm));
+        assert!(
+            !should_run_preaccel_guard_check_with_signals(
+                true,
+                true,
+                true,
+                true,
+                false,
+                false,
+                false,
+                false,
+                st_flood.last_check_at,
+                st_flood.last_storm_check_at,
+                st_flood.last_relay_dial_check_at,
+                st_flood.last_suspect_e2e_check_at,
+                t0 + Duration::from_secs(51),
+            ),
+            "repeated storm/relay-dial 1s after overdue storm tick MUST remain rate-limited"
+        );
+        assert!(should_run_preaccel_guard_check_with_signals(
+            true,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            st_flood.last_check_at,
+            st_flood.last_storm_check_at,
+            st_flood.last_relay_dial_check_at,
+            st_flood.last_suspect_e2e_check_at,
+            t0 + Duration::from_secs(51),
+        ));
     }
 }

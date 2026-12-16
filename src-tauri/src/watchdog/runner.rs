@@ -170,6 +170,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 let _ = st.drain_session_storm_alerts();
                 let _ = st.drain_l1_stall_alerts();
                 let _ = st.drain_relay_dial_alerts();
+                let _ = st.take_preaccel_suspect_e2e_check();
+                let _ = st.take_preaccel_health_recheck();
+                st.clear_active_relay_throughput_audit();
                 if let Some((prev_version, _)) = deferred_cross_cloud.take() {
                     st.chain_runtime.finish_cloud_review(prev_version);
                 }
@@ -186,6 +189,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 let _ = st.drain_session_storm_alerts();
                 let _ = st.drain_l1_stall_alerts();
                 let _ = st.drain_relay_dial_alerts();
+                let _ = st.take_preaccel_suspect_e2e_check();
+                let _ = st.take_preaccel_health_recheck();
+                st.clear_active_relay_throughput_audit();
                 if let Some((prev_version, _)) = deferred_cross_cloud.take() {
                     st.chain_runtime.finish_cloud_review(prev_version);
                 }
@@ -202,6 +208,9 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 let _ = st.drain_session_storm_alerts();
                 let _ = st.drain_l1_stall_alerts();
                 let _ = st.drain_relay_dial_alerts();
+                let _ = st.take_preaccel_suspect_e2e_check();
+                let _ = st.take_preaccel_health_recheck();
+                st.clear_active_relay_throughput_audit();
                 if let Some((prev_version, _)) = deferred_cross_cloud.take() {
                     st.chain_runtime.finish_cloud_review(prev_version);
                 }
@@ -248,8 +257,14 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
             let has_sub_reconcile = st
                 .watchdog_sub_reconcile_pending
                 .swap(false, Ordering::AcqRel);
-            let has_any_wake_reason =
-                has_urgent_alerts || has_relay_dial_alerts || force_cross_cloud || has_sub_reconcile;
+            let has_suspect_e2e_request = st.take_preaccel_suspect_e2e_check();
+            let has_health_recheck_request = st.take_preaccel_health_recheck();
+            let has_any_wake_reason = has_urgent_alerts
+                || has_relay_dial_alerts
+                || force_cross_cloud
+                || has_sub_reconcile
+                || has_suspect_e2e_request
+                || has_health_recheck_request;
 
             let secret = st.adapter.controller_secret().await;
             let ctrl_host = match rt.controller_host.trim() {
@@ -276,6 +291,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                     force_cross_cloud,
                     requested.as_ref(),
                     &pending_relay_dial_alerts,
+                    has_suspect_e2e_request,
+                    has_health_recheck_request,
                     high_throughput,
                     &mut preaccel_guard_state,
                 )

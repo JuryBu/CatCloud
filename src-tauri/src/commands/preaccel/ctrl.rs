@@ -2531,10 +2531,41 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
     } else {
         None
     };
+    let mut extra_degraded_live_relay_ids: Vec<String> = Vec::new();
+    let mut extra_degraded_live_proxy_names: Vec<String> = Vec::new();
     if state.adapter.has_live_controller().await {
         let mut faulty_to_drain: Vec<String> = vec![old_proxy_name.clone()];
         if prev_was_degraded_direct {
             faulty_to_drain.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+        }
+        // Unwrap the live controller selection (including `PREACCEL_FALLBACK_GROUP` and
+        // `PREACCEL_LB_GROUP`) so any concrete physical relay currently carrying traffic that has
+        // also been measured degraded (e.g. a guard-pinned or fallback backup) is drained and
+        // included in storm reset, while deferring `reset_relay_low_down_streak` until switch
+        // confirmation succeeds.
+        let live_active_relays =
+            resolve_live_active_preaccel_relays(state, &enabled_relays, &id_to_proxy_name).await;
+        for live_name in live_active_relays {
+            if live_name == old_proxy_name || live_name == new_proxy_name {
+                continue;
+            }
+            if let Some(live_relay) = enabled_relays.iter().find(|r| {
+                let cname = id_to_proxy_name
+                    .get(&r.id)
+                    .map(String::as_str)
+                    .unwrap_or(r.name.trim());
+                cname == live_name && is_relay_degraded_in_pool(r, &enabled_relays)
+            }) {
+                if !faulty_to_drain.iter().any(|n| n == &live_name) {
+                    faulty_to_drain.push(live_name.clone());
+                }
+                if !extra_degraded_live_proxy_names.iter().any(|n| n == &live_name) {
+                    extra_degraded_live_proxy_names.push(live_name);
+                }
+                if !extra_degraded_live_relay_ids.iter().any(|id| id == &live_relay.id) {
+                    extra_degraded_live_relay_ids.push(live_relay.id.clone());
+                }
+            }
         }
         if in_two_layer_lb {
             for r in &host_selection.primary_host_relays {
@@ -2620,11 +2651,17 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
                         new_proxy_name.clone(),
                         old_proxy_name.clone(),
                     );
+                    let mut emergency_blackholed: Vec<String> = vec![old_proxy_name.clone()];
+                    for name in &extra_degraded_live_proxy_names {
+                        if !emergency_blackholed.iter().any(|n| n == name) {
+                            emergency_blackholed.push(name.clone());
+                        }
+                    }
                     state.chain_runtime.update_relay_selection(
                         Some(new_proxy_name.clone()),
                         false,
                         true,
-                        std::slice::from_ref(&old_proxy_name),
+                        &emergency_blackholed,
                         Duration::from_secs(300),
                     );
                     if state.has_applied_routing() {
@@ -2644,6 +2681,9 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
                     )
                     .await;
                     state.reset_relay_low_down_streak(&current_primary.id);
+                    for rid in &extra_degraded_live_relay_ids {
+                        state.reset_relay_low_down_streak(rid);
+                    }
                     if in_two_layer_lb {
                         for r in &host_selection.primary_host_relays {
                             if is_relay_degraded_in_pool(r, &enabled_relays) {
@@ -2705,6 +2745,9 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
     }
 
     state.reset_relay_low_down_streak(&current_primary.id);
+    for rid in &extra_degraded_live_relay_ids {
+        state.reset_relay_low_down_streak(rid);
+    }
     if in_two_layer_lb {
         for r in &host_selection.primary_host_relays {
             if is_relay_degraded_in_pool(r, &enabled_relays) {

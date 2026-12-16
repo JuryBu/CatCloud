@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use catcloud_core::models::{AppConfig, PreAccelRelay, ProxyNode, is_ipv6_only_node};
 use catcloud_core::preaccel::generator::{
     PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_FALLBACK_GROUP, PREACCEL_LB_GROUP,
-    PREACCEL_SELECT_GROUP,
+    PREACCEL_SELECT_GROUP, cmp_healthy_relays, is_relay_throughput_degraded,
 };
 use reqwest::Client;
 use tokio::time::{Instant as Deadline, timeout_at};
@@ -21,9 +21,9 @@ use super::super::WATCHDOG_PROBE_PRIMARY_URL;
 use super::{
     ControllerProxyGroupInfo, MAX_RELAYS_PROBED_PER_TICK, PREACCEL_GUARD_STORM_MIN_INTERVAL,
     PreAccelGuardSnapshot, PreAccelGuardState, PreAccelGuardTickOutcome, RelayDialAlert,
-    build_compiled_relay_lookup, collect_relay_endpoints_with_dns, fetch_controller_proxy_group,
-    is_control_proxy_entry, normalize_relay_endpoint, probe_relay_domestic_delay_ms, reference,
-    select_guard_target_confirmed,
+    build_compiled_relay_lookup, collect_relay_endpoints_with_dns, compare_backup_relay_samples,
+    fetch_controller_proxy_group, is_control_proxy_entry, normalize_relay_endpoint,
+    probe_relay_domestic_delay_ms, reference, relay_live_delay_tier, select_guard_target_confirmed,
 };
 
 pub(super) const BUDGET: Duration = Duration::from_millis(6500);
@@ -218,12 +218,27 @@ pub(super) enum OrdinaryVerifyOutcome {
     },
 }
 
+pub(super) fn should_skip_ordinary_quick_shortcut_with_suspect(
+    active_endpoint_hit: bool,
+    has_pending_storms: bool,
+    active_throughput_degraded: bool,
+    suspect_e2e_due: bool,
+) -> bool {
+    active_endpoint_hit || has_pending_storms || active_throughput_degraded || suspect_e2e_due
+}
+
+#[cfg(test)]
 pub(super) fn should_skip_ordinary_quick_shortcut(
     active_endpoint_hit: bool,
     has_pending_storms: bool,
     active_throughput_degraded: bool,
 ) -> bool {
-    active_endpoint_hit || has_pending_storms || active_throughput_degraded
+    should_skip_ordinary_quick_shortcut_with_suspect(
+        active_endpoint_hit,
+        has_pending_storms,
+        active_throughput_degraded,
+        false,
+    )
 }
 
 pub(super) fn should_preempt_pool_maintenance_for_ordinary_verify(
@@ -302,6 +317,7 @@ pub(super) async fn verify_ordinary(
     active_endpoint_hit: bool,
     has_pending_storms: bool,
     active_throughput_degraded: bool,
+    suspect_e2e_due: bool,
 ) -> OrdinaryVerifyOutcome {
     if backups.is_empty() {
         return OrdinaryVerifyOutcome::Inconclusive;
@@ -320,12 +336,14 @@ pub(super) async fn verify_ordinary(
             return OrdinaryVerifyOutcome::Inconclusive;
         }
         // Skip the single-source 550ms shortcut whenever a live relay endpoint alert, session
-        // storm, OR persisted throughput-degraded state is active on the current relay so a
-        // 59 KB/s half-dead relay passing a quick 204 cannot evade A/B verification for 6 minutes.
-        if !should_skip_ordinary_quick_shortcut(
+        // storm, persisted throughput-degraded state, or `account_guard` widespread L1 timeout
+        // suspect escalation is active on the current relay so a half-dead relay passing a quick
+        // 204 cannot evade A/B verification for 6 minutes.
+        if !should_skip_ordinary_quick_shortcut_with_suspect(
             active_endpoint_hit,
             has_pending_storms,
             active_throughput_degraded,
+            suspect_e2e_due,
         ) && timeout_at(
             Deadline::now() + Duration::from_millis(650),
             probe_relay_domestic_delay_ms(
@@ -403,6 +421,25 @@ fn fallback_matches(expected: Option<&str>, observed: Option<&str>) -> bool {
 }
 
 fn eligible_replacement(snapshot: &PreAccelGuardSnapshot, sample: &super::RelayLiveSample) -> bool {
+    if snapshot.select_target.eq_ignore_ascii_case("DIRECT") {
+        let faulty_fb_head = snapshot
+            .fallback_group_now
+            .as_deref()
+            .filter(|fb_name| {
+                snapshot
+                    .samples
+                    .iter()
+                    .find(|item| item.proxy_name == *fb_name)
+                    .is_some_and(super::is_live_sample_faulty)
+            });
+        return super::is_sample_eligible_backup(
+            sample,
+            faulty_fb_head,
+            None,
+            Some(super::PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
+            true,
+        );
+    }
     let current = snapshot
         .samples
         .iter()
@@ -413,13 +450,13 @@ fn eligible_replacement(snapshot: &PreAccelGuardSnapshot, sample: &super::RelayL
                 delay >= super::PREACCEL_GUARD_HIGH_LATENCY_MS || active.throughput_degraded
             })
     });
-    super::pick_fastest_backup(
-        std::slice::from_ref(sample),
+    super::is_sample_eligible_backup(
+        sample,
         snapshot.effective_relay_name.as_deref(),
+        None,
         improve_quality.then_some(super::PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS),
         improve_quality,
     )
-    .is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -428,6 +465,7 @@ pub(super) async fn check_switch_destination(
     cfg: &AppConfig,
     controller: Controller<'_>,
     snapshot: &PreAccelGuardSnapshot,
+    fallback_order: &[String],
     fallback_raw: Option<&str>,
     preferred: &str,
     previous: &PreAccelGuardState,
@@ -443,12 +481,19 @@ pub(super) async fn check_switch_destination(
                     && backup_allowed(previous, &sample.proxy_name, Instant::now())
             })
             .collect::<Vec<_>>();
-        options.sort_by_key(|sample| {
-            (
-                sample.throughput_degraded,
-                sample.proxy_name != preferred,
-                sample.live_delay_ms,
-            )
+        options.sort_by(|left, right| {
+            left.throughput_degraded
+                .cmp(&right.throughput_degraded)
+                .then_with(|| (left.proxy_name != preferred).cmp(&(right.proxy_name != preferred)))
+                .then_with(|| {
+                    compare_backup_relay_samples(
+                        left,
+                        right,
+                        lookup,
+                        fallback_order,
+                        &snapshot.samples,
+                    )
+                })
         });
         let reference = reference::select(st, cfg, true, false, None)?;
         if !controller.confirms_reference(&reference).await {
@@ -494,6 +539,27 @@ fn busy(st: &AppState) -> bool {
     st.shutting_down.load(Ordering::SeqCst)
         || st.probe_running.load(Ordering::SeqCst)
         || st.is_switching_active()
+}
+
+pub(super) fn forced_relay_delay_tier(relay: &PreAccelRelay) -> u8 {
+    match relay.last_probe_ms {
+        // Untested relays (`None`) stay neutral at tier 0 so newly added higher-priority relays
+        // are never penalized behind lower-priority fallbacks; non-positive / non-finite probe
+        // values (`Some(0.0)`, negative, `NaN`) explicitly mean dead/invalid and drop to tier 3.
+        None => 0,
+        Some(ms) if ms.is_finite() && ms > 0.0 => {
+            relay_live_delay_tier(Some(ms.round().max(1.0) as u64))
+        }
+        Some(_) => relay_live_delay_tier(None),
+    }
+}
+
+pub(super) fn compare_forced_alternatives(left: &Candidate<'_>, right: &Candidate<'_>) -> std::cmp::Ordering {
+    is_relay_throughput_degraded(left.relay)
+        .cmp(&is_relay_throughput_degraded(right.relay))
+        .then_with(|| forced_relay_delay_tier(left.relay).cmp(&forced_relay_delay_tier(right.relay)))
+        .then_with(|| cmp_healthy_relays(left.relay, right.relay))
+        .then_with(|| left.name.cmp(right.name))
 }
 
 fn relay_endpoint(relay: &PreAccelRelay) -> String {
@@ -620,9 +686,7 @@ pub(super) async fn run_forced_tick(
                 })
             })
             .collect();
-        alternatives.sort_by_key(|candidate| {
-            catcloud_core::preaccel::generator::is_relay_throughput_degraded(candidate.relay)
-        });
+        alternatives.sort_by(compare_forced_alternatives);
         let Some(reference) = reference::select(
             st,
             cfg,
@@ -847,6 +911,7 @@ pub(super) async fn run_forced_tick(
         &newly_blackholed,
         Duration::from_secs(180),
     );
+    st.request_active_relay_throughput_audit(Some(verified.name.clone()), true);
     let switched_version = st.routing_snapshot().0;
     drop(config_guard);
     update_action("cloud_switched");
@@ -1137,11 +1202,19 @@ mod tests {
         };
         let mut guard = PreAccelGuardState::default();
         assert_eq!(
-            guard.evaluate_with_e2e_backup(&snapshot, &[], false, Instant::now(), None, true),
+            guard.evaluate_with_e2e_backup(&snapshot, &[], &[], false, Instant::now(), None, true),
             PreAccelGuardDecision::Hold,
         );
         assert!(matches!(
-            guard.evaluate_with_e2e_backup(&snapshot, &[], false, Instant::now(), Some("C"), true),
+            guard.evaluate_with_e2e_backup(
+                &snapshot,
+                &[],
+                &[],
+                false,
+                Instant::now(),
+                Some("C"),
+                true
+            ),
             PreAccelGuardDecision::SwitchToBackup { to_relay, .. } if to_relay == "C"
         ));
     }
@@ -1229,5 +1302,100 @@ mod tests {
         assert!(should_preempt_pool_maintenance_for_ordinary_verify(true, false));
         assert!(should_skip_ordinary_quick_shortcut(false, true, false));
         assert!(should_preempt_pool_maintenance_for_ordinary_verify(false, true));
+
+        // Suspect-E2E escalation from account_guard skips 550ms shortcut yet NEVER preempts
+        // in-flight pool_maintenance recovery benchmarks.
+        assert!(should_skip_ordinary_quick_shortcut_with_suspect(
+            false, false, false, true
+        ));
+    }
+
+    #[test]
+    fn forced_alternative_ranking_demotes_zero_probe_ms_and_direct_recovery_rejects_faulty_fb_head()
+    {
+        // 1. P2 has `last_probe_ms = Some(0.0)` (failed probe) while P3 has `Some(18.0)` and
+        //    untested P1 has `None`: P1 (tier 0) -> P3 (tier 0) -> P2 (tier 3), and NaN -> tier 3.
+        let untested_p1 = PreAccelRelay {
+            id: "r1".into(),
+            name: "P1-Untested".into(),
+            priority: 1,
+            last_probe_ms: None,
+            ..Default::default()
+        };
+        let zero_probe_p2 = PreAccelRelay {
+            id: "r2".into(),
+            name: "P2-ZeroMs".into(),
+            priority: 2,
+            last_probe_ms: Some(0.0),
+            ..Default::default()
+        };
+        let healthy_p3 = PreAccelRelay {
+            id: "r3".into(),
+            name: "P3-Healthy".into(),
+            priority: 3,
+            last_probe_ms: Some(18.0),
+            ..Default::default()
+        };
+        let nan_probe_p0 = PreAccelRelay {
+            id: "r0".into(),
+            name: "P0-NaN".into(),
+            priority: 0,
+            last_probe_ms: Some(f64::NAN),
+            ..Default::default()
+        };
+        assert_eq!(forced_relay_delay_tier(&untested_p1), 0);
+        assert_eq!(forced_relay_delay_tier(&healthy_p3), 0);
+        assert_eq!(forced_relay_delay_tier(&zero_probe_p2), 3);
+        assert_eq!(forced_relay_delay_tier(&nan_probe_p0), 3);
+
+        let mut cands = [
+            Candidate {
+                name: "P2-ZeroMs",
+                relay: &zero_probe_p2,
+            },
+            Candidate {
+                name: "P0-NaN",
+                relay: &nan_probe_p0,
+            },
+            Candidate {
+                name: "P3-Healthy",
+                relay: &healthy_p3,
+            },
+            Candidate {
+                name: "P1-Untested",
+                relay: &untested_p1,
+            },
+        ];
+        cands.sort_by(compare_forced_alternatives);
+        let ordered: Vec<&str> = cands.iter().map(|c| c.name).collect();
+        assert_eq!(
+            ordered,
+            vec!["P1-Untested", "P3-Healthy", "P0-NaN", "P2-ZeroMs"]
+        );
+
+        // 2. Case 1 DIRECT recovery: when `fb_now` (P1) is faulty (150ms or throughput-degraded),
+        //    `eligible_replacement` MUST reject P1 and degraded/slow candidates while allowing
+        //    clean <60ms backups so `check_switch_destination` never pins onto the faulty head!
+        let sample = |name: &str, delay, degraded| RelayLiveSample {
+            proxy_name: name.into(),
+            live_delay_ms: delay,
+            throughput_degraded: degraded,
+            e2e_blackhole: false,
+        };
+        let direct_snap = PreAccelGuardSnapshot {
+            select_target: "DIRECT".into(),
+            effective_relay_name: None,
+            fallback_group_now: Some("P1".into()),
+            samples: vec![
+                sample("P1", Some(150), false),
+                sample("P2", Some(20), false),
+                sample("P3", Some(25), true),
+                sample("P4", Some(85), false),
+            ],
+        };
+        assert!(!eligible_replacement(&direct_snap, &direct_snap.samples[0]));
+        assert!(eligible_replacement(&direct_snap, &direct_snap.samples[1]));
+        assert!(!eligible_replacement(&direct_snap, &direct_snap.samples[2]));
+        assert!(!eligible_replacement(&direct_snap, &direct_snap.samples[3]));
     }
 }

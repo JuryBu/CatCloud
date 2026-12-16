@@ -716,7 +716,7 @@ pub fn describe_relay_degradation_reason(
 /// Rank healthy relays strictly by user-configured `priority ASC` first so stale historical speed
 /// metrics on lower-priority relays never hijack higher-priority healthy relays. Equal priorities
 /// tie-break by measured throughput/latency quality, then `id ASC`.
-fn cmp_healthy_relays(a: &PreAccelRelay, b: &PreAccelRelay) -> std::cmp::Ordering {
+pub fn cmp_healthy_relays(a: &PreAccelRelay, b: &PreAccelRelay) -> std::cmp::Ordering {
     match a.priority.cmp(&b.priority) {
         std::cmp::Ordering::Equal => {}
         ord => return ord,

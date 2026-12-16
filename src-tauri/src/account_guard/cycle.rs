@@ -175,18 +175,99 @@ pub(super) fn batch_shows_widespread_group_l1_timeout(
     }
 }
 
+/// Escalate a widespread group-wide channel-level L1 timeout (active + `>= 2` standbys all
+/// stalled on `required_services`) to domestic pre-acceleration diagnostics when the active node
+/// actually routes through domestic pre-acceleration with `>= 2` enabled relays. Rate-limited to
+/// at most once per `account_guard` cycle so multi-group hits never spam wakeups.
+pub(super) fn should_escalate_widespread_l1_timeout_to_preaccel(
+    cfg: &catcloud_core::models::AppConfig,
+    last_known_degraded_direct: bool,
+    enabled_relay_count: usize,
+    active_uses_preaccel: bool,
+    already_notified_this_cycle: bool,
+) -> bool {
+    !already_notified_this_cycle
+        && cfg.preaccel.enabled
+        && cfg.preaccel.auto_failover
+        && cfg.proxy_mode != ProxyMode::Direct
+        && !last_known_degraded_direct
+        && enabled_relay_count >= 2
+        && active_uses_preaccel
+}
+
+fn maybe_notify_preaccel_on_widespread_l1_timeout(
+    st: &AppState,
+    cfg: &catcloud_core::models::AppConfig,
+    target: &GuardTargetSpec,
+    all_nodes: &[ProxyNode],
+    notified_this_cycle: &mut bool,
+) -> bool {
+    if *notified_this_cycle
+        || !cfg.preaccel.enabled
+        || !cfg.preaccel.auto_failover
+        || cfg.proxy_mode == ProxyMode::Direct
+        || st.chain_runtime.last_known_degraded_direct()
+    {
+        return false;
+    }
+    let (enabled_relay_count, all_groups) = st
+        .storage
+        .lock()
+        .ok()
+        .map(|db| {
+            let relays = db
+                .list_preaccel_relays(true)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| r.enabled && !r.server.trim().is_empty() && r.port > 0)
+                .count();
+            let groups = db.list_multi_groups().unwrap_or_default();
+            (relays, groups)
+        })
+        .unwrap_or((0, Vec::new()));
+    let (_, topology) = st.routing_snapshot();
+    let node_by_id: HashMap<&str, &ProxyNode> =
+        all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let active_uses_preaccel = crate::watchdog::node_uses_domestic_preaccel(
+        &target.active_node,
+        &node_by_id,
+        &topology,
+        &all_groups,
+    );
+    if !should_escalate_widespread_l1_timeout_to_preaccel(
+        cfg,
+        false,
+        enabled_relay_count,
+        active_uses_preaccel,
+        *notified_this_cycle,
+    ) {
+        return false;
+    }
+    let active_relay_hint = st
+        .chain_runtime
+        .live_preaccel_relay_guidance(Duration::from_secs(180))
+        .and_then(|g| g.active_relay_name);
+    st.request_preaccel_suspect_e2e_check();
+    st.request_active_relay_throughput_audit(active_relay_hint, false);
+    *notified_this_cycle = true;
+    true
+}
+
 /// When an active node in a `StickyBest` / `ConditionalPool` group hits `>= 3` consecutive
 /// channel-level L1 `Inconclusive` timeouts outside its 15-minute alert throttle window, run the
 /// group-wide L1 timeout guard and 3-way anti-full-outage check before waking `watchdog` via
 /// `push_l1_stall_alert` (deliberately WITHOUT writing `l1_stall_cooldown` prematurely here).
+#[allow(clippy::too_many_arguments)]
 async fn maybe_emit_l1_stall_alert_for_group(
     st: &AppState,
+    cfg: &catcloud_core::models::AppConfig,
     target: &GuardTargetSpec,
     target_label: &str,
     active_display_name: &str,
     all_nodes: &[ProxyNode],
     reports: &HashMap<String, AccountGuardNodeCheckReport>,
     backoffs: &mut GuardBackoffTracker,
+    notified_preaccel_this_cycle: &mut bool,
 ) {
     let Some(ref group) = target.group else {
         return;
@@ -216,11 +297,23 @@ async fn maybe_emit_l1_stall_alert_for_group(
         reports,
         &target.required_services,
     ) {
+        let escalated = maybe_notify_preaccel_on_widespread_l1_timeout(
+            st,
+            cfg,
+            target,
+            all_nodes,
+            notified_preaccel_this_cycle,
+        );
+        let suffix = if escalated {
+            "，已联动触发国内提速中转复核"
+        } else {
+            ""
+        };
         st.log_app_event(
             "info",
             "保号守卫",
             &format!(
-                "{target_label}现役节点「{active_display_name}」虽连续 {stall_count} 轮保号验净超时，但同批 {other_total} 个备用节点在必需服务上同样通道级超时未确认（疑似上游/目标站点共性抖动），暂不触发 L1 黑洞切离"
+                "{target_label}现役节点「{active_display_name}」虽连续 {stall_count} 轮保号验净超时，但同批 {other_total} 个备用节点在必需服务上同样通道级超时未确认（疑似上游/目标站点共性抖动），暂不触发 L1 黑洞切离{suffix}"
             ),
         );
         return;
@@ -971,6 +1064,7 @@ pub(super) async fn run_guard_cycle(
     let mut last_switched_from: Option<String> = prev_status.last_switched_from.clone();
     let mut last_switched_to: Option<String> = prev_status.last_switched_to.clone();
     let mut total_closed_connections: usize = 0;
+    let mut notified_preaccel_this_cycle = false;
 
     for (idx, target) in targets.iter().enumerate() {
         let was_selected = selected_target_set.contains(&idx);
@@ -1044,23 +1138,37 @@ pub(super) async fn run_guard_cycle(
                 )
             });
             if let Some(other_total) = widespread {
+                let escalated = maybe_notify_preaccel_on_widespread_l1_timeout(
+                    st,
+                    &cfg,
+                    target,
+                    &all_nodes,
+                    &mut notified_preaccel_this_cycle,
+                );
+                let suffix = if escalated {
+                    "，已联动触发国内提速中转复核"
+                } else {
+                    ""
+                };
                 st.log_app_event(
                     "info",
                     "保号守卫",
                     &format!(
-                        "{target_label}现役节点「{active_display_name}」未返回检测结果，且同批 {other_total} 个备用节点在必需服务上同样通道级超时未确认（疑似上游/目标站点共性抖动），暂不累计 L1 黑洞计数"
+                        "{target_label}现役节点「{active_display_name}」未返回检测结果，且同批 {other_total} 个备用节点在必需服务上同样通道级超时未确认（疑似上游/目标站点共性抖动），暂不累计 L1 黑洞计数{suffix}"
                     ),
                 );
             } else {
                 backoffs.record_l1_stall_round_for_scope(scope_id, &target.active_node.id);
                 maybe_emit_l1_stall_alert_for_group(
                     st,
+                    &cfg,
                     target,
                     &target_label,
                     &active_display_name,
                     &all_nodes,
                     &reports,
                     backoffs,
+                    &mut notified_preaccel_this_cycle,
                 )
                 .await;
             }
@@ -1204,23 +1312,37 @@ pub(super) async fn run_guard_cycle(
                         )
                     });
                     if let Some(other_total) = widespread {
+                        let escalated = maybe_notify_preaccel_on_widespread_l1_timeout(
+                            st,
+                            &cfg,
+                            target,
+                            &all_nodes,
+                            &mut notified_preaccel_this_cycle,
+                        );
+                        let suffix = if escalated {
+                            "，已联动触发国内提速中转复核"
+                        } else {
+                            ""
+                        };
                         st.log_app_event(
                             "info",
                             "保号守卫",
                             &format!(
-                                "{target_label}现役节点「{active_display_name}」虽在必需服务上超时未确认，但同批 {other_total} 个备用节点同样通道级超时未确认（疑似上游/目标站点共性抖动），暂不累计 L1 黑洞计数"
+                                "{target_label}现役节点「{active_display_name}」虽在必需服务上超时未确认，但同批 {other_total} 个备用节点同样通道级超时未确认（疑似上游/目标站点共性抖动），暂不累计 L1 黑洞计数{suffix}"
                             ),
                         );
                     } else {
                         backoffs.record_l1_stall_round_for_scope(scope_id, &target.active_node.id);
                         maybe_emit_l1_stall_alert_for_group(
                             st,
+                            &cfg,
                             target,
                             &target_label,
                             &active_display_name,
                             &all_nodes,
                             &reports,
                             backoffs,
+                            &mut notified_preaccel_this_cycle,
                         )
                         .await;
                     }
@@ -2065,4 +2187,53 @@ pub(super) async fn run_guard_cycle(
         status: final_status,
         covered_all_targets,
     })
+}
+
+#[cfg(test)]
+mod widespread_escalation_tests {
+    use super::*;
+    use catcloud_core::models::AppConfig;
+
+    #[test]
+    fn widespread_l1_timeout_escalates_only_when_preaccel_active_with_backup_relays() {
+        let mut cfg = AppConfig::default();
+        cfg.proxy_mode = ProxyMode::Rule;
+        cfg.preaccel.enabled = true;
+        cfg.preaccel.auto_failover = true;
+
+        assert!(should_escalate_widespread_l1_timeout_to_preaccel(
+            &cfg, false, 4, true, false
+        ));
+        // Already notified in this cycle -> rate-limit to once per cycle.
+        assert!(!should_escalate_widespread_l1_timeout_to_preaccel(
+            &cfg, false, 4, true, true
+        ));
+        // Bare-direct overseas node (does NOT use domestic preaccel) -> never falsely wake relays.
+        assert!(!should_escalate_widespread_l1_timeout_to_preaccel(
+            &cfg, false, 4, false, false
+        ));
+        // Single domestic relay -> no alternative relay for cross-cloud comparison or failover.
+        assert!(!should_escalate_widespread_l1_timeout_to_preaccel(
+            &cfg, false, 1, true, false
+        ));
+        // Already degraded to DIRECT -> do not escalate.
+        assert!(!should_escalate_widespread_l1_timeout_to_preaccel(
+            &cfg, true, 4, true, false
+        ));
+        // Direct mode / auto_failover disabled / preaccel disabled -> reject.
+        cfg.preaccel.auto_failover = false;
+        assert!(!should_escalate_widespread_l1_timeout_to_preaccel(
+            &cfg, false, 4, true, false
+        ));
+        cfg.preaccel.auto_failover = true;
+        cfg.preaccel.enabled = false;
+        assert!(!should_escalate_widespread_l1_timeout_to_preaccel(
+            &cfg, false, 4, true, false
+        ));
+        cfg.preaccel.enabled = true;
+        cfg.proxy_mode = ProxyMode::Direct;
+        assert!(!should_escalate_widespread_l1_timeout_to_preaccel(
+            &cfg, false, 4, true, false
+        ));
+    }
 }

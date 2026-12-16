@@ -99,11 +99,28 @@ pub(super) async fn compare_paths_detailed_with_preempt(
     }
     // Only preempt low-priority background pool maintenance for urgent/forced checks; routine
     // periodic E2E checks yield to an in-flight relay speed benchmark to avoid killing recovery.
-    if preempt_pool_maintenance {
-        st.cancel_in_flight_pool_maintenance();
-    }
-    let Ok(iso_guard) = st.isolated_probe_lock.try_lock() else {
-        return (observations, true);
+    let signaled_pool_maintenance = if preempt_pool_maintenance {
+        st.cancel_in_flight_pool_maintenance()
+    } else {
+        false
+    };
+    let iso_guard = match st.isolated_probe_lock.try_lock() {
+        Ok(guard) => guard,
+        Err(_) if signaled_pool_maintenance => {
+            // ONLY wait (<= 800ms, strictly inside `sample_by`) when we actually signaled an
+            // in-flight `pool_maintenance` task to shut down and release the lock; if the lock is
+            // held by a manual speed test, `account_guard`, or non-preemptible caller, return
+            // `Busy` immediately without stalling.
+            let wait_cap = time_left(sample_by).min(Duration::from_millis(800));
+            if wait_cap.is_zero() {
+                return (observations, true);
+            }
+            match tokio::time::timeout(wait_cap, st.isolated_probe_lock.lock()).await {
+                Ok(guard) => guard,
+                Err(_) => return (observations, true),
+            }
+        }
+        Err(_) => return (observations, true),
     };
     if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
         return (observations, true);
