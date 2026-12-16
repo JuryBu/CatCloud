@@ -14,12 +14,13 @@ use catcloud_core::platform::default_platform;
 use catcloud_core::preaccel::classify_443_hosts_is_cn;
 use catcloud_core::preaccel::generator::{
     PREACCEL_AFFINITY_GROUP_PREFIX, PREACCEL_DEGRADED_DIRECT_TOKEN, PREACCEL_FALLBACK_GROUP,
-    PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, describe_relay_degradation_reason,
-    format_preaccel_drain_target_label, is_preaccel_degraded_direct_chain,
-    is_preaccel_dialer_target, is_relay_degraded_in_pool, pick_best_healthy_relay_id,
+    PREACCEL_LB_GROUP, PREACCEL_SELECT_GROUP, cmp_healthy_relays,
+    describe_relay_degradation_reason, format_preaccel_drain_target_label,
+    is_preaccel_degraded_direct_chain, is_preaccel_dialer_target, is_relay_degraded_in_pool,
+    is_relay_high_latency_degraded,
 };
 use catcloud_core::preaccel::global_tunnel::GlobalPreAccelStatus;
-use catcloud_core::preaccel::schema::select_physical_host_relays;
+use catcloud_core::preaccel::schema::{PhysicalRelaySelection, select_physical_host_relays};
 #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
 use catcloud_core::preaccel::global_tunnel::build_default_windivert_proxy_candidates;
 #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
@@ -1727,13 +1728,40 @@ pub(crate) fn collect_degraded_departed_relays_for_reorder(
     faulty_departed
 }
 
-async fn resolve_live_active_preaccel_relays(
+/// Structured representation of what the live Mihomo controller currently routes through under
+/// `PREACCEL_SELECT_GROUP`, preserving ownership/mode distinction between direct single-relay
+/// selection, single-relay fallback, active multi-cloud LB, and unavailable/DIRECT states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LivePreAccelSelection {
+    /// Core stopped, controller unreachable, or `DIRECT`/unknown control target.
+    UnavailableOrDirect,
+    /// `PREACCEL_SELECT_GROUP` directly targets a concrete physical relay (e.g. guard pinned).
+    DirectSelectedRelay(String),
+    /// `PREACCEL_SELECT_GROUP -> PREACCEL_FALLBACK_GROUP -> concrete physical relay`.
+    FallbackSingleRelay(String),
+    /// `PREACCEL_SELECT_GROUP -> PREACCEL_FALLBACK_GROUP -> PREACCEL_LB_GROUP` (active LB pool).
+    FallbackLoadBalance(Vec<String>),
+}
+
+impl LivePreAccelSelection {
+    pub(crate) fn active_proxy_names(&self) -> Vec<String> {
+        match self {
+            Self::UnavailableOrDirect => Vec::new(),
+            Self::DirectSelectedRelay(name) | Self::FallbackSingleRelay(name) => {
+                vec![name.clone()]
+            }
+            Self::FallbackLoadBalance(names) => names.clone(),
+        }
+    }
+}
+
+async fn resolve_live_preaccel_selection(
     state: &AppState,
     enabled_relays_sorted: &[PreAccelRelay],
     id_to_proxy_name: &HashMap<String, String>,
-) -> Vec<String> {
+) -> LivePreAccelSelection {
     if !state.adapter.has_live_controller().await {
-        return Vec::new();
+        return LivePreAccelSelection::UnavailableOrDirect;
     }
     let Some(select_now) = state
         .adapter
@@ -1742,7 +1770,7 @@ async fn resolve_live_active_preaccel_relays(
         .ok()
         .flatten()
     else {
-        return Vec::new();
+        return LivePreAccelSelection::UnavailableOrDirect;
     };
     if select_now == PREACCEL_FALLBACK_GROUP {
         let Some(fb_now) = state
@@ -1752,7 +1780,7 @@ async fn resolve_live_active_preaccel_relays(
             .ok()
             .flatten()
         else {
-            return Vec::new();
+            return LivePreAccelSelection::UnavailableOrDirect;
         };
         if fb_now == PREACCEL_LB_GROUP {
             let selection = select_physical_host_relays(enabled_relays_sorted);
@@ -1767,17 +1795,27 @@ async fn resolve_live_active_preaccel_relays(
                     out.push(name);
                 }
             }
-            out
+            LivePreAccelSelection::FallbackLoadBalance(out)
         } else if !is_preaccel_control_proxy_name(&fb_now) {
-            vec![fb_now]
+            LivePreAccelSelection::FallbackSingleRelay(fb_now)
         } else {
-            Vec::new()
+            LivePreAccelSelection::UnavailableOrDirect
         }
     } else if !is_preaccel_control_proxy_name(&select_now) {
-        vec![select_now]
+        LivePreAccelSelection::DirectSelectedRelay(select_now)
     } else {
-        Vec::new()
+        LivePreAccelSelection::UnavailableOrDirect
     }
+}
+
+async fn resolve_live_active_preaccel_relays(
+    state: &AppState,
+    enabled_relays_sorted: &[PreAccelRelay],
+    id_to_proxy_name: &HashMap<String, String>,
+) -> Vec<String> {
+    resolve_live_preaccel_selection(state, enabled_relays_sorted, id_to_proxy_name)
+        .await
+        .active_proxy_names()
 }
 
 async fn is_live_preaccel_on_degraded_direct(state: &AppState) -> bool {
@@ -2354,6 +2392,142 @@ pub(crate) struct PreAccelFailoverResult {
     pub selected_relay_id: String,
 }
 
+/// Optional same-batch throughput context forwarded from `pool_maintenance` so failover decisions
+/// distinguish true single-relay collapse from batch-wide sub-threshold throttling (covering both
+/// shared directional ceilings AND cross-directional sub-3M pairs).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RelayBatchFailoverContext {
+    /// Relay IDs verified bidirectionally healthy (`up >= 3.0 Mbps && down >= 3.0 Mbps`) in THIS
+    /// benchmark batch.
+    pub fresh_healthy_relay_ids: HashSet<String>,
+    /// Relay IDs measured in THIS batch that remained non-collapsed (`chain_ok && up >= 1.0 Mbps
+    /// && down >= 1.0 Mbps`).
+    pub moderate_non_collapsed_relay_ids: HashSet<String>,
+    /// True when `>= 2` comparable two-hop (`chain_ok`) relays were measured in THIS batch and
+    /// NONE achieved bidirectional health (`up >= 3.0 && down >= 3.0`).
+    pub batch_no_fresh_bidirectional_healthy: bool,
+}
+
+/// Resolve the effective primary domestic relay for automatic failover:
+/// - Returns `(effective_primary, configured_primary, using_live_single_override)`.
+/// - Uses the structured [`LivePreAccelSelection`] path rather than raw list length:
+///   - `DirectSelectedRelay(name)` or `FallbackSingleRelay(name)`: when `name` matches an enabled
+///     compiled relay, evaluate THAT live relay as `effective_primary` (preventing stale
+///     `cfg.preaccel.active_relay_id` degradation from tearing down a healthy live relay, and
+///     preventing LB member-demotion reloads while guard has pinned a single backup).
+///   - `FallbackLoadBalance(_)`: ALWAYS preserves configured LB semantics even if only one LB
+///     host representative is currently listed.
+///   - `UnavailableOrDirect` (or unrecognized/deleted proxy name): falls back to `configured_primary`.
+pub(crate) fn resolve_effective_primary_relay<'a>(
+    enabled_relays: &'a [PreAccelRelay],
+    id_to_proxy_name: &HashMap<String, String>,
+    explicit_active_id: Option<&str>,
+    in_two_layer_lb: bool,
+    host_selection: &PhysicalRelaySelection,
+    live_selection: &LivePreAccelSelection,
+) -> (Option<&'a PreAccelRelay>, Option<&'a PreAccelRelay>, bool) {
+    let configured_primary = if let Some(aid) = explicit_active_id {
+        enabled_relays.iter().find(|r| r.id == aid)
+    } else if in_two_layer_lb {
+        host_selection
+            .primary_host_relays
+            .first()
+            .and_then(|p| enabled_relays.iter().find(|r| r.id == p.id))
+            .or_else(|| enabled_relays.first())
+    } else {
+        enabled_relays.first()
+    };
+
+    match live_selection {
+        LivePreAccelSelection::DirectSelectedRelay(live_name)
+        | LivePreAccelSelection::FallbackSingleRelay(live_name) => {
+            let trimmed = live_name.trim();
+            if let Some(live_relay) = enabled_relays.iter().find(|r| {
+                let compiled = id_to_proxy_name
+                    .get(&r.id)
+                    .map(String::as_str)
+                    .unwrap_or(r.name.trim());
+                compiled == trimmed
+            }) {
+                let override_active = in_two_layer_lb
+                    || configured_primary.is_none_or(|cfg_p| cfg_p.id != live_relay.id);
+                return (Some(live_relay), configured_primary, override_active);
+            }
+        }
+        LivePreAccelSelection::FallbackLoadBalance(_)
+        | LivePreAccelSelection::UnavailableOrDirect => {}
+    }
+
+    (configured_primary, configured_primary, false)
+}
+
+/// Select the best healthy backup relay ID for automatic failover while enforcing two safeguards:
+/// 1. Never promote a relay currently held under first-round moderate download-only debounce
+///    (`low_down_debouncing_ids`), preventing stale pre-dip DB baselines from preempting an active
+///    relay.
+/// 2. When `batch_ctx.batch_no_fresh_bidirectional_healthy` is true (`>= 2` comparable `chain_ok`
+///    relays in this batch and NONE reached bidirectional `>= 3.0 Mbps`) and `current_primary` is
+///    NOT collapsed (`>= 1.0 Mbps` both ways) and NOT high-latency degraded, require any
+///    replacement backup to have been freshly verified bidirectionally healthy (`>= 3.0 Mbps`) in
+///    THIS same batch (preventing stale unprobed DB caches from preempting a usable active relay).
+pub(crate) fn select_failover_backup_relay_id(
+    enabled_relays: &[PreAccelRelay],
+    current_primary: &PreAccelRelay,
+    low_down_debouncing_ids: &HashSet<String>,
+    batch_ctx: Option<&RelayBatchFailoverContext>,
+) -> Option<String> {
+    let require_fresh_batch_healthy = batch_ctx.is_some_and(|ctx| {
+        ctx.batch_no_fresh_bidirectional_healthy
+            && ctx.moderate_non_collapsed_relay_ids.contains(&current_primary.id)
+            && !is_relay_high_latency_degraded(current_primary, enabled_relays)
+    });
+
+    let mut healthy_candidates: Vec<&PreAccelRelay> = enabled_relays
+        .iter()
+        .filter(|r| {
+            r.enabled
+                && r.id != current_primary.id
+                && !low_down_debouncing_ids.contains(&r.id)
+                && !is_relay_degraded_in_pool(r, enabled_relays)
+                && (!require_fresh_batch_healthy
+                    || batch_ctx.is_some_and(|ctx| ctx.fresh_healthy_relay_ids.contains(&r.id)))
+        })
+        .collect();
+    if healthy_candidates.is_empty() {
+        return None;
+    }
+    healthy_candidates.sort_by(|a, b| cmp_healthy_relays(a, b));
+    Some(healthy_candidates[0].id.clone())
+}
+
+/// Decide whether a successful automatic failover should schedule a 90s post-failover focused
+/// throughput audit on `selected_relay_id`:
+/// - Requires at least 2 enabled relays.
+/// - Always schedules after emergency controller pinning, when failing over onto a non-top-priority
+///   backup relay, or when `selected_relay_id` was NOT freshly proven bidirectionally healthy in
+///   the triggering benchmark batch.
+/// - Skips redundant 90s re-auditing only when cleanly returning via L2 reload to the top-priority
+///   relay (`enabled_relays[0]`) that was just measured bidirectionally healthy in this batch.
+pub(crate) fn should_schedule_post_failover_relay_audit(
+    enabled_relays: &[PreAccelRelay],
+    selected_relay_id: &str,
+    batch_ctx: Option<&RelayBatchFailoverContext>,
+    emergency_pinned: bool,
+) -> bool {
+    if enabled_relays.len() < 2 {
+        return false;
+    }
+    if emergency_pinned {
+        return true;
+    }
+    let is_top_priority = enabled_relays
+        .first()
+        .is_some_and(|top| top.id == selected_relay_id);
+    let freshly_verified_healthy = batch_ctx
+        .is_some_and(|ctx| ctx.fresh_healthy_relay_ids.contains(selected_relay_id));
+    !(is_top_priority && freshly_verified_healthy)
+}
+
 /// After relay latency or throughput benchmarks persist fresh metrics, check whether the active
 /// domestic pre-acceleration relay is degraded while a healthy enabled backup exists.
 ///
@@ -2364,6 +2538,15 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
     app: &AppHandle,
     state: &AppState,
     trigger_source: &str,
+) -> Option<PreAccelFailoverResult> {
+    maybe_auto_failover_degraded_preaccel_relay_with_batch(app, state, trigger_source, None).await
+}
+
+pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
+    app: &AppHandle,
+    state: &AppState,
+    trigger_source: &str,
+    batch_ctx: Option<&RelayBatchFailoverContext>,
 ) -> Option<PreAccelFailoverResult> {
     let quick_cfg = state.snapshot_config();
     if !quick_cfg.preaccel.enabled || !quick_cfg.preaccel.auto_failover {
@@ -2376,6 +2559,23 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
         return None;
     }
 
+    // Strictly snapshot debounce flags & batch soft-hold BEFORE locking SQLite (`R1 -> R2: DB`)
+    // to pair with writers (`W1: DB -> W2: reset`), eliminating phantom healthy interleavings and
+    // preventing latency-only failover triggers (`batch_ctx == None`) from bypassing active
+    // cross-module soft-hold onto stale unprobed DB caches.
+    let debouncing_relay_ids = state.snapshot_active_low_down_debounce_relay_ids();
+    let soft_hold_relay_ids =
+        state.snapshot_relay_batch_soft_hold_ids(crate::commands::state::RELAY_BATCH_SOFT_HOLD_TTL);
+    let inherited_soft_hold_ctx = if batch_ctx.is_none() && !soft_hold_relay_ids.is_empty() {
+        Some(RelayBatchFailoverContext {
+            fresh_healthy_relay_ids: HashSet::new(),
+            moderate_non_collapsed_relay_ids: soft_hold_relay_ids,
+            batch_no_fresh_bidirectional_healthy: true,
+        })
+    } else {
+        None
+    };
+    let effective_batch_ctx = batch_ctx.or(inherited_soft_hold_ctx.as_ref());
     let mut enabled_relays = match state.storage.lock() {
         Ok(db) => db.list_preaccel_relays(true).unwrap_or_default(),
         Err(_) => return None,
@@ -2400,27 +2600,27 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
             PreAccelDispatchStrategy::Auto | PreAccelDispatchStrategy::LoadBalance
         );
 
-    let current_primary = if let Some(aid) = explicit_active_id {
-        enabled_relays.iter().find(|r| r.id == aid)
-    } else if in_two_layer_lb {
-        host_selection
-            .primary_host_relays
-            .first()
-            .and_then(|p| enabled_relays.iter().find(|r| r.id == p.id))
-            .or_else(|| enabled_relays.first())
-    } else {
-        enabled_relays.first()
-    };
-
-    let current_primary = current_primary?;
-
     let id_to_proxy_name = build_compiled_preaccel_relay_id_to_name(&enabled_relays);
+    let live_selection =
+        resolve_live_preaccel_selection(state, &enabled_relays, &id_to_proxy_name).await;
+    let live_active_relays = live_selection.active_proxy_names();
+    let (current_primary_opt, configured_primary, using_live_single_override) =
+        resolve_effective_primary_relay(
+            &enabled_relays,
+            &id_to_proxy_name,
+            explicit_active_id,
+            in_two_layer_lb,
+            &host_selection,
+            &live_selection,
+        );
+
+    let current_primary = current_primary_opt?;
 
     if !is_relay_degraded_in_pool(current_primary, &enabled_relays) {
-        // In auto multi-cloud LB mode, if another primary host representative is degraded,
-        // silently hot-reload so `build_preaccel_proxy_groups` demotes the degraded member
-        // out of the inner LB group without overriding the user's multi-cloud auto mode.
-        if in_two_layer_lb {
+        // In auto multi-cloud LB mode (when actually running on the LB pool, NOT while runtime
+        // guard has pinned traffic onto a single healthy backup), silently hot-reload so
+        // `build_preaccel_proxy_groups` demotes degraded LB members out of the inner LB group.
+        if in_two_layer_lb && !using_live_single_override {
             let mut degraded_lb_members: Vec<String> = Vec::new();
             let mut degraded_lb_proxy_names: Vec<String> = Vec::new();
             let mut degraded_lb_relay_ids: Vec<String> = Vec::new();
@@ -2438,12 +2638,6 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
                 }
             }
             if !degraded_lb_members.is_empty() {
-                let live_active_relays = resolve_live_active_preaccel_relays(
-                    state,
-                    &enabled_relays,
-                    &id_to_proxy_name,
-                )
-                .await;
                 let lb_affected: HashSet<String> =
                     degraded_lb_proxy_names.iter().cloned().collect();
                 let lb_departed: Vec<&str> = degraded_lb_proxy_names
@@ -2484,7 +2678,12 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
         return None;
     }
 
-    let best_id = pick_best_healthy_relay_id(&enabled_relays, Some(&current_primary.id))?;
+    let best_id = select_failover_backup_relay_id(
+        &enabled_relays,
+        current_primary,
+        &debouncing_relay_ids,
+        effective_batch_ctx,
+    )?;
     if best_id == current_primary.id {
         return None;
     }
@@ -2533,20 +2732,43 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
     };
     let mut extra_degraded_live_relay_ids: Vec<String> = Vec::new();
     let mut extra_degraded_live_proxy_names: Vec<String> = Vec::new();
+    let mut post_l2_actual_proxy: Option<String> = None;
     if state.adapter.has_live_controller().await {
         let mut faulty_to_drain: Vec<String> = vec![old_proxy_name.clone()];
         if prev_was_degraded_direct {
             faulty_to_drain.push(PREACCEL_DEGRADED_DIRECT_TOKEN.to_string());
+        }
+        // If `configured_primary` differs from the live `current_primary` (e.g. guard pinned a
+        // backup while configured primary remained degraded) and is not the target backup, include
+        // it in drain & streak reset so no lingering sockets stay behind on either faulty relay.
+        if let Some(cfg_p) = configured_primary
+            && cfg_p.id != current_primary.id
+            && cfg_p.id != best_relay.id
+            && is_relay_degraded_in_pool(cfg_p, &enabled_relays)
+        {
+            let cfg_p_name = id_to_proxy_name
+                .get(&cfg_p.id)
+                .cloned()
+                .unwrap_or_else(|| cfg_p.name.trim().to_string());
+            if cfg_p_name != new_proxy_name && !faulty_to_drain.iter().any(|n| n == &cfg_p_name) {
+                faulty_to_drain.push(cfg_p_name.clone());
+            }
+            if cfg_p_name != new_proxy_name
+                && !extra_degraded_live_proxy_names.iter().any(|n| n == &cfg_p_name)
+            {
+                extra_degraded_live_proxy_names.push(cfg_p_name);
+            }
+            if !extra_degraded_live_relay_ids.iter().any(|id| id == &cfg_p.id) {
+                extra_degraded_live_relay_ids.push(cfg_p.id.clone());
+            }
         }
         // Unwrap the live controller selection (including `PREACCEL_FALLBACK_GROUP` and
         // `PREACCEL_LB_GROUP`) so any concrete physical relay currently carrying traffic that has
         // also been measured degraded (e.g. a guard-pinned or fallback backup) is drained and
         // included in storm reset, while deferring `reset_relay_low_down_streak` until switch
         // confirmation succeeds.
-        let live_active_relays =
-            resolve_live_active_preaccel_relays(state, &enabled_relays, &id_to_proxy_name).await;
-        for live_name in live_active_relays {
-            if live_name == old_proxy_name || live_name == new_proxy_name {
+        for live_name in &live_active_relays {
+            if live_name == &old_proxy_name || live_name == &new_proxy_name {
                 continue;
             }
             if let Some(live_relay) = enabled_relays.iter().find(|r| {
@@ -2556,11 +2778,11 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
                     .unwrap_or(r.name.trim());
                 cname == live_name && is_relay_degraded_in_pool(r, &enabled_relays)
             }) {
-                if !faulty_to_drain.iter().any(|n| n == &live_name) {
+                if !faulty_to_drain.iter().any(|n| n == live_name) {
                     faulty_to_drain.push(live_name.clone());
                 }
-                if !extra_degraded_live_proxy_names.iter().any(|n| n == &live_name) {
-                    extra_degraded_live_proxy_names.push(live_name);
+                if !extra_degraded_live_proxy_names.iter().any(|n| n == live_name) {
+                    extra_degraded_live_proxy_names.push(live_name.clone());
                 }
                 if !extra_degraded_live_relay_ids.iter().any(|id| id == &live_relay.id) {
                     extra_degraded_live_relay_ids.push(live_relay.id.clone());
@@ -2691,6 +2913,17 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
                             }
                         }
                     }
+                    if should_schedule_post_failover_relay_audit(
+                        &enabled_relays,
+                        &best_relay.id,
+                        batch_ctx,
+                        true,
+                    ) {
+                        state.request_active_relay_throughput_audit(
+                            Some(new_proxy_name.clone()),
+                            true,
+                        );
+                    }
                     sync_running_global_preaccel_if_active(state, &prev_cfg).await;
                     state.log_app_event(
                         "warning",
@@ -2731,14 +2964,69 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
                 catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
                 catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME,
             )
-            .await.is_ok() {
+            .await
+            .is_ok()
+        {
             state.bump_route_selection();
         }
+        // Read back the actual structured selection after L2 reload + fallback reset:
+        // - Preserves true `pinned_single_relay` ownership if `select_group_proxy` failed and left
+        //   the selector pinned on a concrete relay;
+        // - Never drains `PREACCEL_DEGRADED_DIRECT_TOKEN` when the controller is still on `DIRECT`
+        //   (`post_l2_actual_proxy.is_none()`), matching `select_preaccel_relay_locked`;
+        // - Protects the actual live landing relay via `keep_after_l2`.
+        let post_l2_selection =
+            resolve_live_preaccel_selection(state, &enabled_relays, &id_to_proxy_name).await;
+        let post_l2_on_relay = match &post_l2_selection {
+            LivePreAccelSelection::DirectSelectedRelay(actual_name) => {
+                post_l2_actual_proxy = Some(actual_name.clone());
+                state
+                    .chain_runtime
+                    .sync_active_relay_selection_only(actual_name.clone(), true);
+                true
+            }
+            LivePreAccelSelection::FallbackSingleRelay(actual_name) => {
+                post_l2_actual_proxy = Some(actual_name.clone());
+                state
+                    .chain_runtime
+                    .sync_active_relay_selection_only(actual_name.clone(), false);
+                true
+            }
+            LivePreAccelSelection::FallbackLoadBalance(lb_names) => {
+                post_l2_actual_proxy = None;
+                !lb_names.is_empty()
+            }
+            LivePreAccelSelection::UnavailableOrDirect => {
+                post_l2_actual_proxy = None;
+                false
+            }
+        };
+        let post_l2_faulty_to_drain: Vec<String> = if post_l2_on_relay {
+            faulty_to_drain.clone()
+        } else {
+            faulty_to_drain
+                .iter()
+                .filter(|name| name.as_str() != PREACCEL_DEGRADED_DIRECT_TOKEN)
+                .cloned()
+                .collect()
+        };
+        let post_l2_departed_egresses: Vec<&str> = if post_l2_on_relay {
+            departed_egresses.clone()
+        } else {
+            departed_egresses
+                .iter()
+                .copied()
+                .filter(|name| *name != "DIRECT")
+                .collect()
+        };
+        let keep_after_l2 = post_l2_actual_proxy
+            .as_deref()
+            .or(Some(new_proxy_name.as_str()));
         drain_zombie_connections_for_faulty_relays(
             state,
-            &faulty_to_drain,
-            Some(&new_proxy_name),
-            &departed_egresses,
+            &post_l2_faulty_to_drain,
+            keep_after_l2,
+            &post_l2_departed_egresses,
             &format!("{trigger_source}自动熔断切备至「{}」", best_relay.name),
         )
         .await;
@@ -2755,12 +3043,48 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay(
             }
         }
     }
+    let (audit_target_id, audit_target_proxy_name, landed_on_different_relay) =
+        match post_l2_actual_proxy.as_deref() {
+            Some(actual_name) if actual_name != new_proxy_name => {
+                let matched_id = enabled_relays
+                    .iter()
+                    .find(|r| {
+                        id_to_proxy_name
+                            .get(&r.id)
+                            .map(String::as_str)
+                            .unwrap_or(r.name.trim())
+                            == actual_name
+                    })
+                    .map(|r| r.id.clone())
+                    .unwrap_or_else(|| actual_name.to_string());
+                (matched_id, actual_name.to_string(), true)
+            }
+            _ => (best_relay.id.clone(), new_proxy_name.clone(), false),
+        };
+    if landed_on_different_relay
+        || should_schedule_post_failover_relay_audit(
+            &enabled_relays,
+            &audit_target_id,
+            batch_ctx,
+            false,
+        )
+    {
+        state.request_active_relay_throughput_audit(Some(audit_target_proxy_name), true);
+    }
     sync_running_global_preaccel_if_active(state, &cfg).await;
+    let landing_note = if landed_on_different_relay {
+        format!(
+            "（实际运行态回读落点：「{}」）",
+            post_l2_actual_proxy.as_deref().unwrap_or(&new_proxy_name)
+        )
+    } else {
+        String::new()
+    };
     state.log_app_event(
         "warning",
         "国内提速",
         &format!(
-            "{trigger_source}触发国内提速自动熔断切备：原主力「{}」劣化（{degradation_reason}）→ 已切换至健康备线「{}」（{backup_brief}）",
+            "{trigger_source}触发国内提速自动熔断切备：原主力「{}」劣化（{degradation_reason}）→ 已切换至健康备线「{}」（{backup_brief}）{landing_note}",
             current_primary.name, best_relay.name
         ),
     );
@@ -3583,6 +3907,268 @@ mod zombie_drain_tests {
                 "/connections/c-hz-slow-1".to_string(),
             ]
         );
+    }
+
+    fn mk_test_relay(
+        id: &str,
+        name: &str,
+        server: &str,
+        priority: i32,
+        probe_ms: Option<f64>,
+        up_mbps: Option<f64>,
+        down_mbps: Option<f64>,
+    ) -> PreAccelRelay {
+        PreAccelRelay {
+            id: id.to_string(),
+            name: name.to_string(),
+            protocol: "anytls".to_string(),
+            server: server.to_string(),
+            port: 443,
+            enabled: true,
+            priority,
+            last_probe_ms: probe_ms,
+            last_up_mbps: up_mbps,
+            last_down_mbps: down_mbps,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_effective_primary_relay_tracks_live_single_override_and_preserves_lb_and_duplicate_names()
+    {
+        // Scenario 1: P3 configured (0/0 dead) while guard pinned healthy P1 -> effective primary MUST be P1.
+        let relays = vec![
+            mk_test_relay("r1", "Ali-SH-Self", "198.51.100.1", 1, Some(18.0), Some(20.0), Some(15.0)),
+            mk_test_relay("r2", "Ali-HZ-Self", "198.51.100.2", 2, Some(19.0), Some(9.0), Some(2.2)),
+            mk_test_relay("r3", "Ali-HZ-Main", "198.51.100.3", 3, Some(55.0), Some(0.0), Some(0.0)),
+            mk_test_relay("r4", "Tx-SH-Backup", "198.51.100.4", 4, Some(15.0), Some(22.8), Some(5.8)),
+        ];
+        let id_to_name = build_compiled_preaccel_relay_id_to_name(&relays);
+        let host_sel = select_physical_host_relays(&relays);
+
+        let (eff, cfg_p, is_override) = resolve_effective_primary_relay(
+            &relays,
+            &id_to_name,
+            Some("r3"),
+            false,
+            &host_sel,
+            &LivePreAccelSelection::DirectSelectedRelay("Ali-SH-Self".to_string()),
+        );
+        assert_eq!(eff.map(|r| r.id.as_str()), Some("r1"));
+        assert_eq!(cfg_p.map(|r| r.id.as_str()), Some("r3"));
+        assert!(is_override);
+        assert!(
+            !is_relay_degraded_in_pool(eff.unwrap(), &relays),
+            "healthy live P1 must NOT be torn down because departed configured P3 is 0/0"
+        );
+
+        // Scenario 2: in_two_layer_lb=true, guard collapsed onto single relay P2 -> override=true.
+        let (eff_lb_pin, _, is_ov_lb_pin) = resolve_effective_primary_relay(
+            &relays,
+            &id_to_name,
+            None,
+            true,
+            &host_sel,
+            &LivePreAccelSelection::DirectSelectedRelay("Ali-HZ-Self".to_string()),
+        );
+        assert_eq!(eff_lb_pin.map(|r| r.id.as_str()), Some("r2"));
+        assert!(is_ov_lb_pin);
+
+        // Scenario 3: in_two_layer_lb=true, active FallbackLoadBalance even with 1 member -> stay in LB mode.
+        let (eff_lb, _, is_ov_lb) = resolve_effective_primary_relay(
+            &relays,
+            &id_to_name,
+            None,
+            true,
+            &host_sel,
+            &LivePreAccelSelection::FallbackLoadBalance(vec!["Ali-HZ-Self".to_string()]),
+        );
+        assert_eq!(eff_lb.map(|r| r.id.as_str()), Some("r1"));
+        assert!(!is_ov_lb);
+
+        // Scenario 4: DIRECT / controller unavailable or deleted ghost relay -> fall back to configured primary.
+        let (eff_direct, _, is_ov_direct) = resolve_effective_primary_relay(
+            &relays,
+            &id_to_name,
+            Some("r3"),
+            false,
+            &host_sel,
+            &LivePreAccelSelection::UnavailableOrDirect,
+        );
+        assert_eq!(eff_direct.map(|r| r.id.as_str()), Some("r3"));
+        assert!(!is_ov_direct);
+
+        let (eff_ghost, _, is_ov_ghost) = resolve_effective_primary_relay(
+            &relays,
+            &id_to_name,
+            Some("r3"),
+            false,
+            &host_sel,
+            &LivePreAccelSelection::DirectSelectedRelay("Deleted-Old-Relay".to_string()),
+        );
+        assert_eq!(eff_ghost.map(|r| r.id.as_str()), Some("r3"));
+        assert!(!is_ov_ghost);
+
+        // Scenario 5: Duplicate display names ("沪港专线" vs "沪港专线 (2)") match strictly by compiled name.
+        let dup_relays = vec![
+            mk_test_relay("d1", "沪港专线", "198.51.100.10", 1, Some(20.0), Some(0.0), Some(0.0)),
+            mk_test_relay("d2", "沪港专线", "198.51.100.11", 2, Some(21.0), Some(15.0), Some(12.0)),
+        ];
+        let dup_names = build_compiled_preaccel_relay_id_to_name(&dup_relays);
+        let dup_host = select_physical_host_relays(&dup_relays);
+        let d2_compiled = dup_names.get("d2").cloned().unwrap();
+        assert_ne!(d2_compiled, dup_names.get("d1").cloned().unwrap());
+        let (eff_dup, _, _) = resolve_effective_primary_relay(
+            &dup_relays,
+            &dup_names,
+            Some("d1"),
+            false,
+            &dup_host,
+            &LivePreAccelSelection::FallbackSingleRelay(d2_compiled),
+        );
+        assert_eq!(eff_dup.map(|r| r.id.as_str()), Some("d2"));
+    }
+
+    #[test]
+    fn select_failover_backup_blocks_debounced_usurper_and_cross_directional_blind_switch() {
+        // Exact replay of 22:01:47 incident:
+        // P1=23/2.3M (degraded), P2=8.9/2.2M (degraded), P3=0/0 (degraded), P4 DB=22.8/5.8M (debouncing!).
+        let relays = vec![
+            mk_test_relay("r1", "Ali-SH-Self", "198.51.100.1", 1, Some(18.0), Some(23.0), Some(2.3)),
+            mk_test_relay("r2", "Ali-HZ-Self", "198.51.100.2", 2, Some(19.0), Some(8.9), Some(2.2)),
+            mk_test_relay("r3", "Ali-HZ-Main", "198.51.100.3", 3, Some(55.0), Some(0.0), Some(0.0)),
+            mk_test_relay("r4", "Tx-SH-Backup", "198.51.100.4", 4, Some(14.8), Some(22.8), Some(5.8)),
+        ];
+        let debouncing: HashSet<String> = ["r4".to_string()].into_iter().collect();
+        assert_eq!(
+            select_failover_backup_relay_id(&relays, &relays[0], &debouncing, None),
+            None,
+            "debounced P4 holding stale 5.8M baseline MUST NOT usurp running P1"
+        );
+        // Once P4 exits debounce (healthy fresh test cleared streak), it becomes eligible again.
+        let empty_debouncing = HashSet::new();
+        assert_eq!(
+            select_failover_backup_relay_id(&relays, &relays[0], &empty_debouncing, None).as_deref(),
+            Some("r4")
+        );
+
+        // Cross-directional sub-3M batch (P1=23/2.3, P2=2.2/8.0, P4=20/2.2) with unprobed stale-healthy P3:
+        // No relay in the batch achieved bidirectional >= 3.0M while P1 is non-collapsed (>= 1.0M).
+        let relays_with_stale_p3 = vec![
+            mk_test_relay("r1", "Ali-SH-Self", "198.51.100.1", 1, Some(18.0), Some(23.0), Some(2.3)),
+            mk_test_relay("r2", "Ali-HZ-Self", "198.51.100.2", 2, Some(19.0), Some(2.2), Some(8.0)),
+            mk_test_relay("r3", "Ali-HZ-Main", "198.51.100.3", 3, Some(22.0), Some(9.0), Some(6.7)),
+            mk_test_relay("r4", "Tx-SH-Backup", "198.51.100.4", 4, Some(14.8), Some(20.0), Some(2.2)),
+        ];
+        let cross_low_ctx = RelayBatchFailoverContext {
+            fresh_healthy_relay_ids: HashSet::new(),
+            moderate_non_collapsed_relay_ids: ["r1", "r2", "r4"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            batch_no_fresh_bidirectional_healthy: true,
+        };
+        assert_eq!(
+            select_failover_backup_relay_id(
+                &relays_with_stale_p3,
+                &relays_with_stale_p3[0],
+                &empty_debouncing,
+                Some(&cross_low_ctx),
+            ),
+            None,
+            "cross-directional all-sub-3M batch must not blindly switch usable P1 onto unprobed stale P3"
+        );
+
+        // True collapse on P1 (0/0M -> NOT in moderate_non_collapsed) MUST still rescue onto healthy P3!
+        let mut collapsed_p1_relays = relays_with_stale_p3.clone();
+        collapsed_p1_relays[0].last_up_mbps = Some(0.0);
+        collapsed_p1_relays[0].last_down_mbps = Some(0.0);
+        let collapsed_ctx = RelayBatchFailoverContext {
+            fresh_healthy_relay_ids: HashSet::new(),
+            moderate_non_collapsed_relay_ids: ["r2", "r4"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            batch_no_fresh_bidirectional_healthy: true,
+        };
+        assert_eq!(
+            select_failover_backup_relay_id(
+                &collapsed_p1_relays,
+                &collapsed_p1_relays[0],
+                &empty_debouncing,
+                Some(&collapsed_ctx),
+            )
+            .as_deref(),
+            Some("r3")
+        );
+
+        // When at least one relay WAS freshly verified bidirectionally healthy (e.g. 22:06 P1 4.52/5.71M),
+        // failover from degraded P4 back to top-priority P1 proceeds immediately.
+        let mut p1_recovered_relays = relays_with_stale_p3.clone();
+        p1_recovered_relays[0].last_up_mbps = Some(4.52);
+        p1_recovered_relays[0].last_down_mbps = Some(5.71);
+        p1_recovered_relays[3].last_up_mbps = Some(1.06);
+        p1_recovered_relays[3].last_down_mbps = Some(1.46);
+        let healthy_batch_ctx = RelayBatchFailoverContext {
+            fresh_healthy_relay_ids: ["r1".to_string()].into_iter().collect(),
+            moderate_non_collapsed_relay_ids: ["r1", "r2", "r4"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            batch_no_fresh_bidirectional_healthy: false,
+        };
+        assert_eq!(
+            select_failover_backup_relay_id(
+                &p1_recovered_relays,
+                &p1_recovered_relays[3],
+                &empty_debouncing,
+                Some(&healthy_batch_ctx),
+            )
+            .as_deref(),
+            Some("r1"),
+            "degraded P4 must switch directly back to freshly recovered priority-1 P1"
+        );
+
+        // High-latency degraded primary (>= 100ms) MUST bypass moderate soft-hold and rescue onto healthy P3.
+        let mut high_lat_p1_relays = relays_with_stale_p3.clone();
+        high_lat_p1_relays[0].last_probe_ms = Some(100.0);
+        assert_eq!(
+            select_failover_backup_relay_id(
+                &high_lat_p1_relays,
+                &high_lat_p1_relays[0],
+                &empty_debouncing,
+                Some(&cross_low_ctx),
+            )
+            .as_deref(),
+            Some("r3"),
+            "high-latency degraded primary (>= 100.0ms) must not be trapped by soft-hold"
+        );
+    }
+
+    #[test]
+    fn should_schedule_post_failover_relay_audit_covers_backups_stale_targets_and_skips_fresh_top() {
+        let relays = vec![
+            mk_test_relay("r1", "Ali-SH-Self", "198.51.100.1", 1, Some(18.0), Some(20.0), Some(15.0)),
+            mk_test_relay("r4", "Tx-SH-Backup", "198.51.100.4", 4, Some(15.0), Some(10.0), Some(8.0)),
+        ];
+        let fresh_r1 = RelayBatchFailoverContext {
+            fresh_healthy_relay_ids: ["r1".to_string()].into_iter().collect(),
+            ..Default::default()
+        };
+        let fresh_r4 = RelayBatchFailoverContext {
+            fresh_healthy_relay_ids: ["r4".to_string()].into_iter().collect(),
+            ..Default::default()
+        };
+        // Single-relay pool -> never schedules.
+        assert!(!should_schedule_post_failover_relay_audit(&relays[..1], "r1", None, true));
+        // Emergency pin -> ALWAYS schedules (even on top priority).
+        assert!(should_schedule_post_failover_relay_audit(&relays, "r1", Some(&fresh_r1), true));
+        // Failing over to non-top backup P4 -> ALWAYS schedules 90s audit.
+        assert!(should_schedule_post_failover_relay_audit(&relays, "r4", Some(&fresh_r4), false));
+        // L2 failover triggered without fresh speed evidence (e.g. latency bench) -> schedules.
+        assert!(should_schedule_post_failover_relay_audit(&relays, "r1", None, false));
+        // Clean L2 return to top-priority P1 freshly proven bidirectionally healthy -> skips redundant 90s re-audit.
+        assert!(!should_schedule_post_failover_relay_audit(&relays, "r1", Some(&fresh_r1), false));
     }
 }
 

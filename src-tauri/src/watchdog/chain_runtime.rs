@@ -575,6 +575,36 @@ impl ChainRuntime {
         }
     }
 
+    /// Narrowly synchronize the live selected relay pointer after a confirmed L2 failover without
+    /// synthesizing fake latency samples (`Some(1)`), extending stale sample ages, or clearing
+    /// concurrent health/blackhole observations.
+    pub(crate) fn sync_active_relay_selection_only(
+        &self,
+        active_relay: String,
+        pinned_single_relay: bool,
+    ) {
+        let trimmed = active_relay.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if let Ok(mut health) = self.relay.write() {
+            let (samples, samples_sampled_at) = match health.as_ref() {
+                Some(snap) => (snap.samples.clone(), snap.samples_sampled_at),
+                None => (Vec::new(), None),
+            };
+            *health = Some(PreAccelLiveHealthSnapshot {
+                sampled_at: Utc::now().to_rfc3339(),
+                selection_updated_at: Some(now),
+                samples_sampled_at,
+                pinned_single_relay,
+                active_relay: Some(trimmed.to_string()),
+                degraded_direct: false,
+                samples,
+            });
+        }
+    }
+
     /// Return `true` if the latest recorded pre-acceleration guard state is `degraded_direct`,
     /// regardless of snapshot age so stale guidance (> 180s) can never fail-open and whitewash a
     /// live `DIRECT` fallback into "healthy preaccel".
@@ -918,5 +948,36 @@ mod tests {
         assert_eq!(records.back().unwrap().sampled_at, "2");
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn sync_active_relay_selection_only_preserves_existing_samples_without_fabricating_latency() {
+        let runtime = ChainRuntime::default();
+        runtime.update_relay_selection(
+            Some("Ali-HZ-Main".to_string()),
+            false,
+            true,
+            &["Ali-HZ-Main".to_string(), "Ali-SH-Self".to_string()],
+            Duration::from_secs(180),
+        );
+        let before_ts = runtime
+            .relay
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.samples_sampled_at);
+        runtime.sync_active_relay_selection_only("Ali-SH-Self".to_string(), false);
+        let guard = runtime.relay.read().unwrap();
+        let snap = guard.as_ref().unwrap();
+        assert_eq!(snap.active_relay.as_deref(), Some("Ali-SH-Self"));
+        assert!(!snap.pinned_single_relay);
+        assert!(!snap.degraded_direct);
+        assert_eq!(snap.samples_sampled_at, before_ts);
+        let sh = snap.samples.iter().find(|s| s.name == "Ali-SH-Self").unwrap();
+        assert_eq!(
+            sh.delay_ms, None,
+            "narrow selection sync must NOT synthesize fake Some(1) latency on previously failed sample"
+        );
+        assert!(sh.e2e_blackhole);
     }
 }

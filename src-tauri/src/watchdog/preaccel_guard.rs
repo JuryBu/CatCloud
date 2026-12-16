@@ -110,6 +110,10 @@ pub(crate) struct RelayLiveSample {
     pub live_delay_ms: Option<u64>,
     /// True when persisted throughput metrics classify this relay as throughput-degraded.
     pub throughput_degraded: bool,
+    /// True when this relay is currently held under first-round moderate download-only debounce
+    /// (`relay_low_down_streaks > 0`): protects it when already active, yet forbids promoting it
+    /// as a "healthy backup" or recovery head using its stale pre-dip DB baseline.
+    pub low_down_debouncing: bool,
     /// True when live single-hop domestic 204 still flashed green, yet isolated A/B E2E
     /// verification against the same overseas exit proved this relay is blackholing traffic
     /// while a healthy backup relay forwarded cleanly.
@@ -307,6 +311,30 @@ impl PreAccelGuardState {
         verified_backup: Option<&str>,
         require_verified_backup: bool,
     ) -> PreAccelGuardDecision {
+        self.evaluate_with_e2e_backup_and_soft_hold(
+            snapshot,
+            fallback_order,
+            backup_priority_order,
+            fallback_is_lb,
+            now,
+            verified_backup,
+            require_verified_backup,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_with_e2e_backup_and_soft_hold(
+        &mut self,
+        snapshot: &PreAccelGuardSnapshot,
+        fallback_order: &[String],
+        backup_priority_order: &[String],
+        fallback_is_lb: bool,
+        now: Instant,
+        verified_backup: Option<&str>,
+        require_verified_backup: bool,
+        suppress_subcase_3c_blind_switch: bool,
+    ) -> PreAccelGuardDecision {
         if snapshot.samples.is_empty() {
             return PreAccelGuardDecision::Hold;
         }
@@ -357,7 +385,7 @@ impl PreAccelGuardState {
             if let Some(ref fb_now) = snapshot.fallback_group_now
                 && let Some(fb_sample) = snapshot.samples.iter().find(|s| &s.proxy_name == fb_now)
             {
-                if is_live_sample_faulty(fb_sample)
+                if (is_live_sample_faulty(fb_sample) || fb_sample.low_down_debouncing)
                     && let Some(clean_fast) = pick_preferred_backup(
                         &snapshot.samples,
                         backup_priority_order,
@@ -383,13 +411,19 @@ impl PreAccelGuardState {
                         ),
                     };
                 }
-                // Symmetric protection with Subcase 3d: if `fb_now` itself is healthy, yet a
-                // strictly higher-priority relay in `PREACCEL_FALLBACK_GROUP` is still faulty,
-                // pin `fb_now` directly instead of exposing traffic to a flapping primary rebound.
+                // Symmetric protection with Subcase 3d & `cross_cloud::eligible_replacement`:
+                // only pin `fb_now` directly when it is genuinely clean (<60ms, non-degraded,
+                // non-debouncing) while a higher-priority relay is still faulty; if `fb_now` is
+                // debouncing or >=60ms and no clean backup exists, fall through to
+                // `RestoreAutoFallback` so we cleanly exit DIRECT without deadlocking in
+                // `check_switch_destination`.
                 if !fallback_is_lb
                     && !is_live_sample_faulty(fb_sample)
+                    && !fb_sample.low_down_debouncing
                     && has_higher_priority_faulty_relay(snapshot, fallback_order, fb_now)
-                    && let Some(fb_ms) = fb_sample.live_delay_ms
+                    && let Some(fb_ms) = fb_sample
+                        .live_delay_ms
+                        .filter(|&ms| ms < PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS)
                 {
                     let to_name = fb_now.clone();
                     self.degraded_to_direct_by_guard = false;
@@ -645,6 +679,9 @@ impl PreAccelGuardState {
         // < 60ms backup so a newly audited slow backup (e.g. 90s post-failover audit) exits promptly.
         if active_sample.is_some_and(|s| s.throughput_degraded) {
             self.consecutive_recovery_rounds = 0;
+            if suppress_subcase_3c_blind_switch {
+                return PreAccelGuardDecision::Hold;
+            }
             let emergency_third_relay_only = !cooldown_elapsed && !self.last_switch_was_restore;
             let target = if emergency_third_relay_only {
                 let avoid_departed = self.last_departed_relay.as_deref();
@@ -788,9 +825,12 @@ impl PreAccelGuardState {
                                     .map(|s| s.proxy_name.as_str())
                                     .collect()
                             };
-                            higher
-                                .into_iter()
-                                .any(|name| self.is_relay_e2e_blackholed(name, now))
+                            higher.into_iter().any(|name| {
+                                self.is_relay_e2e_blackholed(name, now)
+                                    || snapshot.samples.iter().any(|s| {
+                                        s.proxy_name == name && s.low_down_debouncing
+                                    })
+                            })
                         },
                     ));
             let fb_healthy = snapshot
@@ -801,6 +841,7 @@ impl PreAccelGuardState {
                 .and_then(|s| {
                     let ms = s.live_delay_ms?;
                     if !s.throughput_degraded
+                        && !s.low_down_debouncing
                         && !s.e2e_blackhole
                         && !self.is_relay_e2e_blackholed(&s.proxy_name, now)
                         && ms < PREACCEL_GUARD_HEALTHY_BACKUP_MAX_MS
@@ -935,7 +976,7 @@ pub(super) fn is_sample_eligible_backup(
     if s.e2e_blackhole {
         return false;
     }
-    if require_not_throughput_degraded && s.throughput_degraded {
+    if require_not_throughput_degraded && (s.throughput_degraded || s.low_down_debouncing) {
         return false;
     }
     let Some(ms) = s.live_delay_ms else {
@@ -958,10 +999,20 @@ fn relay_has_any_persisted_quality_metric(relay: &PreAccelRelay) -> bool {
     .any(|v| v.is_finite() && v > 0.0)
 }
 
+pub(super) fn sample_health_tier(sample: &RelayLiveSample) -> u8 {
+    if sample.throughput_degraded {
+        2
+    } else if sample.low_down_debouncing {
+        1
+    } else {
+        0
+    }
+}
+
 /// Single-source backup relay comparator shared by `verify_ordinary`, `check_switch_destination`,
 /// and `evaluate_with_e2e_backup` (strict total order — guaranteed transitive for Rust 1.81+
 /// driftsort even when `relay_lookup` omits a stale Mihomo proxy name):
-/// 1. Non-degraded throughput strictly beats `throughput_degraded`.
+/// 1. Throughput health tier: clean healthy (0) < low-down debouncing (1) < throughput-degraded (2).
 /// 2. Healthy live latency tier (`< 60ms` < `60..120ms` < `>= 120ms` < `None`).
 /// 3. Active DB-registered relays (`Some`) strictly precede stale/unlisted names (`None`):
 ///    - `(Some(lr), Some(rr))`: strictly follow `cmp_healthy_relays` (`priority ASC` first; equal
@@ -975,8 +1026,8 @@ pub(super) fn compare_backup_relay_samples(
     priority_order: &[String],
     samples: &[RelayLiveSample],
 ) -> std::cmp::Ordering {
-    left.throughput_degraded
-        .cmp(&right.throughput_degraded)
+    sample_health_tier(left)
+        .cmp(&sample_health_tier(right))
         .then_with(|| {
             relay_live_delay_tier(left.live_delay_ms)
                 .cmp(&relay_live_delay_tier(right.live_delay_ms))
@@ -1054,8 +1105,12 @@ fn pick_preferred_backup_excluding_two<'a>(
             )
         })
         .min_by(|a, b| {
-            relay_live_delay_tier(a.live_delay_ms)
-                .cmp(&relay_live_delay_tier(b.live_delay_ms))
+            sample_health_tier(a)
+                .cmp(&sample_health_tier(b))
+                .then_with(|| {
+                    relay_live_delay_tier(a.live_delay_ms)
+                        .cmp(&relay_live_delay_tier(b.live_delay_ms))
+                })
                 .then_with(|| {
                     priority_rank_in_order(&a.proxy_name, priority_order, samples)
                         .cmp(&priority_rank_in_order(&b.proxy_name, priority_order, samples))
@@ -1103,9 +1158,13 @@ fn pick_fastest_backup_excluding_two<'a>(
             )
         })
         .min_by(|a, b| {
-            a.live_delay_ms
-                .unwrap_or(u64::MAX)
-                .cmp(&b.live_delay_ms.unwrap_or(u64::MAX))
+            sample_health_tier(a)
+                .cmp(&sample_health_tier(b))
+                .then_with(|| {
+                    a.live_delay_ms
+                        .unwrap_or(u64::MAX)
+                        .cmp(&b.live_delay_ms.unwrap_or(u64::MAX))
+                })
                 .then_with(|| a.proxy_name.cmp(&b.proxy_name))
         })
 }
@@ -1655,10 +1714,13 @@ pub(crate) fn should_signal_fast_relay_recovery_edge(
     if select_target.trim().eq_ignore_ascii_case("DIRECT") || degraded_to_direct_by_guard {
         return (false, false);
     }
-    let all_reachable_degraded = samples.iter().any(|s| s.live_delay_ms.is_some())
+    let has_confirmed_degraded = samples
+        .iter()
+        .any(|s| s.live_delay_ms.is_some() && s.throughput_degraded);
+    let all_reachable_degraded = has_confirmed_degraded
         && samples
             .iter()
-            .all(|s| s.throughput_degraded || s.live_delay_ms.is_none());
+            .all(|s| s.throughput_degraded || s.low_down_debouncing || s.live_delay_ms.is_none());
     if all_reachable_degraded {
         (!already_signaled, true)
     } else {
@@ -2467,6 +2529,11 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     }
     let version = st.routing_snapshot().0;
 
+    // Strictly snapshot debounce flags & batch soft-hold BEFORE locking SQLite (`R1 -> R2: DB`)
+    // to pair with writers (`W1: DB -> W2: reset`), eliminating phantom healthy interleavings.
+    let debouncing_relay_ids = st.snapshot_active_low_down_debounce_relay_ids();
+    let soft_hold_relay_ids =
+        st.snapshot_relay_batch_soft_hold_ids(crate::commands::RELAY_BATCH_SOFT_HOLD_TTL);
     let (mut enabled_relays, affinity_relay_ids): (Vec<PreAccelRelay>, HashSet<String>) = st
         .storage
         .lock()
@@ -2627,6 +2694,8 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                 proxy_name,
                 live_delay_ms,
                 throughput_degraded: matched.is_some_and(is_relay_throughput_degraded),
+                low_down_debouncing: matched
+                    .is_some_and(|r| debouncing_relay_ids.contains(&r.id)),
                 e2e_blackhole: false,
             });
         }
@@ -2762,16 +2831,25 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             .iter()
             .find(|sample| sample.proxy_name == active_name)
             .is_some_and(|sample| sample.throughput_degraded);
+        let active_soft_held = soft_hold_relay_ids.contains(&active_relay.id);
         let e2e_now = Instant::now();
-        let subcase_3c_switch_allowed =
-            guard_state.is_cooldown_elapsed(e2e_now) || guard_state.last_switch_was_restore;
+        let subcase_3c_switch_allowed = !active_soft_held
+            && (guard_state.is_cooldown_elapsed(e2e_now) || guard_state.last_switch_was_restore);
+        // When `active_soft_held` suppresses Subcase 3c, also mask `last_departed_relay` here so
+        // `should_allow_active_relay_e2e_verify_with_departed` never mistakes `false` for an
+        // in-cooldown 3rd-backup migration and accidentally skips 6m/suspect E2E blackhole checks.
+        let e2e_departed_filter = if active_soft_held {
+            None
+        } else {
+            guard_state.last_departed_relay.as_deref()
+        };
         if should_allow_active_relay_e2e_verify_with_departed(
             &samples,
             active_name,
             active_endpoint_hit,
             has_pending_storms,
             subcase_3c_switch_allowed,
-            guard_state.last_departed_relay.as_deref(),
+            e2e_departed_filter,
         ) && should_run_active_relay_e2e_check_with_suspect(
             active_endpoint_hit,
             has_pending_storms,
@@ -2848,14 +2926,21 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                                 .find(|sample| sample.proxy_name == active_name)
                                 .and_then(|sample| sample.live_delay_ms)
                                 .map(|ms| ms as f64);
-                            if let Ok(db) = st.storage.lock() {
-                                let _ = db.replace_preaccel_e2e_speed_metrics(
+                            let db_persisted = if let Ok(db) = st.storage.lock() {
+                                db.replace_preaccel_e2e_speed_metrics(
                                     &active_relay.id,
                                     active_rtt,
                                     Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
                                     Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
                                     Some(Some(ref_node_name.as_str())),
-                                );
+                                )
+                                .is_ok()
+                            } else {
+                                false
+                            };
+                            if db_persisted {
+                                st.reset_relay_low_down_streak(&active_relay.id);
+                                st.remove_relay_from_batch_soft_hold(&active_relay.id);
                             }
                             commands::emit_relays_updated(app_h);
                             e2e_verified_backup = Some(verified.name);
@@ -2953,7 +3038,12 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     let eval_now = Instant::now();
     let prev_state = guard_state.clone();
     let prev_observed_actual_relay = guard_state.last_observed_actual_relay.clone();
-    let mut decision = guard_state.evaluate_with_e2e_backup(
+    let suppress_subcase_3c_blind_switch = snapshot
+        .effective_relay_name
+        .as_deref()
+        .and_then(|name| relay_lookup.get(name))
+        .is_some_and(|r| soft_hold_relay_ids.contains(&r.id));
+    let mut decision = guard_state.evaluate_with_e2e_backup_and_soft_hold(
         &snapshot,
         &fallback_order,
         &backup_priority_order,
@@ -2961,6 +3051,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         eval_now,
         e2e_verified_backup.as_deref(),
         true,
+        suppress_subcase_3c_blind_switch,
     );
     if let PreAccelGuardDecision::SwitchToBackup { to_relay, to_relay_delay_ms, .. } = &mut decision
         && e2e_verified_backup.as_ref() != Some(to_relay)
@@ -3452,9 +3543,10 @@ mod tests {
 
     fn sample(name: &str, live_delay_ms: Option<u64>, throughput_degraded: bool) -> RelayLiveSample {
         RelayLiveSample {
-            proxy_name: name.to_string(),
+            proxy_name: name.into(),
             live_delay_ms,
             throughput_degraded,
+            low_down_debouncing: false,
             e2e_blackhole: false,
         }
     }
@@ -5541,5 +5633,258 @@ mod tests {
             st_flood.last_suspect_e2e_check_at,
             t0 + Duration::from_secs(51),
         ));
+    }
+
+    #[test]
+    fn low_down_debouncing_forbids_backup_usurpation_and_recovery_while_preserving_active_shield() {
+        let now = Instant::now();
+
+        // 1. Exact 22:01:47 + 20s replay: P1 active (35ms, throughput_degraded=true) vs P4
+        //    debouncing (15ms, throughput_degraded=false, low_down_debouncing=true).
+        //    Subcase 3c MUST Hold and NEVER switch P1 onto debouncing P4!
+        let p1_deg = sample("Ali-SH-Self", Some(35), true);
+        let mut p4_deb = sample("Tx-SH-Backup", Some(15), false);
+        p4_deb.low_down_debouncing = true;
+        let snap_3c = PreAccelGuardSnapshot {
+            select_target: "Ali-SH-Self".to_string(),
+            effective_relay_name: Some("Ali-SH-Self".to_string()),
+            fallback_group_now: Some("Ali-SH-Self".to_string()),
+            samples: vec![p1_deg.clone(), p4_deb.clone()],
+        };
+        let order = vec!["Ali-SH-Self".to_string(), "Tx-SH-Backup".to_string()];
+        let mut guard = PreAccelGuardState {
+            pinned_backup_by_guard: Some("Ali-SH-Self".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            guard.evaluate_with_fallback_context(&snap_3c, &order, false, now),
+            PreAccelGuardDecision::Hold,
+            "Subcase 3c must not let a low_down_debouncing backup usurp active P1"
+        );
+
+        // 1b. Cross-module batch soft-hold: when active P1 is degraded (`2.3M`) and an unprobed
+        //     stale-healthy P3 (`22ms`, not debouncing) exists, `suppress_subcase_3c_blind_switch`
+        //     MUST keep Subcase 3c on Hold instead of bypassing `ctrl.rs`!
+        let p3_stale_healthy = sample("Ali-HZ-Main", Some(22), false);
+        let snap_3c_soft_hold = PreAccelGuardSnapshot {
+            select_target: "Ali-SH-Self".to_string(),
+            effective_relay_name: Some("Ali-SH-Self".to_string()),
+            fallback_group_now: Some("Ali-SH-Self".to_string()),
+            samples: vec![p1_deg.clone(), p3_stale_healthy.clone()],
+        };
+        let mut guard_soft_hold = PreAccelGuardState::default();
+        assert_eq!(
+            guard_soft_hold.evaluate_with_e2e_backup_and_soft_hold(
+                &snap_3c_soft_hold,
+                &["Ali-SH-Self".into(), "Ali-HZ-Main".into()],
+                &["Ali-HZ-Main".into(), "Ali-SH-Self".into()],
+                false,
+                now,
+                None,
+                false,
+                true,
+            ),
+            PreAccelGuardDecision::Hold,
+            "batch soft-hold must block Subcase 3c from blindly switching P1 onto unprobed P3"
+        );
+
+        // 2. Active shield asymmetry: when P4 itself IS the active relay and under first-round
+        //    low-down debounce (`throughput_degraded == false`), guard MUST keep Holding P4.
+        let snap_shield = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Tx-SH-Backup".to_string()),
+            fallback_group_now: Some("Tx-SH-Backup".to_string()),
+            samples: vec![p4_deb.clone(), sample("Ali-HZ-Main", Some(20), false)],
+        };
+        let mut guard_shield = PreAccelGuardState::default();
+        assert_eq!(
+            guard_shield.evaluate_with_fallback_context(
+                &snap_shield,
+                &["Tx-SH-Backup".into(), "Ali-HZ-Main".into()],
+                false,
+                now,
+            ),
+            PreAccelGuardDecision::Hold,
+            "active relay under low_down_debouncing shield must not be evicted by Subcase 3c"
+        );
+
+        // 3. Strict 3-tier ordering in `compare_backup_relay_samples` AND `pick_preferred_backup`:
+        //    clean healthy (0) < low_down_debouncing (1) < throughput_degraded (2).
+        let clean = sample("Ali-HZ-Main", Some(25), false);
+        let relay_lookup: HashMap<String, &PreAccelRelay> = HashMap::new();
+        let all_three = vec![p1_deg.clone(), p4_deb.clone(), clean.clone()];
+        assert_eq!(
+            compare_backup_relay_samples(&clean, &p4_deb, &relay_lookup, &[], &all_three),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_backup_relay_samples(&p4_deb, &p1_deg, &relay_lookup, &[], &all_three),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_backup_relay_samples(&clean, &p1_deg, &relay_lookup, &[], &all_three),
+            std::cmp::Ordering::Less
+        );
+        // Under fallback without clean backups (`require_not_throughput_degraded = false`), a
+        // 65ms debouncing relay MUST still beat a 40ms confirmed-degraded (0.0M) relay!
+        let mut p4_deb_65 = sample("Tx-SH-Backup", Some(65), false);
+        p4_deb_65.low_down_debouncing = true;
+        let p2_deg_40 = sample("Ali-HZ-Self", Some(40), true);
+        let fallback_samples = vec![p2_deg_40.clone(), p4_deb_65.clone()];
+        assert_eq!(
+            pick_preferred_backup(&fallback_samples, &[], None, None, false)
+                .map(|s| s.proxy_name.as_str()),
+            Some("Tx-SH-Backup"),
+            "debouncing 65ms backup (tier 1) must beat confirmed-degraded 40ms backup (tier 2)"
+        );
+
+        // 4. Hard outage Subcase 3a-e2e (green 204 + e2e_blackhole) when ONLY debouncing P4 is
+        //    alive: emergency fallback still rescues onto alive P4 instead of dropping to DIRECT.
+        let mut p1_e2e_bh = sample("Ali-SH-Self", Some(18), true);
+        p1_e2e_bh.e2e_blackhole = true;
+        let snap_emergency = PreAccelGuardSnapshot {
+            select_target: PREACCEL_FALLBACK_GROUP.to_string(),
+            effective_relay_name: Some("Ali-SH-Self".to_string()),
+            fallback_group_now: Some("Ali-SH-Self".to_string()),
+            samples: vec![p1_e2e_bh, p4_deb.clone()],
+        };
+        let mut guard_emerg = PreAccelGuardState::default();
+        assert!(
+            matches!(
+                guard_emerg.evaluate_with_e2e_backup(
+                    &snap_emergency,
+                    &order,
+                    &order,
+                    false,
+                    now,
+                    Some("Tx-SH-Backup"),
+                    true,
+                ),
+                PreAccelGuardDecision::SwitchToBackup { ref to_relay, .. } if to_relay == "Tx-SH-Backup"
+            ),
+            "Subcase 3a-e2e with only a debouncing backup alive should still rescue over DIRECT"
+        );
+
+        // 5. Subcase 3d recovery: BOTH a debouncing `fb_now` AND a debouncing higher-priority relay
+        //    MUST block premature `RestoreAutoFallback`.
+        let mut fb_deb = sample("Ali-SH-Self", Some(20), false);
+        fb_deb.low_down_debouncing = true;
+        let pinned_healthy = sample("Ali-HZ-Self", Some(22), false);
+        let snap_3d = PreAccelGuardSnapshot {
+            select_target: "Ali-HZ-Self".to_string(),
+            effective_relay_name: Some("Ali-HZ-Self".to_string()),
+            fallback_group_now: Some("Ali-SH-Self".to_string()),
+            samples: vec![fb_deb.clone(), pinned_healthy.clone()],
+        };
+        let mut guard_3d = PreAccelGuardState {
+            pinned_backup_by_guard: Some("Ali-HZ-Self".to_string()),
+            last_switch_at: Some(now - Duration::from_secs(300)),
+            consecutive_recovery_rounds: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            guard_3d.evaluate_with_fallback_context(
+                &snap_3d,
+                &["Ali-SH-Self".into(), "Ali-HZ-Self".into()],
+                false,
+                now,
+            ),
+            PreAccelGuardDecision::Hold,
+            "debouncing fallback head must not trigger RestoreAutoFallback"
+        );
+        assert_eq!(guard_3d.consecutive_recovery_rounds, 0);
+
+        let snap_3d_higher_deb = PreAccelGuardSnapshot {
+            select_target: "Ali-HZ-Self".to_string(),
+            effective_relay_name: Some("Ali-HZ-Self".to_string()),
+            fallback_group_now: Some("Ali-HZ-Self".to_string()),
+            samples: vec![fb_deb, pinned_healthy],
+        };
+        guard_3d.consecutive_recovery_rounds = 1;
+        assert_eq!(
+            guard_3d.evaluate_with_fallback_context(
+                &snap_3d_higher_deb,
+                &["Ali-SH-Self".into(), "Ali-HZ-Self".into()],
+                false,
+                now,
+            ),
+            PreAccelGuardDecision::Hold,
+            "debouncing higher-priority relay must keep backup pinned against rebound"
+        );
+
+        // 6. Case 1 DIRECT recovery with debouncing `fb_now` and NO clean backup MUST return
+        //    `RestoreAutoFallback` (NOT `SwitchToBackup` which would deadlock in `check_switch_destination`).
+        let snap_direct_deb_only = PreAccelGuardSnapshot {
+            select_target: "DIRECT".to_string(),
+            effective_relay_name: None,
+            fallback_group_now: Some("Tx-SH-Backup".to_string()),
+            samples: vec![sample("Ali-SH-Self", None, true), p4_deb.clone()],
+        };
+        let mut guard_direct = PreAccelGuardState {
+            degraded_to_direct_by_guard: true,
+            last_switch_at: Some(now - Duration::from_secs(300)),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                guard_direct.evaluate_with_fallback_context(
+                    &snap_direct_deb_only,
+                    &["Ali-SH-Self".into(), "Tx-SH-Backup".into()],
+                    false,
+                    now,
+                ),
+                PreAccelGuardDecision::RestoreAutoFallback { .. }
+            ),
+            "DIRECT recovery when only a debouncing backup is alive must use RestoreAutoFallback"
+        );
+
+        // 7. Fast-recovery edge latch MUST fire on "all confirmed degraded + 1 debouncing"
+        //    (22:01:47 deadlock replay), and stay quiet when ZERO relays are confirmed degraded.
+        let (emit_deadlock, next_deadlock) = should_signal_fast_relay_recovery_edge(
+            &[p1_deg.clone(), p4_deb.clone()],
+            "Ali-SH-Self",
+            false,
+            false,
+        );
+        assert!(emit_deadlock && next_deadlock);
+        let (emit_only_deb, next_only_deb) = should_signal_fast_relay_recovery_edge(
+            &[p4_deb],
+            "Tx-SH-Backup",
+            false,
+            false,
+        );
+        assert!(!emit_only_deb && !next_only_deb);
+
+        // 8. Soft-held active relay with historical `last_departed_relay = Some("Ali-HZ-Self")`
+        //    and an unprobed stale clean cache `Ali-HZ-Main` (22ms): passing `e2e_departed_filter
+        //    = None` keeps 6m/suspect E2E blackhole verification OPEN, whereas forgetting to mask
+        //    `last_departed_relay` would falsely return `false` and blind E2E verification.
+        let soft_hold_e2e_samples = vec![
+            p1_deg,
+            sample("Ali-HZ-Self", Some(25), true),
+            sample("Ali-HZ-Main", Some(22), false),
+        ];
+        assert!(
+            !should_allow_active_relay_e2e_verify_with_departed(
+                &soft_hold_e2e_samples,
+                "Ali-SH-Self",
+                false,
+                false,
+                false,
+                Some("Ali-HZ-Self"),
+            ),
+            "unmasked last_departed_relay treats false as in-cooldown 3rd-backup switch"
+        );
+        assert!(
+            should_allow_active_relay_e2e_verify_with_departed(
+                &soft_hold_e2e_samples,
+                "Ali-SH-Self",
+                false,
+                false,
+                false,
+                None,
+            ),
+            "soft-held active relay MUST mask last_departed_relay so E2E blackhole verification stays enabled"
+        );
     }
 }

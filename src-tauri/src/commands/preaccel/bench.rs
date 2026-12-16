@@ -44,13 +44,19 @@ pub(in crate::commands) use catcloud_core::preaccel::relay_probe::{
 };
 
 use crate::commands::core_lifecycle::trigger_reload_if_running;
-use crate::commands::preaccel::ctrl::maybe_auto_failover_degraded_preaccel_relay;
+use crate::commands::preaccel::ctrl::{
+    RelayBatchFailoverContext, maybe_auto_failover_degraded_preaccel_relay,
+    maybe_auto_failover_degraded_preaccel_relay_with_batch,
+};
 use crate::commands::state::AppState;
 use crate::commands::strategy_rank::resolve_valid_group_active_node;
 use crate::commands::tray_runtime::ProbeRunningGuard;
 use crate::commands::tray_runtime::emit_relays_updated;
 use crate::commands::tray_runtime::format_mihomo_error_for_user;
 use crate::commands::tray_runtime::sync_tray_and_window_side_effects;
+use crate::pool_maintenance::{
+    RELAY_DEGRADED_SPEED_THRESHOLD_MBPS, RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS,
+};
 
 #[tauri::command]
 pub async fn test_preaccel_relays(
@@ -131,13 +137,21 @@ pub async fn test_preaccel_relays(
     }
     let any_probe_persisted = !ok_updates.is_empty() || !failed_relay_ids.is_empty();
     if any_probe_persisted {
+        let mut committed_failed_ids: Vec<&str> = Vec::new();
         if let Ok(db) = state.storage.lock() {
-            for (relay_id, rounded) in ok_updates {
-                let _ = db.update_preaccel_probe_rtt_recovered(&relay_id, rounded);
+            for (relay_id, rounded) in &ok_updates {
+                let _ = db.update_preaccel_probe_rtt_recovered(relay_id, *rounded);
             }
-            for relay_id in failed_relay_ids {
-                let _ = db.mark_preaccel_relay_probe_failed(&relay_id, None);
+            for relay_id in &failed_relay_ids {
+                if db.mark_preaccel_relay_probe_failed(relay_id, None).is_ok() {
+                    committed_failed_ids.push(relay_id.as_str());
+                }
             }
+        }
+        // Strictly clear debounce streak & soft-hold AFTER storage lock release (`W1 -> W2`).
+        for relay_id in committed_failed_ids {
+            state.reset_relay_low_down_streak(relay_id);
+            state.remove_relay_from_batch_soft_hold(relay_id);
         }
         emit_relays_updated(&app);
     }
@@ -884,23 +898,45 @@ pub async fn benchmark_preaccel_comparison(
         should_mark_comparison_relay_failed(accelerated.ok, direct.ok, recorded_relay_ms);
     let updated_cmp_metrics = relay_proven_failed || has_fresh_speed || recorded_relay_ms.is_some();
     if updated_cmp_metrics {
+        let mut committed_failed = false;
+        let mut committed_fresh_speed = false;
         if let Ok(db) = state.storage.lock() {
             if relay_proven_failed {
                 let failed_probe_ms =
                     recorded_relay_ms.filter(|&ms| ms >= RELAY_HIGH_LATENCY_DEGRADED_MS);
-                let _ = db.mark_preaccel_relay_probe_failed(&relay.id, failed_probe_ms);
-                state.reset_relay_low_down_streak(&relay.id);
+                committed_failed = db
+                    .mark_preaccel_relay_probe_failed(&relay.id, failed_probe_ms)
+                    .is_ok();
             } else if has_fresh_speed {
-                let _ = db.replace_preaccel_e2e_speed_metrics(
-                    &relay.id,
-                    recorded_relay_ms,
-                    fresh_up_mbps,
-                    fresh_down_mbps,
-                    Some(Some(target_node.name.as_str())),
-                );
-                state.reset_relay_low_down_streak(&relay.id);
+                committed_fresh_speed = db
+                    .replace_preaccel_e2e_speed_metrics(
+                        &relay.id,
+                        recorded_relay_ms,
+                        fresh_up_mbps,
+                        fresh_down_mbps,
+                        Some(Some(target_node.name.as_str())),
+                    )
+                    .is_ok();
             } else if let Some(rtt_ms) = recorded_relay_ms {
                 let _ = db.update_preaccel_probe_rtt_recovered(&relay.id, rtt_ms);
+            }
+        }
+        // Release storage lock before updating streak / soft-hold (`W1: DB -> W2: streak`).
+        if committed_failed {
+            state.reset_relay_low_down_streak(&relay.id);
+            state.remove_relay_from_batch_soft_hold(&relay.id);
+        } else if committed_fresh_speed {
+            state.reset_relay_low_down_streak(&relay.id);
+            let bidir_healthy = fresh_up_mbps
+                .is_some_and(|v| v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS)
+                && fresh_down_mbps.is_some_and(|v| v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+            let collapsed = fresh_up_mbps
+                .is_some_and(|v| v < RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS)
+                || fresh_down_mbps.is_some_and(|v| v < RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS);
+            if bidir_healthy {
+                state.clear_relay_batch_soft_hold();
+            } else if collapsed {
+                state.remove_relay_from_batch_soft_hold(&relay.id);
             }
         }
         emit_relays_updated(&app);
@@ -1595,6 +1631,8 @@ pub async fn test_preaccel_relay_speeds(
     }
 
     let mut any_substantive_health_change = false;
+    let mut comparable_chain_count = 0usize;
+    let mut bench_batch_ctx = RelayBatchFailoverContext::default();
     for rec in pending_records {
         let PendingBenchRelayRecord {
             relay,
@@ -1620,90 +1658,140 @@ pub async fn test_preaccel_relay_speeds(
         let exempt_for_suspect_ref =
             has_chain_probe && reference_verdict.reference_suspect && !individually_dead;
 
+        let mut committed_reset_streak = false;
+        let mut committed_evict_soft_hold = false;
         if let Ok(db) = state.storage.lock() {
             if exempt_for_suspect_ref {
                 // Preserve prior end-to-end speed baselines when the shared overseas reference
                 // node is suspect; only persist real direct domestic RTT & direct single-hop speed.
                 if recorded_direct_ms.is_some() || direct_ok {
-                    let _ = db.replace_preaccel_dual_speed_metrics(
-                        &relay.id,
-                        recorded_direct_ms.is_some(),
-                        recorded_direct_ms,
-                        direct_ok,
-                        recorded_direct_up,
-                        recorded_direct_down,
-                        false,
-                        None,
-                        None,
-                        None,
-                    );
-                    any_metrics_updated = true;
+                    if db
+                        .replace_preaccel_dual_speed_metrics(
+                            &relay.id,
+                            recorded_direct_ms.is_some(),
+                            recorded_direct_ms,
+                            direct_ok,
+                            recorded_direct_up,
+                            recorded_direct_down,
+                            false,
+                            None,
+                            None,
+                            None,
+                        )
+                        .is_ok()
+                    {
+                        any_metrics_updated = true;
+                    }
                 }
             } else if !ok {
                 let failed_probe_ms =
                     recorded_direct_ms.filter(|&ms| ms >= RELAY_HIGH_LATENCY_DEGRADED_MS);
-                let _ = db.mark_preaccel_relay_probe_failed(&relay.id, failed_probe_ms);
-                state.reset_relay_low_down_streak(&relay.id);
-                any_metrics_updated = true;
-                any_substantive_health_change = true;
+                if db
+                    .mark_preaccel_relay_probe_failed(&relay.id, failed_probe_ms)
+                    .is_ok()
+                {
+                    committed_reset_streak = true;
+                    committed_evict_soft_hold = true;
+                    any_metrics_updated = true;
+                    any_substantive_health_change = true;
+                }
             } else if has_chain_probe && !chain_ok {
                 // Domestic single-hop mirror succeeded, yet two-hop egress via overseas reference
                 // node completely failed: record fresh direct speeds while marking e2e degraded so
                 // stale positive e2e speeds can never keep a broken-egress relay pinned first.
-                let _ = db.replace_preaccel_dual_speed_metrics(
-                    &relay.id,
-                    recorded_direct_ms.is_some(),
-                    recorded_direct_ms,
-                    true,
-                    recorded_direct_up,
-                    recorded_direct_down,
-                    true,
-                    Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
-                    Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
-                    Some(None),
-                );
-                state.reset_relay_low_down_streak(&relay.id);
-                any_metrics_updated = true;
-                any_substantive_health_change = true;
+                if db
+                    .replace_preaccel_dual_speed_metrics(
+                        &relay.id,
+                        recorded_direct_ms.is_some(),
+                        recorded_direct_ms,
+                        true,
+                        recorded_direct_up,
+                        recorded_direct_down,
+                        true,
+                        Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+                        Some(RELAY_FAILED_SPEED_SENTINEL_MBPS),
+                        Some(None),
+                    )
+                    .is_ok()
+                {
+                    committed_reset_streak = true;
+                    committed_evict_soft_hold = true;
+                    any_metrics_updated = true;
+                    any_substantive_health_change = true;
+                }
             } else if has_chain_probe {
-                let _ = db.replace_preaccel_dual_speed_metrics(
-                    &relay.id,
-                    recorded_direct_ms.is_some(),
-                    recorded_direct_ms,
-                    true,
-                    recorded_direct_up,
-                    recorded_direct_down,
-                    true,
-                    recorded_up,
-                    recorded_down,
-                    Some(reference_node_name.as_deref()),
-                );
-                state.reset_relay_low_down_streak(&relay.id);
-                any_metrics_updated = true;
-                any_substantive_health_change = true;
+                if db
+                    .replace_preaccel_dual_speed_metrics(
+                        &relay.id,
+                        recorded_direct_ms.is_some(),
+                        recorded_direct_ms,
+                        true,
+                        recorded_direct_up,
+                        recorded_direct_down,
+                        true,
+                        recorded_up,
+                        recorded_down,
+                        Some(reference_node_name.as_deref()),
+                    )
+                    .is_ok()
+                {
+                    committed_reset_streak = true;
+                    any_metrics_updated = true;
+                    any_substantive_health_change = true;
+                    comparable_chain_count += 1;
+                    let up_ok = recorded_up
+                        .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+                    let down_ok = recorded_down
+                        .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+                    let up_non_collapsed = recorded_up
+                        .is_some_and(|v| v.is_finite() && v >= RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS);
+                    let down_non_collapsed = recorded_down
+                        .is_some_and(|v| v.is_finite() && v >= RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS);
+                    if up_ok && down_ok {
+                        bench_batch_ctx.fresh_healthy_relay_ids.insert(relay.id.clone());
+                    }
+                    if up_non_collapsed && down_non_collapsed {
+                        bench_batch_ctx
+                            .moderate_non_collapsed_relay_ids
+                            .insert(relay.id.clone());
+                    } else {
+                        committed_evict_soft_hold = true;
+                    }
+                }
             } else {
                 let clear_stale_sentinel = is_relay_failed_speed_sentinel(relay.last_up_mbps)
                     || is_relay_failed_speed_sentinel(relay.last_down_mbps)
                     || is_relay_failed_speed_sentinel(relay.last_mbps);
-                let _ = db.replace_preaccel_dual_speed_metrics(
-                    &relay.id,
-                    recorded_direct_ms.is_some(),
-                    recorded_direct_ms,
-                    true,
-                    recorded_direct_up,
-                    recorded_direct_down,
-                    clear_stale_sentinel,
-                    None,
-                    None,
-                    if clear_stale_sentinel {
-                        Some(None)
-                    } else {
-                        None
-                    },
-                );
-                any_metrics_updated = true;
-                any_substantive_health_change = true;
+                if db
+                    .replace_preaccel_dual_speed_metrics(
+                        &relay.id,
+                        recorded_direct_ms.is_some(),
+                        recorded_direct_ms,
+                        true,
+                        recorded_direct_up,
+                        recorded_direct_down,
+                        clear_stale_sentinel,
+                        None,
+                        None,
+                        if clear_stale_sentinel {
+                            Some(None)
+                        } else {
+                            None
+                        },
+                    )
+                    .is_ok()
+                {
+                    any_metrics_updated = true;
+                    any_substantive_health_change = true;
+                }
             }
+        }
+        // Strictly release storage lock before resetting debounce streak or soft-hold (`W1 -> W2`).
+        if committed_reset_streak {
+            state.reset_relay_low_down_streak(&relay.id);
+        }
+        if committed_evict_soft_hold {
+            state.remove_relay_from_batch_soft_hold(&relay.id);
         }
 
         let dto_direct_ms = if ok || exempt_for_suspect_ref {
@@ -1779,8 +1867,33 @@ pub async fn test_preaccel_relay_speeds(
     );
 
     if any_substantive_health_change {
-        let _ =
-            maybe_auto_failover_degraded_preaccel_relay(&app, &state, "双口径上下行测速").await;
+        bench_batch_ctx.batch_no_fresh_bidirectional_healthy = comparable_chain_count >= 2
+            && bench_batch_ctx.fresh_healthy_relay_ids.is_empty();
+        if bench_batch_ctx.batch_no_fresh_bidirectional_healthy
+            && !bench_batch_ctx.moderate_non_collapsed_relay_ids.is_empty()
+        {
+            state.record_relay_batch_soft_hold(
+                bench_batch_ctx.moderate_non_collapsed_relay_ids.clone(),
+            );
+        } else if !bench_batch_ctx.fresh_healthy_relay_ids.is_empty()
+            || bench_batch_ctx.batch_no_fresh_bidirectional_healthy
+        {
+            state.clear_relay_batch_soft_hold();
+        }
+        let failover_batch_ctx = if bench_batch_ctx.batch_no_fresh_bidirectional_healthy
+            || !bench_batch_ctx.fresh_healthy_relay_ids.is_empty()
+        {
+            Some(&bench_batch_ctx)
+        } else {
+            None
+        };
+        let _ = maybe_auto_failover_degraded_preaccel_relay_with_batch(
+            &app,
+            &state,
+            "双口径上下行测速",
+            failover_batch_ctx,
+        )
+        .await;
     }
 
     serde_json::to_value(results).map_err(|e| e.to_string())

@@ -166,9 +166,9 @@ const POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE: Duration = Duration::from_secs(
 const POOL_MAINT_SLOW_SWITCH_COOLDOWN_SECS: u64 = 600;
 const POOL_MAINT_PRUNE_KEEP_PER_PROBE: usize = 20;
 /// End-to-end relay throughput threshold (Mbps) matching `is_relay_throughput_degraded`.
-const RELAY_DEGRADED_SPEED_THRESHOLD_MBPS: f64 = 3.0;
+pub(crate) const RELAY_DEGRADED_SPEED_THRESHOLD_MBPS: f64 = 3.0;
 /// Severe download collapse floor (Mbps): values below this bypass cross-round debounce immediately.
-const RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS: f64 = 1.0;
+pub(crate) const RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS: f64 = 1.0;
 /// Consecutive moderate download-only low-speed rounds (`up >= 3.0 && 1.0 <= down < 3.0`) required
 /// before persisting the low download reading and triggering relay failover.
 const RELAY_LOW_DOWN_DEBOUNCE_STREAK_REQUIRED: u32 = 2;
@@ -911,14 +911,15 @@ pub(crate) fn compute_fast_relay_recovery_interval_secs(consecutive_no_recovery:
         .min(POOL_MAINT_INTERVAL_SECS)
 }
 
-/// Return `true` when there is at least one valid enabled domestic relay and EVERY reachable such
-/// relay (excluding relays already marked `hard_unhealthy` by fresh live `preaccel_guard` probes)
-/// is currently classified as throughput-degraded (e.g. `0.0 Mbps` sentinels or `< 3.0 Mbps`).
-/// Aligns `pool_maintenance` with `preaccel_guard` when one relay is offline (with stale healthy DB
-/// metrics) while every live reachable relay is degraded.
-pub(crate) fn all_reachable_enabled_relays_throughput_degraded(
+/// Return `true` when there is at least one reachable enabled domestic relay already confirmed
+/// throughput-degraded AND every reachable enabled relay is either throughput-degraded OR held
+/// under first-round moderate download-only debounce (`debouncing_relay_ids`) — i.e. zero clean
+/// healthy backup exists, breaking the "all degraded + 1 debouncing" 30-minute deadlock without
+/// firing on a single freshly debounced relay when no relay is confirmed degraded yet.
+pub(crate) fn all_reachable_enabled_relays_throughput_degraded_with_debounce(
     enabled_relays: &[PreAccelRelay],
     fresh_guidance: Option<&LivePreAccelRelayGuidance>,
+    debouncing_relay_ids: &HashSet<String>,
 ) -> bool {
     let mut valid_relays: Vec<PreAccelRelay> = enabled_relays
         .iter()
@@ -931,6 +932,7 @@ pub(crate) fn all_reachable_enabled_relays_throughput_degraded(
     valid_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
     let name_by_id = build_compiled_relay_id_to_proxy_name(&valid_relays);
     let mut reachable_count = 0usize;
+    let mut has_confirmed_degraded = false;
     for r in &valid_relays {
         let hard_unhealthy = fresh_guidance.is_some_and(|g| {
             name_by_id
@@ -941,11 +943,30 @@ pub(crate) fn all_reachable_enabled_relays_throughput_degraded(
             continue;
         }
         reachable_count += 1;
-        if !is_relay_throughput_degraded(r) {
+        let degraded = is_relay_throughput_degraded(r);
+        if degraded {
+            has_confirmed_degraded = true;
+            continue;
+        }
+        if !debouncing_relay_ids.contains(&r.id) {
             return false;
         }
     }
-    reachable_count > 0
+    reachable_count > 0 && has_confirmed_degraded
+}
+
+/// Convenience wrapper without debounce context (preserved for existing tests).
+#[cfg(test)]
+pub(crate) fn all_reachable_enabled_relays_throughput_degraded(
+    enabled_relays: &[PreAccelRelay],
+    fresh_guidance: Option<&LivePreAccelRelayGuidance>,
+) -> bool {
+    let empty = HashSet::new();
+    all_reachable_enabled_relays_throughput_degraded_with_debounce(
+        enabled_relays,
+        fresh_guidance,
+        &empty,
+    )
 }
 
 /// Return `true` when there is at least one valid enabled domestic relay and EVERY such relay is
@@ -960,6 +981,7 @@ pub(crate) fn all_enabled_relays_throughput_degraded(enabled_relays: &[PreAccelR
 /// `explicit_requested` accelerates the first attempt (`consecutive_no_recovery == 0`) down to 60s;
 /// once one or more recovery runs failed to clear the pool, exponential backoff (`180s -> 1800s`)
 /// strictly governs subsequent retries so repeated watchdog ticks can never trigger a 60s probe loop.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn should_trigger_fast_relay_recovery(
     cfg: &AppConfig,
@@ -971,13 +993,43 @@ pub(crate) fn should_trigger_fast_relay_recovery(
     consecutive_no_recovery: u32,
     now: Instant,
 ) -> bool {
+    let empty = HashSet::new();
+    should_trigger_fast_relay_recovery_with_debounce(
+        cfg,
+        enabled_relays,
+        last_known_degraded_direct,
+        fresh_guidance,
+        &empty,
+        explicit_requested,
+        last_attempt_at,
+        consecutive_no_recovery,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_trigger_fast_relay_recovery_with_debounce(
+    cfg: &AppConfig,
+    enabled_relays: &[PreAccelRelay],
+    last_known_degraded_direct: bool,
+    fresh_guidance: Option<&LivePreAccelRelayGuidance>,
+    debouncing_relay_ids: &HashSet<String>,
+    explicit_requested: bool,
+    last_attempt_at: Option<Instant>,
+    consecutive_no_recovery: u32,
+    now: Instant,
+) -> bool {
     if !cfg.preaccel.enabled || cfg.proxy_mode == ProxyMode::Direct {
         return false;
     }
     if last_known_degraded_direct || fresh_guidance.is_some_and(|g| g.degraded_direct) {
         return false;
     }
-    if !all_reachable_enabled_relays_throughput_degraded(enabled_relays, fresh_guidance) {
+    if !all_reachable_enabled_relays_throughput_degraded_with_debounce(
+        enabled_relays,
+        fresh_guidance,
+        debouncing_relay_ids,
+    ) {
         return false;
     }
     let required_wait = if explicit_requested && consecutive_no_recovery == 0 {
@@ -1227,6 +1279,7 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
                 st.clear_active_relay_throughput_audit();
                 (false, None, None, None)
             } else if !full_due {
+                let debouncing_ids = st.snapshot_active_low_down_debounce_relay_ids();
                 let mut enabled_relays = st
                     .storage
                     .lock()
@@ -1242,19 +1295,21 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
                     .chain_runtime
                     .live_preaccel_relay_guidance(POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE);
                 let last_known_degraded = st.chain_runtime.last_known_degraded_direct();
-                let recovery_due = if !all_reachable_enabled_relays_throughput_degraded(
+                let recovery_due = if !all_reachable_enabled_relays_throughput_degraded_with_debounce(
                     &enabled_relays,
                     fresh_guidance.as_ref(),
+                    &debouncing_ids,
                 ) {
                     fast_relay_recovery_streak = 0;
                     let _ = st.take_fast_relay_recovery_requested();
                     false
                 } else {
-                    should_trigger_fast_relay_recovery(
+                    should_trigger_fast_relay_recovery_with_debounce(
                         &cfg,
                         &enabled_relays,
                         last_known_degraded,
                         fresh_guidance.as_ref(),
+                        &debouncing_ids,
                         st.has_fast_relay_recovery_requested(),
                         last_relay_recovery_attempt_at,
                         fast_relay_recovery_streak,
@@ -1408,15 +1463,17 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
                         let fresh_guidance = st
                             .chain_runtime
                             .live_preaccel_relay_guidance(POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE);
+                        let debouncing_ids = st.snapshot_active_low_down_debounce_relay_ids();
                         let still_all_degraded = st
                             .storage
                             .lock()
                             .ok()
                             .and_then(|db| db.list_preaccel_relays(true).ok())
                             .is_some_and(|relays| {
-                                all_reachable_enabled_relays_throughput_degraded(
+                                all_reachable_enabled_relays_throughput_degraded_with_debounce(
                                     &relays,
                                     fresh_guidance.as_ref(),
+                                    &debouncing_ids,
                                 )
                             });
                         if still_all_degraded {
@@ -1507,14 +1564,16 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
                 let fresh_guidance = st
                     .chain_runtime
                     .live_preaccel_relay_guidance(POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE);
+                let debouncing_ids = st.snapshot_active_low_down_debounce_relay_ids();
                 st.storage
                     .lock()
                     .ok()
                     .and_then(|db| db.list_preaccel_relays(true).ok())
                     .is_some_and(|relays| {
-                        all_reachable_enabled_relays_throughput_degraded(
+                        all_reachable_enabled_relays_throughput_degraded_with_debounce(
                             &relays,
                             fresh_guidance.as_ref(),
+                            &debouncing_ids,
                         )
                     })
             } else {
@@ -1549,15 +1608,17 @@ pub(crate) fn spawn_pool_maintenance(app: &AppHandle) {
                     let fresh_guidance = st
                         .chain_runtime
                         .live_preaccel_relay_guidance(POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE);
+                    let debouncing_ids = st.snapshot_active_low_down_debounce_relay_ids();
                     let still_all_degraded = st
                         .storage
                         .lock()
                         .ok()
                         .and_then(|db| db.list_preaccel_relays(true).ok())
                         .is_some_and(|relays| {
-                            all_reachable_enabled_relays_throughput_degraded(
+                            all_reachable_enabled_relays_throughput_degraded_with_debounce(
                                 &relays,
                                 fresh_guidance.as_ref(),
+                                &debouncing_ids,
                             )
                         });
                     if still_all_degraded {
@@ -2905,6 +2966,48 @@ pub(crate) fn classify_background_relay_batch(
             }
         })
         .collect()
+}
+
+/// Summarize same-batch relay throughput observations for `ctrl::maybe_auto_failover_*` so
+/// batch-wide sub-threshold throttling (`>= 2` comparable `chain_ok` relays with NONE reaching
+/// bidirectional `>= 3.0 Mbps`, covering both shared directional ceilings and cross-directional
+/// low pairs) cannot trigger blind failover from a still-usable active relay (`>= 1.0 Mbps` both
+/// ways) onto a backup that was not freshly proven healthy in the same batch.
+pub(crate) fn build_relay_batch_failover_context(
+    observations: &[RelayMaintObservation],
+) -> commands::RelayBatchFailoverContext {
+    let mut ctx = commands::RelayBatchFailoverContext::default();
+    let comparable: Vec<&RelayMaintObservation> = observations
+        .iter()
+        .filter(|o| o.chain_ok)
+        .collect();
+
+    for obs in &comparable {
+        let up_ok = obs
+            .chain_up_mbps
+            .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+        let down_ok = obs
+            .chain_down_mbps
+            .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
+        if up_ok && down_ok {
+            ctx.fresh_healthy_relay_ids.insert(obs.relay_id.clone());
+        }
+        let up_non_collapsed = obs
+            .chain_up_mbps
+            .is_some_and(|v| v.is_finite() && v >= RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS);
+        let down_non_collapsed = obs
+            .chain_down_mbps
+            .is_some_and(|v| v.is_finite() && v >= RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS);
+        if up_non_collapsed && down_non_collapsed {
+            ctx.moderate_non_collapsed_relay_ids
+                .insert(obs.relay_id.clone());
+        }
+    }
+
+    ctx.batch_no_fresh_bidirectional_healthy =
+        comparable.len() >= 2 && ctx.fresh_healthy_relay_ids.is_empty();
+
+    ctx
 }
 
 /// Merge an initial relay throughput probe with its immediate confirmation recheck:
@@ -4365,6 +4468,7 @@ async fn run_background_relay_speed_check(
     let fresh_guidance = st
         .chain_runtime
         .live_preaccel_relay_guidance(POOL_MAINT_LIVE_PREACCEL_GUIDANCE_MAX_AGE);
+    let debouncing_ids_for_check = st.snapshot_active_low_down_debounce_relay_ids();
     let (enabled_relays, reference_node) = {
         let Ok(db) = st.storage.lock() else {
             return RelaySpeedCheckOutcome::YieldedOrBusy;
@@ -4373,7 +4477,11 @@ async fn run_background_relay_speed_check(
         relays.retain(|r| !r.server.trim().is_empty() && r.port > 0);
         relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
         let allow_recovery_fallback = expedited_recovery
-            || all_reachable_enabled_relays_throughput_degraded(&relays, fresh_guidance.as_ref());
+            || all_reachable_enabled_relays_throughput_degraded_with_debounce(
+                &relays,
+                fresh_guidance.as_ref(),
+                &debouncing_ids_for_check,
+            );
         let batch_relays = if expedited_audit_hint.is_some() {
             select_expedited_audit_relay_batch(
                 &relays,
@@ -4681,6 +4789,7 @@ async fn run_background_relay_speed_check(
             direct_rtt_ms: Option<f64>,
             up_mbps: Option<f64>,
             down_mbps: Option<f64>,
+            reset_streak_after_commit: bool,
         },
         MarkFailed {
             relay_id: &'a str,
@@ -4726,6 +4835,7 @@ async fn run_background_relay_speed_check(
                             direct_rtt_ms: *direct_rtt_ms,
                             up_mbps: *up_mbps,
                             down_mbps: preserved_down_mbps,
+                            reset_streak_after_commit: false,
                         });
                         debounce_observe_logs.push(format!(
                             "中转「{}」首轮纯下行偏低 ({observed_down_mbps:.1}M，上行 {observed_up_mbps:.1}M 正常)，防抖观察暂保留原下行基线，待下轮二次确认",
@@ -4741,14 +4851,15 @@ async fn run_background_relay_speed_check(
                         confirmed_after_debounce,
                         reset_streak,
                     } => {
-                        if reset_streak {
-                            st.reset_relay_low_down_streak(relay_id);
-                        }
+                        // Defer `reset_relay_low_down_streak` strictly until AFTER DB write
+                        // commits (`W1: DB -> W2: reset streak`) so concurrent readers taking
+                        // (`R1: streak -> R2: DB`) can NEVER observe stale healthy DB + streak 0.
                         persist_ops.push(ResolvedRelayPersistOp::UpdateE2e {
                             relay_id: relay_id.as_str(),
                             direct_rtt_ms: *direct_rtt_ms,
                             up_mbps: *up_mbps,
                             down_mbps: effective_down_mbps,
+                            reset_streak_after_commit: reset_streak,
                         });
                         let d = effective_down_mbps
                             .map(|v| {
@@ -4769,7 +4880,6 @@ async fn run_background_relay_speed_check(
                 relay_id,
                 failed_probe_ms,
             } => {
-                st.reset_relay_low_down_streak(relay_id);
                 persist_ops.push(ResolvedRelayPersistOp::MarkFailed {
                     relay_id: relay_id.as_str(),
                     failed_probe_ms: *failed_probe_ms,
@@ -4795,6 +4905,22 @@ async fn run_background_relay_speed_check(
         }
     }
 
+    let batch_ctx = build_relay_batch_failover_context(&observations);
+    let has_substantive_persist_ops = persist_ops
+        .iter()
+        .any(|op| !matches!(op, ResolvedRelayPersistOp::UpdateDirectRttOnly { .. }));
+    // Publish a NEW batch soft-hold strictly BEFORE writing newly degraded DB metrics (closing the
+    // narrow window where a concurrent `preaccel_guard` tick reads empty soft-hold + new degraded DB).
+    // Clearing/evicting soft-hold and resetting streaks still happen strictly AFTER DB commit.
+    if has_substantive_persist_ops
+        && batch_ctx.batch_no_fresh_bidirectional_healthy
+        && !batch_ctx.moderate_non_collapsed_relay_ids.is_empty()
+    {
+        st.record_relay_batch_soft_hold(batch_ctx.moderate_non_collapsed_relay_ids.clone());
+    }
+
+    let mut committed_streak_resets: Vec<&str> = Vec::new();
+    let mut committed_collapsed_ids: Vec<&str> = Vec::new();
     if let Ok(db) = st.storage.lock() {
         for op in persist_ops {
             match op {
@@ -4803,6 +4929,7 @@ async fn run_background_relay_speed_check(
                     direct_rtt_ms,
                     up_mbps,
                     down_mbps,
+                    reset_streak_after_commit,
                 } => {
                     if db
                         .replace_preaccel_e2e_speed_metrics(
@@ -4816,6 +4943,17 @@ async fn run_background_relay_speed_check(
                     {
                         any_updated = true;
                         any_substantive_health_change = true;
+                        if reset_streak_after_commit {
+                            committed_streak_resets.push(relay_id);
+                        }
+                        let collapsed = up_mbps.is_some_and(|v| {
+                            !v.is_finite() || v < RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS
+                        }) || down_mbps.is_some_and(|v| {
+                            !v.is_finite() || v < RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS
+                        });
+                        if collapsed {
+                            committed_collapsed_ids.push(relay_id);
+                        }
                         let new_degraded = up_mbps.is_some_and(|v| {
                             !v.is_finite() || v < RELAY_DEGRADED_SPEED_THRESHOLD_MBPS
                         }) || down_mbps.is_some_and(|v| {
@@ -4841,6 +4979,8 @@ async fn run_background_relay_speed_check(
                         any_updated = true;
                         any_substantive_health_change = true;
                         any_degradation_change_or_degraded = true;
+                        committed_streak_resets.push(relay_id);
+                        committed_collapsed_ids.push(relay_id);
                     }
                 }
                 ResolvedRelayPersistOp::UpdateDirectRttOnly {
@@ -4858,6 +4998,12 @@ async fn run_background_relay_speed_check(
                 }
             }
         }
+    }
+    for relay_id in committed_streak_resets {
+        st.reset_relay_low_down_streak(relay_id);
+    }
+    for relay_id in committed_collapsed_ids {
+        st.remove_relay_from_batch_soft_hold(relay_id);
     }
 
     for msg in debounce_observe_logs {
@@ -4878,15 +5024,54 @@ async fn run_background_relay_speed_check(
         );
     }
     if any_substantive_health_change {
-        if let Some(failover) =
-            commands::maybe_auto_failover_degraded_preaccel_relay(app, st, "后台错峰中转体检").await
+        // Re-confirm or clear cross-module soft-hold AFTER DB commit so Subcase 3c strictly shares
+        // `ctrl.rs`'s blind-switch guard across subsequent ticks (new holds were already pre-published
+        // prior to DB write; clearing happens strictly post-commit).
+        if batch_ctx.batch_no_fresh_bidirectional_healthy
+            && !batch_ctx.moderate_non_collapsed_relay_ids.is_empty()
+        {
+            st.record_relay_batch_soft_hold(batch_ctx.moderate_non_collapsed_relay_ids.clone());
+        } else if !batch_ctx.fresh_healthy_relay_ids.is_empty()
+            || batch_ctx.batch_no_fresh_bidirectional_healthy
+        {
+            st.clear_relay_batch_soft_hold();
+        }
+        let failover_batch_ctx = if batch_ctx.batch_no_fresh_bidirectional_healthy
+            || !batch_ctx.fresh_healthy_relay_ids.is_empty()
+        {
+            Some(&batch_ctx)
+        } else {
+            None
+        };
+        if let Some(failover) = commands::maybe_auto_failover_degraded_preaccel_relay_with_batch(
+            app,
+            st,
+            "后台错峰中转体检",
+            failover_batch_ctx,
+        )
+        .await
         {
             st.reset_relay_low_down_streak(&failover.departed_relay_id);
         } else if cfg.preaccel.auto_failover && any_degradation_change_or_degraded {
-            // Only wake `preaccel_guard` immediately when a relay actually flipped degraded/recovered
-            // or remains degraded (never on routine healthy speed jitter like 20.1M -> 20.5M,
-            // preserving Guard #1 high-throughput suppression).
-            st.request_preaccel_health_recheck();
+            // Wake `preaccel_guard` immediately unless this batch was specifically soft-held due
+            // to all-sub-3M non-collapsed readings (still wake if the entire reachable pool now
+            // has zero clean backups so `should_signal_fast_relay_recovery_edge` fires promptly).
+            let debouncing_after = st.snapshot_active_low_down_debounce_relay_ids();
+            let all_unclean_now = st
+                .storage
+                .lock()
+                .ok()
+                .and_then(|db| db.list_preaccel_relays(true).ok())
+                .is_some_and(|relays| {
+                    all_reachable_enabled_relays_throughput_degraded_with_debounce(
+                        &relays,
+                        fresh_guidance.as_ref(),
+                        &debouncing_after,
+                    )
+                });
+            if !batch_ctx.batch_no_fresh_bidirectional_healthy || all_unclean_now {
+                st.request_preaccel_health_recheck();
+            }
         }
     }
 
@@ -8634,5 +8819,128 @@ mod tests {
             Some("r4")
         );
         assert_eq!(resolve_canonical_relay_id(&relays, None, None), None);
+    }
+
+    #[test]
+    fn build_relay_batch_failover_context_detects_shared_and_cross_sub_3m_without_tripping_single_or_dead_peer()
+    {
+        let obs = |id: &str, rtt: Option<f64>, ok: bool, up: Option<f64>, down: Option<f64>| {
+            RelayMaintObservation {
+                relay_id: id.to_string(),
+                relay_name: id.to_string(),
+                direct_rtt_ms: rtt,
+                chain_ok: ok,
+                chain_up_mbps: up,
+                chain_down_mbps: down,
+                chain_http_status_error: false,
+            }
+        };
+
+        // 1. Exact 22:01:47 shared low-down batch: all 3 chain_ok, none >= 3.0M both ways.
+        let shared_low = build_relay_batch_failover_context(&[
+            obs("r1", Some(18.0), true, Some(23.0), Some(2.3)),
+            obs("r2", Some(19.0), true, Some(8.9), Some(2.2)),
+            obs("r4", Some(15.0), true, Some(22.8), Some(2.2)),
+        ]);
+        assert!(shared_low.batch_no_fresh_bidirectional_healthy);
+        assert!(shared_low.fresh_healthy_relay_ids.is_empty());
+        assert_eq!(shared_low.moderate_non_collapsed_relay_ids.len(), 3);
+
+        // 2. Cross-directional low batch (P1 23/2.3, P2 2.2/8.0, P4 20/2.2): still no fresh healthy.
+        let cross_low = build_relay_batch_failover_context(&[
+            obs("r1", Some(18.0), true, Some(23.0), Some(2.3)),
+            obs("r2", Some(19.0), true, Some(2.2), Some(8.0)),
+            obs("r4", Some(15.0), true, Some(20.0), Some(2.2)),
+        ]);
+        assert!(cross_low.batch_no_fresh_bidirectional_healthy);
+        assert!(cross_low.fresh_healthy_relay_ids.is_empty());
+
+        // 3. One slow + one dead (chain_ok=false) MUST NOT trip batch_no_fresh_bidirectional_healthy.
+        let one_slow_one_dead = build_relay_batch_failover_context(&[
+            obs("r1", Some(18.0), true, Some(1.5), Some(1.5)),
+            obs("r2", Some(19.0), false, None, None),
+        ]);
+        assert!(!one_slow_one_dead.batch_no_fresh_bidirectional_healthy);
+
+        // 4. Single-relay batch MUST NOT trip batch_no_fresh_bidirectional_healthy.
+        let single_low = build_relay_batch_failover_context(&[obs(
+            "r1",
+            Some(18.0),
+            true,
+            Some(20.0),
+            Some(2.1),
+        )]);
+        assert!(!single_low.batch_no_fresh_bidirectional_healthy);
+
+        // 5. At least one relay bidirectionally >= 3.0M clears the guard and marks it fresh healthy.
+        let has_healthy = build_relay_batch_failover_context(&[
+            obs("r4", Some(15.0), true, Some(1.06), Some(1.46)),
+            obs("r1", Some(19.3), true, Some(4.52), Some(5.71)),
+            obs("r2", Some(19.0), true, Some(10.4), Some(2.2)),
+        ]);
+        assert!(!has_healthy.batch_no_fresh_bidirectional_healthy);
+        assert!(has_healthy.fresh_healthy_relay_ids.contains("r1"));
+        assert!(!has_healthy.fresh_healthy_relay_ids.contains("r4"));
+
+        // 6. Exact float & special-value boundary checks (0.99 / 1.0 / 2.99 / 3.0 / NaN / Inf / None).
+        let boundary = build_relay_batch_failover_context(&[
+            obs("b-1", Some(15.0), true, Some(1.0), Some(1.0)),
+            obs("b-2", Some(15.0), true, Some(0.99), Some(2.99)),
+            obs("b-3", Some(15.0), true, Some(f64::NAN), Some(f64::INFINITY)),
+            obs("b-4", Some(15.0), true, Some(3.0), None),
+        ]);
+        assert!(boundary.batch_no_fresh_bidirectional_healthy);
+        assert!(boundary.fresh_healthy_relay_ids.is_empty());
+        assert!(boundary.moderate_non_collapsed_relay_ids.contains("b-1"));
+        assert!(!boundary.moderate_non_collapsed_relay_ids.contains("b-2"));
+        assert!(!boundary.moderate_non_collapsed_relay_ids.contains("b-3"));
+        assert!(!boundary.moderate_non_collapsed_relay_ids.contains("b-4"));
+
+        let exact_three = build_relay_batch_failover_context(&[
+            obs("b-ok", Some(15.0), true, Some(3.0), Some(3.0)),
+            obs("b-low", Some(15.0), true, Some(2.99), Some(2.99)),
+        ]);
+        assert!(!exact_three.batch_no_fresh_bidirectional_healthy);
+        assert!(exact_three.fresh_healthy_relay_ids.contains("b-ok"));
+
+        // 7. All-degraded + 1 debouncing (exact 22:01:47 deadlock replay) MUST unlock fast recovery,
+        //    whereas a pool with ONLY a debouncing relay and zero confirmed degraded relays MUST NOT.
+        let mk_r = |id: &str, prio: i32, up: f64, down: f64| PreAccelRelay {
+            id: id.to_string(),
+            name: id.to_string(),
+            protocol: "anytls".to_string(),
+            server: format!("198.51.100.{prio}"),
+            port: 443,
+            enabled: true,
+            priority: prio,
+            last_probe_ms: Some(18.0),
+            last_up_mbps: Some(up),
+            last_down_mbps: Some(down),
+            ..Default::default()
+        };
+        let relays_2201 = vec![
+            mk_r("r1", 1, 23.0, 2.3),
+            mk_r("r2", 2, 8.9, 2.2),
+            mk_r("r3", 3, 0.0, 0.0),
+            mk_r("r4", 4, 22.8, 5.8), // debouncing with stale 5.8M baseline
+        ];
+        let deb_r4: HashSet<String> = ["r4".to_string()].into_iter().collect();
+        assert!(
+            all_reachable_enabled_relays_throughput_degraded_with_debounce(
+                &relays_2201,
+                None,
+                &deb_r4
+            ),
+            "all confirmed degraded + 1 debouncing backup must trigger fast relay recovery"
+        );
+        let only_debouncing = vec![mk_r("r4", 1, 22.8, 5.8)];
+        assert!(
+            !all_reachable_enabled_relays_throughput_degraded_with_debounce(
+                &only_debouncing,
+                None,
+                &deb_r4
+            ),
+            "single debouncing relay with zero confirmed degraded relays must not break debounce window"
+        );
     }
 }

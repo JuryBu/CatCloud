@@ -113,6 +113,11 @@ pub const NO_ENABLED_RELAY_ERROR: &str = "NO_ENABLED_RELAY: 请先添加并启�
 /// Short cache TTL for probing Windows `CatCloudHelperService` without blocking tray rendering.
 pub const TUN_SERVICE_SNAPSHOT_TTL: Duration = Duration::from_secs(2);
 
+/// Shared TTL (10 minutes) for cross-module batch soft-hold (`RelayBatchSoftHoldState`), ensuring
+/// `ctrl.rs` (including latency-only failover triggers) and `preaccel_guard` Subcase 3c enforce
+/// the exact same blind-switch protection window.
+pub const RELAY_BATCH_SOFT_HOLD_TTL: Duration = Duration::from_secs(600);
+
 
 /// Pending expedited domestic relay throughput audit request consumed by `pool_maintenance`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +133,16 @@ pub struct ActiveRelayAuditRequest {
     /// post-switch stabilization delay before probing); false when triggered by live widespread
     /// L1 timeouts over domestic pre-acceleration.
     pub from_backup_pin: bool,
+}
+
+/// Short-TTL cross-module soft-hold recorded when a same-batch two-hop throughput audit observes
+/// `>= 2` comparable relays all missing bidirectional `>= 3.0 Mbps` while some remained usable
+/// (`>= 1.0 Mbps` both ways), preventing `preaccel_guard` Subcase 3c from bypassing `ctrl.rs`'s
+/// blind-switch guard into stale unprobed DB caches.
+#[derive(Debug, Clone)]
+pub struct RelayBatchSoftHoldState {
+    pub recorded_at: Instant,
+    pub moderate_non_collapsed_relay_ids: HashSet<String>,
 }
 
 /// Physical-pixel anchor tracked during custom Win32 floating capsule dragging (zero HTCAPTION / Aero Snap).
@@ -258,6 +273,11 @@ pub struct AppState {
     /// Consecutive moderate download-only low-speed streak per domestic pre-accel relay ID
     /// (`1.0 <= down < 3.0 Mbps` while `up >= 3.0 Mbps`), debouncing evening download blips.
     pub relay_low_down_streaks: Mutex<HashMap<String, u32>>,
+    /// Short-TTL cross-module soft-hold recorded when a multi-relay throughput batch measured
+    /// `>= 2` comparable two-hop relays with ZERO bidirectional `>= 3.0 Mbps` results: prevents
+    /// `preaccel_guard` Subcase 3c from bypassing `ctrl.rs`'s blind-switch guard onto an unprobed
+    /// stale-healthy backup while the active relay remains non-collapsed (`>= 1.0 Mbps` both ways).
+    pub relay_batch_soft_hold: Mutex<Option<RelayBatchSoftHoldState>>,
     /// Coalesced flag signaling `pool_maintenance` to accelerate a real domestic relay speed
     /// re-probe (e.g. when every enabled relay is currently flagged throughput-degraded or an
     /// E2E blackhole failover left no non-degraded relays, breaking the 30-minute deadlock).
@@ -598,6 +618,7 @@ impl AppState {
             session_storm_tracker: Mutex::new(crate::watchdog::SessionStormTracker::new()),
             chain_runtime: crate::watchdog::ChainRuntime::default(),
             relay_low_down_streaks: Mutex::new(HashMap::new()),
+            relay_batch_soft_hold: Mutex::new(None),
             fast_relay_recovery_requested: AtomicBool::new(false),
             preaccel_suspect_e2e_requested: AtomicBool::new(false),
             preaccel_health_recheck_requested: AtomicBool::new(false),
@@ -1055,6 +1076,57 @@ impl AppState {
         guard.clear();
     }
 
+    /// Snapshot relay IDs currently held under first-round moderate download-only debounce
+    /// (`streak > 0`), so failover selectors never promote a debounced backup using its stale
+    /// pre-dip DB baseline to preempt an actively running relay.
+    pub fn snapshot_active_low_down_debounce_relay_ids(&self) -> HashSet<String> {
+        let guard = self
+            .relay_low_down_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter_map(|(id, &count)| (count > 0).then(|| id.clone()))
+            .collect()
+    }
+
+    /// Record a short-TTL cross-module soft-hold for non-collapsed relays (`>= 1.0 Mbps` both
+    /// ways) from a batch where `>= 2` comparable two-hop relays all missed `>= 3.0 Mbps`.
+    pub fn record_relay_batch_soft_hold(&self, moderate_non_collapsed_relay_ids: HashSet<String>) {
+        let mut guard = self
+            .relay_batch_soft_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        record_relay_batch_soft_hold_into(&mut guard, moderate_non_collapsed_relay_ids, Instant::now());
+    }
+
+    /// Clear any active batch soft-hold (e.g. once a fresh bidirectionally healthy relay is proved).
+    pub fn clear_relay_batch_soft_hold(&self) {
+        let mut guard = self
+            .relay_batch_soft_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_relay_batch_soft_hold_into(&mut guard);
+    }
+
+    /// Evict a single relay from the active batch soft-hold (e.g. after hard `0.0/0.0` failure).
+    pub fn remove_relay_from_batch_soft_hold(&self, relay_id: &str) {
+        let mut guard = self
+            .relay_batch_soft_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        remove_relay_from_batch_soft_hold_into(&mut guard, relay_id);
+    }
+
+    /// Snapshot relay IDs protected by a fresh (`<= max_age`) batch soft-hold.
+    pub fn snapshot_relay_batch_soft_hold_ids(&self, max_age: Duration) -> HashSet<String> {
+        let guard = self
+            .relay_batch_soft_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        snapshot_relay_batch_soft_hold_ids_from(&guard, max_age, Instant::now())
+    }
+
     /// Signal `pool_maintenance` to run an expedited real domestic relay speed recovery check
     /// (subject to cooldown/backoff) so an all-degraded relay pool does not wait 30 minutes.
     pub fn request_fast_relay_recovery(&self) {
@@ -1144,41 +1216,7 @@ impl AppState {
             .active_relay_audit_request
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        match guard.as_mut() {
-            Some(existing) if !existing.from_backup_pin && !from_backup_pin => {
-                existing.seq = next_seq;
-                if existing.relay_hint != cleaned_hint && cleaned_hint.is_some() {
-                    existing.relay_hint = cleaned_hint;
-                }
-            }
-            Some(existing) if existing.from_backup_pin && !from_backup_pin => {
-                // Upgrade a delayed backup-pin audit into an urgent suspect-relay audit.
-                existing.seq = next_seq;
-                existing.from_backup_pin = false;
-                if cleaned_hint.is_some() {
-                    existing.relay_hint = cleaned_hint;
-                }
-            }
-            Some(existing) if !existing.from_backup_pin && from_backup_pin => {
-                // A brand-new failover switched to a different relay: track the new relay.
-                if cleaned_hint.is_some() && existing.relay_hint != cleaned_hint {
-                    *existing = ActiveRelayAuditRequest {
-                        seq: next_seq,
-                        relay_hint: cleaned_hint,
-                        requested_at: now,
-                        from_backup_pin: true,
-                    };
-                }
-            }
-            _ => {
-                *guard = Some(ActiveRelayAuditRequest {
-                    seq: next_seq,
-                    relay_hint: cleaned_hint,
-                    requested_at: now,
-                    from_backup_pin,
-                });
-            }
-        }
+        merge_active_relay_audit_request(&mut guard, next_seq, cleaned_hint, from_backup_pin, now);
     }
 
     /// Peek any pending expedited active-relay throughput audit request.
@@ -3047,6 +3085,112 @@ pub(in crate::commands) fn percent_encode_query_value(raw: &str) -> String {
     percent_encode_path_segment(raw)
 }
 
+fn record_relay_batch_soft_hold_into(
+    slot: &mut Option<RelayBatchSoftHoldState>,
+    moderate_non_collapsed_relay_ids: HashSet<String>,
+    now: Instant,
+) {
+    if moderate_non_collapsed_relay_ids.is_empty() {
+        *slot = None;
+    } else {
+        *slot = Some(RelayBatchSoftHoldState {
+            recorded_at: now,
+            moderate_non_collapsed_relay_ids,
+        });
+    }
+}
+
+fn clear_relay_batch_soft_hold_into(slot: &mut Option<RelayBatchSoftHoldState>) {
+    *slot = None;
+}
+
+fn remove_relay_from_batch_soft_hold_into(
+    slot: &mut Option<RelayBatchSoftHoldState>,
+    relay_id: &str,
+) {
+    let rid = relay_id.trim();
+    if rid.is_empty() {
+        return;
+    }
+    if let Some(state) = slot.as_mut() {
+        state.moderate_non_collapsed_relay_ids.remove(rid);
+        if state.moderate_non_collapsed_relay_ids.is_empty() {
+            *slot = None;
+        }
+    }
+}
+
+fn snapshot_relay_batch_soft_hold_ids_from(
+    slot: &Option<RelayBatchSoftHoldState>,
+    max_age: Duration,
+    now: Instant,
+) -> HashSet<String> {
+    match slot.as_ref() {
+        Some(state) if now.saturating_duration_since(state.recorded_at) <= max_age => {
+            state.moderate_non_collapsed_relay_ids.clone()
+        }
+        _ => HashSet::new(),
+    }
+}
+
+fn merge_active_relay_audit_request(
+    slot: &mut Option<ActiveRelayAuditRequest>,
+    next_seq: u64,
+    cleaned_hint: Option<String>,
+    from_backup_pin: bool,
+    now: Instant,
+) {
+    match slot.as_mut() {
+        Some(existing) if !existing.from_backup_pin && !from_backup_pin => {
+            existing.seq = next_seq;
+            if existing.relay_hint != cleaned_hint && cleaned_hint.is_some() {
+                existing.relay_hint = cleaned_hint;
+            }
+        }
+        Some(existing) if existing.from_backup_pin && !from_backup_pin => {
+            // Upgrade a delayed backup-pin audit into an urgent suspect-relay audit.
+            existing.seq = next_seq;
+            existing.from_backup_pin = false;
+            if cleaned_hint.is_some() {
+                existing.relay_hint = cleaned_hint;
+            }
+        }
+        Some(existing) if !existing.from_backup_pin && from_backup_pin => {
+            // A brand-new failover switched to a different relay: track the new relay.
+            if cleaned_hint.is_some() && existing.relay_hint != cleaned_hint {
+                *existing = ActiveRelayAuditRequest {
+                    seq: next_seq,
+                    relay_hint: cleaned_hint,
+                    requested_at: now,
+                    from_backup_pin: true,
+                };
+            }
+        }
+        Some(existing) if existing.from_backup_pin && from_backup_pin => {
+            if existing.relay_hint == cleaned_hint {
+                // Preserve earliest `requested_at` for repeated reminders on the SAME target so
+                // the 90s audit deadline can never starve by sliding forward, while advancing `seq`.
+                existing.seq = next_seq;
+            } else {
+                *existing = ActiveRelayAuditRequest {
+                    seq: next_seq,
+                    relay_hint: cleaned_hint,
+                    requested_at: now,
+                    from_backup_pin: true,
+                };
+            }
+        }
+        _ => {
+            *slot = Some(ActiveRelayAuditRequest {
+                seq: next_seq,
+                relay_hint: cleaned_hint,
+                requested_at: now,
+                from_backup_pin,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3107,6 +3251,100 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn merge_active_relay_audit_request_preserves_earliest_deadline_for_same_backup_target() {
+        let t0 = Instant::now();
+        let mut slot: Option<ActiveRelayAuditRequest> = None;
+        merge_active_relay_audit_request(&mut slot, 1, Some("r4".into()), true, t0);
+        let first = slot.clone().unwrap();
+        assert_eq!(first.seq, 1);
+        assert_eq!(first.requested_at, t0);
+
+        // Repeated backup-pin reminder for SAME target 30s later advances seq WITHOUT sliding deadline!
+        merge_active_relay_audit_request(
+            &mut slot,
+            2,
+            Some("r4".into()),
+            true,
+            t0 + Duration::from_secs(30),
+        );
+        let second = slot.clone().unwrap();
+        assert_eq!(second.seq, 2);
+        assert_eq!(second.requested_at, t0);
+        assert!(second.from_backup_pin);
+
+        // Switching to a DIFFERENT backup target resets deadline to the new switch timestamp.
+        let t_switch = t0 + Duration::from_secs(45);
+        merge_active_relay_audit_request(&mut slot, 3, Some("r2".into()), true, t_switch);
+        let third = slot.clone().unwrap();
+        assert_eq!(third.seq, 3);
+        assert_eq!(third.relay_hint.as_deref(), Some("r2"));
+        assert_eq!(third.requested_at, t_switch);
+
+        // Urgent suspect-relay audit upgrades backup-pin without losing target hint.
+        merge_active_relay_audit_request(
+            &mut slot,
+            4,
+            None,
+            false,
+            t0 + Duration::from_secs(50),
+        );
+        let fourth = slot.unwrap();
+        assert_eq!(fourth.seq, 4);
+        assert!(!fourth.from_backup_pin);
+        assert_eq!(fourth.relay_hint.as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn relay_batch_soft_hold_state_supports_eviction_and_ttl_expiry() {
+        let t0 = Instant::now();
+        let mut slot: Option<RelayBatchSoftHoldState> = None;
+
+        // Recording an empty set leaves slot as None.
+        record_relay_batch_soft_hold_into(&mut slot, HashSet::new(), t0);
+        assert!(slot.is_none());
+
+        // Recording non-empty set stores state and snapshots cleanly within TTL (inclusive boundary).
+        record_relay_batch_soft_hold_into(
+            &mut slot,
+            ["r1", "r2"].into_iter().map(str::to_string).collect(),
+            t0,
+        );
+        let at_exact_ttl = snapshot_relay_batch_soft_hold_ids_from(
+            &slot,
+            RELAY_BATCH_SOFT_HOLD_TTL,
+            t0 + RELAY_BATCH_SOFT_HOLD_TTL,
+        );
+        assert!(at_exact_ttl.contains("r1") && at_exact_ttl.contains("r2"));
+
+        // Past TTL (> 600s) -> returns empty set.
+        let expired = snapshot_relay_batch_soft_hold_ids_from(
+            &slot,
+            RELAY_BATCH_SOFT_HOLD_TTL,
+            t0 + RELAY_BATCH_SOFT_HOLD_TTL + Duration::from_secs(1),
+        );
+        assert!(expired.is_empty());
+
+        // Blank/whitespace removal is a no-op; removing "r1" retains "r2"; removing last clears to None.
+        remove_relay_from_batch_soft_hold_into(&mut slot, "   ");
+        assert_eq!(slot.as_ref().unwrap().moderate_non_collapsed_relay_ids.len(), 2);
+        remove_relay_from_batch_soft_hold_into(&mut slot, "r1");
+        let after_evict = snapshot_relay_batch_soft_hold_ids_from(
+            &slot,
+            RELAY_BATCH_SOFT_HOLD_TTL,
+            t0 + Duration::from_secs(10),
+        );
+        assert!(!after_evict.contains("r1") && after_evict.contains("r2"));
+        remove_relay_from_batch_soft_hold_into(&mut slot, "r2");
+        assert!(slot.is_none(), "evicting final relay must reset slot to None");
+
+        // Explicit clear wipes populated slot.
+        record_relay_batch_soft_hold_into(&mut slot, ["r3".to_string()].into_iter().collect(), t0);
+        assert!(slot.is_some());
+        clear_relay_batch_soft_hold_into(&mut slot);
+        assert!(slot.is_none());
     }
 }
 

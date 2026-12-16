@@ -430,7 +430,7 @@ fn eligible_replacement(snapshot: &PreAccelGuardSnapshot, sample: &super::RelayL
                     .samples
                     .iter()
                     .find(|item| item.proxy_name == *fb_name)
-                    .is_some_and(super::is_live_sample_faulty)
+                    .is_some_and(|item| super::is_live_sample_faulty(item) || item.low_down_debouncing)
             });
         return super::is_sample_eligible_backup(
             sample,
@@ -482,8 +482,8 @@ pub(super) async fn check_switch_destination(
             })
             .collect::<Vec<_>>();
         options.sort_by(|left, right| {
-            left.throughput_degraded
-                .cmp(&right.throughput_degraded)
+            super::sample_health_tier(left)
+                .cmp(&super::sample_health_tier(right))
                 .then_with(|| (left.proxy_name != preferred).cmp(&(right.proxy_name != preferred)))
                 .then_with(|| {
                     compare_backup_relay_samples(
@@ -554,12 +554,35 @@ pub(super) fn forced_relay_delay_tier(relay: &PreAccelRelay) -> u8 {
     }
 }
 
-pub(super) fn compare_forced_alternatives(left: &Candidate<'_>, right: &Candidate<'_>) -> std::cmp::Ordering {
-    is_relay_throughput_degraded(left.relay)
-        .cmp(&is_relay_throughput_degraded(right.relay))
+fn forced_candidate_health_tier(
+    relay: &PreAccelRelay,
+    debouncing_relay_ids: &HashSet<String>,
+) -> u8 {
+    if is_relay_throughput_degraded(relay) {
+        2
+    } else if debouncing_relay_ids.contains(&relay.id) {
+        1
+    } else {
+        0
+    }
+}
+
+pub(super) fn compare_forced_alternatives_with_debounce(
+    left: &Candidate<'_>,
+    right: &Candidate<'_>,
+    debouncing_relay_ids: &HashSet<String>,
+) -> std::cmp::Ordering {
+    forced_candidate_health_tier(left.relay, debouncing_relay_ids)
+        .cmp(&forced_candidate_health_tier(right.relay, debouncing_relay_ids))
         .then_with(|| forced_relay_delay_tier(left.relay).cmp(&forced_relay_delay_tier(right.relay)))
         .then_with(|| cmp_healthy_relays(left.relay, right.relay))
         .then_with(|| left.name.cmp(right.name))
+}
+
+#[cfg(test)]
+pub(super) fn compare_forced_alternatives(left: &Candidate<'_>, right: &Candidate<'_>) -> std::cmp::Ordering {
+    let empty = HashSet::new();
+    compare_forced_alternatives_with_debounce(left, right, &empty)
 }
 
 fn relay_endpoint(relay: &PreAccelRelay) -> String {
@@ -589,6 +612,8 @@ pub(super) async fn run_forced_tick(
         }
     };
     let evidence = timeout_at(deadline, async {
+        // Strictly snapshot debounce flags BEFORE locking SQLite (`R1 -> R2: DB`).
+        let debouncing_relay_ids = st.snapshot_active_low_down_debounce_relay_ids();
         let relays_res = {
             let Ok(db) = st.storage.try_lock() else {
                 return ForcedEvidence::RetryPending;
@@ -686,7 +711,9 @@ pub(super) async fn run_forced_tick(
                 })
             })
             .collect();
-        alternatives.sort_by(compare_forced_alternatives);
+        alternatives.sort_by(|left, right| {
+            compare_forced_alternatives_with_debounce(left, right, &debouncing_relay_ids)
+        });
         let Some(reference) = reference::select(
             st,
             cfg,
@@ -995,6 +1022,7 @@ mod tests {
             proxy_name: name.into(),
             live_delay_ms: delay,
             throughput_degraded: degraded,
+            low_down_debouncing: false,
             e2e_blackhole: false,
         };
         let mut snapshot = PreAccelGuardSnapshot {
@@ -1188,6 +1216,7 @@ mod tests {
             proxy_name: name.into(),
             live_delay_ms: Some(delay),
             throughput_degraded: false,
+            low_down_debouncing: false,
             e2e_blackhole,
         };
         let snapshot = PreAccelGuardSnapshot {
@@ -1380,6 +1409,7 @@ mod tests {
             proxy_name: name.into(),
             live_delay_ms: delay,
             throughput_degraded: degraded,
+            low_down_debouncing: false,
             e2e_blackhole: false,
         };
         let direct_snap = PreAccelGuardSnapshot {
@@ -1397,5 +1427,82 @@ mod tests {
         assert!(eligible_replacement(&direct_snap, &direct_snap.samples[1]));
         assert!(!eligible_replacement(&direct_snap, &direct_snap.samples[2]));
         assert!(!eligible_replacement(&direct_snap, &direct_snap.samples[3]));
+    }
+
+    #[test]
+    fn forced_alternative_ranking_and_guard_demote_debouncing_backup_below_clean_backup() {
+        let p2_debouncing = PreAccelRelay {
+            id: "r2".into(),
+            name: "P2-Debouncing".into(),
+            priority: 2,
+            last_probe_ms: Some(15.0),
+            last_up_mbps: Some(25.0),
+            last_down_mbps: Some(12.0),
+            ..Default::default()
+        };
+        let p3_clean = PreAccelRelay {
+            id: "r3".into(),
+            name: "P3-Clean".into(),
+            priority: 3,
+            last_probe_ms: Some(38.0),
+            last_up_mbps: Some(20.0),
+            last_down_mbps: Some(10.0),
+            ..Default::default()
+        };
+        let p4_degraded = PreAccelRelay {
+            id: "r4".into(),
+            name: "P4-Degraded".into(),
+            priority: 4,
+            last_probe_ms: Some(12.0),
+            last_up_mbps: Some(20.0),
+            last_down_mbps: Some(1.5),
+            ..Default::default()
+        };
+        let debouncing = HashSet::from(["r2".to_string()]);
+        let mut cands = [
+            Candidate {
+                name: "P4-Degraded",
+                relay: &p4_degraded,
+            },
+            Candidate {
+                name: "P2-Debouncing",
+                relay: &p2_debouncing,
+            },
+            Candidate {
+                name: "P3-Clean",
+                relay: &p3_clean,
+            },
+        ];
+        cands.sort_by(|l, r| compare_forced_alternatives_with_debounce(l, r, &debouncing));
+        let ordered: Vec<&str> = cands.iter().map(|c| c.name).collect();
+        assert_eq!(
+            ordered,
+            vec!["P3-Clean", "P2-Debouncing", "P4-Degraded"],
+            "clean backup must strictly outrank debouncing relay (and debouncing outranks degraded)"
+        );
+
+        // Also verify `eligible_replacement` rejects a debouncing candidate on DIRECT recovery.
+        let debouncing_sample = RelayLiveSample {
+            proxy_name: "P2-Debouncing".into(),
+            live_delay_ms: Some(15),
+            throughput_degraded: false,
+            low_down_debouncing: true,
+            e2e_blackhole: false,
+        };
+        let clean_sample = RelayLiveSample {
+            proxy_name: "P3-Clean".into(),
+            live_delay_ms: Some(38),
+            throughput_degraded: false,
+            low_down_debouncing: false,
+            e2e_blackhole: false,
+        };
+        let direct_snap = PreAccelGuardSnapshot {
+            select_target: "DIRECT".into(),
+            effective_relay_name: None,
+            fallback_group_now: Some("P2-Debouncing".into()),
+            samples: vec![debouncing_sample.clone(), clean_sample.clone()],
+        };
+        assert!(!eligible_replacement(&direct_snap, &debouncing_sample));
+        assert!(eligible_replacement(&direct_snap, &clean_sample));
     }
 }
