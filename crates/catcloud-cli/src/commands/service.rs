@@ -30,7 +30,7 @@ pub(super) async fn handle_service(
 }
 
 pub(super) fn build_service_status_payload(paths: &AppPaths) -> Result<(Value, String)> {
-    let cfg = config::load_or_init(paths)?;
+    let cfg = config::load_or_default(paths)?;
     let caps = default_platform().capabilities();
     let mihomo_bin = resolve_mihomo_binary(&cfg, paths, &[], false)
         .ok()
@@ -109,7 +109,7 @@ async fn handle_service_install(paths: &AppPaths, as_json: bool) -> Result<()> {
     };
     use std::path::Path;
 
-    let mut cfg = config::load_or_init(paths)?;
+    let mut cfg = config::load_or_default(paths)?;
     let caps = default_platform().capabilities();
     let bin_res = resolve_mihomo_binary(&cfg, paths, &[], false)?;
     let Some(mihomo_path) = bin_res.path else {
@@ -135,7 +135,7 @@ async fn handle_service_install(paths: &AppPaths, as_json: bool) -> Result<()> {
     if snapshot.status == TunServiceStatus::Running {
         if !cfg.tun.service_mode {
             cfg.tun.service_mode = true;
-            config::save(paths, &cfg)?;
+            config::save_preserving_disk_preaccel_locked(paths, &mut cfg)?;
         }
         let priv_source = resolve_cli_tun_privilege_source(&caps, Some(&mihomo_path), true);
         let mut out = json!({
@@ -250,7 +250,7 @@ async fn handle_service_install(paths: &AppPaths, as_json: bool) -> Result<()> {
                 return fail_with_structured_json(as_json, &out, msg);
             }
             cfg.tun.service_mode = true;
-            config::save(paths, &cfg)?;
+            config::save_preserving_disk_preaccel_locked(paths, &mut cfg)?;
             let mut out = json!({
                 "ok": true,
                 "sanitized": true,
@@ -333,7 +333,7 @@ async fn handle_service_uninstall(paths: &AppPaths, as_json: bool) -> Result<()>
     };
     use std::path::Path;
 
-    let mut cfg = config::load_or_init(paths)?;
+    let mut cfg = config::load_or_default(paths)?;
     let caps = default_platform().capabilities();
     let mihomo_bin = resolve_mihomo_binary(&cfg, paths, &[], false)
         .ok()
@@ -353,7 +353,7 @@ async fn handle_service_uninstall(paths: &AppPaths, as_json: bool) -> Result<()>
             }
         }
         if config_changed {
-            config::save(paths, &cfg)?;
+            config::save_preserving_disk_preaccel_locked(paths, &mut cfg)?;
         }
         let mut out = json!({
             "ok": true,
@@ -422,7 +422,7 @@ async fn handle_service_uninstall(paths: &AppPaths, as_json: bool) -> Result<()>
             if !caps.is_elevated {
                 cfg.tun.enabled = false;
             }
-            config::save(paths, &cfg)?;
+            config::save_preserving_disk_preaccel_locked(paths, &mut cfg)?;
             let mut out = json!({
                 "ok": true,
                 "sanitized": true,

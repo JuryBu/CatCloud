@@ -922,6 +922,11 @@ pub struct PreAccelConfig {
     /// Optional custom directory containing `WinDivert64.dll` (or `WinDivert.dll`) and `WinDivert64.sys`.
     #[serde(default)]
     pub windivert_dir: Option<String>,
+    /// Monotonic cross-process write revision incremented on every pre-acceleration configuration
+    /// commit (desktop manual/auto or CLI select/bind) so conditional rollbacks can deterministically
+    /// prove ownership even across identical-value re-selections.
+    #[serde(default)]
+    pub write_revision: u64,
 }
 
 fn default_standalone_windivert_enabled() -> bool {
@@ -948,11 +953,106 @@ impl Default for PreAccelConfig {
             global_target_processes: default_global_target_processes(),
             global_excluded_processes: Vec::new(),
             windivert_dir: None,
+            write_revision: 0,
         }
     }
 }
 
 impl PreAccelConfig {
+    /// Advance the cross-process write revision monotonically (never wraps to `0`).
+    pub fn bump_write_revision(&mut self) -> u64 {
+        let next = self.write_revision.wrapping_add(1).max(1);
+        self.write_revision = next;
+        next
+    }
+
+    /// Compare all semantic pre-acceleration fields while ignoring the monotonic `write_revision`
+    /// metadata counter so non-preaccel settings saves never misclassify a revision-only diff as
+    /// a user preaccel edit.
+    pub fn semantic_eq(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && self.skip_443_native == other.skip_443_native
+            && self.probe_url == other.probe_url
+            && self.fallback_probe_url == other.fallback_probe_url
+            && self.probe_interval_sec == other.probe_interval_sec
+            && self.active_relay_id == other.active_relay_id
+            && self.auto_failover == other.auto_failover
+            && self.dispatch_strategy == other.dispatch_strategy
+            && self.lb_strategy == other.lb_strategy
+            && self.campus_portal_guard == other.campus_portal_guard
+            && self.campus_direct_domains == other.campus_direct_domains
+            && self.global_bypass_enabled == other.global_bypass_enabled
+            && self.standalone_windivert_enabled == other.standalone_windivert_enabled
+            && self.global_scope == other.global_scope
+            && self.global_target_processes == other.global_target_processes
+            && self.global_excluded_processes == other.global_excluded_processes
+            && self.windivert_dir == other.windivert_dir
+    }
+
+    /// Three-way field-level merge: apply ONLY the semantic fields that differ between `base` and
+    /// `desired` onto `self` (the freshly loaded on-disk `PreAccelConfig`), preserving any
+    /// untouched fields concurrently committed by external writers (e.g. CLI `preaccel select`).
+    /// Returns `true` if at least one semantic field changed relative to `self`.
+    pub fn merge_changed_fields_from(&mut self, base: &Self, desired: &Self) -> bool {
+        let before = self.clone();
+        if desired.enabled != base.enabled {
+            self.enabled = desired.enabled;
+        }
+        if desired.skip_443_native != base.skip_443_native {
+            self.skip_443_native = desired.skip_443_native;
+        }
+        if desired.probe_url != base.probe_url {
+            self.probe_url = desired.probe_url.clone();
+        }
+        if desired.fallback_probe_url != base.fallback_probe_url {
+            self.fallback_probe_url = desired.fallback_probe_url.clone();
+        }
+        if desired.probe_interval_sec != base.probe_interval_sec {
+            self.probe_interval_sec = desired.probe_interval_sec;
+        }
+        if desired.active_relay_id != base.active_relay_id {
+            self.active_relay_id = desired.active_relay_id.clone();
+        }
+        if desired.auto_failover != base.auto_failover {
+            self.auto_failover = desired.auto_failover;
+        }
+        if desired.dispatch_strategy != base.dispatch_strategy {
+            self.dispatch_strategy = desired.dispatch_strategy;
+        }
+        if desired.lb_strategy != base.lb_strategy {
+            self.lb_strategy = desired.lb_strategy;
+        }
+        if desired.campus_portal_guard != base.campus_portal_guard {
+            self.campus_portal_guard = desired.campus_portal_guard;
+        }
+        if desired.campus_direct_domains != base.campus_direct_domains {
+            self.campus_direct_domains = desired.campus_direct_domains.clone();
+        }
+        if desired.global_bypass_enabled != base.global_bypass_enabled {
+            self.global_bypass_enabled = desired.global_bypass_enabled;
+        }
+        if desired.standalone_windivert_enabled != base.standalone_windivert_enabled {
+            self.standalone_windivert_enabled = desired.standalone_windivert_enabled;
+        }
+        if desired.global_scope != base.global_scope {
+            self.global_scope = desired.global_scope;
+        }
+        if desired.global_target_processes != base.global_target_processes {
+            self.global_target_processes = desired.global_target_processes.clone();
+        }
+        if desired.global_excluded_processes != base.global_excluded_processes {
+            self.global_excluded_processes = desired.global_excluded_processes.clone();
+        }
+        if desired.windivert_dir != base.windivert_dir {
+            self.windivert_dir = desired.windivert_dir.clone();
+        }
+        if desired.enabled != base.enabled {
+            self.sync_unified_enabled(desired.enabled);
+        } else if desired.global_bypass_enabled != base.global_bypass_enabled {
+            self.sync_unified_enabled(desired.global_bypass_enabled);
+        }
+        !before.semantic_eq(self)
+    }
     /// Synchronize the unified domestic pre-acceleration master switch so both
     /// in-core (`enabled`) and standalone/global (`global_bypass_enabled`) flags
     /// always stay aligned as a single source of truth.

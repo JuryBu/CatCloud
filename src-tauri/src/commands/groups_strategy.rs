@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::time::Instant;
-use catcloud_core::config;
 use catcloud_core::core_adapter::SINGLE_NODE_GROUP_NAME;
 use catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology;
 use catcloud_core::core_adapter::mihomo::ChainRelayTeardownScope;
@@ -71,11 +69,7 @@ pub(in crate::commands) fn ensure_default_group_if_empty(state: &AppState) -> bo
     };
 
     cfg.active_group_id = Some(target_group_id);
-    if config::save(&state.paths, &cfg).is_ok() {
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(cfg);
-        }
-    }
+    let _ = state.persist_non_preaccel_config(&cfg);
     true
 }
 
@@ -694,10 +688,9 @@ async fn select_single_node_with_closed(
     let mut cfg = (*prev_cfg).clone();
     cfg.route_mode = RouteTargetMode::Single;
     cfg.active_single_node_id = Some(node.id.clone());
-    config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
-    if let Ok(mut guard) = state.config.write() {
-        *guard = Arc::new(cfg.clone());
-    }
+    state
+        .persist_non_preaccel_config(&cfg)
+        .map_err(|e| e.to_string())?;
 
     let mut closed_connections = 0usize;
     if state.adapter.has_live_controller().await {
@@ -724,10 +717,7 @@ async fn select_single_node_with_closed(
         if needs_reload {
             if let Some(outcome) = trigger_reload_if_running(app, state, true).await {
                 if outcome.rejected {
-                    let _ = config::save(&state.paths, &prev_cfg);
-                    if let Ok(mut guard) = state.config.write() {
-                        *guard = Arc::clone(&prev_cfg);
-                    }
+                    let _ = state.persist_non_preaccel_config(&prev_cfg);
                     sync_tray_and_window_side_effects(app, state, &prev_cfg);
                     let detail = outcome
                         .error
@@ -1080,16 +1070,13 @@ async fn select_group_node_locked(
     if route_cfg_changed {
         cfg.route_mode = RouteTargetMode::Group;
         cfg.active_group_id = Some(group.id.clone());
-        if let Err(error) = config::save(&state.paths, &cfg) {
+        if let Err(error) = state.persist_non_preaccel_config(&cfg) {
             if !chain_live {
                 if let Ok(db) = state.storage.lock() {
                     let _ = db.upsert_multi_group(&prev_group);
                 }
             }
             return Err(error.to_string());
-        }
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(cfg.clone());
         }
     }
 
@@ -1109,10 +1096,7 @@ async fn select_group_node_locked(
                         }
                     }
                     if route_cfg_changed {
-                        let _ = config::save(&state.paths, &prev_cfg);
-                        if let Ok(mut guard) = state.config.write() {
-                            *guard = Arc::clone(&prev_cfg);
-                        }
+                        let _ = state.persist_non_preaccel_config(&prev_cfg);
                     }
                     sync_tray_and_window_side_effects(app, state, &prev_cfg);
                     let detail = outcome
@@ -1151,11 +1135,8 @@ async fn select_group_node_locked(
                     let _ = db.upsert_multi_group(&prev_group);
                 }
                 if route_cfg_changed {
-                    let _ = config::save(&state.paths, &prev_cfg);
-                    if let Ok(mut guard) = state.config.write() {
-                        *guard = Arc::clone(&prev_cfg);
-                    }
-                    sync_tray_and_window_side_effects(app, state, &prev_cfg);
+                    let _ = state.persist_non_preaccel_config(&prev_cfg);
+                    sync_tray_and_window_side_effects(app, state, &state.snapshot_config());
                 }
                 return Err(format!(
                     "切换核心节点「{}」失败，请确认该节点已启用且核心运行正常：{e}",
@@ -2357,18 +2338,14 @@ pub async fn set_active_group(
     let mut cfg = (*prev_cfg).clone();
     cfg.route_mode = RouteTargetMode::Group;
     cfg.active_group_id = Some(trimmed);
-    config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
-    if let Ok(mut guard) = state.config.write() {
-        *guard = Arc::new(cfg.clone());
-    }
+    state
+        .persist_non_preaccel_config(&cfg)
+        .map_err(|e| e.to_string())?;
     let mut closed_connections = 0usize;
     if changed {
         if let Some(outcome) = trigger_reload_if_running(&app, &state, was_single).await {
             if outcome.rejected {
-                let _ = config::save(&state.paths, &prev_cfg);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::clone(&prev_cfg);
-                }
+                let _ = state.persist_non_preaccel_config(&prev_cfg);
                 sync_tray_and_window_side_effects(&app, &state, &prev_cfg);
                 let detail = outcome
                     .error
@@ -2572,7 +2549,7 @@ pub async fn upsert_multi_group(
                 Some(&group.name),
             );
             if touched > 0 {
-                if let Err(err) = config::save(&state.paths, &next_cfg) {
+                if let Err(err) = state.persist_non_preaccel_config(&next_cfg) {
                     if let Ok(db) = state.storage.lock() {
                         rollback_upsert_multi_group_in_storage(
                             &db,
@@ -2581,9 +2558,6 @@ pub async fn upsert_multi_group(
                         );
                     }
                     return Err(err.to_string());
-                }
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::new(next_cfg);
                 }
                 cfg_rules_cascaded = true;
             }
@@ -2595,10 +2569,7 @@ pub async fn upsert_multi_group(
                 rollback_upsert_multi_group_in_storage(&db, &group.id, prev_group.as_ref());
             }
             if cfg_rules_cascaded {
-                let _ = config::save(&state.paths, &prev_cfg_before_rename);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::clone(&prev_cfg_before_rename);
-                }
+                let _ = state.persist_non_preaccel_config(&prev_cfg_before_rename);
             }
             let cfg = state.snapshot_config();
             sync_tray_and_window_side_effects(&app, &state, &cfg);
@@ -2770,7 +2741,7 @@ pub async fn delete_multi_group(
         });
         let cfg_mutated = active_changed || cascaded_rules > 0;
         if cfg_mutated {
-            if let Err(err) = config::save(&state.paths, &cfg) {
+            if let Err(err) = state.persist_non_preaccel_config(&cfg) {
                 if let Ok(db) = state.storage.lock() {
                     rollback_delete_multi_group_in_storage(
                         &db,
@@ -2781,9 +2752,6 @@ pub async fn delete_multi_group(
                     );
                 }
                 return Err(err.to_string());
-            }
-            if let Ok(mut guard) = state.config.write() {
-                *guard = Arc::new(cfg.clone());
             }
         }
         if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
@@ -2798,10 +2766,7 @@ pub async fn delete_multi_group(
                     );
                 }
                 if cfg_mutated {
-                    let _ = config::save(&state.paths, &prev_cfg);
-                    if let Ok(mut guard) = state.config.write() {
-                        *guard = Arc::clone(&prev_cfg);
-                    }
+                    let _ = state.persist_non_preaccel_config(&prev_cfg);
                 }
                 sync_tray_and_window_side_effects(&app, &state, &prev_cfg);
                 let detail = outcome

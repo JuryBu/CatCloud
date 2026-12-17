@@ -227,8 +227,9 @@ pub(in crate::commands) fn converge_preaccel_after_relay_mutation(
 }
 
 
-/// Preserve persisted `last_speed_ref_node` when editing a relay whose endpoint (`server`, `port`,
-/// `protocol`) did not change and whose cached speed metrics are still present.
+/// Preserve persisted `last_speed_ref_node` and speed metrics ONLY when editing a relay whose full
+/// 7-column dial identity (`protocol`, `server`, `port`, `password`, `sni`, `skip_cert_verify`,
+/// `supports_ipv6`) did not change and whose cached speed metrics are still present.
 pub(in crate::commands) fn preserve_relay_speed_ref_on_edit(
     relay: &mut PreAccelRelay,
     prev: Option<&PreAccelRelay>,
@@ -236,12 +237,9 @@ pub(in crate::commands) fn preserve_relay_speed_ref_on_edit(
     let Some(old_relay) = prev else {
         return;
     };
-    let endpoint_unchanged = old_relay.server.trim().eq_ignore_ascii_case(relay.server.trim())
-        && old_relay.port == relay.port
-        && old_relay
-            .protocol
-            .trim()
-            .eq_ignore_ascii_case(relay.protocol.trim());
+    let dial_identity_unchanged =
+        catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(old_relay)
+            == catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(relay);
     let has_speed_metrics = relay.last_up_mbps.is_some()
         || relay.last_down_mbps.is_some()
         || relay.last_mbps.is_some();
@@ -251,7 +249,7 @@ pub(in crate::commands) fn preserve_relay_speed_ref_on_edit(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .is_none();
-    if !endpoint_unchanged {
+    if !dial_identity_unchanged {
         relay.last_probe_ms = None;
         relay.last_mbps = None;
         relay.last_up_mbps = None;
@@ -264,7 +262,7 @@ pub(in crate::commands) fn preserve_relay_speed_ref_on_edit(
     } else if incoming_ref_empty {
         relay.last_speed_ref_node = old_relay.last_speed_ref_node.clone();
     }
-    if endpoint_unchanged {
+    if dial_identity_unchanged {
         if relay.last_direct_up_mbps.is_none() {
             relay.last_direct_up_mbps = old_relay.last_direct_up_mbps;
         }
@@ -286,68 +284,99 @@ pub async fn upsert_preaccel_relay(
     }
     catcloud_core::preaccel::schema::validate_relay_strict(&relay).map_err(|e| e.to_string())?;
     let _cfg_guard = state.config_transition_lock.lock().await;
-    let prev_cfg = state.snapshot_config();
-    let (prev_relay, prev_affinities, enabled_relay_ids) = {
-        let db = state.storage.lock().map_err(|e| e.to_string())?;
-        let prev = db
-            .get_preaccel_relay(&relay.id)
-            .map_err(|e| e.to_string())?;
-        let endpoint_changed = prev.as_ref().is_some_and(|old| {
-            !old.server.trim().eq_ignore_ascii_case(relay.server.trim())
-                || old.port != relay.port
-                || !old
-                    .protocol
-                    .trim()
-                    .eq_ignore_ascii_case(relay.protocol.trim())
-        });
-        preserve_relay_speed_ref_on_edit(&mut relay, prev.as_ref());
-        db.upsert_preaccel_relay(&relay).map_err(|e| e.to_string())?;
-        let prev_affinities: Vec<HostRelayAffinity> = if endpoint_changed
-            && let Some(ref old_relay) = prev
-        {
-            let old_server_norm =
-                catcloud_core::storage::normalize_affinity_host_key(&old_relay.server);
-            let affected: Vec<HostRelayAffinity> = db
-                .list_host_relay_affinities()
-                .map_err(|e| e.to_string())?
-                .into_values()
-                .filter(|aff| {
-                    let has_relay = aff.relay_ids.iter().any(|id| id == &relay.id);
-                    let remaining_empty = if has_relay {
-                        aff.relay_ids.iter().all(|id| id == &relay.id)
-                    } else {
-                        aff.relay_ids.is_empty()
-                    };
-                    let has_old_tested_host = !old_server_norm.is_empty()
-                        && remaining_empty
-                        && aff.tested_relay_hosts.iter().any(|h| {
-                            catcloud_core::storage::normalize_affinity_host_key(h)
-                                == old_server_norm
-                        });
-                    has_relay || has_old_tested_host
-                })
-                .collect();
-            if !affected.is_empty() {
-                db.prune_relay_endpoint_from_affinities(&relay.id, Some(&old_relay.server))
-                    .map_err(|e| e.to_string())?;
-            }
-            affected
+    let (
+        prev_relay,
+        written_relay,
+        prev_affinities,
+        written_priorities,
+        pre_commit_disk_cfg,
+        auto_disabled_preaccel,
+        written_rev,
+        written_preaccel_bytes,
+    ) = {
+        let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+            &state.paths.root_data_dir,
+            Duration::from_secs(3),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut latest_disk_cfg = if state.paths.config_path.is_file() {
+            config::load_or_default(&state.paths).map_err(|e| e.to_string())?
         } else {
-            Vec::new()
+            state.clone_config()
         };
-        let enabled_ids: HashSet<String> = db
-            .list_preaccel_relays(true)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-        (prev, prev_affinities, enabled_ids)
-    };
-    let mut cfg = (*prev_cfg).clone();
-    let (cfg_changed, auto_disabled_preaccel) =
-        converge_preaccel_after_relay_mutation(&mut cfg, &enabled_relay_ids);
-    if cfg_changed {
-        if let Err(err) = config::save(&state.paths, &cfg) {
+        let pre_commit_disk_cfg = Arc::new(latest_disk_cfg.clone());
+        let (prev_relay, written_relay, prev_affinities, written_priorities, enabled_relay_ids) = {
+            let db = state.storage.lock().map_err(|e| e.to_string())?;
+            let prev = db
+                .get_preaccel_relay(&relay.id)
+                .map_err(|e| e.to_string())?;
+            let dial_identity_changed = prev.as_ref().is_some_and(|old| {
+                catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(old)
+                    != catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&relay)
+            });
+            preserve_relay_speed_ref_on_edit(&mut relay, prev.as_ref());
+            db.upsert_preaccel_relay(&relay).map_err(|e| e.to_string())?;
+            let written_relay = db
+                .get_preaccel_relay(&relay.id)
+                .map_err(|e| e.to_string())?;
+            let prev_affinities: Vec<HostRelayAffinity> = if dial_identity_changed
+                && let Some(ref old_relay) = prev
+            {
+                let old_server_norm =
+                    catcloud_core::storage::normalize_affinity_host_key(&old_relay.server);
+                let affected: Vec<HostRelayAffinity> = db
+                    .list_host_relay_affinities()
+                    .map_err(|e| e.to_string())?
+                    .into_values()
+                    .filter(|aff| {
+                        let has_relay = aff.relay_ids.iter().any(|id| id == &relay.id);
+                        let remaining_empty = if has_relay {
+                            aff.relay_ids.iter().all(|id| id == &relay.id)
+                        } else {
+                            aff.relay_ids.is_empty()
+                        };
+                        let has_old_tested_host = !old_server_norm.is_empty()
+                            && remaining_empty
+                            && aff.tested_relay_hosts.iter().any(|h| {
+                                catcloud_core::storage::normalize_affinity_host_key(h)
+                                    == old_server_norm
+                            });
+                        has_relay || has_old_tested_host
+                    })
+                    .collect();
+                if !affected.is_empty() {
+                    db.prune_relay_endpoint_from_affinities(&relay.id, Some(&old_relay.server))
+                        .map_err(|e| e.to_string())?;
+                }
+                affected
+            } else {
+                Vec::new()
+            };
+            let written_priorities = db
+                .list_preaccel_relay_priorities()
+                .map_err(|e| e.to_string())?;
+            let enabled_ids: HashSet<String> = db
+                .list_preaccel_relays(true)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            (
+                prev,
+                written_relay,
+                prev_affinities,
+                written_priorities,
+                enabled_ids,
+            )
+        };
+        let (_cfg_changed, auto_disabled_preaccel) =
+            converge_preaccel_after_relay_mutation(&mut latest_disk_cfg, &enabled_relay_ids);
+        // Always bump `write_revision` and persist `config.json` even for DB-only edits so
+        // reload-rejection rollback can prove cross-process ownership before touching DB rows.
+        let written_rev = latest_disk_cfg.preaccel.bump_write_revision();
+        let written_preaccel_bytes =
+            serde_json::to_vec(&latest_disk_cfg.preaccel).map_err(|e| e.to_string())?;
+        if let Err(err) = config::save(&state.paths, &latest_disk_cfg) {
             if let Ok(db) = state.storage.lock() {
                 match prev_relay {
                     Some(ref old_relay) => {
@@ -377,44 +406,102 @@ pub async fn upsert_preaccel_relay(
             return Err(err.to_string());
         }
         if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(cfg.clone());
+            *guard = Arc::new(latest_disk_cfg);
         }
-    }
+        (
+            prev_relay,
+            written_relay,
+            prev_affinities,
+            written_priorities,
+            pre_commit_disk_cfg,
+            auto_disabled_preaccel,
+            written_rev,
+            written_preaccel_bytes,
+        )
+    };
     if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
         if outcome.rejected {
-            if let Ok(db) = state.storage.lock() {
-                match prev_relay {
-                    Some(ref old_relay) => {
-                        let _ = db.upsert_preaccel_relay(old_relay);
-                        if old_relay.last_speed_ref_node.is_none() {
-                            let _ = db.update_preaccel_speed_metrics_with_ref(
-                                &old_relay.id,
-                                None,
-                                None,
-                                None,
-                                Some(None),
-                            );
+            // Conditionally roll back DB row + affinities + `config.json` inside the short write
+            // lock ONLY when neither `config.json` revision/bytes NOR DB priorities/row were
+            // superseded by a concurrent writer (e.g. CLI `select` or speed test).
+            if let Ok(_cfg_lock) = catcloud_core::process_guard::acquire_config_write_lock(
+                &state.paths.root_data_dir,
+                Duration::from_secs(3),
+            ) && state.paths.config_path.is_file()
+                && let Ok(mut disk_cfg) = config::load_or_default(&state.paths)
+                && let Ok(disk_preaccel) = serde_json::to_vec(&disk_cfg.preaccel)
+            {
+                let owns_cfg = disk_cfg.preaccel.write_revision == written_rev
+                    && disk_preaccel == written_preaccel_bytes;
+                if owns_cfg {
+                    let db_rolled_back = if let Ok(db) = state.storage.lock() {
+                        let cur_prios = db.list_preaccel_relay_priorities().ok();
+                        let cur_row = db.get_preaccel_relay(&relay.id);
+                        let owns_db = cur_prios.as_deref() == Some(written_priorities.as_slice())
+                            && matches!(cur_row, Ok(ref row) if row.as_ref() == written_relay.as_ref());
+                        if owns_db {
+                            let ok = match prev_relay {
+                                Some(ref old_relay) => {
+                                    let res = db.upsert_preaccel_relay(old_relay).is_ok();
+                                    if res && old_relay.last_speed_ref_node.is_none() {
+                                        let _ = db.update_preaccel_speed_metrics_with_ref(
+                                            &old_relay.id,
+                                            None,
+                                            None,
+                                            None,
+                                            Some(None),
+                                        );
+                                    }
+                                    res
+                                }
+                                None => db.delete_preaccel_relay(&relay.id).is_ok(),
+                            };
+                            if ok {
+                                for aff in &prev_affinities {
+                                    let _ = db.upsert_host_relay_affinity(
+                                        &aff.host_key,
+                                        &aff.relay_ids,
+                                        &aff.tested_relay_hosts,
+                                    );
+                                }
+                            }
+                            ok
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if db_rolled_back {
+                        let mut restored_preaccel = pre_commit_disk_cfg.preaccel.clone();
+                        restored_preaccel.write_revision = written_rev.wrapping_add(1).max(1);
+                        disk_cfg.preaccel = restored_preaccel;
+                        if config::save(&state.paths, &disk_cfg).is_ok() {
+                            if let Ok(mut guard) = state.config.write() {
+                                *guard = Arc::new(disk_cfg);
+                            }
+                        } else if let Ok(db) = state.storage.lock() {
+                            // Compensate DB back to the committed post-image if saving config.json
+                            // failed so SQLite and config.json do not diverge.
+                            if let Some(ref w_relay) = written_relay {
+                                let _ = db.upsert_preaccel_relay(w_relay);
+                            }
+                            if !prev_affinities.is_empty()
+                                && let Some(ref old_relay) = prev_relay
+                            {
+                                let _ = db.prune_relay_endpoint_from_affinities(
+                                    &relay.id,
+                                    Some(&old_relay.server),
+                                );
+                            }
                         }
                     }
-                    None => {
-                        let _ = db.delete_preaccel_relay(&relay.id);
-                    }
-                }
-                for aff in &prev_affinities {
-                    let _ = db.upsert_host_relay_affinity(
-                        &aff.host_key,
-                        &aff.relay_ids,
-                        &aff.tested_relay_hosts,
-                    );
+                } else if let Ok(mut guard) = state.config.write() {
+                    *guard = Arc::new(disk_cfg);
                 }
             }
-            if cfg_changed {
-                let _ = config::save(&state.paths, &prev_cfg);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::clone(&prev_cfg);
-                }
-            }
-            sync_tray_and_window_side_effects(&app, &state, &prev_cfg);
+            let live_cfg = state.snapshot_config();
+            sync_tray_and_window_side_effects(&app, &state, &live_cfg);
             let detail = outcome
                 .error
                 .as_deref()
@@ -459,44 +546,87 @@ pub async fn delete_preaccel_relay(
     relay_id: String,
 ) -> Result<bool, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
-    let prev_cfg = state.snapshot_config();
-    let (prev_relay, prev_affinities, deleted, enabled_relay_ids) = {
-        let db = state.storage.lock().map_err(|e| e.to_string())?;
-        let prev = db
-            .get_preaccel_relay(&relay_id)
-            .map_err(|e| e.to_string())?;
-        let deleted = db
-            .delete_preaccel_relay(&relay_id)
-            .map_err(|e| e.to_string())?;
-        let prev_affinities: Vec<HostRelayAffinity> = if deleted {
-            let affected: Vec<HostRelayAffinity> = db
-                .list_host_relay_affinities()
-                .map_err(|e| e.to_string())?
-                .into_values()
-                .filter(|aff| aff.relay_ids.iter().any(|id| id == &relay_id))
-                .collect();
-            if !affected.is_empty() {
-                db.prune_relay_id_from_affinities(&relay_id)
-                    .map_err(|e| e.to_string())?;
-            }
-            affected
+    let (
+        prev_relay,
+        prev_affinities,
+        written_priorities,
+        deleted,
+        pre_commit_disk_cfg,
+        auto_disabled_preaccel,
+        written_rev,
+        written_preaccel_bytes,
+    ) = {
+        let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+            &state.paths.root_data_dir,
+            Duration::from_secs(3),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut latest_disk_cfg = if state.paths.config_path.is_file() {
+            config::load_or_default(&state.paths).map_err(|e| e.to_string())?
         } else {
-            Vec::new()
+            state.clone_config()
         };
-        let enabled_ids: HashSet<String> = db
-            .list_preaccel_relays(true)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-        (prev, prev_affinities, deleted, enabled_ids)
-    };
-    if deleted {
-        let mut cfg = (*prev_cfg).clone();
-        let (cfg_changed, auto_disabled_preaccel) =
-            converge_preaccel_after_relay_mutation(&mut cfg, &enabled_relay_ids);
-        if cfg_changed {
-            if let Err(err) = config::save(&state.paths, &cfg) {
+        let pre_commit_disk_cfg = Arc::new(latest_disk_cfg.clone());
+        let (prev_relay, prev_affinities, written_priorities, deleted, enabled_relay_ids) = {
+            let db = state.storage.lock().map_err(|e| e.to_string())?;
+            let prev = db
+                .get_preaccel_relay(&relay_id)
+                .map_err(|e| e.to_string())?;
+            let deleted = db
+                .delete_preaccel_relay(&relay_id)
+                .map_err(|e| e.to_string())?;
+            let prev_affinities: Vec<HostRelayAffinity> = if deleted {
+                let affected: Vec<HostRelayAffinity> = db
+                    .list_host_relay_affinities()
+                    .map_err(|e| e.to_string())?
+                    .into_values()
+                    .filter(|aff| aff.relay_ids.iter().any(|id| id == &relay_id))
+                    .collect();
+                if !affected.is_empty() {
+                    db.prune_relay_id_from_affinities(&relay_id)
+                        .map_err(|e| e.to_string())?;
+                }
+                affected
+            } else {
+                Vec::new()
+            };
+            let written_priorities = db
+                .list_preaccel_relay_priorities()
+                .map_err(|e| e.to_string())?;
+            let enabled_ids: HashSet<String> = db
+                .list_preaccel_relays(true)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            (
+                prev,
+                prev_affinities,
+                written_priorities,
+                deleted,
+                enabled_ids,
+            )
+        };
+        if !deleted {
+            (
+                prev_relay,
+                prev_affinities,
+                written_priorities,
+                false,
+                pre_commit_disk_cfg,
+                false,
+                0,
+                Vec::new(),
+            )
+        } else {
+            let (_cfg_changed, auto_disabled_preaccel) =
+                converge_preaccel_after_relay_mutation(&mut latest_disk_cfg, &enabled_relay_ids);
+            // Always bump `write_revision` and persist `config.json` even when the deleted relay
+            // wasn't active so reload-rejection rollback can prove cross-process ownership.
+            let written_rev = latest_disk_cfg.preaccel.bump_write_revision();
+            let written_preaccel_bytes =
+                serde_json::to_vec(&latest_disk_cfg.preaccel).map_err(|e| e.to_string())?;
+            if let Err(err) = config::save(&state.paths, &latest_disk_cfg) {
                 if let Ok(db) = state.storage.lock() {
                     if let Some(ref old_relay) = prev_relay {
                         let _ = db.upsert_preaccel_relay(old_relay);
@@ -512,30 +642,84 @@ pub async fn delete_preaccel_relay(
                 return Err(err.to_string());
             }
             if let Ok(mut guard) = state.config.write() {
-                *guard = Arc::new(cfg.clone());
+                *guard = Arc::new(latest_disk_cfg);
             }
+            (
+                prev_relay,
+                prev_affinities,
+                written_priorities,
+                true,
+                pre_commit_disk_cfg,
+                auto_disabled_preaccel,
+                written_rev,
+                written_preaccel_bytes,
+            )
         }
+    };
+    if deleted {
         if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
             if outcome.rejected {
-                if let Ok(db) = state.storage.lock() {
-                    if let Some(ref old_relay) = prev_relay {
-                        let _ = db.upsert_preaccel_relay(old_relay);
-                    }
-                    for aff in &prev_affinities {
-                        let _ = db.upsert_host_relay_affinity(
-                            &aff.host_key,
-                            &aff.relay_ids,
-                            &aff.tested_relay_hosts,
-                        );
+                if let Ok(_cfg_lock) = catcloud_core::process_guard::acquire_config_write_lock(
+                    &state.paths.root_data_dir,
+                    Duration::from_secs(3),
+                ) && state.paths.config_path.is_file()
+                    && let Ok(mut disk_cfg) = config::load_or_default(&state.paths)
+                    && let Ok(disk_preaccel) = serde_json::to_vec(&disk_cfg.preaccel)
+                {
+                    let owns_cfg = disk_cfg.preaccel.write_revision == written_rev
+                        && disk_preaccel == written_preaccel_bytes;
+                    if owns_cfg {
+                        let db_rolled_back = if let Ok(db) = state.storage.lock() {
+                            let cur_prios = db.list_preaccel_relay_priorities().ok();
+                            // Fail closed on SQLite read errors: NEVER collapse `Err(_)` into `None`.
+                            let cur_row_absent = matches!(db.get_preaccel_relay(&relay_id), Ok(None));
+                            let owns_db =
+                                cur_prios.as_deref() == Some(written_priorities.as_slice())
+                                    && cur_row_absent;
+                            if owns_db {
+                                let ok = match prev_relay {
+                                    Some(ref old_relay) => {
+                                        db.upsert_preaccel_relay(old_relay).is_ok()
+                                    }
+                                    None => true,
+                                };
+                                if ok {
+                                    for aff in &prev_affinities {
+                                        let _ = db.upsert_host_relay_affinity(
+                                            &aff.host_key,
+                                            &aff.relay_ids,
+                                            &aff.tested_relay_hosts,
+                                        );
+                                    }
+                                }
+                                ok
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if db_rolled_back {
+                            let mut restored_preaccel = pre_commit_disk_cfg.preaccel.clone();
+                            restored_preaccel.write_revision = written_rev.wrapping_add(1).max(1);
+                            disk_cfg.preaccel = restored_preaccel;
+                            if config::save(&state.paths, &disk_cfg).is_ok() {
+                                if let Ok(mut guard) = state.config.write() {
+                                    *guard = Arc::new(disk_cfg);
+                                }
+                            } else if let Ok(db) = state.storage.lock() {
+                                let _ = db.delete_preaccel_relay(&relay_id);
+                                if !prev_affinities.is_empty() {
+                                    let _ = db.prune_relay_id_from_affinities(&relay_id);
+                                }
+                            }
+                        }
+                    } else if let Ok(mut guard) = state.config.write() {
+                        *guard = Arc::new(disk_cfg);
                     }
                 }
-                if cfg_changed {
-                    let _ = config::save(&state.paths, &prev_cfg);
-                    if let Ok(mut guard) = state.config.write() {
-                        *guard = Arc::clone(&prev_cfg);
-                    }
-                }
-                sync_tray_and_window_side_effects(&app, &state, &prev_cfg);
+                let live_cfg = state.snapshot_config();
+                sync_tray_and_window_side_effects(&app, &state, &live_cfg);
                 let detail = outcome
                     .error
                     .as_deref()
@@ -582,8 +766,6 @@ pub async fn toggle_preaccel_internal(
 ) -> Result<bool, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
     let old_cfg = state.snapshot_config();
-    let old_preaccel_enabled = old_cfg.preaccel.enabled;
-    let old_preaccel_global = old_cfg.preaccel.global_bypass_enabled;
     let mut cfg = (*old_cfg).clone();
     let rt_now = state.snapshot_runtime();
     let core_running = rt_now.running || state.adapter.has_live_controller().await;
@@ -597,13 +779,28 @@ pub async fn toggle_preaccel_internal(
         let enabled_relays = load_enabled_preaccel_relays(state)?;
         if enabled_relays.is_empty() {
             if cfg.preaccel.enabled || cfg.preaccel.global_bypass_enabled {
-                cfg.preaccel.sync_unified_enabled(false);
-                let _ = config::save(&state.paths, &cfg);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::new(cfg.clone());
+                if let Ok(_cfg_lock) = catcloud_core::process_guard::acquire_config_write_lock(
+                    &state.paths.root_data_dir,
+                    Duration::from_secs(3),
+                ) {
+                    let disk_opt = if state.paths.config_path.is_file() {
+                        config::load_or_default(&state.paths).ok()
+                    } else {
+                        Some(cfg.clone())
+                    };
+                    if let Some(mut disk_cfg) = disk_opt {
+                        disk_cfg.preaccel.sync_unified_enabled(false);
+                        disk_cfg.preaccel.bump_write_revision();
+                        if config::save(&state.paths, &disk_cfg).is_ok() {
+                            if let Ok(mut guard) = state.config.write() {
+                                *guard = Arc::new(disk_cfg.clone());
+                            }
+                            cfg = disk_cfg;
+                            sync_tray_and_window_side_effects(app, state, &cfg);
+                            emit_config_updated(app, &cfg);
+                        }
+                    }
                 }
-                sync_tray_and_window_side_effects(app, state, &cfg);
-                emit_config_updated(app, &cfg);
             }
             state.log_app_event(
                 "warning",
@@ -613,18 +810,35 @@ pub async fn toggle_preaccel_internal(
             return Err(NO_ENABLED_RELAY_ERROR.to_string());
         }
 
-        cfg.preaccel.sync_unified_enabled(true);
-        // When user turns ON domestic pre-acceleration while main proxy is OFF ("pure preaccel
-        // standalone mode"), automatically re-enable standalone WinDivert so toggling the master
-        // switch behaves intuitively even if the user previously turned off standalone WinDivert
-        // while running CatCloud's main proxy.
-        if !proxy_active && !cfg.preaccel.standalone_windivert_enabled {
-            cfg.preaccel.standalone_windivert_enabled = true;
-        }
-        config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(cfg.clone());
-        }
+        let (pre_commit_disk_cfg, written_rev, written_preaccel_bytes) = {
+            let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+                &state.paths.root_data_dir,
+                Duration::from_secs(3),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut disk_cfg = if state.paths.config_path.is_file() {
+                config::load_or_default(&state.paths).map_err(|e| e.to_string())?
+            } else {
+                cfg.clone()
+            };
+            let pre_commit = Arc::new(disk_cfg.clone());
+            disk_cfg.preaccel.sync_unified_enabled(true);
+            // When user turns ON domestic pre-acceleration while main proxy is OFF ("pure preaccel
+            // standalone mode"), automatically re-enable standalone WinDivert so toggling the master
+            // switch behaves intuitively even if the user previously turned off standalone WinDivert
+            // while running CatCloud's main proxy.
+            if !proxy_active && !disk_cfg.preaccel.standalone_windivert_enabled {
+                disk_cfg.preaccel.standalone_windivert_enabled = true;
+            }
+            let rev = disk_cfg.preaccel.bump_write_revision();
+            let bytes = serde_json::to_vec(&disk_cfg.preaccel).map_err(|e| e.to_string())?;
+            config::save(&state.paths, &disk_cfg).map_err(|e| e.to_string())?;
+            if let Ok(mut guard) = state.config.write() {
+                *guard = Arc::new(disk_cfg.clone());
+            }
+            cfg = disk_cfg;
+            (pre_commit, rev, bytes)
+        };
 
         // 1. If main proxy core is running, reload it to compile in-core 443 pre-acceleration.
         if core_running {
@@ -709,14 +923,15 @@ pub async fn toggle_preaccel_internal(
                             ),
                         );
                     } else {
-                        let mut rollback = state.clone_config();
-                        rollback.preaccel.enabled = old_preaccel_enabled;
-                        rollback.preaccel.global_bypass_enabled = old_preaccel_global;
-                        rollback.preaccel.reconcile_unified_enabled();
-                        let _ = config::save(&state.paths, &rollback);
-                        if let Ok(mut guard) = state.config.write() {
-                            *guard = Arc::new(rollback.clone());
-                        }
+                        // Roll back directly to the in-lock pre-commit disk preimage (never
+                        // overwriting with stale pre-lock in-memory flags).
+                        let _ = rollback_preaccel_config_if_unmodified(
+                            state,
+                            &pre_commit_disk_cfg,
+                            written_rev,
+                            &written_preaccel_bytes,
+                        );
+                        let rollback = state.snapshot_config();
                         state.log_app_event(
                             "error",
                             "国内提速",
@@ -761,10 +976,24 @@ pub async fn toggle_preaccel_internal(
             }
         }
     } else {
-        cfg.preaccel.sync_unified_enabled(false);
-        config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(cfg.clone());
+        {
+            let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+                &state.paths.root_data_dir,
+                Duration::from_secs(3),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut disk_cfg = if state.paths.config_path.is_file() {
+                config::load_or_default(&state.paths).map_err(|e| e.to_string())?
+            } else {
+                cfg.clone()
+            };
+            disk_cfg.preaccel.sync_unified_enabled(false);
+            disk_cfg.preaccel.bump_write_revision();
+            config::save(&state.paths, &disk_cfg).map_err(|e| e.to_string())?;
+            if let Ok(mut guard) = state.config.write() {
+                *guard = Arc::new(disk_cfg.clone());
+            }
+            cfg = disk_cfg;
         }
         if state.global_preaccel.status().running
             || state.global_preaccel.status().mode == "suspended_for_tun"
@@ -843,21 +1072,34 @@ pub async fn update_global_preaccel_settings(
         .filter(|s| !s.is_empty());
 
     let _cfg_guard = state.config_transition_lock.lock().await;
-    let mut cfg = state.clone_config();
-    cfg.preaccel.global_scope = parsed_scope;
-    cfg.preaccel.global_target_processes = normalized_processes;
-    if let Some(excluded) = normalized_excluded {
-        cfg.preaccel.global_excluded_processes = excluded;
-    }
-    if let Some(standalone_flag) = standalone_windivert_enabled {
-        cfg.preaccel.standalone_windivert_enabled = standalone_flag;
-    }
-    cfg.preaccel.windivert_dir = normalized_dir;
-
-    config::save(&state.paths, &cfg).map_err(|e| format!("保存底层全局提速设置失败：{e}"))?;
-    if let Ok(mut guard) = state.config.write() {
-        *guard = Arc::new(cfg.clone());
-    }
+    let cfg = {
+        let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+            &state.paths.root_data_dir,
+            Duration::from_secs(3),
+        )
+        .map_err(|e| format!("获取跨进程配置写锁失败：{e}"))?;
+        let mut disk_cfg = if state.paths.config_path.is_file() {
+            config::load_or_default(&state.paths).map_err(|e| format!("读取磁盘配置失败：{e}"))?
+        } else {
+            state.clone_config()
+        };
+        disk_cfg.preaccel.global_scope = parsed_scope;
+        disk_cfg.preaccel.global_target_processes = normalized_processes;
+        if let Some(excluded) = normalized_excluded {
+            disk_cfg.preaccel.global_excluded_processes = excluded;
+        }
+        if let Some(standalone_flag) = standalone_windivert_enabled {
+            disk_cfg.preaccel.standalone_windivert_enabled = standalone_flag;
+        }
+        disk_cfg.preaccel.windivert_dir = normalized_dir;
+        disk_cfg.preaccel.bump_write_revision();
+        config::save(&state.paths, &disk_cfg)
+            .map_err(|e| format!("保存底层全局提速设置失败：{e}"))?;
+        if let Ok(mut guard) = state.config.write() {
+            *guard = Arc::new(disk_cfg.clone());
+        }
+        disk_cfg
+    };
 
     let was_running = state.global_preaccel.status().running;
     let rt_now = state.snapshot_runtime();
@@ -2084,12 +2326,40 @@ async fn select_preaccel_relay_locked(
             }
         }
 
-        let mut cfg = (*prev_cfg).clone();
-        apply_preaccel_relay_selection_to_config(&mut cfg, None, Some(target_strategy));
-        config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(cfg.clone());
-        }
+        // Serialize read-modify-save under the short cross-process config write lock and snapshot
+        // `pre_commit_disk_cfg` INSIDE the lock so any L2 rollback restores the exact post-CLI
+        // pre-commit preaccel state rather than a stale pre-await in-memory snapshot.
+        let (pre_commit_disk_cfg, written_rev, written_preaccel_bytes, cfg) = {
+            let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+                &state.paths.root_data_dir,
+                Duration::from_secs(3),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut latest_disk_cfg = if state.paths.config_path.is_file() {
+                config::load_or_default(&state.paths).map_err(|e| e.to_string())?
+            } else {
+                state.clone_config()
+            };
+            let pre_commit_disk_cfg = Arc::new(latest_disk_cfg.clone());
+            apply_preaccel_relay_selection_to_config(
+                &mut latest_disk_cfg,
+                None,
+                Some(target_strategy),
+            );
+            let written_rev = latest_disk_cfg.preaccel.bump_write_revision();
+            let written_preaccel_bytes =
+                serde_json::to_vec(&latest_disk_cfg.preaccel).map_err(|e| e.to_string())?;
+            config::save(&state.paths, &latest_disk_cfg).map_err(|e| e.to_string())?;
+            if let Ok(mut guard) = state.config.write() {
+                *guard = Arc::new(latest_disk_cfg.clone());
+            }
+            (
+                pre_commit_disk_cfg,
+                written_rev,
+                written_preaccel_bytes,
+                latest_disk_cfg,
+            )
+        };
         if state.adapter.has_live_controller().await {
             let mut departed_egresses: Vec<&str> =
                 prev_live_relays.iter().map(String::as_str).collect();
@@ -2112,11 +2382,14 @@ async fn select_preaccel_relay_locked(
                 trigger_reload_if_running_with_options(app, state, true, false).await
             {
                 if outcome.rejected {
-                    let _ = config::save(&state.paths, &prev_cfg);
-                    if let Ok(mut guard) = state.config.write() {
-                        *guard = Arc::clone(&prev_cfg);
-                    }
-                    sync_tray_and_window_side_effects(app, state, &prev_cfg);
+                    let _ = rollback_preaccel_config_if_unmodified(
+                        state,
+                        &pre_commit_disk_cfg,
+                        written_rev,
+                        &written_preaccel_bytes,
+                    );
+                    let live_cfg_after_rb = state.snapshot_config();
+                    sync_tray_and_window_side_effects(app, state, &live_cfg_after_rb);
                     let detail = outcome
                         .error
                         .as_deref()
@@ -2158,6 +2431,15 @@ async fn select_preaccel_relay_locked(
                 )
                 .await;
             }
+        }
+        state.set_preaccel_active_relay_is_auto_failover(false);
+        state.clear_preaccel_smooth_return_grace();
+        state.record_preaccel_auto_switch_at();
+        state.request_preaccel_guard_clear_pin();
+        state.bump_preaccel_manual_selection_epoch();
+        if let Some(prev_id) = prev_cfg.preaccel.active_relay_id.as_deref() {
+            state.reset_relay_low_down_streak(prev_id);
+            state.reset_preaccel_high_priority_healthy_streak(prev_id);
         }
         sync_running_global_preaccel_if_active(state, &cfg).await;
         state.log_app_event(
@@ -2230,31 +2512,84 @@ async fn select_preaccel_relay_locked(
         }
     }
 
-    let prev_priorities: Option<Vec<(String, i32)>> = if promote_priority {
-        let db = state.storage.lock().map_err(|e| e.to_string())?;
-        let snap = db
-            .list_preaccel_relay_priorities()
-            .map_err(|e| e.to_string())?;
-        db.promote_preaccel_relay_to_top_atomic(&relay.id)
-            .map_err(|e| e.to_string())?;
-        Some(snap)
-    } else {
-        None
-    };
-
-    let mut cfg = (*prev_cfg).clone();
-    let switched_from_lb = apply_preaccel_relay_selection_to_config(&mut cfg, Some(&relay), None);
-    if let Err(err) = config::save(&state.paths, &cfg) {
-        if let Some(ref snap) = prev_priorities {
-            if let Ok(db) = state.storage.lock() {
-                let _ = db.restore_preaccel_relay_priorities_atomic(snap);
+    // Hold the short cross-process config write lock ONLY across the DB priority promotion +
+    // `config.json` revision commit (released strictly before awaiting controller reload), and
+    // snapshot `pre_commit_disk_cfg` INSIDE the lock so rollback never reverts a newer CLI commit.
+    let (
+        pre_commit_disk_cfg,
+        prev_priorities,
+        written_priorities,
+        written_rev,
+        written_preaccel_bytes,
+        cfg,
+        switched_from_lb,
+    ) = {
+        let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+            &state.paths.root_data_dir,
+            Duration::from_secs(3),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut latest_disk_cfg = if state.paths.config_path.is_file() {
+            config::load_or_default(&state.paths).map_err(|e| e.to_string())?
+        } else {
+            state.clone_config()
+        };
+        let pre_commit_disk_cfg = Arc::new(latest_disk_cfg.clone());
+        let (prev_priorities, written_priorities) = {
+            let db = state.storage.lock().map_err(|e| e.to_string())?;
+            // Re-validate existence & enabled state INSIDE the write-locked DB critical section so
+            // a concurrent edit/disable/delete while awaiting controller probes cannot leave a
+            // stale `active_relay_id` in `config.json`.
+            let live_target = db
+                .get_preaccel_relay(&relay.id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("未找到指定国内中转（{}）", relay.id))?;
+            if !live_target.enabled {
+                return Err(format!(
+                    "国内中转「{}」已禁用，请先启用后再设为首选",
+                    live_target.name
+                ));
             }
+            if promote_priority {
+                let snap = db
+                    .list_preaccel_relay_priorities()
+                    .map_err(|e| e.to_string())?;
+                let updated = db
+                    .promote_preaccel_relay_to_top_atomic(&relay.id)
+                    .map_err(|e| e.to_string())?;
+                let next_priorities: Vec<(String, i32)> =
+                    updated.into_iter().map(|r| (r.id, r.priority)).collect();
+                (Some(snap), Some(next_priorities))
+            } else {
+                (None, None)
+            }
+        };
+        let switched_from_lb =
+            apply_preaccel_relay_selection_to_config(&mut latest_disk_cfg, Some(&relay), None);
+        let written_rev = latest_disk_cfg.preaccel.bump_write_revision();
+        let written_preaccel_bytes =
+            serde_json::to_vec(&latest_disk_cfg.preaccel).map_err(|e| e.to_string())?;
+        if let Err(err) = config::save(&state.paths, &latest_disk_cfg) {
+            if let Some(ref snap) = prev_priorities {
+                if let Ok(db) = state.storage.lock() {
+                    let _ = db.restore_preaccel_relay_priorities_atomic(snap);
+                }
+            }
+            return Err(err.to_string());
         }
-        return Err(err.to_string());
-    }
-    if let Ok(mut guard) = state.config.write() {
-        *guard = Arc::new(cfg.clone());
-    }
+        if let Ok(mut guard) = state.config.write() {
+            *guard = Arc::new(latest_disk_cfg.clone());
+        }
+        (
+            pre_commit_disk_cfg,
+            prev_priorities,
+            written_priorities,
+            written_rev,
+            written_preaccel_bytes,
+            latest_disk_cfg,
+            switched_from_lb,
+        )
+    };
     if state.adapter.has_live_controller().await {
         // Trigger L2 hot reload (`allow_l3_restart = false`) so `PREACCEL_FALLBACK_GROUP` promotes
         // this relay to index 0 while `PREACCEL_SELECT_GROUP` continues pointing to
@@ -2276,16 +2611,16 @@ async fn select_preaccel_relay_locked(
             trigger_reload_if_running_with_options(app, state, true, false).await
         {
             if outcome.rejected {
-                if let Some(ref snap) = prev_priorities {
-                    if let Ok(db) = state.storage.lock() {
-                        let _ = db.restore_preaccel_relay_priorities_atomic(snap);
-                    }
-                }
-                let _ = config::save(&state.paths, &prev_cfg);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::clone(&prev_cfg);
-                }
-                sync_tray_and_window_side_effects(app, state, &prev_cfg);
+                let _ = rollback_preaccel_manual_selection_if_unmodified(
+                    state,
+                    &pre_commit_disk_cfg,
+                    written_rev,
+                    &written_preaccel_bytes,
+                    prev_priorities.as_deref(),
+                    written_priorities.as_deref(),
+                );
+                let live_cfg_after_rb = state.snapshot_config();
+                sync_tray_and_window_side_effects(app, state, &live_cfg_after_rb);
                 let detail = outcome
                     .error
                     .as_deref()
@@ -2303,8 +2638,25 @@ async fn select_preaccel_relay_locked(
                 catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
                 catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME,
             )
-            .await.is_ok() {
+            .await
+            .is_ok()
+        {
             state.bump_route_selection();
+        }
+        let post_sel =
+            resolve_live_preaccel_selection(state, &enabled_relays, &id_to_proxy_name).await;
+        match post_sel {
+            LivePreAccelSelection::FallbackSingleRelay(actual_name) => {
+                state
+                    .chain_runtime
+                    .sync_active_relay_selection_only(actual_name, false);
+            }
+            LivePreAccelSelection::DirectSelectedRelay(actual_name) => {
+                state
+                    .chain_runtime
+                    .sync_active_relay_selection_only(actual_name, true);
+            }
+            _ => {}
         }
         if prev_was_degraded_direct
             && !faulty_departed
@@ -2324,6 +2676,18 @@ async fn select_preaccel_relay_locked(
             .await;
         }
     }
+    state.set_preaccel_active_relay_is_auto_failover(false);
+    state.clear_preaccel_smooth_return_grace();
+    state.record_preaccel_auto_switch_at();
+    state.request_preaccel_guard_clear_pin();
+    state.bump_preaccel_manual_selection_epoch();
+    state
+        .chain_runtime
+        .clear_relay_blackhole_sample(&new_proxy_name);
+    if let Some(prev_id) = prev_cfg.preaccel.active_relay_id.as_deref() {
+        state.reset_preaccel_high_priority_healthy_streak(prev_id);
+    }
+    state.reset_preaccel_high_priority_healthy_streak(&relay.id);
     sync_running_global_preaccel_if_active(state, &cfg).await;
     let mode_note = if switched_from_lb {
         "（已从多云均衡切为主备置顶模式，保留其余中转与直连自动兜底；可随时一键切回多云均衡）"
@@ -2394,7 +2758,8 @@ pub(crate) struct PreAccelFailoverResult {
 
 /// Optional same-batch throughput context forwarded from `pool_maintenance` so failover decisions
 /// distinguish true single-relay collapse from batch-wide sub-threshold throttling (covering both
-/// shared directional ceilings AND cross-directional sub-3M pairs).
+/// shared directional ceilings AND cross-directional sub-3M pairs), and allow smooth return to a
+/// clearly faster or consistently full-health higher-priority relay without severing live streams.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RelayBatchFailoverContext {
     /// Relay IDs verified bidirectionally healthy (`up >= 3.0 Mbps && down >= 3.0 Mbps`) in THIS
@@ -2406,6 +2771,438 @@ pub(crate) struct RelayBatchFailoverContext {
     /// True when `>= 2` comparable two-hop (`chain_ok`) relays were measured in THIS batch and
     /// NONE achieved bidirectional health (`up >= 3.0 && down >= 3.0`).
     pub batch_no_fresh_bidirectional_healthy: bool,
+    /// Fresh same-batch two-hop `(up_mbps, down_mbps)` readings for comparable relays (`chain_ok`
+    /// with positive finite bidirectional speeds).
+    pub fresh_e2e_speeds: HashMap<String, (f64, f64)>,
+    /// Fresh same-batch direct domestic RTT (ms) readings keyed by relay ID.
+    pub fresh_direct_rtt_ms: HashMap<String, f64>,
+    /// Relay IDs held under first-round moderate download-only debounce in THIS batch
+    /// (`HoldBaselineForDebounce`), preventing Channel A from using unconfirmed raw dips as the
+    /// active relay baseline.
+    pub debounced_this_batch_relay_ids: HashSet<String>,
+    /// Relay IDs whose `UpdateE2e` DB write actually succeeded in THIS batch.
+    pub committed_e2e_relay_ids: HashSet<String>,
+    /// Secret-free dial identity fingerprints (`preaccel_relay_endpoint_fingerprint`) for relays
+    /// whose measurements were committed in THIS batch, allowing consumers (`ctrl.rs`) to reject
+    /// stale batch evidence if credentials/TLS/endpoint changed right after SQL commit.
+    pub committed_relay_dial_fps: HashMap<String, String>,
+    /// Relay IDs whose non-debouncing bidirectional full-health (`>= 6.0 Mbps` both ways) DB write
+    /// actually succeeded in THIS batch.
+    pub committed_full_blood_relay_ids: HashSet<String>,
+    /// When `true` (set by `pool_maintenance`), smooth-return selection requires candidates to
+    /// belong to `committed_e2e_relay_ids` (and Channel B to `committed_full_blood_relay_ids`).
+    pub enforce_committed_e2e_set: bool,
+}
+
+/// Minimum anti-ping-pong cooldown (15 minutes) between automatic domestic pre-acceleration relay
+/// switches and smooth higher-priority return.
+pub(crate) const PREACCEL_SMOOTH_RETURN_COOLDOWN: Duration = Duration::from_secs(900);
+
+/// Channel A ("clearly faster"): higher-priority candidate must reach at least 8.0 Mbps both ways.
+pub(crate) const PREACCEL_SMOOTH_RETURN_STRONG_MIN_MBPS: f64 = 8.0;
+
+/// Channel A ("clearly faster"): current active relay's weaker direction must be below 6.0 Mbps.
+pub(crate) const PREACCEL_SMOOTH_RETURN_CURRENT_WEAK_MAX_MBPS: f64 = 6.0;
+
+/// Channel A ("clearly faster"): candidate's weaker direction must be at least 2.0x current's.
+pub(crate) const PREACCEL_SMOOTH_RETURN_RATIO_MULTIPLIER: f64 = 2.0;
+
+/// Channel B ("sustained full health"): higher-priority candidate must reach >= 6.0 Mbps both ways
+/// for `PREACCEL_SMOOTH_RETURN_STREAK_REQUIRED` consecutive non-debouncing background batches.
+pub(crate) const PREACCEL_SMOOTH_RETURN_FULL_BLOOD_MIN_MBPS: f64 = 6.0;
+pub(crate) const PREACCEL_SMOOTH_RETURN_STREAK_REQUIRED: u32 = 2;
+
+/// Maximum domestic direct RTT (ms) allowed for a smooth higher-priority return candidate.
+pub(crate) const PREACCEL_SMOOTH_RETURN_MAX_RTT_MS: f64 = 60.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreAccelSmoothReturnReason {
+    HigherPriorityClearlyFaster,
+    HigherPrioritySustainedHealthy,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PreAccelSmoothReturnCandidate {
+    pub relay_id: String,
+    pub reason: PreAccelSmoothReturnReason,
+    pub cand_up_mbps: f64,
+    pub cand_down_mbps: f64,
+    pub cur_up_mbps: Option<f64>,
+    pub cur_down_mbps: Option<f64>,
+    pub healthy_streak: u32,
+}
+
+/// Pure selector deciding whether a strictly higher-priority (`cand.priority < current.priority`)
+/// enabled domestic relay should smoothly reclaim `cfg.preaccel.active_relay_id` without draining
+/// existing connections:
+/// - Strictly respects `cooldown_elapsed` (15m), excludes `debouncing_relay_ids`, degraded relays,
+///   and `blackholed_relay_names`, and requires fresh direct RTT `< 60 ms`.
+/// - Never overrides explicit user manual `select`/`reorder` because those atomically promote the
+///   chosen relay to `priority == 1` (lowest numeric value, so no strictly higher priority exists).
+/// - Channel A (`HigherPriorityClearlyFaster`): candidate measured `>= 8/8 Mbps` in THIS batch
+///   while current active relay was ALSO measured in THIS batch with `min(up, down) < 6.0 Mbps`
+///   and `cand_min >= 2.0 * cur_min`.
+/// - Channel B (`HigherPrioritySustainedHealthy`): candidate measured `>= 6/6 Mbps` in THIS batch
+///   with `healthy_streak >= 2` consecutive non-debouncing healthy rounds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_smooth_higher_priority_return_relay(
+    enabled_relays: &[PreAccelRelay],
+    id_to_proxy_name: &HashMap<String, String>,
+    current_primary: &PreAccelRelay,
+    debouncing_relay_ids: &HashSet<String>,
+    blackholed_relay_names: &HashSet<String>,
+    healthy_streaks: &HashMap<String, u32>,
+    batch_ctx: &RelayBatchFailoverContext,
+    cooldown_elapsed: bool,
+) -> Option<PreAccelSmoothReturnCandidate> {
+    if !cooldown_elapsed || batch_ctx.batch_no_fresh_bidirectional_healthy {
+        return None;
+    }
+
+    let cur_dial_matches = batch_ctx
+        .committed_relay_dial_fps
+        .get(&current_primary.id)
+        .is_none_or(|fp| fp == &crate::commands::preaccel_relay_endpoint_fingerprint(current_primary));
+    let cur_fresh_pair = if cur_dial_matches {
+        batch_ctx
+            .fresh_e2e_speeds
+            .get(&current_primary.id)
+            .copied()
+            .filter(|(u, d)| u.is_finite() && d.is_finite() && *u > 0.0 && *d > 0.0)
+    } else {
+        None
+    };
+    let current_is_debouncing = debouncing_relay_ids.contains(&current_primary.id)
+        || batch_ctx
+            .debounced_this_batch_relay_ids
+            .contains(&current_primary.id);
+    // While the active lower-priority relay is under first-round low-down debounce observation,
+    // suspend BOTH Channel A and Channel B until the next round confirms whether the active relay
+    // actually degraded (prevents Channel B from comparing against an unconfirmed single-round dip
+    // and regressing off a fast active relay).
+    if current_is_debouncing {
+        return None;
+    }
+    let cur_ref_pair = cur_fresh_pair.or_else(|| {
+        let u = current_primary
+            .last_up_mbps
+            .or(current_primary.last_mbps)
+            .filter(|v| v.is_finite() && *v > 0.0)?;
+        let d = current_primary
+            .last_down_mbps
+            .filter(|v| v.is_finite() && *v > 0.0)?;
+        Some((u, d))
+    });
+
+    let mut higher_candidates: Vec<&PreAccelRelay> = enabled_relays
+        .iter()
+        .filter(|r| r.enabled && r.id != current_primary.id && r.priority < current_primary.priority)
+        .collect();
+    higher_candidates.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+
+    for cand in higher_candidates {
+        if debouncing_relay_ids.contains(&cand.id)
+            || batch_ctx.debounced_this_batch_relay_ids.contains(&cand.id)
+            || is_relay_degraded_in_pool(cand, enabled_relays)
+        {
+            continue;
+        }
+        if batch_ctx.enforce_committed_e2e_set
+            && !batch_ctx.committed_e2e_relay_ids.contains(&cand.id)
+        {
+            continue;
+        }
+        if let Some(committed_fp) = batch_ctx.committed_relay_dial_fps.get(&cand.id)
+            && committed_fp != &crate::commands::preaccel_relay_endpoint_fingerprint(cand)
+        {
+            continue;
+        }
+        let compiled_name = id_to_proxy_name
+            .get(&cand.id)
+            .map(String::as_str)
+            .unwrap_or(cand.name.trim());
+        if blackholed_relay_names.contains(compiled_name) {
+            continue;
+        }
+        if !batch_ctx.fresh_healthy_relay_ids.contains(&cand.id) {
+            continue;
+        }
+        let Some(&(cand_up, cand_down)) = batch_ctx.fresh_e2e_speeds.get(&cand.id) else {
+            continue;
+        };
+        if !cand_up.is_finite() || !cand_down.is_finite() {
+            continue;
+        }
+        // Strictly require a fresh same-batch domestic direct RTT (never fall back to stale DB
+        // `last_probe_ms` which could mask a relay that failed direct probing in this batch).
+        let direct_rtt = batch_ctx
+            .fresh_direct_rtt_ms
+            .get(&cand.id)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        if !direct_rtt.is_some_and(|ms| ms < PREACCEL_SMOOTH_RETURN_MAX_RTT_MS) {
+            continue;
+        }
+
+        let cand_min = cand_up.min(cand_down);
+        let streak = healthy_streaks.get(&cand.id).copied().unwrap_or(0);
+
+        // Channel A: clearly faster than currently active lower-priority relay in this same batch.
+        // Disabled while the active relay is under first-round low-down debounce so a single dip
+        // held for confirmation can never be bypassed via Channel A.
+        if !current_is_debouncing
+            && cand_up >= PREACCEL_SMOOTH_RETURN_STRONG_MIN_MBPS
+            && cand_down >= PREACCEL_SMOOTH_RETURN_STRONG_MIN_MBPS
+            && let Some((cur_up, cur_down)) = cur_fresh_pair
+        {
+            let cur_min = cur_up.min(cur_down);
+            if cur_min < PREACCEL_SMOOTH_RETURN_CURRENT_WEAK_MAX_MBPS
+                && cand_min >= cur_min * PREACCEL_SMOOTH_RETURN_RATIO_MULTIPLIER
+            {
+                return Some(PreAccelSmoothReturnCandidate {
+                    relay_id: cand.id.clone(),
+                    reason: PreAccelSmoothReturnReason::HigherPriorityClearlyFaster,
+                    cand_up_mbps: cand_up,
+                    cand_down_mbps: cand_down,
+                    cur_up_mbps: Some(cur_up),
+                    cur_down_mbps: Some(cur_down),
+                    healthy_streak: streak,
+                });
+            }
+        }
+
+        // Channel B: sustained bidirectional full health across >= 2 consecutive background
+        // batches (must have committed full-health in THIS batch AND have a valid active-relay
+        // reference speed proving no material speed regression: `cand_min + 1.0 >= cur_min * 0.85`).
+        let committed_full_blood_ok = !batch_ctx.enforce_committed_e2e_set
+            || batch_ctx.committed_full_blood_relay_ids.contains(&cand.id);
+        let no_material_regression = cur_ref_pair.is_some_and(|(cur_up, cur_down)| {
+            let cur_min = cur_up.min(cur_down);
+            cand_min + 1.0 >= cur_min * 0.85
+        });
+        if committed_full_blood_ok
+            && no_material_regression
+            && cand_up >= PREACCEL_SMOOTH_RETURN_FULL_BLOOD_MIN_MBPS
+            && cand_down >= PREACCEL_SMOOTH_RETURN_FULL_BLOOD_MIN_MBPS
+            && streak >= PREACCEL_SMOOTH_RETURN_STREAK_REQUIRED
+        {
+            return Some(PreAccelSmoothReturnCandidate {
+                relay_id: cand.id.clone(),
+                reason: PreAccelSmoothReturnReason::HigherPrioritySustainedHealthy,
+                cand_up_mbps: cand_up,
+                cand_down_mbps: cand_down,
+                cur_up_mbps: cur_ref_pair.map(|(u, _)| u),
+                cur_down_mbps: cur_ref_pair.map(|(_, d)| d),
+                healthy_streak: streak,
+            });
+        }
+    }
+
+    None
+}
+
+fn snapshot_enabled_relay_order_and_fps(relays: &[PreAccelRelay]) -> Vec<(String, i32, String)> {
+    relays
+        .iter()
+        .map(|r| {
+            (
+                r.id.clone(),
+                r.priority,
+                crate::commands::state::preaccel_relay_endpoint_fingerprint(r),
+            )
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreAccelRollbackOutcome {
+    RolledBack,
+    SupersededByExternalWrite,
+    Failed,
+}
+
+/// Fail-closed detection of external disk `config.json` or SQLite relay priority/endpoint mutations
+/// while desktop awaited controller RPCs. Any read/lock/serialization error fails closed (`true`)
+/// so a stale background batch can NEVER clobber external user/CLI writes (including non-routing
+/// preaccel edits such as `probe_url` or `skip_443_native`).
+fn preaccel_disk_or_db_changed_externally(
+    state: &AppState,
+    prev_cfg: &AppConfig,
+    expected_relay_order: &[(String, i32, String)],
+) -> bool {
+    let Ok(disk_cfg) = config::load_or_default(&state.paths) else {
+        return true;
+    };
+    let (Ok(disk_preaccel), Ok(prev_preaccel)) = (
+        serde_json::to_vec(&disk_cfg.preaccel),
+        serde_json::to_vec(&prev_cfg.preaccel),
+    ) else {
+        return true;
+    };
+    if disk_preaccel != prev_preaccel {
+        return true;
+    }
+    let Ok(db) = state.storage.lock() else {
+        return true;
+    };
+    let Ok(mut current_relays) = db.list_preaccel_relays(true) else {
+        return true;
+    };
+    current_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    snapshot_enabled_relay_order_and_fps(&current_relays) != expected_relay_order
+}
+
+/// Atomically re-read the latest on-disk `config.json` under the short cross-process config write
+/// lock, verify fail-closed that neither `preaccel` (including `write_revision`) nor SQLite
+/// enabled relay order/dial-identities changed externally, apply ONLY our owned relay selection
+/// fields on top of the latest disk config (preserving any concurrent non-preaccel edits), bump
+/// `write_revision`, save, and return `(committed_cfg, written_rev, written_preaccel_bytes)`.
+fn commit_preaccel_auto_selection_if_unmodified(
+    state: &AppState,
+    prev_cfg: &AppConfig,
+    expected_relay_order: &[(String, i32, String)],
+    target_relay: &PreAccelRelay,
+) -> Result<Option<(AppConfig, u64, Vec<u8>)>, String> {
+    let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+        &state.paths.root_data_dir,
+        Duration::from_secs(3),
+    )
+    .map_err(|e| e.to_string())?;
+    if preaccel_disk_or_db_changed_externally(state, prev_cfg, expected_relay_order) {
+        return Ok(None);
+    }
+    let mut latest_disk_cfg = config::load_or_default(&state.paths).map_err(|e| e.to_string())?;
+    if latest_disk_cfg.preaccel.write_revision != prev_cfg.preaccel.write_revision {
+        return Ok(None);
+    }
+    let (Ok(disk_preaccel), Ok(prev_preaccel)) = (
+        serde_json::to_vec(&latest_disk_cfg.preaccel),
+        serde_json::to_vec(&prev_cfg.preaccel),
+    ) else {
+        return Ok(None);
+    };
+    if disk_preaccel != prev_preaccel {
+        return Ok(None);
+    }
+    apply_preaccel_relay_selection_to_config(&mut latest_disk_cfg, Some(target_relay), None);
+    let written_rev = latest_disk_cfg.preaccel.bump_write_revision();
+    let written_preaccel_bytes =
+        serde_json::to_vec(&latest_disk_cfg.preaccel).map_err(|e| e.to_string())?;
+    config::save(&state.paths, &latest_disk_cfg).map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = state.config.write() {
+        *guard = Arc::new(latest_disk_cfg.clone());
+    }
+    Ok(Some((latest_disk_cfg, written_rev, written_preaccel_bytes)))
+}
+
+/// Roll back disk `config.json`'s `preaccel` section to `prev_cfg.preaccel` under the short
+/// cross-process config write lock ONLY when on-disk `preaccel.write_revision == written_rev` AND
+/// full serialized `preaccel` bytes still equal `written_preaccel_bytes` (preserving concurrent
+/// non-preaccel edits and advancing `write_revision` monotonically).
+fn rollback_preaccel_config_if_unmodified(
+    state: &AppState,
+    prev_cfg: &Arc<AppConfig>,
+    written_rev: u64,
+    written_preaccel_bytes: &[u8],
+) -> PreAccelRollbackOutcome {
+    let Ok(_cfg_lock) = catcloud_core::process_guard::acquire_config_write_lock(
+        &state.paths.root_data_dir,
+        Duration::from_secs(3),
+    ) else {
+        return PreAccelRollbackOutcome::Failed;
+    };
+    if !state.paths.config_path.is_file() {
+        return PreAccelRollbackOutcome::Failed;
+    }
+    let Ok(mut disk_cfg) = config::load_or_default(&state.paths) else {
+        return PreAccelRollbackOutcome::Failed;
+    };
+    let Ok(disk_preaccel) = serde_json::to_vec(&disk_cfg.preaccel) else {
+        return PreAccelRollbackOutcome::Failed;
+    };
+    if disk_cfg.preaccel.write_revision != written_rev || disk_preaccel != written_preaccel_bytes {
+        if let Ok(mut guard) = state.config.write() {
+            *guard = Arc::new(disk_cfg);
+        }
+        return PreAccelRollbackOutcome::SupersededByExternalWrite;
+    }
+    let mut restored_preaccel = prev_cfg.preaccel.clone();
+    restored_preaccel.write_revision = written_rev.wrapping_add(1).max(1);
+    disk_cfg.preaccel = restored_preaccel;
+    if config::save(&state.paths, &disk_cfg).is_err() {
+        return PreAccelRollbackOutcome::Failed;
+    }
+    if let Ok(mut guard) = state.config.write() {
+        *guard = Arc::new(disk_cfg);
+    }
+    PreAccelRollbackOutcome::RolledBack
+}
+
+/// Conditional cross-process-locked rollback for manual desktop relay selection (including optional
+/// SQLite priority promotion): rolls back SQLite priorities FIRST and aborts without writing
+/// `config.json` on DB failure to avoid split-brain state, while preserving concurrent non-preaccel
+/// edits and never clobbering newer external preaccel commits.
+fn rollback_preaccel_manual_selection_if_unmodified(
+    state: &AppState,
+    prev_cfg: &Arc<AppConfig>,
+    written_rev: u64,
+    written_preaccel_bytes: &[u8],
+    prev_priorities: Option<&[(String, i32)]>,
+    written_priorities: Option<&[(String, i32)]>,
+) -> PreAccelRollbackOutcome {
+    let Ok(_cfg_lock) = catcloud_core::process_guard::acquire_config_write_lock(
+        &state.paths.root_data_dir,
+        Duration::from_secs(3),
+    ) else {
+        return PreAccelRollbackOutcome::Failed;
+    };
+    if !state.paths.config_path.is_file() {
+        return PreAccelRollbackOutcome::Failed;
+    }
+    let Ok(mut disk_cfg) = config::load_or_default(&state.paths) else {
+        return PreAccelRollbackOutcome::Failed;
+    };
+    let Ok(disk_preaccel) = serde_json::to_vec(&disk_cfg.preaccel) else {
+        return PreAccelRollbackOutcome::Failed;
+    };
+    if disk_cfg.preaccel.write_revision != written_rev || disk_preaccel != written_preaccel_bytes {
+        if let Ok(mut guard) = state.config.write() {
+            *guard = Arc::new(disk_cfg);
+        }
+        return PreAccelRollbackOutcome::SupersededByExternalWrite;
+    }
+    if let (Some(prev_p), Some(written_p)) = (prev_priorities, written_priorities) {
+        let Ok(db) = state.storage.lock() else {
+            return PreAccelRollbackOutcome::Failed;
+        };
+        let Ok(cur_p) = db.list_preaccel_relay_priorities() else {
+            return PreAccelRollbackOutcome::Failed;
+        };
+        if cur_p != written_p {
+            if let Ok(mut guard) = state.config.write() {
+                *guard = Arc::new(disk_cfg);
+            }
+            return PreAccelRollbackOutcome::SupersededByExternalWrite;
+        }
+        if db.restore_preaccel_relay_priorities_atomic(prev_p).is_err() {
+            return PreAccelRollbackOutcome::Failed;
+        }
+    }
+    let mut restored_preaccel = prev_cfg.preaccel.clone();
+    restored_preaccel.write_revision = written_rev.wrapping_add(1).max(1);
+    disk_cfg.preaccel = restored_preaccel;
+    if config::save(&state.paths, &disk_cfg).is_err() {
+        if let Some(written_p) = written_priorities {
+            if let Ok(db) = state.storage.lock() {
+                let _ = db.restore_preaccel_relay_priorities_atomic(written_p);
+            }
+        }
+        return PreAccelRollbackOutcome::Failed;
+    }
+    if let Ok(mut guard) = state.config.write() {
+        *guard = Arc::new(disk_cfg);
+    }
+    PreAccelRollbackOutcome::RolledBack
 }
 
 /// Resolve the effective primary domestic relay for automatic failover:
@@ -2571,6 +3368,7 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
             fresh_healthy_relay_ids: HashSet::new(),
             moderate_non_collapsed_relay_ids: soft_hold_relay_ids,
             batch_no_fresh_bidirectional_healthy: true,
+            ..Default::default()
         })
     } else {
         None
@@ -2592,13 +3390,14 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let pre_await_relay_snapshot = snapshot_enabled_relay_order_and_fps(&enabled_relays);
     let host_selection = select_physical_host_relays(&enabled_relays);
-    let in_two_layer_lb = explicit_active_id.is_none()
-        && host_selection.distinct_host_count >= 2
-        && matches!(
-            prev_cfg.preaccel.dispatch_strategy,
-            PreAccelDispatchStrategy::Auto | PreAccelDispatchStrategy::LoadBalance
-        );
+    let in_two_layer_lb = crate::commands::tray_runtime::is_preaccel_pool_lb_effective(
+        prev_cfg.preaccel.dispatch_strategy,
+        explicit_active_id,
+        &enabled_relays,
+        host_selection.distinct_host_count,
+    );
 
     let id_to_proxy_name = build_compiled_preaccel_relay_id_to_name(&enabled_relays);
     let live_selection =
@@ -2702,22 +3501,32 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
         .unwrap_or_else(|| "吞吐或延迟劣化".to_string());
     let backup_brief = format_relay_health_brief(best_relay);
 
-    let mut cfg = (*prev_cfg).clone();
-    apply_preaccel_relay_selection_to_config(&mut cfg, Some(best_relay), None);
-    if let Err(err) = config::save(&state.paths, &cfg) {
-        state.log_app_event(
-            "warning",
-            "国内提速",
-            &format!(
-                "{trigger_source}检测到主力中转「{}」劣化（{degradation_reason}），自动切备至「{}」保存配置失败：{err}",
-                current_primary.name, best_relay.name
-            ),
-        );
-        return None;
-    }
-    if let Ok(mut guard) = state.config.write() {
-        *guard = Arc::new(cfg.clone());
-    }
+    let (cfg, written_rev, written_preaccel_bytes) = match commit_preaccel_auto_selection_if_unmodified(
+        state,
+        &prev_cfg,
+        &pre_await_relay_snapshot,
+        best_relay,
+    ) {
+        Ok(Some(triple)) => triple,
+        Ok(None) => {
+            tracing::info!(
+                trigger_source,
+                "domestic preaccel config/relay order changed externally during auto-failover; aborting stale batch write"
+            );
+            return None;
+        }
+        Err(err) => {
+            state.log_app_event(
+                "warning",
+                "国内提速",
+                &format!(
+                    "{trigger_source}检测到主力中转「{}」劣化（{degradation_reason}），自动切备至「{}」保存配置失败：{err}",
+                    current_primary.name, best_relay.name
+                ),
+            );
+            return None;
+        }
+    };
 
     let prev_was_degraded_direct = is_live_preaccel_on_degraded_direct(state).await;
     let prev_live_selected = if state.adapter.has_live_controller().await {
@@ -2820,11 +3629,23 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
             trigger_reload_if_running_with_options(app, state, true, false).await
         {
             if outcome.rejected {
-                let _ = config::save(&state.paths, &prev_cfg);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::clone(&prev_cfg);
+                let rb_outcome = rollback_preaccel_config_if_unmodified(
+                    state,
+                    &prev_cfg,
+                    written_rev,
+                    &written_preaccel_bytes,
+                );
+                let live_cfg_after_rb = state.snapshot_config();
+                sync_tray_and_window_side_effects(app, state, &live_cfg_after_rb);
+                // If an external CLI/GUI write superseded our batch while L2 reload was running,
+                // abort immediately without falling through into emergency backup pinning!
+                if rb_outcome == PreAccelRollbackOutcome::SupersededByExternalWrite {
+                    tracing::info!(
+                        trigger_source,
+                        "external preaccel write superseded rejected auto-failover batch; skipping emergency pin"
+                    );
+                    return None;
                 }
-                sync_tray_and_window_side_effects(app, state, &prev_cfg);
                 // If an earlier tick already emergency-pinned the live controller onto this exact
                 // healthy backup relay, stay quiet and idempotent instead of bumping route
                 // generations or spamming duplicate warning logs every maintenance cycle.
@@ -2924,7 +3745,7 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
                             true,
                         );
                     }
-                    sync_running_global_preaccel_if_active(state, &prev_cfg).await;
+                    sync_running_global_preaccel_if_active(state, &live_cfg_after_rb).await;
                     state.log_app_event(
                         "warning",
                         "国内提速",
@@ -2933,6 +3754,12 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
                             current_primary.name, best_relay.name
                         ),
                     );
+                    state.reset_relay_low_down_streak(&current_primary.id);
+                    state.reset_preaccel_high_priority_healthy_streak(&current_primary.id);
+                    state.reset_preaccel_high_priority_healthy_streak(&best_relay.id);
+                    state.clear_preaccel_smooth_return_grace();
+                    state.set_preaccel_active_relay_is_auto_failover(false);
+                    state.record_preaccel_auto_switch_at();
                     emit_runtime_snapshot(app, state);
                     return Some(PreAccelFailoverResult {
                         departed_relay_id: current_primary.id.clone(),
@@ -3033,8 +3860,16 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
     }
 
     state.reset_relay_low_down_streak(&current_primary.id);
+    state.reset_preaccel_high_priority_healthy_streak(&current_primary.id);
+    state.reset_preaccel_high_priority_healthy_streak(&best_relay.id);
+    state.clear_preaccel_smooth_return_grace();
+    let is_non_top_backup = enabled_relays
+        .first()
+        .is_some_and(|top| top.id != best_relay.id);
+    state.set_preaccel_active_relay_is_auto_failover(is_non_top_backup);
     for rid in &extra_degraded_live_relay_ids {
         state.reset_relay_low_down_streak(rid);
+        state.reset_preaccel_high_priority_healthy_streak(rid);
     }
     if in_two_layer_lb {
         for r in &host_selection.primary_host_relays {
@@ -3088,6 +3923,7 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
             current_primary.name, best_relay.name
         ),
     );
+    state.record_preaccel_auto_switch_at();
     sync_tray_and_window_side_effects(app, state, &cfg);
     emit_config_updated(app, &cfg);
     emit_relays_updated(app);
@@ -3095,6 +3931,364 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
     Some(PreAccelFailoverResult {
         departed_relay_id: current_primary.id.clone(),
         selected_relay_id: best_relay.id.clone(),
+    })
+}
+
+/// Smoothly return `cfg.preaccel.active_relay_id` from a lower-priority failover backup to a
+/// strictly higher-priority (`priority ASC`) enabled domestic relay once fresh same-batch E2E
+/// throughput proves the higher-priority relay is clearly faster (Channel A) or consistently
+/// full-health across 2+ batches (Channel B).
+///
+/// Strictly zero-disruption:
+/// - Never alters DB `priority` ordering (only updates `cfg.preaccel.active_relay_id`);
+/// - Never runs while two-layer LB is active or `preaccel_guard` holds a single-relay override;
+/// - Never calls `drain_zombie_connections_for_faulty_relays` (existing live connections keep
+///   flowing uninterrupted while new dials smoothly land on the recovered higher-priority relay).
+pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
+    app: &AppHandle,
+    state: &AppState,
+    trigger_source: &str,
+    batch_ctx: &RelayBatchFailoverContext,
+) -> Option<PreAccelFailoverResult> {
+    let quick_cfg = state.snapshot_config();
+    if !quick_cfg.preaccel.enabled
+        || !quick_cfg.preaccel.auto_failover
+        || !state.is_preaccel_active_relay_auto_failover()
+    {
+        return None;
+    }
+
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    let prev_cfg = state.snapshot_config();
+    if !prev_cfg.preaccel.enabled
+        || !prev_cfg.preaccel.auto_failover
+        || !state.is_preaccel_active_relay_auto_failover()
+    {
+        return None;
+    }
+
+    let debouncing_relay_ids = state.snapshot_active_low_down_debounce_relay_ids();
+    let cooldown_elapsed =
+        state.is_preaccel_auto_switch_cooldown_elapsed(PREACCEL_SMOOTH_RETURN_COOLDOWN);
+    let blackholed_relay_names = state
+        .chain_runtime
+        .live_preaccel_relay_guidance(Duration::from_secs(600))
+        .map(|g| g.hard_unhealthy_relay_names)
+        .unwrap_or_default();
+
+    let mut enabled_relays = match state.storage.lock() {
+        Ok(db) => db.list_preaccel_relays(true).unwrap_or_default(),
+        Err(_) => return None,
+    };
+    if enabled_relays.len() < 2 {
+        return None;
+    }
+    enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    let pre_await_relay_snapshot = snapshot_enabled_relay_order_and_fps(&enabled_relays);
+    let healthy_streaks = state.snapshot_preaccel_high_priority_healthy_streaks_for_relays(
+        &enabled_relays,
+        std::time::Instant::now(),
+    );
+
+    let explicit_active_id = prev_cfg
+        .preaccel
+        .active_relay_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let host_selection = select_physical_host_relays(&enabled_relays);
+    // Reuse the single source of truth LB predicate shared with `generator.rs` and `tray_runtime`.
+    let in_two_layer_lb = crate::commands::tray_runtime::is_preaccel_pool_lb_effective(
+        prev_cfg.preaccel.dispatch_strategy,
+        explicit_active_id,
+        &enabled_relays,
+        host_selection.distinct_host_count,
+    );
+    if in_two_layer_lb {
+        return None;
+    }
+
+    // Smooth return requires a live controller proving traffic is currently carried by the
+    // configured lower-priority relay through `PREACCEL_FALLBACK_GROUP`; never override manual
+    // `DIRECT`, unreachable/unconfirmed controllers, guard single-relay pins, or active LB pools.
+    if !state.adapter.has_live_controller().await
+        || is_live_preaccel_on_degraded_direct(state).await
+    {
+        return None;
+    }
+
+    let id_to_proxy_name = build_compiled_preaccel_relay_id_to_name(&enabled_relays);
+    let live_selection =
+        resolve_live_preaccel_selection(state, &enabled_relays, &id_to_proxy_name).await;
+    let LivePreAccelSelection::FallbackSingleRelay(ref live_fallback_name) = live_selection else {
+        return None;
+    };
+    let (current_primary_opt, configured_primary, using_live_single_override) =
+        resolve_effective_primary_relay(
+            &enabled_relays,
+            &id_to_proxy_name,
+            explicit_active_id,
+            false,
+            &host_selection,
+            &live_selection,
+        );
+    if using_live_single_override {
+        return None;
+    }
+    let current_primary = current_primary_opt?;
+    let current_proxy_name = id_to_proxy_name
+        .get(&current_primary.id)
+        .cloned()
+        .unwrap_or_else(|| current_primary.name.trim().to_string());
+    if configured_primary.is_none_or(|cfg_p| cfg_p.id != current_primary.id)
+        || live_fallback_name.trim() != current_proxy_name
+    {
+        return None;
+    }
+
+    let candidate = select_smooth_higher_priority_return_relay(
+        &enabled_relays,
+        &id_to_proxy_name,
+        current_primary,
+        &debouncing_relay_ids,
+        &blackholed_relay_names,
+        &healthy_streaks,
+        batch_ctx,
+        cooldown_elapsed,
+    )?;
+    let target_relay = enabled_relays.iter().find(|r| r.id == candidate.relay_id)?;
+
+    // Fail-closed cross-process race guard: re-read latest disk config & SQLite order/endpoints
+    // and modify only our owned preaccel fields (never clobbering newer CLI/user writes).
+    let (cfg, written_rev, written_preaccel_bytes) = match commit_preaccel_auto_selection_if_unmodified(
+        state,
+        &prev_cfg,
+        &pre_await_relay_snapshot,
+        target_relay,
+    ) {
+        Ok(Some(triple)) => triple,
+        Ok(None) => {
+            tracing::info!(
+                trigger_source,
+                "domestic preaccel config/relay order changed externally before smooth return; aborting stale write"
+            );
+            return None;
+        }
+        Err(err) => {
+            state.log_app_event(
+                "warning",
+                "国内提速",
+                &format!(
+                    "{trigger_source}平滑回切高优中转「{}」保存配置失败，已维持现役「{}」：{err}",
+                    target_relay.name, current_primary.name
+                ),
+            );
+            return None;
+        }
+    };
+
+    let target_proxy_name = id_to_proxy_name
+        .get(&target_relay.id)
+        .cloned()
+        .unwrap_or_else(|| target_relay.name.trim().to_string());
+
+    // Pre-publish an independently owned smooth-return grace entry scoped to the live core session
+    // BEFORE the L2 reload / selector switch becomes externally visible so a concurrent
+    // `preaccel_guard` `Hold` tick can NEVER kill draining streams on `current_proxy_name` or lose
+    // protection for any earlier still-active smooth return.
+    let smooth_session_id = state.routing_snapshot().0.core_session_id;
+    let owned_grace_id = state.record_preaccel_smooth_return_grace(
+        smooth_session_id,
+        current_proxy_name.clone(),
+        target_proxy_name.clone(),
+    );
+    // Drain any already-dispatched Hold close chunk (<= 8 loopback DELETEs) AFTER publishing grace
+    // and strictly BEFORE dispatching L2 reload (write guard dropped immediately, never held across
+    // L2 `.await`), proving no late Hold DELETE can land after smooth return becomes active.
+    // Fail CLOSED on barrier timeout: abort L2, revoke ONLY our grace ID, and conditionally roll
+    // back `config.json` rather than proceeding without the happens-before guarantee.
+    if tokio::time::timeout(
+        Duration::from_secs(3),
+        state.preaccel_hold_drain_barrier.write(),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!(
+            trigger_source,
+            "timed out waiting for in-flight preaccel_guard Hold drain chunk before smooth return; aborting L2 and rolling back"
+        );
+        state.remove_preaccel_smooth_return_grace(owned_grace_id);
+        let _ = rollback_preaccel_config_if_unmodified(
+            state,
+            &prev_cfg,
+            written_rev,
+            &written_preaccel_bytes,
+        );
+        let live_cfg = state.snapshot_config();
+        sync_tray_and_window_side_effects(app, state, &live_cfg);
+        return None;
+    }
+
+    let reload_outcome = trigger_reload_if_running_with_options(app, state, true, false).await;
+    let reload_ok = match reload_outcome {
+        Some(ref outcome) if !outcome.rejected => true,
+        Some(ref outcome) => {
+            let detail = outcome
+                .error
+                .as_deref()
+                .map(format_mihomo_error_for_user)
+                .unwrap_or_else(|| "未知原因".to_string());
+            state.log_app_event(
+                "info",
+                "国内提速",
+                &format!(
+                    "{trigger_source}平滑回切高优中转「{}」未获 L2 放行，已无损保持现役「{}」：{detail}",
+                    target_relay.name, current_primary.name
+                ),
+            );
+            false
+        }
+        None => {
+            state.log_app_event(
+                "info",
+                "国内提速",
+                &format!(
+                    "{trigger_source}平滑回切高优中转「{}」未获得运行核重载确认，已回退保持现役「{}」",
+                    target_relay.name, current_primary.name
+                ),
+            );
+            false
+        }
+    };
+    if !reload_ok {
+        state.remove_preaccel_smooth_return_grace(owned_grace_id);
+        let _ = rollback_preaccel_config_if_unmodified(
+            state,
+            &prev_cfg,
+            written_rev,
+            &written_preaccel_bytes,
+        );
+        let live_cfg = state.snapshot_config();
+        sync_tray_and_window_side_effects(app, state, &live_cfg);
+        return None;
+    }
+
+    let select_ok = state
+        .adapter
+        .select_group_proxy(
+            catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
+            catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME,
+        )
+        .await
+        .is_ok();
+    if select_ok {
+        state.bump_route_selection();
+    }
+    let post_sel =
+        resolve_live_preaccel_selection(state, &enabled_relays, &id_to_proxy_name).await;
+    let landed_on_target = select_ok
+        && matches!(
+            &post_sel,
+            LivePreAccelSelection::FallbackSingleRelay(actual) if actual == &target_proxy_name
+        );
+    if !landed_on_target {
+        state.remove_preaccel_smooth_return_grace(owned_grace_id);
+        let rb_outcome = rollback_preaccel_config_if_unmodified(
+            state,
+            &prev_cfg,
+            written_rev,
+            &written_preaccel_bytes,
+        );
+        let effective_post_sel = if rb_outcome == PreAccelRollbackOutcome::RolledBack {
+            let _ = trigger_reload_if_running_with_options(app, state, true, false).await;
+            resolve_live_preaccel_selection(state, &enabled_relays, &id_to_proxy_name).await
+        } else {
+            post_sel
+        };
+        match &effective_post_sel {
+            LivePreAccelSelection::FallbackSingleRelay(actual_name) => {
+                state
+                    .chain_runtime
+                    .sync_active_relay_selection_only(actual_name.clone(), false);
+            }
+            LivePreAccelSelection::DirectSelectedRelay(actual_name) => {
+                state
+                    .chain_runtime
+                    .sync_active_relay_selection_only(actual_name.clone(), true);
+            }
+            LivePreAccelSelection::FallbackLoadBalance(_) => {
+                state.chain_runtime.sync_non_relay_selection(false);
+            }
+            LivePreAccelSelection::UnavailableOrDirect => {}
+        }
+        let live_cfg = state.snapshot_config();
+        sync_tray_and_window_side_effects(app, state, &live_cfg);
+        let rb_note = match rb_outcome {
+            PreAccelRollbackOutcome::RolledBack => "已安全回退配置并复读运行态",
+            PreAccelRollbackOutcome::SupersededByExternalWrite => {
+                "期间检测到外部新配置写入，已保留外部配置未覆盖回滚"
+            }
+            PreAccelRollbackOutcome::Failed => "回退写盘失败，请留意当前配置状态",
+        };
+        state.log_app_event(
+            "info",
+            "国内提速",
+            &format!(
+                "{trigger_source}尝试平滑回切至高优中转「{}」，但控制器回读实际未落位（最终状态：{effective_post_sel:?}），{rb_note}",
+                target_relay.name
+            ),
+        );
+        return None;
+    }
+
+    state
+        .chain_runtime
+        .sync_active_relay_selection_only(target_proxy_name.clone(), false);
+    // Refresh the formal 30-minute smooth-return grace start timestamp on our owned entry.
+    state.refresh_preaccel_smooth_return_grace(owned_grace_id);
+    let returned_to_top = enabled_relays
+        .first()
+        .is_some_and(|top| top.id == target_relay.id);
+    if returned_to_top {
+        state.set_preaccel_active_relay_is_auto_failover(false);
+    }
+    state.record_preaccel_auto_switch_at();
+    state.reset_relay_low_down_streak(&target_relay.id);
+    state.reset_preaccel_high_priority_healthy_streak(&target_relay.id);
+    sync_running_global_preaccel_if_active(state, &cfg).await;
+
+    let reason_desc = match candidate.reason {
+        PreAccelSmoothReturnReason::HigherPriorityClearlyFaster => {
+            let cur_txt = match (candidate.cur_up_mbps, candidate.cur_down_mbps) {
+                (Some(u), Some(d)) => format!("现役实测 ↑{u:.1}/↓{d:.1}M"),
+                _ => "现役较弱".to_string(),
+            };
+            format!(
+                "高优顺位实测显著胜出（↑{:.1}/↓{:.1}M vs {cur_txt}）",
+                candidate.cand_up_mbps, candidate.cand_down_mbps
+            )
+        }
+        PreAccelSmoothReturnReason::HigherPrioritySustainedHealthy => format!(
+            "高优顺位连续 {} 轮双向满血（本轮 ↑{:.1}/↓{:.1}M）",
+            candidate.healthy_streak, candidate.cand_up_mbps, candidate.cand_down_mbps
+        ),
+    };
+    state.log_app_event(
+        "info",
+        "国内提速",
+        &format!(
+            "{trigger_source}触发高优中转平滑回切：「{}」→「{}」（{reason_desc}；保留存量连接零断流，新连接平滑切换）",
+            current_primary.name, target_relay.name
+        ),
+    );
+    sync_tray_and_window_side_effects(app, state, &cfg);
+    emit_config_updated(app, &cfg);
+    emit_relays_updated(app);
+    emit_runtime_snapshot(app, state);
+    Some(PreAccelFailoverResult {
+        departed_relay_id: current_primary.id.clone(),
+        selected_relay_id: target_relay.id.clone(),
     })
 }
 
@@ -3173,45 +4367,86 @@ pub async fn reorder_preaccel_relays(
     let prev_live_faulty_names =
         query_live_faulty_relay_names_from_history(&state, &prev_history_probe_candidates).await;
 
-    let (prev_priorities, reordered) = {
-        let db = state.storage.lock().map_err(|e| e.to_string())?;
-        let snap = db
-            .list_preaccel_relay_priorities()
-            .map_err(|e| e.to_string())?;
-        let next_list = db
-            .reorder_preaccel_relays_atomic(&ordered_ids)
-            .map_err(|e| e.to_string())?;
-        (snap, next_list)
-    };
-
-    let mut next_cfg = (*prev_cfg).clone();
-    let cfg_changed = converge_active_relay_after_reorder(&mut next_cfg, &reordered);
-    if cfg_changed {
-        if let Err(err) = config::save(&state.paths, &next_cfg) {
+    // Serialize SQLite reorder + optional `config.json` convergence under the short cross-process
+    // config write lock (released strictly before awaiting reload), snapshotting the post-lock
+    // pre-commit disk config for safe conditional rollback.
+    let (
+        pre_commit_disk_cfg,
+        prev_priorities,
+        written_priorities,
+        reordered,
+        next_cfg,
+        cfg_changed,
+        written_rev,
+        written_preaccel_bytes,
+    ) = {
+        let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+            &state.paths.root_data_dir,
+            Duration::from_secs(3),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut latest_disk_cfg = if state.paths.config_path.is_file() {
+            config::load_or_default(&state.paths).map_err(|e| e.to_string())?
+        } else {
+            state.clone_config()
+        };
+        let pre_commit_disk_cfg = Arc::new(latest_disk_cfg.clone());
+        let (prev_priorities, reordered) = {
+            let db = state.storage.lock().map_err(|e| e.to_string())?;
+            let snap = db
+                .list_preaccel_relay_priorities()
+                .map_err(|e| e.to_string())?;
+            let next_list = db
+                .reorder_preaccel_relays_atomic(&ordered_ids)
+                .map_err(|e| e.to_string())?;
+            (snap, next_list)
+        };
+        let written_priorities: Vec<(String, i32)> =
+            reordered.iter().map(|r| (r.id.clone(), r.priority)).collect();
+        let _cfg_changed = converge_active_relay_after_reorder(&mut latest_disk_cfg, &reordered);
+        // Always bump `preaccel.write_revision` and persist `config.json` even when only SQLite
+        // priority ordering changed (e.g. Auto mode with `active_relay_id == None`), so every
+        // reorder carries a unique monotonic operation token and rollback can never undo a newer
+        // same-order commit.
+        let written_rev = latest_disk_cfg.preaccel.bump_write_revision();
+        let written_preaccel_bytes =
+            serde_json::to_vec(&latest_disk_cfg.preaccel).map_err(|e| e.to_string())?;
+        if let Err(err) = config::save(&state.paths, &latest_disk_cfg) {
             if let Ok(db) = state.storage.lock() {
                 let _ = db.restore_preaccel_relay_priorities_atomic(&prev_priorities);
             }
             return Err(err.to_string());
         }
         if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(next_cfg.clone());
+            *guard = Arc::new(latest_disk_cfg.clone());
         }
-    }
+        (
+            pre_commit_disk_cfg,
+            prev_priorities,
+            written_priorities,
+            reordered,
+            latest_disk_cfg,
+            true,
+            written_rev,
+            written_preaccel_bytes,
+        )
+    };
 
     if let Some(outcome) =
         trigger_reload_if_running_with_options(&app, &state, true, false).await
     {
         if outcome.rejected {
-            if let Ok(db) = state.storage.lock() {
-                let _ = db.restore_preaccel_relay_priorities_atomic(&prev_priorities);
-            }
-            if cfg_changed {
-                let _ = config::save(&state.paths, &prev_cfg);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::clone(&prev_cfg);
-                }
-            }
-            sync_tray_and_window_side_effects(&app, &state, &prev_cfg);
+            let _ = cfg_changed;
+            let _ = rollback_preaccel_manual_selection_if_unmodified(
+                &state,
+                &pre_commit_disk_cfg,
+                written_rev,
+                &written_preaccel_bytes,
+                Some(&prev_priorities),
+                Some(&written_priorities),
+            );
+            let live_cfg_after_rb = state.snapshot_config();
+            sync_tray_and_window_side_effects(&app, &state, &live_cfg_after_rb);
             let detail = outcome
                 .error
                 .as_deref()
@@ -3250,9 +4485,30 @@ pub async fn reorder_preaccel_relays(
                     catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
                     catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME,
                 )
-                .await.is_ok() {
+                .await
+                .is_ok()
+            {
                 state.bump_route_selection();
             }
+        }
+        let post_sel = resolve_live_preaccel_selection(
+            &state,
+            &next_enabled_relays,
+            &next_id_to_proxy_name,
+        )
+        .await;
+        match post_sel {
+            LivePreAccelSelection::FallbackSingleRelay(actual_name) => {
+                state
+                    .chain_runtime
+                    .sync_active_relay_selection_only(actual_name, false);
+            }
+            LivePreAccelSelection::DirectSelectedRelay(actual_name) => {
+                state
+                    .chain_runtime
+                    .sync_active_relay_selection_only(actual_name, true);
+            }
+            _ => {}
         }
         let primary_changed = !prev_was_lb && !next_is_lb && prev_primary_id != next_primary_id;
         let next_primary_proxy_name = next_primary_id
@@ -3290,6 +4546,26 @@ pub async fn reorder_preaccel_relays(
             )
             .await;
         }
+    }
+
+    state.set_preaccel_active_relay_is_auto_failover(false);
+    state.clear_preaccel_smooth_return_grace();
+    state.record_preaccel_auto_switch_at();
+    state.request_preaccel_guard_clear_pin();
+    state.bump_preaccel_manual_selection_epoch();
+    if let Some(top_relay) = next_enabled_relays.first() {
+        let top_map = build_compiled_preaccel_relay_id_to_name(&next_enabled_relays);
+        let top_proxy = top_map
+            .get(&top_relay.id)
+            .map(String::as_str)
+            .unwrap_or(top_relay.name.trim());
+        state.chain_runtime.clear_relay_blackhole_sample(top_proxy);
+    }
+    if let Some(prev_id) = prev_primary_id.as_deref() {
+        state.reset_preaccel_high_priority_healthy_streak(prev_id);
+    }
+    if let Some(next_id) = next_primary_id.as_deref() {
+        state.reset_preaccel_high_priority_healthy_streak(next_id);
     }
 
     let latest_cfg = state.snapshot_config();
@@ -4067,6 +5343,7 @@ mod zombie_drain_tests {
                 .map(str::to_string)
                 .collect(),
             batch_no_fresh_bidirectional_healthy: true,
+            ..Default::default()
         };
         assert_eq!(
             select_failover_backup_relay_id(
@@ -4090,6 +5367,7 @@ mod zombie_drain_tests {
                 .map(str::to_string)
                 .collect(),
             batch_no_fresh_bidirectional_healthy: true,
+            ..Default::default()
         };
         assert_eq!(
             select_failover_backup_relay_id(
@@ -4116,6 +5394,7 @@ mod zombie_drain_tests {
                 .map(str::to_string)
                 .collect(),
             batch_no_fresh_bidirectional_healthy: false,
+            ..Default::default()
         };
         assert_eq!(
             select_failover_backup_relay_id(
@@ -4169,6 +5448,540 @@ mod zombie_drain_tests {
         assert!(should_schedule_post_failover_relay_audit(&relays, "r1", None, false));
         // Clean L2 return to top-priority P1 freshly proven bidirectionally healthy -> skips redundant 90s re-audit.
         assert!(!should_schedule_post_failover_relay_audit(&relays, "r1", Some(&fresh_r1), false));
+    }
+
+    #[test]
+    fn smooth_higher_priority_return_covers_channel_a_channel_b_and_safety_guards() {
+        // Replay real scenario: P1 Shanghai recovered (20.9/22.6M, 17ms) while active P2 Hangzhou
+        // is non-degraded yet slow (3.78/14.9M, 18ms).
+        let relays = vec![
+            mk_test_relay("r1", "Ali-SH-Self", "198.51.100.1", 1, Some(17.0), Some(20.9), Some(22.6)),
+            mk_test_relay("r2", "Ali-HZ-Self", "198.51.100.2", 2, Some(18.0), Some(3.78), Some(14.9)),
+            mk_test_relay("r3", "Tx-SH-Backup", "198.51.100.3", 3, Some(15.0), Some(25.0), Some(25.0)),
+        ];
+        let id_to_name = build_compiled_preaccel_relay_id_to_name(&relays);
+        let empty = HashSet::new();
+        let no_streaks = HashMap::new();
+
+        let mut ctx_a = RelayBatchFailoverContext {
+            fresh_healthy_relay_ids: ["r1", "r2", "r3"].into_iter().map(str::to_string).collect(),
+            moderate_non_collapsed_relay_ids: ["r1", "r2", "r3"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            batch_no_fresh_bidirectional_healthy: false,
+            fresh_e2e_speeds: [
+                ("r1".to_string(), (20.9, 22.6)),
+                ("r2".to_string(), (3.78, 14.9)),
+                ("r3".to_string(), (25.0, 25.0)),
+            ]
+            .into_iter()
+            .collect(),
+            fresh_direct_rtt_ms: [
+                ("r1".to_string(), 17.0),
+                ("r2".to_string(), 18.0),
+                ("r3".to_string(), 15.0),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+
+        // 1. Channel A: P1 clearly faster (>=8/8M vs cur_min 3.78 < 6M, ratio 5.5x >= 2x) -> returns to P1!
+        let picked = select_smooth_higher_priority_return_relay(
+            &relays,
+            &id_to_name,
+            &relays[1],
+            &empty,
+            &empty,
+            &no_streaks,
+            &ctx_a,
+            true,
+        )
+        .expect("Channel A must return to clearly faster P1");
+        assert_eq!(picked.relay_id, "r1");
+        assert_eq!(picked.reason, PreAccelSmoothReturnReason::HigherPriorityClearlyFaster);
+
+        // 2. Cooldown not elapsed -> blocked.
+        assert!(select_smooth_higher_priority_return_relay(
+            &relays,
+            &id_to_name,
+            &relays[1],
+            &empty,
+            &empty,
+            &no_streaks,
+            &ctx_a,
+            false,
+        )
+        .is_none());
+
+        // 3. Already on highest priority P1 -> never returns to lower-priority P3 even if P3 is faster!
+        assert!(select_smooth_higher_priority_return_relay(
+            &relays,
+            &id_to_name,
+            &relays[0],
+            &empty,
+            &empty,
+            &no_streaks,
+            &ctx_a,
+            true,
+        )
+        .is_none());
+
+        // 4. Blackholed or debouncing or high-RTT (>=60ms) P1 -> blocked.
+        let blackholed: HashSet<String> = [id_to_name["r1"].clone()].into_iter().collect();
+        assert!(select_smooth_higher_priority_return_relay(
+            &relays,
+            &id_to_name,
+            &relays[1],
+            &empty,
+            &blackholed,
+            &no_streaks,
+            &ctx_a,
+            true,
+        )
+        .is_none());
+        let debouncing: HashSet<String> = ["r1".to_string()].into_iter().collect();
+        assert!(select_smooth_higher_priority_return_relay(
+            &relays,
+            &id_to_name,
+            &relays[1],
+            &debouncing,
+            &empty,
+            &no_streaks,
+            &ctx_a,
+            true,
+        )
+        .is_none());
+        ctx_a.fresh_direct_rtt_ms.insert("r1".to_string(), 62.0);
+        assert!(select_smooth_higher_priority_return_relay(
+            &relays,
+            &id_to_name,
+            &relays[1],
+            &empty,
+            &empty,
+            &no_streaks,
+            &ctx_a,
+            true,
+        )
+        .is_none());
+
+        // 5. Channel B: both P1 (12/10M) and P2 (10/11M) are healthy (Channel A does NOT fire
+        //    since cur_min 10 >= 6M); 1st streak holds, 2nd consecutive full-health streak returns!
+        let ctx_b = RelayBatchFailoverContext {
+            fresh_healthy_relay_ids: ["r1", "r2"].into_iter().map(str::to_string).collect(),
+            moderate_non_collapsed_relay_ids: ["r1", "r2"].into_iter().map(str::to_string).collect(),
+            batch_no_fresh_bidirectional_healthy: false,
+            fresh_e2e_speeds: [
+                ("r1".to_string(), (12.0, 10.0)),
+                ("r2".to_string(), (10.0, 11.0)),
+            ]
+            .into_iter()
+            .collect(),
+            fresh_direct_rtt_ms: [("r1".to_string(), 18.0), ("r2".to_string(), 19.0)]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let streak_1: HashMap<String, u32> = [("r1".to_string(), 1)].into_iter().collect();
+        assert!(select_smooth_higher_priority_return_relay(
+            &relays,
+            &id_to_name,
+            &relays[1],
+            &empty,
+            &empty,
+            &streak_1,
+            &ctx_b,
+            true,
+        )
+        .is_none());
+        let streak_2: HashMap<String, u32> = [("r1".to_string(), 2)].into_iter().collect();
+        let picked_b = select_smooth_higher_priority_return_relay(
+            &relays,
+            &id_to_name,
+            &relays[1],
+            &empty,
+            &empty,
+            &streak_2,
+            &ctx_b,
+            true,
+        )
+        .expect("Channel B must smoothly return on 2nd consecutive >=6/6M healthy batch");
+        assert_eq!(picked_b.relay_id, "r1");
+        assert_eq!(picked_b.reason, PreAccelSmoothReturnReason::HigherPrioritySustainedHealthy);
+        assert_eq!(picked_b.healthy_streak, 2);
+
+        // 6. Channel A must NOT bypass first-round debounce on the currently active relay.
+        let mut ctx_active_debounce = ctx_a.clone();
+        ctx_active_debounce.fresh_direct_rtt_ms.insert("r1".to_string(), 17.0);
+        ctx_active_debounce.debounced_this_batch_relay_ids.insert("r2".to_string());
+        assert!(
+            select_smooth_higher_priority_return_relay(
+                &relays,
+                &id_to_name,
+                &relays[1],
+                &empty,
+                &empty,
+                &no_streaks,
+                &ctx_active_debounce,
+                true,
+            )
+            .is_none(),
+            "Channel A must hold when active relay is under first-round debounce"
+        );
+
+        // 7. Missing fresh direct RTT in THIS batch must NOT fall back to stale DB `last_probe_ms`.
+        let mut ctx_no_fresh_rtt = ctx_a.clone();
+        ctx_no_fresh_rtt.fresh_direct_rtt_ms.remove("r1");
+        assert!(
+            select_smooth_higher_priority_return_relay(
+                &relays,
+                &id_to_name,
+                &relays[1],
+                &empty,
+                &empty,
+                &streak_2,
+                &ctx_no_fresh_rtt,
+                true,
+            )
+            .is_none(),
+            "missing fresh direct RTT must reject candidate despite stale DB last_probe_ms"
+        );
+
+        // 8. Channel B must NOT regress from a substantially faster active P2 (20/20M) back to a
+        //    slower P1 (6.5/6.5M), and must respect `enforce_committed_e2e_set`.
+        let mut ctx_regress = ctx_b.clone();
+        ctx_regress.fresh_e2e_speeds.insert("r1".to_string(), (6.5, 6.5));
+        ctx_regress.fresh_e2e_speeds.insert("r2".to_string(), (20.0, 20.0));
+        assert!(
+            select_smooth_higher_priority_return_relay(
+                &relays,
+                &id_to_name,
+                &relays[1],
+                &empty,
+                &empty,
+                &streak_2,
+                &ctx_regress,
+                true,
+            )
+            .is_none(),
+            "Channel B must not regress away from a much faster healthy active relay"
+        );
+        let mut ctx_uncommitted = ctx_b.clone();
+        ctx_uncommitted.enforce_committed_e2e_set = true;
+        assert!(
+            select_smooth_higher_priority_return_relay(
+                &relays,
+                &id_to_name,
+                &relays[1],
+                &empty,
+                &empty,
+                &streak_2,
+                &ctx_uncommitted,
+                true,
+            )
+            .is_none(),
+            "uncommitted DB rows must not qualify when enforce_committed_e2e_set is true"
+        );
+
+        // 9. R3 regression: when active P2 (20/20M baseline) hits a first-round debounce dip
+        //    (20/2M this batch) while P1 has streak>=2 at 6.5/6.5M, Channel B MUST NOT bypass
+        //    debounce by comparing 6.5 against the unconfirmed raw 2.0M dip.
+        let mut ctx_r3_debounce = RelayBatchFailoverContext {
+            fresh_healthy_relay_ids: ["r1".to_string(), "r2".to_string()].into_iter().collect(),
+            fresh_e2e_speeds: [("r1".to_string(), (6.5, 6.5)), ("r2".to_string(), (20.0, 2.0))]
+                .into_iter()
+                .collect(),
+            fresh_direct_rtt_ms: [("r1".to_string(), 18.0), ("r2".to_string(), 19.0)]
+                .into_iter()
+                .collect(),
+            debounced_this_batch_relay_ids: ["r2".to_string()].into_iter().collect(),
+            enforce_committed_e2e_set: true,
+            committed_e2e_relay_ids: ["r1".to_string(), "r2".to_string()].into_iter().collect(),
+            committed_full_blood_relay_ids: ["r1".to_string()].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut p2_fast_baseline = relays[1].clone();
+        p2_fast_baseline.last_up_mbps = Some(20.0);
+        p2_fast_baseline.last_down_mbps = Some(20.0);
+        let relays_r3 = vec![relays[0].clone(), p2_fast_baseline];
+        assert!(
+            select_smooth_higher_priority_return_relay(
+                &relays_r3,
+                &id_to_name,
+                &relays_r3[1],
+                &empty,
+                &empty,
+                &streak_2,
+                &ctx_r3_debounce,
+                true,
+            )
+            .is_none(),
+            "Channel B must hold when active P2 is under first-round debounce (20->2M dip)"
+        );
+
+        // 10. R3 regression: missing active reference speed must NOT fail-open Channel B.
+        ctx_r3_debounce.debounced_this_batch_relay_ids.clear();
+        ctx_r3_debounce.fresh_e2e_speeds.remove("r2");
+        let mut p2_no_speed = relays[1].clone();
+        p2_no_speed.last_up_mbps = None;
+        p2_no_speed.last_down_mbps = None;
+        p2_no_speed.last_mbps = None;
+        let relays_no_ref = vec![relays[0].clone(), p2_no_speed];
+        assert!(
+            select_smooth_higher_priority_return_relay(
+                &relays_no_ref,
+                &id_to_name,
+                &relays_no_ref[1],
+                &empty,
+                &empty,
+                &streak_2,
+                &ctx_r3_debounce,
+                true,
+            )
+            .is_none(),
+            "Channel B must not fail-open when active relay reference speed is missing"
+        );
+    }
+
+    #[test]
+    fn r1_rollback_preserves_concurrent_cli_same_relay_reselect_with_option_change() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-r1-rollback-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("init paths");
+
+        let mut prev_cfg = AppConfig::default();
+        prev_cfg.preaccel.sync_unified_enabled(true);
+        prev_cfg.preaccel.auto_failover = true;
+        prev_cfg.preaccel.active_relay_id = Some("r2".to_string());
+        prev_cfg.preaccel.probe_url = "https://old-probe.example/204".to_string();
+        catcloud_core::config::save(&paths, &prev_cfg).expect("save prev");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("job guard"));
+        let state = crate::commands::AppState::new(paths.clone(), prev_cfg.clone(), storage, job_guard);
+
+        // GUI writes smooth-return selection to r1 at revision 1.
+        let mut gui_written = prev_cfg.clone();
+        gui_written.preaccel.active_relay_id = Some("r1".to_string());
+        let written_rev = gui_written.preaccel.bump_write_revision();
+        let written_bytes = serde_json::to_vec(&gui_written.preaccel).expect("serialize written");
+        catcloud_core::config::save(&paths, &gui_written).expect("save gui_written");
+
+        // Concurrently, CLI reselects the SAME relay r1 (even with identical fields!) -> bumps
+        // `write_revision` to 2, AND also updates `probe_url`.
+        let mut cli_written = gui_written.clone();
+        cli_written.preaccel.probe_url = "https://new-cli-probe.example/204".to_string();
+        cli_written.preaccel.bump_write_revision();
+        catcloud_core::config::save(&paths, &cli_written).expect("save cli_written");
+
+        // GUI rollback MUST detect write_revision / byte mismatch and refuse to clobber CLI's write!
+        let outcome = rollback_preaccel_config_if_unmodified(
+            &state,
+            &Arc::new(prev_cfg.clone()),
+            written_rev,
+            &written_bytes,
+        );
+        assert_eq!(outcome, PreAccelRollbackOutcome::SupersededByExternalWrite);
+
+        let disk_after = catcloud_core::config::load_or_default(&paths).expect("load disk after");
+        assert_eq!(disk_after.preaccel.active_relay_id.as_deref(), Some("r1"));
+        assert_eq!(
+            disk_after.preaccel.probe_url,
+            "https://new-cli-probe.example/204"
+        );
+        assert_eq!(
+            state.snapshot_config().preaccel.probe_url,
+            "https://new-cli-probe.example/204"
+        );
+
+        // Identical-value external re-selection (ONLY `write_revision` bumped) must STILL block
+        // rollback!
+        let mut same_val = prev_cfg.clone();
+        same_val.preaccel.active_relay_id = Some("r1".to_string());
+        let rev_a = same_val.preaccel.bump_write_revision();
+        let bytes_a = serde_json::to_vec(&same_val.preaccel).expect("serialize a");
+        let mut same_val_reselected = same_val.clone();
+        same_val_reselected.preaccel.bump_write_revision();
+        catcloud_core::config::save(&paths, &same_val_reselected)
+            .expect("save same-value reselect");
+        let rb_blocked = rollback_preaccel_config_if_unmodified(
+            &state,
+            &Arc::new(prev_cfg.clone()),
+            rev_a,
+            &bytes_a,
+        );
+        assert_eq!(
+            rb_blocked,
+            PreAccelRollbackOutcome::SupersededByExternalWrite,
+            "identical-value reselect bumping write_revision must supersede rollback"
+        );
+
+        // When our own rollback legitimately owns `write_revision`, a concurrent non-preaccel edit
+        // (e.g. `dns.fake_ip_range`) MUST be preserved cleanly.
+        same_val.dns.fake_ip_range = "198.18.0.1/16".to_string();
+        catcloud_core::config::save(&paths, &same_val).expect("save with concurrent dns edit");
+        let rb_ok = rollback_preaccel_config_if_unmodified(
+            &state,
+            &Arc::new(prev_cfg),
+            rev_a,
+            &bytes_a,
+        );
+        assert_eq!(rb_ok, PreAccelRollbackOutcome::RolledBack);
+        let after_ok = catcloud_core::config::load_or_default(&paths).expect("load after ok");
+        assert_eq!(after_ok.preaccel.active_relay_id.as_deref(), Some("r2"));
+        assert!(after_ok.preaccel.write_revision > rev_a);
+        assert_eq!(after_ok.dns.fake_ip_range, "198.18.0.1/16");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn preserve_relay_speed_ref_clears_metrics_on_any_seven_column_dial_change() {
+        let mut base = mk_test_relay(
+            "r1",
+            "Ali-SH",
+            "203.0.113.10",
+            1,
+            Some(30.0),
+            Some(20.0),
+            Some(18.0),
+        );
+        base.last_mbps = Some(18.0);
+        base.password = "secret-a".to_string();
+        base.sni = Some("a.example.com".to_string());
+        base.skip_cert_verify = false;
+        base.supports_ipv6 = false;
+        base.last_direct_up_mbps = Some(40.0);
+        base.last_direct_down_mbps = Some(35.0);
+        base.last_speed_ref_node = Some("TW-01".to_string());
+
+        // Cosmetic rename preserves cached speed metrics and reference node.
+        let mut renamed = base.clone();
+        renamed.name = "Ali-SH-Renamed".to_string();
+        renamed.last_speed_ref_node = None;
+        renamed.last_direct_up_mbps = None;
+        renamed.last_direct_down_mbps = None;
+        preserve_relay_speed_ref_on_edit(&mut renamed, Some(&base));
+        assert_eq!(renamed.last_up_mbps, Some(20.0));
+        assert_eq!(renamed.last_direct_up_mbps, Some(40.0));
+        assert_eq!(renamed.last_speed_ref_node.as_deref(), Some("TW-01"));
+
+        // Changing password, SNI, skip_cert_verify, or supports_ipv6 MUST wipe cached metrics.
+        for mutate in [
+            Box::new(|r: &mut PreAccelRelay| r.password = "secret-b".to_string())
+                as Box<dyn Fn(&mut PreAccelRelay)>,
+            Box::new(|r: &mut PreAccelRelay| r.sni = Some("b.example.com".to_string())),
+            Box::new(|r: &mut PreAccelRelay| r.skip_cert_verify = true),
+            Box::new(|r: &mut PreAccelRelay| r.supports_ipv6 = true),
+        ] {
+            let mut edited = base.clone();
+            mutate(&mut edited);
+            preserve_relay_speed_ref_on_edit(&mut edited, Some(&base));
+            assert!(edited.last_probe_ms.is_none());
+            assert!(edited.last_up_mbps.is_none());
+            assert!(edited.last_down_mbps.is_none());
+            assert!(edited.last_mbps.is_none());
+            assert!(edited.last_direct_up_mbps.is_none());
+            assert!(edited.last_direct_down_mbps.is_none());
+            assert!(edited.last_speed_ref_node.is_none());
+        }
+    }
+
+    #[test]
+    fn preaccel_three_way_merge_and_ui_dto_preserve_concurrent_cli_selection() {
+        let mut base = AppConfig::default();
+        base.preaccel.sync_unified_enabled(true);
+        base.preaccel.active_relay_id = Some("relay-a".to_string());
+        base.preaccel.probe_url = "https://old-probe.example/204".to_string();
+        base.preaccel.write_revision = 5;
+
+        // 1. Unrelated desktop settings save via `apply_ui_dto` MUST NOT bump `write_revision` or
+        //    report semantic preaccel diffs.
+        let mut dto = crate::commands::UiAppConfigDto::from(&base);
+        dto.personalization.ui_language = "en".to_string();
+        let mut after_ui = base.clone();
+        crate::commands::state::apply_ui_dto(&mut after_ui, &dto);
+        assert_eq!(after_ui.preaccel.write_revision, 5);
+        assert!(base.preaccel.semantic_eq(&after_ui.preaccel));
+
+        // Simulate concurrent CLI `preaccel select relay-b` advancing disk to revision 6.
+        let mut disk = base.clone();
+        disk.preaccel.active_relay_id = Some("relay-b".to_string());
+        disk.preaccel.bump_write_revision();
+        assert_eq!(disk.preaccel.write_revision, 6);
+
+        // Merging unrelated UI edit onto disk MUST keep CLI's `relay-b` and revision 6 untouched.
+        let mut merged_unrelated = disk.preaccel.clone();
+        let changed_unrelated =
+            merged_unrelated.merge_changed_fields_from(&base.preaccel, &after_ui.preaccel);
+        assert!(!changed_unrelated);
+        assert_eq!(
+            merged_unrelated.active_relay_id.as_deref(),
+            Some("relay-b")
+        );
+        assert_eq!(merged_unrelated.write_revision, 6);
+
+        // 2. Partial preaccel patch (desktop only changes `probe_url`) MUST apply ONLY `probe_url`
+        //    onto latest disk and preserve CLI's concurrent `active_relay_id = relay-b`.
+        let mut desired_partial = base.preaccel.clone();
+        desired_partial.probe_url = "https://new-probe.example/204".to_string();
+        let mut merged_partial = disk.preaccel.clone();
+        let changed_partial =
+            merged_partial.merge_changed_fields_from(&base.preaccel, &desired_partial);
+        assert!(changed_partial);
+        assert_eq!(merged_partial.probe_url, "https://new-probe.example/204");
+        assert_eq!(merged_partial.active_relay_id.as_deref(), Some("relay-b"));
+    }
+
+    #[tokio::test]
+    async fn smooth_return_barrier_timeout_blocks_while_hold_chunk_holds_read_lock() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud_barrier_timeout_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("create temp AppPaths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+        let job_guard = Arc::new(JobGuard::new().expect("job guard"));
+        let state = crate::commands::AppState::new(paths, AppConfig::default(), storage, job_guard);
+
+        let grace_id = state.record_preaccel_smooth_return_grace(
+            1,
+            "Ali-HZ".to_string(),
+            "Ali-SH".to_string(),
+        );
+        let hold_read_guard = state.preaccel_hold_drain_barrier.read().await;
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(60),
+            state.preaccel_hold_drain_barrier.write(),
+        )
+        .await
+        .is_err();
+        assert!(timed_out, "write barrier must time out while Hold chunk holds read guard");
+        state.remove_preaccel_smooth_return_grace(grace_id);
+        assert!(
+            state
+                .snapshot_active_preaccel_smooth_return_graces(1, std::time::Instant::now())
+                .is_empty(),
+            "aborted smooth return must revoke its owned grace id"
+        );
+        drop(hold_read_guard);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(60),
+                state.preaccel_hold_drain_barrier.write(),
+            )
+            .await
+            .is_ok(),
+            "write barrier must succeed immediately once Hold chunk releases read guard"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
 

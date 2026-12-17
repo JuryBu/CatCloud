@@ -1212,6 +1212,8 @@ async fn stage23_reload_handoff_uses_desktop_ack_rejects_nonzero_and_falls_back_
                             level: Some("l3_core_restart".to_string()),
                             error: Some("L3 restart requires --allow-restart".to_string()),
                             completed_at_ms: 1_700_000_001_000,
+                            preaccel_selector_synced: None,
+                            preaccel_live_relay: None,
                         }
                     } else {
                         ConfigReloadAck {
@@ -1221,6 +1223,8 @@ async fn stage23_reload_handoff_uses_desktop_ack_rejects_nonzero_and_falls_back_
                             level: Some("l2_hot_reload".to_string()),
                             error: None,
                             completed_at_ms: 1_700_000_000_500,
+                            preaccel_selector_synced: None,
+                            preaccel_live_relay: None,
                         }
                     };
                     let _ = write_config_reload_ack(&dir_cb, &ack);

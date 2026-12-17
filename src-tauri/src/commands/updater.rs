@@ -1,12 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 #[cfg(any(target_os = "linux", test))]
 use std::time::Instant;
-use catcloud_core::config;
 use catcloud_core::core_adapter::CoreAdapter;
 use catcloud_core::models::AppConfig;
 use catcloud_core::platform::default_platform;
@@ -394,18 +392,9 @@ pub(in crate::commands) fn inspect_and_reconcile_staged_update(
 
 pub(in crate::commands) async fn persist_last_update_check_time_core(state: &AppState, checked_at: &str) {
     let _cfg_guard = state.config_transition_lock.lock().await;
-    let updated_cfg = if let Ok(mut guard) = state.config.write() {
-        let mut next = (**guard).clone();
-        next.update.last_checked_at = Some(checked_at.to_string());
-        let arc_next = Arc::new(next);
-        *guard = Arc::clone(&arc_next);
-        arc_next
-    } else {
-        let mut fallback = state.clone_config();
-        fallback.update.last_checked_at = Some(checked_at.to_string());
-        Arc::new(fallback)
-    };
-    if let Err(err) = config::save(&state.paths, &updated_cfg) {
+    let mut updated_cfg = state.clone_config();
+    updated_cfg.update.last_checked_at = Some(checked_at.to_string());
+    if let Err(err) = state.persist_non_preaccel_config(&updated_cfg) {
         tracing::warn!("failed to persist update last_checked_at: {err}");
     }
 }
@@ -525,11 +514,10 @@ pub(in crate::commands) fn clear_skipped_for_manual_download_locked(
         return Ok(None);
     }
     next_cfg.update.skipped_version = None;
-    config::save(&state.paths, &next_cfg)
+    let saved = state
+        .persist_non_preaccel_config(&next_cfg)
         .map_err(|e| format!("清除已跳过版本设置失败：{e}"))?;
-    if let Ok(mut guard) = state.config.write() {
-        *guard = Arc::new(next_cfg.clone());
-    }
+    next_cfg = (*saved).clone();
     state.bump_config_generation();
     if let Ok(mut dismissed_guard) = state.dismissed_update_prompt_version.write() {
         *dismissed_guard = None;
@@ -1534,11 +1522,10 @@ pub(in crate::commands) async fn skip_update_version_core(
         let _cfg_guard = state.config_transition_lock.lock().await;
         let mut next_cfg = state.clone_config();
         next_cfg.update.skipped_version = Some(norm.clone());
-        config::save(&state.paths, &next_cfg)
+        let saved = state
+            .persist_non_preaccel_config(&next_cfg)
             .map_err(|e| format!("保存跳过版本设置失败：{e}"))?;
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(next_cfg.clone());
-        }
+        next_cfg = (*saved).clone();
         state.bump_config_generation();
 
         let purge_outcome = {
@@ -1596,11 +1583,10 @@ pub(in crate::commands) async fn clear_skipped_update_version_core(state: &AppSt
         let _cfg_guard = state.config_transition_lock.lock().await;
         let mut next_cfg = state.clone_config();
         let prev = next_cfg.update.skipped_version.take();
-        config::save(&state.paths, &next_cfg)
+        let saved = state
+            .persist_non_preaccel_config(&next_cfg)
             .map_err(|e| format!("取消跳过版本保存失败：{e}"))?;
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(next_cfg.clone());
-        }
+        next_cfg = (*saved).clone();
         state.bump_config_generation();
         if let Ok(mut dismissed_guard) = state.dismissed_update_prompt_version.write() {
             *dismissed_guard = None;
@@ -1780,6 +1766,8 @@ pub(in crate::commands) async fn handle_cross_process_portable_self_update(
             level: Some("portable_self_update_rejected".to_string()),
             error: Some(msg),
             completed_at_ms: current_unix_ms(),
+            preaccel_selector_synced: None,
+            preaccel_live_relay: None,
         };
         persist_ack(&ack);
         Ok(ack)
@@ -1910,6 +1898,8 @@ pub(in crate::commands) async fn handle_cross_process_portable_self_update(
         level: Some(level_str.to_string()),
         error: None,
         completed_at_ms: current_unix_ms(),
+        preaccel_selector_synced: None,
+        preaccel_live_relay: None,
     };
     persist_ack(&ack);
 

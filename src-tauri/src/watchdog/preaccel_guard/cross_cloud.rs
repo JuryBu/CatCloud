@@ -121,6 +121,10 @@ enum ForcedEvidence {
         frozen: FrozenGlobal,
         stale_at: Option<Instant>,
         from_stale_hint: bool,
+        sampled_identities: HashMap<
+            String,
+            (String, catcloud_core::storage::PreAccelRelayDialIdentity),
+        >,
     },
 }
 
@@ -629,6 +633,14 @@ pub(super) async fn run_forced_tick(
                 .then_with(|| left.id.cmp(&right.id))
         });
         let lookup = build_compiled_relay_lookup(&relays);
+        // Prune expired and identity-mismatched cross-tick blackhole entries BEFORE filtering
+        // emergency backup candidates so a relay hot-edited with new 7-column dial credentials is
+        // immediately eligible even if fast_review runs prior to the next 45s routine tick.
+        let current_dial_keys: HashMap<&str, String> = lookup
+            .iter()
+            .map(|(name, relay)| (name.as_str(), PreAccelGuardState::relay_dial_key(relay)))
+            .collect();
+        guard.prune_e2e_blackholes_with_identities(Instant::now(), &current_dial_keys);
         let Some(selector) = controller.get(PREACCEL_SELECT_GROUP).await else {
             return ForcedEvidence::RetryPending;
         };
@@ -772,6 +784,26 @@ pub(super) async fn run_forced_tick(
             .await
             .then_some(reported)
         };
+        let mut sampled_identities: HashMap<
+            String,
+            (String, catcloud_core::storage::PreAccelRelayDialIdentity),
+        > = HashMap::with_capacity(1 + alternatives.len());
+        sampled_identities.insert(
+            control.name.to_string(),
+            (
+                control.relay.id.clone(),
+                catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(control.relay),
+            ),
+        );
+        for alt in &alternatives {
+            sampled_identities.insert(
+                alt.name.to_string(),
+                (
+                    alt.relay.id.clone(),
+                    catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(alt.relay),
+                ),
+            );
+        }
         let (verify_outcome, stale_at) = tokio::join!(
             verify(
                 st,
@@ -797,6 +829,7 @@ pub(super) async fn run_forced_tick(
                 frozen,
                 stale_at,
                 from_stale_hint,
+                sampled_identities,
             },
         }
     })
@@ -814,6 +847,7 @@ pub(super) async fn run_forced_tick(
         frozen,
         stale_at,
         from_stale_hint,
+        sampled_identities,
     } = evidence
     else {
         match evidence {
@@ -890,12 +924,46 @@ pub(super) async fn run_forced_tick(
         commands::emit_runtime_snapshot(app, st);
         return PreAccelGuardTickOutcome::MitigatedFaultyRelay;
     };
-    guard.e2e_blackholed_relays.insert(current.clone(), now);
-    let mut newly_blackholed: Vec<String> = Vec::with_capacity(1 + verified.also_failed.len());
+    let (identities_valid, current_dial_key, confirmed_also_failed) =
+        if let Ok(db) = st.storage.lock() {
+            let check_identity = |proxy_name: &str| -> Option<String> {
+                let (id, expected) = sampled_identities.get(proxy_name)?;
+                let cur = db.get_preaccel_relay(id).ok().flatten()?;
+                if cur.enabled
+                    && catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(&cur)
+                        == *expected
+                {
+                    Some(format!("{id}@{}", expected.fingerprint()))
+                } else {
+                    None
+                }
+            };
+            let cur_key = check_identity(&current);
+            let backup_key = check_identity(&verified.name);
+            if cur_key.is_some() && backup_key.is_some() {
+                let mut confirmed: Vec<(String, String)> = Vec::new();
+                for name in &verified.also_failed {
+                    if let Some(key) = check_identity(name) {
+                        confirmed.push((name.clone(), key));
+                    }
+                }
+                (true, cur_key, confirmed)
+            } else {
+                (false, None, Vec::new())
+            }
+        } else {
+            (false, None, Vec::new())
+        };
+    if !identities_valid {
+        drop(config_guard);
+        return PreAccelGuardTickOutcome::Noop;
+    }
+    guard.mark_relay_e2e_blackhole(current.clone(), current_dial_key, now);
+    let mut newly_blackholed: Vec<String> = Vec::with_capacity(1 + confirmed_also_failed.len());
     newly_blackholed.push(current.clone());
-    for name in &verified.also_failed {
-        guard.e2e_blackholed_relays.insert(name.clone(), now);
-        newly_blackholed.push(name.clone());
+    for (name, key) in confirmed_also_failed {
+        guard.mark_relay_e2e_blackhole(name.clone(), Some(key), now);
+        newly_blackholed.push(name);
     }
     if select_guard_target_confirmed(st, controller, &verified.name)
         .await
@@ -923,6 +991,8 @@ pub(super) async fn run_forced_tick(
     guard.last_observed_actual_relay = Some(verified.name.clone());
     guard.consecutive_recovery_rounds = 0;
     guard.consecutive_high_latency_rounds = 0;
+    st.record_preaccel_auto_switch_at();
+    st.clear_preaccel_smooth_return_grace();
     let mut affected = HashSet::from([current.clone()]);
     let mut departed: Vec<&str> = vec![current.as_str()];
     if selected == "DIRECT" {

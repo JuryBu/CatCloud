@@ -55,6 +55,12 @@ pub struct ConfigReloadRequest {
     /// without popping the main window (`--silent-relaunch`).
     #[serde(default)]
     pub silent_relaunch: bool,
+    /// When `true`, instructs the running desktop instance to explicitly reconcile
+    /// `PREACCEL_SELECT_GROUP_NAME` to match the committed `config.json` / SQLite relay order
+    /// (clearing any stale runtime `preaccel_guard` single-relay pin even when `runtime.yaml`
+    /// SHA-256 is unchanged, e.g. `catcloud preaccel select <already-top-relay>`).
+    #[serde(default)]
+    pub reset_preaccel_selector: bool,
 }
 
 /// Cross-process live hot-reload acknowledgment persisted under `<data_dir>/run/config_reload_ack.json`.
@@ -66,6 +72,14 @@ pub struct ConfigReloadAck {
     pub level: Option<String>,
     pub error: Option<String>,
     pub completed_at_ms: u64,
+    /// Optional status indicating whether `PREACCEL_SELECT_GROUP_NAME` controller reconciliation
+    /// succeeded when explicitly requested or triggered by pre-acceleration intent changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preaccel_selector_synced: Option<bool>,
+    /// Optional live relay proxy name actually carrying traffic after pre-acceleration selector
+    /// reconciliation (so callers never misreport a still-fallback-diverted relay as active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preaccel_live_relay: Option<String>,
 }
 
 /// Outcome of signaling a running desktop instance for live config hot-reload and waiting for its ack.
@@ -2525,6 +2539,55 @@ pub fn signal_config_reload_for_data_dir(data_dir: &Path) -> bool {
     }
 }
 
+const CONFIG_WRITE_LOCK_FILE: &str = "config_write.lock";
+
+/// Exclusive cross-process OS advisory/mandatory file lock guarding short read-verify-write
+/// critical sections on `config.json` + SQLite domestic relay priority mutations.
+///
+/// Always released on drop (and automatically by the OS kernel if a process crashes). Callers
+/// MUST NEVER hold this guard across `.await` points or desktop reload ACK polling.
+#[derive(Debug)]
+pub struct ConfigWriteLockGuard {
+    _file: std::fs::File,
+}
+
+/// Acquire the cross-process `<data_dir>/run/config_write.lock` exclusive file lock within
+/// `timeout` (short polling backoff) so concurrent desktop & CLI writers serialize their
+/// read-check-save critical sections atomically.
+pub fn acquire_config_write_lock(
+    data_dir: &Path,
+    timeout: Duration,
+) -> CatResult<ConfigWriteLockGuard> {
+    let run_dir = config_reload_run_dir(data_dir);
+    std::fs::create_dir_all(&run_dir)?;
+    let lock_path = run_dir.join(CONFIG_WRITE_LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(ConfigWriteLockGuard { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(CatError::Process(format!(
+                        "timed out acquiring cross-process config write lock `{}` after {}ms",
+                        lock_path.display(),
+                        timeout.as_millis()
+                    )));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+    }
+}
+
 /// Atomically persist a cross-process config hot-reload request under `<data_dir>/run/`.
 pub fn write_config_reload_request(data_dir: &Path, req: &ConfigReloadRequest) -> CatResult<()> {
     let path = config_reload_run_dir(data_dir).join(CONFIG_RELOAD_REQ_FILE);
@@ -2556,9 +2619,19 @@ pub fn clear_config_reload_request_if_matching(data_dir: &Path, expected_req_id:
     false
 }
 
+fn per_req_ack_path(data_dir: &Path, req_id: &str) -> PathBuf {
+    let safe_id: String = req_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    config_reload_run_dir(data_dir).join(format!("config_reload_ack_{safe_id}.json"))
+}
+
 /// Atomically persist a cross-process config hot-reload acknowledgment under `<data_dir>/run/`.
-/// When the on-disk request file carries the same `req_id`, it is cleaned up so subsequent plain
-/// write-DB signals cannot accidentally inherit an old `allow_l3_restart` flag.
+/// Writes both a per-request ACK file (`config_reload_ack_<req_id>.json`, preventing concurrent
+/// CLI callers from clobbering each other's ACK) and the legacy single-slot `config_reload_ack.json`
+/// for backward compatibility.
 pub fn write_config_reload_ack(data_dir: &Path, ack: &ConfigReloadAck) -> CatResult<()> {
     let run_dir = config_reload_run_dir(data_dir);
     let path = run_dir.join(CONFIG_RELOAD_ACK_FILE);
@@ -2566,6 +2639,29 @@ pub fn write_config_reload_ack(data_dir: &Path, ack: &ConfigReloadAck) -> CatRes
     // Clear the matching request BEFORE publishing the ack so any reader observing the ack
     // sees a guaranteed happens-before clean request state across all filesystems.
     let _ = clear_config_reload_request_if_matching(data_dir, &ack.req_id);
+    if !ack.req_id.trim().is_empty() {
+        let per_req_path = per_req_ack_path(data_dir, &ack.req_id);
+        let _ = AppPaths::atomic_write(&per_req_path, &bytes);
+    }
+    // Opportunistically prune stale orphaned per-request ACK files (>10 min old) left behind by
+    // timed-out CLI callers so `<data_dir>/run/` never accumulates unbounded files.
+    if let Ok(entries) = std::fs::read_dir(&run_dir) {
+        let now_sys = std::time::SystemTime::now();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with("config_reload_ack_")
+                && name_str.ends_with(".json")
+                && let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+                && now_sys
+                    .duration_since(modified)
+                    .is_ok_and(|age| age > Duration::from_secs(600))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
     AppPaths::atomic_write(&path, &bytes)?;
     Ok(())
 }
@@ -2575,6 +2671,23 @@ pub fn read_config_reload_ack(data_dir: &Path) -> Option<ConfigReloadAck> {
     let path = config_reload_run_dir(data_dir).join(CONFIG_RELOAD_ACK_FILE);
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+/// Read an acknowledgment matching `req_id`, preferring the dedicated per-request ACK file
+/// (and cleaning it up once consumed) before falling back to the legacy single-slot file.
+pub fn read_config_reload_ack_for_req(data_dir: &Path, req_id: &str) -> Option<ConfigReloadAck> {
+    let trimmed = req_id.trim();
+    if !trimmed.is_empty() {
+        let per_req_path = per_req_ack_path(data_dir, trimmed);
+        if let Ok(raw) = std::fs::read_to_string(&per_req_path)
+            && let Ok(ack) = serde_json::from_str::<ConfigReloadAck>(&raw)
+            && ack.req_id == trimmed
+        {
+            let _ = std::fs::remove_file(&per_req_path);
+            return Some(ack);
+        }
+    }
+    read_config_reload_ack(data_dir).filter(|ack| ack.req_id == trimmed)
 }
 
 /// Write a unique config hot-reload request, signal the running instance for `data_dir`, and
@@ -2600,17 +2713,13 @@ fn signal_reload_request_and_wait_outcome(
 
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(ack) = read_config_reload_ack(data_dir) {
-            if ack.req_id == req_id {
-                return ConfigReloadWaitOutcome::Ack(ack);
-            }
+        if let Some(ack) = read_config_reload_ack_for_req(data_dir, &req_id) {
+            return ConfigReloadWaitOutcome::Ack(ack);
         }
         let now = Instant::now();
         if now >= deadline {
-            if let Some(ack) = read_config_reload_ack(data_dir) {
-                if ack.req_id == req_id {
-                    return ConfigReloadWaitOutcome::Ack(ack);
-                }
+            if let Some(ack) = read_config_reload_ack_for_req(data_dir, &req_id) {
+                return ConfigReloadWaitOutcome::Ack(ack);
             }
             let _ = clear_config_reload_request_if_matching(data_dir, &req_id);
             return ConfigReloadWaitOutcome::TimedOut { req_id };
@@ -2625,6 +2734,18 @@ pub fn signal_config_reload_and_wait_outcome(
     allow_l3_restart: bool,
     timeout: Duration,
 ) -> ConfigReloadWaitOutcome {
+    signal_config_reload_with_options_and_wait_outcome(data_dir, allow_l3_restart, false, timeout)
+}
+
+/// Signal a running desktop instance scoped to `data_dir` with explicit options such as
+/// `reset_preaccel_selector` (used by `catcloud preaccel select/bind` so same-value re-selection
+/// still clears stale runtime `preaccel_guard` single-relay pins).
+pub fn signal_config_reload_with_options_and_wait_outcome(
+    data_dir: &Path,
+    allow_l3_restart: bool,
+    reset_preaccel_selector: bool,
+    timeout: Duration,
+) -> ConfigReloadWaitOutcome {
     let created_at_ms = now_unix_millis();
     let seq = CONFIG_RELOAD_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
     let req_id = format!("reload-{}-{created_at_ms}-{seq}", std::process::id());
@@ -2634,6 +2755,7 @@ pub fn signal_config_reload_and_wait_outcome(
         created_at_ms,
         apply_staged_update: false,
         silent_relaunch: false,
+        reset_preaccel_selector,
     };
     signal_reload_request_and_wait_outcome(data_dir, req, timeout)
 }
@@ -2654,6 +2776,7 @@ pub fn signal_portable_self_update_and_wait_outcome(
         created_at_ms,
         apply_staged_update: true,
         silent_relaunch,
+        reset_preaccel_selector: false,
     };
     signal_reload_request_and_wait_outcome(data_dir, req, timeout)
 }
@@ -3996,6 +4119,7 @@ mod tests {
             created_at_ms: 1_700_000_000_001,
             apply_staged_update: false,
             silent_relaunch: false,
+            reset_preaccel_selector: false,
         };
         write_config_reload_request(&dir, &req).expect("write config reload request");
         assert_eq!(read_config_reload_request(&dir), Some(req.clone()));
@@ -4007,6 +4131,8 @@ mod tests {
             level: Some("l2_hot_reload".to_string()),
             error: None,
             completed_at_ms: 1_700_000_000_005,
+            preaccel_selector_synced: None,
+            preaccel_live_relay: None,
         };
         write_config_reload_ack(&dir, &mismatched_ack).expect("write mismatched ack");
         assert_eq!(read_config_reload_ack(&dir), Some(mismatched_ack));
@@ -4023,6 +4149,8 @@ mod tests {
             level: Some("l2_hot_reload".to_string()),
             error: None,
             completed_at_ms: 1_700_000_000_010,
+            preaccel_selector_synced: None,
+            preaccel_live_relay: None,
         };
         write_config_reload_ack(&dir, &matching_ack).expect("write matching ack");
         assert_eq!(read_config_reload_ack(&dir), Some(matching_ack));
@@ -4064,6 +4192,8 @@ mod tests {
                             level: Some("l2_hot_reload".to_string()),
                             error: None,
                             completed_at_ms: now_unix_millis(),
+                            preaccel_selector_synced: None,
+                            preaccel_live_relay: None,
                         };
                         let _ = write_config_reload_ack(&dir_cb, &ack);
                     }
@@ -4149,6 +4279,7 @@ mod tests {
             created_at_ms: now_unix_millis(),
             apply_staged_update: false,
             silent_relaunch: false,
+            reset_preaccel_selector: false,
         };
         write_config_reload_request(&dir, &newer_req).expect("write newer request");
         assert!(!clear_config_reload_request_if_matching(&dir, "reload-old-id"));
@@ -4173,6 +4304,7 @@ mod tests {
             serde_json::from_str(legacy_json).expect("legacy 3-field json must parse");
         assert!(!parsed.apply_staged_update);
         assert!(!parsed.silent_relaunch);
+        assert!(!parsed.reset_preaccel_selector);
 
         let mut guard = match SingleInstanceGuard::acquire(&dir, Duration::ZERO).unwrap() {
             AcquireOutcome::Primary(g) => g,
@@ -4198,6 +4330,8 @@ mod tests {
                             level: Some("portable_self_update_relaunch".to_string()),
                             error: None,
                             completed_at_ms: now_unix_millis(),
+                            preaccel_selector_synced: None,
+                            preaccel_live_relay: None,
                         };
                         let _ = write_config_reload_ack(&dir_cb, &ack);
                     }
@@ -4270,5 +4404,92 @@ mod tests {
             reaped.is_ok(),
             "child pid={pid} must exit promptly once armed adopted CoreJobGuard drops"
         );
+    }
+
+    #[test]
+    fn c2_per_request_ack_survives_concurrent_ack_overwrite_and_cleans_up() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-c2-ack-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(tmp_dir.join("run")).expect("create run dir");
+
+        let ack_a = ConfigReloadAck {
+            req_id: "req-alpha-1".to_string(),
+            applied: true,
+            rejected: false,
+            level: Some("l2_hot_reload".to_string()),
+            error: None,
+            completed_at_ms: 1001,
+            preaccel_selector_synced: Some(true),
+            preaccel_live_relay: Some("Relay-A".to_string()),
+        };
+        let ack_b = ConfigReloadAck {
+            req_id: "req-beta-2".to_string(),
+            applied: true,
+            rejected: false,
+            level: Some("unchanged".to_string()),
+            error: None,
+            completed_at_ms: 1002,
+            preaccel_selector_synced: Some(true),
+            preaccel_live_relay: Some("Relay-B".to_string()),
+        };
+        write_config_reload_ack(&tmp_dir, &ack_a).expect("write ack_a");
+        // Concurrent request B overwrites the legacy single-slot `config_reload_ack.json`.
+        write_config_reload_ack(&tmp_dir, &ack_b).expect("write ack_b");
+
+        let read_a = read_config_reload_ack_for_req(&tmp_dir, "req-alpha-1")
+            .expect("req-alpha-1 must still be readable via per-request ACK file");
+        assert_eq!(read_a.preaccel_live_relay.as_deref(), Some("Relay-A"));
+        assert!(!per_req_ack_path(&tmp_dir, "req-alpha-1").exists());
+
+        let read_b = read_config_reload_ack_for_req(&tmp_dir, "req-beta-2")
+            .expect("req-beta-2 must be readable");
+        assert_eq!(read_b.preaccel_live_relay.as_deref(), Some("Relay-B"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn config_write_lock_serializes_concurrent_writers_with_barrier() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-cfg-lock-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(tmp_dir.join("run")).expect("create run dir");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let dir_clone = tmp_dir.clone();
+        let b_clone = Arc::clone(&barrier);
+
+        let guard1 =
+            acquire_config_write_lock(&tmp_dir, Duration::from_secs(2)).expect("acquire lock 1");
+        let handle = std::thread::spawn(move || {
+            b_clone.wait();
+            // While main thread holds lock, short-timeout acquire MUST fail cleanly.
+            assert!(
+                acquire_config_write_lock(&dir_clone, Duration::from_millis(60)).is_err(),
+                "second writer must block/time out while first holds config_write.lock"
+            );
+            // Wait until main thread drops lock, then acquire MUST succeed promptly.
+            let g2 = acquire_config_write_lock(&dir_clone, Duration::from_secs(3))
+                .expect("acquire lock 2 after release");
+            drop(g2);
+        });
+
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(120));
+        drop(guard1);
+        handle.join().expect("worker thread join");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

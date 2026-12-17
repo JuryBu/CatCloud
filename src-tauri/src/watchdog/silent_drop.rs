@@ -1,0 +1,1606 @@
+//! Active-connection silent-drop (0-RTT / post-handshake reset) detector for the multi-group
+//! strategy watchdog.
+//!
+//! Zero-RTT protocols such as Shadowsocks (`type: ss`) and some chained tunnels report `dial`
+//! success immediately on first packet, so upstream mid-stream TCP resets / silent connection
+//! purges produce ZERO Mihomo `[warning]` dial logs while repeatedly terminating live AI/HTTPS
+//! streams.
+//!
+//! This module observes lightweight periodic `/connections` snapshots and distinguishes true
+//! unplanned multi-process TCP mass drops on an active node from benign local events via strict
+//! safeguards:
+//! 1. Only TCP connections (excluding natural short-lived UDP session rotation) are tracked;
+//! 2. Connection age is measured strictly via RFC3339 `start` (or monotonic `first_seen` fallback
+//!    when `start` is absent) and NEVER promoted merely because an ID appeared in a 1s-apart frame;
+//! 3. Reconnect churn requires `>= 2` new connections with process/host overlap against dropped
+//!    established flows so unrelated background traffic cannot fabricate reconnect churn;
+//! 4. Topology/route changes, planned close windows, relay-failover grace windows, sleep/resume
+//!    gaps (`> SILENT_DROP_MAX_SAMPLE_GAP`), and concurrent `DIRECT` mass drops reset/suppress
+//!    attribution;
+//! 5. Per-target topology-aware `Inner` tunnel correlation separates global pre-acceleration,
+//!    affinity pre-acceleration, multi-member LB, and explicit chain-front collapses (`SuspectDomesticRelay`
+//!    / `SuspectChainFront`) so innocent overseas exits are never blamed;
+//! 6. Strikes and dedup windows are bound to `(group_id, node_id, route_fingerprint)` with a 45s
+//!    same-wave cooldown and 15-minute 2-strike confirmation so old-topology strikes never bridge
+//!    across route/front changes.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use catcloud_core::core_adapter::ActiveConnection;
+use chrono::{DateTime, Utc};
+
+use crate::commands::TopologyVersion;
+
+/// Periodic `/connections` sampling cadence inside the watchdog loop (low-overhead loopback GET).
+pub(super) const SILENT_DROP_POLL_INTERVAL: Duration = Duration::from_secs(12);
+
+/// Maximum elapsed gap between consecutive samples; larger jumps indicate sleep/resume or stall
+/// and cleanly reset baselines instead of comparing stale pre-sleep connections.
+pub(super) const SILENT_DROP_MAX_SAMPLE_GAP: Duration = Duration::from_secs(35);
+
+/// Maximum lifetime of an enqueued `SilentDropHit` before it expires unconsumed.
+pub(super) const SILENT_DROP_HIT_MAX_AGE: Duration = Duration::from_secs(90);
+
+/// Minimum connection lifetime before it counts as an established long-lived flow (filtering out
+/// short-lived 1–2s HTTP probes/API calls that close naturally between samples).
+pub(super) const SILENT_DROP_MIN_CONN_AGE_SECS: i64 = 8;
+
+/// Grace window after any planned connection close or route switch during which drops are ignored.
+pub(super) const SILENT_DROP_PLANNED_CLOSE_GRACE: Duration = Duration::from_secs(30);
+
+/// Minimum established baseline connections required on an active node before mass-drop evaluation.
+pub(super) const SILENT_DROP_MIN_ESTABLISHED_BASELINE: usize = 6;
+
+/// Minimum established connections dropped in one sampling interval to suspect a silent purge.
+pub(super) const SILENT_DROP_MIN_DROPPED_COUNT: usize = 5;
+
+/// Minimum percentage (`0..=100`) of established connections dropped in one sampling interval.
+pub(super) const SILENT_DROP_MIN_DROP_RATIO_PCT: usize = 50;
+
+/// Minimum distinct client process names across dropped connections (when process metadata exists)
+/// to rule out closing a single browser or restarting one IDE.
+pub(super) const SILENT_DROP_MIN_DISTINCT_PROCS: usize = 2;
+
+/// Fallback minimum distinct remote hosts when process names are unavailable (`find-process-mode: off`)
+/// or when >= 3 dropped connections carry no process metadata.
+pub(super) const SILENT_DROP_MIN_DISTINCT_HOSTS_NO_PROC: usize = 3;
+
+/// Minimum new connections simultaneously established on the active node, distinguishing active
+/// mid-session reset+reconnect churn from idle lock-screen expiry.
+pub(super) const SILENT_DROP_MIN_RECONNECT_NEW_CONNS: usize = 2;
+
+/// Minimum established `DIRECT` baseline connections before applying concurrent `DIRECT` mass-drop
+/// suppression (local ISP / NIC disconnect guard).
+pub(super) const SILENT_DROP_DIRECT_GUARD_MIN_BASELINE: usize = 4;
+
+/// Minimum established `Inner` domestic-relay tunnel baseline before attributing a concurrent
+/// `>= 50%` tunnel collapse to the domestic pre-acceleration relay.
+pub(super) const SILENT_DROP_RELAY_INNER_MIN_BASELINE: usize = 3;
+
+/// Minimum established `Inner` chain-front tunnel baseline before attributing a concurrent
+/// `>= 50%` tunnel collapse to the explicit chain-front node/group.
+pub(super) const SILENT_DROP_CHAIN_FRONT_INNER_MIN_BASELINE: usize = 2;
+
+/// Minimum gap between two independent silent-drop strikes for the same `(group, node, route)` so
+/// one 15-second drop wave spanning two 12s samples cannot double-count into an immediate 2nd strike.
+pub(super) const SILENT_DROP_WAVE_DEDUP_COOLDOWN: Duration = Duration::from_secs(45);
+
+/// Sliding window for accumulating independent silent-drop waves toward failover confirmation.
+pub(super) const SILENT_DROP_STRIKE_WINDOW: Duration = Duration::from_secs(900);
+
+/// Number of independent silent-drop waves within `SILENT_DROP_STRIKE_WINDOW` required to confirm
+/// persistent mid-stream reset behavior and trigger active failover.
+pub(super) const SILENT_DROP_STRIKE_THRESHOLD: u32 = 2;
+
+/// Descriptor of one failover-capable business multi-group monitored for silent drops.
+#[derive(Debug, Clone)]
+pub(super) struct MonitoredGroupTarget {
+    pub group_id: String,
+    pub group_proxy_name: String,
+    pub active_node_id: String,
+    pub active_node_proxy_name: String,
+    /// Stable routing-path fingerprint for this group+node (encoding preaccel/affinity/chain-front
+    /// topology) so strikes never carry over across path or front changes.
+    pub route_fingerprint: String,
+    /// True when the active node (or chain front) currently traverses domestic pre-acceleration.
+    pub uses_domestic_preaccel: bool,
+    /// True when domestic pre-acceleration uses multi-member LB/affinity without a unique single tunnel.
+    pub preaccel_is_multi_member: bool,
+    /// True when explicit chain-front uses a multi-member non-select ChainGroup (e.g. LB/url-test).
+    pub chain_front_is_multi_member: bool,
+    /// True when non-LB domestic pre-acceleration active concrete relay cannot be confirmed right now.
+    pub preaccel_identity_uncertain: bool,
+    /// Exact Mihomo `Inner` chain tokens for THIS target's domestic pre-acceleration path.
+    pub preaccel_inner_tokens: Vec<String>,
+    /// Exact Mihomo `Inner` chain tokens for THIS target's explicit chain-front node/group.
+    pub chain_front_inner_tokens: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedConn {
+    process_key: String,
+    host_key: String,
+    first_seen: Instant,
+    established: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedTunnel {
+    first_seen: Instant,
+    established: bool,
+}
+
+#[derive(Debug, Clone)]
+struct GroupConnBaseline {
+    active_node_id: String,
+    route_fingerprint: String,
+    conns: HashMap<String, TrackedConn>,
+    preaccel_inners: HashMap<String, TrackedTunnel>,
+    chain_front_inners: HashMap<String, TrackedTunnel>,
+}
+
+type StrikeKey = (String, String, String);
+
+/// Actionable verdict emitted by [`SilentDropDetector::observe_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SilentDropVerdict {
+    /// Active business connections dropped simultaneously with `>= 50%` of this path's domestic
+    /// pre-acceleration `Inner` tunnels (or under ambiguous multi-member LB where domestic relay
+    /// stability cannot be proven): escalate domestic relay E2E check without blaming exits.
+    SuspectDomesticRelay {
+        group_id: String,
+        node_id: String,
+        route_key: String,
+        dropped_app_count: usize,
+        prev_app_established: usize,
+        dropped_relay_inner_count: usize,
+        prev_relay_inner_established: usize,
+    },
+    /// Active business connections dropped simultaneously with `>= 50%` of this path's explicit
+    /// chain-front `Inner` tunnels while domestic pre-acceleration stayed intact: do NOT blame the
+    /// innocent landing exit node with SessionStorm / 900s strong cooldown.
+    SuspectChainFront {
+        group_id: String,
+        node_id: String,
+        route_key: String,
+        dropped_app_count: usize,
+        prev_app_established: usize,
+        dropped_front_inner_count: usize,
+        prev_front_inner_established: usize,
+    },
+    /// Confirmed unplanned cross-process TCP mass drop on an active business node while domestic
+    /// `DIRECT`, underlying domestic relay `Inner`, and chain-front `Inner` stayed intact.
+    ActiveNodeSilentDrop(SilentDropHit),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SilentDropHit {
+    pub group_id: String,
+    pub node_id: String,
+    pub route_fingerprint: String,
+    pub uses_domestic_preaccel: bool,
+    pub routing_version: TopologyVersion,
+    pub sampled_at: Instant,
+    pub dropped_count: usize,
+    pub prev_established: usize,
+    pub distinct_procs: usize,
+    pub distinct_hosts: usize,
+    pub new_conn_count: usize,
+    pub correlated_new_conn_count: usize,
+    pub strikes_in_window: u32,
+    pub confirmed_for_failover: bool,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SilentDropDetector {
+    last_version: Option<TopologyVersion>,
+    last_sample_at: Option<Instant>,
+    group_baselines: HashMap<String, GroupConnBaseline>,
+    direct_tunnels: HashMap<String, TrackedTunnel>,
+    strikes: HashMap<StrikeKey, VecDeque<Instant>>,
+    last_wave_at: HashMap<StrikeKey, Instant>,
+}
+
+impl SilentDropDetector {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fully reset connection baselines AND accumulated strike history (e.g. core stopped / direct mode).
+    pub(super) fn reset_all(&mut self) {
+        self.last_version = None;
+        self.last_sample_at = None;
+        self.group_baselines.clear();
+        self.direct_tunnels.clear();
+        self.strikes.clear();
+        self.last_wave_at.clear();
+    }
+
+    /// Reset transient connection baselines while preserving valid in-window strikes (e.g. during
+    /// short background `probe_running` intervals so a real wave-1 memory is not wiped out).
+    pub(super) fn reset_baselines_preserving_strikes(&mut self) {
+        self.last_sample_at = None;
+        self.group_baselines.clear();
+        self.direct_tunnels.clear();
+    }
+
+    /// Clear accumulated silent-drop strikes for all path fingerprints of `(group_id, node_id)`.
+    pub(super) fn clear_strikes_for(&mut self, group_id: &str, node_id: &str) {
+        self.strikes
+            .retain(|(gid, nid, _), _| !(gid == group_id && nid == node_id));
+        self.last_wave_at
+            .retain(|(gid, nid, _), _| !(gid == group_id && nid == node_id));
+    }
+
+    fn reset_baselines_only(&mut self, version: TopologyVersion, now: Instant) {
+        self.last_version = Some(version);
+        self.last_sample_at = Some(now);
+        self.group_baselines.clear();
+        self.direct_tunnels.clear();
+    }
+
+    /// Only track TCP (or unspecified network) connections; exclude UDP so natural short-lived
+    /// QUIC / DNS / STUN session expiry never contaminates established baselines.
+    fn is_tracked_tcp_transport(conn: &ActiveConnection) -> bool {
+        let net = conn.network.trim();
+        net.is_empty() || net.eq_ignore_ascii_case("tcp")
+    }
+
+    fn normalize_process_key(conn: &ActiveConnection) -> String {
+        let raw = conn.process.trim();
+        if !raw.is_empty() {
+            return raw.to_ascii_lowercase();
+        }
+        let path = conn.process_path.trim();
+        if !path.is_empty() {
+            let file_name = path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(path)
+                .trim();
+            if !file_name.is_empty() {
+                return file_name.to_ascii_lowercase();
+            }
+        }
+        String::new()
+    }
+
+    fn normalize_host_key(conn: &ActiveConnection) -> String {
+        let host = conn.host.trim();
+        if !host.is_empty() {
+            return host.to_ascii_lowercase();
+        }
+        let ip = conn.destination_ip.trim();
+        if !ip.is_empty() {
+            return ip.to_ascii_lowercase();
+        }
+        String::new()
+    }
+
+    fn is_reject_conn(conn: &ActiveConnection) -> bool {
+        conn.chains.iter().any(|c| {
+            c.eq_ignore_ascii_case("REJECT") || c.eq_ignore_ascii_case("REJECT-DROP")
+        }) || conn.rule.eq_ignore_ascii_case("REJECT")
+            || conn.rule.eq_ignore_ascii_case("REJECT-DROP")
+    }
+
+    fn is_direct_app_conn(conn: &ActiveConnection) -> bool {
+        if !Self::is_tracked_tcp_transport(conn)
+            || conn.conn_type.eq_ignore_ascii_case("Inner")
+            || Self::is_reject_conn(conn)
+        {
+            return false;
+        }
+        conn.chains
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("DIRECT"))
+            || conn.rule.eq_ignore_ascii_case("DIRECT")
+    }
+
+    /// Determine whether `conn` is truly established (`>= 8s` old):
+    /// - When a valid RFC3339 `conn.start` timestamp exists, ALWAYS enforce true wall age
+    ///   `now_utc - start >= 8s` (a 1s-old short request seen in two adjacent samples can NEVER
+    ///   be promoted to established);
+    /// - Only when `conn.start` is missing or unparseable, fall back to monotonic age
+    ///   `now - first_seen >= 8s`.
+    fn is_established_conn(
+        conn: &ActiveConnection,
+        first_seen: Instant,
+        now: Instant,
+        now_utc: DateTime<Utc>,
+    ) -> bool {
+        let start_str = conn.start.trim();
+        if !start_str.is_empty()
+            && let Ok(dt) = DateTime::parse_from_rfc3339(start_str)
+        {
+            return now_utc
+                .signed_duration_since(dt.with_timezone(&Utc))
+                .num_seconds()
+                >= SILENT_DROP_MIN_CONN_AGE_SECS;
+        }
+        now.saturating_duration_since(first_seen)
+            >= Duration::from_secs(SILENT_DROP_MIN_CONN_AGE_SECS as u64)
+    }
+
+    fn extract_direct_tunnels(
+        conns: &[ActiveConnection],
+        prev_direct: &HashMap<String, TrackedTunnel>,
+        now: Instant,
+        now_utc: DateTime<Utc>,
+    ) -> HashMap<String, TrackedTunnel> {
+        let mut map = HashMap::new();
+        for conn in conns {
+            let id = conn.id.trim();
+            if id.is_empty() || !Self::is_direct_app_conn(conn) {
+                continue;
+            }
+            let first_seen = prev_direct.get(id).map_or(now, |t| t.first_seen);
+            let established = Self::is_established_conn(conn, first_seen, now, now_utc);
+            map.insert(
+                id.to_string(),
+                TrackedTunnel {
+                    first_seen,
+                    established,
+                },
+            );
+        }
+        map
+    }
+
+    fn extract_inner_tunnels_for_tokens(
+        conns: &[ActiveConnection],
+        tokens: &[String],
+        prev_tunnels: Option<&HashMap<String, TrackedTunnel>>,
+        now: Instant,
+        now_utc: DateTime<Utc>,
+    ) -> HashMap<String, TrackedTunnel> {
+        let mut map = HashMap::new();
+        if tokens.is_empty() {
+            return map;
+        }
+        for conn in conns {
+            let id = conn.id.trim();
+            if id.is_empty()
+                || !Self::is_tracked_tcp_transport(conn)
+                || !conn.conn_type.eq_ignore_ascii_case("Inner")
+                || Self::is_reject_conn(conn)
+            {
+                continue;
+            }
+            let matches_token = conn
+                .chains
+                .iter()
+                .any(|c| {
+                    let ct = c.trim();
+                    tokens.iter().any(|tok| tok == ct)
+                });
+            if matches_token {
+                let first_seen = prev_tunnels
+                    .and_then(|p| p.get(id))
+                    .map_or(now, |t| t.first_seen);
+                let established = Self::is_established_conn(conn, first_seen, now, now_utc);
+                map.insert(
+                    id.to_string(),
+                    TrackedTunnel {
+                        first_seen,
+                        established,
+                    },
+                );
+            }
+        }
+        map
+    }
+
+    fn extract_group_conns(
+        conns: &[ActiveConnection],
+        target: &MonitoredGroupTarget,
+        prev_conns: Option<&HashMap<String, TrackedConn>>,
+        now: Instant,
+        now_utc: DateTime<Utc>,
+    ) -> HashMap<String, TrackedConn> {
+        let mut map = HashMap::new();
+        for conn in conns {
+            let id = conn.id.trim();
+            if id.is_empty()
+                || !Self::is_tracked_tcp_transport(conn)
+                || conn.conn_type.eq_ignore_ascii_case("Inner")
+                || Self::is_reject_conn(conn)
+            {
+                continue;
+            }
+            if conn.matches_group_or_node(
+                Some(&target.group_proxy_name),
+                Some(&target.active_node_proxy_name),
+            ) {
+                let first_seen = prev_conns
+                    .and_then(|p| p.get(id))
+                    .map_or(now, |c| c.first_seen);
+                map.insert(
+                    id.to_string(),
+                    TrackedConn {
+                        process_key: Self::normalize_process_key(conn),
+                        host_key: Self::normalize_host_key(conn),
+                        first_seen,
+                        established: Self::is_established_conn(conn, first_seen, now, now_utc),
+                    },
+                );
+            }
+        }
+        map
+    }
+
+    fn count_established_dropped(
+        prev: &HashMap<String, TrackedTunnel>,
+        curr: &HashMap<String, TrackedTunnel>,
+    ) -> (usize, usize) {
+        let mut prev_est = 0usize;
+        let mut dropped = 0usize;
+        for (id, tunnel) in prev {
+            if tunnel.established {
+                prev_est += 1;
+                if !curr.contains_key(id) {
+                    dropped += 1;
+                }
+            }
+        }
+        (prev_est, dropped)
+    }
+
+    /// Observe one `/connections` snapshot and return any detected silent-drop verdicts.
+    ///
+    /// Never mutates external state; caller decides whether to wake `preaccel_guard` or trigger
+    /// active-node probing and failover through `route_guard`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn observe_snapshot(
+        &mut self,
+        version: TopologyVersion,
+        targets: &[MonitoredGroupTarget],
+        conns: &[ActiveConnection],
+        suppress_planned_close: bool,
+        in_relay_failover_grace: bool,
+        has_recent_direct_outage: bool,
+        now: Instant,
+        now_utc: DateTime<Utc>,
+    ) -> Vec<SilentDropVerdict> {
+        // Prune expired or path-obsolete strike entries across all groups so old-topology strikes
+        // can never combine with a new route/front path.
+        let valid_keys: HashSet<(&str, &str, &str)> = targets
+            .iter()
+            .map(|t| {
+                (
+                    t.group_id.as_str(),
+                    t.active_node_id.as_str(),
+                    t.route_fingerprint.as_str(),
+                )
+            })
+            .collect();
+        self.strikes.retain(|(gid, nid, fp), deque| {
+            while let Some(&front) = deque.front() {
+                if now.saturating_duration_since(front) > SILENT_DROP_STRIKE_WINDOW {
+                    deque.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !deque.is_empty() && valid_keys.contains(&(gid.as_str(), nid.as_str(), fp.as_str()))
+        });
+        self.last_wave_at.retain(|(gid, nid, fp), ts| {
+            now.saturating_duration_since(*ts) <= SILENT_DROP_STRIKE_WINDOW
+                && valid_keys.contains(&(gid.as_str(), nid.as_str(), fp.as_str()))
+        });
+
+        // Guard A & B: version change, planned close / failover grace, direct outage, or sleep jump.
+        let version_changed = self.last_version != Some(version);
+        let gap_too_large = self
+            .last_sample_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) > SILENT_DROP_MAX_SAMPLE_GAP);
+        let first_sample = self.last_sample_at.is_none();
+
+        if version_changed
+            || gap_too_large
+            || suppress_planned_close
+            || in_relay_failover_grace
+            || has_recent_direct_outage
+        {
+            self.reset_baselines_only(version, now);
+            self.direct_tunnels =
+                Self::extract_direct_tunnels(conns, &HashMap::new(), now, now_utc);
+            for target in targets {
+                let current_map = Self::extract_group_conns(conns, target, None, now, now_utc);
+                let preaccel_inners = Self::extract_inner_tunnels_for_tokens(
+                    conns,
+                    &target.preaccel_inner_tokens,
+                    None,
+                    now,
+                    now_utc,
+                );
+                let chain_front_inners = Self::extract_inner_tunnels_for_tokens(
+                    conns,
+                    &target.chain_front_inner_tokens,
+                    None,
+                    now,
+                    now_utc,
+                );
+                self.group_baselines.insert(
+                    target.group_id.clone(),
+                    GroupConnBaseline {
+                        active_node_id: target.active_node_id.clone(),
+                        route_fingerprint: target.route_fingerprint.clone(),
+                        conns: current_map,
+                        preaccel_inners,
+                        chain_front_inners,
+                    },
+                );
+            }
+            return Vec::new();
+        }
+
+        // Compute current DIRECT snapshot before overwriting baselines.
+        let curr_direct =
+            Self::extract_direct_tunnels(conns, &self.direct_tunnels, now, now_utc);
+        let (prev_direct_est_len, dropped_direct_est) =
+            Self::count_established_dropped(&self.direct_tunnels, &curr_direct);
+        let direct_mass_dropped = prev_direct_est_len >= SILENT_DROP_DIRECT_GUARD_MIN_BASELINE
+            && dropped_direct_est * 100 >= prev_direct_est_len * SILENT_DROP_MIN_DROP_RATIO_PCT;
+
+        let mut verdicts: Vec<SilentDropVerdict> = Vec::new();
+        let mut next_group_baselines: HashMap<String, GroupConnBaseline> =
+            HashMap::with_capacity(targets.len());
+
+        for target in targets {
+            let prev_entry = self.group_baselines.get(&target.group_id).filter(|b| {
+                b.active_node_id == target.active_node_id
+                    && b.route_fingerprint == target.route_fingerprint
+            });
+            let current_map = Self::extract_group_conns(
+                conns,
+                target,
+                prev_entry.map(|b| &b.conns),
+                now,
+                now_utc,
+            );
+            let curr_preaccel_inners = Self::extract_inner_tunnels_for_tokens(
+                conns,
+                &target.preaccel_inner_tokens,
+                prev_entry.map(|b| &b.preaccel_inners),
+                now,
+                now_utc,
+            );
+            let curr_chain_front_inners = Self::extract_inner_tunnels_for_tokens(
+                conns,
+                &target.chain_front_inner_tokens,
+                prev_entry.map(|b| &b.chain_front_inners),
+                now,
+                now_utc,
+            );
+
+            if !first_sample && !direct_mass_dropped {
+                if let Some(prev) = prev_entry {
+                    let prev_established: Vec<(&String, &TrackedConn)> = prev
+                        .conns
+                        .iter()
+                        .filter(|(_, c)| c.established)
+                        .collect();
+                    let prev_est_len = prev_established.len();
+                    if prev_est_len >= SILENT_DROP_MIN_ESTABLISHED_BASELINE {
+                        let dropped: Vec<&TrackedConn> = prev_established
+                            .iter()
+                            .filter(|(id, _)| !current_map.contains_key(*id))
+                            .map(|(_, c)| *c)
+                            .collect();
+                        let dropped_count = dropped.len();
+                        let new_conns: Vec<&TrackedConn> = current_map
+                            .iter()
+                            .filter(|(id, _)| !prev.conns.contains_key(*id))
+                            .map(|(_, c)| c)
+                            .collect();
+                        let new_conn_count = new_conns.len();
+
+                        if dropped_count >= SILENT_DROP_MIN_DROPPED_COUNT
+                            && dropped_count * 100
+                                >= prev_est_len * SILENT_DROP_MIN_DROP_RATIO_PCT
+                            && new_conn_count >= SILENT_DROP_MIN_RECONNECT_NEW_CONNS
+                        {
+                            let mut procs: HashSet<&str> = HashSet::new();
+                            let mut hosts: HashSet<&str> = HashSet::new();
+                            let mut no_proc_count = 0usize;
+                            let mut no_proc_hosts: HashSet<&str> = HashSet::new();
+                            for c in &dropped {
+                                if !c.process_key.is_empty() {
+                                    procs.insert(c.process_key.as_str());
+                                } else {
+                                    no_proc_count += 1;
+                                    if !c.host_key.is_empty() {
+                                        no_proc_hosts.insert(c.host_key.as_str());
+                                    }
+                                }
+                                if !c.host_key.is_empty() {
+                                    hosts.insert(c.host_key.as_str());
+                                }
+                            }
+                            // Cross-app check: either >= 2 distinct named processes dropped, OR
+                            // >= 3 unnamed-process connections spanning >= 3 distinct remote hosts.
+                            let cross_app_confirmed = procs.len() >= SILENT_DROP_MIN_DISTINCT_PROCS
+                                || (no_proc_count >= SILENT_DROP_MIN_DISTINCT_HOSTS_NO_PROC
+                                    && no_proc_hosts.len()
+                                        >= SILENT_DROP_MIN_DISTINCT_HOSTS_NO_PROC);
+
+                            // Strict reconnect correlation: match BEFORE counting so unrelated
+                            // background bursts or a different known process touching the same
+                            // host can NEVER pad the reconnect count. When both the new flow and
+                            // dropped flows carry process names, match strictly by process name;
+                            // fall back to destination host ONLY when either side lacks process
+                            // metadata (e.g. `find-process-mode: off` / unnamed flows).
+                            let correlated_new_conn_count = new_conns
+                                .iter()
+                                .filter(|nc| {
+                                    if !nc.process_key.is_empty() {
+                                        procs.contains(nc.process_key.as_str())
+                                            || (!nc.host_key.is_empty()
+                                                && no_proc_hosts.contains(nc.host_key.as_str()))
+                                    } else {
+                                        !nc.host_key.is_empty()
+                                            && hosts.contains(nc.host_key.as_str())
+                                    }
+                                })
+                                .count();
+                            let has_reconnect_overlap =
+                                correlated_new_conn_count >= SILENT_DROP_MIN_RECONNECT_NEW_CONNS;
+
+                            if cross_app_confirmed && has_reconnect_overlap {
+                                let (prev_preaccel_est, dropped_preaccel_est) =
+                                    Self::count_established_dropped(
+                                        &prev.preaccel_inners,
+                                        &curr_preaccel_inners,
+                                    );
+                                let relay_inner_mass_dropped = target.uses_domestic_preaccel
+                                    && prev_preaccel_est >= SILENT_DROP_RELAY_INNER_MIN_BASELINE
+                                    && dropped_preaccel_est * 100
+                                        >= prev_preaccel_est * SILENT_DROP_MIN_DROP_RATIO_PCT;
+                                // Under multi-member LB/affinity (where a single member failure may
+                                // drop even 1 multiplexed Inner tunnel without hitting 50% of the
+                                // union baseline) OR when the active domestic relay identity cannot
+                                // be confirmed, conservatively escalate domestic relay E2E checks
+                                // instead of blaming overseas exits or bridging strikes across swaps.
+                                let ambiguous_multi_member_preaccel = target.uses_domestic_preaccel
+                                    && (target.preaccel_identity_uncertain
+                                        || (target.preaccel_is_multi_member
+                                            && (prev_preaccel_est
+                                                < SILENT_DROP_RELAY_INNER_MIN_BASELINE
+                                                || dropped_preaccel_est >= 1)));
+
+                                let (prev_front_est, dropped_front_est) =
+                                    Self::count_established_dropped(
+                                        &prev.chain_front_inners,
+                                        &curr_chain_front_inners,
+                                    );
+                                let chain_front_mass_dropped = !target
+                                    .chain_front_inner_tokens
+                                    .is_empty()
+                                    && prev_front_est >= SILENT_DROP_CHAIN_FRONT_INNER_MIN_BASELINE
+                                    && dropped_front_est * 100
+                                        >= prev_front_est * SILENT_DROP_MIN_DROP_RATIO_PCT;
+                                // Symmetric conservative protection for multi-member non-select
+                                // ChainGroup fronts (even without domestic pre-acceleration):
+                                // when one front member dies while another stays up, the union ratio
+                                // can sit below 50%; treat >= 1 dropped front tunnel (or low baseline)
+                                // as `SuspectChainFront` so innocent landing exits are never blamed.
+                                let ambiguous_multi_member_chain_front = !target
+                                    .chain_front_inner_tokens
+                                    .is_empty()
+                                    && target.chain_front_is_multi_member
+                                    && (prev_front_est < SILENT_DROP_CHAIN_FRONT_INNER_MIN_BASELINE
+                                        || dropped_front_est >= 1);
+
+                                let key: StrikeKey = (
+                                    target.group_id.clone(),
+                                    target.active_node_id.clone(),
+                                    target.route_fingerprint.clone(),
+                                );
+
+                                if relay_inner_mass_dropped || ambiguous_multi_member_preaccel {
+                                    self.strikes.remove(&key);
+                                    self.last_wave_at.remove(&key);
+                                    verdicts.push(SilentDropVerdict::SuspectDomesticRelay {
+                                        group_id: target.group_id.clone(),
+                                        node_id: target.active_node_id.clone(),
+                                        route_key: target.route_fingerprint.clone(),
+                                        dropped_app_count: dropped_count,
+                                        prev_app_established: prev_est_len,
+                                        dropped_relay_inner_count: dropped_preaccel_est,
+                                        prev_relay_inner_established: prev_preaccel_est,
+                                    });
+                                } else if chain_front_mass_dropped
+                                    || ambiguous_multi_member_chain_front
+                                {
+                                    self.strikes.remove(&key);
+                                    self.last_wave_at.remove(&key);
+                                    verdicts.push(SilentDropVerdict::SuspectChainFront {
+                                        group_id: target.group_id.clone(),
+                                        node_id: target.active_node_id.clone(),
+                                        route_key: target.route_fingerprint.clone(),
+                                        dropped_app_count: dropped_count,
+                                        prev_app_established: prev_est_len,
+                                        dropped_front_inner_count: dropped_front_est,
+                                        prev_front_inner_established: prev_front_est,
+                                    });
+                                } else {
+                                    let in_wave_dedup =
+                                        self.last_wave_at.get(&key).is_some_and(|last| {
+                                            now.saturating_duration_since(*last)
+                                                < SILENT_DROP_WAVE_DEDUP_COOLDOWN
+                                        });
+                                    if !in_wave_dedup {
+                                        self.last_wave_at.insert(key.clone(), now);
+                                        let entry = self.strikes.entry(key).or_default();
+                                        while let Some(&front) = entry.front() {
+                                            if now.saturating_duration_since(front)
+                                                > SILENT_DROP_STRIKE_WINDOW
+                                            {
+                                                entry.pop_front();
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        if entry.len() >= 16 {
+                                            entry.pop_front();
+                                        }
+                                        entry.push_back(now);
+                                        let strikes_in_window = entry.len() as u32;
+                                        let confirmed_for_failover =
+                                            strikes_in_window >= SILENT_DROP_STRIKE_THRESHOLD;
+                                        verdicts.push(SilentDropVerdict::ActiveNodeSilentDrop(
+                                            SilentDropHit {
+                                                group_id: target.group_id.clone(),
+                                                node_id: target.active_node_id.clone(),
+                                                route_fingerprint: target.route_fingerprint.clone(),
+                                                uses_domestic_preaccel: target.uses_domestic_preaccel,
+                                                routing_version: version,
+                                                sampled_at: now,
+                                                dropped_count,
+                                                prev_established: prev_est_len,
+                                                distinct_procs: procs.len(),
+                                                distinct_hosts: hosts.len(),
+                                                new_conn_count,
+                                                correlated_new_conn_count,
+                                                strikes_in_window,
+                                                confirmed_for_failover,
+                                            },
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            next_group_baselines.insert(
+                target.group_id.clone(),
+                GroupConnBaseline {
+                    active_node_id: target.active_node_id.clone(),
+                    route_fingerprint: target.route_fingerprint.clone(),
+                    conns: current_map,
+                    preaccel_inners: curr_preaccel_inners,
+                    chain_front_inners: curr_chain_front_inners,
+                },
+            );
+        }
+
+        self.last_version = Some(version);
+        self.last_sample_at = Some(now);
+        self.group_baselines = next_group_baselines;
+        self.direct_tunnels = curr_direct;
+
+        verdicts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_version(sel_gen: u64) -> TopologyVersion {
+        TopologyVersion {
+            core_session_id: 1,
+            topology_gen: 1,
+            route_selection_gen: sel_gen,
+        }
+    }
+
+    fn mk_target(uses_preaccel: bool) -> MonitoredGroupTarget {
+        MonitoredGroupTarget {
+            group_id: "grp-tw".to_string(),
+            group_proxy_name: "台湾多选组".to_string(),
+            active_node_id: "node-ss-ip4".to_string(),
+            active_node_proxy_name: "TW-Residential-SS-04".to_string(),
+            route_fingerprint: if uses_preaccel {
+                "pa:⚡ 国内预加速入口|🔄 预加速自动双活:lb:0:cf:".to_string()
+            } else {
+                "pa::lb:0:cf:".to_string()
+            },
+            uses_domestic_preaccel: uses_preaccel,
+            preaccel_is_multi_member: false,
+            chain_front_is_multi_member: false,
+            preaccel_identity_uncertain: false,
+            preaccel_inner_tokens: if uses_preaccel {
+                vec![
+                    "⚡ 国内预加速入口".to_string(),
+                    "🔄 预加速自动双活".to_string(),
+                ]
+            } else {
+                Vec::new()
+            },
+            chain_front_inner_tokens: Vec::new(),
+        }
+    }
+
+    fn mk_app_conn(
+        id: &str,
+        process: &str,
+        host: &str,
+        start_utc: DateTime<Utc>,
+        chains: &[&str],
+    ) -> ActiveConnection {
+        ActiveConnection {
+            id: id.to_string(),
+            start: start_utc.to_rfc3339(),
+            chains: chains.iter().map(|s| (*s).to_string()).collect(),
+            conn_type: "TUN".to_string(),
+            network: "tcp".to_string(),
+            process: process.to_string(),
+            host: host.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn mk_inner_conn(
+        id: &str,
+        chains: &[&str],
+        start_utc: DateTime<Utc>,
+    ) -> ActiveConnection {
+        ActiveConnection {
+            id: id.to_string(),
+            start: start_utc.to_rfc3339(),
+            chains: chains.iter().map(|s| (*s).to_string()).collect(),
+            conn_type: "Inner".to_string(),
+            network: "tcp".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn mk_baseline_batch(
+        prefix: &str,
+        start_utc: DateTime<Utc>,
+        count: usize,
+        single_proc: bool,
+    ) -> Vec<ActiveConnection> {
+        let procs = ["language_server.exe", "agy.exe", "chrome.exe"];
+        let hosts = [
+            "daily-cloudcode-pa.googleapis.com",
+            "play.googleapis.com",
+            "api.github.com",
+            "chatgpt.com",
+        ];
+        (0..count)
+            .map(|i| {
+                let proc_name = if single_proc {
+                    "chrome.exe"
+                } else {
+                    procs[i % procs.len()]
+                };
+                mk_app_conn(
+                    &format!("{prefix}-{i}"),
+                    proc_name,
+                    hosts[i % hosts.len()],
+                    start_utc,
+                    &["TW-Residential-SS-04", "台湾多选组"],
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_separated_cross_process_silent_drop_waves_confirm_failover_while_single_wave_observes() {
+        let mut det = SilentDropDetector::new();
+        let ver = mk_version(1);
+        let targets = vec![mk_target(true)];
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+        let old_start = utc0 - chrono::Duration::seconds(30);
+
+        // Initial baseline: 8 established cross-process app conns + 4 stable domestic relay Inner tunnels.
+        let mut s0 = mk_baseline_batch("w0", old_start, 8, false);
+        for i in 0..4 {
+            s0.push(mk_inner_conn(
+                &format!("rel-{i}"),
+                &["Ali-HZ-443", "🔄 预加速自动双活", "⚡ 国内预加速入口"],
+                old_start,
+            ));
+        }
+        assert!(det
+            .observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0)
+            .is_empty());
+
+        // Wave 1 at t0+12s: 6 of 8 established conns vanish, 3 overlapping new conns reconnect; relay Inner stays 4/4 intact!
+        let t1 = t0 + Duration::from_secs(12);
+        let utc1 = utc0 + chrono::Duration::seconds(12);
+        let mut s1: Vec<ActiveConnection> = s0
+            .iter()
+            .filter(|c| c.id == "w0-0" || c.id == "w0-1" || c.id.starts_with("rel-"))
+            .cloned()
+            .collect();
+        s1.extend(mk_baseline_batch("w1", utc1, 3, false));
+        let v1 = det.observe_snapshot(ver, &targets, &s1, false, false, false, t1, utc1);
+        assert_eq!(v1.len(), 1);
+        match &v1[0] {
+            SilentDropVerdict::ActiveNodeSilentDrop(hit) => {
+                assert_eq!(hit.dropped_count, 6);
+                assert_eq!(hit.prev_established, 8);
+                assert!(hit.distinct_procs >= 2);
+                assert_eq!(hit.new_conn_count, 3);
+                assert_eq!(hit.strikes_in_window, 1);
+                assert_eq!(hit.routing_version, ver);
+                assert!(!hit.confirmed_for_failover, "1st strike must observe only");
+            }
+            other => panic!("expected ActiveNodeSilentDrop, got {other:?}"),
+        }
+
+        // Same wave spill at t1+24s (within 45s dedup cooldown) MUST NOT double-count to strike 2.
+        let t_mid_base = t1 + Duration::from_secs(12);
+        let utc_mid_base = utc1 + chrono::Duration::seconds(12);
+        let mut s_mid =
+            mk_baseline_batch("w2", utc_mid_base - chrono::Duration::seconds(20), 8, false);
+        for i in 0..4 {
+            s_mid.push(mk_inner_conn(
+                &format!("rel-{i}"),
+                &["Ali-HZ-443", "🔄 预加速自动双活", "⚡ 国内预加速入口"],
+                old_start,
+            ));
+        }
+        assert!(det
+            .observe_snapshot(ver, &targets, &s_mid, false, false, false, t_mid_base, utc_mid_base)
+            .is_empty());
+
+        let t_dup = t_mid_base + Duration::from_secs(12);
+        let utc_dup = utc_mid_base + chrono::Duration::seconds(12);
+        let mut s_dup: Vec<ActiveConnection> = s_mid
+            .iter()
+            .filter(|c| c.id.starts_with("rel-"))
+            .cloned()
+            .collect();
+        s_dup.extend(mk_baseline_batch("w3", utc_dup, 6, false));
+        assert!(
+            det.observe_snapshot(ver, &targets, &s_dup, false, false, false, t_dup, utc_dup)
+                .is_empty(),
+            "drop within 45s same-wave dedup window must not double-count"
+        );
+
+        // Rebuild established baseline at t_dup+12s, then Wave 2 at t1+48s (>= 45s dedup) -> confirmed!
+        let t_b2 = t_dup + Duration::from_secs(12);
+        let utc_b2 = utc_dup + chrono::Duration::seconds(12);
+        let mut s_b2 = mk_baseline_batch("w4", utc_b2 - chrono::Duration::seconds(20), 8, false);
+        for i in 0..4 {
+            s_b2.push(mk_inner_conn(
+                &format!("rel-{i}"),
+                &["Ali-HZ-443", "🔄 预加速自动双活", "⚡ 国内预加速入口"],
+                old_start,
+            ));
+        }
+        assert!(det
+            .observe_snapshot(ver, &targets, &s_b2, false, false, false, t_b2, utc_b2)
+            .is_empty());
+
+        let t2 = t_b2 + Duration::from_secs(12);
+        let utc2 = utc_b2 + chrono::Duration::seconds(12);
+        let mut s2: Vec<ActiveConnection> = s_b2
+            .iter()
+            .filter(|c| c.id == "w4-0" || c.id.starts_with("rel-"))
+            .cloned()
+            .collect();
+        s2.extend(mk_baseline_batch("w5", utc2, 4, false));
+        let v2 = det.observe_snapshot(ver, &targets, &s2, false, false, false, t2, utc2);
+        assert_eq!(v2.len(), 1);
+        match &v2[0] {
+            SilentDropVerdict::ActiveNodeSilentDrop(hit) => {
+                assert_eq!(hit.strikes_in_window, 2);
+                assert!(
+                    hit.confirmed_for_failover,
+                    "2nd separated wave must confirm failover"
+                );
+            }
+            other => panic!("expected confirmed ActiveNodeSilentDrop, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn short_lived_1s_and_4s_flows_udp_rotation_and_unrelated_new_flows_never_trigger() {
+        let ver = mk_version(1);
+        let targets = vec![mk_target(false)];
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+
+        // 1. Short-lived 1.1s HTTP flows seen across 1s-apart samples MUST NOT promote to established.
+        {
+            let mut det = SilentDropDetector::new();
+            let s_24 = mk_baseline_batch("short", utc0, 6, false);
+            assert!(det
+                .observe_snapshot(ver, &targets, &s_24, false, false, false, t0, utc0)
+                .is_empty());
+            // 1s later: still only 1s old (< 8s) -> MUST remain unestablished!
+            let t_25 = t0 + Duration::from_secs(1);
+            let utc_25 = utc0 + chrono::Duration::seconds(1);
+            assert!(det
+                .observe_snapshot(ver, &targets, &s_24, false, false, false, t_25, utc_25)
+                .is_empty());
+            // 4s later: still only 5s old (< 8s) -> MUST remain unestablished!
+            let t_29 = t_25 + Duration::from_secs(4);
+            let utc_29 = utc_25 + chrono::Duration::seconds(4);
+            assert!(det
+                .observe_snapshot(ver, &targets, &s_24, false, false, false, t_29, utc_29)
+                .is_empty());
+            // Next sample: all 6 short requests finished naturally + 3 new flows -> MUST NOT trigger!
+            let t_37 = t_29 + Duration::from_secs(8);
+            let utc_37 = utc_29 + chrono::Duration::seconds(8);
+            let s_37 = mk_baseline_batch("fresh", utc_37, 3, false);
+            assert!(
+                det.observe_snapshot(ver, &targets, &s_37, false, false, false, t_37, utc_37)
+                    .is_empty(),
+                "1s/4s adjacent samples must never promote short-lived requests to established"
+            );
+        }
+
+        // 2. UDP session rotation (even > 30s old) MUST NOT count toward TCP silent-drop baselines.
+        {
+            let mut det = SilentDropDetector::new();
+            let old_start = utc0 - chrono::Duration::seconds(30);
+            let mut s0 = mk_baseline_batch("udp", old_start, 8, false);
+            for c in &mut s0 {
+                c.network = "udp".to_string();
+            }
+            det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+            let t1 = t0 + Duration::from_secs(12);
+            let utc1 = utc0 + chrono::Duration::seconds(12);
+            let mut s1 = mk_baseline_batch("udp-new", utc1, 4, false);
+            for c in &mut s1 {
+                c.network = "udp".to_string();
+            }
+            assert!(
+                det.observe_snapshot(ver, &targets, &s1, false, false, false, t1, utc1)
+                    .is_empty(),
+                "UDP session expiry/rotation must never trigger TCP silent-drop detection"
+            );
+        }
+
+        // 3. Unrelated background new connections (zero process/host overlap with dropped flows)
+        //    MUST NOT pass as reconnect churn.
+        {
+            let mut det = SilentDropDetector::new();
+            let old_start = utc0 - chrono::Duration::seconds(30);
+            let s0 = mk_baseline_batch("drop", old_start, 8, false);
+            det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+            let t1 = t0 + Duration::from_secs(12);
+            let utc1 = utc0 + chrono::Duration::seconds(12);
+            let s1 = vec![
+                mk_app_conn(
+                    "unrel-0",
+                    "spotify.exe",
+                    "audio.spotify.com",
+                    utc1,
+                    &["TW-Residential-SS-04", "台湾多选组"],
+                ),
+                mk_app_conn(
+                    "unrel-1",
+                    "steam.exe",
+                    "cdn.steampowered.com",
+                    utc1,
+                    &["TW-Residential-SS-04", "台湾多选组"],
+                ),
+            ];
+            assert!(
+                det.observe_snapshot(ver, &targets, &s1, false, false, false, t1, utc1)
+                    .is_empty(),
+                "unrelated new flows with zero process/host overlap must not confirm reconnect churn"
+            );
+        }
+    }
+
+    #[test]
+    fn topology_aware_inner_attribution_handles_affinity_chain_front_lb_and_path_change() {
+        let ver = mk_version(1);
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+        let old_start = utc0 - chrono::Duration::seconds(30);
+
+        // 1. Chain-front Inner tunnel collapse -> SuspectChainFront (NOT overseas exit strike).
+        {
+            let mut det = SilentDropDetector::new();
+            let mut target = mk_target(true);
+            target.chain_front_inner_tokens = vec!["HK-Front-01".to_string()];
+            target.route_fingerprint = "pa:⚡ 国内预加速入口:lb:0:cf:HK-Front-01".to_string();
+            let targets = vec![target];
+
+            let mut s0 = mk_baseline_batch("cf", old_start, 8, false);
+            for i in 0..4 {
+                s0.push(mk_inner_conn(
+                    &format!("pa-{i}"),
+                    &["Ali-HZ-443", "⚡ 国内预加速入口"],
+                    old_start,
+                ));
+            }
+            for i in 0..3 {
+                s0.push(mk_inner_conn(
+                    &format!("front-{i}"),
+                    &["HK-Front-01"],
+                    old_start,
+                ));
+            }
+            det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+
+            // Domestic preaccel stays 4/4 intact, while 2/3 chain-front Inner tunnels vanish!
+            let t1 = t0 + Duration::from_secs(12);
+            let utc1 = utc0 + chrono::Duration::seconds(12);
+            let mut s1 = mk_baseline_batch("re", utc1, 3, false);
+            for i in 0..4 {
+                s1.push(mk_inner_conn(
+                    &format!("pa-{i}"),
+                    &["Ali-HZ-443", "⚡ 国内预加速入口"],
+                    old_start,
+                ));
+            }
+            s1.push(mk_inner_conn("front-0", &["HK-Front-01"], old_start));
+            let verdicts = det.observe_snapshot(ver, &targets, &s1, false, false, false, t1, utc1);
+            assert_eq!(verdicts.len(), 1);
+            assert!(
+                matches!(
+                    verdicts[0],
+                    SilentDropVerdict::SuspectChainFront {
+                        dropped_front_inner_count: 2,
+                        prev_front_inner_established: 3,
+                        ..
+                    }
+                ),
+                "chain-front collapse must yield SuspectChainFront, got {:?}",
+                verdicts[0]
+            );
+        }
+
+        // 2. Affinity preaccel Inner collapse only affects the affinity group (never confused by global relay).
+        {
+            let mut det = SilentDropDetector::new();
+            let mut target = mk_target(true);
+            target.preaccel_inner_tokens = vec!["🎯 亲和中转组-B".to_string()];
+            target.route_fingerprint = "pa:🎯 亲和中转组-B:lb:0:cf:".to_string();
+            let targets = vec![target];
+
+            let mut s0 = mk_baseline_batch("af", old_start, 8, false);
+            for i in 0..4 {
+                s0.push(mk_inner_conn(
+                    &format!("glob-{i}"),
+                    &["Ali-SH-443", "⚡ 国内预加速入口"],
+                    old_start,
+                ));
+                s0.push(mk_inner_conn(
+                    &format!("aff-{i}"),
+                    &["Ali-HZ-443", "🎯 亲和中转组-B"],
+                    old_start,
+                ));
+            }
+            det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+
+            // Global relay stays 4/4 intact, affinity group B loses 4/4 -> MUST attribute to domestic relay!
+            let t1 = t0 + Duration::from_secs(12);
+            let utc1 = utc0 + chrono::Duration::seconds(12);
+            let mut s1 = mk_baseline_batch("re", utc1, 3, false);
+            for i in 0..4 {
+                s1.push(mk_inner_conn(
+                    &format!("glob-{i}"),
+                    &["Ali-SH-443", "⚡ 国内预加速入口"],
+                    old_start,
+                ));
+            }
+            let verdicts = det.observe_snapshot(ver, &targets, &s1, false, false, false, t1, utc1);
+            assert_eq!(verdicts.len(), 1);
+            assert!(matches!(
+                verdicts[0],
+                SilentDropVerdict::SuspectDomesticRelay {
+                    dropped_relay_inner_count: 4,
+                    ..
+                }
+            ));
+        }
+
+        // 3. Path/front change on the same landing node invalidates old strike (never bridges to strike 2).
+        {
+            let mut det = SilentDropDetector::new();
+            let mut target_a = mk_target(false);
+            target_a.route_fingerprint = "pa::lb:0:cf:Front-A".to_string();
+            let s0 = mk_baseline_batch("p1", old_start, 8, false);
+            det.observe_snapshot(ver, &[target_a.clone()], &s0, false, false, false, t0, utc0);
+            let t1 = t0 + Duration::from_secs(12);
+            let utc1 = utc0 + chrono::Duration::seconds(12);
+            let s1 = mk_baseline_batch("p1-re", utc1, 3, false);
+            let v1 = det.observe_snapshot(ver, &[target_a], &s1, false, false, false, t1, utc1);
+            assert!(matches!(
+                v1.first(),
+                Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                    strikes_in_window: 1,
+                    ..
+                }))
+            ));
+
+            // Switch front from Front-A to Front-B while keeping the same landing node ID.
+            let mut target_b = mk_target(false);
+            target_b.route_fingerprint = "pa::lb:0:cf:Front-B".to_string();
+            let t2 = t1 + Duration::from_secs(50);
+            let utc2 = utc1 + chrono::Duration::seconds(50);
+            let s2 = mk_baseline_batch("p2", utc2 - chrono::Duration::seconds(20), 8, false);
+            det.observe_snapshot(ver, &[target_b.clone()], &s2, false, false, false, t2, utc2);
+            let t3 = t2 + Duration::from_secs(12);
+            let utc3 = utc2 + chrono::Duration::seconds(12);
+            let s3 = mk_baseline_batch("p2-re", utc3, 3, false);
+            let v2 = det.observe_snapshot(ver, &[target_b], &s3, false, false, false, t3, utc3);
+            assert!(
+                matches!(
+                    v2.first(),
+                    Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                        strikes_in_window: 1,
+                        confirmed_for_failover: false,
+                        ..
+                    }))
+                ),
+                "old-topology strike from Front-A must NOT combine with Front-B into strike 2"
+            );
+        }
+    }
+
+    #[test]
+    fn single_process_close_idle_expiry_planned_close_direct_drop_and_sleep_never_trigger() {
+        let ver = mk_version(1);
+        let targets = vec![mk_target(false)];
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+        let old_start = utc0 - chrono::Duration::seconds(30);
+
+        // 1. Single process close (e.g. closing Chrome with 8 tabs) -> MUST NOT trigger.
+        {
+            let mut det = SilentDropDetector::new();
+            let s0 = mk_baseline_batch("ch", old_start, 8, true);
+            det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+            let s1 = mk_baseline_batch("new", utc0 + chrono::Duration::seconds(12), 3, false);
+            assert!(det
+                .observe_snapshot(
+                    ver,
+                    &targets,
+                    &s1,
+                    false,
+                    false,
+                    false,
+                    t0 + Duration::from_secs(12),
+                    utc0 + chrono::Duration::seconds(12)
+                )
+                .is_empty());
+        }
+
+        // 2. Idle expiry (8 conns expire with 0..1 new conns) -> MUST NOT trigger.
+        {
+            let mut det = SilentDropDetector::new();
+            let s0 = mk_baseline_batch("id", old_start, 8, false);
+            det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+            let s1 = mk_baseline_batch("one", utc0 + chrono::Duration::seconds(12), 1, false);
+            assert!(det
+                .observe_snapshot(
+                    ver,
+                    &targets,
+                    &s1,
+                    false,
+                    false,
+                    false,
+                    t0 + Duration::from_secs(12),
+                    utc0 + chrono::Duration::seconds(12)
+                )
+                .is_empty());
+        }
+
+        // 3. Planned close window -> MUST NOT trigger.
+        {
+            let mut det = SilentDropDetector::new();
+            let s0 = mk_baseline_batch("pl", old_start, 8, false);
+            det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+            let s1 = mk_baseline_batch("re", utc0 + chrono::Duration::seconds(12), 4, false);
+            assert!(det
+                .observe_snapshot(
+                    ver,
+                    &targets,
+                    &s1,
+                    true,
+                    false,
+                    false,
+                    t0 + Duration::from_secs(12),
+                    utc0 + chrono::Duration::seconds(12)
+                )
+                .is_empty());
+        }
+
+        // 4. Sleep/resume clock jump (> 35s gap) -> MUST NOT trigger.
+        {
+            let mut det = SilentDropDetector::new();
+            let s0 = mk_baseline_batch("sl", old_start, 8, false);
+            det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+            let s1 = mk_baseline_batch("wk", utc0 + chrono::Duration::seconds(90), 4, false);
+            assert!(det
+                .observe_snapshot(
+                    ver,
+                    &targets,
+                    &s1,
+                    false,
+                    false,
+                    false,
+                    t0 + Duration::from_secs(90),
+                    utc0 + chrono::Duration::seconds(90)
+                )
+                .is_empty());
+        }
+
+        // 5. Concurrent DIRECT mass drop (local ISP / NIC disconnect) -> MUST NOT blame proxy.
+        {
+            let mut det = SilentDropDetector::new();
+            let mut s0 = mk_baseline_batch("px", old_start, 8, false);
+            for i in 0..4 {
+                s0.push(mk_app_conn(
+                    &format!("dir-{i}"),
+                    "qq.exe",
+                    "qq.com",
+                    old_start,
+                    &["DIRECT"],
+                ));
+            }
+            det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+            let s1 = mk_baseline_batch("re", utc0 + chrono::Duration::seconds(12), 4, false);
+            assert!(det
+                .observe_snapshot(
+                    ver,
+                    &targets,
+                    &s1,
+                    false,
+                    false,
+                    false,
+                    t0 + Duration::from_secs(12),
+                    utc0 + chrono::Duration::seconds(12)
+                )
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn no_process_metadata_and_mixed_metadata_fallback_to_distinct_remote_hosts_guard() {
+        let mut det = SilentDropDetector::new();
+        let ver = mk_version(1);
+        let targets = vec![mk_target(false)];
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+        let old_start = utc0 - chrono::Duration::seconds(30);
+
+        // Mixed metadata: 1 named process + 5 unnamed-process connections spanning 3 distinct hosts.
+        let hosts = ["a.googleapis.com", "b.cloudflare.com", "c.github.com"];
+        let mut s0: Vec<ActiveConnection> = (0..5)
+            .map(|i| {
+                mk_app_conn(
+                    &format!("np-{i}"),
+                    "",
+                    hosts[i % hosts.len()],
+                    old_start,
+                    &["TW-Residential-SS-04", "台湾多选组"],
+                )
+            })
+            .collect();
+        s0.push(mk_app_conn(
+            "named-0",
+            "chrome.exe",
+            "d.openai.com",
+            old_start,
+            &["TW-Residential-SS-04", "台湾多选组"],
+        ));
+        det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+
+        let t1 = t0 + Duration::from_secs(12);
+        let utc1 = utc0 + chrono::Duration::seconds(12);
+        let s1: Vec<ActiveConnection> = (0..3)
+            .map(|i| {
+                mk_app_conn(
+                    &format!("new-{i}"),
+                    "",
+                    hosts[i % hosts.len()],
+                    utc1,
+                    &["TW-Residential-SS-04", "台湾多选组"],
+                )
+            })
+            .collect();
+        let v = det.observe_snapshot(ver, &targets, &s1, false, false, false, t1, utc1);
+        assert_eq!(v.len(), 1);
+        assert!(matches!(
+            v[0],
+            SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                distinct_procs: 1,
+                distinct_hosts: 4,
+                strikes_in_window: 1,
+                confirmed_for_failover: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn s1_strict_reconnect_correlation_rejects_unrelated_or_cross_process_padding() {
+        let ver = mk_version(1);
+        let targets = vec![mk_target(false)];
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+        let old_start = utc0 - chrono::Duration::seconds(30);
+
+        // Case A: 1 correlated proc + 1 unrelated proc -> correlated_new_conn_count == 1 (< 2) -> reject.
+        {
+            let mut det = SilentDropDetector::new();
+            let s0 = mk_baseline_batch("a", old_start, 6, false);
+            det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+
+            let t1 = t0 + Duration::from_secs(12);
+            let utc1 = utc0 + chrono::Duration::seconds(12);
+            let s1 = vec![
+                s0[0].clone(),
+                mk_app_conn(
+                    "new-rel",
+                    "agy.exe",
+                    "daily-cloudcode-pa.googleapis.com",
+                    utc1,
+                    &["TW-Residential-SS-04", "台湾多选组"],
+                ),
+                mk_app_conn(
+                    "new-unrel",
+                    "spotify.exe",
+                    "audio.spotify.com",
+                    utc1,
+                    &["TW-Residential-SS-04", "台湾多选组"],
+                ),
+            ];
+            assert!(
+                det.observe_snapshot(ver, &targets, &s1, false, false, false, t1, utc1)
+                    .is_empty(),
+                "1 correlated + 1 unrelated new flow must NOT pass reconnect threshold"
+            );
+        }
+
+        // Case B: Different KNOWN process C hitting dropped process A's host + unrelated D -> reject.
+        {
+            let mut det = SilentDropDetector::new();
+            let s0 = mk_baseline_batch("b", old_start, 6, false);
+            det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+
+            let t1 = t0 + Duration::from_secs(12);
+            let utc1 = utc0 + chrono::Duration::seconds(12);
+            let s1 = vec![
+                s0[0].clone(),
+                mk_app_conn(
+                    "new-diff-proc-same-host",
+                    "curl.exe",
+                    "daily-cloudcode-pa.googleapis.com",
+                    utc1,
+                    &["TW-Residential-SS-04", "台湾多选组"],
+                ),
+                mk_app_conn(
+                    "new-diff-proc-other-host",
+                    "wget.exe",
+                    "example.org",
+                    utc1,
+                    &["TW-Residential-SS-04", "台湾多选组"],
+                ),
+            ];
+            assert!(
+                det.observe_snapshot(ver, &targets, &s1, false, false, false, t1, utc1)
+                    .is_empty(),
+                "different known process hitting same host must NOT count as correlated reconnect"
+            );
+        }
+
+        // Case C: 2 genuinely correlated process reconnects -> accepted with correlated_new_conn_count == 2.
+        {
+            let mut det = SilentDropDetector::new();
+            let s0 = mk_baseline_batch("c", old_start, 6, false);
+            det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+
+            let t1 = t0 + Duration::from_secs(12);
+            let utc1 = utc0 + chrono::Duration::seconds(12);
+            let s1 = vec![
+                s0[0].clone(),
+                mk_app_conn(
+                    "new-c1",
+                    "agy.exe",
+                    "daily-cloudcode-pa.googleapis.com",
+                    utc1,
+                    &["TW-Residential-SS-04", "台湾多选组"],
+                ),
+                mk_app_conn(
+                    "new-c2",
+                    "chrome.exe",
+                    "api.github.com",
+                    utc1,
+                    &["TW-Residential-SS-04", "台湾多选组"],
+                ),
+                mk_app_conn(
+                    "new-c3-unrel",
+                    "spotify.exe",
+                    "audio.spotify.com",
+                    utc1,
+                    &["TW-Residential-SS-04", "台湾多选组"],
+                ),
+            ];
+            let v = det.observe_snapshot(ver, &targets, &s1, false, false, false, t1, utc1);
+            assert!(matches!(
+                v.first(),
+                Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                    new_conn_count: 3,
+                    correlated_new_conn_count: 2,
+                    ..
+                }))
+            ));
+        }
+    }
+
+    #[test]
+    fn s3_multi_member_chain_group_partial_front_drop_yields_suspect_chain_front() {
+        let mut det = SilentDropDetector::new();
+        let ver = mk_version(1);
+        let mut target = mk_target(false);
+        target.chain_front_is_multi_member = true;
+        target.chain_front_inner_tokens = vec![
+            "Front-LB-Group".to_string(),
+            "Front-A".to_string(),
+            "Front-B".to_string(),
+        ];
+        let targets = vec![target];
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+        let old_start = utc0 - chrono::Duration::seconds(30);
+
+        let mut s0 = mk_baseline_batch("mf", old_start, 8, false);
+        // 6 established tunnels on Front-A + 8 established tunnels on Front-B (union = 14).
+        for i in 0..6 {
+            s0.push(mk_inner_conn(
+                &format!("fa-{i}"),
+                &["Front-A", "Front-LB-Group"],
+                old_start,
+            ));
+        }
+        for i in 0..8 {
+            s0.push(mk_inner_conn(
+                &format!("fb-{i}"),
+                &["Front-B", "Front-LB-Group"],
+                old_start,
+            ));
+        }
+        det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+
+        // Front-A loses all 6 while Front-B keeps all 8 (6/14 = 42.8% < 50% union):
+        // MUST attribute to `SuspectChainFront` instead of blaming innocent landing exit!
+        let t1 = t0 + Duration::from_secs(12);
+        let utc1 = utc0 + chrono::Duration::seconds(12);
+        let mut s1 = mk_baseline_batch("mf-re", utc1, 3, false);
+        for i in 0..8 {
+            s1.push(mk_inner_conn(
+                &format!("fb-{i}"),
+                &["Front-B", "Front-LB-Group"],
+                old_start,
+            ));
+        }
+        let v = det.observe_snapshot(ver, &targets, &s1, false, false, false, t1, utc1);
+        assert!(matches!(
+            v.first(),
+            Some(SilentDropVerdict::SuspectChainFront {
+                dropped_front_inner_count: 6,
+                prev_front_inner_established: 14,
+                ..
+            })
+        ));
+    }
+}

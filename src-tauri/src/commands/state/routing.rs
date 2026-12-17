@@ -228,6 +228,23 @@ impl AppState {
             self.suppress_planned_closes();
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn publish_test_routing_version(&self) -> TopologyVersion {
+        if let Ok(mut rt) = self.cached_runtime.write() {
+            rt.running = true;
+        }
+        let mut routing = self
+            .routing
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        routing.finish(RoutingUpdate::NewSession(Some(AppliedRouting {
+            topology: Arc::new(CompiledRoutingTopology::default()),
+            relay_paths: CompiledRelayPaths::default(),
+            file_hash: String::new(),
+        })));
+        routing.snapshot().0
+    }
 }
 
 struct ReloadCapture {

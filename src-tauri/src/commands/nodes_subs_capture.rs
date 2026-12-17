@@ -3,7 +3,6 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use catcloud_core::config;
 use catcloud_core::core_adapter::CoreAdapter;
 use catcloud_core::models::ChainDialerTarget;
 use catcloud_core::models::LOCAL_CHAIN_CLONES_SUB_ID;
@@ -743,10 +742,7 @@ pub async fn delete_node(
                 rollback_delete_local_clone_in_storage(&db, &deleted);
             }
             if active_single_remapped {
-                let _ = config::save(&state.paths, &prev_cfg);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::clone(&prev_cfg);
-                }
+                let _ = state.persist_non_preaccel_config(&prev_cfg);
                 state.bump_config_generation();
             }
             let detail = outcome
@@ -988,10 +984,7 @@ pub async fn delete_subscription(
                 &sub_id,
             );
             if removed > 0 {
-                let _ = config::save(&state.paths, &cfg);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::new(cfg.clone());
-                }
+                let _ = state.persist_non_preaccel_config(&cfg);
             }
             removed
         };
@@ -1035,10 +1028,7 @@ pub async fn delete_subscription(
                         cfg.tun.enabled = false;
                         state.clear_power_off_takeover_memory();
                     }
-                    let _ = config::save(&state.paths, &cfg);
-                    if let Ok(mut guard) = state.config.write() {
-                        *guard = Arc::new(cfg.clone());
-                    }
+                    let _ = state.persist_non_preaccel_config(&cfg);
                 }
             }
         } else if core_running {
@@ -1122,10 +1112,9 @@ pub(in crate::commands) fn remap_active_single_node_id_if_needed(
         return Ok(false);
     }
     cfg.active_single_node_id = next_id;
-    config::save(&state.paths, &cfg).map_err(|e| format!("保存配置失败：{e}"))?;
-    if let Ok(mut guard) = state.config.write() {
-        *guard = Arc::new(cfg);
-    }
+    state
+        .persist_non_preaccel_config(&cfg)
+        .map_err(|e| format!("保存配置失败：{e}"))?;
     state.bump_config_generation();
     Ok(true)
 }
@@ -1383,10 +1372,7 @@ pub async fn merge_subscriptions(
             &source_sub_id,
             &target_sub_id,
         ) {
-            let _ = config::save(&state.paths, &cfg);
-            if let Ok(mut guard) = state.config.write() {
-                *guard = Arc::new(cfg.clone());
-            }
+            let _ = state.persist_non_preaccel_config(&cfg);
         }
     }
     let _ = remap_active_single_node_id_if_needed(&state, &outcome.id_remap)?;
@@ -3485,10 +3471,9 @@ async fn apply_migration_nodes_with_meta_internal(
             policy,
         );
         if rule_outcome.added_prepend > 0 || rule_outcome.added_append > 0 {
-            config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
-            if let Ok(mut guard) = state.config.write() {
-                *guard = Arc::new(cfg.clone());
-            }
+            state
+                .persist_non_preaccel_config(&cfg)
+                .map_err(|e| e.to_string())?;
         }
         if rule_outcome.dropped_dangling_count > 0 {
             let target_list: Vec<String> = rule_outcome

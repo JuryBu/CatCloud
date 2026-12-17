@@ -481,8 +481,10 @@ fn custom_rules_only_skips_builtin_rules_and_ai_dns_while_respecting_user_match(
     assert!(rules.contains(&"DOMAIN-SUFFIX,custom-direct.test,DIRECT"));
     assert!(rules.contains(&"DOMAIN-SUFFIX,custom-proxy.test,AI-Sticky"));
 
-    // Built-in QUIC block, group auto match_rules, and built-in domestic direct lists are skipped.
+    // Built-in QUIC block, non-LAN NetBIOS reject, group auto match_rules, and built-in domestic direct lists are skipped.
     assert!(!rules.contains(&"AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"));
+    assert!(!rules.contains(&"AND,((NETWORK,UDP),(DST-PORT,137)),REJECT"));
+    assert!(!rules.contains(&"AND,((NETWORK,UDP),(DST-PORT,138)),REJECT"));
     assert!(!rules.iter().any(|r| r.contains("openai.com")));
     assert!(!rules.contains(&"DOMAIN-SUFFIX,cn,DIRECT"));
     assert!(!rules.contains(&"DOMAIN-SUFFIX,baidu.com,DIRECT"));
@@ -959,4 +961,338 @@ rules:
         "overseas load-balance relay group must pass validation, got: {:?}",
         r_overseas.issues
     );
+}
+
+#[test]
+fn non_lan_netbios_udp_137_138_rejected_after_private_lan_and_user_prepend_before_group_match() {
+    let mut cfg = AppConfig::default();
+    cfg.rules_override.custom_rules_only = false;
+    cfg.rules_override.global_prepend_rules = vec![
+        "DOMAIN,custom-before-netbios.test,DIRECT".to_string(),
+    ];
+    let nodes = vec![sample_node("n1", "Node-TW-01", 8443, false)];
+    let groups = vec![MultiGroup {
+        id: "g-ai".to_string(),
+        name: "AI-Group".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        match_rules: vec!["DOMAIN-SUFFIX,openai.com".to_string()],
+        member_node_ids: vec!["n1".to_string()],
+        active_node_id: Some("n1".to_string()),
+        independent_routing: true,
+        ..Default::default()
+    }];
+    let ports = sample_ports();
+    let empty = HashMap::new();
+
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("compile default rules with NetBIOS UDP 137/138 reject");
+    assert!(compiled.validation.ok, "issues: {:?}", compiled.validation.issues);
+
+    let rules: Vec<&str> = compiled.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+
+    let pos_lan = rules
+        .iter()
+        .position(|r| *r == "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve")
+        .expect("private LAN DIRECT must exist");
+    let pos_user_prepend = rules
+        .iter()
+        .position(|r| *r == "DOMAIN,custom-before-netbios.test,DIRECT")
+        .expect("user prepend rule must exist");
+    let pos_udp_137 = rules
+        .iter()
+        .position(|r| *r == "AND,((NETWORK,UDP),(DST-PORT,137)),REJECT")
+        .expect("UDP 137 NetBIOS REJECT rule must exist");
+    let pos_udp_138 = rules
+        .iter()
+        .position(|r| *r == "AND,((NETWORK,UDP),(DST-PORT,138)),REJECT")
+        .expect("UDP 138 NetBIOS REJECT rule must exist");
+    let pos_group_rule = rules
+        .iter()
+        .position(|r| *r == "DOMAIN-SUFFIX,openai.com,AI-Group")
+        .expect("group match rule must exist");
+    let pos_match = rules
+        .iter()
+        .position(|r| r.starts_with("MATCH,"))
+        .expect("MATCH rule must exist");
+
+    assert!(pos_lan < pos_udp_137, "private LAN must precede NetBIOS reject");
+    assert!(pos_user_prepend < pos_udp_137, "user prepend must precede NetBIOS reject");
+    assert!(pos_udp_137 < pos_udp_138);
+    assert!(pos_udp_138 < pos_group_rule, "NetBIOS reject must precede group rules");
+    assert!(pos_udp_138 < pos_match, "NetBIOS reject must precede MATCH");
+    if let Some(pos_qq) = rules.iter().position(|r| *r == "PROCESS-NAME,QQ.exe,DIRECT") {
+        assert!(
+            pos_udp_138 < pos_qq,
+            "NetBIOS UDP 137/138 reject must precede automatic IM process DIRECT rules"
+        );
+    }
+    assert!(
+        !rules.iter().any(|r| r.contains("(NETWORK,TCP),(DST-PORT,137)")
+            || r.contains("(NETWORK,TCP),(DST-PORT,138)")),
+        "TCP 137/138 must never be rejected"
+    );
+    assert!(
+        !rules.iter().any(|r| r.contains("(IP-CIDR,198.18.")),
+        "standard 198.18.0.1/16 Fake-IP range must not emit redundant pre-LAN private CIDR rules"
+    );
+}
+
+#[test]
+fn custom_rfc1918_fake_ip_range_inserts_pre_lan_netbios_udp_137_138_reject_and_respects_custom_only() {
+    let mut cfg = AppConfig::default();
+    cfg.dns.enable = true;
+    cfg.dns.mode = crate::models::DnsMode::FakeIp;
+    cfg.dns.fake_ip_range = "10.20.0.1/16".to_string();
+    cfg.rules_override.custom_rules_only = false;
+    let nodes = vec![sample_node("n1", "Node-TW-01", 8443, false)];
+    let groups = vec![MultiGroup {
+        id: "g-ai".to_string(),
+        name: "AI-Group".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n1".to_string()],
+        active_node_id: Some("n1".to_string()),
+        ..Default::default()
+    }];
+    let ports = sample_ports();
+    let empty = HashMap::new();
+
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("compile custom RFC1918 Fake-IP range");
+    assert!(compiled.validation.ok, "issues: {:?}", compiled.validation.issues);
+
+    let rules: Vec<&str> = compiled.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let pos_custom_137 = rules
+        .iter()
+        .position(|r| *r == "AND,((NETWORK,UDP),(DST-PORT,137),(IP-CIDR,10.20.0.0/16,no-resolve)),REJECT")
+        .expect("custom RFC1918 Fake-IP UDP 137 reject must exist");
+    let pos_custom_138 = rules
+        .iter()
+        .position(|r| *r == "AND,((NETWORK,UDP),(DST-PORT,138),(IP-CIDR,10.20.0.0/16,no-resolve)),REJECT")
+        .expect("custom RFC1918 Fake-IP UDP 138 reject must exist");
+    let pos_lan_10 = rules
+        .iter()
+        .position(|r| *r == "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve")
+        .expect("10.0.0.0/8 LAN DIRECT must exist");
+    assert!(
+        pos_custom_137 < pos_lan_10 && pos_custom_138 < pos_lan_10,
+        "custom RFC1918 Fake-IP NetBIOS reject must precede generic 10.0.0.0/8 LAN DIRECT"
+    );
+
+    // custom_rules_only must omit both pre-LAN and generic NetBIOS rules.
+    cfg.rules_override.custom_rules_only = true;
+    let compiled_custom_only = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("compile custom_rules_only");
+    let custom_only_rules: Vec<&str> = compiled_custom_only.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !custom_only_rules
+            .iter()
+            .any(|r| r.contains("(DST-PORT,137)") || r.contains("(DST-PORT,138)")),
+        "custom_rules_only must not emit automatic NetBIOS reject rules"
+    );
+}
+
+#[test]
+fn custom_rfc1918_fake_ip_netbios_reject_survives_inline_yaml_override_and_recomputes_dns() {
+    let mut cfg = AppConfig::default();
+    cfg.dns.enable = true;
+    cfg.dns.mode = crate::models::DnsMode::FakeIp;
+    cfg.dns.fake_ip_range = "10.20.0.1/16".to_string();
+    cfg.rules_override.custom_rules_only = false;
+    cfg.rules_override.inline_override_yaml = Some("log-level: info\n".to_string());
+    let nodes = vec![sample_node("n1", "Node-TW-01", 8443, false)];
+    let groups = vec![MultiGroup {
+        id: "g-ai".to_string(),
+        name: "AI-Group".to_string(),
+        mode: MultiGroupMode::StickyBest,
+        member_node_ids: vec!["n1".to_string()],
+        active_node_id: Some("n1".to_string()),
+        ..Default::default()
+    }];
+    let ports = sample_ports();
+    let empty = HashMap::new();
+
+    // Case 1: unrelated inline YAML override must NOT push 10.20.0.0/16 NetBIOS reject behind 10/8 DIRECT.
+    let compiled = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("compile with unrelated inline YAML override");
+    assert!(compiled.validation.ok, "issues: {:?}", compiled.validation.issues);
+    let rules: Vec<&str> = compiled.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let pos_137 = rules
+        .iter()
+        .position(|r| *r == "AND,((NETWORK,UDP),(DST-PORT,137),(IP-CIDR,10.20.0.0/16,no-resolve)),REJECT")
+        .expect("10.20.0.0/16 UDP 137 reject must remain present after inline override");
+    let pos_138 = rules
+        .iter()
+        .position(|r| *r == "AND,((NETWORK,UDP),(DST-PORT,138),(IP-CIDR,10.20.0.0/16,no-resolve)),REJECT")
+        .expect("10.20.0.0/16 UDP 138 reject must remain present after inline override");
+    let pos_lan_10 = rules
+        .iter()
+        .position(|r| *r == "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve")
+        .expect("10.0.0.0/8 LAN DIRECT must exist");
+    assert!(
+        pos_137 < pos_lan_10 && pos_138 < pos_lan_10,
+        "10.20.0.0/16 NetBIOS reject must still precede 10.0.0.0/8 LAN DIRECT after inline override (got 137={pos_137}, 138={pos_138}, lan10={pos_lan_10})"
+    );
+
+    // Case 2: inline override changing `dns.fake-ip-range` to 172.20.0.1/16 must recompute rules
+    // and drop stale 10.20.0.0/16 entries.
+    cfg.rules_override.inline_override_yaml = Some("dns:\n  fake-ip-range: 172.20.0.1/16\n".to_string());
+    let compiled_retargeted = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("compile with overridden fake-ip-range");
+    let retargeted_rules: Vec<&str> = compiled_retargeted.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !retargeted_rules.iter().any(|r| r.contains("10.20.0.0/16")),
+        "stale 10.20.0.0/16 NetBIOS reject must be removed when override switches fake-ip-range"
+    );
+    let pos_172_137 = retargeted_rules
+        .iter()
+        .position(|r| *r == "AND,((NETWORK,UDP),(DST-PORT,137),(IP-CIDR,172.20.0.0/16,no-resolve)),REJECT")
+        .expect("recomputed 172.20.0.0/16 UDP 137 reject must exist");
+    let pos_lan_172 = retargeted_rules
+        .iter()
+        .position(|r| *r == "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve")
+        .expect("172.16.0.0/12 LAN DIRECT must exist");
+    assert!(pos_172_137 < pos_lan_172);
+
+    // Case 3: inline override switching DNS to redir-host must drop private Fake-IP pre-LAN rejects.
+    cfg.rules_override.inline_override_yaml = Some("dns:\n  enhanced-mode: redir-host\n".to_string());
+    let compiled_redir = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("compile with redir-host override");
+    let redir_rules: Vec<&str> = compiled_redir.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !redir_rules.iter().any(|r| r.contains("10.20.0.0/16")),
+        "private Fake-IP NetBIOS reject must be dropped when override disables Fake-IP mode"
+    );
+
+    // Case 4 (R5 P2-08): when override explicitly replaces top-level `rules` AND switches
+    // fake-ip-range, user-authored rules mentioning the old range MUST NOT be deleted while
+    // new range NetBIOS rejects are still prepended before LAN DIRECT rules.
+    cfg.rules_override.inline_override_yaml = Some(
+        "dns:\n  enhanced-mode: fake-ip\n  fake-ip-range: 172.20.0.1/16\nrules:\n  - AND,((NETWORK,UDP),(DST-PORT,137),(IP-CIDR,10.20.0.0/16,no-resolve)),REJECT\n  - MATCH,DIRECT\n"
+            .to_string(),
+    );
+    let compiled_explicit = compile_mihomo_config(&CompileInput {
+        config: &cfg,
+        nodes: &nodes,
+        groups: &groups,
+        relays: &[],
+        controller_secret: "0123456789abcdef0123456789abcdef",
+        allocated_ports: &ports,
+        extra_prepend_rules: &[],
+        extra_fake_ip_filters: &[],
+        group_filtered_members: &empty,
+    })
+    .expect("compile with explicit rules + retargeted fake-ip-range");
+    let explicit_rules: Vec<&str> = compiled_explicit.value["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        explicit_rules.contains(
+            &"AND,((NETWORK,UDP),(DST-PORT,137),(IP-CIDR,10.20.0.0/16,no-resolve)),REJECT"
+        ),
+        "user-authored rule in explicit override `rules:` must not be stripped by stale-range cleanup"
+    );
+    let pos_new_172 = explicit_rules
+        .iter()
+        .position(|r| {
+            *r == "AND,((NETWORK,UDP),(DST-PORT,137),(IP-CIDR,172.20.0.0/16,no-resolve)),REJECT"
+        })
+        .expect("new 172.20.0.0/16 UDP 137 reject must be prepended");
+    let pos_explicit_lan_172 = explicit_rules
+        .iter()
+        .position(|r| *r == "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve")
+        .expect("172.16.0.0/12 LAN DIRECT must exist");
+    assert!(pos_new_172 < pos_explicit_lan_172);
 }

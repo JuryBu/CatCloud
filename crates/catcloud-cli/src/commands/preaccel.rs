@@ -36,7 +36,10 @@ use catcloud_core::probe::{
     DEFAULT_READY_TIMEOUT, IsolatedProbeCore, ThroughputProbeConfig, build_isolated_http_client,
     run_download_probe_with_config, run_latency_probe, run_upload_probe_with_config,
 };
-use catcloud_core::process_guard::{JobGuard, signal_config_reload_for_data_dir};
+use catcloud_core::process_guard::{
+    ConfigReloadWaitOutcome, JobGuard, signal_config_reload_for_data_dir,
+    signal_config_reload_with_options_and_wait_outcome,
+};
 use catcloud_core::sanitize::{
     redact_ip_or_host, redact_path_for_display, redact_relay_for_readonly, sanitize_json_value,
     sanitize_log_line,
@@ -53,7 +56,7 @@ use super::args::{AlreadyEmittedJsonError, PreaccelCommand, ReloadArgs};
 use super::config_reload::{
     ActiveCorePortState, DESKTOP_RELOAD_DEFAULT_TIMEOUT, inspect_active_core_ports,
     is_valid_managed_pid, pid_start_time_matches_fail_closed,
-    run_config_reload_with_desktop_handoff,
+    run_config_reload_with_desktop_handoff, run_config_reload_with_desktop_handoff_options,
 };
 use super::net_logs::{is_mihomo_like_process_name, probe_live_tun_connections};
 use super::redact_helpers::{
@@ -239,54 +242,132 @@ fn execute_preaccel_bind(
     dispatch_strategy: Option<String>,
     lb_strategy: Option<String>,
 ) -> Result<()> {
-    let mut cfg = config::load_or_init(paths)?;
-    let db = open_storage(paths)?;
-    let enabled_relays = db.list_preaccel_relays(true)?;
-    if enabled == Some(true) && enabled_relays.is_empty() {
-        anyhow::bail!(
-            "NO_ENABLED_RELAY: 尚未添加或启用任何国内提速线路（当前已启用中转数为 0），请先通过 `catcloud preaccel add` 添加并启用至少一条中转后再开启提速"
-        );
-    }
-    if let Some(en) = enabled {
-        cfg.preaccel.enabled = en;
-        cfg.preaccel.global_bypass_enabled = en;
-    }
-    if let Some(skip) = skip_443_native {
-        cfg.preaccel.skip_443_native = skip;
-    }
-    if let Some(url) = probe_url {
-        validate_domestic_probe_url(&url)?;
-        cfg.preaccel.probe_url = url;
-    }
-    if let Some(ds) = dispatch_strategy {
-        cfg.preaccel.dispatch_strategy = parse_preaccel_dispatch_strategy(&ds)?;
-        if matches!(
-            cfg.preaccel.dispatch_strategy,
-            PreAccelDispatchStrategy::Auto | PreAccelDispatchStrategy::LoadBalance
-        ) {
-            cfg.preaccel.active_relay_id = None;
+    // Hold the cross-process config write lock ONLY across the short disk/DB read-verify-save
+    // critical section (never across desktop reload ACK polling).
+    let (cfg, routing_intent_changed) = {
+        let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+            &paths.root_data_dir,
+            Duration::from_secs(3),
+        )?;
+        let mut cfg = config::load_or_init(paths)?;
+        let db = open_storage(paths)?;
+        let enabled_relays = db.list_preaccel_relays(true)?;
+        if enabled == Some(true) && enabled_relays.is_empty() {
+            anyhow::bail!(
+                "NO_ENABLED_RELAY: 尚未添加或启用任何国内提速线路（当前已启用中转数为 0），请先通过 `catcloud preaccel add` 添加并启用至少一条中转后再开启提速"
+            );
         }
-    }
-    let enabled_ids: HashSet<String> = enabled_relays.into_iter().map(|r| r.id).collect();
-    let _ = config::reconcile_dangling_active_relay(&mut cfg, &enabled_ids);
-    if let Some(lb) = lb_strategy {
-        cfg.preaccel.lb_strategy = parse_preaccel_lb_strategy(&lb)?;
-    }
-    drop(db);
-    config::save(paths, &cfg)?;
-    let live_reload_signaled = signal_config_reload_for_data_dir(&paths.root_data_dir);
+        let old_enabled = cfg.preaccel.enabled;
+        let old_dispatch_strategy = cfg.preaccel.dispatch_strategy;
+        let old_active_relay_id = cfg.preaccel.active_relay_id.clone();
+        if let Some(en) = enabled {
+            cfg.preaccel.enabled = en;
+            cfg.preaccel.global_bypass_enabled = en;
+        }
+        if let Some(skip) = skip_443_native {
+            cfg.preaccel.skip_443_native = skip;
+        }
+        if let Some(url) = probe_url {
+            validate_domestic_probe_url(&url)?;
+            cfg.preaccel.probe_url = url;
+        }
+        if let Some(ds) = dispatch_strategy {
+            cfg.preaccel.dispatch_strategy = parse_preaccel_dispatch_strategy(&ds)?;
+            if matches!(
+                cfg.preaccel.dispatch_strategy,
+                PreAccelDispatchStrategy::Auto | PreAccelDispatchStrategy::LoadBalance
+            ) {
+                cfg.preaccel.active_relay_id = None;
+            }
+        }
+        let enabled_ids: HashSet<String> = enabled_relays.into_iter().map(|r| r.id).collect();
+        let _ = config::reconcile_dangling_active_relay(&mut cfg, &enabled_ids);
+        if let Some(lb) = lb_strategy {
+            cfg.preaccel.lb_strategy = parse_preaccel_lb_strategy(&lb)?;
+        }
+        cfg.preaccel.bump_write_revision();
+        drop(db);
+        config::save(paths, &cfg)?;
+        let routing_intent_changed = cfg.preaccel.enabled != old_enabled
+            || cfg.preaccel.dispatch_strategy != old_dispatch_strategy
+            || cfg.preaccel.active_relay_id != old_active_relay_id;
+        (cfg, routing_intent_changed)
+    };
+    // Only request an explicit preaccel selector unpin/reset when routing intent actually changed
+    // (`enabled`, `dispatch_strategy`, or `active_relay_id`). Non-routing tweaks such as
+    // `probe_url`, `skip_443_native`, or `lb_strategy` must preserve any active emergency pin.
+    let (live_reload_signaled, reload_applied, reload_rejected, reload_timed_out, reload_level, reload_error, selector_synced, live_relay) =
+        match signal_config_reload_with_options_and_wait_outcome(
+            &paths.root_data_dir,
+            false,
+            routing_intent_changed,
+            Duration::from_secs(3),
+        ) {
+            ConfigReloadWaitOutcome::Ack(ack) => (
+                true,
+                ack.applied,
+                ack.rejected,
+                false,
+                ack.level,
+                ack.error.as_deref().map(sanitize_log_line),
+                ack.preaccel_selector_synced,
+                ack.preaccel_live_relay,
+            ),
+            ConfigReloadWaitOutcome::TimedOut { .. } => (
+                true,
+                false,
+                false,
+                true,
+                None,
+                Some("桌面端热重载确认超时（配置已保存，请稍后核实实时状态）".to_string()),
+                Some(false),
+                None,
+            ),
+            ConfigReloadWaitOutcome::NotRunning => (false, false, false, false, None, None, None, None),
+        };
     let sanitized_preaccel = redact_preaccel_config_for_output(&cfg.preaccel);
-    let out = json!({
-        "ok": true,
+    let ok = !reload_rejected;
+    let mut out = json!({
+        "ok": ok,
+        "saved": true,
         "sanitized": true,
         "preaccel": sanitized_preaccel,
+        "routing_intent_changed": routing_intent_changed,
         "live_reload_signaled": live_reload_signaled,
+        "reload_applied": reload_applied,
+        "reload_rejected": reload_rejected,
+        "reload_timed_out": reload_timed_out,
+        "reload_level": reload_level,
+        "reload_error": reload_error,
+        "selector_synced": selector_synced,
+        "live_relay": live_relay,
     });
+    sanitize_json_value(&mut out);
+    if reload_rejected {
+        let msg = format!(
+            "preaccel binding saved to disk, but desktop rejected live reload: {}",
+            reload_error.as_deref().unwrap_or("rejected")
+        );
+        if as_json {
+            emit_output(true, &out, "")?;
+            return Err(AlreadyEmittedJsonError(msg).into());
+        }
+        anyhow::bail!("{msg}");
+    }
+    let runtime_note = if !live_reload_signaled {
+        " (desktop not running; will apply on next start)".to_string()
+    } else if reload_timed_out {
+        " (saved; desktop live reload confirmation timed out)".to_string()
+    } else if let Some(ref err) = reload_error {
+        format!(" (saved; live reload warning: {err})")
+    } else {
+        String::new()
+    };
     emit_output(
         as_json,
         &out,
         &format!(
-            "Updated preaccel binding: enabled={}, skip_443_native={}, dispatch_strategy={}, lb_strategy={}.",
+            "Updated preaccel binding: enabled={}, skip_443_native={}, dispatch_strategy={}, lb_strategy={}.{runtime_note}",
             cfg.preaccel.enabled,
             cfg.preaccel.skip_443_native,
             cfg.preaccel.dispatch_strategy.as_str(),
@@ -302,7 +383,7 @@ async fn execute_preaccel_test(
     speed: bool,
     node_id: Option<String>,
 ) -> Result<()> {
-    let mut cfg = config::load_or_init(paths)?;
+    let cfg = config::load_or_default(paths)?;
     let db = open_storage(paths)?;
     let relays = db.list_preaccel_relays(false)?;
     let nodes = db.list_nodes()?;
@@ -461,6 +542,7 @@ async fn execute_preaccel_test(
         .collect();
     struct PendingCliRelayResult {
         relay_id: String,
+        sampled_identity: Option<catcloud_core::storage::PreAccelRelayDialIdentity>,
         actually_dual_hop: bool,
         observation: Option<RelayBatchSpeedObservation>,
         sample_passed: bool,
@@ -476,7 +558,10 @@ async fn execute_preaccel_test(
     let mut human_lines: Vec<String> = Vec::with_capacity(relay_ports.len() + 2);
     let mut passed_count = 0usize;
     let mut persisted_speed_updates = 0usize;
-    let mut failed_relay_ids: HashSet<String> = HashSet::new();
+    let mut failed_relay_identities: HashMap<
+        String,
+        catcloud_core::storage::PreAccelRelayDialIdentity,
+    > = HashMap::new();
     let mut persist_err: Option<anyhow::Error> = None;
 
     // Measure relays strictly one-by-one to prevent bandwidth contention, deferring DB persistence
@@ -532,6 +617,8 @@ async fn execute_preaccel_test(
         };
         pending_samples.push(PendingCliRelayResult {
             relay_id,
+            sampled_identity: relay_opt
+                .map(catcloud_core::storage::PreAccelRelayDialIdentity::from_relay),
             actually_dual_hop,
             observation,
             sample_passed,
@@ -557,109 +644,134 @@ async fn execute_preaccel_test(
         ));
     }
 
-    for item in pending_samples {
-        let PendingCliRelayResult {
-            relay_id,
-            actually_dual_hop,
-            observation,
-            sample_passed,
-            rounded_chain_lat,
-            rounded_up,
-            rounded_down,
-            clean_err,
-        } = item;
-        let individually_dead = observation
-            .as_ref()
-            .is_some_and(is_relay_observation_individually_dead);
-        let exempt_for_suspect_ref =
-            actually_dual_hop && reference_verdict.reference_suspect && !individually_dead;
-        // Never overwrite domestic direct `last_probe_ms` with dual-hop overseas latency on
-        // pass; when the shared overseas reference node is suspect, preserve existing DB
-        // baselines for reachable relays while still marking individually unreachable relays failed.
-        if !exempt_for_suspect_ref {
-            if sample_passed {
-                if let Err(err) = db.replace_preaccel_e2e_speed_metrics(
-                    &relay_id,
-                    None,
-                    rounded_up,
-                    rounded_down,
-                    Some(if actually_dual_hop {
-                        reference_node.as_ref().map(|n| n.name.as_str())
+    // Hold the short cross-process config write lock across synchronous SQLite metric persistence
+    // (no `.await` inside) so CLI speed-test updates serialize cleanly against desktop CRUD/rollback.
+    {
+        let _persist_lock = catcloud_core::process_guard::acquire_config_write_lock(
+            &paths.root_data_dir,
+            Duration::from_secs(3),
+        )?;
+        for item in pending_samples {
+            let PendingCliRelayResult {
+                relay_id,
+                sampled_identity,
+                actually_dual_hop,
+                observation,
+                sample_passed,
+                rounded_chain_lat,
+                rounded_up,
+                rounded_down,
+                clean_err,
+            } = item;
+            let individually_dead = observation
+                .as_ref()
+                .is_some_and(is_relay_observation_individually_dead);
+            let exempt_for_suspect_ref =
+                actually_dual_hop && reference_verdict.reference_suspect && !individually_dead;
+            // Never overwrite domestic direct `last_probe_ms` with dual-hop overseas latency on
+            // pass; when the shared overseas reference node is suspect, preserve existing DB
+            // baselines for reachable relays while still marking individually unreachable relays failed.
+            // Always guard persistence by the 7-column sampled dial identity so edits made while the
+            // speed test ran are never clobbered or used to trigger stale failover.
+            if !exempt_for_suspect_ref {
+                if let Some(expected_ident) = sampled_identity.as_ref() {
+                    if sample_passed {
+                        match db.replace_preaccel_e2e_speed_metrics_if_endpoint_matches(
+                            &relay_id,
+                            expected_ident,
+                            None,
+                            rounded_up,
+                            rounded_down,
+                            Some(if actually_dual_hop {
+                                reference_node.as_ref().map(|n| n.name.as_str())
+                            } else {
+                                None
+                            }),
+                        ) {
+                            Ok(true) => {
+                                persisted_speed_updates += 1;
+                            }
+                            Ok(false) => {
+                                warnings.push(format!(
+                                    "skipped persisting stale speed result for relay `{relay_id}` because its dial configuration or enabled state changed during measurement"
+                                ));
+                            }
+                            Err(err) => {
+                                persist_err = Some(err.into());
+                                break;
+                            }
+                        }
                     } else {
-                        None
-                    }),
-                ) {
-                    persist_err = Some(err.into());
-                    break;
+                        match db.mark_preaccel_relay_probe_failed_if_endpoint_matches(
+                            &relay_id,
+                            expected_ident,
+                            None,
+                        ) {
+                            Ok(true) => {
+                                persisted_speed_updates += 1;
+                                failed_relay_identities
+                                    .insert(relay_id.clone(), expected_ident.clone());
+                            }
+                            Ok(false) => {
+                                warnings.push(format!(
+                                    "skipped marking relay `{relay_id}` failed because its dial configuration or enabled state changed during measurement"
+                                ));
+                            }
+                            Err(err) => {
+                                persist_err = Some(err.into());
+                                break;
+                            }
+                        }
+                    }
                 }
-                persisted_speed_updates += 1;
-            } else {
-                if let Err(err) = db.mark_preaccel_relay_probe_failed(&relay_id, None) {
-                    persist_err = Some(err.into());
-                    break;
-                }
-                persisted_speed_updates += 1;
-                failed_relay_ids.insert(relay_id.clone());
             }
-        }
 
-        let relay_opt = relay_by_id.get(relay_id.as_str()).copied();
-        let relay_name = relay_opt
-            .map(|r| r.name.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(relay_id.as_str());
+            let relay_opt = relay_by_id.get(relay_id.as_str()).copied();
+            let relay_name = relay_opt
+                .map(|r| r.name.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(relay_id.as_str());
 
-        speed_results.push(json!({
-            "relay_id": &relay_id,
-            "name": relay_name,
-            "provider": relay_opt.map(|r| r.provider.as_str()).unwrap_or(""),
-            "region": relay_opt.map(|r| r.region.as_str()).unwrap_or(""),
-            "protocol": relay_opt.map(|r| r.protocol.as_str()).unwrap_or(""),
-            "server": relay_opt.map(|r| redact_ip_or_host(&r.server)).unwrap_or_default(),
-            "port": relay_opt.map(|r| r.port).unwrap_or(0),
-            "ok": sample_passed,
-            "last_probe_ms": if sample_passed || exempt_for_suspect_ref {
-                relay_opt.and_then(|r| r.last_probe_ms)
+            speed_results.push(json!({
+                "relay_id": &relay_id,
+                "name": relay_name,
+                "provider": relay_opt.map(|r| r.provider.as_str()).unwrap_or(""),
+                "region": relay_opt.map(|r| r.region.as_str()).unwrap_or(""),
+                "protocol": relay_opt.map(|r| r.protocol.as_str()).unwrap_or(""),
+                "server": relay_opt.map(|r| redact_ip_or_host(&r.server)).unwrap_or_default(),
+                "port": relay_opt.map(|r| r.port).unwrap_or(0),
+                "ok": sample_passed,
+                "last_probe_ms": if sample_passed || exempt_for_suspect_ref {
+                    relay_opt.and_then(|r| r.last_probe_ms)
+                } else {
+                    None
+                },
+                "chain_latency_ms": rounded_chain_lat,
+                "up_mbps": rounded_up,
+                "down_mbps": rounded_down,
+                "error": &clean_err,
+            }));
+
+            let lat_str = rounded_chain_lat
+                .map(|v| format!("{v:.1}ms"))
+                .unwrap_or_else(|| "--".to_string());
+            let up_str = rounded_up
+                .map(|v| format!("{v:.2} Mbps"))
+                .unwrap_or_else(|| "--".to_string());
+            let down_str = rounded_down
+                .map(|v| format!("{v:.2} Mbps"))
+                .unwrap_or_else(|| "--".to_string());
+            if let Some(err_text) = clean_err {
+                human_lines.push(format!(
+                    "- {relay_name} ({relay_id}): ok={sample_passed} | chain_latency={lat_str} | up={up_str} | down={down_str} | note={err_text}",
+                ));
             } else {
-                None
-            },
-            "chain_latency_ms": rounded_chain_lat,
-            "up_mbps": rounded_up,
-            "down_mbps": rounded_down,
-            "error": &clean_err,
-        }));
-
-        let lat_str = rounded_chain_lat
-            .map(|v| format!("{v:.1}ms"))
-            .unwrap_or_else(|| "--".to_string());
-        let up_str = rounded_up
-            .map(|v| format!("{v:.2} Mbps"))
-            .unwrap_or_else(|| "--".to_string());
-        let down_str = rounded_down
-            .map(|v| format!("{v:.2} Mbps"))
-            .unwrap_or_else(|| "--".to_string());
-        if let Some(err_text) = clean_err {
-            human_lines.push(format!(
-                "- {relay_name} ({relay_id}): ok={sample_passed} | chain_latency={lat_str} | up={up_str} | down={down_str} | note={err_text}",
-            ));
-        } else {
-            human_lines.push(format!(
-                "- {relay_name} ({relay_id}): ok={sample_passed} | chain_latency={lat_str} | up={up_str} | down={down_str}",
-            ));
+                human_lines.push(format!(
+                    "- {relay_name} ({relay_id}): ok={sample_passed} | chain_latency={lat_str} | up={up_str} | down={down_str}",
+                ));
+            }
         }
     }
-
-    let refreshed_relays = if persist_err.is_none() {
-        match db.list_preaccel_relays(false) {
-            Ok(list) => Some(list),
-            Err(err) => {
-                persist_err = Some(err.into());
-                None
-            }
-        }
-    } else {
-        None
-    };
 
     let _ = probe_core.shutdown().await;
     let _ = std::fs::remove_dir(&probe_temp_dir);
@@ -668,35 +780,70 @@ async fn execute_preaccel_test(
         return Err(err);
     }
 
-    let active_relay_failover = if reference_verdict.reference_suspect {
-        if failed_relay_ids.is_empty() {
+    let active_relay_failover = if !failed_relay_identities.is_empty() {
+        // Re-read BOTH `config.json` AND SQLite `preaccel_relays` inside the short cross-process
+        // config write lock, re-verifying that each failed relay still matches its sampled 7-column
+        // dial identity and that the chosen backup still exists & is enabled in the live DB pool.
+        let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+            &paths.root_data_dir,
+            Duration::from_secs(3),
+        )?;
+        let mut latest_cfg = config::load_or_init(paths)?;
+        let locked_db = open_storage(paths)?;
+        let live_relays = locked_db.list_preaccel_relays(false)?;
+        // Require BOTH the exact 7-column dial identity AND the persisted 0.0/0.0 failure sentinel
+        // to still be present in the live DB, so a newer concurrent successful speed test on the
+        // same relay immediately supersedes this stale failure and cancels failover.
+        let verified_failed_ids: HashSet<String> = live_relays
+            .iter()
+            .filter(|r| {
+                r.enabled
+                    && r.last_up_mbps == Some(0.0)
+                    && r.last_down_mbps == Some(0.0)
+                    && failed_relay_identities
+                        .get(&r.id)
+                        .is_some_and(|expected| {
+                            catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(r)
+                                == *expected
+                        })
+            })
+            .map(|r| r.id.clone())
+            .collect();
+        if verified_failed_ids.is_empty() {
             None
         } else {
-            refreshed_relays.as_deref().and_then(|list| {
-                let surviving_healthy = list
+            let fo = if reference_verdict.reference_suspect {
+                let surviving_healthy = live_relays
                     .iter()
                     .filter(|r| {
                         r.enabled
-                            && !failed_relay_ids.contains(&r.id)
-                            && !is_relay_degraded_in_pool(r, list)
+                            && !verified_failed_ids.contains(&r.id)
+                            && !is_relay_degraded_in_pool(r, &live_relays)
                     })
                     .count();
                 reconcile_active_relay_after_cli_speed_test(
-                    &mut cfg,
-                    list,
-                    &failed_relay_ids,
+                    &mut latest_cfg,
+                    &live_relays,
+                    &verified_failed_ids,
                     surviving_healthy,
                 )
-            })
+            } else {
+                reconcile_active_relay_after_cli_speed_test(
+                    &mut latest_cfg,
+                    &live_relays,
+                    &verified_failed_ids,
+                    passed_count,
+                )
+            };
+            if fo.is_some() {
+                latest_cfg.preaccel.bump_write_revision();
+                config::save(paths, &latest_cfg)?;
+            }
+            fo
         }
     } else {
-        refreshed_relays.as_deref().and_then(|list| {
-            reconcile_active_relay_after_cli_speed_test(&mut cfg, list, &failed_relay_ids, passed_count)
-        })
+        None
     };
-    if active_relay_failover.is_some() {
-        config::save(paths, &cfg)?;
-    }
 
     let live_reload_signaled = if persisted_speed_updates > 0 || active_relay_failover.is_some() {
         signal_config_reload_for_data_dir(&paths.root_data_dir)
@@ -796,41 +943,164 @@ async fn execute_preaccel_select(
         anyhow::bail!("RELAY_ID_EMPTY: 中转 ID 不能为空");
     }
 
-    let db = open_storage(paths)?;
-    let target_relay = db
-        .get_preaccel_relay(&target_id)?
-        .with_context(|| format!("RELAY_NOT_FOUND: 未找到国内提速中转 `{target_id}`"))?;
-    if !target_relay.enabled {
-        anyhow::bail!(
-            "RELAY_DISABLED: 国内提速中转「{}」(`{target_id}`) 当前处于停用状态，请先启用后再设为首选主力",
-            target_relay.name
-        );
-    }
+    // Serialize target existence/enabled validation + SQLite priority promotion + `config.json`
+    // revision commit under the short cross-process config write lock (released immediately before
+    // signaling desktop/awaiting ACK).
+    let (
+        target_relay,
+        old_cfg,
+        cfg,
+        old_priorities,
+        updated_relays,
+        written_rev,
+        written_preaccel_bytes,
+        written_priorities,
+    ) = {
+        let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+            &paths.root_data_dir,
+            Duration::from_secs(3),
+        )?;
+        let locked_db = open_storage(paths)?;
+        let target_relay = locked_db
+            .get_preaccel_relay(&target_id)?
+            .with_context(|| format!("RELAY_NOT_FOUND: 未找到国内提速中转 `{target_id}`"))?;
+        if !target_relay.enabled {
+            anyhow::bail!(
+                "RELAY_DISABLED: 国内提速中转「{}」(`{target_id}`) 当前处于停用状态，请先启用后再设为首选主力",
+                target_relay.name
+            );
+        }
+        let old_cfg = config::load_or_init(paths)?;
+        let mut cfg = old_cfg.clone();
+        let old_priorities = locked_db.list_preaccel_relay_priorities()?;
 
-    let old_cfg = config::load_or_init(paths)?;
-    let mut cfg = old_cfg.clone();
-    let old_priorities = db.list_preaccel_relay_priorities()?;
+        let updated_relays = locked_db.promote_preaccel_relay_to_top_atomic(&target_id)?;
+        cfg.preaccel.active_relay_id = Some(target_id.clone());
+        cfg.preaccel.dispatch_strategy = PreAccelDispatchStrategy::Fallback;
+        cfg.preaccel.auto_failover = true;
+        let written_rev = cfg.preaccel.bump_write_revision();
+        let written_preaccel_bytes = serde_json::to_vec(&cfg.preaccel).ok();
+        let written_priorities: Vec<(String, i32)> = updated_relays
+            .iter()
+            .map(|r| (r.id.clone(), r.priority))
+            .collect();
+        if let Err(err) = config::save(paths, &cfg) {
+            let _ = locked_db.restore_preaccel_relay_priorities_atomic(&old_priorities);
+            return Err(err.into());
+        }
+        (
+            target_relay,
+            old_cfg,
+            cfg,
+            old_priorities,
+            updated_relays,
+            written_rev,
+            written_preaccel_bytes,
+            written_priorities,
+        )
+    };
 
-    let updated_relays = db.promote_preaccel_relay_to_top_atomic(&target_id)?;
-    cfg.preaccel.active_relay_id = Some(target_id.clone());
-    cfg.preaccel.dispatch_strategy = PreAccelDispatchStrategy::Fallback;
-    cfg.preaccel.auto_failover = true;
-    if let Err(err) = config::save(paths, &cfg) {
-        let _ = db.restore_preaccel_relay_priorities_atomic(&old_priorities);
-        return Err(err.into());
-    }
-    drop(db);
+    let try_conditional_rollback = || -> (bool, bool, Option<String>) {
+        // Re-acquire the short cross-process config write lock so ownership check + SQLite
+        // priority restore + `config.json` preaccel-only rollback execute atomically without
+        // clobbering concurrent non-preaccel edits or newer external preaccel commits.
+        let _cfg_lock = match catcloud_core::process_guard::acquire_config_write_lock(
+            &paths.root_data_dir,
+            Duration::from_secs(3),
+        ) {
+            Ok(lock) => lock,
+            Err(e) => {
+                return (
+                    false,
+                    false,
+                    Some(format!("获取跨进程配置写锁校验回滚所有权失败：{e}")),
+                );
+            }
+        };
+        if !paths.config_path.is_file() {
+            return (
+                false,
+                false,
+                Some("磁盘 config.json 已缺失，已跳过回滚以防止重建默认配置".to_string()),
+            );
+        }
+        let mut disk_cfg = match config::load_or_default(paths) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                return (
+                    false,
+                    false,
+                    Some(format!("读取磁盘 config.json 校验回滚所有权失败：{e}")),
+                );
+            }
+        };
+        let rev_matches = disk_cfg.preaccel.write_revision == written_rev;
+        let disk_matches = rev_matches
+            && written_preaccel_bytes.as_ref().is_some_and(|expected| {
+                serde_json::to_vec(&disk_cfg.preaccel).ok().as_deref() == Some(expected.as_slice())
+            });
+        if !disk_matches {
+            return (
+                false,
+                true,
+                Some("检测到并发配置写入，已跳过回滚以保护较新配置".to_string()),
+            );
+        }
+        let rollback_db = match open_storage(paths) {
+            Ok(db) => db,
+            Err(e) => {
+                return (
+                    false,
+                    false,
+                    Some(format!("打开 DB 校验回滚所有权失败：{e}")),
+                );
+            }
+        };
+        match rollback_db.list_preaccel_relay_priorities() {
+            Ok(cur) if cur == written_priorities => {}
+            Ok(_) => {
+                return (
+                    false,
+                    true,
+                    Some("检测到并发中转顺位更新，已跳过回滚以保护较新顺位".to_string()),
+                );
+            }
+            Err(e) => {
+                return (
+                    false,
+                    false,
+                    Some(format!("读取 DB 中转顺位校验回滚所有权失败：{e}")),
+                );
+            }
+        }
+        // Roll back SQLite priorities FIRST; if SQLite fails, do NOT touch `config.json` so the
+        // two resources never diverge into a split-brain state.
+        if let Err(e) = rollback_db.restore_preaccel_relay_priorities_atomic(&old_priorities) {
+            return (false, false, Some(format!("DB 顺位回滚失败：{e}")));
+        }
+        let mut restored_preaccel = old_cfg.preaccel.clone();
+        // Keep `write_revision` strictly monotonic across rollbacks so a rolled-back state never
+        // reuses an earlier revision token.
+        restored_preaccel.write_revision = written_rev.wrapping_add(1).max(1);
+        disk_cfg.preaccel = restored_preaccel;
+        if let Err(e) = config::save(paths, &disk_cfg) {
+            let _ = rollback_db.restore_preaccel_relay_priorities_atomic(&written_priorities);
+            return (false, false, Some(format!("config.json 回滚失败：{e}")));
+        }
+        (true, false, None)
+    };
 
     let reload_args = ReloadArgs {
         dry_run: false,
         force: true,
         allow_restart: false,
     };
-    let reload_outcome = Box::pin(run_config_reload_with_desktop_handoff(
+    let reload_outcome = Box::pin(run_config_reload_with_desktop_handoff_options(
         paths,
         &reload_args,
         DESKTOP_RELOAD_DEFAULT_TIMEOUT,
         None,
+        true,
         true,
     ))
     .await;
@@ -838,19 +1108,26 @@ async fn execute_preaccel_select(
     let (reload_ok, reload_detail, reload_human) = match reload_outcome {
         Ok(triple) => triple,
         Err(err) => {
-            if let Ok(rollback_db) = open_storage(paths) {
-                let _ = rollback_db.restore_preaccel_relay_priorities_atomic(&old_priorities);
-            }
-            let _ = config::save(paths, &old_cfg);
+            let (rolled_back, superseded, rollback_note) = try_conditional_rollback();
+            let rb_suffix = if rolled_back {
+                "已自动回滚中转优先级与 config.json"
+            } else if superseded {
+                "检测到并发写入已保留较新配置（未覆盖回滚）"
+            } else {
+                "回滚未完全成功，请核查配置与中转顺位"
+            };
             let msg = format!(
-                "平滑 L2 热重载失败，已自动回滚中转优先级与 config.json：{}",
+                "平滑 L2 热重载失败，{rb_suffix}：{}",
                 sanitize_log_line(&err.to_string())
             );
             if as_json {
                 let mut err_out = json!({
                     "ok": false,
                     "sanitized": true,
-                    "rolled_back": true,
+                    "saved": !rolled_back,
+                    "rolled_back": rolled_back,
+                    "superseded_by_concurrent_write": superseded,
+                    "rollback_note": rollback_note,
                     "relay_id": &target_id,
                     "relay_name": &target_relay.name,
                     "error": &msg,
@@ -864,19 +1141,64 @@ async fn execute_preaccel_select(
     };
 
     if !reload_ok {
-        if let Ok(rollback_db) = open_storage(paths) {
-            let _ = rollback_db.restore_preaccel_relay_priorities_atomic(&old_priorities);
+        let is_timed_out = reload_detail
+            .get("timed_out")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_rejected = reload_detail
+            .get("rejected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // Never blindly roll back DB & config.json on a desktop ACK timeout (`timed_out=true,
+        // rejected=false`): the desktop instance may have already applied (or still be applying)
+        // this request, or another CLI write may have superseded it.
+        if is_timed_out && !is_rejected {
+            let msg = format!(
+                "配置与中转置顶已保存，但等待桌面端热重载确认超时（未回滚，桌面端可能正在应用或已完成）：{}",
+                sanitize_log_line(&reload_human)
+            );
+            if as_json {
+                let mut err_out = json!({
+                    "ok": false,
+                    "sanitized": true,
+                    "saved": true,
+                    "timed_out": true,
+                    "rejected": false,
+                    "rolled_back": false,
+                    "relay_id": &target_id,
+                    "relay_name": &target_relay.name,
+                    "error": &msg,
+                    "reload_detail": &reload_detail,
+                });
+                sanitize_json_value(&mut err_out);
+                emit_output(true, &err_out, "")?;
+                return Err(AlreadyEmittedJsonError(msg).into());
+            }
+            anyhow::bail!("{msg}");
         }
-        let _ = config::save(paths, &old_cfg);
+
+        let (rolled_back, superseded, rollback_note) = try_conditional_rollback();
+        let rb_suffix = if rolled_back {
+            "已自动回滚中转优先级与 config.json"
+        } else if superseded {
+            "检测到并发写入已跳过回滚以保护较新配置"
+        } else {
+            "回滚未完全成功，请核查配置与中转顺位"
+        };
         let msg = format!(
-            "主核拒绝了平滑 L2 热重载，已自动回滚中转优先级与 config.json：{}",
+            "主核拒绝了平滑 L2 热重载，{rb_suffix}：{}",
             sanitize_log_line(&reload_human)
         );
         if as_json {
             let mut err_out = json!({
                 "ok": false,
                 "sanitized": true,
-                "rolled_back": true,
+                "saved": !rolled_back,
+                "timed_out": false,
+                "rejected": is_rejected,
+                "rolled_back": rolled_back,
+                "superseded_by_concurrent_write": superseded,
+                "rollback_note": rollback_note,
                 "relay_id": &target_id,
                 "relay_name": &target_relay.name,
                 "error": &msg,
@@ -889,14 +1211,40 @@ async fn execute_preaccel_select(
         anyhow::bail!("{msg}");
     }
 
-    let reloaded = reload_detail
-        .get("applied")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || reload_detail
-            .get("hot_reloaded")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    let reload_level = reload_detail
+        .get("level")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let reload_via = reload_detail
+        .get("via")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let reload_error = reload_detail
+        .get("error")
+        .and_then(Value::as_str)
+        .map(sanitize_log_line);
+    let reloaded = match reload_level.as_deref() {
+        Some("l2_hot_reload") | Some("l3_restart") => true,
+        Some("state_synced") => false,
+        _ => {
+            reload_detail
+                .get("hot_reloaded")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || (reload_detail
+                    .get("applied")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && reload_level.as_deref() != Some("state_synced"))
+        }
+    };
+    let selector_synced = reload_detail
+        .get("preaccel_selector_synced")
+        .and_then(Value::as_bool);
+    let live_relay = reload_detail
+        .get("preaccel_live_relay")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
     let redacted_relays: Vec<PreAccelRelay> = updated_relays
         .iter()
         .map(redact_relay_for_readonly)
@@ -910,20 +1258,53 @@ async fn execute_preaccel_select(
     let mut out = json!({
         "ok": true,
         "sanitized": true,
+        "saved": true,
         "relay_id": &target_id,
         "relay_name": &target_relay.name,
         "priority": promoted_priority,
         "dispatch_strategy": cfg.preaccel.dispatch_strategy.as_str(),
         "reloaded": reloaded,
+        "reload_via": &reload_via,
+        "reload_level": &reload_level,
+        "reload_error": &reload_error,
+        "selector_synced": selector_synced,
+        "live_relay": &live_relay,
         "reload_detail": &reload_detail,
         "relays": redacted_relays,
     });
     sanitize_json_value(&mut out);
 
-    let reload_note = if reloaded {
-        "已通过平滑 L2 热重载立即生效。"
+    let reload_note = if reload_level.as_deref() == Some("state_synced") || !reloaded {
+        "主核当前未运行，已更新配置与界面状态（下次启动自动生效）。".to_string()
+    } else if selector_synced == Some(false) {
+        let detail = reload_error
+            .as_deref()
+            .map(|e| format!("（详情：{e}）"))
+            .unwrap_or_default();
+        let actual_hint = live_relay
+            .as_deref()
+            .map(|r| format!("，当前读回承载：{r}"))
+            .unwrap_or_default();
+        format!(
+            "配置已保存，但主核外层预加速选择器同步未确认{actual_hint}{detail}，请稍后复核实时承载中转。"
+        )
+    } else if reload_via.as_deref() == Some("direct_controller") {
+        "已通过直连控制器更新配置并热重载（未经过桌面端选择器协调）。".to_string()
+    } else if let Some(ref actual) = live_relay {
+        let verb = if reload_level.as_deref() == Some("unchanged") {
+            "运行配置未变，已直接协调解除外层旧钉选"
+        } else {
+            "已通过平滑 L2 热重载解除旧钉选"
+        };
+        if actual == target_relay.name.trim() {
+            format!("{verb}并立即生效（当前实际承载：{actual}）。")
+        } else {
+            format!("{verb}，当前 Fallback 健康组实际承载为「{actual}」（待目标恢复健康后自动切入）。")
+        }
+    } else if reload_level.as_deref() == Some("unchanged") {
+        "运行配置无变化，已跳过核心重载并同步界面。".to_string()
     } else {
-        "主核当前未运行，已更新配置与 runtime.yaml（下次启动自动生效）。"
+        "已通过平滑 L2 热重载同步配置。".to_string()
     };
     let human = format!(
         "已将国内提速中转「{}」(`{}`) 置顶为首选主力（优先级 #{}，策略=fallback）；{}",
@@ -1157,7 +1538,7 @@ async fn execute_preaccel_probe_affinity(
     as_json: bool,
     force: bool,
 ) -> Result<()> {
-    let cfg = config::load_or_init(paths)?;
+    let cfg = config::load_or_default(paths)?;
     let db = open_storage(paths)?;
     let direct_hosts = db.list_direct_verified_node_hosts()?;
     let affinities: HashMap<String, HostRelayAffinity> = db.list_host_relay_affinities()?;
@@ -2611,7 +2992,7 @@ pub(super) async fn collect_cli_preaccel_transport_snapshot(
 }
 
 pub(super) async fn build_global_preaccel_status_payload(paths: &AppPaths) -> Result<(Value, String)> {
-    let cfg = config::load_or_init(paths)?;
+    let cfg = config::load_or_default(paths)?;
     let db = open_storage(paths)?;
     let plat = default_platform();
     let caps = plat.capabilities();

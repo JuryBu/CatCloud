@@ -131,7 +131,7 @@ pub(super) fn handle_docs(as_json: bool, action: DocsCommand) -> Result<()> {
 pub(super) async fn handle_update(paths: &AppPaths, as_json: bool, action: UpdateCommand) -> Result<()> {
     match action {
         UpdateCommand::Check { repo, offline } => {
-            let cfg = config::load_or_init(paths)?;
+            let cfg = config::load_or_default(paths)?;
             let target_repo = repo.unwrap_or_else(|| cfg.update.repo.clone());
             let current_version = env!("CARGO_PKG_VERSION");
             let is_self_updatable_portable = paths.is_self_updatable_portable();
@@ -629,7 +629,7 @@ pub(super) fn collect_geodata_status(runtime_dir: &std::path::Path) -> Value {
 }
 
 pub(super) async fn build_status_payload(paths: &AppPaths) -> Result<(Value, String)> {
-    let cfg = config::load_or_init(paths)?;
+    let cfg = config::load_or_default(paths)?;
     let db = open_storage(paths)?;
     let plat = default_platform();
     let caps = plat.capabilities();

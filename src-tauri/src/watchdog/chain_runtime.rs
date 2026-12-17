@@ -605,6 +605,44 @@ impl ChainRuntime {
         }
     }
 
+    /// Synchronize non-single-relay outer/fallback states (`DIRECT` or LB pool) without keeping a
+    /// stale concrete single-relay pointer in runtime guidance.
+    pub(crate) fn sync_non_relay_selection(&self, degraded_direct: bool) {
+        let now = Instant::now();
+        if let Ok(mut health) = self.relay.write() {
+            let (samples, samples_sampled_at) = match health.as_ref() {
+                Some(snap) => (snap.samples.clone(), snap.samples_sampled_at),
+                None => (Vec::new(), None),
+            };
+            *health = Some(PreAccelLiveHealthSnapshot {
+                sampled_at: Utc::now().to_rfc3339(),
+                selection_updated_at: Some(now),
+                samples_sampled_at,
+                pinned_single_relay: false,
+                active_relay: None,
+                degraded_direct,
+                samples,
+            });
+        }
+    }
+
+    /// Clear stale cached blackhole/unhealthy sample for a specific explicitly selected relay so
+    /// manual/CLI re-selection is not immediately treated as hard-unhealthy by stale memory while
+    /// preserving genuine fault samples for all other relays.
+    pub(crate) fn clear_relay_blackhole_sample(&self, relay_name: &str) {
+        let trimmed = relay_name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut health) = self.relay.write()
+            && let Some(snap) = health.as_mut()
+        {
+            snap.samples.retain(|s| {
+                !(s.name == trimmed && (s.e2e_blackhole || s.delay_ms.is_none()))
+            });
+        }
+    }
+
     /// Return `true` if the latest recorded pre-acceleration guard state is `degraded_direct`,
     /// regardless of snapshot age so stale guidance (> 180s) can never fail-open and whitewash a
     /// live `DIRECT` fallback into "healthy preaccel".

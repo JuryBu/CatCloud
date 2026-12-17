@@ -190,7 +190,7 @@ pub(super) async fn handle_node(paths: &AppPaths, as_json: bool, action: NodeCom
             };
             if args.apply {
                 let mut db = open_storage(paths)?;
-                let mut cfg = config::load_or_init(paths)?;
+                let mut cfg = config::load_or_default(paths)?;
                 let mut cfg_dirty = false;
                 let mut reports = Vec::new();
                 let mut total_saved_rules = 0usize;
@@ -255,7 +255,7 @@ pub(super) async fn handle_node(paths: &AppPaths, as_json: bool, action: NodeCom
                     }
                 }
                 if cfg_dirty {
-                    config::save(paths, &cfg)?;
+                    config::save_preserving_disk_preaccel_locked(paths, &mut cfg)?;
                 }
                 drop(db);
                 let live_reload_signaled = if !reports.is_empty() {
@@ -869,10 +869,10 @@ pub(super) async fn handle_sub(paths: &AppPaths, as_json: bool, action: SubComma
             let mut removed_rules = 0usize;
             if removed {
                 let _ = sync_active_single_node_after_mutation(paths, &db, &HashMap::new())?;
-                if let Ok(mut cfg) = config::load_or_init(paths) {
+                if let Ok(mut cfg) = config::load_or_default(paths) {
                     removed_rules = remove_subscription_migrated_rules(&mut cfg, &sub_id);
                     if removed_rules > 0 {
-                        config::save(paths, &cfg)?;
+                        config::save_preserving_disk_preaccel_locked(paths, &mut cfg)?;
                     }
                 }
             }
@@ -935,9 +935,9 @@ pub(super) async fn handle_sub(paths: &AppPaths, as_json: bool, action: SubComma
             let report =
                 db.merge_subscriptions(&source, &target, name.as_deref(), !no_dedup, false)?;
             let _ = sync_active_single_node_after_mutation(paths, &db, &report.id_remap)?;
-            if let Ok(mut cfg) = config::load_or_init(paths) {
+            if let Ok(mut cfg) = config::load_or_default(paths) {
                 if merge_subscription_migrated_rules(&mut cfg, &source, &target) {
-                    config::save(paths, &cfg)?;
+                    config::save_preserving_disk_preaccel_locked(paths, &mut cfg)?;
                 }
             }
             drop(db);
@@ -966,7 +966,7 @@ pub(super) async fn handle_sub(paths: &AppPaths, as_json: bool, action: SubComma
 
 fn build_subscription_proxy_candidates(paths: &AppPaths) -> Vec<Option<String>> {
     let mut proxy_candidates: Vec<Option<String>> = vec![None];
-    if let Ok(cfg) = config::load_or_init(paths) {
+    if let Ok(cfg) = config::load_or_default(paths) {
         if cfg.mixed_port > 0 {
             proxy_candidates.push(Some(format!("http://127.0.0.1:{}", cfg.mixed_port)));
         }

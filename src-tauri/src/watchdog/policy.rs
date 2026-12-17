@@ -20,6 +20,7 @@ use chrono::{DateTime, Utc};
 use crate::account_guard::{PreSwitchVerifyOutcome, evaluate_pre_switch_fresh_snapshot};
 use crate::commands::{self, AppState};
 
+use super::silent_drop::SilentDropHit;
 use super::storm::SessionStormAlert;
 use super::{
     WATCHDOG_DEGRADED_THRESHOLD_ROUNDS, WATCHDOG_MAX_FAILOVER_CANDIDATES,
@@ -52,6 +53,12 @@ pub(super) enum WatchdogFailoverTrigger {
     RepeatedSessionStorm {
         burst_count: usize,
         window_secs: u64,
+        strikes_in_window: u32,
+    },
+    SilentDropStorm {
+        dropped_count: usize,
+        prev_established: usize,
+        distinct_procs: usize,
         strikes_in_window: u32,
     },
     L1StallBlackhole,
@@ -524,6 +531,22 @@ pub(super) fn format_trigger_reason(trigger: WatchdogFailoverTrigger) -> String 
             let win_desc = format_storm_window_desc(window_secs, burst_count);
             format!("当前节点在 15 分钟内第 {strikes_in_window} 次触发连接断流风暴（{win_desc}）")
         }
+        WatchdogFailoverTrigger::SilentDropStorm {
+            dropped_count,
+            prev_established,
+            distinct_procs,
+            strikes_in_window,
+        } => {
+            if distinct_procs > 0 {
+                format!(
+                    "当前节点在 15 分钟内第 {strikes_in_window} 次触发活跃长连接静默骤降（单周期 {prev_established} 条跌去 {dropped_count} 条，波及 {distinct_procs} 类进程）"
+                )
+            } else {
+                format!(
+                    "当前节点在 15 分钟内第 {strikes_in_window} 次触发活跃长连接静默骤降（单周期 {prev_established} 条跌去 {dropped_count} 条，波及多个目标域）"
+                )
+            }
+        }
         WatchdogFailoverTrigger::L1StallBlackhole => {
             "连续多轮保号慢握手超时（L1黑洞），已平滑切向验净热备".to_string()
         }
@@ -544,7 +567,8 @@ pub(super) fn resolve_watchdog_switch_close_policy(
         WatchdogFailoverTrigger::SustainedDegraded { .. }
         | WatchdogFailoverTrigger::L1StallBlackhole => Some(false),
         WatchdogFailoverTrigger::TotalOutage { .. }
-        | WatchdogFailoverTrigger::RepeatedSessionStorm { .. } => None,
+        | WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
+        | WatchdogFailoverTrigger::SilentDropStorm { .. } => None,
     };
     let keep_existing_connections = match close_old_override {
         Some(close_old) => !close_old,
@@ -749,6 +773,309 @@ pub(crate) fn first_route_entry<'a>(
     None
 }
 
+/// Topology-aware attribution path for the silent-drop detector on a given active business node.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct NodeSilentDropPathInfo {
+    pub route_fingerprint: String,
+    pub uses_domestic_preaccel: bool,
+    pub preaccel_is_multi_member: bool,
+    pub chain_front_is_multi_member: bool,
+    /// True when the node uses non-LB domestic pre-acceleration yet neither live runtime guidance
+    /// nor configured single-relay state can confirm which concrete relay currently carries it.
+    pub preaccel_identity_uncertain: bool,
+    pub preaccel_inner_tokens: Vec<String>,
+    pub chain_front_inner_tokens: Vec<String>,
+}
+
+/// Resolve per-target domestic pre-acceleration and chain-front `Inner` tunnel correlation tokens
+/// directly from `CompiledRoutingTopology::bindings` (covering `GlobalPreAccel`, LB mode,
+/// `AffinityPreAccel`, `ChainNode`, and BOTH select and non-select `ChainGroup` fronts).
+///
+/// The resulting `route_fingerprint` encodes `core_session_id`, live/configured concrete domestic
+/// relay identity & endpoint fingerprint, affinity/LB member endpoint set, and ordered chain-front
+/// IDs + proxy names so strikes NEVER bridge across relay swaps, endpoint edits, or front changes.
+/// Live domestic pre-acceleration controller observation used for silent-drop route
+/// fingerprinting. Strictly separates confirmed single relays, explicit non-single control states
+/// (`DIRECT` / `REJECT` / `LB`), and controller RPC failure (`Unavailable`) so explicit transitions
+/// to `DIRECT` or `LB` are never collapsed into stale cached relay names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LivePreAccelCtrlState {
+    Disabled,
+    Concrete(String),
+    NonSingle(String),
+    Unavailable,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_node_silent_drop_path_info(
+    active_node: &ProxyNode,
+    nodes: &HashMap<&str, &ProxyNode>,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+    preaccel_cfg: &catcloud_core::models::PreAccelConfig,
+    enabled_relays: &[PreAccelRelay],
+    core_session_id: u64,
+    live_preaccel_state: &LivePreAccelCtrlState,
+) -> NodeSilentDropPathInfo {
+    let fallback_names: HashMap<&str, &str> = nodes
+        .iter()
+        .map(|(&id, node)| (id, node.name.as_str()))
+        .collect();
+    resolve_node_silent_drop_path_info_by_id(
+        &active_node.id,
+        &fallback_names,
+        topology,
+        groups,
+        preaccel_cfg,
+        enabled_relays,
+        core_session_id,
+        live_preaccel_state,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_node_silent_drop_path_info_by_id(
+    active_node_id: &str,
+    fallback_node_names: &HashMap<&str, &str>,
+    topology: &CompiledRoutingTopology,
+    groups: &[MultiGroup],
+    preaccel_cfg: &catcloud_core::models::PreAccelConfig,
+    enabled_relays: &[PreAccelRelay],
+    core_session_id: u64,
+    live_preaccel_state: &LivePreAccelCtrlState,
+) -> NodeSilentDropPathInfo {
+    use catcloud_core::core_adapter::{
+        PREACCEL_FALLBACK_GROUP_NAME, PREACCEL_SELECT_GROUP_NAME,
+    };
+    use catcloud_core::preaccel::PREACCEL_LB_GROUP_NAME;
+
+    if topology.bindings.is_empty() {
+        return NodeSilentDropPathInfo {
+            route_fingerprint: format!("sess:{core_session_id}:unbound:{active_node_id}"),
+            ..Default::default()
+        };
+    }
+
+    let mut preaccel_tokens: Vec<String> = Vec::new();
+    let mut front_tokens: Vec<String> = Vec::new();
+    let mut ordered_front_identities: Vec<String> = Vec::new();
+    let mut uses_preaccel = false;
+    let mut uses_global_preaccel = false;
+    let mut uses_affinity_preaccel = false;
+    let mut preaccel_is_multi_member = false;
+    let mut chain_front_is_multi_member = false;
+
+    let push_unique = |vec: &mut Vec<String>, val: String| {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && !vec.iter().any(|x| x == trimmed) {
+            vec.push(trimmed.to_string());
+        }
+    };
+
+    let global_lb_effective = if preaccel_cfg.enabled {
+        let host_sel = catcloud_core::preaccel::schema::select_physical_host_relays(enabled_relays);
+        crate::commands::is_preaccel_pool_lb_effective(
+            preaccel_cfg.dispatch_strategy,
+            preaccel_cfg.active_relay_id.as_deref(),
+            enabled_relays,
+            host_sel.distinct_host_count,
+        )
+    } else {
+        false
+    };
+
+    // Breadth-first traversal bounded by `MAX_EXPLICIT_CHAIN_DIALER_HOPS` so both single-select
+    // and load-balanced/non-select `ChainGroup` fronts contribute all active upstream tokens while
+    // preserving ordered front identities (`id=proxy_name`) in `route_fingerprint`.
+    let mut visited_ids: HashSet<String> = HashSet::new();
+    let mut frontier: Vec<(String, usize)> = vec![(active_node_id.to_string(), 0)];
+
+    while let Some((node_id, depth)) = frontier.pop() {
+        if !visited_ids.insert(node_id.clone())
+            || depth > catcloud_core::models::MAX_EXPLICIT_CHAIN_DIALER_HOPS
+        {
+            continue;
+        }
+        match topology.bindings.get(&node_id) {
+            Some(CompiledDialerBinding::GlobalPreAccel) if preaccel_cfg.enabled => {
+                uses_preaccel = true;
+                uses_global_preaccel = true;
+                if global_lb_effective {
+                    preaccel_is_multi_member = true;
+                }
+                push_unique(&mut preaccel_tokens, PREACCEL_SELECT_GROUP_NAME.to_string());
+                push_unique(&mut preaccel_tokens, PREACCEL_FALLBACK_GROUP_NAME.to_string());
+                if global_lb_effective {
+                    push_unique(&mut preaccel_tokens, PREACCEL_LB_GROUP_NAME.to_string());
+                }
+            }
+            Some(CompiledDialerBinding::AffinityPreAccel(group_name)) if preaccel_cfg.enabled => {
+                uses_preaccel = true;
+                uses_affinity_preaccel = true;
+                if enabled_relays.len() >= 2 {
+                    preaccel_is_multi_member = true;
+                }
+                push_unique(&mut preaccel_tokens, group_name.clone());
+            }
+            Some(CompiledDialerBinding::ChainNode {
+                node_id: front_id,
+                proxy_name,
+            }) => {
+                push_unique(&mut front_tokens, proxy_name.clone());
+                ordered_front_identities.push(format!("n:{front_id}={proxy_name}"));
+                frontier.push((front_id.clone(), depth + 1));
+            }
+            Some(CompiledDialerBinding::ChainGroup {
+                group_id,
+                group_name,
+                is_select_group,
+            }) => {
+                push_unique(&mut front_tokens, group_name.clone());
+                if let Some(members) = topology.group_members.get(group_id) {
+                    if *is_select_group {
+                        let chosen_id = groups
+                            .iter()
+                            .find(|g| g.id == *group_id)
+                            .and_then(|g| g.active_node_id.as_ref())
+                            .filter(|active| members.contains(active))
+                            .or_else(|| members.first());
+                        if let Some(mid) = chosen_id {
+                            let mproxy = topology
+                                .node_names
+                                .get(mid)
+                                .cloned()
+                                .or_else(|| {
+                                    fallback_node_names.get(mid.as_str()).map(|s| (*s).to_string())
+                                })
+                                .unwrap_or_else(|| mid.clone());
+                            push_unique(&mut front_tokens, mproxy.clone());
+                            ordered_front_identities.push(format!("gs:{group_id}:{mid}={mproxy}"));
+                            frontier.push((mid.clone(), depth + 1));
+                        }
+                    } else {
+                        // Non-select (e.g. LB/url-test) ChainGroup: mark `chain_front_is_multi_member`
+                        // independently of domestic pre-acceleration so partial member drops never
+                        // get diluted into blaming the innocent overseas landing node.
+                        if members.len() >= 2 {
+                            chain_front_is_multi_member = true;
+                        }
+                        let mut member_identities: Vec<String> = Vec::with_capacity(members.len());
+                        for mid in members {
+                            let mproxy = topology
+                                .node_names
+                                .get(mid)
+                                .cloned()
+                                .or_else(|| {
+                                    fallback_node_names.get(mid.as_str()).map(|s| (*s).to_string())
+                                })
+                                .unwrap_or_else(|| mid.clone());
+                            push_unique(&mut front_tokens, mproxy.clone());
+                            member_identities.push(format!("{mid}={mproxy}"));
+                            frontier.push((mid.clone(), depth + 1));
+                        }
+                        ordered_front_identities.push(format!(
+                            "gm:{group_id}:[{}]",
+                            member_identities.join(",")
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let id_to_proxy_name = crate::commands::build_compiled_preaccel_relay_id_to_name(enabled_relays);
+    let mut preaccel_identity_uncertain = false;
+    let relay_identity_fp = if !uses_preaccel {
+        "none".to_string()
+    } else if uses_global_preaccel {
+        match live_preaccel_state {
+            LivePreAccelCtrlState::Disabled => "none".to_string(),
+            LivePreAccelCtrlState::NonSingle(kind) => {
+                // Explicit `DIRECT` / `REJECT` / `LB` controller state is ALWAYS encoded verbatim
+                // (even for single-relay pools where Fallback still has a trailing `DIRECT` safety
+                // net) so a drop into `DIRECT` or `LB` never collides with a concrete relay strike.
+                if kind == PREACCEL_LB_GROUP_NAME {
+                    preaccel_is_multi_member = true;
+                }
+                format!("non_single:{kind}")
+            }
+            LivePreAccelCtrlState::Concrete(live_name) => {
+                let live_trimmed = live_name.trim();
+                if let Some(matched) = enabled_relays.iter().find(|r| {
+                    id_to_proxy_name
+                        .get(&r.id)
+                        .map(String::as_str)
+                        .unwrap_or(r.name.trim())
+                        == live_trimmed
+                }) {
+                    let fp = crate::commands::preaccel_relay_endpoint_fingerprint(matched);
+                    format!("live:{}@{}={live_trimmed}", matched.id, fp)
+                } else {
+                    format!("live_raw:{live_trimmed}")
+                }
+            }
+            LivePreAccelCtrlState::Unavailable => {
+                // Controller readback failed or timed out on a compiled GlobalPreAccel path:
+                // unconditionally fail closed (`preaccel_identity_uncertain = true`) even when
+                // `enabled_relays` is empty (e.g. DB read error or transient removal), never
+                // bridging strikes across an unverified carrier or stale cached relay name.
+                preaccel_identity_uncertain = true;
+                let pool_sig: Vec<String> = enabled_relays
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{}:{}@{}",
+                            r.priority,
+                            r.id,
+                            crate::commands::preaccel_relay_endpoint_fingerprint(r)
+                        )
+                    })
+                    .collect();
+                if global_lb_effective {
+                    format!("unverified_pool:[{}]", pool_sig.join(","))
+                } else {
+                    format!("unverified:[{}]", pool_sig.join(","))
+                }
+            }
+        }
+    } else if uses_affinity_preaccel {
+        let pool_sig: Vec<String> = enabled_relays
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}:{}@{}",
+                    r.priority,
+                    r.id,
+                    crate::commands::preaccel_relay_endpoint_fingerprint(r)
+                )
+            })
+            .collect();
+        format!("pool:[{}]", pool_sig.join(","))
+    } else {
+        "none".to_string()
+    };
+
+    preaccel_tokens.sort();
+    front_tokens.sort();
+    let route_fingerprint = format!(
+        "sess:{core_session_id}:pa:{}:ri:{relay_identity_fp}:palb:{}:cflb:{}:cf:{}",
+        preaccel_tokens.join("|"),
+        if preaccel_is_multi_member { "1" } else { "0" },
+        if chain_front_is_multi_member { "1" } else { "0" },
+        ordered_front_identities.join("->")
+    );
+    NodeSilentDropPathInfo {
+        route_fingerprint,
+        uses_domestic_preaccel: uses_preaccel,
+        preaccel_is_multi_member,
+        chain_front_is_multi_member,
+        preaccel_identity_uncertain,
+        preaccel_inner_tokens: preaccel_tokens,
+        chain_front_inner_tokens: front_tokens,
+    }
+}
+
 /// Returns `true` when `candidate` (or its resolved chain-entry front node) is actively bound to
 /// domestic pre-acceleration (`GlobalPreAccel` or `AffinityPreAccel`) in the compiled routing
 /// topology. Returns `false` fail-closed when `topology.bindings` is empty or the entry resolves
@@ -829,6 +1156,7 @@ fn trigger_diversifies_provider(trigger: WatchdogFailoverTrigger) -> bool {
         trigger,
         WatchdogFailoverTrigger::TotalOutage { .. }
             | WatchdogFailoverTrigger::RepeatedSessionStorm { .. }
+            | WatchdogFailoverTrigger::SilentDropStorm { .. }
             | WatchdogFailoverTrigger::L1StallBlackhole
     )
 }
@@ -1409,6 +1737,7 @@ fn explain_skipped_unprobed_reason(
         if cand_key.provider_penalty > sel_key.provider_penalty {
             let guard_label = match ctx.trigger {
                 WatchdogFailoverTrigger::RepeatedSessionStorm { .. } => "风暴避险",
+                WatchdogFailoverTrigger::SilentDropStorm { .. } => "静默断流避险",
                 WatchdogFailoverTrigger::L1StallBlackhole => "黑洞避险",
                 _ => "故障避险",
             };
@@ -1630,6 +1959,36 @@ pub(super) fn resolve_l1_stall_override_trigger(
     }
 }
 
+/// Upgrade an otherwise-holding active-node evaluation to `SilentDropStorm` when a confirmed
+/// 2nd-wave cross-process silent-drop hit matches BOTH `current_active_node_id` AND
+/// `expected_route_fingerprint` and group cooldown has elapsed. Never overrides a more severe
+/// trigger already produced by dual-204 / storm / L1-stall.
+pub(super) fn resolve_silent_drop_override_trigger(
+    base_trigger: Option<WatchdogFailoverTrigger>,
+    hit: Option<&SilentDropHit>,
+    current_active_node_id: &str,
+    expected_route_fingerprint: &str,
+    cooldown_elapsed: bool,
+) -> Option<WatchdogFailoverTrigger> {
+    if base_trigger.is_some() || !cooldown_elapsed {
+        return base_trigger;
+    }
+    let hit = hit?;
+    if hit.confirmed_for_failover
+        && hit.node_id == current_active_node_id
+        && hit.route_fingerprint == expected_route_fingerprint
+    {
+        Some(WatchdogFailoverTrigger::SilentDropStorm {
+            dropped_count: hit.dropped_count,
+            prev_established: hit.prev_established,
+            distinct_procs: hit.distinct_procs,
+            strikes_in_window: hit.strikes_in_window,
+        })
+    } else {
+        None
+    }
+}
+
 /// Hard safety filter for `L1StallBlackhole` failover candidates before dual-204 & live-L1 probing:
 /// strictly excludes candidates inside `recently_switched_out`, standard backoff/storm cooldown,
 /// or `l1_stall_cooldown`, and blocks pure-UDP downgrades when the active node is non-UDP.
@@ -1699,7 +2058,8 @@ pub(super) fn trigger_allows_strict_circuit_break_reject(
     candidates_empty: bool,
 ) -> bool {
     match trigger {
-        WatchdogFailoverTrigger::L1StallBlackhole => false,
+        WatchdogFailoverTrigger::L1StallBlackhole
+        | WatchdogFailoverTrigger::SilentDropStorm { .. } => false,
         WatchdogFailoverTrigger::TotalOutage { .. } => true,
         WatchdogFailoverTrigger::SustainedDegraded { .. }
         | WatchdogFailoverTrigger::RepeatedSessionStorm { .. } => candidates_empty,
@@ -2137,6 +2497,218 @@ mod tests {
             dud_trace.reason.contains("近 2h 内存在运行期断流风暴降档"),
             "unexpected dud trace reason: {}",
             dud_trace.reason
+        );
+    }
+
+    #[test]
+    fn s2_silent_drop_route_fingerprint_distinguishes_live_relay_endpoint_and_session() {
+        let landing = mk_node("n-tw", "sub-a", "tw.example.invalid", false, &[]);
+        let nodes_map: HashMap<&str, &ProxyNode> = [(landing.id.as_str(), &landing)].into_iter().collect();
+        let mut topology = CompiledRoutingTopology::default();
+        topology
+            .bindings
+            .insert(landing.id.clone(), CompiledDialerBinding::GlobalPreAccel);
+
+        let mut preaccel_cfg = catcloud_core::models::PreAccelConfig::default();
+        preaccel_cfg.enabled = true;
+        preaccel_cfg.auto_failover = true;
+        preaccel_cfg.dispatch_strategy = catcloud_core::models::PreAccelDispatchStrategy::Fallback;
+        preaccel_cfg.active_relay_id = Some("r-sh".to_string());
+
+        let mut r_sh = mk_relay("r-sh", "Ali-SH-443", true, false);
+        r_sh.server = "198.51.100.10".to_string();
+        r_sh.port = 443;
+        r_sh.priority = 1;
+        let mut r_hz = mk_relay("r-hz", "Ali-HZ-443", true, false);
+        r_hz.server = "198.51.100.20".to_string();
+        r_hz.port = 443;
+        r_hz.priority = 2;
+        let relays = vec![r_sh.clone(), r_hz.clone()];
+
+        let info_sh = resolve_node_silent_drop_path_info(
+            &landing,
+            &nodes_map,
+            &topology,
+            &[],
+            &preaccel_cfg,
+            &relays,
+            1,
+            &LivePreAccelCtrlState::Concrete("Ali-SH-443".to_string()),
+        );
+        let info_hz = resolve_node_silent_drop_path_info(
+            &landing,
+            &nodes_map,
+            &topology,
+            &[],
+            &preaccel_cfg,
+            &relays,
+            1,
+            &LivePreAccelCtrlState::Concrete("Ali-HZ-443".to_string()),
+        );
+        assert_ne!(
+            info_sh.route_fingerprint, info_hz.route_fingerprint,
+            "switching live relay A -> B under Fallback MUST change route_fingerprint"
+        );
+        assert!(!info_sh.preaccel_identity_uncertain);
+
+        // Explicit fallback to DIRECT MUST change fingerprint (even for single-relay pools!) and
+        // never collide with a concrete relay strike.
+        let info_direct = resolve_node_silent_drop_path_info(
+            &landing,
+            &nodes_map,
+            &topology,
+            &[],
+            &preaccel_cfg,
+            std::slice::from_ref(&r_sh),
+            1,
+            &LivePreAccelCtrlState::NonSingle("DIRECT".to_string()),
+        );
+        let info_single_concrete = resolve_node_silent_drop_path_info(
+            &landing,
+            &nodes_map,
+            &topology,
+            &[],
+            &preaccel_cfg,
+            std::slice::from_ref(&r_sh),
+            1,
+            &LivePreAccelCtrlState::Concrete("Ali-SH-443".to_string()),
+        );
+        assert_ne!(
+            info_direct.route_fingerprint, info_single_concrete.route_fingerprint,
+            "single-relay fallback into DIRECT must isolate fingerprint from concrete relay"
+        );
+        assert!(info_direct.route_fingerprint.contains("non_single:DIRECT"));
+
+        // Credential/TLS mutation on the SAME host:port MUST also invalidate fingerprint.
+        let mut r_sh_rekeyed = r_sh.clone();
+        r_sh_rekeyed.password = "rotated-secret-password".to_string();
+        let relays_rekeyed = vec![r_sh_rekeyed, r_hz.clone()];
+        let info_sh_rekeyed = resolve_node_silent_drop_path_info(
+            &landing,
+            &nodes_map,
+            &topology,
+            &[],
+            &preaccel_cfg,
+            &relays_rekeyed,
+            1,
+            &LivePreAccelCtrlState::Concrete("Ali-SH-443".to_string()),
+        );
+        assert_ne!(info_sh.route_fingerprint, info_sh_rekeyed.route_fingerprint);
+        assert!(
+            !info_sh_rekeyed
+                .route_fingerprint
+                .contains("rotated-secret-password"),
+            "dial fingerprint must NEVER leak raw relay credentials"
+        );
+
+        // Endpoint mutation on the same relay ID/name MUST also invalidate fingerprint.
+        let mut r_sh_moved = r_sh.clone();
+        r_sh_moved.server = "198.51.100.99".to_string();
+        let relays_moved = vec![r_sh_moved, r_hz.clone()];
+        let info_sh_moved = resolve_node_silent_drop_path_info(
+            &landing,
+            &nodes_map,
+            &topology,
+            &[],
+            &preaccel_cfg,
+            &relays_moved,
+            1,
+            &LivePreAccelCtrlState::Concrete("Ali-SH-443".to_string()),
+        );
+        assert_ne!(info_sh.route_fingerprint, info_sh_moved.route_fingerprint);
+
+        // Session change MUST invalidate fingerprint.
+        let info_sess2 = resolve_node_silent_drop_path_info(
+            &landing,
+            &nodes_map,
+            &topology,
+            &[],
+            &preaccel_cfg,
+            &relays,
+            2,
+            &LivePreAccelCtrlState::Concrete("Ali-SH-443".to_string()),
+        );
+        assert_ne!(info_sh.route_fingerprint, info_sess2.route_fingerprint);
+
+        // Unavailable controller readback MUST fail closed (`preaccel_identity_uncertain = true`)
+        // for both multi-relay and single-relay pools.
+        let info_unknown = resolve_node_silent_drop_path_info(
+            &landing,
+            &nodes_map,
+            &topology,
+            &[],
+            &preaccel_cfg,
+            &relays,
+            1,
+            &LivePreAccelCtrlState::Unavailable,
+        );
+        assert!(info_unknown.preaccel_identity_uncertain);
+        let info_single_unknown = resolve_node_silent_drop_path_info(
+            &landing,
+            &nodes_map,
+            &topology,
+            &[],
+            &preaccel_cfg,
+            std::slice::from_ref(&r_sh),
+            1,
+            &LivePreAccelCtrlState::Unavailable,
+        );
+        assert!(info_single_unknown.preaccel_identity_uncertain);
+        // Even if `enabled_relays` is empty (e.g., DB query degraded), an Unavailable controller
+        // on a compiled GlobalPreAccel path MUST still fail closed (`preaccel_identity_uncertain = true`).
+        let info_empty_unknown = resolve_node_silent_drop_path_info(
+            &landing,
+            &nodes_map,
+            &topology,
+            &[],
+            &preaccel_cfg,
+            &[],
+            1,
+            &LivePreAccelCtrlState::Unavailable,
+        );
+        assert!(info_empty_unknown.preaccel_identity_uncertain);
+
+        // P1-3 regression: `resolve_silent_drop_override_trigger` MUST reject hits whose
+        // `route_fingerprint` does not match the current active path fingerprint.
+        let hit = crate::watchdog::silent_drop::SilentDropHit {
+            group_id: "grp-tw".to_string(),
+            node_id: "n-tw".to_string(),
+            route_fingerprint: info_sh.route_fingerprint.clone(),
+            uses_domestic_preaccel: true,
+            routing_version: crate::commands::TopologyVersion::default(),
+            sampled_at: Instant::now(),
+            dropped_count: 6,
+            prev_established: 8,
+            distinct_procs: 3,
+            distinct_hosts: 3,
+            new_conn_count: 3,
+            correlated_new_conn_count: 3,
+            strikes_in_window: 2,
+            confirmed_for_failover: true,
+        };
+        assert!(
+            resolve_silent_drop_override_trigger(
+                None,
+                Some(&hit),
+                "n-tw",
+                &info_hz.route_fingerprint,
+                true,
+            )
+            .is_none(),
+            "mismatched route_fingerprint must block SilentDropStorm override"
+        );
+        assert!(
+            matches!(
+                resolve_silent_drop_override_trigger(
+                    None,
+                    Some(&hit),
+                    "n-tw",
+                    &info_sh.route_fingerprint,
+                    true,
+                ),
+                Some(WatchdogFailoverTrigger::SilentDropStorm { .. })
+            ),
+            "exact route_fingerprint match must allow SilentDropStorm override"
         );
     }
 }

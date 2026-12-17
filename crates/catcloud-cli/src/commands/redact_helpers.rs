@@ -569,7 +569,7 @@ pub(super) fn sync_active_single_node_after_mutation(
         return Ok(false);
     }
     cfg.active_single_node_id = next_id;
-    config::save(paths, &cfg)?;
+    config::save_preserving_disk_preaccel_locked(paths, &mut cfg)?;
     Ok(true)
 }
 

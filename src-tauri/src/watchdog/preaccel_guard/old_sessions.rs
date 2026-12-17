@@ -222,6 +222,7 @@ impl FrozenGlobal {
         st: &AppState,
         version: TopologyVersion,
         ids: &[String],
+        smooth_grace_relay: Option<&str>,
     ) -> (usize, HashSet<String>) {
         if ids.is_empty() || !st.is_routing_version(version) {
             return (0, HashSet::new());
@@ -231,7 +232,25 @@ impl FrozenGlobal {
         let mut settled = HashSet::new();
         let _ = timeout(DRAIN_CLOSE_BUDGET, async {
             for chunk in ids.chunks(8) {
+                // When draining stale tunnels without holding `config_transition_lock`
+                // (`drain_stale_for_peer`), participate in `preaccel_hold_drain_barrier` and check
+                // active smooth-return grace right before every DELETE chunk so smooth returns
+                // strictly serialize ahead of late background closes.
+                let _barrier_guard = if smooth_grace_relay.is_some() {
+                    Some(st.preaccel_hold_drain_barrier.read().await)
+                } else {
+                    None
+                };
                 if !st.is_routing_version(version) {
+                    break;
+                }
+                if let Some(relay_name) = smooth_grace_relay
+                    && st.is_relay_protected_by_smooth_return_grace(
+                        version.core_session_id,
+                        relay_name,
+                        Instant::now(),
+                    )
+                {
                     break;
                 }
                 let mut pending = tokio::task::JoinSet::new();
@@ -258,6 +277,7 @@ impl FrozenGlobal {
                         _ => {}
                     }
                 }
+                drop(_barrier_guard);
             }
         })
         .await;
@@ -310,7 +330,7 @@ impl FrozenGlobal {
                 reported_utc,
             );
         }
-        Self::close_ids(st, version, &ids).await.0
+        Self::close_ids(st, version, &ids, Some(old_relay)).await.0
     }
 
     /// Drains global connections lingering on `old_relay` after a confirmed switch to `new_relay`.
@@ -351,7 +371,7 @@ impl FrozenGlobal {
                     if self.sampled_at.is_some() && self.old.is_empty() && first_ids.is_empty() {
                         return 0;
                     }
-                    Self::close_ids(st, version, &first_ids).await
+                    Self::close_ids(st, version, &first_ids, None).await
                 }
                 _ => (0, HashSet::new()),
             };
@@ -376,7 +396,7 @@ impl FrozenGlobal {
             .into_iter()
             .filter(|id| !actually_closed.contains(id))
             .collect();
-        first_closed + Self::close_ids(st, version, &second_ids).await.0
+        first_closed + Self::close_ids(st, version, &second_ids, None).await.0
     }
 }
 

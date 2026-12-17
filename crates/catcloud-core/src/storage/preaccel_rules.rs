@@ -5,7 +5,60 @@ use super::helpers::{
 use crate::error::{CatError, CatResult};
 use crate::models::{HostRelayAffinity, PreAccelRelay};
 use rusqlite::{OptionalExtension, params};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+
+/// Complete dial-affecting identity of a domestic pre-acceleration relay (protocol, host, port,
+/// authentication, TLS SNI, certificate verification, and IPv6 capability).
+///
+/// Used both for single-SQL conditional persistence (so concurrent credential/TLS edits on the
+/// same host:port are never polluted by in-flight probes) and for secret-free SHA-256 dial
+/// fingerprints in memory/diagnostics (raw credentials are NEVER emitted into fingerprints/logs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreAccelRelayDialIdentity {
+    pub protocol: String,
+    pub server: String,
+    pub port: u16,
+    pub password: String,
+    pub sni: String,
+    pub skip_cert_verify: bool,
+    pub supports_ipv6: bool,
+}
+
+impl PreAccelRelayDialIdentity {
+    pub fn from_relay(relay: &PreAccelRelay) -> Self {
+        Self {
+            protocol: relay.protocol.trim().to_ascii_lowercase(),
+            server: relay.server.trim().to_ascii_lowercase(),
+            port: relay.port,
+            password: relay.password.clone(),
+            sni: relay.sni.as_deref().unwrap_or("").trim().to_string(),
+            skip_cert_verify: relay.skip_cert_verify,
+            supports_ipv6: relay.supports_ipv6,
+        }
+    }
+
+    /// Secret-free deterministic fingerprint covering both endpoint and auth/TLS dial fields.
+    pub fn fingerprint(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.protocol.as_bytes());
+        hasher.update(b"\x00");
+        hasher.update(self.server.as_bytes());
+        hasher.update(b"\x00");
+        hasher.update(self.port.to_le_bytes());
+        hasher.update(b"\x00");
+        hasher.update(self.password.as_bytes());
+        hasher.update(b"\x00");
+        hasher.update(self.sni.as_bytes());
+        hasher.update(b"\x00");
+        hasher.update([u8::from(self.skip_cert_verify), u8::from(self.supports_ipv6)]);
+        let digest = hasher.finalize();
+        // Hash server hostname/IP along with credentials & TLS fields so no raw custom relay
+        // domain or IP is ever leaked when fingerprints appear in route keys or diagnostics.
+        let dial_hash = hex::encode(&digest[..12]);
+        format!("{}:{}:{dial_hash}", self.protocol, self.port)
+    }
+}
 
 /// Normalize a proxy node or relay server host string for per-host relay affinity lookups.
 pub fn normalize_affinity_host_key(raw: &str) -> String {
@@ -349,6 +402,163 @@ impl Storage {
         Ok(changed > 0)
     }
 
+    /// Atomically replace end-to-end speed metrics ONLY if the relay row still exists, remains
+    /// enabled, and matches the exact dial identity (endpoint + auth/TLS/IPv6 fields) observed
+    /// during probing (prevents concurrent credential/TLS/endpoint edits from being polluted by
+    /// stale measurements).
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_preaccel_e2e_speed_metrics_if_endpoint_matches(
+        &self,
+        id: &str,
+        expected: &PreAccelRelayDialIdentity,
+        last_probe_ms: Option<f64>,
+        last_up_mbps: Option<f64>,
+        last_down_mbps: Option<f64>,
+        last_speed_ref_node: Option<Option<&str>>,
+    ) -> CatResult<bool> {
+        let clean_probe = last_probe_ms.filter(|&v| v.is_finite() && v > 0.0);
+        let clean_up = last_up_mbps.filter(|&v| v.is_finite() && v >= 0.0);
+        let clean_down = last_down_mbps.filter(|&v| v.is_finite() && v >= 0.0);
+        let clean_mbps = if clean_up.is_some_and(|v| v <= RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS)
+            || clean_down.is_some_and(|v| v <= RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS)
+        {
+            Some(RELAY_FAILED_SPEED_SENTINEL_MBPS)
+        } else {
+            clean_up.or(clean_down)
+        };
+        let (update_ref_flag, ref_val): (i64, Option<&str>) = match last_speed_ref_node {
+            None => (0, None),
+            Some(None) => (1, None),
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                (1, if trimmed.is_empty() { None } else { Some(trimmed) })
+            }
+        };
+        let changed = self.conn.execute(
+            "
+            UPDATE preaccel_relays
+            SET last_probe_ms = COALESCE(?2, last_probe_ms),
+                last_up_mbps = ?3,
+                last_down_mbps = ?4,
+                last_mbps = ?5,
+                last_speed_ref_node = CASE WHEN ?6 != 0 THEN ?7 ELSE last_speed_ref_node END
+            WHERE id = ?1
+              AND enabled = 1
+              AND lower(trim(protocol)) = ?8
+              AND lower(trim(server)) = ?9
+              AND port = ?10
+              AND password = ?11
+              AND COALESCE(trim(sni), '') = ?12
+              AND skip_cert_verify = ?13
+              AND supports_ipv6 = ?14
+            ",
+            params![
+                id,
+                clean_probe,
+                clean_up,
+                clean_down,
+                clean_mbps,
+                update_ref_flag,
+                ref_val,
+                expected.protocol,
+                expected.server,
+                i64::from(expected.port),
+                expected.password,
+                expected.sni,
+                i64::from(expected.skip_cert_verify),
+                i64::from(expected.supports_ipv6),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically mark a relay failed ONLY if it is still enabled on the exact sampled dial
+    /// identity, clearing stale direct throughput & reference-node columns to match
+    /// `mark_preaccel_relay_probe_failed`.
+    pub fn mark_preaccel_relay_probe_failed_if_endpoint_matches(
+        &self,
+        id: &str,
+        expected: &PreAccelRelayDialIdentity,
+        last_probe_ms: Option<f64>,
+    ) -> CatResult<bool> {
+        let clean_probe = last_probe_ms.filter(|&v| v.is_finite() && v > 0.0);
+        let changed = self.conn.execute(
+            "
+            UPDATE preaccel_relays
+            SET last_probe_ms = ?2,
+                last_up_mbps = 0.0,
+                last_down_mbps = 0.0,
+                last_mbps = 0.0,
+                last_direct_up_mbps = NULL,
+                last_direct_down_mbps = NULL,
+                last_speed_ref_node = NULL
+            WHERE id = ?1
+              AND enabled = 1
+              AND lower(trim(protocol)) = ?3
+              AND lower(trim(server)) = ?4
+              AND port = ?5
+              AND password = ?6
+              AND COALESCE(trim(sni), '') = ?7
+              AND skip_cert_verify = ?8
+              AND supports_ipv6 = ?9
+            ",
+            params![
+                id,
+                clean_probe,
+                expected.protocol,
+                expected.server,
+                i64::from(expected.port),
+                expected.password,
+                expected.sni,
+                i64::from(expected.skip_cert_verify),
+                i64::from(expected.supports_ipv6),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically update direct RTT ONLY if the relay is still enabled on the exact sampled dial
+    /// identity.
+    pub fn update_preaccel_probe_rtt_only_if_endpoint_matches(
+        &self,
+        id: &str,
+        expected: &PreAccelRelayDialIdentity,
+        last_probe_ms: f64,
+    ) -> CatResult<bool> {
+        let clean_probe = if last_probe_ms.is_finite() && last_probe_ms > 0.0 {
+            last_probe_ms
+        } else {
+            return Ok(false);
+        };
+        let changed = self.conn.execute(
+            "
+            UPDATE preaccel_relays
+            SET last_probe_ms = ?2
+            WHERE id = ?1
+              AND enabled = 1
+              AND lower(trim(protocol)) = ?3
+              AND lower(trim(server)) = ?4
+              AND port = ?5
+              AND password = ?6
+              AND COALESCE(trim(sni), '') = ?7
+              AND skip_cert_verify = ?8
+              AND supports_ipv6 = ?9
+            ",
+            params![
+                id,
+                clean_probe,
+                expected.protocol,
+                expected.server,
+                i64::from(expected.port),
+                expected.password,
+                expected.sni,
+                i64::from(expected.skip_cert_verify),
+                i64::from(expected.supports_ipv6),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Selectively replace direct-relay and/or two-hop end-to-end speed metrics without `COALESCE`
     /// retaining stale speeds from earlier runs when a direction or hop failed.
     #[allow(clippy::too_many_arguments)]
@@ -487,6 +697,7 @@ impl Storage {
     }
 
     /// Atomically promote `relay_id` to `priority = 1`, shifting all other relays down to `2..=N`.
+    /// Rejects missing IDs instead of silently preserving existing priorities.
     pub fn promote_preaccel_relay_to_top_atomic(
         &self,
         relay_id: &str,
@@ -494,6 +705,11 @@ impl Storage {
         let trimmed = relay_id.trim();
         if trimmed.is_empty() {
             return Err(CatError::Validation("relay_id cannot be empty".into()));
+        }
+        if self.get_preaccel_relay(trimmed)?.is_none() {
+            return Err(CatError::NotFound(format!(
+                "preaccel relay `{trimmed}` not found"
+            )));
         }
         let ordered = [trimmed.to_string()];
         self.reorder_preaccel_relays_atomic(&ordered)
@@ -1082,5 +1298,84 @@ mod tests {
             .unwrap();
         assert!(after_prune.relay_ids.is_empty());
         assert_eq!(after_prune.tested_relay_hosts.len(), 2);
+    }
+
+    #[test]
+    fn dial_identity_conditional_sql_blocks_credential_tls_mutation_and_clears_direct_cols_on_fail() {
+        let storage = Storage::open_in_memory().expect("open mem db");
+        let mut relay = PreAccelRelay {
+            id: "r-dial-1".to_string(),
+            name: "Relay-SH".to_string(),
+            provider: "Aliyun".to_string(),
+            region: "SH".to_string(),
+            server: "198.51.100.55".to_string(),
+            port: 443,
+            protocol: "anytls".to_string(),
+            password: "initial-secret-token".to_string(),
+            sni: Some("edge-a.example.invalid".to_string()),
+            skip_cert_verify: false,
+            priority: 1,
+            expires_at: None,
+            enabled: true,
+            last_probe_ms: Some(18.0),
+            last_mbps: Some(25.0),
+            last_up_mbps: Some(25.0),
+            last_down_mbps: Some(20.0),
+            supports_ipv6: false,
+            last_speed_ref_node: Some("TW-Ref-Old".to_string()),
+            last_direct_up_mbps: Some(30.0),
+            last_direct_down_mbps: Some(28.0),
+        };
+        storage.upsert_preaccel_relay(&relay).unwrap();
+        let sampled_ident = PreAccelRelayDialIdentity::from_relay(&relay);
+        let fp1 = sampled_ident.fingerprint();
+        assert!(
+            !fp1.contains("initial-secret-token"),
+            "dial fingerprint must NEVER expose raw credentials"
+        );
+        assert!(
+            !fp1.contains("198.51.100.55"),
+            "dial fingerprint must NEVER expose raw server host/IP into logs or route keys"
+        );
+
+        // Concurrent credential rotation on the exact same (protocol, server, port):
+        relay.password = "rotated-secret-token".to_string();
+        storage.upsert_preaccel_relay(&relay).unwrap();
+        let rotated_ident = PreAccelRelayDialIdentity::from_relay(&relay);
+        assert_ne!(fp1, rotated_ident.fingerprint());
+
+        // Stale measurement sampled under old password MUST be rejected atomically!
+        let stale_ok = storage
+            .replace_preaccel_e2e_speed_metrics_if_endpoint_matches(
+                &relay.id,
+                &sampled_ident,
+                Some(22.0),
+                Some(1.0),
+                Some(0.5),
+                Some(Some("TW-Ref-Stale")),
+            )
+            .unwrap();
+        assert!(
+            !stale_ok,
+            "same host:port with rotated password must reject stale E2E persistence"
+        );
+
+        // Matching rotated dial identity marking failed MUST succeed AND clear stale direct
+        // throughput & reference-node columns (matching `mark_preaccel_relay_probe_failed`).
+        let failed_ok = storage
+            .mark_preaccel_relay_probe_failed_if_endpoint_matches(
+                &relay.id,
+                &rotated_ident,
+                Some(15.0),
+            )
+            .unwrap();
+        assert!(failed_ok);
+        let after = storage.get_preaccel_relay(&relay.id).unwrap().unwrap();
+        assert_eq!(after.last_up_mbps, Some(0.0));
+        assert_eq!(after.last_down_mbps, Some(0.0));
+        assert_eq!(after.last_mbps, Some(0.0));
+        assert_eq!(after.last_direct_up_mbps, None);
+        assert_eq!(after.last_direct_down_mbps, None);
+        assert_eq!(after.last_speed_ref_node, None);
     }
 }

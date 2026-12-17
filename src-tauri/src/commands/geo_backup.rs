@@ -920,7 +920,7 @@ pub(in crate::commands) fn prepare_and_apply_backup_bundle_core(
     //    atomically restore all SQLite tables (including `host_relay_affinity`) back to `db_snapshot`.
     let mut config_written = false;
     if let Some(next_cfg) = next_cfg_opt {
-        if let Err(save_err) = config::save(&state.paths, &next_cfg) {
+        if let Err(save_err) = state.persist_full_replacing_config(&next_cfg) {
             if has_db_mutations {
                 if let Ok(mut db) = state.storage.lock() {
                     if let Err(rb_err) = db.apply_backup_entities_atomic_with_affinities(
@@ -935,9 +935,6 @@ pub(in crate::commands) fn prepare_and_apply_backup_bundle_core(
                 }
             }
             return Err(format!("写入恢复配置失败，已原子回滚数据库变更：{save_err}"));
-        }
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(next_cfg);
         }
         config_written = true;
     }
@@ -984,10 +981,8 @@ fn rollback_backup_restore_core(
         }
     }
     if applied.config_written {
-        if let Err(err) = config::save(&state.paths, &applied.old_cfg) {
+        if let Err(err) = state.persist_full_replacing_config(&applied.old_cfg) {
             errs.push(format!("配置文件回滚失败：{err}"));
-        } else if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::clone(&applied.old_cfg);
         }
     }
     prune_node_health_pool_from_db(state);

@@ -539,7 +539,7 @@ async fn build_net_connections_payload(
     limit: usize,
     reveal_secrets: bool,
 ) -> Result<(Value, String)> {
-    let cfg = config::load_or_init(paths)?;
+    let cfg = config::load_or_default(paths)?;
     let job_guard = Arc::new(JobGuard::new()?);
     let ep = resolve_effective_controller_endpoint_info(paths, &cfg);
     let controller_addr = format_host_port(&ep.host, ep.port);
@@ -1242,7 +1242,7 @@ pub(super) fn inspect_windows_proxy_override_warnings(
 }
 
 pub(super) async fn build_net_doctor_payload(paths: &AppPaths) -> Result<(Value, String)> {
-    let cfg = config::load_or_init(paths)?;
+    let cfg = config::load_or_default(paths)?;
     let db = open_storage(paths)?;
     let plat = default_platform();
     let caps = plat.capabilities();
@@ -2011,7 +2011,7 @@ pub(super) async fn build_net_match_payload(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let cfg = config::load_or_init(paths)?;
+    let cfg = config::load_or_default(paths)?;
     let db = open_storage(paths)?;
     let nodes = db.list_nodes()?;
     let groups = db.list_multi_groups()?;

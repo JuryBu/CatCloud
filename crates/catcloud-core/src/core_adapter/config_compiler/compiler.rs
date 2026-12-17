@@ -959,6 +959,20 @@ pub fn compile_mihomo_config_with_tun_excludes(
     push_unique(&mut mandatory_safety_rules, probe_bypass_rule.clone());
     push_unique(&mut rules, probe_bypass_rule);
 
+    let initial_private_fake_ip_cidr = if !custom_rules_only {
+        private_fake_ip_cidr_for_netbios_reject(cfg)
+    } else {
+        None
+    };
+    if let Some(ref private_fake_ip_cidr) = initial_private_fake_ip_cidr {
+        // When the user configures an RFC1918 / private-range Fake-IP pool (e.g. `10.20.0.1/16`),
+        // intercept NetBIOS UDP 137/138 strictly for that Fake-IP subnet BEFORE generic private
+        // LAN DIRECT rules so Fake-IP reverse lookups never slip through as LAN traffic.
+        for r in build_private_fake_ip_netbios_reject_rules(private_fake_ip_cidr) {
+            push_unique(&mut rules, r);
+        }
+    }
+
     const PRIVATE_LAN_DIRECT_RULES: &[&str] = &[
         "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
         "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
@@ -1029,6 +1043,21 @@ pub fn compile_mihomo_config_with_tun_excludes(
         if is_plausible_global_rule(trimmed) {
             push_unique(&mut rules, normalize_global_rule_for_emit(trimmed));
         }
+    }
+
+    if !custom_rules_only {
+        // Block non-LAN / Fake-IP NetBIOS Name & Datagram probes (UDP 137/138) strictly AFTER
+        // private LAN direct rules and user prepend rules (so local SMB/printers and explicit
+        // user overrides remain intact), and BEFORE built-in IM process DIRECT rules, business
+        // groups, and overseas MATCH so Windows System / IM reverse-lookup probes never stall.
+        push_unique(
+            &mut rules,
+            "AND,((NETWORK,UDP),(DST-PORT,137)),REJECT".to_string(),
+        );
+        push_unique(
+            &mut rules,
+            "AND,((NETWORK,UDP),(DST-PORT,138)),REJECT".to_string(),
+        );
     }
 
     if !custom_rules_only
@@ -1322,6 +1351,7 @@ pub fn compile_mihomo_config_with_tun_excludes(
     let mut override_explicit_route_exclude = false;
     let mut override_explicit_tun_inet4 = false;
     let mut override_explicit_fake_ip_filter = false;
+    let mut override_replaced_rules = false;
     if matches!(
         cfg.rules_override.override_mode,
         OverrideMode::MergePatch | OverrideMode::Both
@@ -1349,6 +1379,9 @@ pub fn compile_mihomo_config_with_tun_excludes(
             if override_yaml_specifies_dns_fake_ip_filter(&patch_yaml) {
                 override_explicit_fake_ip_filter = true;
             }
+            if override_yaml_specifies_rules(&patch_yaml) {
+                override_replaced_rules = true;
+            }
             final_value = apply_yaml_merge_patch(&final_value, &patch_yaml)?;
             applied_override_patch = true;
         }
@@ -1372,6 +1405,9 @@ pub fn compile_mihomo_config_with_tun_excludes(
         if override_yaml_specifies_dns_fake_ip_filter(inline_yaml) {
             override_explicit_fake_ip_filter = true;
         }
+        if override_yaml_specifies_rules(inline_yaml) {
+            override_replaced_rules = true;
+        }
         final_value = apply_yaml_merge_patch(&final_value, inline_yaml).map_err(|e| {
             CatError::Validation(format!(
                 "内联 YAML 覆写片段应用失败（基础配置未被破坏）：{e}"
@@ -1380,11 +1416,40 @@ pub fn compile_mihomo_config_with_tun_excludes(
         applied_override_patch = true;
     }
 
-    // Re-prepend mandatory anti-loop, isolated probe core bypass, and private LAN/DNS safety rules
-    // at the top of final `rules` so RFC 7396 sequence replacement can never wipe the safety base.
+    // Re-prepend mandatory anti-loop, isolated probe core bypass, private Fake-IP NetBIOS reject
+    // (recomputed from the final post-override DNS document), and private LAN/DNS safety rules at
+    // the top of final `rules` so RFC 7396 sequence replacement / re-ordering can never push a
+    // custom RFC1918 Fake-IP NetBIOS reject below `10.0.0.0/8 DIRECT` or leave stale range rules.
+    // When the override explicitly replaced top-level `rules`, keep any user-authored rules for
+    // the old range intact while still prepending the new Fake-IP range's NetBIOS rejects.
     // Likewise re-enforce mandatory anti-loop & tunnel edge entries in `dns.fake-ip-filter`.
     if applied_override_patch {
-        enforce_mandatory_safety_rules_at_top(&mut final_value, &mandatory_safety_rules);
+        let final_private_fake_ip_cidr = if !custom_rules_only {
+            private_fake_ip_cidr_for_netbios_reject_from_final_value(&final_value)
+        } else {
+            None
+        };
+        if !override_replaced_rules && initial_private_fake_ip_cidr != final_private_fake_ip_cidr {
+            if let Some(ref stale_cidr) = initial_private_fake_ip_cidr {
+                let stale_rules = build_private_fake_ip_netbios_reject_rules(stale_cidr);
+                if let Some(seq) = final_value
+                    .as_mapping_mut()
+                    .and_then(|m| m.get_mut("rules"))
+                    .and_then(Value::as_sequence_mut)
+                {
+                    seq.retain(|entry| {
+                        entry
+                            .as_str()
+                            .is_none_or(|s| !stale_rules.iter().any(|r| r == s))
+                    });
+                }
+            }
+        }
+        let effective_mandatory = build_effective_mandatory_safety_rules(
+            &mandatory_safety_rules,
+            final_private_fake_ip_cidr.as_deref(),
+        );
+        enforce_mandatory_safety_rules_at_top(&mut final_value, &effective_mandatory);
         super::proxies_net::enforce_mandatory_fake_ip_filters(
             &mut final_value,
             &anti_loop_fake_ip_domains,
@@ -1847,6 +1912,20 @@ pub(crate) fn override_yaml_specifies_dns_fake_ip_filter(raw_yaml: &str) -> bool
         .is_some_and(|dns| dns.contains_key("fake-ip-filter"))
 }
 
+pub(crate) fn override_yaml_specifies_rules(raw_yaml: &str) -> bool {
+    let trimmed = raw_yaml.strip_prefix('\u{feff}').unwrap_or(raw_yaml).trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(mut parsed) = serde_yaml_ng::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    let _ = parsed.apply_merge();
+    parsed
+        .as_mapping()
+        .is_some_and(|root| root.contains_key("rules"))
+}
+
 /// Returns `true` when the user's configured override merge file or inline YAML explicitly sets
 /// `tun.route-exclude-address` (so L2 relay-only route-exclude preservation must NOT bypass L3).
 pub fn config_has_explicit_tun_route_exclude_override(cfg: &crate::models::AppConfig) -> bool {
@@ -1911,6 +1990,110 @@ fn reconcile_post_override_tun_inet4_address(final_value: &mut Value) {
             string_seq(std::iter::once(safe_addr.as_str())),
         );
     }
+}
+
+fn build_private_fake_ip_netbios_reject_rules(cidr: &str) -> [String; 2] {
+    [
+        format!("AND,((NETWORK,UDP),(DST-PORT,137),(IP-CIDR,{cidr},no-resolve)),REJECT"),
+        format!("AND,((NETWORK,UDP),(DST-PORT,138),(IP-CIDR,{cidr},no-resolve)),REJECT"),
+    ]
+}
+
+/// Insert private-range Fake-IP NetBIOS UDP 137/138 reject rules into `mandatory_safety_rules`
+/// strictly BEFORE `IP-CIDR,127.0.0.0/8,DIRECT,no-resolve` (the first private LAN DIRECT rule) so
+/// post-override safety re-prepending preserves exact first-match precedence.
+fn build_effective_mandatory_safety_rules(
+    base_mandatory: &[String],
+    private_fake_ip_cidr: Option<&str>,
+) -> Vec<String> {
+    let Some(cidr) = private_fake_ip_cidr else {
+        return base_mandatory.to_vec();
+    };
+    let inject = build_private_fake_ip_netbios_reject_rules(cidr);
+    let mut out = Vec::with_capacity(base_mandatory.len() + inject.len());
+    let mut inserted = false;
+    for rule in base_mandatory {
+        if !inserted && rule == "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve" {
+            for r in &inject {
+                if !out.iter().any(|existing| existing == r) {
+                    out.push(r.clone());
+                }
+            }
+            inserted = true;
+        }
+        if !out.iter().any(|existing| existing == rule) {
+            out.push(rule.clone());
+        }
+    }
+    if !inserted {
+        for r in &inject {
+            if !out.iter().any(|existing| existing == r) {
+                out.push(r.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Return normalized IPv4 CIDR when Fake-IP DNS is enabled and its configured `fake_ip_range`
+/// overlaps one of the private/reserved IPv4 subnets in `PRIVATE_LAN_DIRECT_RULES`, so NetBIOS
+/// UDP 137/138 probes against custom private Fake-IP ranges are rejected before LAN DIRECT rules.
+fn private_fake_ip_cidr_for_netbios_reject_parts(
+    dns_enable: bool,
+    is_fake_ip_mode: bool,
+    fake_ip_range: &str,
+) -> Option<String> {
+    if !dns_enable || !is_fake_ip_mode {
+        return None;
+    }
+    let trimmed = fake_ip_range.trim();
+    let (ip_str, prefix_str) = trimmed.split_once('/')?;
+    let v4 = ip_str.trim().parse::<std::net::Ipv4Addr>().ok()?;
+    let prefix = prefix_str.trim().parse::<u8>().ok()?;
+    if prefix == 0 || prefix > 32 {
+        return None;
+    }
+    let mask = !0u32 << (32 - prefix);
+    let net_u32 = u32::from(v4) & mask;
+    let net_ip = std::net::Ipv4Addr::from(net_u32);
+    let overlaps_private_lan = [
+        (std::net::Ipv4Addr::new(127, 0, 0, 0), 8u8),
+        (std::net::Ipv4Addr::new(10, 0, 0, 0), 8u8),
+        (std::net::Ipv4Addr::new(100, 64, 0, 0), 10u8),
+        (std::net::Ipv4Addr::new(172, 16, 0, 0), 12u8),
+        (std::net::Ipv4Addr::new(192, 168, 0, 0), 16u8),
+        (std::net::Ipv4Addr::new(169, 254, 0, 0), 16u8),
+        (std::net::Ipv4Addr::new(224, 0, 0, 0), 4u8),
+    ]
+    .iter()
+    .any(|&(lan_net, lan_prefix)| {
+        let min_prefix = prefix.min(lan_prefix);
+        let common_mask = !0u32 << (32 - min_prefix);
+        (net_u32 & common_mask) == (u32::from(lan_net) & common_mask)
+    });
+    overlaps_private_lan.then(|| format!("{net_ip}/{prefix}"))
+}
+
+fn private_fake_ip_cidr_for_netbios_reject(cfg: &crate::models::AppConfig) -> Option<String> {
+    private_fake_ip_cidr_for_netbios_reject_parts(
+        cfg.dns.enable,
+        cfg.dns.mode == crate::models::DnsMode::FakeIp,
+        &cfg.dns.fake_ip_range,
+    )
+}
+
+fn private_fake_ip_cidr_for_netbios_reject_from_final_value(final_value: &Value) -> Option<String> {
+    let dns = final_value.as_mapping()?.get("dns")?.as_mapping()?;
+    let dns_enable = dns.get("enable").and_then(Value::as_bool).unwrap_or(false);
+    let is_fake_ip = dns
+        .get("enhanced-mode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("fake-ip"));
+    let fake_ip_range = dns
+        .get("fake-ip-range")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    private_fake_ip_cidr_for_netbios_reject_parts(dns_enable, is_fake_ip, fake_ip_range)
 }
 
 /// Return built-in domestic IM `PROCESS-NAME` DIRECT rules for `target_os`.

@@ -194,7 +194,13 @@ pub async fn apply_disk_config_hot_reload_internal(
 
     let now_ms = current_unix_ms();
     let req_opt = read_config_reload_request(&state.paths.root_data_dir);
-    let (req_id, allow_l3_restart, apply_staged_update, silent_relaunch) = match req_opt {
+    let (
+        req_id,
+        allow_l3_restart,
+        apply_staged_update,
+        silent_relaunch,
+        reset_preaccel_selector,
+    ) = match req_opt {
         Some(req) => {
             let trimmed_id = req.req_id.trim().to_string();
             if is_config_reload_request_expired(req.created_at_ms, now_ms) {
@@ -210,17 +216,18 @@ pub async fn apply_disk_config_hot_reload_internal(
                     now_ms,
                     "忽略过期的跨进程热重载请求（超过 15000ms TTL），已清理残留请求并强制 allow_l3_restart=false"
                 );
-                (String::new(), false, false, false)
+                (String::new(), false, false, false, false)
             } else {
                 (
                     trimmed_id,
                     req.allow_l3_restart,
                     req.apply_staged_update,
                     req.silent_relaunch,
+                    req.reset_preaccel_selector,
                 )
             }
         }
-        None => (String::new(), false, false, false),
+        None => (String::new(), false, false, false, false),
     };
 
     let persist_ack = |ack: &ConfigReloadAck| {
@@ -239,6 +246,8 @@ pub async fn apply_disk_config_hot_reload_internal(
             level: None,
             error: Some("shutting_down".to_string()),
             completed_at_ms: current_unix_ms(),
+            preaccel_selector_synced: None,
+            preaccel_live_relay: None,
         };
         persist_ack(&ack);
         return Ok(ack);
@@ -262,6 +271,8 @@ pub async fn apply_disk_config_hot_reload_internal(
                 level: None,
                 error: Some(msg),
                 completed_at_ms: current_unix_ms(),
+                preaccel_selector_synced: None,
+                preaccel_live_relay: None,
             };
             persist_ack(&ack);
             return Ok(ack);
@@ -330,6 +341,8 @@ pub async fn apply_disk_config_hot_reload_internal(
                     level: Some("core_stop".to_string()),
                     error: Some(msg),
                     completed_at_ms: current_unix_ms(),
+                    preaccel_selector_synced: None,
+                    preaccel_live_relay: None,
                 };
                 persist_ack(&ack);
                 return Ok(ack);
@@ -354,6 +367,8 @@ pub async fn apply_disk_config_hot_reload_internal(
                             level: Some("l3_core_restart".to_string()),
                             error: Some(msg),
                             completed_at_ms: current_unix_ms(),
+                            preaccel_selector_synced: None,
+                            preaccel_live_relay: None,
                         };
                         persist_ack(&ack);
                         return Ok(ack);
@@ -437,6 +452,8 @@ pub async fn apply_disk_config_hot_reload_internal(
                         level: Some(outcome.level.as_str().to_string()),
                         error: Some(detail),
                         completed_at_ms: current_unix_ms(),
+                        preaccel_selector_synced: None,
+                        preaccel_live_relay: None,
                     };
                     persist_ack(&ack);
                     return Ok(ack);
@@ -545,6 +562,8 @@ pub async fn apply_disk_config_hot_reload_internal(
                     level: Some("core_start".to_string()),
                     error: Some(msg),
                     completed_at_ms: current_unix_ms(),
+                    preaccel_selector_synced: None,
+                    preaccel_live_relay: None,
                 };
                 persist_ack(&ack);
                 return Ok(ack);
@@ -571,6 +590,186 @@ pub async fn apply_disk_config_hot_reload_internal(
     let final_cfg = state.snapshot_config();
     let final_rt = state.snapshot_runtime();
     let now_core_running = final_rt.running || state.adapter.has_live_controller().await;
+    let mut preaccel_selector_synced: Option<bool> = None;
+    let mut preaccel_live_relay: Option<String> = None;
+    let mut preaccel_selector_error: Option<String> = None;
+    // When an external CLI/config reload changes domestic pre-acceleration routing intent OR
+    // carries an explicit `reset_preaccel_selector` intent (e.g. `catcloud preaccel select A`
+    // even when A was already top-priority and `runtime.yaml` SHA-256 was unchanged), clear any
+    // lingering runtime `preaccel_guard` single-relay pin and align `PREACCEL_SELECT_GROUP_NAME`
+    // to match the committed configuration, syncing `chain_runtime` and honoring manual intent
+    // without triggering an immediate anti-user DB recheck back to the old backup.
+    if ack_applied
+        && should_reconcile_preaccel_selector_after_external_reload(
+            &old_cfg,
+            &final_cfg,
+            reset_preaccel_selector,
+        )
+    {
+        if let Some(prev_id) = old_cfg.preaccel.active_relay_id.as_deref() {
+            state.reset_relay_low_down_streak(prev_id);
+            state.reset_preaccel_high_priority_healthy_streak(prev_id);
+        }
+        if let Some(next_id) = final_cfg.preaccel.active_relay_id.as_deref() {
+            state.reset_relay_low_down_streak(next_id);
+            state.reset_preaccel_high_priority_healthy_streak(next_id);
+        }
+        state.set_preaccel_active_relay_is_auto_failover(false);
+        state.clear_preaccel_smooth_return_grace();
+        state.record_preaccel_auto_switch_at();
+        state.request_preaccel_guard_clear_pin();
+        if reset_preaccel_selector {
+            // Bump manual selection epoch so both queued and in-flight pre-selection DB health
+            // rechecks can never bounce explicit user selection back to an old backup.
+            state.bump_preaccel_manual_selection_epoch();
+        }
+
+        if now_core_running {
+            let mut enabled_relays = load_enabled_preaccel_relays(state).unwrap_or_default();
+            enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+            let id_to_proxy_name =
+                crate::commands::build_compiled_preaccel_relay_id_to_name(&enabled_relays);
+            if let Some(next_id) = final_cfg.preaccel.active_relay_id.as_deref()
+                && let Some(next_proxy_name) = id_to_proxy_name.get(next_id)
+            {
+                // Clear stale cached blackhole sample for the newly selected target relay only
+                // (preserving valid fault samples for all other relays).
+                state
+                    .chain_runtime
+                    .clear_relay_blackhole_sample(next_proxy_name);
+            }
+            let expected_target = resolve_expected_preaccel_select_target(
+                &final_cfg,
+                &id_to_proxy_name,
+            );
+            match state
+                .adapter
+                .select_group_proxy(
+                    catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
+                    &expected_target,
+                )
+                .await
+            {
+                Ok(()) => {
+                    state.bump_route_selection();
+                    match state
+                        .adapter
+                        .get_group_selected_proxy(
+                            catcloud_core::core_adapter::PREACCEL_SELECT_GROUP_NAME,
+                        )
+                        .await
+                    {
+                        Ok(Some(raw_outer)) => {
+                            let outer_actual = raw_outer.trim().to_string();
+                            let select_matched = outer_actual == expected_target;
+                            preaccel_selector_synced = Some(select_matched);
+                            if !select_matched {
+                                let detail = format!(
+                                    "外部热重载写入外层预加速选择器「{expected_target}」后回读不一致（实际：{outer_actual}）"
+                                );
+                                state.log_app_event("warning", "国内提速", &detail);
+                                preaccel_selector_error = Some(detail);
+                            }
+                            // Strictly follow the ACTUAL outer readback (never trust expected_target
+                            // to read inner Fallback when outer actually points elsewhere).
+                            if outer_actual == catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME {
+                                match state
+                                    .adapter
+                                    .get_group_selected_proxy(
+                                        catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME,
+                                    )
+                                    .await
+                                {
+                                    Ok(Some(fb_now)) => {
+                                        let fb_trim = fb_now.trim().to_string();
+                                        if fb_trim.is_empty() {
+                                            preaccel_selector_synced = Some(false);
+                                            preaccel_selector_error = Some(
+                                                "外层已切回预加速自动双活，但内层 Fallback 当前承载为空".to_string(),
+                                            );
+                                        } else if fb_trim == catcloud_core::preaccel::PREACCEL_LB_GROUP_NAME {
+                                            state.chain_runtime.sync_non_relay_selection(false);
+                                            preaccel_live_relay = Some(fb_trim);
+                                        } else if fb_trim.eq_ignore_ascii_case("DIRECT") {
+                                            state.chain_runtime.sync_non_relay_selection(true);
+                                            preaccel_live_relay = Some(fb_trim);
+                                        } else if fb_trim.eq_ignore_ascii_case("REJECT") {
+                                            state.chain_runtime.sync_non_relay_selection(false);
+                                            preaccel_live_relay = Some(fb_trim);
+                                        } else {
+                                            state
+                                                .chain_runtime
+                                                .sync_active_relay_selection_only(fb_trim.clone(), false);
+                                            preaccel_live_relay = Some(fb_trim);
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        preaccel_selector_synced = Some(false);
+                                        let detail = "外层已指向预加速自动双活，但未能读回内层 Fallback 当前承载".to_string();
+                                        state.log_app_event("warning", "国内提速", &detail);
+                                        preaccel_selector_error.get_or_insert(detail);
+                                    }
+                                    Err(err) => {
+                                        preaccel_selector_synced = Some(false);
+                                        let detail = format!(
+                                            "外层已指向预加速自动双活，但读取内层 Fallback 承载失败：{err}"
+                                        );
+                                        state.log_app_event("warning", "国内提速", &detail);
+                                        preaccel_selector_error.get_or_insert(detail);
+                                    }
+                                }
+                            } else if outer_actual.eq_ignore_ascii_case("DIRECT") {
+                                state.chain_runtime.sync_non_relay_selection(true);
+                                preaccel_live_relay = Some("DIRECT".to_string());
+                            } else if outer_actual == catcloud_core::preaccel::PREACCEL_LB_GROUP_NAME {
+                                state.chain_runtime.sync_non_relay_selection(false);
+                                preaccel_live_relay = Some(outer_actual);
+                            } else if outer_actual.eq_ignore_ascii_case("REJECT") {
+                                state.chain_runtime.sync_non_relay_selection(false);
+                                preaccel_live_relay = Some(outer_actual);
+                            } else if !outer_actual.is_empty() {
+                                state
+                                    .chain_runtime
+                                    .sync_active_relay_selection_only(outer_actual.clone(), true);
+                                preaccel_live_relay = Some(outer_actual);
+                            }
+                        }
+                        Ok(None) => {
+                            preaccel_selector_synced = Some(false);
+                            let detail = format!(
+                                "外部热重载写入外层预加速选择器「{expected_target}」后未能读回外层状态"
+                            );
+                            state.log_app_event("warning", "国内提速", &detail);
+                            preaccel_selector_error = Some(detail);
+                        }
+                        Err(err) => {
+                            preaccel_selector_synced = Some(false);
+                            let detail = format!(
+                                "外部热重载写入外层预加速选择器「{expected_target}」后回读失败：{err}"
+                            );
+                            state.log_app_event("warning", "国内提速", &detail);
+                            preaccel_selector_error = Some(detail);
+                        }
+                    }
+                }
+                Err(err) => {
+                    preaccel_selector_synced = Some(false);
+                    let detail = format!(
+                        "外部热重载对齐外层国内预加速选择器至「{expected_target}」失败：{err}"
+                    );
+                    state.log_app_event("warning", "国内提速", &detail);
+                    preaccel_selector_error = Some(detail);
+                }
+            }
+            // Only wake an immediate DB health recheck for non-explicit-select reloads (e.g.
+            // enabling preaccel via config edit). Explicit `catcloud preaccel select` must NOT
+            // immediately trigger `preaccel_guard` against stale `0.0/0.0` DB metrics that would
+            // bounce the user's manual selection right back onto the old backup within seconds.
+            if !reset_preaccel_selector {
+                state.request_preaccel_health_recheck();
+            }
+        }
+    }
     // When a same-session L2 hot-reload switches the effective primary outbound route (Single <-> Group,
     // Single A -> Single B, or Group A -> Group B), drain ONLY the departed route's lingering
     // connections (scoped to the exact previous proxy name when staying inside `单节点直选` so fresh
@@ -690,11 +889,78 @@ pub async fn apply_disk_config_hot_reload_internal(
         applied: ack_applied,
         rejected: false,
         level: ack_level,
-        error: None,
+        error: preaccel_selector_error,
         completed_at_ms: current_unix_ms(),
+        preaccel_selector_synced,
+        preaccel_live_relay,
     };
     persist_ack(&ack);
     Ok(ack)
+}
+
+/// Return `true` when an external disk/CLI hot reload should reconcile `PREACCEL_SELECT_GROUP_NAME`
+/// (either because preaccel config intent changed or because the caller passed an explicit
+/// `reset_preaccel_selector` flag such as `catcloud preaccel select <already-top-relay>`).
+pub(in crate::commands) fn should_reconcile_preaccel_selector_after_external_reload(
+    old_cfg: &AppConfig,
+    next_cfg: &AppConfig,
+    explicit_reset_request: bool,
+) -> bool {
+    next_cfg.preaccel.enabled
+        && (explicit_reset_request
+            || should_reset_preaccel_selector_after_external_reload(old_cfg, next_cfg))
+}
+
+/// Compute the expected outer `PREACCEL_SELECT_GROUP_NAME` target matching `generator.rs`:
+/// - When `!auto_failover` and `active_relay_id` resolves to an enabled relay proxy name, pin that
+///   concrete proxy name on the outer selector;
+/// - Otherwise (auto-failover Fallback or LoadBalance), target `PREACCEL_FALLBACK_GROUP_NAME`.
+pub(in crate::commands) fn resolve_expected_preaccel_select_target(
+    cfg: &AppConfig,
+    id_to_proxy_name: &std::collections::HashMap<String, String>,
+) -> String {
+    if !cfg.preaccel.auto_failover {
+        if let Some(name) = cfg
+            .preaccel
+            .active_relay_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|id| id_to_proxy_name.get(id))
+        {
+            return name.clone();
+        }
+    }
+    catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME.to_string()
+}
+
+/// Return `true` when an external disk/CLI hot reload changed domestic pre-acceleration routing
+/// intent (`active_relay_id`, `dispatch_strategy`, `auto_failover`, or newly enabled preaccel)
+/// while pre-acceleration is enabled, so the outer selector resets from any stale guard pin back
+/// to `PREACCEL_FALLBACK_GROUP_NAME`.
+pub(in crate::commands) fn should_reset_preaccel_selector_after_external_reload(
+    old_cfg: &AppConfig,
+    next_cfg: &AppConfig,
+) -> bool {
+    if !next_cfg.preaccel.enabled {
+        return false;
+    }
+    let old_active = old_cfg
+        .preaccel
+        .active_relay_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let next_active = next_cfg
+        .preaccel
+        .active_relay_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    !old_cfg.preaccel.enabled
+        || old_active != next_active
+        || old_cfg.preaccel.dispatch_strategy != next_cfg.preaccel.dispatch_strategy
+        || old_cfg.preaccel.auto_failover != next_cfg.preaccel.auto_failover
 }
 
 pub(in crate::commands) fn resolve_external_reload_close_spec(
@@ -797,6 +1063,73 @@ mod external_reload_single_cleanup_tests {
         assert_eq!(
             resolve_external_reload_close_spec(Some(&group_tw), Some(&group_jp)),
             Some(("台湾多选组".to_string(), None))
+        );
+    }
+
+    #[test]
+    fn external_reload_detects_preaccel_routing_intent_changes() {
+        let mut old_cfg = AppConfig::default();
+        old_cfg.preaccel.enabled = true;
+        old_cfg.preaccel.auto_failover = true;
+        old_cfg.preaccel.active_relay_id = Some("relay-hz".to_string());
+
+        let unchanged = old_cfg.clone();
+        assert!(!should_reset_preaccel_selector_after_external_reload(
+            &old_cfg, &unchanged
+        ));
+
+        let mut selected_other = old_cfg.clone();
+        selected_other.preaccel.active_relay_id = Some("relay-sh".to_string());
+        assert!(should_reset_preaccel_selector_after_external_reload(
+            &old_cfg,
+            &selected_other
+        ));
+
+        let mut switched_strategy = old_cfg.clone();
+        switched_strategy.preaccel.dispatch_strategy =
+            catcloud_core::models::PreAccelDispatchStrategy::LoadBalance;
+        assert!(should_reset_preaccel_selector_after_external_reload(
+            &old_cfg,
+            &switched_strategy
+        ));
+
+        let mut disabled = selected_other.clone();
+        disabled.preaccel.enabled = false;
+        assert!(!should_reset_preaccel_selector_after_external_reload(
+            &old_cfg, &disabled
+        ));
+
+        let mut reenabled = disabled.clone();
+        reenabled.preaccel.enabled = true;
+        assert!(should_reset_preaccel_selector_after_external_reload(
+            &disabled, &reenabled
+        ));
+
+        // Explicit CLI `preaccel select` on an already-top relay MUST reconcile even when
+        // `old_cfg == unchanged`, while ordinary unrelated reloads stay untouched.
+        assert!(!should_reconcile_preaccel_selector_after_external_reload(
+            &old_cfg, &unchanged, false
+        ));
+        assert!(should_reconcile_preaccel_selector_after_external_reload(
+            &old_cfg, &unchanged, true
+        ));
+        assert!(!should_reconcile_preaccel_selector_after_external_reload(
+            &old_cfg, &disabled, true
+        ));
+
+        // Expected outer selector target respects `!auto_failover` concrete relay vs fallback.
+        let mut map = std::collections::HashMap::new();
+        map.insert("relay-sh".to_string(), "Relay-SH-443".to_string());
+        let mut pinned_manual = old_cfg.clone();
+        pinned_manual.preaccel.auto_failover = false;
+        pinned_manual.preaccel.active_relay_id = Some("relay-sh".to_string());
+        assert_eq!(
+            resolve_expected_preaccel_select_target(&pinned_manual, &map),
+            "Relay-SH-443"
+        );
+        assert_eq!(
+            resolve_expected_preaccel_select_target(&selected_other, &map),
+            catcloud_core::core_adapter::PREACCEL_FALLBACK_GROUP_NAME
         );
     }
 }

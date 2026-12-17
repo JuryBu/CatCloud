@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
-use catcloud_core::config;
 use catcloud_core::core_adapter::config_compiler::BulkRulesParseResult;
 use catcloud_core::core_adapter::config_compiler::CompileInput;
 use catcloud_core::core_adapter::config_compiler::CompileStats;
@@ -965,10 +964,9 @@ pub async fn repair_dangling_rules(
     );
     let changed = report.removed_count > 0 || report.rewritten_count > 0;
     if changed {
-        config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(cfg.clone());
-        }
+        state
+            .persist_non_preaccel_config(&cfg)
+            .map_err(|e| e.to_string())?;
         state.clear_app_error();
         state.log_app_event(
             "info",

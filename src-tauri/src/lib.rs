@@ -304,7 +304,7 @@ fn reconcile_startup_config_with_storage(
         changed = true;
     }
     if changed {
-        let _ = config::save(paths, cfg);
+        let _ = config::save_full_replacing_preaccel_locked(paths, cfg);
     }
     changed
 }
@@ -1160,29 +1160,27 @@ pub fn run_with_paths(paths: AppPaths) {
                             }
                             let mut next_cfg = (*old_cfg).clone();
                             next_cfg.tun.enabled = true;
-                            if let Err(err) = config::save(&st.paths, &next_cfg) {
-                                st.log_app_event(
-                                    "error",
-                                    "虚拟网卡",
-                                    &format!("--enable-tun 保存配置失败：{err}"),
-                                );
-                                return;
-                            }
-                            if let Ok(mut guard) = st.config.write() {
-                                *guard = Arc::new(next_cfg.clone());
-                            }
-                            commands::sync_app_side_effects(&auto_handle, &st, &next_cfg);
+                            let saved_cfg = match st.persist_non_preaccel_config(&next_cfg) {
+                                Ok(arc) => arc,
+                                Err(err) => {
+                                    st.log_app_event(
+                                        "error",
+                                        "虚拟网卡",
+                                        &format!("--enable-tun 保存配置失败：{err}"),
+                                    );
+                                    return;
+                                }
+                            };
+                            commands::sync_app_side_effects(&auto_handle, &st, &saved_cfg);
                             if let Err(err) = commands::start_core_internal(&auto_handle, &st).await {
                                 st.log_app_event(
                                     "error",
                                     "虚拟网卡",
                                     &format!("--enable-tun 提权启动核心失败，已回滚 TUN 开关：{err}"),
                                 );
-                                let _ = config::save(&st.paths, &old_cfg);
-                                if let Ok(mut guard) = st.config.write() {
-                                    *guard = Arc::clone(&old_cfg);
+                                if let Ok(rb_cfg) = st.persist_non_preaccel_config(&old_cfg) {
+                                    commands::sync_app_side_effects(&auto_handle, &st, &rb_cfg);
                                 }
-                                commands::sync_app_side_effects(&auto_handle, &st, &old_cfg);
                             } else {
                                 st.log_app_event(
                                     "info",
@@ -1195,12 +1193,27 @@ pub fn run_with_paths(paths: AppPaths) {
 
                         if enable_global_preaccel_flag {
                             {
-                                let mut cfg_for_wd = st.clone_config();
-                                if !cfg_for_wd.preaccel.standalone_windivert_enabled {
-                                    cfg_for_wd.preaccel.standalone_windivert_enabled = true;
-                                    let _ = config::save(&st.paths, &cfg_for_wd);
-                                    if let Ok(mut guard) = st.config.write() {
-                                        *guard = Arc::new(cfg_for_wd);
+                                if let Ok(_cfg_lock) =
+                                    catcloud_core::process_guard::acquire_config_write_lock(
+                                        &st.paths.root_data_dir,
+                                        std::time::Duration::from_secs(3),
+                                    )
+                                {
+                                    let disk_opt = if st.paths.config_path.is_file() {
+                                        config::load_or_default(&st.paths).ok()
+                                    } else {
+                                        Some(st.clone_config())
+                                    };
+                                    if let Some(mut cfg_for_wd) = disk_opt
+                                        && !cfg_for_wd.preaccel.standalone_windivert_enabled
+                                    {
+                                        cfg_for_wd.preaccel.standalone_windivert_enabled = true;
+                                        cfg_for_wd.preaccel.bump_write_revision();
+                                        if config::save(&st.paths, &cfg_for_wd).is_ok()
+                                            && let Ok(mut guard) = st.config.write()
+                                        {
+                                            *guard = Arc::new(cfg_for_wd);
+                                        }
                                     }
                                 }
                             }

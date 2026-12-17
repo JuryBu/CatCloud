@@ -16,8 +16,8 @@ mod subscriptions;
 mod tests;
 
 pub use preaccel_rules::{
-    RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS, RELAY_FAILED_SPEED_SENTINEL_MBPS,
-    is_relay_failed_speed_sentinel, normalize_affinity_host_key,
+    PreAccelRelayDialIdentity, RELAY_FAILED_SPEED_SENTINEL_MAX_MBPS,
+    RELAY_FAILED_SPEED_SENTINEL_MBPS, is_relay_failed_speed_sentinel, normalize_affinity_host_key,
 };
 pub use probes::is_confirmed_google_dirty_record;
 pub use subscriptions::is_valid_http_subscription_url;

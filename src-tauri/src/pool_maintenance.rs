@@ -2982,7 +2982,20 @@ pub(crate) fn build_relay_batch_failover_context(
         .filter(|o| o.chain_ok)
         .collect();
 
+    for obs in observations {
+        if let Some(rtt) = obs.direct_rtt_ms.filter(|v| v.is_finite() && *v > 0.0) {
+            ctx.fresh_direct_rtt_ms.insert(obs.relay_id.clone(), rtt);
+        }
+    }
+
     for obs in &comparable {
+        if let (Some(up), Some(down)) = (
+            obs.chain_up_mbps.filter(|v| v.is_finite() && *v > 0.0),
+            obs.chain_down_mbps.filter(|v| v.is_finite() && *v > 0.0),
+        ) {
+            ctx.fresh_e2e_speeds
+                .insert(obs.relay_id.clone(), (up, down));
+        }
         let up_ok = obs
             .chain_up_mbps
             .is_some_and(|v| v.is_finite() && v >= RELAY_DEGRADED_SPEED_THRESHOLD_MBPS);
@@ -4802,6 +4815,7 @@ async fn run_background_relay_speed_check(
     }
 
     let mut persist_ops: Vec<ResolvedRelayPersistOp<'_>> = Vec::with_capacity(observations.len());
+    let mut debounced_this_batch_ids: HashSet<String> = HashSet::new();
 
     for (obs, action) in observations.iter().zip(actions.iter()) {
         match action {
@@ -4830,6 +4844,7 @@ async fn run_background_relay_speed_check(
                         observed_down_mbps,
                         observed_up_mbps,
                     } => {
+                        debounced_this_batch_ids.insert(relay_id.clone());
                         persist_ops.push(ResolvedRelayPersistOp::UpdateE2e {
                             relay_id: relay_id.as_str(),
                             direct_rtt_ms: *direct_rtt_ms,
@@ -4905,24 +4920,91 @@ async fn run_background_relay_speed_check(
         }
     }
 
-    let batch_ctx = build_relay_batch_failover_context(&observations);
+    let mut batch_ctx = build_relay_batch_failover_context(&observations);
+    batch_ctx.debounced_this_batch_relay_ids = debounced_this_batch_ids;
+    batch_ctx.enforce_committed_e2e_set = true;
+    let identity_by_id: HashMap<&str, catcloud_core::storage::PreAccelRelayDialIdentity> =
+        enabled_relays
+            .iter()
+            .map(|r| {
+                (
+                    r.id.as_str(),
+                    catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(r),
+                )
+            })
+            .collect();
+    let fp_by_id: HashMap<&str, String> = identity_by_id
+        .iter()
+        .map(|(&id, ident)| (id, ident.fingerprint()))
+        .collect();
     let has_substantive_persist_ops = persist_ops
         .iter()
         .any(|op| !matches!(op, ResolvedRelayPersistOp::UpdateDirectRttOnly { .. }));
-    // Publish a NEW batch soft-hold strictly BEFORE writing newly degraded DB metrics (closing the
-    // narrow window where a concurrent `preaccel_guard` tick reads empty soft-hold + new degraded DB).
-    // Clearing/evicting soft-hold and resetting streaks still happen strictly AFTER DB commit.
+    // Pre-verify at least 2 comparable relays (and >= 1 moderate non-collapsed relay) still match
+    // their sampled dial identities before pre-publishing a provisional batch soft-hold, and
+    // snapshot any prior active hold so a rejected/invalidated batch restores it cleanly without
+    // clobbering (strictly preserving zero nested locks: DB pre-check releases lock before state).
+    let prev_soft_hold = st.snapshot_relay_batch_soft_hold_state();
+    let mut pre_published_soft_hold = false;
     if has_substantive_persist_ops
         && batch_ctx.batch_no_fresh_bidirectional_healthy
         && !batch_ctx.moderate_non_collapsed_relay_ids.is_empty()
     {
-        st.record_relay_batch_soft_hold(batch_ctx.moderate_non_collapsed_relay_ids.clone());
+        let (matching_comparable_count, matching_moderate_ids): (usize, HashSet<String>) =
+            if let Ok(db) = st.storage.lock() {
+                let comparable_matches = observations
+                    .iter()
+                    .filter(|o| {
+                        o.chain_ok
+                            && fp_by_id.get(o.relay_id.as_str()).is_some_and(|exp| {
+                                matches!(db.get_preaccel_relay(&o.relay_id), Ok(Some(live)) if live.enabled && crate::commands::preaccel_relay_endpoint_fingerprint(&live) == *exp)
+                            })
+                    })
+                    .count();
+                let moderate_matches: HashSet<String> = batch_ctx
+                    .moderate_non_collapsed_relay_ids
+                    .iter()
+                    .filter(|rid| {
+                        fp_by_id.get(rid.as_str()).is_some_and(|exp| {
+                            matches!(db.get_preaccel_relay(rid), Ok(Some(live)) if live.enabled && crate::commands::preaccel_relay_endpoint_fingerprint(&live) == *exp)
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                (comparable_matches, moderate_matches)
+            } else {
+                (0, HashSet::new())
+            };
+        if matching_comparable_count >= 2 && !matching_moderate_ids.is_empty() {
+            st.record_relay_batch_soft_hold(matching_moderate_ids);
+            pre_published_soft_hold = true;
+        }
     }
 
+    let batch_seq = st.next_preaccel_maint_batch_seq();
+    let batch_commit_now = Instant::now();
     let mut committed_streak_resets: Vec<&str> = Vec::new();
     let mut committed_collapsed_ids: Vec<&str> = Vec::new();
+    let mut committed_e2e_ids: HashSet<String> = HashSet::new();
+    let mut committed_relay_dial_fps: HashMap<String, String> = HashMap::new();
+    let mut committed_full_blood_healthy_ids: Vec<&str> = Vec::new();
+    let mut committed_not_full_blood_ids: Vec<&str> = Vec::new();
+    let mut committed_ref_fault_skip_ids: Vec<&str> = Vec::new();
+    let mut rejected_stale_endpoint_ids: Vec<String> = Vec::new();
     if let Ok(db) = st.storage.lock() {
         for op in persist_ops {
+            let op_relay_id = match &op {
+                ResolvedRelayPersistOp::UpdateE2e { relay_id, .. }
+                | ResolvedRelayPersistOp::MarkFailed { relay_id, .. }
+                | ResolvedRelayPersistOp::UpdateDirectRttOnly { relay_id, .. } => *relay_id,
+            };
+            let Some(exp_identity) = identity_by_id.get(op_relay_id) else {
+                rejected_stale_endpoint_ids.push(op_relay_id.to_string());
+                continue;
+            };
+
+            // Atomic single-SQL dial-identity-conditioned updates close concurrent endpoint,
+            // credential, TLS SNI, and IPv6 edit TOCTOU across desktop and CLI processes.
             match op {
                 ResolvedRelayPersistOp::UpdateE2e {
                     relay_id,
@@ -4931,20 +5013,42 @@ async fn run_background_relay_speed_check(
                     down_mbps,
                     reset_streak_after_commit,
                 } => {
-                    if db
-                        .replace_preaccel_e2e_speed_metrics(
+                    if matches!(
+                        db.replace_preaccel_e2e_speed_metrics_if_endpoint_matches(
                             relay_id,
+                            exp_identity,
                             direct_rtt_ms,
                             up_mbps,
                             down_mbps,
                             Some(Some(ref_node.name.as_str())),
-                        )
-                        .is_ok()
-                    {
+                        ),
+                        Ok(true)
+                    ) {
                         any_updated = true;
                         any_substantive_health_change = true;
+                        committed_e2e_ids.insert(relay_id.to_string());
+                        if let Some(fp) = fp_by_id.get(relay_id) {
+                            committed_relay_dial_fps.insert(relay_id.to_string(), fp.clone());
+                        }
                         if reset_streak_after_commit {
                             committed_streak_resets.push(relay_id);
+                        }
+                        // Only increment consecutive full-blood streak when this batch was NOT
+                        // held under low-down debounce (`reset_streak_after_commit == true`) and
+                        // achieved >= 6.0 Mbps both ways.
+                        let full_blood_healthy = reset_streak_after_commit
+                            && up_mbps.is_some_and(|v| {
+                                v.is_finite()
+                                    && v >= commands::PREACCEL_SMOOTH_RETURN_FULL_BLOOD_MIN_MBPS
+                            })
+                            && down_mbps.is_some_and(|v| {
+                                v.is_finite()
+                                    && v >= commands::PREACCEL_SMOOTH_RETURN_FULL_BLOOD_MIN_MBPS
+                            });
+                        if full_blood_healthy {
+                            committed_full_blood_healthy_ids.push(relay_id);
+                        } else {
+                            committed_not_full_blood_ids.push(relay_id);
                         }
                         let collapsed = up_mbps.is_some_and(|v| {
                             !v.is_finite() || v < RELAY_DOWN_COLLAPSE_IMMEDIATE_MBPS
@@ -4966,21 +5070,33 @@ async fn run_background_relay_speed_check(
                         if new_degraded || new_degraded != prev_degraded {
                             any_degradation_change_or_degraded = true;
                         }
+                    } else {
+                        rejected_stale_endpoint_ids.push(relay_id.to_string());
                     }
                 }
                 ResolvedRelayPersistOp::MarkFailed {
                     relay_id,
                     failed_probe_ms,
                 } => {
-                    if db
-                        .mark_preaccel_relay_probe_failed(relay_id, failed_probe_ms)
-                        .is_ok()
-                    {
+                    if matches!(
+                        db.mark_preaccel_relay_probe_failed_if_endpoint_matches(
+                            relay_id,
+                            exp_identity,
+                            failed_probe_ms,
+                        ),
+                        Ok(true)
+                    ) {
                         any_updated = true;
                         any_substantive_health_change = true;
                         any_degradation_change_or_degraded = true;
+                        if let Some(fp) = fp_by_id.get(relay_id) {
+                            committed_relay_dial_fps.insert(relay_id.to_string(), fp.clone());
+                        }
                         committed_streak_resets.push(relay_id);
                         committed_collapsed_ids.push(relay_id);
+                        committed_not_full_blood_ids.push(relay_id);
+                    } else {
+                        rejected_stale_endpoint_ids.push(relay_id.to_string());
                     }
                 }
                 ResolvedRelayPersistOp::UpdateDirectRttOnly {
@@ -4988,22 +5104,73 @@ async fn run_background_relay_speed_check(
                     direct_rtt_ms,
                 } => {
                     // Strictly update RTT ONLY without clearing prior 0.0 Mbps failed sentinels
-                    // so dead relays are never whitewashed during an overseas reference outage.
-                    if db
-                        .update_preaccel_probe_rtt_only(relay_id, direct_rtt_ms)
-                        .is_ok()
-                    {
+                    // so dead relays are never whitewashed during an overseas reference outage;
+                    // bound consecutive reference-exempt skips via `record_preaccel_high_priority_ref_fault_skip`.
+                    if matches!(
+                        db.update_preaccel_probe_rtt_only_if_endpoint_matches(
+                            relay_id,
+                            exp_identity,
+                            direct_rtt_ms,
+                        ),
+                        Ok(true)
+                    ) {
                         any_updated = true;
+                        committed_ref_fault_skip_ids.push(relay_id);
+                    } else {
+                        rejected_stale_endpoint_ids.push(relay_id.to_string());
                     }
                 }
             }
         }
     }
+    for stale_id in &rejected_stale_endpoint_ids {
+        batch_ctx.fresh_healthy_relay_ids.remove(stale_id);
+        batch_ctx.fresh_e2e_speeds.remove(stale_id);
+        batch_ctx.fresh_direct_rtt_ms.remove(stale_id);
+        batch_ctx.moderate_non_collapsed_relay_ids.remove(stale_id);
+        batch_ctx.debounced_this_batch_relay_ids.remove(stale_id);
+        st.reset_relay_low_down_streak(stale_id);
+        st.reset_preaccel_high_priority_healthy_streak(stale_id);
+        st.remove_relay_from_batch_soft_hold(stale_id);
+    }
+    if !rejected_stale_endpoint_ids.is_empty() {
+        // Recompute `batch_no_fresh_bidirectional_healthy` strictly over the remaining
+        // non-rejected comparable observations so stale/deleted rows never skew batch verdict.
+        let rejected_set: HashSet<&str> = rejected_stale_endpoint_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let remaining_obs: Vec<_> = observations
+            .iter()
+            .filter(|o| !rejected_set.contains(o.relay_id.as_str()))
+            .cloned()
+            .collect();
+        let recomputed = build_relay_batch_failover_context(&remaining_obs);
+        batch_ctx.batch_no_fresh_bidirectional_healthy =
+            recomputed.batch_no_fresh_bidirectional_healthy;
+    }
+    batch_ctx.committed_e2e_relay_ids = committed_e2e_ids;
+    batch_ctx.committed_relay_dial_fps = committed_relay_dial_fps;
+    batch_ctx.committed_full_blood_relay_ids = committed_full_blood_healthy_ids
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     for relay_id in committed_streak_resets {
         st.reset_relay_low_down_streak(relay_id);
     }
-    for relay_id in committed_collapsed_ids {
+    for relay_id in &committed_collapsed_ids {
         st.remove_relay_from_batch_soft_hold(relay_id);
+    }
+    for relay_id in committed_full_blood_healthy_ids {
+        let fp = fp_by_id.get(relay_id).map(String::as_str).unwrap_or("");
+        st.record_preaccel_high_priority_healthy_pass(relay_id, fp, batch_seq, batch_commit_now);
+    }
+    for relay_id in committed_not_full_blood_ids {
+        st.reset_preaccel_high_priority_healthy_streak(relay_id);
+    }
+    for relay_id in committed_ref_fault_skip_ids {
+        let fp = fp_by_id.get(relay_id).map(String::as_str).unwrap_or("");
+        st.record_preaccel_high_priority_ref_fault_skip(relay_id, fp, batch_commit_now);
     }
 
     for msg in debounce_observe_logs {
@@ -5023,10 +5190,20 @@ async fn run_background_relay_speed_check(
             ),
         );
     }
+    let prev_soft_hold_filtered = prev_soft_hold.and_then(|mut hold| {
+        for stale_id in &rejected_stale_endpoint_ids {
+            hold.moderate_non_collapsed_relay_ids.remove(stale_id);
+        }
+        for collapsed_id in &committed_collapsed_ids {
+            hold.moderate_non_collapsed_relay_ids.remove(*collapsed_id);
+        }
+        (!hold.moderate_non_collapsed_relay_ids.is_empty()).then_some(hold)
+    });
     if any_substantive_health_change {
-        // Re-confirm or clear cross-module soft-hold AFTER DB commit so Subcase 3c strictly shares
-        // `ctrl.rs`'s blind-switch guard across subsequent ticks (new holds were already pre-published
-        // prior to DB write; clearing happens strictly post-commit).
+        // Re-confirm, clear, or roll back provisional cross-module soft-hold AFTER DB commit so
+        // Subcase 3c strictly shares `ctrl.rs`'s blind-switch guard across subsequent ticks, and a
+        // batch whose comparable count dropped below 2 after conditional SQL rejections never
+        // leaves an orphaned soft-hold or revives collapsed/mutated relays from a prior hold.
         if batch_ctx.batch_no_fresh_bidirectional_healthy
             && !batch_ctx.moderate_non_collapsed_relay_ids.is_empty()
         {
@@ -5035,6 +5212,11 @@ async fn run_background_relay_speed_check(
             || batch_ctx.batch_no_fresh_bidirectional_healthy
         {
             st.clear_relay_batch_soft_hold();
+        } else if pre_published_soft_hold {
+            st.restore_relay_batch_soft_hold_state(
+                prev_soft_hold_filtered,
+                commands::RELAY_BATCH_SOFT_HOLD_TTL,
+            );
         }
         let failover_batch_ctx = if batch_ctx.batch_no_fresh_bidirectional_healthy
             || !batch_ctx.fresh_healthy_relay_ids.is_empty()
@@ -5052,27 +5234,46 @@ async fn run_background_relay_speed_check(
         .await
         {
             st.reset_relay_low_down_streak(&failover.departed_relay_id);
-        } else if cfg.preaccel.auto_failover && any_degradation_change_or_degraded {
-            // Wake `preaccel_guard` immediately unless this batch was specifically soft-held due
-            // to all-sub-3M non-collapsed readings (still wake if the entire reachable pool now
-            // has zero clean backups so `should_signal_fast_relay_recovery_edge` fires promptly).
-            let debouncing_after = st.snapshot_active_low_down_debounce_relay_ids();
-            let all_unclean_now = st
-                .storage
-                .lock()
-                .ok()
-                .and_then(|db| db.list_preaccel_relays(true).ok())
-                .is_some_and(|relays| {
-                    all_reachable_enabled_relays_throughput_degraded_with_debounce(
-                        &relays,
-                        fresh_guidance.as_ref(),
-                        &debouncing_after,
-                    )
-                });
-            if !batch_ctx.batch_no_fresh_bidirectional_healthy || all_unclean_now {
-                st.request_preaccel_health_recheck();
+        } else {
+            let smooth_returned = !batch_ctx.batch_no_fresh_bidirectional_healthy
+                && !batch_ctx.fresh_e2e_speeds.is_empty()
+                && commands::maybe_smooth_return_to_higher_priority_preaccel_relay(
+                    app,
+                    st,
+                    "后台错峰中转体检",
+                    &batch_ctx,
+                )
+                .await
+                .is_some();
+            if !smooth_returned && cfg.preaccel.auto_failover && any_degradation_change_or_degraded {
+                // Wake `preaccel_guard` immediately unless this batch was specifically soft-held due
+                // to all-sub-3M non-collapsed readings (still wake if the entire reachable pool now
+                // has zero clean backups so `should_signal_fast_relay_recovery_edge` fires promptly).
+                let debouncing_after = st.snapshot_active_low_down_debounce_relay_ids();
+                let all_unclean_now = st
+                    .storage
+                    .lock()
+                    .ok()
+                    .and_then(|db| db.list_preaccel_relays(true).ok())
+                    .is_some_and(|relays| {
+                        all_reachable_enabled_relays_throughput_degraded_with_debounce(
+                            &relays,
+                            fresh_guidance.as_ref(),
+                            &debouncing_after,
+                        )
+                    });
+                if !batch_ctx.batch_no_fresh_bidirectional_healthy || all_unclean_now {
+                    st.request_preaccel_health_recheck();
+                }
             }
         }
+    } else if pre_published_soft_hold {
+        // Every conditional DB write in this batch was rejected as stale; restore prior soft-hold
+        // with mutated/stale relays stripped.
+        st.restore_relay_batch_soft_hold_state(
+            prev_soft_hold_filtered,
+            commands::RELAY_BATCH_SOFT_HOLD_TTL,
+        );
     }
 
     RelaySpeedCheckOutcome::Completed
@@ -6146,7 +6347,7 @@ mod tests {
     fn cheap_first_group_smoothly_returns_to_recovered_cheaper_node_while_guarding_invariants() {
         use catcloud_core::models::DynamicFilterSpec;
 
-        let now_inst = Instant::now();
+        let now_inst = Instant::now() + Duration::from_secs(3600);
         let now_utc = Utc::now();
 
         let make_node = |id: &str, name: &str, mult: f64, proto: &str, region: &str| ProxyNode {
@@ -6664,7 +6865,7 @@ mod tests {
     fn preaccel_return_tier1_recent_storm_requires_fresh_fast_probe_and_selector_forces_reprobe() {
         use catcloud_core::core_adapter::config_compiler::CompiledDialerBinding;
 
-        let now_inst = Instant::now();
+        let now_inst = Instant::now() + Duration::from_secs(3600);
         let now_utc = Utc::now();
         let bare_active = ProxyNode {
             id: "tw-bare".into(),
@@ -7246,7 +7447,7 @@ mod tests {
     {
         use catcloud_core::core_adapter::config_compiler::CompiledDialerBinding;
 
-        let now_inst = Instant::now();
+        let now_inst = Instant::now() + Duration::from_secs(3600);
         let now_utc = Utc::now();
         let req = vec![AccountGuardService::GoogleClean];
 
@@ -8099,7 +8300,7 @@ mod tests {
         use catcloud_core::AppPaths;
         use std::sync::Arc;
 
-        let now_inst = Instant::now();
+        let now_inst = Instant::now() + Duration::from_secs(3600);
         let now_utc = Utc::now();
         let req = vec![AccountGuardService::GoogleClean];
 

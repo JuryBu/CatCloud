@@ -633,4 +633,21 @@ impl SessionStormTracker {
         self.relay_failover_suppress_until
             .is_some_and(|until| now < until)
     }
+
+    /// Return `true` when an intentional planned connection drain occurred within `window`.
+    pub fn is_in_planned_close_window(&self, now: Instant, window: Duration) -> bool {
+        self.planned_close_started_at
+            .and_then(|started| now.checked_duration_since(started))
+            .is_some_and(|elapsed| elapsed < window)
+    }
+
+    /// Return `true` when recent `DIRECT` network failures meet the local ISP outage threshold.
+    pub fn has_recent_direct_outage(&mut self, now: Instant) -> bool {
+        Self::prune_deque(
+            &mut self.direct_errors,
+            now,
+            WATCHDOG_STORM_DIRECT_OUTAGE_WINDOW,
+        );
+        self.direct_errors.len() >= WATCHDOG_STORM_DIRECT_OUTAGE_SUPPRESS_THRESHOLD
+    }
 }

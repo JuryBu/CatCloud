@@ -273,6 +273,35 @@ pub struct AppState {
     /// Consecutive moderate download-only low-speed streak per domestic pre-accel relay ID
     /// (`1.0 <= down < 3.0 Mbps` while `up >= 3.0 Mbps`), debouncing evening download blips.
     pub relay_low_down_streaks: Mutex<HashMap<String, u32>>,
+    /// Timestamp of the last automatic domestic pre-acceleration relay switch or smooth return,
+    /// enforcing a cooldown window so smooth higher-priority return never ping-pongs.
+    pub preaccel_auto_switch_cooldown_at: Mutex<Option<Instant>>,
+    /// True ONLY when the current `cfg.preaccel.active_relay_id` was written by automatic
+    /// failover away from a higher-priority relay (`maybe_auto_failover_*`); explicit user
+    /// selections (`select_preaccel_relay`, `reorder_preaccel_relays`, `failover_preaccel`, and
+    /// external CLI/config reload changes) reset this to `false` so smooth return NEVER overrides
+    /// intentional user relay choices.
+    pub preaccel_active_relay_is_auto_failover: AtomicBool,
+    /// Monotonic counter incremented on every background domestic relay throughput maintenance
+    /// batch so `preaccel_high_priority_healthy_streaks` enforces strict consecutive-batch bounds.
+    pub preaccel_maint_batch_seq: AtomicU64,
+    /// Consecutive bidirectional full-health (`>= 6.0 Mbps` both ways, non-debouncing) background
+    /// benchmark streak per domestic pre-acceleration relay ID, bound to endpoint fingerprint,
+    /// timestamp, and batch sequence to gate smooth P1 recovery return.
+    pub preaccel_high_priority_healthy_streaks: Mutex<HashMap<String, PreAccelHealthyStreakEntry>>,
+    /// One-shot signal telling `preaccel_guard` to clear its in-memory single-relay emergency pin
+    /// and E2E blackhole map after an explicit user/CLI domestic relay selection.
+    pub preaccel_guard_clear_pin_requested: AtomicBool,
+    /// Active grace records after zero-disruption smooth returns (`P2 -> P1`) scoped by
+    /// `core_session_id` so concurrent/chained smooth returns never overwrite an earlier active
+    /// grace record and `preaccel_guard`'s `Hold` ticks preserve healthy draining streams.
+    pub preaccel_smooth_return_grace: Mutex<Vec<PreAccelSmoothReturnGrace>>,
+    pub preaccel_smooth_return_grace_next_id: AtomicU64,
+    /// Ordered happens-before barrier between `preaccel_guard` Hold zombie-close chunks (read lock,
+    /// covering at most 8 loopback DELETEs) and smooth-return grace publication (brief write lock
+    /// acquired and released strictly BEFORE dispatching L2 reload, never held across L2 `.await`),
+    /// guaranteeing no late Hold DELETE from an earlier chunk can land after smooth return activates.
+    pub preaccel_hold_drain_barrier: tokio::sync::RwLock<()>,
     /// Short-TTL cross-module soft-hold recorded when a multi-relay throughput batch measured
     /// `>= 2` comparable two-hop relays with ZERO bidirectional `>= 3.0 Mbps` results: prevents
     /// `preaccel_guard` Subcase 3c from bypassing `ctrl.rs`'s blind-switch guard onto an unprobed
@@ -282,15 +311,14 @@ pub struct AppState {
     /// re-probe (e.g. when every enabled relay is currently flagged throughput-degraded or an
     /// E2E blackhole failover left no non-degraded relays, breaking the 30-minute deadlock).
     pub fast_relay_recovery_requested: AtomicBool,
-    /// Coalesced flag signaling `preaccel_guard` to run an expedited cross-cloud E2E verification
-    /// (bypassing the 6-minute routine interval and 550ms single-source shortcut, subject to its
-    /// own rate limit) when `account_guard` observes widespread channel-level L1 timeouts across a
-    /// pre-accelerated multi-group.
-    pub preaccel_suspect_e2e_requested: AtomicBool,
-    /// Coalesced flag signaling `preaccel_guard` to run an immediate health/DB recheck after
-    /// `pool_maintenance` persists substantive domestic relay throughput changes (so a guard-pinned
-    /// backup newly proven degraded does not wait another 45s tick).
-    pub preaccel_health_recheck_requested: AtomicBool,
+    /// Pending expedited domestic-relay suspect-E2E verification request (with TTL & optional
+    /// route hint) preserved across transient high-throughput or 180s rate-limit deferrals until
+    /// actually executed or expired.
+    pub preaccel_suspect_e2e_pending: Mutex<Option<PendingPreAccelSuspectE2e>>,
+    /// Single-mutex linearized `(epoch, pending_epoch)` state for domestic relay health rechecks,
+    /// ensuring manual selection epoch bumps, dequeues, and in-flight re-queues never drop newer
+    /// signals or re-inject stale pre-selection rechecks.
+    pub preaccel_health_recheck: Mutex<PreAccelHealthRecheckState>,
     /// Pending expedited active-relay throughput audit request raised either right after
     /// `preaccel_guard` / `cross_cloud` fails over onto a backup relay (catching green-204
     /// throughput-collapsed backups within ~90–120s instead of 30 minutes) or when `account_guard`
@@ -337,6 +365,62 @@ pub struct AppState {
     pub active_im_bypass_cidrs: RwLock<Vec<String>>,
 }
 
+
+/// Bounded per-relay consecutive bidirectional full-health streak metadata for smooth higher-
+/// priority domestic relay return.
+#[derive(Debug, Clone)]
+pub struct PreAccelHealthyStreakEntry {
+    pub streak: u32,
+    pub last_updated_at: Instant,
+    pub last_batch_seq: u64,
+    pub endpoint_fingerprint: String,
+    pub skipped_ref_fault_batches: u8,
+}
+
+/// Active grace window recorded after a zero-disruption smooth return (`departed -> new`) so
+/// `preaccel_guard` `Hold` ticks preserve live streams still draining on `departed_relay_name`.
+#[derive(Debug, Clone)]
+pub struct PreAccelSmoothReturnGrace {
+    pub id: u64,
+    pub core_session_id: u64,
+    pub departed_relay_name: String,
+    pub new_relay_name: String,
+    pub started_at: Instant,
+    pub grace_duration: Duration,
+}
+
+/// Linearized `(epoch, pending_epoch)` coordinator for domestic relay health rechecks.
+#[derive(Debug, Clone, Default)]
+pub struct PreAccelHealthRecheckState {
+    pub epoch: u64,
+    pub pending_epoch: Option<u64>,
+}
+
+/// TTL-bounded pending expedited domestic-relay E2E verification request with retry backoff.
+#[derive(Debug, Clone)]
+pub struct PendingPreAccelSuspectE2e {
+    pub requested_at: Instant,
+    pub not_before: Instant,
+    pub route_hint: Option<String>,
+}
+
+/// Maximum validity window for consecutive full-health relay streaks (90 minutes).
+pub const PREACCEL_HEALTHY_STREAK_MAX_AGE: Duration = Duration::from_secs(5400);
+/// Maximum number of consecutive reference-node-exempt batches a healthy streak may bridge.
+pub const PREACCEL_HEALTHY_STREAK_MAX_REF_FAULT_SKIPS: u8 = 2;
+/// Grace window preserving existing streams on a smoothly departed lower-priority relay (30 min).
+pub const PREACCEL_SMOOTH_RETURN_GRACE_DURATION: Duration = Duration::from_secs(1800);
+/// Maximum number of concurrent active smooth-return grace records retained in memory.
+pub const PREACCEL_SMOOTH_RETURN_GRACE_MAX_ENTRIES: usize = 8;
+/// Maximum TTL for a queued suspect-E2E domestic relay verification request (4 minutes, comfortably
+/// spanning the 180s independent suspect-E2E throttle plus watchdog scheduling cadence).
+pub const PREACCEL_SUSPECT_E2E_PENDING_TTL: Duration = Duration::from_secs(240);
+
+/// Build a secret-free deterministic dial fingerprint covering endpoint + auth/TLS/IPv6 fields for
+/// a domestic pre-accel relay (single source of truth shared with `catcloud-core` conditional SQL).
+pub fn preaccel_relay_endpoint_fingerprint(relay: &catcloud_core::models::PreAccelRelay) -> String {
+    catcloud_core::storage::PreAccelRelayDialIdentity::from_relay(relay).fingerprint()
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CachedRealtimeMetrics {
@@ -524,7 +608,22 @@ impl AppState {
         cfg.subscription.normalize();
         config::normalize_tun_route_exclude_addresses_in_place(&mut cfg.tun.route_exclude_addresses);
         if reconcile_legacy_onboarding_completed(&mut cfg, &storage) {
-            let _ = config::save(&paths, &cfg);
+            if let Ok(_cfg_lock) = catcloud_core::process_guard::acquire_config_write_lock(
+                &paths.root_data_dir,
+                Duration::from_secs(3),
+            ) {
+                if paths.config_path.is_file() {
+                    if let Ok(mut disk_cfg) = config::load_or_default(&paths) {
+                        if !disk_cfg.personalization.onboarding_completed {
+                            disk_cfg.personalization.onboarding_completed = true;
+                            let _ = config::save(&paths, &disk_cfg);
+                        }
+                        cfg.preaccel = disk_cfg.preaccel;
+                    }
+                } else {
+                    let _ = config::save(&paths, &cfg);
+                }
+            }
         }
         let adapter = Arc::new(
             MihomoAdapter::new(Arc::clone(&job_guard))
@@ -618,10 +717,18 @@ impl AppState {
             session_storm_tracker: Mutex::new(crate::watchdog::SessionStormTracker::new()),
             chain_runtime: crate::watchdog::ChainRuntime::default(),
             relay_low_down_streaks: Mutex::new(HashMap::new()),
+            preaccel_auto_switch_cooldown_at: Mutex::new(None),
+            preaccel_active_relay_is_auto_failover: AtomicBool::new(false),
+            preaccel_maint_batch_seq: AtomicU64::new(0),
+            preaccel_high_priority_healthy_streaks: Mutex::new(HashMap::new()),
+            preaccel_guard_clear_pin_requested: AtomicBool::new(false),
+            preaccel_smooth_return_grace: Mutex::new(Vec::new()),
+            preaccel_smooth_return_grace_next_id: AtomicU64::new(1),
+            preaccel_hold_drain_barrier: tokio::sync::RwLock::new(()),
             relay_batch_soft_hold: Mutex::new(None),
             fast_relay_recovery_requested: AtomicBool::new(false),
-            preaccel_suspect_e2e_requested: AtomicBool::new(false),
-            preaccel_health_recheck_requested: AtomicBool::new(false),
+            preaccel_suspect_e2e_pending: Mutex::new(None),
+            preaccel_health_recheck: Mutex::new(PreAccelHealthRecheckState::default()),
             active_relay_audit_request: Mutex::new(None),
             active_relay_audit_seq: AtomicU64::new(0),
             l1_stall_alerts: Mutex::new(HashMap::new()),
@@ -650,6 +757,51 @@ impl AppState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Persist a non-preaccel config update under the short cross-process `config_write.lock`,
+    /// merging the latest on-disk `preaccel` section before saving AND publishing the new `Arc`
+    /// into `self.config` BEFORE releasing the lock so disk commit order and in-process `Arc`
+    /// publication order can never invert across concurrent callers.
+    pub fn persist_non_preaccel_config(
+        &self,
+        cfg: &AppConfig,
+    ) -> catcloud_core::error::CatResult<Arc<AppConfig>> {
+        let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+            &self.paths.root_data_dir,
+            Duration::from_secs(3),
+        )?;
+        let mut merged = cfg.clone();
+        if self.paths.config_path.is_file() {
+            let disk_cfg = config::load_or_default(&self.paths)?;
+            merged.preaccel = disk_cfg.preaccel;
+        }
+        config::save(&self.paths, &merged)?;
+        let arc = Arc::new(merged);
+        if let Ok(mut guard) = self.config.write() {
+            *guard = Arc::clone(&arc);
+        }
+        Ok(arc)
+    }
+
+    /// Acquire the short cross-process `config_write.lock`, perform a full-config replacement
+    /// (preserving monotonic `preaccel.write_revision`), AND publish the new `Arc` into
+    /// `self.config` BEFORE releasing the lock.
+    pub fn persist_full_replacing_config(
+        &self,
+        cfg: &AppConfig,
+    ) -> catcloud_core::error::CatResult<Arc<AppConfig>> {
+        let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+            &self.paths.root_data_dir,
+            Duration::from_secs(3),
+        )?;
+        let mut next = cfg.clone();
+        config::save_full_replacing_preaccel_inner(&self.paths, &mut next)?;
+        let arc = Arc::new(next);
+        if let Ok(mut guard) = self.config.write() {
+            *guard = Arc::clone(&arc);
+        }
+        Ok(arc)
     }
 
     pub fn set_active_im_bypass_cidrs(&self, cidrs: Vec<String>) {
@@ -1038,6 +1190,335 @@ impl AppState {
             .is_some_and(|tracker| tracker.is_in_relay_failover_grace(Instant::now()))
     }
 
+    /// Return `true` while an intentional planned connection drain is active or occurred within
+    /// `window`, preventing silent-drop detection from blaming planned route/relay teardown.
+    pub fn is_in_planned_close_window(&self, window: Duration) -> bool {
+        if self.routing.read().is_ok_and(|routing| routing.planned_closes) {
+            return true;
+        }
+        self.session_storm_tracker
+            .lock()
+            .ok()
+            .is_some_and(|tracker| tracker.is_in_planned_close_window(Instant::now(), window))
+    }
+
+    /// Return `true` when recent local `DIRECT` network failures indicate a host/ISP outage.
+    pub fn has_recent_direct_outage(&self) -> bool {
+        self.session_storm_tracker
+            .lock()
+            .ok()
+            .is_some_and(|mut tracker| tracker.has_recent_direct_outage(Instant::now()))
+    }
+
+    /// Record the monotonic timestamp of an automatic domestic pre-accel switch or smooth return.
+    pub fn record_preaccel_auto_switch_at(&self) {
+        let mut guard = self
+            .preaccel_auto_switch_cooldown_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(Instant::now());
+    }
+
+    /// Return `true` when at least `cooldown` has elapsed since the last automatic domestic
+    /// pre-acceleration switch (or none has been recorded yet).
+    pub fn is_preaccel_auto_switch_cooldown_elapsed(&self, cooldown: Duration) -> bool {
+        let guard = self
+            .preaccel_auto_switch_cooldown_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.is_none_or(|ts| ts.elapsed() >= cooldown)
+    }
+
+    /// Record whether `cfg.preaccel.active_relay_id` was placed there by automatic failover
+    /// (`true`) vs explicit user/CLI selection or cold start (`false`).
+    pub fn set_preaccel_active_relay_is_auto_failover(&self, is_auto: bool) {
+        self.preaccel_active_relay_is_auto_failover
+            .store(is_auto, Ordering::SeqCst);
+    }
+
+    /// Return `true` only when the current configured domestic relay is the result of an
+    /// automatic failover away from a higher-priority relay.
+    pub fn is_preaccel_active_relay_auto_failover(&self) -> bool {
+        self.preaccel_active_relay_is_auto_failover
+            .load(Ordering::SeqCst)
+    }
+
+    /// Signal `preaccel_guard` to clear its in-memory single-relay emergency pin and E2E
+    /// blackhole set on its next tick (e.g. after explicit user/CLI relay selection).
+    pub fn request_preaccel_guard_clear_pin(&self) {
+        self.preaccel_guard_clear_pin_requested
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Consume the one-shot `preaccel_guard` pin/blackhole clear request.
+    pub fn take_preaccel_guard_clear_pin(&self) -> bool {
+        self.preaccel_guard_clear_pin_requested
+            .swap(false, Ordering::SeqCst)
+    }
+
+    /// Record a smooth-return grace window scoped to `core_session_id` so `preaccel_guard`
+    /// preserves live streams still draining on `departed_relay_name` across subsequent `Hold`
+    /// ticks without clobbering any earlier still-active grace window from a prior smooth return.
+    /// Returns the unique grace ID owned by this smooth-return attempt.
+    pub fn record_preaccel_smooth_return_grace(
+        &self,
+        core_session_id: u64,
+        departed_relay_name: String,
+        new_relay_name: String,
+    ) -> u64 {
+        let now = Instant::now();
+        let id = self
+            .preaccel_smooth_return_grace_next_id
+            .fetch_add(1, Ordering::SeqCst)
+            .max(1);
+        let mut guard = self
+            .preaccel_smooth_return_grace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|g| {
+            g.core_session_id == core_session_id
+                && now.saturating_duration_since(g.started_at) <= g.grace_duration
+        });
+        if guard.len() >= PREACCEL_SMOOTH_RETURN_GRACE_MAX_ENTRIES {
+            let overflow = guard.len() + 1 - PREACCEL_SMOOTH_RETURN_GRACE_MAX_ENTRIES;
+            guard.drain(0..overflow);
+        }
+        guard.push(PreAccelSmoothReturnGrace {
+            id,
+            core_session_id,
+            departed_relay_name,
+            new_relay_name,
+            started_at: now,
+            grace_duration: PREACCEL_SMOOTH_RETURN_GRACE_DURATION,
+        });
+        id
+    }
+
+    /// Refresh the start timestamp of an owned smooth-return grace record upon confirmed landing.
+    pub fn refresh_preaccel_smooth_return_grace(&self, grace_id: u64) {
+        let now = Instant::now();
+        let mut guard = self
+            .preaccel_smooth_return_grace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.iter_mut().find(|g| g.id == grace_id) {
+            entry.started_at = now;
+        }
+    }
+
+    /// Remove ONLY the grace record created by a failed smooth-return attempt, keeping all other
+    /// still-valid grace windows intact.
+    pub fn remove_preaccel_smooth_return_grace(&self, grace_id: u64) {
+        let mut guard = self
+            .preaccel_smooth_return_grace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|g| g.id != grace_id);
+    }
+
+    /// Clear all active smooth-return grace windows (e.g. on manual relay change or forced failover).
+    pub fn clear_preaccel_smooth_return_grace(&self) {
+        let mut guard = self
+            .preaccel_smooth_return_grace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+
+    /// Snapshot all active smooth-return grace windows matching `core_session_id` within TTL.
+    pub fn snapshot_active_preaccel_smooth_return_graces(
+        &self,
+        core_session_id: u64,
+        now: Instant,
+    ) -> Vec<PreAccelSmoothReturnGrace> {
+        let mut guard = self
+            .preaccel_smooth_return_grace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|g| {
+            g.core_session_id == core_session_id
+                && now.saturating_duration_since(g.started_at) <= g.grace_duration
+        });
+        guard.clone()
+    }
+
+    /// Return `true` when `relay_name` is currently protected by any active smooth-return grace
+    /// window for `core_session_id`.
+    pub fn is_relay_protected_by_smooth_return_grace(
+        &self,
+        core_session_id: u64,
+        relay_name: &str,
+        now: Instant,
+    ) -> bool {
+        let mut guard = self
+            .preaccel_smooth_return_grace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|g| {
+            g.core_session_id == core_session_id
+                && now.saturating_duration_since(g.started_at) <= g.grace_duration
+        });
+        guard.iter().any(|g| g.departed_relay_name == relay_name)
+    }
+
+    /// Allocate the next monotonic batch sequence number for background domestic relay checks.
+    pub fn next_preaccel_maint_batch_seq(&self) -> u64 {
+        self.preaccel_maint_batch_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1)
+    }
+
+    /// Record a committed full-blood healthy observation for `relay_id` bound to
+    /// `endpoint_fingerprint`, `batch_seq`, and `now`. Enforces 90-minute freshness, consecutive
+    /// batch adjacency (allowing at most `PREACCEL_HEALTHY_STREAK_MAX_REF_FAULT_SKIPS` reference-
+    /// fault exempt batches in between), and matching endpoint fingerprint.
+    pub fn record_preaccel_high_priority_healthy_pass(
+        &self,
+        relay_id: &str,
+        endpoint_fingerprint: &str,
+        batch_seq: u64,
+        now: Instant,
+    ) -> u32 {
+        let rid = relay_id.trim();
+        if rid.is_empty() {
+            return 0;
+        }
+        let mut guard = self
+            .preaccel_high_priority_healthy_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next_streak = match guard.get(rid) {
+            Some(prev)
+                if prev.endpoint_fingerprint == endpoint_fingerprint
+                    && now.saturating_duration_since(prev.last_updated_at)
+                        <= PREACCEL_HEALTHY_STREAK_MAX_AGE
+                    && batch_seq > prev.last_batch_seq
+                    && batch_seq
+                        <= prev
+                            .last_batch_seq
+                            .saturating_add(1)
+                            .saturating_add(u64::from(prev.skipped_ref_fault_batches)) =>
+            {
+                prev.streak.saturating_add(1)
+            }
+            _ => 1,
+        };
+        guard.insert(
+            rid.to_string(),
+            PreAccelHealthyStreakEntry {
+                streak: next_streak,
+                last_updated_at: now,
+                last_batch_seq: batch_seq,
+                endpoint_fingerprint: endpoint_fingerprint.to_string(),
+                skipped_ref_fault_batches: 0,
+            },
+        );
+        next_streak
+    }
+
+    /// Record a reference-node-exempt batch (`UpdateDirectRttOnly`) for `relay_id`: preserves an
+    /// active streak across at most `PREACCEL_HEALTHY_STREAK_MAX_REF_FAULT_SKIPS` batches within
+    /// `PREACCEL_HEALTHY_STREAK_MAX_AGE`, clearing it once the cap or age window is exceeded.
+    pub fn record_preaccel_high_priority_ref_fault_skip(
+        &self,
+        relay_id: &str,
+        endpoint_fingerprint: &str,
+        now: Instant,
+    ) {
+        let rid = relay_id.trim();
+        if rid.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .preaccel_high_priority_healthy_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let keep = if let Some(entry) = guard.get_mut(rid) {
+            if entry.endpoint_fingerprint == endpoint_fingerprint
+                && now.saturating_duration_since(entry.last_updated_at)
+                    <= PREACCEL_HEALTHY_STREAK_MAX_AGE
+                && entry.skipped_ref_fault_batches < PREACCEL_HEALTHY_STREAK_MAX_REF_FAULT_SKIPS
+            {
+                entry.skipped_ref_fault_batches = entry.skipped_ref_fault_batches.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !keep {
+            guard.remove(rid);
+        }
+    }
+
+    /// Increment and return the consecutive bidirectional healthy streak for `relay_id`
+    /// (convenience helper advancing an internal sequence for single-relay tests).
+    #[allow(dead_code)]
+    pub fn increment_preaccel_high_priority_healthy_streak(&self, relay_id: &str) -> u32 {
+        let seq = self.next_preaccel_maint_batch_seq();
+        self.record_preaccel_high_priority_healthy_pass(relay_id, "", seq, Instant::now())
+    }
+
+    /// Reset the consecutive bidirectional healthy streak for `relay_id`.
+    pub fn reset_preaccel_high_priority_healthy_streak(&self, relay_id: &str) {
+        let rid = relay_id.trim();
+        if rid.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .preaccel_high_priority_healthy_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(rid);
+    }
+
+    /// Snapshot per-relay consecutive bidirectional healthy streaks validated against current
+    /// relay endpoint fingerprints and `PREACCEL_HEALTHY_STREAK_MAX_AGE`.
+    pub fn snapshot_preaccel_high_priority_healthy_streaks_for_relays(
+        &self,
+        relays: &[catcloud_core::models::PreAccelRelay],
+        now: Instant,
+    ) -> HashMap<String, u32> {
+        let guard = self
+            .preaccel_high_priority_healthy_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fp_by_id: HashMap<&str, String> = relays
+            .iter()
+            .map(|r| (r.id.as_str(), preaccel_relay_endpoint_fingerprint(r)))
+            .collect();
+        guard
+            .iter()
+            .filter_map(|(id, entry)| {
+                let fresh = now.saturating_duration_since(entry.last_updated_at)
+                    <= PREACCEL_HEALTHY_STREAK_MAX_AGE;
+                let fp_ok = fp_by_id
+                    .get(id.as_str())
+                    .is_some_and(|fp| entry.endpoint_fingerprint.is_empty() || entry.endpoint_fingerprint == *fp);
+                (fresh && fp_ok).then(|| (id.clone(), entry.streak))
+            })
+            .collect()
+    }
+
+    /// Snapshot fresh per-relay consecutive bidirectional healthy streaks.
+    #[allow(dead_code)]
+    pub fn snapshot_preaccel_high_priority_healthy_streaks(&self) -> HashMap<String, u32> {
+        let now = Instant::now();
+        let guard = self
+            .preaccel_high_priority_healthy_streaks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter_map(|(id, entry)| {
+                (now.saturating_duration_since(entry.last_updated_at)
+                    <= PREACCEL_HEALTHY_STREAK_MAX_AGE)
+                    .then(|| (id.clone(), entry.streak))
+            })
+            .collect()
+    }
+
     /// Increment and return the consecutive moderate download-only low-speed streak for `relay_id`.
     pub fn increment_relay_low_down_streak(&self, relay_id: &str) -> u32 {
         let rid = relay_id.trim();
@@ -1118,6 +1599,31 @@ impl AppState {
         remove_relay_from_batch_soft_hold_into(&mut guard, relay_id);
     }
 
+    /// Snapshot the full active batch soft-hold state (used for transactional rollback if a
+    /// pre-published provisional hold is invalidated after conditional SQL writes).
+    pub fn snapshot_relay_batch_soft_hold_state(&self) -> Option<RelayBatchSoftHoldState> {
+        let guard = self
+            .relay_batch_soft_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    }
+
+    /// Restore a previously snapshotted batch soft-hold state (filtering out any already-expired
+    /// hold) when a provisional pre-publish must be rolled back without clobbering prior holds.
+    pub fn restore_relay_batch_soft_hold_state(
+        &self,
+        prev: Option<RelayBatchSoftHoldState>,
+        max_age: Duration,
+    ) {
+        let now = Instant::now();
+        let mut guard = self
+            .relay_batch_soft_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = prev.filter(|s| now.saturating_duration_since(s.recorded_at) <= max_age);
+    }
+
     /// Snapshot relay IDs protected by a fresh (`<= max_age`) batch soft-hold.
     pub fn snapshot_relay_batch_soft_hold_ids(&self, max_age: Duration) -> HashSet<String> {
         let guard = self
@@ -1146,50 +1652,195 @@ impl AppState {
     }
 
     /// Signal `preaccel_guard` to perform a rate-limited expedited cross-cloud E2E verification
-    /// when `account_guard` detects widespread channel-level timeouts over domestic pre-accel.
+    /// when `account_guard` or `silent_drop` detects widespread channel-level timeouts over
+    /// domestic pre-acceleration.
     pub fn request_preaccel_suspect_e2e_check(&self) {
-        self.preaccel_suspect_e2e_requested
-            .store(true, Ordering::SeqCst);
+        self.request_preaccel_suspect_e2e_check_for_route(None);
+    }
+
+    /// Signal `preaccel_guard` with an optional affected route hint (stored with a 240s TTL so
+    /// transient high-throughput or rate-limit deferrals do not silently drop the request).
+    pub fn request_preaccel_suspect_e2e_check_for_route(&self, route_hint: Option<String>) {
+        let now = Instant::now();
+        {
+            let mut guard = self
+                .preaccel_suspect_e2e_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(PendingPreAccelSuspectE2e {
+                requested_at: now,
+                not_before: now,
+                route_hint,
+            });
+        }
         self.watchdog_wake_notify.notify_one();
     }
 
-    /// Re-arm `preaccel_suspect_e2e_requested` silently without firing `watchdog_wake_notify`,
-    /// avoiding busy-wait spin when a transient lock/probe busy condition defers the check until
-    /// the next watchdog tick.
+    /// Re-arm a pending suspect-E2E verification request silently with a short backoff.
     pub fn requeue_preaccel_suspect_e2e_silent(&self) {
-        if !self.shutting_down.load(Ordering::SeqCst) {
-            self.preaccel_suspect_e2e_requested
-                .store(true, Ordering::SeqCst);
+        let now = Instant::now();
+        self.requeue_preaccel_suspect_e2e_entry_with_backoff(
+            PendingPreAccelSuspectE2e {
+                requested_at: now,
+                not_before: now,
+                route_hint: None,
+            },
+            Duration::from_secs(10),
+        );
+    }
+
+    pub fn requeue_preaccel_suspect_e2e_entry_silent(&self, entry: PendingPreAccelSuspectE2e) {
+        self.requeue_preaccel_suspect_e2e_entry_with_backoff(entry, Duration::from_secs(10));
+    }
+
+    pub fn requeue_preaccel_suspect_e2e_entry_with_backoff(
+        &self,
+        mut entry: PendingPreAccelSuspectE2e,
+        backoff: Duration,
+    ) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        if entry.requested_at.elapsed() > PREACCEL_SUSPECT_E2E_PENDING_TTL {
+            return;
+        }
+        entry.not_before = Instant::now() + backoff;
+        let mut guard = self
+            .preaccel_suspect_e2e_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(entry);
         }
     }
 
-    /// Consume the coalesced expedited suspect-E2E verification request flag.
+    /// Take a still-valid (within TTL) pending suspect-E2E request whose backoff has elapsed.
+    pub fn take_preaccel_suspect_e2e_entry(&self) -> Option<PendingPreAccelSuspectE2e> {
+        let now = Instant::now();
+        let mut guard = self
+            .preaccel_suspect_e2e_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref e) = *guard {
+            if e.requested_at.elapsed() > PREACCEL_SUSPECT_E2E_PENDING_TTL {
+                *guard = None;
+                return None;
+            }
+            if now < e.not_before {
+                return None;
+            }
+        }
+        guard.take()
+    }
+
+    /// Peek the earliest `not_before` instant of a non-expired pending suspect-E2E request without
+    /// consuming it (used by the watchdog loop to avoid busy-spinning on deferred requests).
+    pub fn peek_preaccel_suspect_e2e_not_before(&self) -> Option<Instant> {
+        let guard = self
+            .preaccel_suspect_e2e_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|e| e.requested_at.elapsed() <= PREACCEL_SUSPECT_E2E_PENDING_TTL)
+            .map(|e| e.not_before)
+    }
+
+    /// Peek whether a non-expired suspect-E2E verification request is currently pending without
+    /// consuming it.
+    pub fn has_pending_preaccel_suspect_e2e(&self) -> bool {
+        self.peek_preaccel_suspect_e2e_not_before().is_some()
+    }
+
+    /// Consume the coalesced expedited suspect-E2E verification request flag (returns `true` if a
+    /// non-expired, backoff-eligible request was pending).
     pub fn take_preaccel_suspect_e2e_check(&self) -> bool {
-        self.preaccel_suspect_e2e_requested
-            .swap(false, Ordering::SeqCst)
+        self.take_preaccel_suspect_e2e_entry().is_some()
+    }
+
+    /// Unconditionally discard any queued suspect-E2E request (including requests currently
+    /// deferred by `not_before` backoff) on mode/core resets (`Direct`, `!has_live_controller`,
+    /// `!rt.running`).
+    pub fn clear_preaccel_suspect_e2e(&self) {
+        let mut guard = self
+            .preaccel_suspect_e2e_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    /// Increment the manual domestic relay selection epoch and clear any pre-selection pending
+    /// health recheck under the same lock so stale soft-degradation rechecks (even if already
+    /// dequeued in-flight) can never be re-injected or clobber a newer epoch's signal.
+    pub fn bump_preaccel_manual_selection_epoch(&self) -> u64 {
+        let mut guard = self
+            .preaccel_health_recheck
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.epoch = guard.epoch.wrapping_add(1);
+        guard.pending_epoch = None;
+        guard.epoch
+    }
+
+    pub fn current_preaccel_manual_selection_epoch(&self) -> u64 {
+        let guard = self
+            .preaccel_health_recheck
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.epoch
     }
 
     /// Signal `preaccel_guard` to re-evaluate domestic relay health immediately after background
     /// throughput measurements update persisted relay metrics.
     pub fn request_preaccel_health_recheck(&self) {
-        self.preaccel_health_recheck_requested
-            .store(true, Ordering::SeqCst);
+        {
+            let mut guard = self
+                .preaccel_health_recheck
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.pending_epoch = Some(guard.epoch);
+        }
         self.watchdog_wake_notify.notify_one();
     }
 
-    /// Re-arm `preaccel_health_recheck_requested` silently without firing `watchdog_wake_notify`,
-    /// preserving the recheck across transient lock/reconcile skips until the next watchdog tick.
-    pub fn requeue_preaccel_health_recheck_silent(&self) {
-        if !self.shutting_down.load(Ordering::SeqCst) {
-            self.preaccel_health_recheck_requested
-                .store(true, Ordering::SeqCst);
+    /// Re-arm `preaccel_health_recheck` silently ONLY when `captured_epoch` still equals the
+    /// current manual selection epoch (atomically linearized under one mutex so a stale in-flight
+    /// requeue can NEVER overwrite or drop a newer epoch's queued signal).
+    pub fn requeue_preaccel_health_recheck_for_epoch_silent(&self, captured_epoch: u64) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut guard = self
+            .preaccel_health_recheck
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.epoch == captured_epoch {
+            guard.pending_epoch = Some(captured_epoch);
         }
     }
 
-    /// Consume the coalesced immediate domestic relay health recheck flag.
-    pub fn take_preaccel_health_recheck(&self) -> bool {
-        self.preaccel_health_recheck_requested
-            .swap(false, Ordering::SeqCst)
+    /// Re-arm `preaccel_health_recheck` silently for the current epoch.
+    pub fn requeue_preaccel_health_recheck_silent(&self) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut guard = self
+            .preaccel_health_recheck
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.pending_epoch = Some(guard.epoch);
+    }
+
+    /// Consume the coalesced immediate domestic relay health recheck flag, returning `Some(epoch)`
+    /// carrying the exact epoch that owned the dequeued signal (or `None` if no valid signal for
+    /// the current epoch was pending).
+    pub fn take_preaccel_health_recheck(&self) -> Option<u64> {
+        let mut guard = self
+            .preaccel_health_recheck
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pending = guard.pending_epoch.take()?;
+        (pending == guard.epoch).then_some(pending)
     }
 
     /// Queue or upgrade an expedited active domestic relay throughput audit request for
@@ -3345,6 +3996,58 @@ mod tests {
         assert!(slot.is_some());
         clear_relay_batch_soft_hold_into(&mut slot);
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn manual_selection_epoch_blocks_stale_in_flight_health_recheck_requeue() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-epoch-recheck-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("init paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("job guard"));
+        let state = AppState::new(paths, AppConfig::default(), storage, job_guard);
+
+        // 1. Background batch queues health recheck at epoch 0; runner dequeues it WITH its epoch.
+        state.request_preaccel_health_recheck();
+        let dequeued_epoch = state
+            .take_preaccel_health_recheck()
+            .expect("dequeued recheck must carry its owning epoch");
+        assert_eq!(dequeued_epoch, 0);
+
+        // 2. While runner/guard is awaiting, user explicitly selects a relay -> bumps epoch to 1
+        //    AND a brand-new batch queues a fresh epoch-1 recheck.
+        let next_epoch = state.bump_preaccel_manual_selection_epoch();
+        assert_eq!(next_epoch, dequeued_epoch + 1);
+        state.request_preaccel_health_recheck();
+
+        // 3. Stale epoch-0 guard aborts and attempts to re-queue with old dequeued_epoch 0:
+        //    MUST be ignored and MUST NOT clobber or drop the fresh epoch-1 signal!
+        state.requeue_preaccel_health_recheck_for_epoch_silent(dequeued_epoch);
+        assert_eq!(
+            state.take_preaccel_health_recheck(),
+            Some(next_epoch),
+            "fresh epoch-1 signal must survive a stale epoch-0 requeue attempt"
+        );
+
+        // 4. Subsequent stale epoch-0 requeue into an empty slot must also be rejected.
+        state.requeue_preaccel_health_recheck_for_epoch_silent(dequeued_epoch);
+        assert_eq!(
+            state.take_preaccel_health_recheck(),
+            None,
+            "stale pre-selection recheck must not be re-injected after manual selection epoch bump"
+        );
+
+        // 5. Same-epoch requeue is preserved normally.
+        state.requeue_preaccel_health_recheck_for_epoch_silent(next_epoch);
+        assert_eq!(state.take_preaccel_health_recheck(), Some(next_epoch));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
 

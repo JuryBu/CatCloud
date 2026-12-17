@@ -15,6 +15,7 @@ mod policy;
 mod preaccel_guard;
 mod probes;
 mod runner;
+mod silent_drop;
 mod storm;
 #[cfg(test)]
 mod tests;

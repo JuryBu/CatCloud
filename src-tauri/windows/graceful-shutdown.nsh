@@ -204,6 +204,132 @@
   !endif
 
   catcloud_gs_done_${CATCLOUD_GS_UID}:
+  !if "${MODE}" == "UNINSTALL"
+    ; Clean up any leftover rolled-aside CLI binaries or deferred markers so uninstall never leaves
+    ; an orphan `resources\cli` directory behind. If a rolled-aside binary is still held open,
+    ; schedule best-effort reboot cleanup (`MOVEFILE_DELAY_UNTIL_REBOOT = 0x4`).
+    ClearErrors
+    SetFileAttributes "$INSTDIR\resources\cli\catcloud.exe.old" NORMAL
+    Delete "$INSTDIR\resources\cli\catcloud.exe.old"
+    ${If} ${FileExists} "$INSTDIR\resources\cli\catcloud.exe.old"
+      StrCpy $1 "$INSTDIR\resources\cli\catcloud.exe.old"
+      System::Call 'kernel32::MoveFileExW(w r1, p 0, i 0x4)'
+    ${EndIf}
+    SetFileAttributes "$INSTDIR\resources\cli\catcloud.exe.old2" NORMAL
+    Delete "$INSTDIR\resources\cli\catcloud.exe.old2"
+    ${If} ${FileExists} "$INSTDIR\resources\cli\catcloud.exe.old2"
+      StrCpy $1 "$INSTDIR\resources\cli\catcloud.exe.old2"
+      System::Call 'kernel32::MoveFileExW(w r1, p 0, i 0x4)'
+    ${EndIf}
+    Delete "$INSTDIR\resources\cli\catcloud.exe.old.*"
+    Delete "$INSTDIR\resources\cli\.cli-upgrade-deferred"
+    ClearErrors
+  !endif
+  !if "${MODE}" == "INSTALL"
+    ; Step 4: Ensure bundled headless CLI (`resources\cli\catcloud.exe`) is never silently skipped
+    ; by NSIS `/S` when a background watcher/script briefly holds an open handle during upgrade.
+    ; Never force-kill any running CLI process or abort the upgrade: wait up to 3000ms for short
+    ; locks to clear, and if still locked, atomically rename the running binary out of the way on
+    ; the same NTFS volume using register-bound wide strings (immune to quotes/apostrophes in path).
+    ClearErrors
+    SetFileAttributes "$INSTDIR\resources\cli\catcloud.exe.old" NORMAL
+    Delete "$INSTDIR\resources\cli\catcloud.exe.old"
+    SetFileAttributes "$INSTDIR\resources\cli\catcloud.exe.old2" NORMAL
+    Delete "$INSTDIR\resources\cli\catcloud.exe.old2"
+    Delete "$INSTDIR\resources\cli\catcloud.exe.old.*"
+    Delete "$INSTDIR\resources\cli\.cli-upgrade-deferred"
+    ClearErrors
+    StrCpy $0 "$INSTDIR\resources\cli\catcloud.exe"
+    StrCpy $1 ""
+    StrCpy $5 0
+    IfFileExists $0 0 catcloud_gs_cli_done_${CATCLOUD_GS_UID}
+      StrCpy $2 0
+      StrCpy $4 "0"
+      catcloud_gs_cli_wait_${CATCLOUD_GS_UID}:
+      IfFileExists $0 0 catcloud_gs_cli_done_${CATCLOUD_GS_UID}
+      System::Call 'kernel32::CreateFileW(w r0, i 0xC0000000, i 0, p 0, i 3, i 0x80, p 0) p.r1 ?e'
+      Pop $3
+      ${If} $1 != -1
+      ${AndIf} $1 != 0
+      ${AndIf} $1 != ""
+        System::Call 'kernel32::CloseHandle(p r1)'
+        Goto catcloud_gs_cli_done_${CATCLOUD_GS_UID}
+      ${EndIf}
+      ${If} $3 == 2
+      ${OrIf} $3 == 3
+        Goto catcloud_gs_cli_done_${CATCLOUD_GS_UID}
+      ${EndIf}
+      ${If} $3 != 32
+      ${AndIf} $4 == "0"
+        StrCpy $4 "1"
+        SetFileAttributes $0 NORMAL
+        ClearErrors
+        System::Call 'kernel32::CreateFileW(w r0, i 0xC0000000, i 0, p 0, i 3, i 0x80, p 0) p.r1 ?e'
+        Pop $3
+        ${If} $1 != -1
+        ${AndIf} $1 != 0
+        ${AndIf} $1 != ""
+          System::Call 'kernel32::CloseHandle(p r1)'
+          Goto catcloud_gs_cli_done_${CATCLOUD_GS_UID}
+        ${EndIf}
+        ${If} $3 == 2
+        ${OrIf} $3 == 3
+          Goto catcloud_gs_cli_done_${CATCLOUD_GS_UID}
+        ${EndIf}
+      ${EndIf}
+      ${If} $2 >= 15
+        ; Still locked after 3000ms -> clear read-only flags and rename out of the way
+        ; (`MOVEFILE_REPLACE_EXISTING = 0x1`) with up to 3 target names, then schedule best-effort
+        ; reboot cleanup (`MOVEFILE_DELAY_UNTIL_REBOOT = 0x4`).
+        SetFileAttributes $0 NORMAL
+        SetFileAttributes "$INSTDIR\resources\cli\catcloud.exe.old" NORMAL
+        SetFileAttributes "$INSTDIR\resources\cli\catcloud.exe.old2" NORMAL
+        ClearErrors
+        StrCpy $1 "$INSTDIR\resources\cli\catcloud.exe.old"
+        StrCpy $5 0
+        System::Call 'kernel32::MoveFileExW(w r0, w r1, i 0x1) i.r5 ?e'
+        Pop $3
+        ${If} $5 != 0
+        ${AndIf} $5 != ""
+          System::Call 'kernel32::MoveFileExW(w r1, p 0, i 0x4)'
+          Goto catcloud_gs_cli_done_${CATCLOUD_GS_UID}
+        ${EndIf}
+        StrCpy $1 "$INSTDIR\resources\cli\catcloud.exe.old2"
+        StrCpy $5 0
+        System::Call 'kernel32::MoveFileExW(w r0, w r1, i 0x1) i.r5 ?e'
+        Pop $3
+        ${If} $5 != 0
+        ${AndIf} $5 != ""
+          System::Call 'kernel32::MoveFileExW(w r1, p 0, i 0x4)'
+          Goto catcloud_gs_cli_done_${CATCLOUD_GS_UID}
+        ${EndIf}
+        System::Call 'kernel32::GetTickCount() i.r4'
+        StrCpy $1 "$INSTDIR\resources\cli\catcloud.exe.old.$4"
+        StrCpy $5 0
+        System::Call 'kernel32::MoveFileExW(w r0, w r1, i 0x1) i.r5 ?e'
+        Pop $3
+        ${If} $5 != 0
+        ${AndIf} $5 != ""
+          System::Call 'kernel32::MoveFileExW(w r1, p 0, i 0x4)'
+        ${Else}
+          DetailPrint "Warning: bundled CLI remained locked after 3000ms and 3 rename attempts (Win32 error $3); CLI upgrade deferred."
+          ClearErrors
+          FileOpen $4 "$INSTDIR\resources\cli\.cli-upgrade-deferred" w
+          ${IfNot} ${Errors}
+            FileWrite $4 "locked_win32_error=$3$\r$\n"
+            FileClose $4
+          ${Else}
+            DetailPrint "Warning: failed to persist .cli-upgrade-deferred marker under $INSTDIR\resources\cli."
+          ${EndIf}
+        ${EndIf}
+        Goto catcloud_gs_cli_done_${CATCLOUD_GS_UID}
+      ${EndIf}
+      Sleep 200
+      IntOp $2 $2 + 1
+      Goto catcloud_gs_cli_wait_${CATCLOUD_GS_UID}
+    catcloud_gs_cli_done_${CATCLOUD_GS_UID}:
+    ClearErrors
+  !endif
   Pop $5
   Pop $4
   Pop $3

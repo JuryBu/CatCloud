@@ -230,27 +230,34 @@ pub(in crate::commands) fn should_retry_tun_with_alternate_device_name(
 /// transient in-memory boot overrides like `boot_cfg.system_proxy = false` are never flushed),
 /// update `state.config`, and notify the frontend via `EVENT_CONFIG_UPDATED`.
 fn persist_rotated_tun_device_name(app: &AppHandle, state: &AppState, alt_dev: &str) {
-    let mut disk_cfg =
-        config::load_or_default(&state.paths).unwrap_or_else(|_| state.clone_config());
+    let mut disk_cfg = if state.paths.config_path.is_file() {
+        match config::load_or_default(&state.paths) {
+            Ok(d) => d,
+            Err(err) => {
+                state.log_app_event(
+                    "warning",
+                    "虚拟网卡",
+                    &format!("自动换名「{alt_dev}」激活成功，但读取 config.json 失败：{err}"),
+                );
+                return;
+            }
+        }
+    } else {
+        state.clone_config()
+    };
     disk_cfg.tun.device_name = alt_dev.to_string();
-    if let Err(err) = config::save(&state.paths, &disk_cfg) {
-        state.log_app_event(
-            "warning",
-            "虚拟网卡",
-            &format!("自动换名「{alt_dev}」激活成功，但写入 config.json 失败：{err}"),
-        );
-        return;
-    }
-    let mut updated_mem: Option<AppConfig> = None;
-    if let Ok(mut guard) = state.config.write() {
-        let mut next_mem = (**guard).clone();
-        next_mem.tun.device_name = alt_dev.to_string();
-        *guard = Arc::new(next_mem.clone());
-        updated_mem = Some(next_mem);
-    }
-    if let Some(mem_cfg) = updated_mem {
-        let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&mem_cfg));
-    }
+    let saved_cfg = match state.persist_non_preaccel_config(&disk_cfg) {
+        Ok(arc) => arc,
+        Err(err) => {
+            state.log_app_event(
+                "warning",
+                "虚拟网卡",
+                &format!("自动换名「{alt_dev}」激活成功，但写入 config.json 失败：{err}"),
+            );
+            return;
+        }
+    };
+    let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(saved_cfg.as_ref()));
 }
 
 pub(in crate::commands) fn refresh_node_proxy_name_map(state: &AppState) {
@@ -1534,15 +1541,30 @@ pub(in crate::commands) async fn stop_core_locked(
     let mut cfg = (*old_cfg).clone();
     let flags_changed = cfg.system_proxy.enabled || (clear_tun_intent && cfg.tun.enabled);
 
-    if flags_changed {
+    let save_err = if flags_changed {
         cfg.system_proxy.enabled = false;
         if clear_tun_intent {
             cfg.tun.enabled = false;
         }
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(cfg.clone());
+        match state.persist_non_preaccel_config(&cfg) {
+            Ok(_) => None,
+            Err(err) => {
+                // Keep in-memory proxy/TUN flags cleared even if disk save fails, while
+                // preserving the latest in-memory `preaccel` section rather than clobbering it.
+                if let Ok(mut guard) = state.config.write() {
+                    let mut next_mem = (**guard).clone();
+                    next_mem.system_proxy.enabled = false;
+                    if clear_tun_intent {
+                        next_mem.tun.enabled = false;
+                    }
+                    *guard = Arc::new(next_mem);
+                }
+                Some(err)
+            }
         }
-    }
+    } else {
+        None
+    };
 
     let mut clear_proxy_err: Option<String> = None;
     if let Err(first_err) = clear_system_proxy_if_owned_with_hint(state, was_sys_proxy_enabled) {
@@ -1561,12 +1583,6 @@ pub(in crate::commands) async fn stop_core_locked(
             clear_proxy_err = Some(retry_err);
         }
     }
-
-    let save_err = if flags_changed {
-        config::save(&state.paths, &cfg).err()
-    } else {
-        None
-    };
 
     let routing = state.begin_routing_transition();
     routing.suppress_planned_closes();
@@ -1639,16 +1655,17 @@ pub(in crate::commands) async fn stop_core_locked(
     // Only keep/resume the lightweight standalone 443 tunnel on intentional normal stops when the
     // user explicitly enabled standalone WinDivert (and on Windows when elevated, preventing
     // silent orphan local_socks5 spawns during rollbacks, uninstalls, or unprivileged stops).
+    let live_cfg = state.snapshot_config();
     if !allow_standalone_handoff {
         let global_st = state.global_preaccel.status();
         if global_st.running || global_st.mode == "suspended_for_tun" {
             let _ = state.global_preaccel.stop().await;
         }
     } else if !state.shutting_down.load(Ordering::SeqCst)
-        && can_auto_start_standalone_windivert_for_state(state, &cfg)
+        && can_auto_start_standalone_windivert_for_state(state, &live_cfg)
         && load_enabled_preaccel_relays(state).is_ok_and(|relays| !relays.is_empty())
     {
-        if let Some(conflict) = check_third_party_tun_conflict_for_cfg(state, &cfg) {
+        if let Some(conflict) = check_third_party_tun_conflict_for_cfg(state, &live_cfg) {
             state.log_app_event(
                 "warning",
                 "国内提速",
@@ -1659,7 +1676,7 @@ pub(in crate::commands) async fn stop_core_locked(
             );
         }
         if !state.global_preaccel.status().running {
-            match start_global_preaccel_engine(state, &cfg).await {
+            match start_global_preaccel_engine(state, &live_cfg).await {
                 Ok(global_st) => {
                     state.log_app_event(
                         "info",
@@ -1679,7 +1696,7 @@ pub(in crate::commands) async fn stop_core_locked(
                 }
             }
         }
-        maybe_spawn_auto_windivert_download(app, state, &cfg);
+        maybe_spawn_auto_windivert_download(app, state, &live_cfg);
     } else if state.global_preaccel.status().mode == "suspended_for_tun" {
         // Core is now stopped and standalone WinDivert did not auto-start (e.g. unprivileged GUI
         // without upgraded helper service, standalone disabled, or zero relays): clear stale
@@ -1687,8 +1704,9 @@ pub(in crate::commands) async fn stop_core_locked(
         let _ = state.global_preaccel.clear_suspended_for_tun().await;
     }
 
-    sync_tray_and_window_side_effects(app, state, &cfg);
-    let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&cfg));
+    let final_cfg = state.snapshot_config();
+    sync_tray_and_window_side_effects(app, state, &final_cfg);
+    let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(final_cfg.as_ref()));
     if let Some(err) = save_err {
         return Err(format!("保存配置失败：{err}"));
     }
@@ -1949,7 +1967,7 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
                 config::load_or_default(&state.paths).unwrap_or_else(|_| effective_target_cfg.clone());
             let mut rotated_disk_cfg = orig_disk_cfg.clone();
             rotated_disk_cfg.tun.device_name = alt_dev.clone();
-            if config::save(&state.paths, &rotated_disk_cfg).is_ok() {
+            if state.persist_non_preaccel_config(&rotated_disk_cfg).is_ok() {
                 state.log_app_event(
                     "warning",
                     "虚拟网卡",
@@ -1984,7 +2002,7 @@ pub(in crate::commands) async fn trigger_reload_if_running_impl(
                         ),
                     );
                 } else {
-                    let _ = config::save(&state.paths, &orig_disk_cfg);
+                    let _ = state.persist_non_preaccel_config(&orig_disk_cfg);
                     status = retry_status;
                     if retry_outcome.applied {
                         outcome = retry_outcome;
@@ -2138,18 +2156,12 @@ pub async fn apply_system_proxy_internal(
         let was_enabled = old_sys_proxy_enabled;
         let mut cfg = (*old_cfg).clone();
         cfg.system_proxy.enabled = false;
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(cfg.clone());
-        }
         if let Err(err) = clear_system_proxy_if_owned_with_hint(state, was_enabled) {
-            let mut rollback = state.clone_config();
-            rollback.system_proxy.enabled = was_enabled;
-            if let Ok(mut guard) = state.config.write() {
-                *guard = Arc::new(rollback.clone());
-            }
             return Err(err);
         }
-        config::save(&state.paths, &cfg).map_err(|e| format!("保存系统代理状态失败：{e}"))?;
+        state
+            .persist_non_preaccel_config(&cfg)
+            .map_err(|e| format!("保存系统代理状态失败：{e}"))?;
 
         let latest_before_stop = state.snapshot_config();
         let now_rt = state.snapshot_runtime();
@@ -2190,7 +2202,7 @@ pub async fn apply_system_proxy_internal(
     }
 
     // 2. Re-read disk config so external Agent edits take effect on toggle ON.
-    let mut disk_cfg = config::load_or_init(&state.paths)
+    let mut disk_cfg = config::load_or_default(&state.paths)
         .map_err(|e| format!("读取配置文件失败：{e}"))?;
     disk_cfg.preaccel.reconcile_unified_enabled();
 
@@ -2215,7 +2227,7 @@ pub async fn apply_system_proxy_internal(
         started_core_here = true;
         cfg = state.clone_config();
         cfg.system_proxy.enabled = true;
-        if let Err(e) = config::save(&state.paths, &cfg) {
+        if let Err(e) = state.persist_non_preaccel_config(&cfg) {
             let mut rollback = state.clone_config();
             rollback.system_proxy.enabled = old_sys_proxy_enabled;
             if let Ok(mut guard) = state.config.write() {
@@ -2233,15 +2245,11 @@ pub async fn apply_system_proxy_internal(
             sync_tray_and_window_side_effects(app, state, &latest);
             return Err(format!("保存系统代理配置失败：{e}"));
         }
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(cfg.clone());
-        }
     } else {
         cfg.system_proxy.enabled = true;
-        config::save(&state.paths, &cfg).map_err(|e| format!("保存系统代理配置失败：{e}"))?;
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(cfg.clone());
-        }
+        state
+            .persist_non_preaccel_config(&cfg)
+            .map_err(|e| format!("保存系统代理配置失败：{e}"))?;
         // Pass `force = false` so SHA-256 deduplication skips redundant Mihomo reloads when the
         // core is already running and only the OS system proxy toggle changed, while still picking
         // up any external disk/SQLite changes cleanly.
@@ -2249,10 +2257,7 @@ pub async fn apply_system_proxy_internal(
             if outcome.rejected {
                 let mut rollback = state.clone_config();
                 rollback.system_proxy.enabled = old_sys_proxy_enabled;
-                let _ = config::save(&state.paths, &rollback);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::new(rollback.clone());
-                }
+                let _ = state.persist_non_preaccel_config(&rollback);
                 sync_tray_and_window_side_effects(app, state, &rollback);
                 let raw_err = outcome
                     .error
@@ -2288,10 +2293,7 @@ pub async fn apply_system_proxy_internal(
         Err(err) => {
             let mut rollback = state.clone_config();
             rollback.system_proxy.enabled = old_sys_proxy_enabled;
-            let _ = config::save(&state.paths, &rollback);
-            if let Ok(mut guard) = state.config.write() {
-                *guard = Arc::new(rollback.clone());
-            }
+            let _ = state.persist_non_preaccel_config(&rollback);
             if started_core_here
                 && !rollback.system_proxy.enabled
                 && !effective_tun_enabled(state, &rollback)
@@ -2767,7 +2769,7 @@ pub async fn enable_proxy_power_internal(
         let mut persisted_cfg = state.clone_config();
         persisted_cfg.system_proxy.enabled = plan.enable_sys_proxy;
         persisted_cfg.tun.enabled = plan.enable_tun;
-        if let Err(e) = config::save(&state.paths, &persisted_cfg) {
+        if let Err(e) = state.persist_non_preaccel_config(&persisted_cfg) {
             if let Ok(mut guard) = state.config.write() {
                 *guard = Arc::clone(&old_cfg);
             }
@@ -2778,24 +2780,15 @@ pub async fn enable_proxy_power_internal(
             sync_tray_and_window_side_effects(app, state, &old_cfg);
             return Err(format!("保存代理开启状态失败：{e}"));
         }
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(persisted_cfg);
-        }
     } else {
-        if let Err(e) = config::save(&state.paths, &next_cfg) {
+        if let Err(e) = state.persist_non_preaccel_config(&next_cfg) {
             state.restore_power_off_takeover_memory(saved_memory);
             return Err(format!("保存代理开启状态失败：{e}"));
-        }
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(next_cfg.clone());
         }
         if old_cfg.tun.enabled != next_cfg.tun.enabled {
             if let Some(outcome) = trigger_reload_if_running(app, state, true).await {
                 if outcome.rejected {
-                    let _ = config::save(&state.paths, &old_cfg);
-                    if let Ok(mut guard) = state.config.write() {
-                        *guard = Arc::clone(&old_cfg);
-                    }
+                    let _ = state.persist_non_preaccel_config(&old_cfg);
                     state.restore_power_off_takeover_memory(saved_memory);
                     sync_tray_and_window_side_effects(app, state, &old_cfg);
                     let detail = outcome
@@ -2820,10 +2813,7 @@ pub async fn enable_proxy_power_internal(
             }
         };
         if let Err(err) = apply_system_proxy_if_still_enabled(state, effective_port) {
-            let _ = config::save(&state.paths, &old_cfg);
-            if let Ok(mut guard) = state.config.write() {
-                *guard = Arc::clone(&old_cfg);
-            }
+            let _ = state.persist_non_preaccel_config(&old_cfg);
             if started_core_here
                 && !old_cfg.system_proxy.enabled
                 && !effective_tun_enabled(state, &old_cfg)
@@ -2947,18 +2937,23 @@ async fn restart_core_locked(
                 if clear_tun {
                     cfg.tun.enabled = false;
                 }
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::new(cfg.clone());
+                if state.persist_non_preaccel_config(&cfg).is_err()
+                    && let Ok(mut guard) = state.config.write()
+                {
+                    let mut next_mem = (**guard).clone();
+                    next_mem.system_proxy.enabled = false;
+                    if clear_tun {
+                        next_mem.tun.enabled = false;
+                    }
+                    *guard = Arc::new(next_mem);
                 }
             }
             let _ = clear_system_proxy_if_owned_with_hint(state, was_sys_proxy_enabled);
             if state.global_preaccel.status().mode == "suspended_for_tun" {
                 let _ = state.global_preaccel.clear_suspended_for_tun().await;
             }
-            if flags_changed {
-                let _ = config::save(&state.paths, &cfg);
-            }
-            sync_tray_and_window_side_effects(app, state, &cfg);
+            let latest_cfg = state.snapshot_config();
+            sync_tray_and_window_side_effects(app, state, &latest_cfg);
             state.log_app_event(
                 "error",
                 "核心",
@@ -2988,7 +2983,7 @@ pub async fn reload_core_config(
 ) -> Result<ReloadOutcome, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
     let force = force_disk_reload.unwrap_or(true);
-    let mut disk_cfg = config::load_or_init(&state.paths).map_err(|e| e.to_string())?;
+    let mut disk_cfg = config::load_or_default(&state.paths).map_err(|e| e.to_string())?;
     disk_cfg.preaccel.reconcile_unified_enabled();
     if let Ok(mut guard) = state.config.write() {
         *guard = Arc::new(disk_cfg.clone());
@@ -3041,18 +3036,14 @@ pub async fn set_proxy_mode(
     let prev_mode = prev_cfg.proxy_mode.clone();
     let mut cfg = (*prev_cfg).clone();
     cfg.proxy_mode = mode.clone();
-    config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
-    if let Ok(mut guard) = state.config.write() {
-        *guard = Arc::new(cfg);
-    }
+    state
+        .persist_non_preaccel_config(&cfg)
+        .map_err(|e| e.to_string())?;
     if let Some(outcome) = trigger_reload_if_running(&app, &state, false).await {
         if outcome.rejected {
             let mut rollback_cfg = state.clone_config();
             rollback_cfg.proxy_mode = prev_mode;
-            let _ = config::save(&state.paths, &rollback_cfg);
-            if let Ok(mut guard) = state.config.write() {
-                *guard = Arc::new(rollback_cfg.clone());
-            }
+            let _ = state.persist_non_preaccel_config(&rollback_cfg);
             sync_tray_and_window_side_effects(&app, &state, &rollback_cfg);
             let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&rollback_cfg));
             let detail = outcome
@@ -3146,19 +3137,15 @@ pub async fn set_tun_enabled_internal(
 
         let mut cfg = (*old_cfg).clone();
         cfg.tun.enabled = true;
-        config::save(&state.paths, &cfg).map_err(|e| format!("保存虚拟网卡配置失败：{e}"))?;
-        if let Ok(mut guard) = state.config.write() {
-            *guard = Arc::new(cfg.clone());
-        }
+        state
+            .persist_non_preaccel_config(&cfg)
+            .map_err(|e| format!("保存虚拟网卡配置失败：{e}"))?;
 
         if !state.adapter.has_live_controller().await {
             if let Err(err) = start_core_internal(app, state).await {
                 let mut rollback = state.clone_config();
                 rollback.tun.enabled = old_tun_enabled;
-                let _ = config::save(&state.paths, &rollback);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::new(rollback.clone());
-                }
+                let _ = state.persist_non_preaccel_config(&rollback);
                 state.log_app_event(
                     "error",
                     "虚拟网卡",
@@ -3201,10 +3188,7 @@ pub async fn set_tun_enabled_internal(
             if let Some(detail) = failed_detail {
                 let mut rollback = state.clone_config();
                 rollback.tun.enabled = old_tun_enabled;
-                let _ = config::save(&state.paths, &rollback);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::new(rollback.clone());
-                }
+                let _ = state.persist_non_preaccel_config(&rollback);
                 state.log_app_event(
                     "error",
                     "虚拟网卡",
@@ -3223,10 +3207,7 @@ pub async fn set_tun_enabled_internal(
             // conflict degradation) so the rollback reload never re-enables a broken TUN.
             let mut rollback = state.clone_config();
             rollback.tun.enabled = false;
-            let _ = config::save(&state.paths, &rollback);
-            if let Ok(mut guard) = state.config.write() {
-                *guard = Arc::new(rollback.clone());
-            }
+            let _ = state.persist_non_preaccel_config(&rollback);
             let detail =
                 format_tun_activation_failure_reason(live_after_enable.last_error.as_deref());
             state.set_tun_fallback_reason(Some(detail.clone()));
@@ -3299,10 +3280,9 @@ pub async fn set_tun_enabled_internal(
 
     let mut cfg = state.clone_config();
     cfg.tun.enabled = false;
-    config::save(&state.paths, &cfg).map_err(|e| format!("保存虚拟网卡配置失败：{e}"))?;
-    if let Ok(mut guard) = state.config.write() {
-        *guard = Arc::new(cfg);
-    }
+    state
+        .persist_non_preaccel_config(&cfg)
+        .map_err(|e| format!("保存虚拟网卡配置失败：{e}"))?;
 
     // Re-read latest config before deciding whether to stop the main core.
     let latest_before_stop = state.snapshot_config();
@@ -3604,11 +3584,9 @@ pub async fn install_tun_service(
             let mut cfg = state.clone_config();
             if !cfg.tun.service_mode {
                 cfg.tun.service_mode = true;
-                config::save(&state.paths, &cfg)
+                state
+                    .persist_non_preaccel_config(&cfg)
                     .map_err(|e| format!("保存后台提权服务模式配置失败：{e}"))?;
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::new(cfg);
-                }
             }
         }
 
@@ -3830,11 +3808,9 @@ pub async fn uninstall_tun_service(
                 changed = true;
             }
             if changed {
-                config::save(&state.paths, &cfg)
+                state
+                    .persist_non_preaccel_config(&cfg)
                     .map_err(|e| format!("保存后台提权服务卸载状态失败：{e}"))?;
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::new(cfg);
-                }
             }
 
             // Reconcile local core runtime after the service has been uninstalled:
@@ -3853,10 +3829,7 @@ pub async fn uninstall_tun_service(
                     // so `start_core_locked` cleanly re-applies the OS system proxy.
                     let mut restored_cfg = state.clone_config();
                     restored_cfg.system_proxy.enabled = true;
-                    let _ = config::save(&state.paths, &restored_cfg);
-                    if let Ok(mut guard) = state.config.write() {
-                        *guard = Arc::new(restored_cfg);
-                    }
+                    let _ = state.persist_non_preaccel_config(&restored_cfg);
                     if let Err(err) = start_core_locked(&app, &state).await {
                         state.log_app_event(
                             "warning",
@@ -3958,10 +3931,9 @@ pub async fn hot_swap_core(
     let was_sys_proxy_enabled = old_cfg.system_proxy.enabled;
     let mut cfg = (*old_cfg).clone();
     cfg.core_runtime.custom_binary_path = Some(candidate.display().to_string());
-    config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
-    if let Ok(mut guard) = state.config.write() {
-        *guard = Arc::new(cfg);
-    }
+    state
+        .persist_non_preaccel_config(&cfg)
+        .map_err(|e| e.to_string())?;
 
     // Force-refresh Windows helper service snapshot immediately so a stale service-side
     // `mihomo.exe` reports `core_mismatch` before restarting the core (preventing a
@@ -3976,10 +3948,7 @@ pub async fn hot_swap_core(
             Err(err) => {
                 // Roll back `custom_binary_path` and attempt to recover the prior core so
                 // an active OS system proxy is preserved rather than collaterally disabled.
-                let _ = config::save(&state.paths, &old_cfg);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::clone(&old_cfg);
-                }
+                let _ = state.persist_non_preaccel_config(&old_cfg);
                 let _ = state.refresh_tun_service_snapshot_async(true).await;
                 if let Err(recover_err) = start_core_locked(&app, &state).await {
                     let mut fallback_cfg = (*old_cfg).clone();
@@ -3989,18 +3958,28 @@ pub async fn hot_swap_core(
                         if clear_tun {
                             fallback_cfg.tun.enabled = false;
                         }
-                        if let Ok(mut guard) = state.config.write() {
-                            *guard = Arc::new(fallback_cfg.clone());
+                        if state.persist_non_preaccel_config(&fallback_cfg).is_err()
+                            && let Ok(mut guard) = state.config.write()
+                        {
+                            let mut next_mem = (**guard).clone();
+                            next_mem.system_proxy.enabled = false;
+                            if clear_tun {
+                                next_mem.tun.enabled = false;
+                            }
+                            *guard = Arc::new(next_mem);
                         }
                         let _ =
                             clear_system_proxy_if_owned_with_hint(&state, was_sys_proxy_enabled);
-                        let _ = config::save(&state.paths, &fallback_cfg);
                     }
                     if state.global_preaccel.status().mode == "suspended_for_tun" {
                         let _ = state.global_preaccel.clear_suspended_for_tun().await;
                     }
-                    sync_tray_and_window_side_effects(&app, &state, &fallback_cfg);
-                    let _ = app.emit(EVENT_CONFIG_UPDATED, UiAppConfigDto::from(&fallback_cfg));
+                    let latest_cfg = state.snapshot_config();
+                    sync_tray_and_window_side_effects(&app, &state, &latest_cfg);
+                    let _ = app.emit(
+                        EVENT_CONFIG_UPDATED,
+                        UiAppConfigDto::from(latest_cfg.as_ref()),
+                    );
                     state.log_app_event(
                         "error",
                         "核心",

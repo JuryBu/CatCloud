@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.18] - 2026-12-18
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.18-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.18-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.18-windows-arm64-setup.exe` 或 `CatCloud-0.3.18-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.18-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.18-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 根修静默流断看门狗感知、国内中转零断流平滑回切、NetBIOS UDP 137/138 防卡顿与跨进程配置一致性
+- **补齐「建连后零 dial 告警静默流断」看门狗感知与精准拓扑归因**：
+  - 新增活跃长连接批量骤降（Silent Drop）检测器，持续跟踪真实业务长连接规模、多连接同步蒸发与突发断流模式；即使 Mihomo 未输出常规拨号错误，一旦活跃长连接出现批量静默复位也能及时触发看门狗 E2E 复核与防误杀分流判断。
+  - 针对链式前置、国内中转与目标出口建立拓扑级多重晚复核机制（在冷却豁免计算前、候选测活后与落盘惩罚前均按实时路由代次与实际中转载体重新校验，并在控制器 RPC 后重读数据库状态），彻底杜绝在拓扑漂移或中转变动期间误伤正常出口节点或污染 24 小时失稳池。
+- **国内 443 预加速高优线路零断流平滑回切与黑洞按凭据指纹隔离**：
+  - 当更高优先级的主用国内中转恢复至显著胜出（Channel A）或持续稳定满血（Channel B）时，支持无感平滑回切：新连接即刻切往高优主线，同时在宽限窗口内通过读写栅栏保护正在旧中转上运行的活跃长连接不被强拆，直至自然耗尽或安全放行；若写栅栏超时则严格 fail-closed 中止重载并条件回滚，避免半切态撕裂。
+  - 将 E2E 黑洞隔离表升级为按中转 7 列完整拨号凭据指纹索引，修改中转端点、端口或认证参数后即时失效旧黑洞标记；强化跨云强制巡检同步清理失效黑洞，并防止 CLI 或看门狗切换后因原生 Fallback 首位未重排而短时回弹至故障线路。
+- **底层阻断非局域网 NetBIOS `UDP 137/138` 与自定义 Fake-IP 段防护**：
+  - 在 Mihomo 规则编译阶段自动前置拦截发往非局域网地址及 Fake-IP 网段（含自定义 RFC1918 Fake-IP 段）的 NetBIOS `UDP 137/138` 探测流量，彻底解决 Windows 下 Python `urllib` 等工具经本地系统代理访问域名时因反向 NetBIOS 查询落入 `MATCH` 死等约 15 秒的卡顿问题；同步完善自定义 YAML 覆写后的防回环与显式 `rules:` 保护。
+- **全面加固跨进程配置写锁、单调修订号与 Windows 安装器升级覆盖**：
+  - 引入跨进程短文件写锁（`config_write.lock`）与单调递增 `preaccel.write_revision`：全仓桌面端与 CLI 非预加速写盘统一在锁内合并最新磁盘 `preaccel` 并同步发布内存快照，消除磁盘落盘与内存发布顺序倒挂；只读命令全线切换为无写盘副作用读取；备份导入与重置默认支持对损坏 `config.json` 安全救砖；外部 CLI 热重载升级为每请求独立 ACK、超时防误回滚、与桌面单线应急锁协调及并发测速哨兵校验。
+  - 加固 Windows NSIS 安装器对 `resources\cli\catcloud.exe` 的文件锁探测与清理机制，并在卸载收尾增加残留延迟清理，根治静默升级（`/S`）时因 CLI 二进制占锁导致新版本未覆盖旧 CLI 的问题。
+
 ## [0.3.17] - 2026-12-17
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

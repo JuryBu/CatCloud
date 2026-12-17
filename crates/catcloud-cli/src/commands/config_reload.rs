@@ -29,7 +29,7 @@ use catcloud_core::platform::{PortListenerOwner, default_platform, list_listenin
 use catcloud_core::preaccel::global_tunnel::locate_windivert_files;
 use catcloud_core::process_guard::{
     ConfigReloadWaitOutcome, JobGuard, is_primary_instance_alive,
-    signal_config_reload_and_wait_outcome, signal_config_reload_for_data_dir,
+    signal_config_reload_for_data_dir, signal_config_reload_with_options_and_wait_outcome,
 };
 use catcloud_core::sanitize::{
     redact_compiled_yaml, redact_path_for_display, sanitize_json_value, sanitize_log_line,
@@ -74,7 +74,7 @@ pub(super) async fn handle_config(paths: &AppPaths, as_json: bool, action: Confi
             target,
             dry_run,
         } => {
-            let mut cfg = config::load_or_init(paths)?;
+            let mut cfg = config::load_or_default(paths)?;
             let db = open_storage(paths)?;
             let groups = db.list_multi_groups()?;
             let nodes = db.list_nodes()?;
@@ -99,7 +99,7 @@ pub(super) async fn handle_config(paths: &AppPaths, as_json: bool, action: Confi
             let changed = report.removed_count > 0 || report.rewritten_count > 0;
             let mut live_reload_signaled = false;
             if !dry_run && changed {
-                config::save(paths, &cfg)?;
+                config::save_preserving_disk_preaccel_locked(paths, &mut cfg)?;
                 live_reload_signaled = signal_config_reload_for_data_dir(&paths.root_data_dir);
             }
             let audit_after = if dry_run {
@@ -155,7 +155,7 @@ pub(super) async fn handle_config(paths: &AppPaths, as_json: bool, action: Confi
         }
 
         ConfigCommand::ExportEnv { shell } => {
-            let cfg = config::load_or_init(paths)?;
+            let cfg = config::load_or_default(paths)?;
             let plat = default_platform();
             let snippet = plat.export_shell_env_snippet(
                 &shell,
@@ -173,7 +173,7 @@ pub(super) async fn handle_config(paths: &AppPaths, as_json: bool, action: Confi
         }
 
         ConfigCommand::Backup { output } => {
-            let cfg = config::load_or_init(paths)?;
+            let cfg = config::load_or_default(paths)?;
             let dest = config::export_backup(paths, &cfg, output.as_deref())?;
             let file_sha256 = compute_file_sha256(&dest)?;
             let raw = std::fs::read_to_string(&dest).unwrap_or_default();
@@ -1112,7 +1112,7 @@ fn summarize_l3_diff_reasons(old: &AppConfig, new: &AppConfig) -> Vec<String> {
 }
 
 pub(super) async fn build_config_validate_payload(paths: &AppPaths) -> Result<(bool, Value, String)> {
-    let cfg = config::load_or_init(paths)?;
+    let cfg = config::load_or_default(paths)?;
     let cfg_issues = config::validate_config_detailed(&cfg);
     let db = open_storage(paths)?;
     let nodes = db.list_nodes()?;
@@ -1198,7 +1198,7 @@ async fn build_config_compile_result(
     paths: &AppPaths,
     reveal_secrets: bool,
 ) -> Result<(String, Value)> {
-    let cfg = config::load_or_init(paths)?;
+    let cfg = config::load_or_default(paths)?;
     let db = open_storage(paths)?;
     let nodes = db.list_nodes()?;
     let groups = db.list_multi_groups()?;
@@ -1327,7 +1327,7 @@ fn build_config_export_gateway_result(
     reveal_secrets: bool,
 ) -> Result<GatewayExportOutput> {
     let profile = parse_gateway_export_profile(profile_raw)?;
-    let cfg = config::load_or_init(paths)?;
+    let cfg = config::load_or_default(paths)?;
     let db = open_storage(paths)?;
     let nodes = db.list_nodes()?;
     let groups = db.list_multi_groups()?;
@@ -1446,7 +1446,7 @@ pub(super) async fn run_config_reload_inner_with_options(
     verify_with_binary: bool,
     allow_l3_restart: bool,
 ) -> Result<(bool, Value, String)> {
-    let cfg = config::load_or_init(paths)?;
+    let cfg = config::load_or_default(paths)?;
     let _ = open_storage(paths)?;
     let bin_res = resolve_mihomo_binary(&cfg, paths, &[], false)?;
     let job_guard = Arc::new(JobGuard::new()?);
@@ -2128,12 +2128,35 @@ pub(super) async fn run_config_reload_with_desktop_handoff(
     caps_override: Option<catcloud_core::platform::PlatformCapabilities>,
     verify_with_binary: bool,
 ) -> Result<(bool, Value, String)> {
+    run_config_reload_with_desktop_handoff_options(
+        paths,
+        args,
+        desktop_timeout,
+        caps_override,
+        verify_with_binary,
+        false,
+    )
+    .await
+}
+
+pub(super) async fn run_config_reload_with_desktop_handoff_options(
+    paths: &AppPaths,
+    args: &ReloadArgs,
+    desktop_timeout: Duration,
+    caps_override: Option<catcloud_core::platform::PlatformCapabilities>,
+    verify_with_binary: bool,
+    reset_preaccel_selector: bool,
+) -> Result<(bool, Value, String)> {
     if !args.dry_run {
         let data_dir = paths.root_data_dir.clone();
         let allow_l3_restart = args.allow_restart;
         let wait_result = tokio::task::spawn_blocking(move || {
-            let outcome =
-                signal_config_reload_and_wait_outcome(&data_dir, allow_l3_restart, desktop_timeout);
+            let outcome = signal_config_reload_with_options_and_wait_outcome(
+                &data_dir,
+                allow_l3_restart,
+                reset_preaccel_selector,
+                desktop_timeout,
+            );
             let desktop_alive = match &outcome {
                 ConfigReloadWaitOutcome::TimedOut { .. } => is_primary_instance_alive(&data_dir),
                 _ => false,
@@ -2161,14 +2184,24 @@ pub(super) async fn run_config_reload_with_desktop_handoff(
                     "completed_at_ms": ack.completed_at_ms,
                     "force": args.force,
                     "allow_l3_restart": args.allow_restart,
+                    "reset_preaccel_selector": reset_preaccel_selector,
+                    "preaccel_selector_synced": ack.preaccel_selector_synced,
+                    "preaccel_live_relay": &ack.preaccel_live_relay,
                 });
                 sanitize_json_value(&mut out);
                 let level_label = ack.level.as_deref().unwrap_or("unknown");
                 let human = if ok {
-                    format!(
-                        "Desktop live hot-reload applied (via=desktop_live_hotswap, level={level_label}, req_id={}).",
-                        ack.req_id
-                    )
+                    if let Some(warn) = sanitized_error.as_deref() {
+                        format!(
+                            "Desktop live hot-reload applied with warning (via=desktop_live_hotswap, level={level_label}, req_id={}, warning={warn}).",
+                            ack.req_id
+                        )
+                    } else {
+                        format!(
+                            "Desktop live hot-reload applied (via=desktop_live_hotswap, level={level_label}, req_id={}).",
+                            ack.req_id
+                        )
+                    }
                 } else {
                     format!(
                         "Desktop live hot-reload rejected (via=desktop_live_hotswap, level={level_label}, error={}).",
@@ -2240,7 +2273,7 @@ pub(super) async fn execute_config_reload(paths: &AppPaths, as_json: bool, args:
 }
 
 pub(super) async fn build_diag_payload(paths: &AppPaths, reveal_secrets: bool) -> Result<Value> {
-    let cfg = config::load_or_init(paths)?;
+    let cfg = config::load_or_default(paths)?;
     let db = open_storage(paths)?;
     let plat = default_platform();
     let caps = plat.capabilities();

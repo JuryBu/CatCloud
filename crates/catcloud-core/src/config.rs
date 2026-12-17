@@ -324,12 +324,82 @@ pub fn load_or_init(paths: &AppPaths) -> CatResult<AppConfig> {
 
 /// Validate `cfg` and persist it atomically to `paths.config_path` via `AppPaths::atomic_write`,
 /// unconditionally ensuring persisted configs carry `schema_version == CONFIG_SCHEMA_VERSION`.
+/// Callers that already hold the cross-process `config_write.lock` call this directly.
 pub fn save(paths: &AppPaths, cfg: &AppConfig) -> CatResult<()> {
     validate_config(cfg)?;
     let mut to_save = cfg.clone();
     to_save.schema_version = CONFIG_SCHEMA_VERSION;
     let bytes = serde_json::to_vec_pretty(&to_save)?;
     AppPaths::atomic_write(&paths.config_path, &bytes)
+}
+
+/// Acquire the short cross-process `config_write.lock`, reload the latest on-disk `preaccel`
+/// section (if `config.json` exists, failing closed on disk read errors instead of overwriting
+/// with a stale snapshot), merge it into `cfg`, and atomically persist `cfg`.
+/// Intended for ALL non-preaccel config writers so routine desktop/CLI writes never clobber
+/// concurrent `preaccel` relay selections or regress `preaccel.write_revision`.
+pub fn save_preserving_disk_preaccel_locked(
+    paths: &AppPaths,
+    cfg: &mut AppConfig,
+) -> CatResult<()> {
+    let _cfg_lock = crate::process_guard::acquire_config_write_lock(
+        &paths.root_data_dir,
+        std::time::Duration::from_secs(3),
+    )?;
+    if paths.config_path.is_file() {
+        let disk_cfg = load_or_default(paths)?;
+        cfg.preaccel = disk_cfg.preaccel;
+    }
+    save(paths, cfg)
+}
+
+/// Advance `cfg.preaccel.write_revision` strictly past any on-disk revision and atomically
+/// persist a full-config replacement. Caller MUST already hold `config_write.lock`.
+/// Fails closed on I/O errors; when an existing `config.json` is syntactically or semantically
+/// corrupt, falls back to best-effort `write_revision` extraction so backup import and
+/// reset-to-default can still recover a broken config file.
+pub fn save_full_replacing_preaccel_inner(
+    paths: &AppPaths,
+    cfg: &mut AppConfig,
+) -> CatResult<()> {
+    if paths.config_path.is_file() {
+        match load_or_default(paths) {
+            Ok(disk_cfg) => {
+                let base_rev = disk_cfg
+                    .preaccel
+                    .write_revision
+                    .max(cfg.preaccel.write_revision);
+                cfg.preaccel.write_revision = base_rev.wrapping_add(1).max(1);
+            }
+            Err(CatError::Io(e)) => return Err(CatError::Io(e)),
+            Err(_) => {
+                let raw_rev = std::fs::read_to_string(&paths.config_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .and_then(|v| v.get("preaccel")?.get("write_revision")?.as_u64())
+                    .unwrap_or(0);
+                let base_rev = raw_rev.max(cfg.preaccel.write_revision);
+                cfg.preaccel.write_revision = base_rev.wrapping_add(1).max(1);
+            }
+        }
+    } else {
+        cfg.preaccel.bump_write_revision();
+    }
+    save(paths, cfg)
+}
+
+/// Acquire the short cross-process `config_write.lock`, advance `cfg.preaccel.write_revision`
+/// strictly past any on-disk revision (failing closed on I/O error), and atomically persist a
+/// full-config replacement (e.g. backup import/restore or reset-to-default).
+pub fn save_full_replacing_preaccel_locked(
+    paths: &AppPaths,
+    cfg: &mut AppConfig,
+) -> CatResult<()> {
+    let _cfg_lock = crate::process_guard::acquire_config_write_lock(
+        &paths.root_data_dir,
+        std::time::Duration::from_secs(3),
+    )?;
+    save_full_replacing_preaccel_inner(paths, cfg)
 }
 
 /// Export a validated configuration snapshot with SHA-256 integrity envelope.
@@ -416,7 +486,7 @@ pub fn import_backup(paths: &AppPaths, backup_path: &Path) -> CatResult<AppConfi
         }
     }
 
-    save(paths, &imported)?;
+    save_full_replacing_preaccel_locked(paths, &mut imported)?;
     Ok(imported)
 }
 
@@ -427,8 +497,8 @@ pub fn reset_to_default(paths: &AppPaths) -> CatResult<AppConfig> {
             let _ = export_backup(paths, &prev, None);
         }
     }
-    let cfg = AppConfig::default();
-    save(paths, &cfg)?;
+    let mut cfg = AppConfig::default();
+    save_full_replacing_preaccel_locked(paths, &mut cfg)?;
     Ok(cfg)
 }
 
@@ -1822,6 +1892,33 @@ mod tests {
             preserved.preaccel.fallback_probe_url,
             "http://captive.v2ex.co/generate_204"
         );
+
+        cleanup_dir(&paths);
+    }
+
+    #[test]
+    fn import_backup_and_reset_recover_from_corrupt_config_json() {
+        let paths = temp_paths("corrupt-recover");
+        let valid_cfg = AppConfig::default();
+        let backup = export_backup(&paths, &valid_cfg, None).expect("export valid backup");
+
+        // 1. Corrupt config.json with invalid JSON syntax -> import_backup must still recover.
+        std::fs::write(&paths.config_path, "{ broken json !!!").unwrap();
+        let restored = import_backup(&paths, &backup).expect("import_backup must recover corrupt config");
+        assert!(restored.preaccel.write_revision >= 1);
+
+        // 2. Corrupt config.json with valid JSON syntax + write_revision=9 but failing schema validation
+        //    -> reset_to_default must advance write_revision strictly past 9 and recover cleanly.
+        let invalid_sem = r#"{"mixed_port": 0, "preaccel": {"write_revision": 9}}"#;
+        std::fs::write(&paths.config_path, invalid_sem).unwrap();
+        let reset = reset_to_default(&paths).expect("reset_to_default must recover invalid config");
+        assert!(
+            reset.preaccel.write_revision >= 10,
+            "expected write_revision >= 10, got {}",
+            reset.preaccel.write_revision
+        );
+        let reloaded = load_or_default(&paths).expect("reloaded config must be valid");
+        assert_eq!(reloaded.preaccel.write_revision, reset.preaccel.write_revision);
 
         cleanup_dir(&paths);
     }

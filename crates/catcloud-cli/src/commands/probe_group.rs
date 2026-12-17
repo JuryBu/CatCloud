@@ -312,7 +312,7 @@ pub(super) fn partition_probe_batch_by_affinity(
 }
 
 async fn execute_probe_run(paths: &AppPaths, as_json: bool, args: ProbeRunArgs) -> Result<()> {
-    let cfg = config::load_or_init(paths)?;
+    let cfg = config::load_or_default(paths)?;
     let mut db = open_storage(paths)?;
     let mut reg = ProbeRegistry::new();
     for def in db.list_probe_definitions()? {
@@ -1915,14 +1915,14 @@ pub(super) fn execute_group_create(paths: &AppPaths, args: GroupCreateArgs) -> R
         let prev_trimmed = prev_name.trim();
         let next_trimmed = group.name.trim();
         if !prev_trimmed.is_empty() && !next_trimmed.is_empty() && prev_trimmed != next_trimmed {
-            let mut cfg = config::load_or_init(paths)?;
+            let mut cfg = config::load_or_default(paths)?;
             cascaded_global_rules = cascade_group_name_change_in_global_rules(
                 &mut cfg,
                 prev_trimmed,
                 Some(next_trimmed),
             );
             if cascaded_global_rules > 0 {
-                config::save(paths, &cfg)?;
+                config::save_preserving_disk_preaccel_locked(paths, &mut cfg)?;
             }
         }
     }

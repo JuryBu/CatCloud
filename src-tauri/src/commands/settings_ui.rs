@@ -67,16 +67,96 @@ use crate::commands::tray_runtime::tun_needs_admin_error_message;
 pub fn get_app_config(state: State<'_, AppState>) -> Result<UiAppConfigDto, String> {
     let mut cfg = state.clone_config();
     if !cfg.personalization.onboarding_completed {
-        if let Ok(db) = state.storage.lock() {
-            if reconcile_legacy_onboarding_completed(&mut cfg, &db) {
-                let _ = config::save(&state.paths, &cfg);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::new(cfg.clone());
+        let should_mark = state
+            .storage
+            .lock()
+            .ok()
+            .is_some_and(|db| reconcile_legacy_onboarding_completed(&mut cfg, &db));
+        if should_mark {
+            if let Ok(_cfg_lock) = catcloud_core::process_guard::acquire_config_write_lock(
+                &state.paths.root_data_dir,
+                std::time::Duration::from_secs(3),
+            ) {
+                let mut disk_cfg = if state.paths.config_path.is_file() {
+                    match config::load_or_default(&state.paths) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            tracing::warn!(
+                                "skipped legacy onboarding persistence because existing config.json could not be read: {err}"
+                            );
+                            return Ok(UiAppConfigDto::from(&cfg));
+                        }
+                    }
+                } else {
+                    cfg.clone()
+                };
+                disk_cfg.personalization.onboarding_completed = true;
+                if config::save(&state.paths, &disk_cfg).is_ok() {
+                    if let Ok(mut guard) = state.config.write() {
+                        *guard = Arc::new(disk_cfg.clone());
+                    }
+                    cfg = disk_cfg;
                 }
             }
         }
     }
     Ok(UiAppConfigDto::from(&cfg))
+}
+
+/// Roll back a failed settings transition under the short cross-process config write lock without
+/// ever reverting concurrent external `preaccel` commits (e.g. CLI `preaccel select`/`bind`), and
+/// failing closed on disk read/save errors (never fabricating ownership or publishing unsaved state).
+fn rollback_settings_transition_locked(
+    state: &AppState,
+    old: &Arc<AppConfig>,
+    pre_commit_disk_preaccel: &catcloud_core::models::PreAccelConfig,
+    preaccel_fields_changed: bool,
+    written_preaccel_rev: u64,
+    written_preaccel_bytes: &[u8],
+) -> Arc<AppConfig> {
+    if let Ok(_cfg_lock) = catcloud_core::process_guard::acquire_config_write_lock(
+        &state.paths.root_data_dir,
+        std::time::Duration::from_secs(3),
+    ) {
+        if !state.paths.config_path.is_file() {
+            tracing::warn!(
+                "skipped settings rollback because config.json disappeared before ownership could be verified"
+            );
+            return state.snapshot_config();
+        }
+        let disk = match config::load_or_default(&state.paths) {
+            Ok(d) => d,
+            Err(err) => {
+                tracing::warn!(
+                    "skipped settings rollback because disk config.json could not be read: {err}"
+                );
+                return state.snapshot_config();
+            }
+        };
+        let mut restored = (**old).clone();
+        let disk_preaccel_bytes = serde_json::to_vec(&disk.preaccel).ok();
+        let can_revert_preaccel = preaccel_fields_changed
+            && disk.preaccel.write_revision == written_preaccel_rev
+            && disk_preaccel_bytes.as_deref() == Some(written_preaccel_bytes);
+        if can_revert_preaccel {
+            let mut reverted = pre_commit_disk_preaccel.clone();
+            reverted.write_revision = written_preaccel_rev.wrapping_add(1).max(1);
+            restored.preaccel = reverted;
+        } else {
+            // Preserve concurrent external `preaccel` edits and their monotonic `write_revision`.
+            restored.preaccel = disk.preaccel;
+        }
+        if let Err(err) = config::save(&state.paths, &restored) {
+            tracing::warn!("failed to persist rolled-back settings config: {err}");
+            return state.snapshot_config();
+        }
+        let arc = Arc::new(restored);
+        if let Ok(mut guard) = state.config.write() {
+            *guard = Arc::clone(&arc);
+        }
+        return arc;
+    }
+    state.snapshot_config()
 }
 
 
@@ -161,10 +241,43 @@ where
         && !next.system_proxy.enabled
         && !next_eff_tun;
 
-    config::save(&state.paths, &next).map_err(|e| format!("保存配置文件失败：{e}"))?;
-    if let Ok(mut guard) = state.config.write() {
-        *guard = Arc::new(next.clone());
-    }
+    let desired_preaccel = next.preaccel.clone();
+    let (
+        preaccel_fields_changed,
+        pre_commit_disk_preaccel,
+        written_preaccel_rev,
+        written_preaccel_bytes,
+    ) = {
+        let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+            &state.paths.root_data_dir,
+            std::time::Duration::from_secs(3),
+        )
+        .map_err(|e| format!("获取跨进程配置写锁失败：{e}"))?;
+        let disk_cfg = if state.paths.config_path.is_file() {
+            config::load_or_default(&state.paths)
+                .map_err(|e| format!("读取磁盘配置文件失败：{e}"))?
+        } else {
+            (*old).clone()
+        };
+        let pre_commit_disk_preaccel = disk_cfg.preaccel.clone();
+        // Start from latest on-disk `preaccel` and 3-way merge ONLY the semantic fields that
+        // actually changed between `old.preaccel` and `desired_preaccel`, so neither unrelated
+        // settings saves nor partial preaccel patches can overwrite a concurrent CLI `select`/`bind`.
+        next.preaccel = disk_cfg.preaccel;
+        let preaccel_fields_changed = next
+            .preaccel
+            .merge_changed_fields_from(&old.preaccel, &desired_preaccel);
+        if preaccel_fields_changed {
+            next.preaccel.bump_write_revision();
+        }
+        let rev = next.preaccel.write_revision;
+        let preaccel_bytes = serde_json::to_vec(&next.preaccel).unwrap_or_default();
+        config::save(&state.paths, &next).map_err(|e| format!("保存配置文件失败：{e}"))?;
+        if let Ok(mut guard) = state.config.write() {
+            *guard = Arc::new(next.clone());
+        }
+        (preaccel_fields_changed, pre_commit_disk_preaccel, rev, preaccel_bytes)
+    };
 
     let needs_core_boot = ((!old.system_proxy.enabled && next.system_proxy.enabled)
         || (!old_eff_tun && next_eff_tun))
@@ -215,11 +328,15 @@ where
     let mut started_core_here = false;
     if needs_core_boot {
         if let Err(err) = start_core_internal(app, state).await {
-            let _ = config::save(&state.paths, &old);
-            if let Ok(mut guard) = state.config.write() {
-                *guard = Arc::clone(&old);
-            }
-            sync_app_side_effects(app, state, &old);
+            let rolled = rollback_settings_transition_locked(
+                state,
+                &old,
+                &pre_commit_disk_preaccel,
+                preaccel_fields_changed,
+                written_preaccel_rev,
+                &written_preaccel_bytes,
+            );
+            sync_app_side_effects(app, state, &rolled);
             return Err(format!("保存配置后启动代理核心失败：{err}"));
         }
         started_core_here = true;
@@ -244,11 +361,15 @@ where
         .await
         {
             if outcome.rejected {
-                let _ = config::save(&state.paths, &old);
-                if let Ok(mut guard) = state.config.write() {
-                    *guard = Arc::clone(&old);
-                }
-                sync_app_side_effects(app, state, &old);
+                let rolled = rollback_settings_transition_locked(
+                    state,
+                    &old,
+                    &pre_commit_disk_preaccel,
+                    preaccel_fields_changed,
+                    written_preaccel_rev,
+                    &written_preaccel_bytes,
+                );
+                sync_app_side_effects(app, state, &rolled);
                 let raw_err = outcome
                     .error
                     .unwrap_or_else(|| "配置预检未通过，已恢复原配置运行".to_string());
@@ -270,10 +391,14 @@ where
             clear_system_proxy_if_owned_with_hint(state, old.system_proxy.enabled).map(|_| ())
         };
         if let Err(err) = apply_res {
-            let _ = config::save(&state.paths, &old);
-            if let Ok(mut guard) = state.config.write() {
-                *guard = Arc::clone(&old);
-            }
+            let _ = rollback_settings_transition_locked(
+                state,
+                &old,
+                &pre_commit_disk_preaccel,
+                preaccel_fields_changed,
+                written_preaccel_rev,
+                &written_preaccel_bytes,
+            );
             if started_core_here && !old.system_proxy.enabled && !old_eff_tun {
                 // Lock order: already holding outer `config_transition_lock` -> inner `core_lifecycle_lock`.
                 if let Err(stop_err) = stop_core_for_rollback_internal(app, state, false).await {
@@ -515,7 +640,7 @@ fn validate_inline_override_yaml_compile(
 
 
 pub(in crate::commands) fn should_sync_standalone_preaccel_on_config_change(old: &AppConfig, next: &AppConfig) -> bool {
-    old.preaccel != next.preaccel
+    !old.preaccel.semantic_eq(&next.preaccel)
 }
 
 
@@ -634,15 +759,32 @@ pub(in crate::commands) fn prepare_extended_settings_next(
 
 pub(in crate::commands) async fn mark_onboarding_completed_core(state: &AppState) -> Result<AppConfig, String> {
     let _cfg_guard = state.config_transition_lock.lock().await;
-    let mut cfg = state.clone_config();
-    if cfg.personalization.onboarding_completed {
-        return Ok(cfg);
-    }
-    cfg.personalization.onboarding_completed = true;
-    config::save(&state.paths, &cfg).map_err(|e| format!("保存首次引导完成状态失败：{e}"))?;
-    if let Ok(mut guard) = state.config.write() {
-        *guard = Arc::new(cfg.clone());
-    }
+    let cfg = {
+        let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+            &state.paths.root_data_dir,
+            std::time::Duration::from_secs(3),
+        )
+        .map_err(|e| format!("获取跨进程配置写锁失败：{e}"))?;
+        let mut disk_cfg = if state.paths.config_path.is_file() {
+            config::load_or_default(&state.paths)
+                .map_err(|e| format!("读取磁盘配置文件失败：{e}"))?
+        } else {
+            state.clone_config()
+        };
+        if disk_cfg.personalization.onboarding_completed {
+            if let Ok(mut guard) = state.config.write() {
+                *guard = Arc::new(disk_cfg.clone());
+            }
+            return Ok(disk_cfg);
+        }
+        disk_cfg.personalization.onboarding_completed = true;
+        config::save(&state.paths, &disk_cfg)
+            .map_err(|e| format!("保存首次引导完成状态失败：{e}"))?;
+        if let Ok(mut guard) = state.config.write() {
+            *guard = Arc::new(disk_cfg.clone());
+        }
+        disk_cfg
+    };
     state.bump_config_generation();
     Ok(cfg)
 }
@@ -1074,12 +1216,25 @@ pub async fn pick_wallpaper_image(
     .await
     .map_err(|e| format!("壁纸后台解码任务异常中止：{e}"))??;
 
-    let mut cfg = state.clone_config();
-    cfg.personalization.wallpaper_path = Some(path_str.clone());
-    config::save(&state.paths, &cfg).map_err(|e| e.to_string())?;
-    if let Ok(mut guard) = state.config.write() {
-        *guard = Arc::new(cfg.clone());
-    }
+    let _cfg_guard = state.config_transition_lock.lock().await;
+    let cfg = {
+        let _cfg_lock = catcloud_core::process_guard::acquire_config_write_lock(
+            &state.paths.root_data_dir,
+            std::time::Duration::from_secs(3),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut disk_cfg = if state.paths.config_path.is_file() {
+            config::load_or_default(&state.paths).map_err(|e| e.to_string())?
+        } else {
+            state.clone_config()
+        };
+        disk_cfg.personalization.wallpaper_path = Some(path_str.clone());
+        config::save(&state.paths, &disk_cfg).map_err(|e| e.to_string())?;
+        if let Ok(mut guard) = state.config.write() {
+            *guard = Arc::new(disk_cfg.clone());
+        }
+        disk_cfg
+    };
     sync_app_side_effects(&app, &state, &cfg);
 
     Ok(serde_json::json!({
