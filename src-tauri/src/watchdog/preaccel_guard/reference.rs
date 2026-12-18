@@ -20,6 +20,129 @@ pub(super) struct Reference {
     pub is_active_route_entry: bool,
 }
 
+/// Strictly bound wave-review reference proving `(group_id, node_id)` is an active single-select
+/// business group's current direct `GlobalPreAccel` exit with zero fallback to unrelated peers or
+/// chained fronts.
+pub(super) struct WaveReference {
+    pub reference: Reference,
+    pub group_id: String,
+    pub node_id: String,
+}
+
+/// Transient error when reading SQLite state for `select_for_wave` (must map to retryable `Busy`,
+/// never terminal `Untested`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaveReferenceError {
+    SnapshotUnavailable,
+}
+
+/// Strict selector for exact domestic-relay wave attribution:
+/// - `group_id` MUST be an active primary or `independent_routing` single-select business group
+///   present in the compiled topology (never `chain_only`, never LB/url-test);
+/// - The group's resolved compiled active member MUST equal `node_id`;
+/// - `node_id` MUST be an enabled non-chained direct `GlobalPreAccel` node matching the live
+///   compiled probe fingerprint and IPv6/transport requirements;
+/// - NEVER falls back to unrelated peers or chained fronts;
+/// - Returns `Err(WaveReferenceError::SnapshotUnavailable)` on transient DB lock contention so
+///   callers preserve bounded `Busy` retry semantics instead of terminating the wave as `Untested`.
+pub(super) fn select_for_wave(
+    st: &AppState,
+    cfg: &AppConfig,
+    group_id: &str,
+    node_id: &str,
+    supports_ipv6: bool,
+) -> Result<Option<WaveReference>, WaveReferenceError> {
+    if cfg.route_mode != RouteTargetMode::Group {
+        return Ok(None);
+    }
+    let (_, topology) = st.routing_snapshot();
+    if topology.chain_only_group_ids.contains(group_id)
+        || !topology.select_group_ids.contains(group_id)
+    {
+        return Ok(None);
+    }
+    let Some(group_name) = topology.group_names.get(group_id) else {
+        return Ok(None);
+    };
+    let Some(members) = topology.group_members.get(group_id) else {
+        return Ok(None);
+    };
+    let (nodes, groups) = {
+        let db = st
+            .storage
+            .try_lock()
+            .map_err(|_| WaveReferenceError::SnapshotUnavailable)?;
+        let nodes = db
+            .list_nodes()
+            .map_err(|_| WaveReferenceError::SnapshotUnavailable)?;
+        let groups = db
+            .list_multi_groups()
+            .map_err(|_| WaveReferenceError::SnapshotUnavailable)?;
+        (nodes, groups)
+    };
+    let active_primary_gid = cfg
+        .active_group_id
+        .as_deref()
+        .and_then(|gid| groups.iter().find(|g| g.id == gid))
+        .filter(|g| {
+            !topology.chain_only_group_ids.contains(&g.id)
+                && topology.group_names.contains_key(&g.id)
+        })
+        .or_else(|| {
+            groups.iter().find(|g| {
+                !topology.chain_only_group_ids.contains(&g.id)
+                    && topology.group_names.contains_key(&g.id)
+            })
+        })
+        .map(|g| g.id.as_str());
+    let Some(group) = groups.iter().find(|g| g.id == group_id) else {
+        return Ok(None);
+    };
+    let is_active_scope = active_primary_gid == Some(group_id) || group.independent_routing;
+    if !is_active_scope {
+        return Ok(None);
+    }
+    let Some(resolved_member_id) = group
+        .active_node_id
+        .as_deref()
+        .and_then(|aid| members.iter().find(|m| m.as_str() == aid))
+        .or_else(|| members.first())
+        .map(String::as_str)
+    else {
+        return Ok(None);
+    };
+    if resolved_member_id != node_id {
+        return Ok(None);
+    }
+    let Some(node) = nodes.iter().find(|n| n.enabled && n.id == node_id) else {
+        return Ok(None);
+    };
+    if node.has_effective_chain_dialer()
+        || node.is_udp_only_transport()
+        || (!supports_ipv6 && is_ipv6_only_node(node))
+        || !topology.matches_probe_node(node)
+        || !matches!(
+            topology.bindings.get(&node.id),
+            Some(CompiledDialerBinding::GlobalPreAccel)
+        )
+    {
+        return Ok(None);
+    }
+    let Some(compiled) = topology.node_names.get(&node.id).cloned() else {
+        return Ok(None);
+    };
+    Ok(Some(WaveReference {
+        reference: Reference {
+            node: node.clone(),
+            compiled: compiled.clone(),
+            group_selections: vec![(group_name.clone(), compiled)],
+            is_active_route_entry: true,
+        },
+        group_id: group_id.to_string(),
+        node_id: node_id.to_string(),
+    }))
+}
+
 pub(super) fn select(
     st: &AppState,
     cfg: &AppConfig,
@@ -27,11 +150,30 @@ pub(super) fn select(
     active_scope_only: bool,
     requested: Option<&str>,
 ) -> Option<Reference> {
+    select_with_error(st, cfg, supports_ipv6, active_scope_only, requested)
+        .ok()
+        .flatten()
+}
+
+pub(super) fn select_with_error(
+    st: &AppState,
+    cfg: &AppConfig,
+    supports_ipv6: bool,
+    active_scope_only: bool,
+    requested: Option<&str>,
+) -> Result<Option<Reference>, WaveReferenceError> {
     let (_, topology) = st.routing_snapshot();
     let (nodes, groups, snapshots) = {
-        let db = st.storage.try_lock().ok()?;
-        let nodes = db.list_nodes().ok()?;
-        let groups = db.list_multi_groups().ok()?;
+        let db = st
+            .storage
+            .try_lock()
+            .map_err(|_| WaveReferenceError::SnapshotUnavailable)?;
+        let nodes = db
+            .list_nodes()
+            .map_err(|_| WaveReferenceError::SnapshotUnavailable)?;
+        let groups = db
+            .list_multi_groups()
+            .map_err(|_| WaveReferenceError::SnapshotUnavailable)?;
         let snapshots = if active_scope_only {
             HashMap::new()
         } else {
@@ -159,7 +301,7 @@ pub(super) fn select(
             })
     };
     if let Some((node, anchors)) = active_entries.iter().find(|(node, _)| eligible(node)) {
-        return direct(node, anchors.clone(), true);
+        return Ok(direct(node, anchors.clone(), true));
     }
     // Always resolve active chained routes to their real physical entry BEFORE falling back to an
     // unrelated non-active peer in the group, so ordinary A/B probes test the live business path
@@ -171,23 +313,26 @@ pub(super) fn select(
         {
             let mut selections = outer_anchors;
             selections.append(&mut chain_selections);
-            return Some(Reference {
+            let Some(compiled) = topology.node_names.get(&node.id).cloned() else {
+                continue;
+            };
+            return Ok(Some(Reference {
                 node: node.clone(),
-                compiled: topology.node_names.get(&node.id)?.clone(),
+                compiled,
                 group_selections: selections,
                 is_active_route_entry: true,
-            });
+            }));
         }
     }
     if !active_scope_only
         && let Some(node) = active_group.and_then(|group| best_peer(Some(&group.member_node_ids)))
     {
-        return direct(node, Vec::new(), false);
+        return Ok(direct(node, Vec::new(), false));
     }
     if active_scope_only {
-        None
+        Ok(None)
     } else {
-        best_peer(None).and_then(|node| direct(node, Vec::new(), false))
+        Ok(best_peer(None).and_then(|node| direct(node, Vec::new(), false)))
     }
 }
 
@@ -442,6 +587,45 @@ mod tests {
         let fallback = select(&state, &cfg, false, false, None).expect("fallback diagnostic peer");
         assert_eq!(fallback.node.id, "tw-peer-y");
         assert!(!fallback.is_active_route_entry);
+
+        // `select_for_wave` strictness checks:
+        // - Chained active member (`tw-hinet`) MUST return Ok(None) (no front substitution / no peer fallback).
+        assert!(matches!(
+            select_for_wave(&state, &cfg, "grp-tw", "tw-hinet", false),
+            Ok(None)
+        ));
+        // - Wrong node_id (`tw-peer-y` when active is `tw-hinet`) MUST return Ok(None).
+        assert!(matches!(
+            select_for_wave(&state, &cfg, "grp-tw", "tw-peer-y", false),
+            Ok(None)
+        ));
+        // - Direct GlobalPreAccel active member in the exact matching group MUST succeed!
+        let mut direct_group = grp.clone();
+        direct_group.active_node_id = Some("tw-peer-y".into());
+        {
+            let db = state.storage.lock().unwrap();
+            db.upsert_multi_group(&direct_group).unwrap();
+        }
+        let wave_ref = select_for_wave(&state, &cfg, "grp-tw", "tw-peer-y", false)
+            .expect("DB unlocked")
+            .expect("exact active direct GlobalPreAccel member must pass select_for_wave");
+        assert_eq!(wave_ref.group_id, "grp-tw");
+        assert_eq!(wave_ref.node_id, "tw-peer-y");
+        assert_eq!(wave_ref.reference.node.id, "tw-peer-y");
+        // - Wrong group_id MUST still return Ok(None) even though `tw-peer-y` is eligible!
+        assert!(matches!(
+            select_for_wave(&state, &cfg, "grp-other", "tw-peer-y", false),
+            Ok(None)
+        ));
+        // - Transient SQLite lock contention MUST surface `Err(SnapshotUnavailable)` (maps to Busy,
+        //   never terminal Untested).
+        {
+            let _held = state.storage.lock().unwrap();
+            assert!(matches!(
+                select_for_wave(&state, &cfg, "grp-tw", "tw-peer-y", false),
+                Err(WaveReferenceError::SnapshotUnavailable)
+            ));
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

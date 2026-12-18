@@ -103,6 +103,16 @@ pub(crate) enum PreAccelGuardTickOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PreAccelGuardTickReport {
+    pub outcome: PreAccelGuardTickOutcome,
+    pub wave_review: Option<super::relay_wave_book::WaveReviewReceipt>,
+    /// True ONLY when an explicit forced cross-cloud review (`requested`) proved fresh
+    /// `Comparison::ControlHealthy` + post-probe route/reference readback without needing any
+    /// stale tunnel drain and without any subsequent ordinary-tick relay fault.
+    pub forced_cloud_review_verified_healthy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RelayLiveSample {
     /// Exact Mihomo proxy name registered under `PREACCEL_SELECT_GROUP`.
     pub proxy_name: String,
@@ -1017,7 +1027,7 @@ impl PreAccelGuardState {
                         .iter()
                         .any(|s| s.e2e_blackhole || self.is_relay_e2e_blackholed(&s.proxy_name, now))
                 };
-            let fb_healthy = if pool_inhibited || lb_pool_blackholed {
+            let fb_healthy = if fallback_lb_unexpanded || pool_inhibited || lb_pool_blackholed {
                 None
             } else {
                 snapshot
@@ -1359,6 +1369,7 @@ fn pick_fastest_backup_excluding_two<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn record_preaccel_guard_check_timestamps(
     guard_state: &mut PreAccelGuardState,
     has_pending_storms: bool,
@@ -1366,6 +1377,31 @@ fn record_preaccel_guard_check_timestamps(
     has_health_recheck_request: bool,
     suspect_e2e_due: bool,
     suspect_e2e_completed: bool,
+    e2e_ab_skipped_busy: bool,
+    probe_done_at: Instant,
+) {
+    record_preaccel_guard_check_timestamps_with_wave(
+        guard_state,
+        has_pending_storms,
+        has_relay_dial_alerts,
+        has_health_recheck_request,
+        suspect_e2e_due,
+        suspect_e2e_completed,
+        false,
+        e2e_ab_skipped_busy,
+        probe_done_at,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_preaccel_guard_check_timestamps_with_wave(
+    guard_state: &mut PreAccelGuardState,
+    has_pending_storms: bool,
+    has_relay_dial_alerts: bool,
+    has_health_recheck_request: bool,
+    suspect_e2e_due: bool,
+    suspect_e2e_completed: bool,
+    has_due_wave_ticket: bool,
     e2e_ab_skipped_busy: bool,
     probe_done_at: Instant,
 ) {
@@ -1381,7 +1417,8 @@ fn record_preaccel_guard_check_timestamps(
     let routine_tick = !has_pending_storms
         && !has_relay_dial_alerts
         && !has_health_recheck_request
-        && !suspect_e2e_due;
+        && !suspect_e2e_due
+        && !has_due_wave_ticket;
     let routine_overdue = !(has_relay_dial_alerts && e2e_ab_skipped_busy)
         && guard_state.last_check_at.is_none_or(|prev| {
             probe_done_at.saturating_duration_since(prev) >= PREACCEL_GUARD_CHECK_INTERVAL
@@ -2037,6 +2074,179 @@ async fn drain_guard_zombie_connections_for_faulty_relays(
 /// Return `true` when a relay's live probe sample indicates outage (timeout/0ms), confirmed
 /// end-to-end blackhole, sustained high-latency degradation (`>= 120ms`), or persisted throughput
 /// degradation.
+/// Guard against degrading the whole domestic pre-accel pool to `DIRECT` when the active relay's
+/// probe was `DomesticProbeOutcome::Unknown` (unconfirmed) OR when zero relays explicitly
+/// confirmed failure while `Unknown` results exist.
+fn should_block_degrade_to_direct_on_unknown(
+    active_relay_name: Option<&str>,
+    confirmed_failed: &HashSet<String>,
+    unknown_relays: &HashSet<String>,
+) -> bool {
+    if unknown_relays.is_empty() {
+        return false;
+    }
+    if confirmed_failed.is_empty() {
+        return true;
+    }
+    // Fail-closed when active relay identity is unreadable (`None`) while `Unknown` probes exist.
+    active_relay_name.is_none_or(|name| unknown_relays.contains(name))
+}
+
+/// Positive per-relay fault predicate shared by `Hold`, `SwitchToBackup`, and `DegradeToDirect`
+/// cleanup/storm-reset lists:
+/// - `PREACCEL_DEGRADED_DIRECT_TOKEN` is always eligible (explicit degraded-direct drain);
+/// - A concrete relay MUST have positive fault evidence (`confirmed_failed`, `e2e_blackhole`,
+///   `throughput_degraded`, sustained high latency `>= 120ms`, OR a sampled `live_delay_ms == None`
+///   that is NOT in `unknown_relays`). Unsampled relays and pure-`Unknown` relays are NEVER
+///   attributed as faulty cleanup targets!
+fn is_relay_confirmed_faulty_for_cleanup(
+    name: &str,
+    samples: &[RelayLiveSample],
+    confirmed_failed: &HashSet<String>,
+    unknown_relays: &HashSet<String>,
+) -> bool {
+    if name == PREACCEL_DEGRADED_DIRECT_TOKEN {
+        return true;
+    }
+    if confirmed_failed.contains(name) {
+        return true;
+    }
+    samples.iter().any(|s| {
+        s.proxy_name == name
+            && (s.e2e_blackhole
+                || s.throughput_degraded
+                || s.live_delay_ms
+                    .is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS)
+                || (s.live_delay_ms.is_none() && !unknown_relays.contains(name)))
+    })
+}
+
+/// Guard against degrading the whole domestic pre-accel pool to `DIRECT` when the active concrete
+/// relay has NO positive fault evidence (e.g. absent from `samples` due to partial member view or
+/// only `Unknown`), OR when active LB members are missing/unexpanded/not exhaustively proven faulty.
+fn should_block_degrade_to_direct_without_active_fault(
+    active_relay_name: Option<&str>,
+    samples: &[RelayLiveSample],
+    confirmed_failed: &HashSet<String>,
+    unknown_relays: &HashSet<String>,
+) -> bool {
+    match active_relay_name
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !is_control_proxy_entry(n))
+    {
+        Some(active) => {
+            !is_relay_confirmed_faulty_for_cleanup(active, samples, confirmed_failed, unknown_relays)
+        }
+        None => {
+            // In LB / unnamed-active mode, still require at least one positively confirmed fault
+            // in `samples` before declaring the entire pool dead.
+            !samples.iter().any(|s| {
+                is_relay_confirmed_faulty_for_cleanup(
+                    &s.proxy_name,
+                    samples,
+                    confirmed_failed,
+                    unknown_relays,
+                )
+            })
+        }
+    }
+}
+
+/// Guard against degrading an active LB pool to `DIRECT` when the LB member list is unexpanded/empty
+/// OR any active LB member lacks confirmed hard-failure evidence (e.g. unsampled #9+ member, pure
+/// `Unknown`, or `Unknown` carrying only a historical soft `throughput_degraded` flag).
+fn should_block_degrade_to_direct_for_active_lb(
+    active_is_lb: bool,
+    lb_members_valid: bool,
+    lb_members: &[String],
+    samples: &[RelayLiveSample],
+    confirmed_failed: &HashSet<String>,
+    unknown_relays: &HashSet<String>,
+) -> bool {
+    if !active_is_lb {
+        return false;
+    }
+    if !lb_members_valid || lb_members.is_empty() {
+        return true;
+    }
+    lb_members.iter().any(|member| {
+        if confirmed_failed.contains(member) {
+            return false;
+        }
+        let Some(sample) = samples.iter().find(|s| s.proxy_name == *member) else {
+            return true;
+        };
+        if sample.e2e_blackhole {
+            return false;
+        }
+        // Only a confirmed live 204 outage (`live_delay_ms == None && !unknown`) proves an LB
+        // member cannot carry traffic; `Unknown` (even with soft `throughput_degraded`) MUST block!
+        !(sample.live_delay_ms.is_none() && !unknown_relays.contains(member))
+    })
+}
+
+/// Guard against Subcase 3a force-switching away from an active concrete relay that lacks positive
+/// fault evidence matching its branch:
+/// - Unsampled active relay (absent from `samples` and not `confirmed_failed`) -> blocked;
+/// - Subcase 3a (`live_delay_ms == None`) where the relay is in `unknown_relays` without
+///   `confirmed_failed` or `e2e_blackhole` -> blocked even if it carries a historical soft
+///   `throughput_degraded` flag (prevents Unknown 204 from bypassing Subcase 3c guardrails);
+/// - Live-sampled branches (`3a-e2e` / `3b` / `3c`) and non-active sources (`DIRECT` recovery,
+///   `3d-pre`) remain completely unaffected.
+fn should_block_switch_to_backup_on_unknown(
+    active_relay_name: Option<&str>,
+    from_target: &str,
+    samples: &[RelayLiveSample],
+    confirmed_failed: &HashSet<String>,
+    unknown_relays: &HashSet<String>,
+) -> bool {
+    if active_relay_name != Some(from_target) {
+        return false;
+    }
+    let Some(sample) = samples.iter().find(|s| s.proxy_name == from_target) else {
+        return !confirmed_failed.contains(from_target);
+    };
+    if sample.live_delay_ms.is_none() {
+        return unknown_relays.contains(from_target)
+            && !confirmed_failed.contains(from_target)
+            && !sample.e2e_blackhole;
+    }
+    !is_relay_confirmed_faulty_for_cleanup(
+        from_target,
+        samples,
+        confirmed_failed,
+        unknown_relays,
+    )
+}
+
+/// Strip relays whose only missing delay came from `DomesticProbeOutcome::Unknown` or which were
+/// not positively sampled as faulty from `Hold` / `SwitchToBackup` / `DegradeToDirect`
+/// zombie-drain targets so an `Unknown` or unsampled relay can NEVER trigger `FaultyRelayObserved`
+/// / `MitigatedFaultyRelay`, wipe global silent-drop books, or enter per-relay reset/drain lists.
+fn filter_unconfirmed_unknown_hold_targets(
+    raw_targets: Vec<String>,
+    samples: &[RelayLiveSample],
+    confirmed_failed: &HashSet<String>,
+    unknown_relays: &HashSet<String>,
+    drained_degraded_relays: &mut HashSet<String>,
+) -> Vec<String> {
+    raw_targets
+        .into_iter()
+        .filter(|name| {
+            let has_confirmed_fault = is_relay_confirmed_faulty_for_cleanup(
+                name,
+                samples,
+                confirmed_failed,
+                unknown_relays,
+            );
+            if !has_confirmed_fault {
+                drained_degraded_relays.remove(name);
+            }
+            has_confirmed_fault
+        })
+        .collect()
+}
+
 pub(crate) fn is_live_sample_faulty(sample: &RelayLiveSample) -> bool {
     sample.live_delay_ms.is_none()
         || sample.e2e_blackhole
@@ -2567,10 +2777,112 @@ pub(crate) fn detect_zombie_relays_to_drain_after_tick(
 }
 
 #[derive(Debug, Clone)]
-struct ControllerProxyGroupInfo {
-    now: Option<String>,
-    all: Vec<String>,
-    dialer_proxy: Option<String>,
+pub(super) struct ControllerProxyGroupInfo {
+    pub(super) now: Option<String>,
+    /// True ONLY when `now` is absent, `null`, or a JSON string (distinguishes a valid headless
+    /// Mihomo `load-balance` group from a malformed non-string `now` field).
+    pub(super) now_valid: bool,
+    pub(super) all: Vec<String>,
+    /// True ONLY when the controller JSON contained a valid `all` array of non-empty strings.
+    pub(super) all_valid: bool,
+    pub(super) dialer_proxy: Option<String>,
+    /// True ONLY when `dialer-proxy` is absent, `null`, or a JSON string (distinguishes valid
+    /// "no global dialer" from a malformed non-string field type).
+    pub(super) dialer_proxy_valid: bool,
+}
+
+/// Unified semantic-consistency predicate for a Mihomo proxy group response:
+/// - `all` must be a valid array of non-empty strings (`all_valid`);
+/// - `now` must not be malformed (`now_valid` — permits absent/`null` for headless `load-balance`
+///   groups while rejecting non-string types like numbers/objects);
+/// - whenever a concrete/named `now` head is advertised, that `now` MUST appear inside `all`
+///   (catching self-contradictory snapshots such as `now=C, all=[A]` or `now=A, all=[]`).
+pub(super) fn group_members_semantically_consistent(info: &ControllerProxyGroupInfo) -> bool {
+    info.all_valid
+        && info.now_valid
+        && info
+            .now
+            .as_deref()
+            .is_none_or(|head| info.all.iter().any(|member| member == head))
+}
+
+fn parse_controller_proxy_group_body(body: &serde_json::Value) -> Option<ControllerProxyGroupInfo> {
+    let obj = body.as_object()?;
+    let (now, now_valid) = match obj.get("now") {
+        None | Some(serde_json::Value::Null) => (None, true),
+        Some(serde_json::Value::String(raw)) => {
+            let trimmed = raw.trim();
+            let val = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            (val, true)
+        }
+        Some(_) => (None, false),
+    };
+    let (all, all_valid) = match obj.get("all").and_then(serde_json::Value::as_array) {
+        Some(arr) => {
+            let mut parsed = Vec::with_capacity(arr.len());
+            let mut valid = true;
+            for item in arr {
+                match item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(s) => parsed.push(s.to_string()),
+                    None => {
+                        valid = false;
+                    }
+                }
+            }
+            (parsed, valid)
+        }
+        None => (Vec::new(), false),
+    };
+    let (dialer_proxy, dialer_proxy_valid) = match obj.get("dialer-proxy") {
+        None | Some(serde_json::Value::Null) => (None, true),
+        Some(serde_json::Value::String(raw)) => {
+            let trimmed = raw.trim();
+            let val = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            (val, true)
+        }
+        Some(_) => (None, false),
+    };
+    Some(ControllerProxyGroupInfo {
+        now,
+        now_valid,
+        all,
+        all_valid,
+        dialer_proxy,
+        dialer_proxy_valid,
+    })
+}
+
+/// Returns `true` when the destination auto-pool (`PREACCEL_FALLBACK_GROUP` and any referenced
+/// nested `PREACCEL_LB_GROUP`) does NOT provide a structurally valid AND semantically self-consistent
+/// member list (unreadable, malformed element/`now` types, empty member list, or advertising a
+/// current head `now` missing from its own `all` array). Note: Mihomo `load-balance` groups
+/// legitimately have no single `now` (`now == None && now_valid == true`), which is accepted when
+/// `all` is valid and lists at least one concrete relay; malformed non-string `now` (`now_valid ==
+/// false`) or self-contradictory `now ∉ all` is rejected fail-closed.
+fn fallback_pool_coverage_incomplete(
+    fallback_info: Option<&ControllerProxyGroupInfo>,
+    lb_info: Option<&ControllerProxyGroupInfo>,
+) -> bool {
+    let Some(fb) = fallback_info else {
+        return true;
+    };
+    if !group_members_semantically_consistent(fb) || fb.all.is_empty() {
+        return true;
+    }
+    let mentions_lb = fb.now.as_deref() == Some(PREACCEL_LB_GROUP)
+        || fb.all.iter().any(|member| member == PREACCEL_LB_GROUP);
+    if mentions_lb {
+        let Some(lb) = lb_info else {
+            return true;
+        };
+        if !group_members_semantically_consistent(lb) {
+            return true;
+        }
+        if !lb.all.iter().any(|member| !is_control_proxy_entry(member)) {
+            return true;
+        }
+    }
+    false
 }
 
 async fn fetch_controller_proxy_group(
@@ -2591,31 +2903,7 @@ async fn fetch_controller_proxy_group(
         return None;
     }
     let body = resp.json::<serde_json::Value>().await.ok()?;
-    let now = body
-        .get("now")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let all = body
-        .get("all")
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let dialer_proxy = body
-        .get("dialer-proxy")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(ToString::to_string);
-    Some(ControllerProxyGroupInfo { now, all, dialer_proxy })
+    parse_controller_proxy_group_body(&body)
 }
 
 async fn select_guard_target_confirmed(
@@ -2719,7 +3007,23 @@ async fn reconcile_selector(
     st.bump_route_selection();
 }
 
-async fn probe_relay_domestic_delay_ms(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DomesticProbeOutcome {
+    Healthy(u64),
+    ConfirmedFailure,
+    Unknown,
+}
+
+impl DomesticProbeOutcome {
+    fn healthy_ms(self) -> Option<u64> {
+        match self {
+            Self::Healthy(ms) => Some(ms),
+            Self::ConfirmedFailure | Self::Unknown => None,
+        }
+    }
+}
+
+async fn probe_relay_domestic_outcome(
     http_client: &reqwest::Client,
     ctrl_host: &str,
     port: u16,
@@ -2727,7 +3031,7 @@ async fn probe_relay_domestic_delay_ms(
     relay_proxy_name: &str,
     probe_url: &str,
     timeout_ms: u64,
-) -> Option<u64> {
+) -> DomesticProbeOutcome {
     let encoded_proxy = commands::percent_encode_path_segment(relay_proxy_name);
     let encoded_url = commands::percent_encode_path_segment(probe_url);
     let expected_status = expected_probe_status_for_url(probe_url);
@@ -2741,14 +3045,46 @@ async fn probe_relay_domestic_delay_ms(
         req = req.bearer_auth(secret);
     }
     match req.send().await {
-        Ok(resp) if resp.status().is_success() => resp
-            .json::<serde_json::Value>()
-            .await
-            .ok()
-            .and_then(|v| v.get("delay").and_then(serde_json::Value::as_u64))
-            .filter(|&delay| delay > 0),
-        _ => None,
+        Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+            Ok(v) => match v.get("delay").and_then(serde_json::Value::as_u64) {
+                Some(delay) if delay > 0 => DomesticProbeOutcome::Healthy(delay),
+                Some(_) => DomesticProbeOutcome::ConfirmedFailure,
+                None => DomesticProbeOutcome::Unknown,
+            },
+            Err(_) => DomesticProbeOutcome::Unknown,
+        },
+        Ok(resp)
+            if matches!(
+                resp.status().as_u16(),
+                408 | 500 | 502 | 503 | 504
+            ) =>
+        {
+            DomesticProbeOutcome::ConfirmedFailure
+        }
+        Ok(_) | Err(_) => DomesticProbeOutcome::Unknown,
     }
+}
+
+async fn probe_relay_domestic_delay_ms(
+    http_client: &reqwest::Client,
+    ctrl_host: &str,
+    port: u16,
+    secret: &str,
+    relay_proxy_name: &str,
+    probe_url: &str,
+    timeout_ms: u64,
+) -> Option<u64> {
+    probe_relay_domestic_outcome(
+        http_client,
+        ctrl_host,
+        port,
+        secret,
+        relay_proxy_name,
+        probe_url,
+        timeout_ms,
+    )
+    .await
+    .healthy_ms()
 }
 
 /// Synchronize the enabled domestic pre-acceleration relay `host:port` endpoints from SQLite into
@@ -2808,10 +3144,10 @@ async fn collect_relay_endpoints_with_dns(relays: &[PreAccelRelay]) -> (HashSet<
 }
 
 /// Low-overhead runtime domestic pre-acceleration health check executed inside the strategy
-/// watchdog loop. Returns a [`PreAccelGuardTickOutcome`] indicating whether a faulty relay was
-/// mitigated (so the watchdog can clear same-tick storm alerts and avoid blaming overseas nodes).
+/// watchdog loop. Guarantees that any dispatched single-flight `RelayWaveTicket` ALWAYS receives a
+/// synchronous `WaveReviewReceipt` on every return path (eliminating in-flight deadlocks).
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn maybe_run_preaccel_guard_tick(
+pub(super) async fn maybe_run_preaccel_guard_tick_with_wave(
     app_h: &tauri::AppHandle,
     st: &AppState,
     cfg: &AppConfig,
@@ -2824,9 +3160,99 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     requested: Option<&super::chain_runtime::CrossCloudTarget>,
     relay_dial_alerts: &HashMap<String, RelayDialAlert>,
     suspect_e2e_entry: Option<crate::commands::PendingPreAccelSuspectE2e>,
+    due_wave_ticket: Option<&super::relay_wave_book::RelayWaveTicket>,
     health_recheck_epoch: Option<u64>,
     high_throughput: bool,
     guard_state: &mut PreAccelGuardState,
+) -> PreAccelGuardTickReport {
+    let mut wave_review: Option<super::relay_wave_book::WaveReviewReceipt> = None;
+    let mut wave_probe_started = false;
+    let mut forced_cloud_review_verified_healthy = false;
+    let outcome = maybe_run_preaccel_guard_tick_inner(
+        app_h,
+        st,
+        cfg,
+        http_client,
+        ctrl_host,
+        controller_port,
+        secret,
+        has_pending_storms,
+        force_cross_cloud,
+        requested,
+        relay_dial_alerts,
+        suspect_e2e_entry,
+        due_wave_ticket,
+        health_recheck_epoch,
+        high_throughput,
+        guard_state,
+        &mut wave_review,
+        &mut wave_probe_started,
+        &mut forced_cloud_review_verified_healthy,
+    )
+    .await;
+    if matches!(
+        outcome,
+        PreAccelGuardTickOutcome::MitigatedFaultyRelay
+            | PreAccelGuardTickOutcome::FaultyRelayObserved
+            | PreAccelGuardTickOutcome::SmoothRestored
+    ) {
+        forced_cloud_review_verified_healthy = false;
+    }
+    if let Some(ticket) = due_wave_ticket
+        && wave_review.is_none()
+    {
+        use super::relay_wave_book::{WaveReviewObservation, WaveReviewReceipt};
+        let fallback_obs = match outcome {
+            PreAccelGuardTickOutcome::MitigatedFaultyRelay
+            | PreAccelGuardTickOutcome::FaultyRelayObserved => WaveReviewObservation::RelayFault {
+                active_relay_name: guard_state
+                    .last_observed_actual_relay
+                    .clone()
+                    .unwrap_or_else(|| "mitigated-relay".to_string()),
+            },
+            _ if !cfg.preaccel.enabled || !cfg.preaccel.auto_failover => {
+                WaveReviewObservation::Untested {
+                    reason: "preaccel_disabled",
+                }
+            }
+            _ => WaveReviewObservation::Busy {
+                probe_started: wave_probe_started,
+            },
+        };
+        wave_review = Some(WaveReviewReceipt {
+            ticket_seq: ticket.ticket_seq,
+            at: Instant::now(),
+            observation: fallback_obs,
+        });
+    }
+    PreAccelGuardTickReport {
+        outcome,
+        wave_review,
+        forced_cloud_review_verified_healthy,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maybe_run_preaccel_guard_tick_inner(
+    app_h: &tauri::AppHandle,
+    st: &AppState,
+    cfg: &AppConfig,
+    http_client: &reqwest::Client,
+    ctrl_host: &str,
+    controller_port: u16,
+    secret: &str,
+    has_pending_storms: bool,
+    force_cross_cloud: bool,
+    requested: Option<&super::chain_runtime::CrossCloudTarget>,
+    relay_dial_alerts: &HashMap<String, RelayDialAlert>,
+    suspect_e2e_entry: Option<crate::commands::PendingPreAccelSuspectE2e>,
+    due_wave_ticket: Option<&super::relay_wave_book::RelayWaveTicket>,
+    health_recheck_epoch: Option<u64>,
+    high_throughput: bool,
+    guard_state: &mut PreAccelGuardState,
+    wave_review_out: &mut Option<super::relay_wave_book::WaveReviewReceipt>,
+    wave_probe_started_out: &mut bool,
+    forced_verified_healthy_out: &mut bool,
 ) -> PreAccelGuardTickOutcome {
     let has_health_recheck_request = health_recheck_epoch.is_some();
     guard_state.cross_cloud_retry_pending = false;
@@ -2880,26 +3306,29 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             }
         }
     }
+    let has_due_wave_ticket = due_wave_ticket.is_some();
+    let wave_ticket_due = has_due_wave_ticket && !high_throughput;
     let suspect_e2e_due = has_suspect_e2e_request
         && !high_throughput
         && guard_state.last_suspect_e2e_check_at.is_none_or(|prev| {
             now.saturating_duration_since(prev) >= PREACCEL_GUARD_SUSPECT_E2E_MIN_INTERVAL
         });
-    let ordinary_due = should_run_preaccel_guard_check_with_signals(
-        cfg.preaccel.enabled,
-        cfg.preaccel.auto_failover,
-        has_pending_storms,
-        has_relay_dial_alerts,
-        has_suspect_e2e_request,
-        has_health_recheck_request,
-        high_throughput,
-        guard_state.degraded_to_direct_by_guard,
-        guard_state.last_check_at,
-        guard_state.last_storm_check_at,
-        guard_state.last_relay_dial_check_at,
-        guard_state.last_suspect_e2e_check_at,
-        now,
-    );
+    let ordinary_due = wave_ticket_due
+        || should_run_preaccel_guard_check_with_signals(
+            cfg.preaccel.enabled,
+            cfg.preaccel.auto_failover,
+            has_pending_storms,
+            has_relay_dial_alerts,
+            has_suspect_e2e_request,
+            has_health_recheck_request,
+            high_throughput,
+            guard_state.degraded_to_direct_by_guard,
+            guard_state.last_check_at,
+            guard_state.last_storm_check_at,
+            guard_state.last_relay_dial_check_at,
+            guard_state.last_suspect_e2e_check_at,
+            now,
+        );
     let fast_review = force_cross_cloud || has_relay_dial_alerts;
     let controller = cross_cloud::Controller {
         client: http_client,
@@ -2931,7 +3360,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         return PreAccelGuardTickOutcome::Noop;
     }
     if fast_review && !guard_state.degraded_to_direct_by_guard {
-        let forced_outcome = cross_cloud::run_forced_tick(
+        let forced_report = cross_cloud::run_forced_tick(
             app_h,
             st,
             cfg,
@@ -2941,6 +3370,8 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             guard_state,
         )
         .await;
+        let forced_outcome = forced_report.outcome;
+        *forced_verified_healthy_out = forced_report.verified_healthy_for_request;
         // If forced cross-cloud review definitively concluded without switching or pending retry
         // while an ordinary check is due, fall through so domestic 204 / DegradeToDirect is never
         // starved during all-relay outages.
@@ -3014,6 +3445,10 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         requeue_transient_signals();
         return PreAccelGuardTickOutcome::Noop;
     };
+    if !group_members_semantically_consistent(&select_info) {
+        requeue_transient_signals();
+        return PreAccelGuardTickOutcome::Noop;
+    }
     let Some(select_target) = select_info.now else {
         requeue_transient_signals();
         return PreAccelGuardTickOutcome::Noop;
@@ -3027,9 +3462,17 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         PREACCEL_FALLBACK_GROUP,
     )
     .await;
+    let fallback_members_complete = fallback_info
+        .as_ref()
+        .is_some_and(group_members_semantically_consistent);
+    if select_target == PREACCEL_FALLBACK_GROUP && !fallback_members_complete {
+        requeue_transient_signals();
+        return PreAccelGuardTickOutcome::Noop;
+    }
     let fallback_now_raw = fallback_info.as_ref().and_then(|info| info.now.clone());
     let fallback_order: Vec<String> = fallback_info
         .as_ref()
+        .filter(|info| group_members_semantically_consistent(info))
         .map(|info| {
             info.all
                 .iter()
@@ -3041,9 +3484,11 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     let fallback_is_lb = fallback_now_raw.as_deref() == Some(PREACCEL_LB_GROUP);
     let fallback_contains_lb = fallback_info
         .as_ref()
+        .filter(|info| group_members_semantically_consistent(info))
         .is_some_and(|info| info.all.iter().any(|name| name == PREACCEL_LB_GROUP));
 
-    let lb_members: Vec<String> = if fallback_is_lb || fallback_contains_lb {
+    let active_is_lb = select_target == PREACCEL_FALLBACK_GROUP && fallback_is_lb;
+    let lb_info = if fallback_is_lb || fallback_contains_lb {
         fetch_controller_proxy_group(
             http_client,
             ctrl_host,
@@ -3052,17 +3497,45 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             PREACCEL_LB_GROUP,
         )
         .await
-        .map(|info| {
-            info.all
-                .into_iter()
-                .filter(|name| !is_control_proxy_entry(name))
-                .collect()
-        })
-        .unwrap_or_default()
     } else {
-        Vec::new()
+        None
     };
-    let fallback_lb_unexpanded = fallback_contains_lb && lb_members.is_empty();
+    let (lb_members, lb_members_valid): (Vec<String>, bool) =
+        if fallback_is_lb || fallback_contains_lb {
+            // Require full semantic consistency (`all_valid && now_valid && (now ∈ all if named)`)
+            // so a self-contradictory active LB (`now=C, all=[A]`) or malformed `now` type can
+            // NEVER pass subset-only failure evidence into `DegradeToDirect`!
+            let valid = lb_info
+                .as_ref()
+                .is_some_and(group_members_semantically_consistent);
+            // Only abort the whole tick on unreadable/malformed/contradictory LB when LB is
+            // ACTIVELY carrying traffic (`select_target == PREACCEL_FALLBACK_GROUP && fallback_is_lb`);
+            // when a pinned/single relay is active, keep emergency switch-to-backup unblocked while
+            // marking `fallback_lb_unexpanded = true` to fail-closed on unpin!
+            if active_is_lb && !valid {
+                requeue_transient_signals();
+                return PreAccelGuardTickOutcome::Noop;
+            }
+            let members = lb_info
+                .as_ref()
+                .filter(|info| group_members_semantically_consistent(info))
+                .map(|info| {
+                    info.all
+                        .iter()
+                        .filter(|name| !is_control_proxy_entry(name))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            (members, valid)
+        } else {
+            (Vec::new(), true)
+        };
+    // Destination auto-pool coverage is incomplete whenever `PREACCEL_FALLBACK_GROUP`'s member
+    // list could not be validly read, omits its own advertised `now` head (e.g. `now=A, all=[]`),
+    // OR references LB whose member list is unreadable, malformed, omits its own `now`, or empty.
+    let fallback_lb_unexpanded =
+        fallback_pool_coverage_incomplete(fallback_info.as_ref(), lb_info.as_ref());
 
     let all_concrete_relays: Vec<String> = select_info
         .all
@@ -3106,6 +3579,8 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
 
     let relay_lookup = build_compiled_relay_lookup(&enabled_relays);
     let mut samples: Vec<RelayLiveSample> = Vec::with_capacity(relay_names.len());
+    let mut confirmed_failed_domestic_relays: HashSet<String> = HashSet::new();
+    let mut unknown_domestic_relays: HashSet<String> = HashSet::new();
     for chunk in relay_names.chunks(4) {
         if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst) {
             requeue_transient_signals();
@@ -3118,7 +3593,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             let sec = secret.to_string();
             let url = probe_url.to_string();
             batch.spawn(async move {
-                let delay = probe_relay_domestic_delay_ms(
+                let outcome = probe_relay_domestic_outcome(
                     &client,
                     &host,
                     controller_port,
@@ -3128,17 +3603,27 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     PREACCEL_GUARD_PROBE_TIMEOUT_MS,
                 )
                 .await;
-                (idx, proxy_name, delay)
+                (idx, proxy_name, outcome)
             });
         }
-        let mut results: Vec<(usize, String, Option<u64>)> = Vec::with_capacity(chunk.len());
+        let mut results: Vec<(usize, String, DomesticProbeOutcome)> = Vec::with_capacity(chunk.len());
         while let Some(joined) = batch.join_next().await {
             if let Ok(item) = joined {
                 results.push(item);
             }
         }
         results.sort_by_key(|(idx, _, _)| *idx);
-        for (_, proxy_name, live_delay_ms) in results {
+        for (_, proxy_name, outcome) in results {
+            let live_delay_ms = outcome.healthy_ms();
+            match outcome {
+                DomesticProbeOutcome::ConfirmedFailure => {
+                    confirmed_failed_domestic_relays.insert(proxy_name.clone());
+                }
+                DomesticProbeOutcome::Unknown => {
+                    unknown_domestic_relays.insert(proxy_name.clone());
+                }
+                DomesticProbeOutcome::Healthy(_) => {}
+            }
             let matched = relay_lookup.get(&proxy_name).copied();
             samples.push(RelayLiveSample {
                 proxy_name,
@@ -3180,7 +3665,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             requeue_transient_signals();
             return PreAccelGuardTickOutcome::Noop;
         }
-        if let Some(retry_ms) = probe_relay_domestic_delay_ms(
+        match probe_relay_domestic_outcome(
             http_client,
             ctrl_host,
             controller_port,
@@ -3191,12 +3676,29 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         )
         .await
         {
-            tracing::info!(
-                relay = %active_name,
-                retry_ms,
-                "active domestic preaccel relay recovered on 800ms retry-before-penalize check"
-            );
-            active_sample.live_delay_ms = Some(retry_ms);
+            DomesticProbeOutcome::Healthy(retry_ms) => {
+                tracing::info!(
+                    relay = %active_name,
+                    retry_ms,
+                    "active domestic preaccel relay recovered on 800ms retry-before-penalize check"
+                );
+                active_sample.live_delay_ms = Some(retry_ms);
+                confirmed_failed_domestic_relays.remove(active_name);
+                unknown_domestic_relays.remove(active_name);
+            }
+            DomesticProbeOutcome::ConfirmedFailure => {
+                // Keep in `confirmed_failed_domestic_relays` ONLY if the initial probe also
+                // explicitly confirmed failure (2/2 confirmed failure). If the initial probe was
+                // `Unknown` (1/2 unknown + 1/2 failed), keep it in `unknown_domestic_relays` so
+                // neither DegradeToDirect nor Hold promotes unconfirmed evidence to global fault.
+                if confirmed_failed_domestic_relays.contains(active_name) {
+                    unknown_domestic_relays.remove(active_name);
+                }
+            }
+            DomesticProbeOutcome::Unknown => {
+                confirmed_failed_domestic_relays.remove(active_name);
+                unknown_domestic_relays.insert(active_name.to_string());
+            }
         }
     }
 
@@ -3234,7 +3736,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                 requeue_transient_signals();
                 return PreAccelGuardTickOutcome::Noop;
             }
-            let recheck_ms = probe_relay_domestic_delay_ms(
+            match probe_relay_domestic_outcome(
                 http_client,
                 ctrl_host,
                 controller_port,
@@ -3243,11 +3745,24 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                 probe_url,
                 PREACCEL_GUARD_PROBE_TIMEOUT_MS,
             )
-            .await;
-            if recheck_ms.is_none()
-                || recheck_ms.is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS)
+            .await
             {
-                prev_sample.live_delay_ms = recheck_ms;
+                DomesticProbeOutcome::Healthy(ms) => {
+                    if ms >= PREACCEL_GUARD_HIGH_LATENCY_MS {
+                        prev_sample.live_delay_ms = Some(ms);
+                    }
+                }
+                DomesticProbeOutcome::ConfirmedFailure => {
+                    prev_sample.live_delay_ms = None;
+                    confirmed_failed_domestic_relays.insert(prev_name.to_string());
+                    unknown_domestic_relays.remove(prev_name);
+                }
+                DomesticProbeOutcome::Unknown => {
+                    // Never collapse `Unknown` into `live_delay_ms = None` on an otherwise
+                    // healthy demoted relay; record it as unconfirmed so Hold cannot falsely
+                    // escalate to `FaultyRelayObserved`.
+                    unknown_domestic_relays.insert(prev_name.to_string());
+                }
             }
         }
     }
@@ -3271,8 +3786,25 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     let mut suspect_e2e_completed = false;
     let mut pending_suspect_e2e_hold_log: Option<String> = None;
     let mut pending_ordinary_inhibit: Option<(String, Vec<String>, Instant)> = None;
+    let mut pending_wave_relay_fault: Option<super::relay_wave_book::WaveReviewReceipt> = None;
     let mut e2e_verified_backup = None;
     let mut e2e_config_guard = None;
+    let degraded_direct_effective = select_target.eq_ignore_ascii_case("DIRECT")
+        || (select_target == PREACCEL_FALLBACK_GROUP
+            && fallback_now_raw
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("DIRECT")));
+    if degraded_direct_effective
+        && let Some(ticket) = due_wave_ticket
+    {
+        *wave_review_out = Some(super::relay_wave_book::WaveReviewReceipt {
+            ticket_seq: ticket.ticket_seq,
+            at: Instant::now(),
+            observation: super::relay_wave_book::WaveReviewObservation::Untested {
+                reason: "degraded_to_direct",
+            },
+        });
+    }
     if let Some(active_name) = provisional_active_name.as_deref()
         && let Some(&active_relay) = relay_lookup.get(active_name)
     {
@@ -3299,7 +3831,64 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         } else {
             guard_state.last_departed_relay.as_deref()
         };
-        if should_allow_active_relay_e2e_verify_with_departed(
+        let active_sample = samples
+            .iter()
+            .find(|sample| sample.proxy_name == active_name);
+        let active_domestic_ok = active_sample.is_some_and(|s| s.live_delay_ms.is_some());
+        let active_already_blackholed = active_sample.is_some_and(|s| s.e2e_blackhole);
+        let any_other_domestic_ok = samples
+            .iter()
+            .any(|s| s.proxy_name != active_name && s.live_delay_ms.is_some());
+        // Strict carrier-identity + non-LB guard: if Mihomo internal `PREACCEL_FALLBACK_GROUP`
+        // drifted to a different concrete relay (or entered LB) since the wave was sampled, retire
+        // the stale ticket immediately as `Untested("relay_carrier_drifted")` instead of probing
+        // or blaming a different relay.
+        let wave_carrier_matches = due_wave_ticket.is_some_and(|ticket| {
+            !fallback_is_lb
+                && cross_cloud::wave_route_fingerprint_matches_relay(
+                    &ticket.key.route_fingerprint,
+                    active_relay,
+                    active_name,
+                )
+        });
+        let run_wave_ticket_verify =
+            wave_ticket_due && wave_carrier_matches && active_domestic_ok && !active_already_blackholed;
+        if let Some(ticket) = due_wave_ticket
+            && wave_ticket_due
+            && !run_wave_ticket_verify
+        {
+            if !wave_carrier_matches {
+                *wave_review_out = Some(super::relay_wave_book::WaveReviewReceipt {
+                    ticket_seq: ticket.ticket_seq,
+                    at: Instant::now(),
+                    observation: super::relay_wave_book::WaveReviewObservation::Untested {
+                        reason: "relay_carrier_drifted",
+                    },
+                });
+            } else if active_already_blackholed
+                || (confirmed_failed_domestic_relays.contains(active_name) && any_other_domestic_ok)
+            {
+                // Defer publishing `RelayFault` until lock/version/route confirmation passes below.
+                pending_wave_relay_fault = Some(super::relay_wave_book::WaveReviewReceipt {
+                    ticket_seq: ticket.ticket_seq,
+                    at: Instant::now(),
+                    observation: super::relay_wave_book::WaveReviewObservation::RelayFault {
+                        active_relay_name: active_name.to_string(),
+                    },
+                });
+            } else {
+                // Missing sample, unknown transport/decode probe outcome, or all-relay outage:
+                // report retryable `Busy` instead of upgrading unknown results to `RelayFault`.
+                *wave_review_out = Some(super::relay_wave_book::WaveReviewReceipt {
+                    ticket_seq: ticket.ticket_seq,
+                    at: Instant::now(),
+                    observation: super::relay_wave_book::WaveReviewObservation::Busy {
+                        probe_started: false,
+                    },
+                });
+            }
+        }
+        let ordinary_e2e_eligible = should_allow_active_relay_e2e_verify_with_departed(
             &samples,
             active_name,
             active_endpoint_hit,
@@ -3313,7 +3902,8 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             high_throughput,
             guard_state.last_e2e_verify_at,
             e2e_now,
-        ) {
+        );
+        if run_wave_ticket_verify || ordinary_e2e_eligible {
             let mut ranked = samples.iter().filter(|sample| {
                 sample.proxy_name != active_name && sample.live_delay_ms.is_some()
                     && !sample.e2e_blackhole
@@ -3328,7 +3918,35 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     relay: *relay_lookup.get(&sample.proxy_name)?,
                 })
             }).collect();
+            let healthy_domestic_backup_names: HashSet<String> = ranked
+                .iter()
+                .map(|sample| sample.proxy_name.clone())
+                .collect();
+            let mut effective_run_wave_verify = run_wave_ticket_verify;
+            if effective_run_wave_verify && super::policy::is_watchdog_high_throughput(st) {
+                if let Some(ticket) = due_wave_ticket {
+                    *wave_review_out = Some(super::relay_wave_book::WaveReviewReceipt {
+                        ticket_seq: ticket.ticket_seq,
+                        at: Instant::now(),
+                        observation: super::relay_wave_book::WaveReviewObservation::Busy {
+                            probe_started: false,
+                        },
+                    });
+                }
+                effective_run_wave_verify = false;
+            }
             if backups.is_empty() {
+                if let Some(ticket) = due_wave_ticket
+                    && effective_run_wave_verify
+                {
+                    *wave_review_out = Some(super::relay_wave_book::WaveReviewReceipt {
+                        ticket_seq: ticket.ticket_seq,
+                        at: Instant::now(),
+                        observation: super::relay_wave_book::WaveReviewObservation::Untested {
+                            reason: "no_backup_relay",
+                        },
+                    });
+                }
                 // No viable backup relay to compare right now: still advance suspect-E2E throttle
                 // timestamp so repeated alerts cannot bypass the 180s independent rate limit.
                 if suspect_e2e_due {
@@ -3337,7 +3955,10 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         "国内中转端到端复核跳过：当前无其他可达备选中转可供对照，继续保持现役「{active_name}」"
                     ));
                 }
-            } else if !active_endpoint_hit
+            } else if !effective_run_wave_verify && !ordinary_e2e_eligible {
+                // High-throughput re-check deferred the wave ticket and no ordinary E2E check was due.
+            } else if !effective_run_wave_verify
+                && !active_endpoint_hit
                 && !has_pending_storms
                 && super::policy::is_watchdog_high_throughput(st)
             {
@@ -3372,30 +3993,120 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         )
                     })
                     .collect();
-                let result = cross_cloud::verify_ordinary(
-                    st, cfg, controller, guard_state, &select_target, fallback_now_raw.as_deref(),
-                    cross_cloud::Candidate { name: active_name, relay: active_relay },
-                    &backups, active_endpoint_hit, has_pending_storms, active_throughput_degraded,
-                    suspect_e2e_due,
-                ).await;
+                let mut ran_wave_verify = false;
+                let result = if let Some(ticket) = due_wave_ticket
+                    && effective_run_wave_verify
+                {
+                    ran_wave_verify = true;
+                    if suspect_e2e_due
+                        && let Some(ref pending) = suspect_e2e_entry
+                    {
+                        st.requeue_preaccel_suspect_e2e_entry_with_backoff(
+                            pending.clone(),
+                            Duration::from_secs(15),
+                        );
+                    }
+                    match cross_cloud::verify_wave_ticket(
+                        st,
+                        cfg,
+                        controller,
+                        guard_state,
+                        ticket,
+                        &select_target,
+                        fallback_now_raw.as_deref(),
+                        cross_cloud::Candidate {
+                            name: active_name,
+                            relay: active_relay,
+                        },
+                        &backups,
+                        active_domestic_ok,
+                        &healthy_domestic_backup_names,
+                    )
+                    .await
+                    {
+                        cross_cloud::WaveVerifyResult::RelayBlackhole {
+                            backup,
+                            reference_node_name,
+                            reference_entry_key,
+                            receipt,
+                        } => {
+                            *wave_probe_started_out = true;
+                            // Hold `RelayFault` until lock/version/DB identity checks pass below.
+                            pending_wave_relay_fault = Some(receipt);
+                            cross_cloud::OrdinaryVerifyOutcome::Verified {
+                                backup,
+                                reference_node_name,
+                                reference_entry_key,
+                            }
+                        }
+                        cross_cloud::WaveVerifyResult::Receipt(receipt) => {
+                            if !matches!(
+                                receipt.observation,
+                                super::relay_wave_book::WaveReviewObservation::Busy {
+                                    probe_started: false
+                                } | super::relay_wave_book::WaveReviewObservation::Untested { .. }
+                            ) {
+                                *wave_probe_started_out = true;
+                            }
+                            let mapped = match &receipt.observation {
+                                super::relay_wave_book::WaveReviewObservation::ControlHealthy { .. } => {
+                                    cross_cloud::OrdinaryVerifyOutcome::ControlHealthy
+                                }
+                                super::relay_wave_book::WaveReviewObservation::Busy { .. } => {
+                                    cross_cloud::OrdinaryVerifyOutcome::Busy
+                                }
+                                _ => cross_cloud::OrdinaryVerifyOutcome::Inconclusive,
+                            };
+                            if let super::relay_wave_book::WaveReviewObservation::AllComparedFailed {
+                                compared_count,
+                                ..
+                            } = &receipt.observation
+                            {
+                                pending_suspect_e2e_hold_log = Some(format!(
+                                    "国内中转端到端复核完成：现役中转「{active_name}」与对照中转共 {compared_count} 路国内单跳正常但测同一活跃出口双源全败，排除单边中转故障并回传出口观察"
+                                ));
+                            } else if matches!(
+                                receipt.observation,
+                                super::relay_wave_book::WaveReviewObservation::ControlHealthy { .. }
+                            ) {
+                                pending_suspect_e2e_hold_log = Some(format!(
+                                    "国内中转端到端复核完成：现役中转「{active_name}」经受影响活跃出口双源通畅，保持现役中转并回传出口观察"
+                                ));
+                            }
+                            *wave_review_out = Some(receipt);
+                            mapped
+                        }
+                    }
+                } else {
+                    cross_cloud::verify_ordinary(
+                        st, cfg, controller, guard_state, &select_target, fallback_now_raw.as_deref(),
+                        cross_cloud::Candidate { name: active_name, relay: active_relay },
+                        &backups, active_endpoint_hit, has_pending_storms, active_throughput_degraded,
+                        suspect_e2e_due,
+                    ).await
+                };
                 if st.is_routing_version(version) {
                     match result {
                         cross_cloud::OrdinaryVerifyOutcome::ControlHealthy => {
                             guard_state.last_e2e_verify_at = Some(Instant::now());
-                            suspect_e2e_completed = suspect_e2e_due;
-                            if suspect_e2e_due {
-                                pending_suspect_e2e_hold_log = Some(format!(
-                                    "国内中转端到端复核完成：现役中转「{active_name}」所测参照通畅，继续保持现役"
-                                ));
+                            if !ran_wave_verify {
+                                suspect_e2e_completed = suspect_e2e_due;
+                                if suspect_e2e_due {
+                                    pending_suspect_e2e_hold_log = Some(format!(
+                                        "国内中转端到端复核完成：现役中转「{active_name}」所测参照通畅，继续保持现役"
+                                    ));
+                                }
                             }
                         }
                         cross_cloud::OrdinaryVerifyOutcome::Inconclusive => {
-                            guard_state.last_e2e_verify_at = Some(Instant::now());
-                            suspect_e2e_completed = suspect_e2e_due;
-                            if suspect_e2e_due {
-                                pending_suspect_e2e_hold_log = Some(format!(
-                                    "国内中转端到端复核完成：现役中转「{active_name}」暂未取得可比故障证据，继续观察"
-                                ));
+                            if !ran_wave_verify {
+                                guard_state.last_e2e_verify_at = Some(Instant::now());
+                                suspect_e2e_completed = suspect_e2e_due;
+                                if suspect_e2e_due {
+                                    pending_suspect_e2e_hold_log = Some(format!(
+                                        "国内中转端到端复核完成：现役中转「{active_name}」暂未取得可比故障证据，继续观察"
+                                    ));
+                                }
                             }
                         }
                         cross_cloud::OrdinaryVerifyOutcome::Verified {
@@ -3404,10 +4115,44 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             reference_entry_key,
                         } => {
                             let Ok(config_guard) = st.config_transition_lock.try_lock() else {
+                                if let Some(ticket) = due_wave_ticket
+                                    && !matches!(
+                                        wave_review_out.as_ref().map(|r| &r.observation),
+                                        Some(
+                                            super::relay_wave_book::WaveReviewObservation::Untested { .. }
+                                                | super::relay_wave_book::WaveReviewObservation::Incomplete { .. }
+                                        )
+                                    )
+                                {
+                                    *wave_review_out = Some(super::relay_wave_book::WaveReviewReceipt {
+                                        ticket_seq: ticket.ticket_seq,
+                                        at: Instant::now(),
+                                        observation: super::relay_wave_book::WaveReviewObservation::Busy {
+                                            probe_started: *wave_probe_started_out,
+                                        },
+                                    });
+                                }
                                 requeue_transient_signals();
                                 return PreAccelGuardTickOutcome::Noop;
                             };
                             if !st.is_routing_version(version) {
+                                if let Some(ticket) = due_wave_ticket
+                                    && !matches!(
+                                        wave_review_out.as_ref().map(|r| &r.observation),
+                                        Some(
+                                            super::relay_wave_book::WaveReviewObservation::Untested { .. }
+                                                | super::relay_wave_book::WaveReviewObservation::Incomplete { .. }
+                                        )
+                                    )
+                                {
+                                    *wave_review_out = Some(super::relay_wave_book::WaveReviewReceipt {
+                                        ticket_seq: ticket.ticket_seq,
+                                        at: Instant::now(),
+                                        observation: super::relay_wave_book::WaveReviewObservation::Busy {
+                                            probe_started: *wave_probe_started_out,
+                                        },
+                                    });
+                                }
                                 requeue_transient_signals();
                                 return PreAccelGuardTickOutcome::Noop;
                             }
@@ -3472,6 +4217,16 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                                     relay_id = %active_relay.id,
                                     "skipped publishing stale/unpersisted A/B E2E blackhole result because DB dial identity changed or write failed"
                                 );
+                                pending_wave_relay_fault = None;
+                                if ran_wave_verify && let Some(ticket) = due_wave_ticket {
+                                    *wave_review_out = Some(super::relay_wave_book::WaveReviewReceipt {
+                                        ticket_seq: ticket.ticket_seq,
+                                        at: Instant::now(),
+                                        observation: super::relay_wave_book::WaveReviewObservation::Busy {
+                                            probe_started: true,
+                                        },
+                                    });
+                                }
                                 drop(config_guard);
                             } else {
                                 e2e_config_guard = Some(config_guard);
@@ -3533,7 +4288,8 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         }
                         cross_cloud::OrdinaryVerifyOutcome::Busy => {
                             e2e_ab_skipped_busy = active_endpoint_hit;
-                            if suspect_e2e_due
+                            if !ran_wave_verify
+                                && suspect_e2e_due
                                 && let Some(ref pending) = suspect_e2e_entry
                             {
                                 st.requeue_preaccel_suspect_e2e_entry_with_backoff(
@@ -3542,6 +4298,17 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                                 );
                             }
                         }
+                    }
+                } else if ran_wave_verify {
+                    pending_wave_relay_fault = None;
+                    if let Some(ticket) = due_wave_ticket {
+                        *wave_review_out = Some(super::relay_wave_book::WaveReviewReceipt {
+                            ticket_seq: ticket.ticket_seq,
+                            at: Instant::now(),
+                            observation: super::relay_wave_book::WaveReviewObservation::Busy {
+                                probe_started: true,
+                            },
+                        });
                     }
                 }
             }
@@ -3555,9 +4322,31 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         }
     }
 
+    let defer_wave_review_on_abort = |wave_review_out: &mut Option<super::relay_wave_book::WaveReviewReceipt>,
+                                      wave_probe_started: bool| {
+        if let Some(ticket) = due_wave_ticket
+            && !matches!(
+                wave_review_out.as_ref().map(|r| &r.observation),
+                Some(
+                    super::relay_wave_book::WaveReviewObservation::Untested { .. }
+                        | super::relay_wave_book::WaveReviewObservation::Incomplete { .. }
+                )
+            )
+        {
+            *wave_review_out = Some(super::relay_wave_book::WaveReviewReceipt {
+                ticket_seq: ticket.ticket_seq,
+                at: Instant::now(),
+                observation: super::relay_wave_book::WaveReviewObservation::Busy {
+                    probe_started: wave_probe_started,
+                },
+            });
+        }
+    };
+
     if st.shutting_down.load(Ordering::SeqCst) || st.probe_running.load(Ordering::SeqCst)
         || !st.is_routing_version(version)
     {
+        defer_wave_review_on_abort(wave_review_out, *wave_probe_started_out);
         requeue_transient_signals();
         return PreAccelGuardTickOutcome::Noop;
     }
@@ -3566,13 +4355,14 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     // already-overdue 45s `last_check_at` too so fall-through in `should_run_preaccel_guard_check_with_signals`
     // can NEVER bypass the 10s storm/relay-dial flood throttle).
     let probe_done_at = Instant::now();
-    record_preaccel_guard_check_timestamps(
+    record_preaccel_guard_check_timestamps_with_wave(
         guard_state,
         has_pending_storms,
         has_relay_dial_alerts,
         has_health_recheck_request,
         suspect_e2e_due,
         suspect_e2e_completed,
+        has_due_wave_ticket,
         e2e_ab_skipped_busy,
         probe_done_at,
     );
@@ -3597,7 +4387,8 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         fallback_group_now: resolved_fallback_now,
         samples,
     };
-    st.chain_runtime.update_relay_health(&snapshot);
+    st.chain_runtime
+        .update_relay_health_with_unknown(&snapshot, &unknown_domestic_relays);
 
     // Publish live relay health FIRST, then edge-trigger an expedited background real throughput
     // recovery check ONCE when every reachable domestic relay transitions into throughput-degraded
@@ -3694,12 +4485,53 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         suppress_subcase_3c_blind_switch,
         &inhibited_return_relay_names,
     );
+    // Never degrade the entire domestic pool to DIRECT when the active relay's probe is merely
+    // `Unknown` (unconfirmed local controller/transport error), when zero relays explicitly
+    // confirmed failure while `Unknown` results exist, OR when the active concrete relay lacks any
+    // positive sampled fault evidence!
+    if matches!(&decision, PreAccelGuardDecision::DegradeToDirect { .. })
+        && (should_block_degrade_to_direct_on_unknown(
+            snapshot.effective_relay_name.as_deref(),
+            &confirmed_failed_domestic_relays,
+            &unknown_domestic_relays,
+        ) || should_block_degrade_to_direct_without_active_fault(
+            snapshot.effective_relay_name.as_deref(),
+            &snapshot.samples,
+            &confirmed_failed_domestic_relays,
+            &unknown_domestic_relays,
+        ) || should_block_degrade_to_direct_for_active_lb(
+            active_is_lb,
+            lb_members_valid,
+            &lb_members,
+            &snapshot.samples,
+            &confirmed_failed_domestic_relays,
+            &unknown_domestic_relays,
+        ))
+    {
+        *guard_state = prev_state.clone();
+        decision = PreAccelGuardDecision::Hold;
+    }
+    // Likewise, never force-switch (Subcase 3a) away from an active concrete relay whose ONLY
+    // missing delay came from `DomesticProbeOutcome::Unknown` without independent fault evidence.
+    if let PreAccelGuardDecision::SwitchToBackup { from_target, .. } = &decision
+        && should_block_switch_to_backup_on_unknown(
+            snapshot.effective_relay_name.as_deref(),
+            from_target,
+            &snapshot.samples,
+            &confirmed_failed_domestic_relays,
+            &unknown_domestic_relays,
+        )
+    {
+        *guard_state = prev_state.clone();
+        decision = PreAccelGuardDecision::Hold;
+    }
     if let PreAccelGuardDecision::SwitchToBackup { to_relay, to_relay_delay_ms, .. } = &mut decision
         && e2e_verified_backup.as_ref() != Some(to_relay)
         && snapshot.effective_relay_name.as_ref() != Some(to_relay)
     {
         if e2e_config_guard.is_some() {
             *guard_state = prev_state;
+            defer_wave_review_on_abort(wave_review_out, *wave_probe_started_out);
             return PreAccelGuardTickOutcome::Noop;
         }
         let Some(verified) = cross_cloud::check_switch_destination(
@@ -3707,6 +4539,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             &prev_state, &relay_lookup, &inhibited_return_relay_names,
         ).await else {
             *guard_state = prev_state;
+            defer_wave_review_on_abort(wave_review_out, *wave_probe_started_out);
             return PreAccelGuardTickOutcome::Noop;
         };
         let verified_identity_ok = relay_lookup.get(&verified).is_some_and(|sampled| {
@@ -3724,6 +4557,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         });
         if !verified_identity_ok {
             *guard_state = prev_state;
+            defer_wave_review_on_abort(wave_review_out, *wave_probe_started_out);
             return PreAccelGuardTickOutcome::Noop;
         }
         if let Some(delay) = snapshot.samples.iter().find(|sample| sample.proxy_name == verified)
@@ -3744,11 +4578,13 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
     } else {
         let Ok(config_guard) = st.config_transition_lock.try_lock() else {
             *guard_state = prev_state;
+            defer_wave_review_on_abort(wave_review_out, *wave_probe_started_out);
             requeue_transient_signals();
             return PreAccelGuardTickOutcome::Noop;
         };
         if !st.is_routing_version(version) {
             *guard_state = prev_state;
+            defer_wave_review_on_abort(wave_review_out, *wave_probe_started_out);
             requeue_transient_signals();
             return PreAccelGuardTickOutcome::Noop;
         }
@@ -3762,7 +4598,40 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             ).await.unwrap_or(false))
     {
         *guard_state = prev_state;
+        defer_wave_review_on_abort(wave_review_out, *wave_probe_started_out);
         return PreAccelGuardTickOutcome::Noop;
+    }
+
+    if let Some(rf) = pending_wave_relay_fault.take() {
+        // Hold skips `_config_guard` above, so re-confirm live routing version and controller
+        // route here before committing a deferred `RelayFault` receipt. If confirmation fails,
+        // abort the stale Hold tick immediately instead of falling through to `FaultyRelayObserved`.
+        let hold_confirmed = if _config_guard.is_some() {
+            true
+        } else {
+            st.is_routing_version(version)
+                && tokio::time::timeout(
+                    Duration::from_millis(750),
+                    controller.confirms_route(&snapshot.select_target, fallback_now_raw.as_deref()),
+                )
+                .await
+                .unwrap_or(false)
+        };
+        if hold_confirmed {
+            *wave_review_out = Some(rf);
+        } else {
+            *guard_state = prev_state;
+            if let Some(ticket) = due_wave_ticket {
+                *wave_review_out = Some(super::relay_wave_book::WaveReviewReceipt {
+                    ticket_seq: ticket.ticket_seq,
+                    at: Instant::now(),
+                    observation: super::relay_wave_book::WaveReviewObservation::Busy {
+                        probe_started: *wave_probe_started_out,
+                    },
+                });
+            }
+            return PreAccelGuardTickOutcome::Noop;
+        }
     }
 
     match &decision {
@@ -3778,11 +4647,16 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                 == Some(snapshot.select_target.as_str());
             let is_global_relay_scope =
                 snapshot.select_target == PREACCEL_FALLBACK_GROUP || is_guard_pinned;
+            // Only treat the active relay as confirmed dead when an explicit domestic failure
+            // (2/2 ConfirmedFailure) or verified E2E blackhole was observed — NEVER promote
+            // `DomesticProbeOutcome::Unknown` to `FaultyRelayObserved`!
             let active_relay_confirmed_dead = snapshot
                 .effective_relay_name
                 .as_deref()
                 .and_then(|name| snapshot.samples.iter().find(|s| s.proxy_name == name))
-                .is_some_and(|s| s.live_delay_ms.is_none() || s.e2e_blackhole);
+                .is_some_and(|s| {
+                    s.e2e_blackhole || confirmed_failed_domestic_relays.contains(&s.proxy_name)
+                });
             let mut drained_any = false;
             let mut observed_global_faulty_relay = active_relay_confirmed_dead;
             if fallback_state_known {
@@ -3813,8 +4687,15 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         &healthy_affinity_relays,
                         is_guard_pinned,
                     );
-                let grace_filtered_relays = filter_hold_drain_targets_for_smooth_return_grace(
+                let confirmed_raw_faulty_relays = filter_unconfirmed_unknown_hold_targets(
                     raw_faulty_relays,
+                    &snapshot.samples,
+                    &confirmed_failed_domestic_relays,
+                    &unknown_domestic_relays,
+                    &mut guard_state.drained_degraded_relays,
+                );
+                let grace_filtered_relays = filter_hold_drain_targets_for_smooth_return_grace(
+                    confirmed_raw_faulty_relays,
                     &snapshot.samples,
                     &mut guard_state.drained_degraded_relays,
                     &smooth_graces,
@@ -3865,13 +4746,24 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     if let Some(prev) = prev_observed_actual_relay
                         .as_deref()
                         .filter(|name| !is_control_proxy_entry(name))
+                        .filter(|name| {
+                            is_relay_confirmed_faulty_for_cleanup(
+                                name,
+                                &snapshot.samples,
+                                &confirmed_failed_domestic_relays,
+                                &unknown_domestic_relays,
+                            )
+                        })
                     {
                         departed_hints.push(prev);
                     }
                     let hard_dead_names: HashSet<String> = snapshot
                         .samples
                         .iter()
-                        .filter(|s| s.live_delay_ms.is_none() || s.e2e_blackhole)
+                        .filter(|s| {
+                            s.e2e_blackhole
+                                || confirmed_failed_domestic_relays.contains(&s.proxy_name)
+                        })
                         .map(|s| s.proxy_name.clone())
                         .collect();
                     let closed = drain_guard_zombie_connections_for_faulty_relays(
@@ -3939,7 +4831,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
             .await
             {
                 Ok(confirmed_inhibit) => {
-                    let (faulty_relays, keep_relay) =
+                    let (raw_faulty_relays, keep_relay) =
                         detect_zombie_relays_to_drain_after_tick_with_context(
                             prev_observed_actual_relay.as_deref(),
                             &mut guard_state.drained_degraded_relays,
@@ -3949,6 +4841,15 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             &healthy_affinity_relays,
                             true,
                         );
+                    // Exclude relays whose only evidence was `Unknown` (or unsampled) from
+                    // storm-reset / zombie-drain / streak-reset attribution lists.
+                    let faulty_relays = filter_unconfirmed_unknown_hold_targets(
+                        raw_faulty_relays,
+                        &snapshot.samples,
+                        &confirmed_failed_domestic_relays,
+                        &unknown_domestic_relays,
+                        &mut guard_state.drained_degraded_relays,
+                    );
                     guard_state.last_observed_actual_relay = Some(to_relay.clone());
                     let mut departed_hints: Vec<&str> = Vec::new();
                     if from_degraded_direct {
@@ -3967,7 +4868,13 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                         .into_iter()
                         .flatten()
                         {
-                            if !departed_hints.contains(&cand) {
+                            if is_relay_confirmed_faulty_for_cleanup(
+                                cand,
+                                &snapshot.samples,
+                                &confirmed_failed_domestic_relays,
+                                &unknown_domestic_relays,
+                            ) && !departed_hints.contains(&cand)
+                            {
                                 departed_hints.push(cand);
                             }
                         }
@@ -4048,7 +4955,16 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     commands::emit_runtime_snapshot(app_h, st);
                     commands::emit_relays_updated(app_h);
                     commands::refresh_tray(app_h, st);
-                    if from_faulty_relay {
+                    let from_confirmed_faulty = from_faulty_relay
+                        && (confirmed_failed_domestic_relays.contains(from_target.as_str())
+                            || snapshot.samples.iter().any(|s| {
+                                s.proxy_name == *from_target
+                                    && (s.e2e_blackhole
+                                        || s.throughput_degraded
+                                        || s.live_delay_ms
+                                            .is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS))
+                            }));
+                    if from_confirmed_faulty {
                         PreAccelGuardTickOutcome::MitigatedFaultyRelay
                     } else {
                         PreAccelGuardTickOutcome::SmoothRestored
@@ -4063,9 +4979,32 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             "运行时看门狗尝试切备（{from_target} -> {to_relay}）失败：{err}"
                         ),
                     );
-                    if from_faulty_relay {
+                    let from_confirmed_faulty = from_faulty_relay
+                        && (confirmed_failed_domestic_relays.contains(from_target.as_str())
+                            || snapshot.samples.iter().any(|s| {
+                                s.proxy_name == *from_target
+                                    && (s.e2e_blackhole
+                                        || s.throughput_degraded
+                                        || s.live_delay_ms
+                                            .is_some_and(|ms| ms >= PREACCEL_GUARD_HIGH_LATENCY_MS))
+                            }));
+                    if from_confirmed_faulty {
                         PreAccelGuardTickOutcome::FaultyRelayObserved
                     } else {
+                        if let Some(ticket) = due_wave_ticket
+                            && matches!(
+                                wave_review_out.as_ref().map(|r| &r.observation),
+                                Some(super::relay_wave_book::WaveReviewObservation::RelayFault { .. })
+                            )
+                        {
+                            *wave_review_out = Some(super::relay_wave_book::WaveReviewReceipt {
+                                ticket_seq: ticket.ticket_seq,
+                                at: Instant::now(),
+                                observation: super::relay_wave_book::WaveReviewObservation::Busy {
+                                    probe_started: *wave_probe_started_out,
+                                },
+                            });
+                        }
                         PreAccelGuardTickOutcome::Noop
                     }
                 }
@@ -4077,7 +5016,7 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
         } => {
             match select_guard_target_confirmed(st, controller, "DIRECT").await {
                 Ok(()) => {
-                    let (faulty_relays, keep_relay) =
+                    let (raw_faulty_relays, keep_relay) =
                         detect_zombie_relays_to_drain_after_tick_with_context(
                             prev_observed_actual_relay.as_deref(),
                             &mut guard_state.drained_degraded_relays,
@@ -4087,6 +5026,15 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                             &healthy_affinity_relays,
                             false,
                         );
+                    // Exclude relays whose only evidence was `Unknown` (never attributing storm
+                    // resets or per-relay drains to an unconfirmed probe error).
+                    let faulty_relays = filter_unconfirmed_unknown_hold_targets(
+                        raw_faulty_relays,
+                        &snapshot.samples,
+                        &confirmed_failed_domestic_relays,
+                        &unknown_domestic_relays,
+                        &mut guard_state.drained_degraded_relays,
+                    );
                     let mut departed_hints: Vec<&str> = Vec::new();
                     for cand in [
                         snapshot
@@ -4101,7 +5049,13 @@ pub(super) async fn maybe_run_preaccel_guard_tick(
                     .into_iter()
                     .flatten()
                     {
-                        if !departed_hints.contains(&cand) {
+                        if is_relay_confirmed_faulty_for_cleanup(
+                            cand,
+                            &snapshot.samples,
+                            &confirmed_failed_domestic_relays,
+                            &unknown_domestic_relays,
+                        ) && !departed_hints.contains(&cand)
+                        {
                             departed_hints.push(cand);
                         }
                     }
@@ -7338,5 +8292,448 @@ mod tests {
         // Repeat resolve is strictly idempotent -> None.
         assert!(rt.resolve_selector(7, "Ali-HZ-443").is_none());
         assert!(rt.pending_selector(7).is_none());
+    }
+
+    #[test]
+    fn hold_and_degrade_to_direct_never_promote_unknown_probe_outcomes_to_global_fault() {
+        let samples = vec![
+            RelayLiveSample {
+                proxy_name: "Relay-A".into(),
+                live_delay_ms: Some(25),
+                throughput_degraded: false,
+                low_down_debouncing: false,
+                e2e_blackhole: false,
+            },
+            RelayLiveSample {
+                proxy_name: "Relay-B".into(),
+                live_delay_ms: None,
+                throughput_degraded: false,
+                low_down_debouncing: false,
+                e2e_blackhole: false,
+            },
+            RelayLiveSample {
+                proxy_name: "Relay-C".into(),
+                live_delay_ms: None,
+                throughput_degraded: false,
+                low_down_debouncing: false,
+                e2e_blackhole: false,
+            },
+        ];
+        let confirmed_failed: HashSet<String> = HashSet::from(["Relay-C".to_string()]);
+        let unknown_relays: HashSet<String> = HashSet::from(["Relay-B".to_string()]);
+        let mut drained: HashSet<String> =
+            HashSet::from(["Relay-B".to_string(), "Relay-C".to_string()]);
+
+        // Idle backup Relay-B with pure Unknown MUST be stripped (and removed from drained set),
+        // while positively confirmed Relay-C remains eligible.
+        let filtered = filter_unconfirmed_unknown_hold_targets(
+            vec!["Relay-B".into(), "Relay-C".into()],
+            &samples,
+            &confirmed_failed,
+            &unknown_relays,
+            &mut drained,
+        );
+        assert_eq!(filtered, vec!["Relay-C".to_string()]);
+        assert!(!drained.contains("Relay-B"));
+        assert!(drained.contains("Relay-C"));
+
+        // DegradeToDirect protection:
+        // 1. All-pool Unknown (confirmed_failed empty) -> blocked.
+        assert!(should_block_degrade_to_direct_on_unknown(
+            Some("Relay-A"),
+            &HashSet::new(),
+            &HashSet::from(["Relay-A".to_string(), "Relay-B".to_string()]),
+        ));
+        // 2. Active relay is Unknown while idle backup Relay-C is ConfirmedFailure -> blocked.
+        assert!(should_block_degrade_to_direct_on_unknown(
+            Some("Relay-B"),
+            &confirmed_failed,
+            &unknown_relays,
+        ));
+        // 2b. Unreadable active relay (`None`) while Unknown exists -> blocked fail-closed!
+        assert!(should_block_degrade_to_direct_on_unknown(
+            None,
+            &confirmed_failed,
+            &unknown_relays,
+        ));
+        // 3. Active relay is ConfirmedFailure (positive control) -> allowed!
+        assert!(!should_block_degrade_to_direct_on_unknown(
+            Some("Relay-C"),
+            &confirmed_failed,
+            &HashSet::new(),
+        ));
+
+        // R6 C/D/F regressions:
+        // 4. Unsampled active relay (e.g. omitted from partial member list) MUST block DegradeToDirect
+        //    and MUST NOT be considered a confirmed faulty cleanup target!
+        assert!(should_block_degrade_to_direct_without_active_fault(
+            Some("Relay-Unsampled"),
+            &samples,
+            &confirmed_failed,
+            &HashSet::new(),
+        ));
+        assert!(!is_relay_confirmed_faulty_for_cleanup(
+            "Relay-Unsampled",
+            &samples,
+            &confirmed_failed,
+            &HashSet::new(),
+        ));
+        assert!(!should_block_degrade_to_direct_without_active_fault(
+            Some("Relay-C"),
+            &samples,
+            &confirmed_failed,
+            &unknown_relays,
+        ));
+
+        // 5. Subcase 3a SwitchToBackup on pure-Unknown, unsampled, OR Unknown + historical
+        //    soft `throughput_degraded` active relay -> blocked; confirmed failure -> allowed.
+        assert!(should_block_switch_to_backup_on_unknown(
+            Some("Relay-B"),
+            "Relay-B",
+            &samples,
+            &confirmed_failed,
+            &unknown_relays,
+        ));
+        assert!(
+            should_block_switch_to_backup_on_unknown(
+                Some("Relay-Unsampled"),
+                "Relay-Unsampled",
+                &samples,
+                &confirmed_failed,
+                &HashSet::new(),
+            ),
+            "unsampled active relay must NOT be force-switched away by Subcase 3a"
+        );
+        let soft_degraded_unknown_samples = vec![RelayLiveSample {
+            proxy_name: "Relay-SoftUnk".into(),
+            live_delay_ms: None,
+            throughput_degraded: true,
+            low_down_debouncing: false,
+            e2e_blackhole: false,
+        }];
+        let soft_unk_set = HashSet::from(["Relay-SoftUnk".to_string()]);
+        assert!(
+            should_block_switch_to_backup_on_unknown(
+                Some("Relay-SoftUnk"),
+                "Relay-SoftUnk",
+                &soft_degraded_unknown_samples,
+                &HashSet::new(),
+                &soft_unk_set,
+            ),
+            "historical soft throughput_degraded MUST NOT authorize Subcase 3a when 204 probe is Unknown"
+        );
+        assert!(!should_block_switch_to_backup_on_unknown(
+            Some("Relay-C"),
+            "Relay-C",
+            &samples,
+            &confirmed_failed,
+            &unknown_relays,
+        ));
+
+        // 5b. Active LB DegradeToDirect protection (R7 P1-3 & R8 P2-1): unexpanded/empty LB, any
+        //     unsampled #9+ LB member, OR an Unknown LB member carrying only soft `throughput_degraded`
+        //     MUST block DegradeToDirect!
+        assert!(should_block_degrade_to_direct_for_active_lb(
+            true,
+            false,
+            &[],
+            &samples,
+            &confirmed_failed,
+            &HashSet::new(),
+        ));
+        assert!(should_block_degrade_to_direct_for_active_lb(
+            true,
+            true,
+            &["Relay-C".to_string(), "Relay-9-Unsampled".to_string()],
+            &samples,
+            &confirmed_failed,
+            &HashSet::new(),
+        ));
+        let mut lb_mixed_samples = samples.clone();
+        lb_mixed_samples.push(soft_degraded_unknown_samples[0].clone());
+        assert!(
+            should_block_degrade_to_direct_for_active_lb(
+                true,
+                true,
+                &["Relay-C".to_string(), "Relay-SoftUnk".to_string()],
+                &lb_mixed_samples,
+                &confirmed_failed,
+                &soft_unk_set,
+            ),
+            "active LB with an Unknown + soft-degraded member MUST block DegradeToDirect"
+        );
+        assert!(!should_block_degrade_to_direct_for_active_lb(
+            true,
+            true,
+            &["Relay-C".to_string()],
+            &samples,
+            &confirmed_failed,
+            &HashSet::new(),
+        ));
+
+        // 5c. End-to-end R8 P1-4 parser -> destination coverage -> unpin decision tests:
+        //     Case 1: `now=A, all=[]` (self-contradictory empty list) -> incomplete -> Hold pin;
+        //     Case 2: `now=A, all=["Relay-B"]` (`now` omitted from `all`) -> incomplete -> Hold pin;
+        //     Case 3: `now=A, all=["Relay-A","Relay-B","Relay-C-Hidden"]` -> complete & contains C -> Hold pin;
+        //     Case 4: `now=A, all=["Relay-A","Relay-B"]` -> complete & excludes C -> RestoreAutoFallback after 2 rounds!
+        let t0 = Instant::now();
+        let pin_snap = PreAccelGuardSnapshot {
+            select_target: "Relay-B".into(),
+            effective_relay_name: Some("Relay-B".into()),
+            fallback_group_now: Some("Relay-A".into()),
+            samples: vec![
+                RelayLiveSample {
+                    proxy_name: "Relay-A".into(),
+                    live_delay_ms: Some(25),
+                    throughput_degraded: false,
+                    low_down_debouncing: false,
+                    e2e_blackhole: false,
+                },
+                RelayLiveSample {
+                    proxy_name: "Relay-B".into(),
+                    live_delay_ms: Some(30),
+                    throughput_degraded: false,
+                    low_down_debouncing: false,
+                    e2e_blackhole: false,
+                },
+            ],
+        };
+        let inhibited_c: HashSet<String> = HashSet::from(["Relay-C-Hidden".to_string()]);
+        let run_unpin_case = |fb_json: serde_json::Value| -> PreAccelGuardDecision {
+            let fb_info = parse_controller_proxy_group_body(&fb_json).expect("valid JSON object");
+            let incomplete = fallback_pool_coverage_incomplete(Some(&fb_info), None);
+            let fb_order: Vec<String> = if fb_info.all_valid {
+                fb_info
+                    .all
+                    .iter()
+                    .filter(|n| !is_control_proxy_entry(n))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut pin_guard = PreAccelGuardState::default();
+            pin_guard.pinned_backup_by_guard = Some("Relay-B".into());
+            pin_guard.last_switch_at = Some(t0 - Duration::from_secs(300));
+            let mut last = PreAccelGuardDecision::Hold;
+            for _ in 0..PREACCEL_GUARD_RECOVERY_ROUNDS {
+                last = pin_guard.evaluate_with_full_context(
+                    &pin_snap,
+                    &fb_order,
+                    &["Relay-A".into(), "Relay-B".into()],
+                    false,
+                    &[],
+                    incomplete,
+                    t0,
+                    None,
+                    true,
+                    false,
+                    &inhibited_c,
+                );
+            }
+            last
+        };
+        assert_eq!(
+            run_unpin_case(serde_json::json!({ "now": "Relay-A", "all": [] })),
+            PreAccelGuardDecision::Hold,
+            "now=A with all=[] is self-contradictory and must retain healthy pin"
+        );
+        assert_eq!(
+            run_unpin_case(serde_json::json!({ "now": "Relay-A", "all": ["Relay-B"] })),
+            PreAccelGuardDecision::Hold,
+            "now=A missing from all=[B] is incomplete and must retain healthy pin"
+        );
+        assert_eq!(
+            run_unpin_case(serde_json::json!({ "now": "Relay-A", "all": ["Relay-A", "Relay-B", "Relay-C-Hidden"] })),
+            PreAccelGuardDecision::Hold,
+            "complete pool containing inhibited C must retain healthy pin"
+        );
+        assert!(
+            matches!(
+                run_unpin_case(serde_json::json!({ "now": "Relay-A", "all": ["Relay-A", "Relay-B"] })),
+                PreAccelGuardDecision::RestoreAutoFallback { .. }
+            ),
+            "complete pool excluding inhibited C with healthy head A must restore auto fallback"
+        );
+
+        // 5d. End-to-end R9 P1 & P2 parser -> semantic consistency -> active LB DIRECT & nested LB unpin:
+        //     - Contradictory active LB (`now="Relay-C-Hidden", all=["Relay-C"]`) -> semantically inconsistent -> blocks DIRECT!
+        //     - Malformed `now` (`now=123, all=["Relay-C"]`) -> `now_valid=false` -> blocks BOTH active LB DIRECT and nested LB unpin!
+        //     - Valid headless Mihomo LB (`all=["Relay-A","Relay-B"]`, no `now` or `now=null`) -> consistent -> allows unpin when clean, allows DIRECT only when every listed member is confirmed hard-failed!
+        let lb_contradict = parse_controller_proxy_group_body(&serde_json::json!({
+            "now": "Relay-9-Hidden",
+            "all": ["Relay-C"]
+        }))
+        .expect("object parses");
+        assert!(!group_members_semantically_consistent(&lb_contradict));
+        assert!(should_block_degrade_to_direct_for_active_lb(
+            true,
+            group_members_semantically_consistent(&lb_contradict),
+            &lb_contradict.all,
+            &samples,
+            &confirmed_failed,
+            &HashSet::new(),
+        ));
+
+        let lb_bad_now = parse_controller_proxy_group_body(&serde_json::json!({
+            "now": 123,
+            "all": ["Relay-C"]
+        }))
+        .expect("object parses");
+        assert!(!lb_bad_now.now_valid);
+        assert!(!group_members_semantically_consistent(&lb_bad_now));
+        assert!(should_block_degrade_to_direct_for_active_lb(
+            true,
+            group_members_semantically_consistent(&lb_bad_now),
+            &lb_bad_now.all,
+            &samples,
+            &confirmed_failed,
+            &HashSet::new(),
+        ));
+
+        let fb_with_lb = parse_controller_proxy_group_body(&serde_json::json!({
+            "now": "Relay-A",
+            "all": ["Relay-A", "Relay-B", PREACCEL_LB_GROUP]
+        }))
+        .expect("object parses");
+        let lb_headless = parse_controller_proxy_group_body(&serde_json::json!({
+            "all": ["Relay-A", "Relay-B"]
+        }))
+        .expect("object parses");
+        let lb_named_ok = parse_controller_proxy_group_body(&serde_json::json!({
+            "now": "Relay-A",
+            "all": ["Relay-A", "Relay-B"]
+        }))
+        .expect("object parses");
+        assert!(
+            fallback_pool_coverage_incomplete(Some(&fb_with_lb), Some(&lb_bad_now)),
+            "malformed non-string LB `now` must mark destination coverage incomplete"
+        );
+        assert!(
+            fallback_pool_coverage_incomplete(Some(&fb_with_lb), Some(&lb_contradict)),
+            "self-contradictory LB `now` not in `all` must mark destination coverage incomplete"
+        );
+        assert!(
+            !fallback_pool_coverage_incomplete(Some(&fb_with_lb), Some(&lb_headless)),
+            "valid headless Mihomo load-balance group (`now` absent) must be accepted as complete"
+        );
+        assert!(
+            !fallback_pool_coverage_incomplete(Some(&fb_with_lb), Some(&lb_named_ok)),
+            "valid named LB head inside `all` must be accepted as complete"
+        );
+
+        // 5e. End-to-end R10 P2 2-round evaluator checks under BOTH empty AND non-empty exit
+        //     inhibition sets: malformed/contradictory nested LB MUST retain healthy pin even
+        //     when exit inhibition set is empty, whereas valid headless (absent or explicit `null`
+        //     `now`) and valid named LB head restore auto-fallback cleanly!
+        let lb_null_now = parse_controller_proxy_group_body(&serde_json::json!({
+            "now": null,
+            "all": ["Relay-A", "Relay-B"]
+        }))
+        .expect("object parses");
+        assert!(lb_null_now.now_valid);
+        assert!(group_members_semantically_consistent(&lb_null_now));
+
+        let run_nested_lb_unpin =
+            |lb_info: &ControllerProxyGroupInfo, inhib: &HashSet<String>| -> PreAccelGuardDecision {
+                let incomplete = fallback_pool_coverage_incomplete(Some(&fb_with_lb), Some(lb_info));
+                let lb_vec: Vec<String> = if group_members_semantically_consistent(lb_info) {
+                    lb_info
+                        .all
+                        .iter()
+                        .filter(|n| !is_control_proxy_entry(n))
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut g = PreAccelGuardState::default();
+                g.pinned_backup_by_guard = Some("Relay-B".into());
+                g.last_switch_at = Some(t0 - Duration::from_secs(300));
+                let mut last = PreAccelGuardDecision::Hold;
+                for _ in 0..PREACCEL_GUARD_RECOVERY_ROUNDS {
+                    last = g.evaluate_with_full_context(
+                        &pin_snap,
+                        &["Relay-A".into(), "Relay-B".into()],
+                        &["Relay-A".into(), "Relay-B".into()],
+                        false,
+                        &lb_vec,
+                        incomplete,
+                        t0,
+                        None,
+                        true,
+                        false,
+                        inhib,
+                    );
+                }
+                last
+            };
+        let empty_inhib = HashSet::new();
+        for inhib in [&empty_inhib, &inhibited_c] {
+            assert_eq!(
+                run_nested_lb_unpin(&lb_bad_now, inhib),
+                PreAccelGuardDecision::Hold,
+                "malformed nested LB now MUST retain healthy pin regardless of inhibition set"
+            );
+            assert_eq!(
+                run_nested_lb_unpin(&lb_contradict, inhib),
+                PreAccelGuardDecision::Hold,
+                "contradictory nested LB now MUST retain healthy pin regardless of inhibition set"
+            );
+            assert!(
+                matches!(
+                    run_nested_lb_unpin(&lb_headless, inhib),
+                    PreAccelGuardDecision::RestoreAutoFallback { .. }
+                ),
+                "valid headless LB (absent `now`) MUST allow healthy restore"
+            );
+            assert!(
+                matches!(
+                    run_nested_lb_unpin(&lb_null_now, inhib),
+                    PreAccelGuardDecision::RestoreAutoFallback { .. }
+                ),
+                "valid headless LB (explicit `null` `now`) MUST allow healthy restore"
+            );
+            assert!(
+                matches!(
+                    run_nested_lb_unpin(&lb_named_ok, inhib),
+                    PreAccelGuardDecision::RestoreAutoFallback { .. }
+                ),
+                "valid named LB head inside `all` MUST allow healthy restore"
+            );
+        }
+
+        // 6. Controller proxy JSON structural validation (R6 F):
+        //    Non-object JSON -> None; malformed non-string dialer-proxy -> dialer_proxy_valid=false;
+        //    absent/null/string dialer-proxy -> dialer_proxy_valid=true; malformed `all` -> all_valid=false.
+        assert!(parse_controller_proxy_group_body(&serde_json::json!(["not", "an", "object"])).is_none());
+        let bad_dialer = parse_controller_proxy_group_body(&serde_json::json!({
+            "now": "A",
+            "all": ["A", "B"],
+            "dialer-proxy": 12345
+        }))
+        .expect("object parses");
+        assert!(!bad_dialer.dialer_proxy_valid);
+        assert!(bad_dialer.all_valid);
+
+        let bad_all = parse_controller_proxy_group_body(&serde_json::json!({
+            "now": "A",
+            "all": ["A", 42],
+            "dialer-proxy": null
+        }))
+        .expect("object parses");
+        assert!(!bad_all.all_valid);
+        assert!(bad_all.dialer_proxy_valid);
+        assert!(bad_all.dialer_proxy.is_none());
+
+        let good_empty_all = parse_controller_proxy_group_body(&serde_json::json!({
+            "now": "A",
+            "all": [],
+            "dialer-proxy": "⚡ 国内预加速入口"
+        }))
+        .expect("object parses");
+        assert!(good_empty_all.all_valid);
+        assert!(good_empty_all.dialer_proxy_valid);
+        assert_eq!(good_empty_all.dialer_proxy.as_deref(), Some("⚡ 国内预加速入口"));
     }
 }

@@ -244,18 +244,27 @@ enum SourceReply {
     Missing,
 }
 
-pub(super) async fn live_control_failed(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LiveControlProbeOutcome {
+    HealthyOrNotDualFailed,
+    DualFailed,
+    Missing,
+}
+
+pub(super) async fn live_control_status(
     client: &Client,
     proxy_url: &str,
     secret: &str,
     deadline: Instant,
-) -> bool {
+) -> LiveControlProbeOutcome {
     let Some(window) = sample_window(time_left(deadline)) else {
-        return false;
+        return LiveControlProbeOutcome::Missing;
     };
-    timeout_at(deadline, compare_sources(client, proxy_url, secret, window))
-        .await
-        .is_ok_and(|(both_ok, _)| both_ok == Some(false))
+    match timeout_at(deadline, compare_sources(client, proxy_url, secret, window)).await {
+        Ok((Some(false), _)) => LiveControlProbeOutcome::DualFailed,
+        Ok((Some(true), _)) => LiveControlProbeOutcome::HealthyOrNotDualFailed,
+        Ok((None, _)) | Err(_) => LiveControlProbeOutcome::Missing,
+    }
 }
 
 async fn compare_sources(

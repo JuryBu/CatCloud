@@ -1024,9 +1024,14 @@ pub(super) fn resolve_node_silent_drop_path_info_by_id(
                         == live_trimmed
                 }) {
                     let fp = crate::commands::preaccel_relay_endpoint_fingerprint(matched);
-                    format!("live:{}@{}={live_trimmed}", matched.id, fp)
+                    format!(
+                        "live:{}@{}#{}={live_trimmed}",
+                        matched.id,
+                        fp,
+                        live_trimmed.len()
+                    )
                 } else {
-                    format!("live_raw:{live_trimmed}")
+                    format!("live_raw#{}={live_trimmed}", live_trimmed.len())
                 }
             }
             LivePreAccelCtrlState::Unavailable => {
@@ -1088,6 +1093,149 @@ pub(super) fn resolve_node_silent_drop_path_info_by_id(
         preaccel_identity_uncertain,
         preaccel_inner_tokens: preaccel_tokens,
         chain_front_inner_tokens: front_tokens,
+    }
+}
+
+/// Structured carrier identity parsed from the `:ri:...` segment of a compiled silent-drop
+/// `route_fingerprint`. Length-prefixed encoding (`#len=name`) guarantees lossless bijective
+/// round-trip even if a relay display name literally contains `:palb:`, `:`, or `=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RouteFingerprintRelayIdentity<'a> {
+    Live {
+        relay_id: &'a str,
+        endpoint_fp: &'a str,
+        proxy_name: &'a str,
+    },
+    LiveRaw {
+        proxy_name: &'a str,
+    },
+    NonSingle(&'a str),
+    Other(&'a str),
+}
+
+fn take_length_prefixed_ri_name(rest: &str) -> Option<&str> {
+    let (len_str, after_eq) = rest.split_once('=')?;
+    let byte_len: usize = len_str.parse().ok()?;
+    if byte_len > after_eq.len() || !after_eq.is_char_boundary(byte_len) {
+        return None;
+    }
+    let name = &after_eq[..byte_len];
+    let tail = &after_eq[byte_len..];
+    if tail.is_empty() || tail.starts_with(":palb:") {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn slice_unprefixed_ri_segment(after_ri: &str) -> &str {
+    if let Some(idx) = after_ri
+        .find(":palb:0:cflb:")
+        .or_else(|| after_ri.find(":palb:1:cflb:"))
+        .or_else(|| after_ri.find(":palb:"))
+    {
+        &after_ri[..idx]
+    } else {
+        after_ri
+    }
+}
+
+/// Extract the exact `:ri:...` carrier identity. Malformed length-prefixed segments return `None`
+/// (fail-closed) instead of falling back to a truncated name.
+pub(super) fn extract_route_fingerprint_relay_identity(
+    route_fingerprint: &str,
+) -> Option<RouteFingerprintRelayIdentity<'_>> {
+    let (_, after_ri) = route_fingerprint.split_once(":ri:")?;
+    if let Some(rest) = after_ri.strip_prefix("live:") {
+        // Production bijective format: `live:{id}@{ep_fp}#{byte_len}={name}:palb:...`
+        let (lhs, after_eq) = rest.split_once('=')?;
+        let (relay_id, ep_and_maybe_len) = lhs.split_once('@')?;
+        if let Some((endpoint_fp, len_str)) = ep_and_maybe_len.rsplit_once('#') {
+            let byte_len: usize = len_str.parse().ok()?;
+            if byte_len > after_eq.len() || !after_eq.is_char_boundary(byte_len) {
+                return None;
+            }
+            let proxy_name = &after_eq[..byte_len];
+            let tail = &after_eq[byte_len..];
+            if !tail.is_empty() && !tail.starts_with(":palb:") {
+                return None;
+            }
+            return Some(RouteFingerprintRelayIdentity::Live {
+                relay_id,
+                endpoint_fp,
+                proxy_name,
+            });
+        }
+        // Legacy/compact test format without `#len`: slice to `:palb:`.
+        let ri_val = slice_unprefixed_ri_segment(after_ri);
+        let rest_legacy = ri_val.strip_prefix("live:")?;
+        let (lhs_legacy, proxy_name) = rest_legacy.split_once('=')?;
+        let (rid, ep) = lhs_legacy.split_once('@')?;
+        return Some(RouteFingerprintRelayIdentity::Live {
+            relay_id: rid,
+            endpoint_fp: ep,
+            proxy_name,
+        });
+    }
+    if let Some(rest) = after_ri.strip_prefix("live_raw#") {
+        let proxy_name = take_length_prefixed_ri_name(rest)?;
+        return Some(RouteFingerprintRelayIdentity::LiveRaw { proxy_name });
+    }
+    let ri_val = slice_unprefixed_ri_segment(after_ri);
+    if let Some(proxy_name) = ri_val.strip_prefix("live_raw:") {
+        Some(RouteFingerprintRelayIdentity::LiveRaw { proxy_name })
+    } else if let Some(kind) = ri_val.strip_prefix("non_single:") {
+        Some(RouteFingerprintRelayIdentity::NonSingle(kind))
+    } else {
+        Some(RouteFingerprintRelayIdentity::Other(ri_val))
+    }
+}
+
+/// Exact structural match verifying whether `route_fingerprint` rides on concrete domestic relay
+/// `relay_name` (and exact `(relay_id, endpoint_fp)` when supplied).
+/// When `relay_id_and_ep.is_some()` (strict endpoint binding required), `LiveRaw` is rejected
+/// because it carries no endpoint/ID proof.
+pub(super) fn route_fingerprint_uses_concrete_relay(
+    route_fingerprint: &str,
+    relay_name: &str,
+    relay_id_and_ep: Option<(&str, &str)>,
+) -> bool {
+    match extract_route_fingerprint_relay_identity(route_fingerprint) {
+        Some(RouteFingerprintRelayIdentity::Live {
+            relay_id,
+            endpoint_fp,
+            proxy_name,
+        }) => {
+            proxy_name == relay_name
+                && relay_id_and_ep.is_none_or(|(id, ep)| relay_id == id && endpoint_fp == ep)
+        }
+        Some(RouteFingerprintRelayIdentity::LiveRaw { proxy_name }) => {
+            relay_id_and_ep.is_none() && proxy_name == relay_name
+        }
+        Some(RouteFingerprintRelayIdentity::NonSingle(_))
+        | Some(RouteFingerprintRelayIdentity::Other(_))
+        | None => false,
+    }
+}
+
+/// Returns `true` when `route_fingerprint` traverses `GlobalPreAccel` (as opposed to independent
+/// `AffinityPreAccel` `pool:[...]` or bare direct `none`), allowing global relay mitigations to
+/// scope cleanup without erasing strikes belonging to independent affinity carriers.
+pub(super) fn route_fingerprint_is_global_preaccel(route_fingerprint: &str) -> bool {
+    match extract_route_fingerprint_relay_identity(route_fingerprint) {
+        Some(RouteFingerprintRelayIdentity::Live { .. })
+        | Some(RouteFingerprintRelayIdentity::LiveRaw { .. })
+        | Some(RouteFingerprintRelayIdentity::NonSingle(_)) => true,
+        Some(RouteFingerprintRelayIdentity::Other(raw)) => {
+            raw.starts_with("unverified:") || raw.starts_with("unverified_pool:")
+        }
+        None => {
+            // Backward compatibility for compact synthetic test fingerprints without `:ri:`.
+            !route_fingerprint.contains(":ri:")
+                && ((route_fingerprint.contains(":pa:") && !route_fingerprint.contains(":pa::"))
+                    || (route_fingerprint.starts_with("pa:")
+                        && !route_fingerprint.starts_with("pa::")))
+        }
     }
 }
 
@@ -2046,24 +2194,35 @@ pub(super) enum PreSwitchGateAction {
 }
 
 /// Evaluate `PreSwitchVerifyOutcome` under `trigger`:
-/// - `L1StallBlackhole` strictly rejects `Inconclusive` (`RejectInconclusiveStrict`), never
-///   failing open into an unverified candidate that may itself be an L1 blackhole.
+/// - `L1StallBlackhole` or any strict-clean recovery caller (such as relay-reviewed silent-drop
+///   `RecoveryOnly` failover) strictly rejects `Inconclusive` (`RejectInconclusiveStrict`), never
+///   failing open into an unverified candidate;
 /// - Emergency outage/storm triggers retain existing clean-history fail-open semantics.
-pub(super) fn evaluate_pre_switch_gate_for_trigger(
+pub(super) fn evaluate_pre_switch_gate_for_trigger_with_strict(
     trigger: WatchdogFailoverTrigger,
+    strict_clean_required: bool,
     outcome: &PreSwitchVerifyOutcome,
 ) -> PreSwitchGateAction {
     match outcome {
         PreSwitchVerifyOutcome::Clean => PreSwitchGateAction::Accept,
         PreSwitchVerifyOutcome::RiskDetected { .. } => PreSwitchGateAction::RejectRisk,
         PreSwitchVerifyOutcome::Inconclusive { .. } => {
-            if matches!(trigger, WatchdogFailoverTrigger::L1StallBlackhole) {
+            if strict_clean_required || matches!(trigger, WatchdogFailoverTrigger::L1StallBlackhole)
+            {
                 PreSwitchGateAction::RejectInconclusiveStrict
             } else {
                 PreSwitchGateAction::AllowInconclusiveEmergency
             }
         }
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn evaluate_pre_switch_gate_for_trigger(
+    trigger: WatchdogFailoverTrigger,
+    outcome: &PreSwitchVerifyOutcome,
+) -> PreSwitchGateAction {
+    evaluate_pre_switch_gate_for_trigger_with_strict(trigger, false, outcome)
 }
 
 /// Guard whether `trigger` is ever permitted to engage `StrictCircuitBreak -> REJECT`.
@@ -2703,6 +2862,7 @@ mod tests {
             chain_front_dropped_count: 0,
             chain_front_prev_established: 0,
             escalated_from_chain_front: false,
+            relay_reviewed: false,
         };
         assert!(
             resolve_silent_drop_override_trigger(
@@ -2727,6 +2887,103 @@ mod tests {
                 Some(WatchdogFailoverTrigger::SilentDropStorm { .. })
             ),
             "exact route_fingerprint match must allow SilentDropStorm override"
+        );
+    }
+
+    #[test]
+    fn route_fingerprint_relay_identity_parser_prevents_colon_equals_prefix_collisions_and_affinity_spill() {
+        let fp_colon = "sess:1:pa:global:ri:live:r1@anytls:443:abc123=阿里云:杭州:palb:0:cflb:0:cf:";
+        let fp_equals = "sess:1:pa:global:ri:live:r2@anytls:443:def456=CN=HK:443:palb:0:cflb:0:cf:";
+        let fp_raw = "sess:1:pa:global:ri:live_raw:阿里云:杭州:palb:0:cflb:0:cf:";
+        let fp_affinity = "sess:1:pa:aff-1:ri:pool:[1:r3@anytls:443:999]:palb:0:cflb:0:cf:";
+
+        assert_eq!(
+            extract_route_fingerprint_relay_identity(fp_colon),
+            Some(RouteFingerprintRelayIdentity::Live {
+                relay_id: "r1",
+                endpoint_fp: "anytls:443:abc123",
+                proxy_name: "阿里云:杭州",
+            })
+        );
+        assert!(route_fingerprint_uses_concrete_relay(
+            fp_colon,
+            "阿里云:杭州",
+            Some(("r1", "anytls:443:abc123"))
+        ));
+        assert!(
+            !route_fingerprint_uses_concrete_relay(fp_colon, "阿里云", None),
+            "prefix relay name before colon MUST NOT match full relay name"
+        );
+        assert!(
+            !route_fingerprint_uses_concrete_relay(fp_equals, "HK", None),
+            "substring after embedded `=` MUST NOT match relay name `CN=HK:443`"
+        );
+        assert!(route_fingerprint_uses_concrete_relay(
+            fp_equals,
+            "CN=HK:443",
+            Some(("r2", "anytls:443:def456"))
+        ));
+        assert!(!route_fingerprint_uses_concrete_relay(fp_raw, "阿里云", None));
+        assert!(route_fingerprint_uses_concrete_relay(
+            fp_raw,
+            "阿里云:杭州",
+            None
+        ));
+        assert!(route_fingerprint_is_global_preaccel(fp_colon));
+        assert!(
+            !route_fingerprint_is_global_preaccel(fp_affinity),
+            "independent affinity pool fingerprint must NOT be treated as global preaccel"
+        );
+        assert!(!route_fingerprint_uses_concrete_relay(
+            fp_affinity,
+            "阿里云:杭州",
+            None
+        ));
+
+        // Bijective length-prefixed encoding handles literal `:palb:0:cflb:` inside relay name
+        // and rejects `LiveRaw` when exact `(id, ep)` binding is requested.
+        let evil_name = "Ali:palb:0:cflb:0:cf:=HZ";
+        let fp_evil = format!(
+            "sess:1:pa:global:ri:live:r9@anytls:443:abc#{}={evil_name}:palb:0:cflb:0:cf:",
+            evil_name.len()
+        );
+        assert_eq!(
+            extract_route_fingerprint_relay_identity(&fp_evil),
+            Some(RouteFingerprintRelayIdentity::Live {
+                relay_id: "r9",
+                endpoint_fp: "anytls:443:abc",
+                proxy_name: evil_name,
+            })
+        );
+        assert!(route_fingerprint_uses_concrete_relay(
+            &fp_evil,
+            evil_name,
+            Some(("r9", "anytls:443:abc"))
+        ));
+        assert!(!route_fingerprint_uses_concrete_relay(&fp_evil, "Ali", None));
+        let fp_raw_prefixed = format!(
+            "sess:1:pa:global:ri:live_raw#{}={evil_name}:palb:0:cflb:0:cf:",
+            evil_name.len()
+        );
+        assert!(route_fingerprint_uses_concrete_relay(
+            &fp_raw_prefixed,
+            evil_name,
+            None
+        ));
+        assert!(
+            !route_fingerprint_uses_concrete_relay(
+                &fp_raw_prefixed,
+                evil_name,
+                Some(("r9", "anytls:443:abc"))
+            ),
+            "LiveRaw must NOT satisfy exact `(id, ep)` carrier binding"
+        );
+        // Truncated/corrupted length prefix fails closed (`None`).
+        assert_eq!(
+            extract_route_fingerprint_relay_identity(
+                "sess:1:pa:global:ri:live:r9@ep#999=short:palb:0:cflb:0:cf:"
+            ),
+            None
         );
     }
 }

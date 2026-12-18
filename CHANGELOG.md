@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Future post-beta iterations will be tracked here.
 
+## [0.3.20] - 2026-12-19
+
+> **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**
+> - **普通 Windows 电脑（Intel / AMD，64 位）**：优先下载 `CatCloud-0.3.20-windows-x64-setup.exe`（安装版）或 `CatCloud-0.3.20-windows-x64-portable.zip`（绿色便携版，解压即用）
+> - **ARM 架构 Windows 笔记本（骁龙等）**：下载 `CatCloud-0.3.20-windows-arm64-setup.exe` 或 `CatCloud-0.3.20-windows-arm64-portable.zip`
+> - **macOS（Apple Silicon M1–M4）**：下载 `CatCloud-0.3.20-macos-aarch64.dmg`；**Intel Mac**：下载 `CatCloud-0.3.20-macos-x64.dmg`
+> - **Linux（x86_64）**：下载 `.AppImage` / `.deb` / `.rpm`；纯终端/软路由环境可下 `catcloud-*` 无头版
+
+### 根治国内预加速伴生静默断流永久免罚盲区、加固复核状态机三态判定与保留未切离断流计数窗
+- **彻底闭环「海外出口批量静默踢流叠加国内预加速」免罚盲区**：
+  - 新增 `RelayWaveBook` 伴生静默断流波次账本：当活跃业务长连接与底层国内中转隧道同秒同步骤降时，按路由代次、路径长度前缀双射指纹与真实中转载体精确登账并驱动跨云 A/B 端到端复核；复核确认国内中转故障或完成旧隧道清理时，仅对称清理该故障中转载体相关账本与停放命中，绝不误伤独立亲和线路。
+  - 当跨云 A/B 复核证实国内中转与独立备线均健康且未发现残留旧隧道时，自动将按 `(cloud_id, node_id)` 分区停放的已确认静默断流命中原样放回重审（严格校验路由代次与原始 90 秒寿命，不延长 TTL、不跨节点复放），并默认以无责 `RecoveryOnly` 模式放行切往严格验净的健康备线，彻底结束海外出口在预加速环境下批量踢流却永久免罚不切离的僵局。
+  - 引入正交双时钟与双修订号（`stale_revision` 与 `shared_revision`）及原子化 `DeferredCrossCloudSlot` 重试槽，将共享云故障观察与单出口旧隧道审查彻底解耦：冷却期无关唤醒不再抹除起窗基准修订，复合审单中过期旧隧道被剥离时完整保留存活的共享云关注，纯共享审单放行回放 owner 命中而不伪造旧隧道许可，已退休目标在伴生重试下绝不复活。
+- **全面强化国内中转探活三态、旧会话清理与控制器成员表语义一致性**：
+  - 统一国内中转首测与离任高优线路 500ms 反向确认的三态探测模型（`Healthy / ConfirmedFailure / Unknown`），并将 `probe_unknown` 透传至实时健康指引：仅出现 `Unknown`、未采样或叠加历史软吞吐降级的线路不再触发误切 `SwitchToBackup`、整池误降级 `DIRECT`、误入僵尸会话清理/风暴重置名单或被标记为硬不可用。
+  - 强化旧复用中转隧道排障（`old_sessions`）：混合关闭部分会话时统一复核余量模糊 peer，存在未结清或无法排除连接时报告 `PartialClosed` 续扫而不误报全局缓解；确定新生连接（`start >= reported_utc`）在唯一性与余量判断前优先排除，避免误卡排障。
+  - 统一控制器代理组响应结构与语义自洽校验（`group_members_semantically_consistent`）：区分合法无头负载均衡组、错型 `now` / `dialer-proxy` 与自相矛盾的成员表（如 `now` 缺失于 `all`），在强制复核转有界重试、活动负载均衡组防误降 `DIRECT` 与健康固定备线返池门禁中一致生效，同时不阻塞 `DIRECT` 脱困或故障固定中转的紧急切备。
+- **修复静默断流复核未切离时误抹 15 分钟计数窗的问题**：
+  - 当第 2 波静默断流已触发备用候选核验，但前顺位备用均未通过双源与纯净度门槛而暂保持现役时，改为保留最新 1 条有效窗口内原始断流记录（不伪造时间戳），防止短时间内再次爆发静默断流又退回第 1 次观察多扛一轮；真实切离、中转缓解或确认上游/本地故障时继续对称硬清计数窗。
+
 ## [0.3.19] - 2026-12-18
 
 > **快速选包指引（大多数 Windows 电脑请认准 `x64`，切勿误下 `arm64`）**

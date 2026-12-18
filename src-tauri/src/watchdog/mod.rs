@@ -14,6 +14,7 @@ mod route_guard;
 mod policy;
 mod preaccel_guard;
 mod probes;
+mod relay_wave_book;
 mod runner;
 mod silent_drop;
 mod storm;

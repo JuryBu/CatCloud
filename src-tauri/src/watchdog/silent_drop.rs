@@ -157,10 +157,22 @@ pub(super) enum SilentDropVerdict {
         group_id: String,
         node_id: String,
         route_key: String,
+        routing_version: TopologyVersion,
+        sampled_at: Instant,
         dropped_app_count: usize,
         prev_app_established: usize,
+        distinct_procs: usize,
+        distinct_hosts: usize,
+        new_conn_count: usize,
+        correlated_new_conn_count: usize,
         dropped_relay_inner_count: usize,
         prev_relay_inner_established: usize,
+        dropped_front_inner_count: usize,
+        prev_front_inner_established: usize,
+        uses_domestic_preaccel: bool,
+        preaccel_is_multi_member: bool,
+        preaccel_identity_uncertain: bool,
+        has_chain_front: bool,
     },
     /// Active business connections dropped simultaneously with `>= 50%` of this path's explicit
     /// chain-front `Inner` tunnels while domestic pre-acceleration stayed intact: do NOT blame the
@@ -202,6 +214,10 @@ pub(super) struct SilentDropHit {
     /// True when this failover trigger escalated from repeated unhealed `SuspectChainFront`
     /// collapses on an unchanged switchable `ChainGroup` path (anti-deadlock escape).
     pub escalated_from_chain_front: bool,
+    /// True when this hit was promoted from domestic-relay-accompanied silent drops after isolated
+    /// cross-cloud A/B review cleared the domestic relay; defaults strictly to `RecoveryOnly`
+    /// (never writes persistent SQLite taint, 900s strong cooldown, or strict REJECT by itself).
+    pub relay_reviewed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -251,6 +267,72 @@ impl SilentDropDetector {
             .retain(|(gid, nid, _), _| !(gid == group_id && nid == node_id));
         self.last_chain_front_wave_at
             .retain(|(gid, nid, _), _| !(gid == group_id && nid == node_id));
+    }
+
+    /// Clear accumulated strikes belonging to paths that traverse `GlobalPreAccel` (leaving bare
+    /// direct groups AND independent `AffinityPreAccel` `pool:[...]` carriers intact) when
+    /// `preaccel_guard` mitigates or observes a global domestic relay fault.
+    pub(super) fn clear_preaccel_strikes(&mut self) {
+        self.strikes
+            .retain(|(_, _, fp), _| !super::policy::route_fingerprint_is_global_preaccel(fp));
+        self.last_wave_at
+            .retain(|(_, _, fp), _| !super::policy::route_fingerprint_is_global_preaccel(fp));
+        self.chain_front_strikes
+            .retain(|(_, _, fp), _| !super::policy::route_fingerprint_is_global_preaccel(fp));
+        self.last_chain_front_wave_at
+            .retain(|(_, _, fp), _| !super::policy::route_fingerprint_is_global_preaccel(fp));
+    }
+
+    /// Clear accumulated strikes belonging ONLY to paths structurally riding on concrete domestic
+    /// relay `relay_name` (leaving unrelated carriers and independent affinity pools intact).
+    pub(super) fn clear_strikes_for_relay(&mut self, relay_name: &str) {
+        let matches =
+            |fp: &str| super::policy::route_fingerprint_uses_concrete_relay(fp, relay_name, None);
+        self.strikes.retain(|(_, _, fp), _| !matches(fp));
+        self.last_wave_at.retain(|(_, _, fp), _| !matches(fp));
+        self.chain_front_strikes
+            .retain(|(_, _, fp), _| !matches(fp));
+        self.last_chain_front_wave_at
+            .retain(|(_, _, fp), _| !matches(fp));
+    }
+
+    /// Retain ONLY the latest valid in-window strike for an exact `(group_id, node_id, route_fp)`
+    /// (and origin queue) when a confirmed silent-drop review kept the active node because no
+    /// backup passed dual-origin + cleanliness verification. Preserves the original `sampled_at`
+    /// and `last_wave_at` without fabricating timestamps or touching other paths.
+    pub(super) fn retain_latest_strike_for(
+        &mut self,
+        group_id: &str,
+        node_id: &str,
+        route_fp: &str,
+        escalated_from_chain_front: bool,
+        now: Instant,
+    ) {
+        let key: StrikeKey = (
+            group_id.to_string(),
+            node_id.to_string(),
+            route_fp.to_string(),
+        );
+        let map = if escalated_from_chain_front {
+            &mut self.chain_front_strikes
+        } else {
+            &mut self.strikes
+        };
+        if let Some(deque) = map.get_mut(&key) {
+            while let Some(&front) = deque.front() {
+                if now.saturating_duration_since(front) > SILENT_DROP_STRIKE_WINDOW {
+                    deque.pop_front();
+                } else {
+                    break;
+                }
+            }
+            while deque.len() > 1 {
+                deque.pop_front();
+            }
+            if deque.is_empty() {
+                map.remove(&key);
+            }
+        }
     }
 
     fn reset_baselines_only(&mut self, version: TopologyVersion, now: Instant) {
@@ -734,18 +816,31 @@ impl SilentDropDetector {
                                 );
 
                                 if relay_inner_mass_dropped || ambiguous_multi_member_preaccel {
-                                    self.strikes.remove(&key);
-                                    self.last_wave_at.remove(&key);
-                                    self.chain_front_strikes.remove(&key);
-                                    self.last_chain_front_wave_at.remove(&key);
+                                    // Do NOT wipe prior independent strikes here; `runner` clears
+                                    // preaccel-coupled strikes atomically if `preaccel_guard`
+                                    // confirms a real domestic relay outage/switch, or promotes
+                                    // this raw wave through `RelayWaveBook` if A/B clears the relay.
                                     verdicts.push(SilentDropVerdict::SuspectDomesticRelay {
                                         group_id: target.group_id.clone(),
                                         node_id: target.active_node_id.clone(),
                                         route_key: target.route_fingerprint.clone(),
+                                        routing_version: version,
+                                        sampled_at: now,
                                         dropped_app_count: dropped_count,
                                         prev_app_established: prev_est_len,
+                                        distinct_procs: procs.len(),
+                                        distinct_hosts: hosts.len(),
+                                        new_conn_count,
+                                        correlated_new_conn_count,
                                         dropped_relay_inner_count: dropped_preaccel_est,
                                         prev_relay_inner_established: prev_preaccel_est,
+                                        dropped_front_inner_count: dropped_front_est,
+                                        prev_front_inner_established: prev_front_est,
+                                        uses_domestic_preaccel: target.uses_domestic_preaccel,
+                                        preaccel_is_multi_member: target.preaccel_is_multi_member,
+                                        preaccel_identity_uncertain: target
+                                            .preaccel_identity_uncertain,
+                                        has_chain_front: !target.chain_front_inner_tokens.is_empty(),
                                     });
                                 } else if target.chain_front_has_switchable_group
                                     && (chain_front_mass_dropped
@@ -808,6 +903,7 @@ impl SilentDropDetector {
                                                         chain_front_dropped_count: dropped_front_est,
                                                         chain_front_prev_established: prev_front_est,
                                                         escalated_from_chain_front: true,
+                                                        relay_reviewed: false,
                                                     },
                                                 ),
                                             );
@@ -879,6 +975,7 @@ impl SilentDropDetector {
                                                     0
                                                 },
                                                 escalated_from_chain_front: false,
+                                                relay_reviewed: false,
                                             },
                                         ));
                                     }
@@ -1873,5 +1970,136 @@ mod tests {
             "unchanged switchable ChainGroup wave 2 must escape deadlock, got {:?}",
             v2
         );
+    }
+
+    #[test]
+    fn retain_latest_strike_prevents_77s_reset_to_wave1_and_clear_preaccel_spares_direct() {
+        let mut det = SilentDropDetector::new();
+        let ver = mk_version(1);
+        let t_direct = mk_target(false);
+        let t_pre = mk_target(true);
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+        let old0 = utc0 - chrono::Duration::seconds(30);
+
+        // Two independent waves on direct node at t0+12 and t0+72 -> confirms 2nd strike.
+        let s0 = mk_baseline_batch("r0", old0, 8, false);
+        det.observe_snapshot(ver, &[t_direct.clone()], &s0, false, false, false, t0, utc0);
+        let t1 = t0 + Duration::from_secs(12);
+        let utc1 = utc0 + chrono::Duration::seconds(12);
+        let s1 = mk_baseline_batch("r1", utc1, 3, false);
+        let v1 = det.observe_snapshot(ver, &[t_direct.clone()], &s1, false, false, false, t1, utc1);
+        assert!(matches!(
+            v1.first(),
+            Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                strikes_in_window: 1,
+                confirmed_for_failover: false,
+                ..
+            }))
+        ));
+
+        let t2 = t1 + Duration::from_secs(50);
+        let utc2 = utc1 + chrono::Duration::seconds(50);
+        let s2 = mk_baseline_batch("r2", utc2 - chrono::Duration::seconds(20), 8, false);
+        det.observe_snapshot(ver, &[t_direct.clone()], &s2, false, false, false, t2, utc2);
+        let t3 = t2 + Duration::from_secs(12);
+        let utc3 = utc2 + chrono::Duration::seconds(12);
+        let s3 = mk_baseline_batch("r3", utc3, 3, false);
+        let v2 = det.observe_snapshot(ver, &[t_direct.clone()], &s3, false, false, false, t3, utc3);
+        assert!(matches!(
+            v2.first(),
+            Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                strikes_in_window: 2,
+                confirmed_for_failover: true,
+                ..
+            }))
+        ));
+
+        // Simulate "kept active because no backup qualified": retain latest strike (t3).
+        det.retain_latest_strike_for(
+            &t_direct.group_id,
+            &t_direct.active_node_id,
+            &t_direct.route_fingerprint,
+            false,
+            t3 + Duration::from_secs(3),
+        );
+
+        // `clear_preaccel_strikes()` must NOT wipe the direct group's retained strike!
+        det.clear_preaccel_strikes();
+
+        // 77s later (t3 + 77s): next independent drop immediately hits strike 2 (not wave 1!).
+        let t4 = t3 + Duration::from_secs(65);
+        let utc4 = utc3 + chrono::Duration::seconds(65);
+        let s4 = mk_baseline_batch("r4", utc4 - chrono::Duration::seconds(20), 8, false);
+        det.observe_snapshot(ver, &[t_direct.clone()], &s4, false, false, false, t4, utc4);
+        let t5 = t4 + Duration::from_secs(12);
+        let utc5 = utc4 + chrono::Duration::seconds(12);
+        let s5 = mk_baseline_batch("r5", utc5, 3, false);
+        let v3 = det.observe_snapshot(ver, &[t_direct], &s5, false, false, false, t5, utc5);
+        assert!(
+            matches!(
+                v3.first(),
+                Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                    strikes_in_window: 2,
+                    confirmed_for_failover: true,
+                    ..
+                }))
+            ),
+            "77s later collapse after retain_latest_strike_for must confirm strike 2 immediately, got {:?}",
+            v3
+        );
+
+        // Confirm `clear_preaccel_strikes()` wipes strikes on BOTH production `sess:<id>:pa:...`
+        // and legacy `pa:...` global fingerprints while leaving direct `:pa::` AND independent
+        // affinity `pool:[...]` strikes intact.
+        let mut t_pre_prod = t_pre.clone();
+        t_pre_prod.route_fingerprint =
+            "sess:1:pa:global:ri:live:r1@anytls:443:abc#10=Ali-HZ-443:palb:0:cflb:0:cf:".to_string();
+        for target_case in [t_pre, t_pre_prod] {
+            let mut det_pre = SilentDropDetector::new();
+            let mut p0 = mk_baseline_batch("p0", old0, 8, false);
+            for i in 0..4 {
+                p0.push(mk_inner_conn(
+                    &format!("rel-{i}"),
+                    &["Ali-HZ-443", "🔄 预加速自动双活", "⚡ 国内预加速入口"],
+                    old0,
+                ));
+            }
+            det_pre.observe_snapshot(
+                ver,
+                &[target_case.clone()],
+                &p0,
+                false,
+                false,
+                false,
+                t0,
+                utc0,
+            );
+            let mut p1: Vec<ActiveConnection> = p0
+                .iter()
+                .filter(|c| c.id.starts_with("rel-"))
+                .cloned()
+                .collect();
+            p1.extend(mk_baseline_batch("p1", utc1, 3, false));
+            let vp1 = det_pre.observe_snapshot(
+                ver,
+                &[target_case],
+                &p1,
+                false,
+                false,
+                false,
+                t1,
+                utc1,
+            );
+            assert!(matches!(
+                vp1.first(),
+                Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                    strikes_in_window: 1,
+                    ..
+                }))
+            ));
+            det_pre.clear_preaccel_strikes();
+            assert!(det_pre.strikes.is_empty());
+        }
     }
 }

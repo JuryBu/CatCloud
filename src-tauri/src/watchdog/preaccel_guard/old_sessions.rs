@@ -15,6 +15,58 @@ use crate::commands::{AppState, TopologyVersion};
 pub(super) struct FrozenGlobal {
     old: HashMap<String, ActiveConnection>,
     sampled_at: Option<Instant>,
+    capture_ok: bool,
+}
+
+/// Structured outcome of stale-tunnel cleanup so read/snapshot errors, unexcludable peer
+/// ambiguities (e.g. domain exit with IP-only Mihomo record or unparseable start timestamp), or
+/// partial closes can NEVER be misconstrued as proof that zero stale tunnels remain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StaleDrainOutcome {
+    ConfirmedNone,
+    Closed(usize),
+    PartialClosed { closed: usize },
+    UnavailableOrIncomplete,
+}
+
+/// Returns `true` when any live connection (excluding already-settled `NotFound` IDs) on
+/// `old_relay` could share `(host, port)` yet cannot be positively excluded as either (a) an
+/// exact peer connection opened at or after `reported_utc`, or (b) an exact peer connection that
+/// made live download progress.
+fn has_unexcluded_peer_connection(
+    old: &HashMap<String, ActiveConnection>,
+    live: &[ActiveConnection],
+    settled_ids: &HashSet<String>,
+    old_relay: &str,
+    host: &str,
+    port: u16,
+    reported_utc: DateTime<Utc>,
+) -> bool {
+    let positively_excluded_live = |conn: &ActiveConnection| -> bool {
+        // Any connection proven by RFC3339 timestamp to have opened at or after `reported_utc`
+        // cannot be a pre-existing stale tunnel regardless of hostname vs IP representation.
+        if DateTime::parse_from_rfc3339(&conn.start).is_ok_and(|start| start >= reported_utc) {
+            return true;
+        }
+        if !exact_peer(conn, host, port) {
+            return false;
+        }
+        old.get(&conn.id).is_some_and(|before| {
+            before.start == conn.start
+                && before.chains == conn.chains
+                && exact_peer(before, host, port)
+                && conn.download > before.download
+        })
+    };
+    for conn in live.iter().filter(|c| belongs(c, old_relay)) {
+        if settled_ids.contains(&conn.id) {
+            continue;
+        }
+        if could_share_peer(conn, host, port) && !positively_excluded_live(conn) {
+            return true;
+        }
+    }
+    false
 }
 
 fn belongs(connection: &ActiveConnection, relay: &str) -> bool {
@@ -95,6 +147,7 @@ impl FrozenGlobal {
         Self {
             old,
             sampled_at: Some(Instant::now()),
+            capture_ok: true,
         }
     }
 
@@ -113,6 +166,7 @@ impl FrozenGlobal {
     /// strict single-connection `candidates()` path, this handles AnyTLS multiplexed pools where
     /// multiple concurrent tunnels share the same exit peer and live probes may bump `upload`
     /// while `download` remains completely stalled (`download == before.download`).
+    #[cfg(test)]
     fn candidates_for_stale_multiplexed_tunnels(
         &self,
         connections: &[ActiveConnection],
@@ -121,10 +175,29 @@ impl FrozenGlobal {
         port: u16,
         reported: DateTime<Utc>,
     ) -> Vec<String> {
+        self.candidates_for_stale_multiplexed_tunnels_checked(
+            connections,
+            old_relay,
+            host,
+            port,
+            reported,
+        )
+        .0
+    }
+
+    fn candidates_for_stale_multiplexed_tunnels_checked(
+        &self,
+        connections: &[ActiveConnection],
+        old_relay: &str,
+        host: &str,
+        port: u16,
+        reported: DateTime<Utc>,
+    ) -> (Vec<String>, bool) {
         if host.trim().is_empty() || port == 0 {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let mut ids = Vec::new();
+        let mut truncated = false;
         for connection in connections {
             let Some(before) = self.old.get(&connection.id) else {
                 continue;
@@ -140,12 +213,13 @@ impl FrozenGlobal {
             {
                 continue;
             }
-            ids.push(connection.id.clone());
             if ids.len() >= STALE_MUX_MAX_CLOSE {
+                truncated = true;
                 break;
             }
+            ids.push(connection.id.clone());
         }
-        ids
+        (ids, truncated)
     }
 
     fn candidates_with_switch_cutoff(
@@ -159,17 +233,26 @@ impl FrozenGlobal {
         if new_relay.is_none() && stale_peer.is_none() {
             return Vec::new();
         }
-        if let Some((host, port, _)) = stale_peer {
+        if let Some((host, port, reported)) = stale_peer {
+            let is_definite_newborn = |start: &str| {
+                DateTime::parse_from_rfc3339(start).is_ok_and(|ts| ts >= reported)
+            };
             if self.old.len() >= STALE_CAPTURE_LIMIT
                 || self
                     .old
                     .values()
-                    .filter(|before| could_share_peer(before, host, port))
+                    .filter(|before| {
+                        could_share_peer(before, host, port) && !is_definite_newborn(&before.start)
+                    })
                     .count()
                     != 1
                 || connections
                     .iter()
-                    .filter(|live| belongs(live, old_relay) && could_share_peer(live, host, port))
+                    .filter(|live| {
+                        belongs(live, old_relay)
+                            && could_share_peer(live, host, port)
+                            && !is_definite_newborn(&live.start)
+                    })
                     .count()
                     != 1
             {
@@ -284,7 +367,7 @@ impl FrozenGlobal {
         (closed, settled)
     }
 
-    pub(super) async fn drain_stale_for_peer(
+    pub(super) async fn drain_stale_for_peer_detailed(
         self,
         st: &AppState,
         version: TopologyVersion,
@@ -292,29 +375,36 @@ impl FrozenGlobal {
         node: &ProxyNode,
         reported_at: Instant,
         allow_multiplexed_fallback: bool,
-    ) -> usize {
-        if self.old.is_empty() || !st.is_routing_version(version) {
-            return 0;
+    ) -> StaleDrainOutcome {
+        if !self.capture_ok || !st.is_routing_version(version) {
+            return StaleDrainOutcome::UnavailableOrIncomplete;
+        }
+        if self.old.len() >= STALE_CAPTURE_LIMIT {
+            return StaleDrainOutcome::UnavailableOrIncomplete;
         }
         let Some(sampled_at) = self.sampled_at else {
-            return 0;
+            return StaleDrainOutcome::UnavailableOrIncomplete;
         };
+        if self.old.is_empty() {
+            return StaleDrainOutcome::ConfirmedNone;
+        }
         let elapsed = sampled_at.elapsed();
         if elapsed < Duration::from_millis(500) {
             tokio::time::sleep(Duration::from_millis(500) - elapsed).await;
         }
         if !st.is_routing_version(version) || st.shutting_down.load(Ordering::SeqCst) {
-            return 0;
+            return StaleDrainOutcome::UnavailableOrIncomplete;
         }
         let Ok(age) = chrono::Duration::from_std(reported_at.elapsed()) else {
-            return 0;
+            return StaleDrainOutcome::UnavailableOrIncomplete;
         };
         let reported_utc = Utc::now() - age;
         let Ok(Ok(snapshot)) =
             timeout(DRAIN_SNAPSHOT_TIMEOUT, st.adapter.list_connections()).await
         else {
-            return 0;
+            return StaleDrainOutcome::UnavailableOrIncomplete;
         };
+        let mut truncated = false;
         let mut ids = self.candidates(
             &snapshot.connections,
             old_relay,
@@ -322,15 +412,61 @@ impl FrozenGlobal {
             Some((node.server.as_str(), node.port, reported_utc)),
         );
         if ids.is_empty() && allow_multiplexed_fallback {
-            ids = self.candidates_for_stale_multiplexed_tunnels(
+            let (mux_ids, mux_truncated) = self.candidates_for_stale_multiplexed_tunnels_checked(
                 &snapshot.connections,
                 old_relay,
                 node.server.as_str(),
                 node.port,
                 reported_utc,
             );
+            ids = mux_ids;
+            truncated = mux_truncated;
         }
-        Self::close_ids(st, version, &ids, Some(old_relay)).await.0
+        let empty_settled = HashSet::new();
+        if ids.is_empty() {
+            // In BOTH single and multiplexed modes: if ANY live connection on `old_relay` could
+            // share `(node.server, node.port)` yet cannot be positively excluded (e.g. domain exit
+            // with IP-only Mihomo record, unparseable `start`, or multi-connection ambiguity),
+            // refuse to close AND refuse to certify `ConfirmedNone`!
+            if has_unexcluded_peer_connection(
+                &self.old,
+                &snapshot.connections,
+                &empty_settled,
+                old_relay,
+                node.server.as_str(),
+                node.port,
+                reported_utc,
+            ) {
+                return StaleDrainOutcome::UnavailableOrIncomplete;
+            }
+            return StaleDrainOutcome::ConfirmedNone;
+        }
+        let (closed, settled) = Self::close_ids(st, version, &ids, Some(old_relay)).await;
+        let all_settled = ids.iter().all(|id| settled.contains(id));
+        let has_remaining_unexcluded = has_unexcluded_peer_connection(
+            &self.old,
+            &snapshot.connections,
+            &settled,
+            old_relay,
+            node.server.as_str(),
+            node.port,
+            reported_utc,
+        );
+        if closed > 0 && all_settled && !truncated && !has_remaining_unexcluded {
+            StaleDrainOutcome::Closed(closed)
+        } else if closed > 0 {
+            // Some tunnels were closed, yet either at least one matched tunnel failed to settle,
+            // the batch hit `STALE_MUX_MAX_CLOSE`, OR unexcluded ambiguous peer connections still
+            // remain on `old_relay`: report partial progress so caller retries instead of claiming
+            // complete global mitigation.
+            StaleDrainOutcome::PartialClosed { closed }
+        } else if all_settled && !truncated && !has_remaining_unexcluded {
+            // Every matched candidate was already closed (`NotFound`) before our DELETE landed,
+            // and no remaining unsettled live ambiguous peer record exists.
+            StaleDrainOutcome::ConfirmedNone
+        } else {
+            StaleDrainOutcome::UnavailableOrIncomplete
+        }
     }
 
     /// Drains global connections lingering on `old_relay` after a confirmed switch to `new_relay`.
@@ -646,6 +782,120 @@ mod tests {
                 reported
             ),
             vec!["mux-1", "mux-2"]
+        );
+    }
+
+    #[test]
+    fn unexcluded_peer_connection_detects_ip_only_and_unparseable_start_ambiguities() {
+        let reported = DateTime::parse_from_rfc3339("2026-12-18T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mk = |id: &str, host: &str, ip: &str, start: &str, dl: u64| ActiveConnection {
+            id: id.into(),
+            host: host.into(),
+            destination_ip: ip.into(),
+            destination_port: "443".into(),
+            chains: vec!["A".into(), PREACCEL_SELECT_GROUP.into()],
+            conn_type: "Inner".into(),
+            start: start.into(),
+            upload: 100,
+            download: dl,
+            ..Default::default()
+        };
+        let empty_settled = HashSet::new();
+
+        // 1. Domain exit with IP-only Mihomo record (cannot close safely AND cannot prove None).
+        let ip_only = mk("ip-1", "", "198.51.100.10", "2026-12-18T11:59:00Z", 500);
+        let old_ip = HashMap::from([(ip_only.id.clone(), ip_only.clone())]);
+        assert!(
+            has_unexcluded_peer_connection(
+                &old_ip,
+                &[ip_only],
+                &empty_settled,
+                "A",
+                "exit.example",
+                443,
+                reported,
+            ),
+            "IP-only record on domain exit must NOT be treated as ConfirmedNone"
+        );
+
+        // 2. Exact peer with unparseable `start` timestamp -> unexcluded.
+        let bad_ts = mk("ts-1", "exit.example", "", "not-a-timestamp", 500);
+        let old_ts = HashMap::from([(bad_ts.id.clone(), bad_ts.clone())]);
+        assert!(has_unexcluded_peer_connection(
+            &old_ts,
+            &[bad_ts],
+            &empty_settled,
+            "A",
+            "exit.example",
+            443,
+            reported,
+        ));
+
+        // 3. Positive exclusions: newer connection (`start >= reported`, even if IP-only!) OR
+        //    active download growth on exact peer.
+        let newer = mk("new-1", "exit.example", "", "2026-12-18T12:00:05Z", 0);
+        let newer_ip_only = mk("new-ip", "", "198.51.100.11", "2026-12-18T12:00:05Z", 0);
+        let active_before = mk("act-1", "exit.example", "", "2026-12-18T11:59:00Z", 500);
+        let active_after = ActiveConnection {
+            download: 900,
+            ..active_before.clone()
+        };
+        let other_host = mk("oth-1", "other.example", "", "2026-12-18T11:59:00Z", 500);
+        let old_clean = HashMap::from([(active_before.id.clone(), active_before)]);
+        assert!(!has_unexcluded_peer_connection(
+            &old_clean,
+            &[newer, newer_ip_only, active_after, other_host],
+            &empty_settled,
+            "A",
+            "exit.example",
+            443,
+            reported,
+        ));
+
+        // 4. R6 E regression: alert-only strict single-connection candidate MUST exclude definite
+        //    newborn (`start >= reported`) peer connections before counting uniqueness, while still
+        //    rejecting two unexcluded pre-report connections.
+        let stale_old = mk("old-1", "exit.example", "", "2026-12-18T11:59:00Z", 500);
+        let newborn_ip = mk("nb-1", "", "198.51.100.12", "2026-12-18T12:00:05Z", 0);
+        let frozen_with_newborn = FrozenGlobal {
+            capture_ok: true,
+            sampled_at: Some(Instant::now()),
+            old: HashMap::from([
+                (stale_old.id.clone(), stale_old.clone()),
+                (newborn_ip.id.clone(), newborn_ip.clone()),
+            ]),
+        };
+        assert_eq!(
+            frozen_with_newborn.candidates(
+                &[stale_old.clone(), newborn_ip.clone()],
+                "A",
+                None,
+                Some(("exit.example", 443, reported)),
+            ),
+            vec!["old-1".to_string()],
+            "definite newborn peer must not block strict single-connection stale candidate"
+        );
+        let second_old = mk("old-2", "", "198.51.100.13", "2026-12-18T11:59:30Z", 200);
+        let frozen_two_old = FrozenGlobal {
+            capture_ok: true,
+            sampled_at: Some(Instant::now()),
+            old: HashMap::from([
+                (stale_old.id.clone(), stale_old.clone()),
+                (second_old.id.clone(), second_old.clone()),
+            ]),
+        };
+        assert!(
+            frozen_two_old
+                .candidates(
+                    &[stale_old, second_old],
+                    "A",
+                    None,
+                    Some(("exit.example", 443, reported)),
+                )
+                .is_empty(),
+            "two unexcluded pre-report peers must still reject strict single-connection close"
         );
     }
 }

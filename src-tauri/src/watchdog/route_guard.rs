@@ -44,6 +44,20 @@ pub(super) struct ActiveRouteEvaluation {
     /// bumped `route_selection_gen` by +1 before readback timed out): tells the runner not to
     /// wipe accumulated strikes solely because of that single pending selection bump.
     pub preserve_strikes_on_pending_front_switch: bool,
+    /// True when a confirmed silent-drop hit was held solely for an unconfirmed pending cross-cloud
+    /// review (e.g. `TransientSelfHealed + TotalFailure` stale-mux check): the runner parks the
+    /// original hit without modifying its TTL or wiping strikes, then replays it if the review
+    /// clears as verified healthy (or discards & clears if the domestic relay actually faults/switches).
+    pub park_silent_drop_on_pending_cloud_review: bool,
+    /// True when a confirmed silent-drop hit was held solely because a DIFFERENT review is pending
+    /// on the same domestic cloud (without this target owning a dedicated review, e.g. non-stale
+    /// coalesced hold or full queue): runner defers the confirmed hit within its original TTL,
+    /// while NEVER re-queuing drifted/non-confirmed hits or unrelated non-cloud Holds.
+    pub defer_silent_drop_on_unowned_cloud_review: bool,
+    /// Exact domestic cloud id awaited when `park_silent_drop_on_pending_cloud_review == true`,
+    /// ensuring parked hits are partitioned by `(cloud_id, node_id)` and never replayed by another
+    /// cloud's review completion.
+    pub pending_cloud_id: Option<String>,
 }
 
 impl Gate {
@@ -533,6 +547,9 @@ pub(super) async fn evaluate_active_with_silent_drop(
             upstream_has_cloud: false,
             clear_storm_strikes_on_hold: true,
             preserve_strikes_on_pending_front_switch: false,
+            park_silent_drop_on_pending_cloud_review: false,
+            defer_silent_drop_on_unowned_cloud_review: false,
+            pending_cloud_id: None,
         };
     }
     match topology.bindings.get(node) {
@@ -544,6 +561,9 @@ pub(super) async fn evaluate_active_with_silent_drop(
                 upstream_has_cloud: false,
                 clear_storm_strikes_on_hold: false,
                 preserve_strikes_on_pending_front_switch: false,
+                park_silent_drop_on_pending_cloud_review: false,
+                defer_silent_drop_on_unowned_cloud_review: false,
+                pending_cloud_id: None,
             };
         }
         Some(CompiledDialerBinding::Unresolved { .. }) | None => {
@@ -554,6 +574,9 @@ pub(super) async fn evaluate_active_with_silent_drop(
                 upstream_has_cloud: false,
                 clear_storm_strikes_on_hold: true,
                 preserve_strikes_on_pending_front_switch: false,
+                park_silent_drop_on_pending_cloud_review: false,
+                defer_silent_drop_on_unowned_cloud_review: false,
+                pending_cloud_id: None,
             };
         }
         _ if matches!(health, DualProbeHealth::FullHealthy(_)) && !urgent => {
@@ -564,6 +587,9 @@ pub(super) async fn evaluate_active_with_silent_drop(
                 upstream_has_cloud: false,
                 clear_storm_strikes_on_hold: false,
                 preserve_strikes_on_pending_front_switch: false,
+                park_silent_drop_on_pending_cloud_review: false,
+                defer_silent_drop_on_unowned_cloud_review: false,
+                pending_cloud_id: None,
             };
         }
         _ => {}
@@ -641,6 +667,23 @@ fn cloud_incident_escalation(
     }
 }
 
+fn classify_hold_strike_policy(
+    outcome: Outcome,
+    awaiting_cloud: bool,
+    confirmed_silent_drop: bool,
+) -> (bool, bool) {
+    if matches!(outcome, Outcome::DomesticCloud | Outcome::LocalNetwork) {
+        return (true, false);
+    }
+    if awaiting_cloud {
+        if confirmed_silent_drop {
+            return (false, true);
+        }
+        return (true, false);
+    }
+    (false, false)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_evidence(
     app: &tauri::AppHandle,
@@ -669,10 +712,14 @@ async fn apply_evidence(
             upstream_has_cloud: false,
             clear_storm_strikes_on_hold: !state.is_routing_version(version),
             preserve_strikes_on_pending_front_switch: false,
+            park_silent_drop_on_pending_cloud_review: false,
+            defer_silent_drop_on_unowned_cloud_review: false,
+            pending_cloud_id: None,
         };
     }
     let affinity = summary.affinity_group_name.is_some();
     let mut awaiting_cloud = false;
+    let mut target_owns_cloud_review = false;
     let mut stale_cloud_already_cleared = false;
     if let Some(cloud) = summary.cloud_id.as_deref().filter(|_| !affinity) {
         if state
@@ -694,6 +741,9 @@ async fn apply_evidence(
                 upstream_has_cloud: true,
                 clear_storm_strikes_on_hold: true,
                 preserve_strikes_on_pending_front_switch: false,
+                park_silent_drop_on_pending_cloud_review: false,
+                defer_silent_drop_on_unowned_cloud_review: false,
+                pending_cloud_id: None,
             };
         }
         let escalation = cloud_incident_escalation(&summary, storm, live, assess_started_at);
@@ -734,8 +784,16 @@ async fn apply_evidence(
                 state.watchdog_wake_notify.notify_one();
             }
         }
-        if state.chain_runtime.cloud_review_pending(version, cloud) {
+        if state.chain_runtime.cloud_review_blocking_target(
+            version,
+            cloud,
+            node,
+            stale_cloud_already_cleared,
+        ) {
             awaiting_cloud = true;
+            target_owns_cloud_review = state
+                .chain_runtime
+                .cloud_review_pending_for_target(version, cloud, node);
         }
     }
     let mut upstream_single_ok =
@@ -752,14 +810,14 @@ async fn apply_evidence(
         chain_front_deadlock_escaped,
     );
     // Only clear accumulated storm/silent-drop strikes automatically for confirmed domestic-cloud
-    // or local-network incidents (or pending cloud review). `FrontHop` / `FrontToLanding` only
-    // clears strikes if a front switch actually changed the live selection; otherwise preserving
-    // strikes ensures a 2nd wave can cleanly trigger deadlock escape.
-    let mut clear_storm_strikes_on_hold = awaiting_cloud
-        || matches!(
-            summary.outcome,
-            Outcome::DomesticCloud | Outcome::LocalNetwork
-        );
+    // or local-network incidents (or non-silent-drop pending cloud review). Park the original
+    // confirmed silent-drop hit ONLY when THIS exact `(version, cloud, node)` owns an active or
+    // queued cross-cloud review so sibling exits can never be parked without a settling review.
+    let (mut clear_storm_strikes_on_hold, raw_park_silent_drop) =
+        classify_hold_strike_policy(summary.outcome, awaiting_cloud, confirmed_silent_drop);
+    let park_silent_drop_on_pending_cloud_review = raw_park_silent_drop && target_owns_cloud_review;
+    let defer_silent_drop_on_unowned_cloud_review =
+        raw_park_silent_drop && !target_owns_cloud_review;
     let mut preserve_strikes_on_pending_front_switch = false;
     let mut action = match decision {
         Gate::ConfirmedLanding => "verified_exit_fault",
@@ -947,6 +1005,11 @@ async fn apply_evidence(
         upstream_has_cloud: summary.cloud_id.is_some() || summary.cloud_scope.is_some(),
         clear_storm_strikes_on_hold,
         preserve_strikes_on_pending_front_switch,
+        park_silent_drop_on_pending_cloud_review,
+        defer_silent_drop_on_unowned_cloud_review,
+        pending_cloud_id: park_silent_drop_on_pending_cloud_review
+            .then(|| summary.cloud_id.clone())
+            .flatten(),
     }
 }
 
@@ -1818,6 +1881,36 @@ mod tests {
             ),
             Gate::Hold,
             "degraded-to-DIRECT cloud scope MUST NOT be treated as no-cloud healthy"
+        );
+    }
+
+    #[test]
+    fn hold_strike_policy_parks_confirmed_silent_drop_during_pending_cloud_review_and_clears_confirmed_upstream_fault()
+    {
+        // 1. Confirmed silent-drop + `TransientSelfHealed` pending stale-cloud review:
+        //    MUST NOT wipe strikes (`clear=false`), MUST park original hit (`park=true`).
+        assert_eq!(
+            classify_hold_strike_policy(Outcome::TransientSelfHealed, true, true),
+            (false, true)
+        );
+        // 2. Confirmed upstream/local faults ALWAYS hard-clear strikes and NEVER park.
+        assert_eq!(
+            classify_hold_strike_policy(Outcome::DomesticCloud, true, true),
+            (true, false)
+        );
+        assert_eq!(
+            classify_hold_strike_policy(Outcome::LocalNetwork, false, true),
+            (true, false)
+        );
+        // 3. Non-silent-drop pending cloud review keeps legacy clear-on-hold semantics.
+        assert_eq!(
+            classify_hold_strike_policy(Outcome::TransientSelfHealed, true, false),
+            (true, false)
+        );
+        // 4. Benign hold without awaiting cloud neither clears nor parks.
+        assert_eq!(
+            classify_hold_strike_policy(Outcome::TransientSelfHealed, false, true),
+            (false, false)
         );
     }
 }
