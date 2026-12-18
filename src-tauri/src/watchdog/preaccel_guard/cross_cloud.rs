@@ -23,7 +23,7 @@ use super::{
     PreAccelGuardSnapshot, PreAccelGuardState, PreAccelGuardTickOutcome, RelayDialAlert,
     build_compiled_relay_lookup, collect_relay_endpoints_with_dns, compare_backup_relay_samples,
     fetch_controller_proxy_group, is_control_proxy_entry, normalize_relay_endpoint,
-    probe_relay_domestic_delay_ms, reference, relay_live_delay_tier, select_guard_target_confirmed,
+    probe_relay_domestic_delay_ms, reference, relay_live_delay_tier,
 };
 
 pub(super) const BUDGET: Duration = Duration::from_millis(6500);
@@ -219,6 +219,7 @@ pub(super) enum OrdinaryVerifyOutcome {
     Verified {
         backup: VerifiedBackup,
         reference_node_name: String,
+        reference_entry_key: Option<String>,
     },
 }
 
@@ -383,7 +384,9 @@ pub(super) async fn verify_ordinary(
             VerifyOutcome::NotCloudFault => return OrdinaryVerifyOutcome::Inconclusive,
             VerifyOutcome::Decided(comparison) => comparison,
         };
-        if !controller.confirms_selection(selected).await {
+        if !controller.confirms_selection(selected).await
+            || !controller.confirms_reference(&reference).await
+        {
             return OrdinaryVerifyOutcome::Busy;
         }
         if selected == PREACCEL_FALLBACK_GROUP
@@ -401,6 +404,10 @@ pub(super) async fn verify_ordinary(
             Comparison::ControlHealthy => OrdinaryVerifyOutcome::ControlHealthy,
             Comparison::Verified(backup) => OrdinaryVerifyOutcome::Verified {
                 backup,
+                reference_entry_key: reference
+                    .is_active_route_entry
+                    .then(|| commands::preaccel_exit_entry_host_key(&reference.node))
+                    .flatten(),
                 reference_node_name: reference.node.name,
             },
         }
@@ -463,6 +470,34 @@ fn eligible_replacement(snapshot: &PreAccelGuardSnapshot, sample: &super::RelayL
     )
 }
 
+/// Select up to `max_slots` probe candidates from an already-sorted list (where uninhibited
+/// candidates precede inhibited ones). When `sorted_candidates.len() > max_slots` AND both
+/// uninhibited and inhibited candidates exist, reserve the final slot for the top inhibited
+/// fallback candidate (strictly AFTER all uninhibited slots) so an inhibited relay that is the
+/// ONLY end-to-end working recovery path out of `DIRECT` can never be starved behind 8+ broken
+/// uninhibited relays for the entire 20–180m inhibition window.
+fn select_bounded_destination_candidates<'a>(
+    sorted_candidates: &'a [&'a super::RelayLiveSample],
+    inhibited_return_relay_names: &HashSet<String>,
+    max_slots: usize,
+) -> Vec<&'a super::RelayLiveSample> {
+    if max_slots == 0 || sorted_candidates.len() <= max_slots {
+        return sorted_candidates.to_vec();
+    }
+    let first_inhibited_pos = sorted_candidates
+        .iter()
+        .position(|s| inhibited_return_relay_names.contains(&s.proxy_name));
+    match first_inhibited_pos {
+        Some(pos) if pos >= max_slots && max_slots >= 2 => {
+            let mut picked: Vec<&super::RelayLiveSample> =
+                sorted_candidates[..(max_slots - 1)].to_vec();
+            picked.push(sorted_candidates[pos]);
+            picked
+        }
+        _ => sorted_candidates[..max_slots].to_vec(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn check_switch_destination(
     st: &AppState,
@@ -474,6 +509,7 @@ pub(super) async fn check_switch_destination(
     preferred: &str,
     previous: &PreAccelGuardState,
     lookup: &HashMap<String, &PreAccelRelay>,
+    inhibited_return_relay_names: &HashSet<String>,
 ) -> Option<String> {
     let deadline = Deadline::now() + BUDGET;
     timeout_at(deadline, async {
@@ -486,8 +522,15 @@ pub(super) async fn check_switch_destination(
             })
             .collect::<Vec<_>>();
         options.sort_by(|left, right| {
-            super::sample_health_tier(left)
-                .cmp(&super::sample_health_tier(right))
+            // Two-tier candidate ordering: always prefer uninhibited relays for the active exit
+            // ahead of relays currently under per-exit return inhibition, while keeping inhibited
+            // relays as a last-resort fallback so DIRECT recovery never deadlocks.
+            inhibited_return_relay_names
+                .contains(&left.proxy_name)
+                .cmp(&inhibited_return_relay_names.contains(&right.proxy_name))
+                .then_with(|| {
+                    super::sample_health_tier(left).cmp(&super::sample_health_tier(right))
+                })
                 .then_with(|| (left.proxy_name != preferred).cmp(&(right.proxy_name != preferred)))
                 .then_with(|| {
                     compare_backup_relay_samples(
@@ -504,16 +547,25 @@ pub(super) async fn check_switch_destination(
             return None;
         }
         let (_, topology) = st.routing_snapshot();
-        let paths = options
-            .iter()
+        let probeable_options: Vec<&super::RelayLiveSample> = options
+            .into_iter()
+            .filter(|sample| {
+                let Some(relay) = lookup.get(&sample.proxy_name).copied() else {
+                    return false;
+                };
+                topology.matches_probe_relay(&sample.proxy_name, relay)
+                    && (!is_ipv6_only_node(&reference.node) || relay.supports_ipv6)
+            })
+            .collect();
+        let bounded = select_bounded_destination_candidates(
+            &probeable_options,
+            inhibited_return_relay_names,
+            MAX_RELAYS_PROBED_PER_TICK,
+        );
+        let paths = bounded
+            .into_iter()
             .filter_map(|sample| {
                 let relay = lookup.get(&sample.proxy_name).copied()?;
-                if !topology.matches_probe_relay(&sample.proxy_name, relay) {
-                    return None;
-                }
-                if is_ipv6_only_node(&reference.node) && !relay.supports_ipv6 {
-                    return None;
-                }
                 Some(ProbePath {
                     key: sample.proxy_name.clone(),
                     cloud: Some(relay.clone()),
@@ -521,7 +573,6 @@ pub(super) async fn check_switch_destination(
                     landing: reference.node.clone(),
                 })
             })
-            .take(MAX_RELAYS_PROBED_PER_TICK)
             .collect();
         let samples = compare_paths(st, paths, deadline - ROUTE_RECHECK_RESERVE).await;
         let name = first_reachable(&samples, cfg.tun.enabled)?;
@@ -958,19 +1009,46 @@ pub(super) async fn run_forced_tick(
         drop(config_guard);
         return PreAccelGuardTickOutcome::Noop;
     }
-    guard.mark_relay_e2e_blackhole(current.clone(), current_dial_key, now);
+    guard.mark_relay_e2e_blackhole(current.clone(), current_dial_key.clone(), now);
     let mut newly_blackholed: Vec<String> = Vec::with_capacity(1 + confirmed_also_failed.len());
     newly_blackholed.push(current.clone());
-    for (name, key) in confirmed_also_failed {
-        guard.mark_relay_e2e_blackhole(name.clone(), Some(key), now);
-        newly_blackholed.push(name);
+    for (name, key) in &confirmed_also_failed {
+        guard.mark_relay_e2e_blackhole(name.clone(), Some(key.clone()), now);
+        newly_blackholed.push(name.clone());
     }
-    if select_guard_target_confirmed(st, controller, &verified.name)
-        .await
-        .is_err()
+    let forced_pending_inhibit = if reference.is_active_route_entry
+        && let Some(entry_key) = commands::preaccel_exit_entry_host_key(&reference.node)
     {
+        let mut dks: Vec<String> = Vec::with_capacity(1 + confirmed_also_failed.len());
+        if let Some(ref cur_dk) = current_dial_key {
+            dks.push(cur_dk.clone());
+        }
+        for (_, dk) in &confirmed_also_failed {
+            if !dks.contains(dk) {
+                dks.push(dk.clone());
+            }
+        }
+        (!dks.is_empty()).then_some(super::super::chain_runtime::PendingSelectorInhibit {
+            entry_key,
+            relay_dial_keys: dks,
+            recorded_at: now,
+        })
+    } else {
+        None
+    };
+    let Ok(confirmed_inhibit) = super::select_guard_target_confirmed_with_inhibit(
+        st,
+        controller,
+        &verified.name,
+        forced_pending_inhibit,
+    )
+    .await
+    else {
         // Keep the actual current relay recorded instead of clearing `active_relay` to `None`
         // when the controller switch fails, while still persisting the newly blackholed relays.
+        // Note: if the write succeeded on the core but readback timed out, `forced_pending_inhibit`
+        // remains attached to `unconfirmed_selection` and will be recorded idempotently once
+        // `reconcile_selector` confirms `observed == verified.name`.
         st.chain_runtime.update_relay_selection(
             (selected != "DIRECT").then(|| current.clone()),
             selected == "DIRECT",
@@ -980,7 +1058,7 @@ pub(super) async fn run_forced_tick(
         );
         update_action("reconcile_cloud");
         return PreAccelGuardTickOutcome::FaultyRelayObserved;
-    }
+    };
     let switch_confirmed_utc = chrono::Utc::now();
 
     guard.pinned_backup_by_guard = Some(verified.name.clone());
@@ -993,6 +1071,23 @@ pub(super) async fn run_forced_tick(
     guard.consecutive_high_latency_rounds = 0;
     st.record_preaccel_auto_switch_at();
     st.clear_preaccel_smooth_return_grace();
+    let mut inhibit_suffix = String::new();
+    if let Some(inhibit) = confirmed_inhibit {
+        for (idx, dk) in inhibit.relay_dial_keys.iter().enumerate() {
+            let (strikes, dur) = st.record_preaccel_exit_relay_inhibit(
+                &inhibit.entry_key,
+                dk,
+                inhibit.recorded_at,
+            );
+            if idx == 0 {
+                inhibit_suffix = format!(
+                    "，对该出口抑制回切 {} 分钟（第 {} 次）",
+                    dur.as_secs() / 60,
+                    strikes
+                );
+            }
+        }
+    }
     let mut affected = HashSet::from([current.clone()]);
     let mut departed: Vec<&str> = vec![current.as_str()];
     if selected == "DIRECT" {
@@ -1041,7 +1136,7 @@ pub(super) async fn run_forced_tick(
         "warning",
         "国内提速",
         &format!(
-            "同一出口跨云双源复核：中转「{current}」失败，已切至实测可达的「{}」（海外探测 {} ms{drain_suffix}）",
+            "同一出口跨云双源复核：中转「{current}」失败，已切至实测可达的「{}」（海外探测 {} ms{drain_suffix}{inhibit_suffix}）",
             verified.name, verified.overseas_rtt_ms,
         ),
     );
@@ -1576,5 +1671,40 @@ mod tests {
         };
         assert!(!eligible_replacement(&direct_snap, &debouncing_sample));
         assert!(eligible_replacement(&direct_snap, &clean_sample));
+    }
+
+    #[test]
+    fn bounded_destination_candidates_reserve_last_slot_for_inhibited_fallback_without_preempting_uninhibited() {
+        let make_sample = |name: &str, delay: u64| RelayLiveSample {
+            proxy_name: name.into(),
+            live_delay_ms: Some(delay),
+            throughput_degraded: false,
+            low_down_debouncing: false,
+            e2e_blackhole: false,
+        };
+        let owned: Vec<RelayLiveSample> = (1..=8)
+            .map(|i| make_sample(&format!("U{i}"), 20 + i))
+            .chain([make_sample("S1", 10), make_sample("S2", 12)])
+            .collect();
+        let refs: Vec<&RelayLiveSample> = owned.iter().collect();
+        let inhibited: HashSet<String> = ["S1".to_string(), "S2".to_string()].into_iter().collect();
+
+        // With 8 uninhibited + 2 inhibited candidates and 8 slots: slots 0..7 are the top 7
+        // uninhibited relays (so any working uninhibited relay wins first), while slot 7 reserves
+        // top inhibited relay `S1` so DIRECT recovery can never starve behind 8 dead uninhibited ones.
+        let picked = select_bounded_destination_candidates(&refs, &inhibited, 8);
+        let names: Vec<&str> = picked.iter().map(|s| s.proxy_name.as_str()).collect();
+        assert_eq!(names, vec!["U1", "U2", "U3", "U4", "U5", "U6", "U7", "S1"]);
+
+        // When all candidates are inhibited, all 8 slots remain inhibited without blocking recovery.
+        let all_inhibited: HashSet<String> = owned.iter().map(|s| s.proxy_name.clone()).collect();
+        let picked_all = select_bounded_destination_candidates(&refs, &all_inhibited, 8);
+        assert_eq!(picked_all.len(), 8);
+        assert_eq!(picked_all[0].proxy_name, "U1");
+
+        // When total candidates <= 8, preserve the full sorted list verbatim.
+        let small = &refs[..5];
+        let picked_small = select_bounded_destination_candidates(small, &inhibited, 8);
+        assert_eq!(picked_small.len(), 5);
     }
 }

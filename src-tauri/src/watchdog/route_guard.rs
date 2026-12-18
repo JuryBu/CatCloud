@@ -40,6 +40,10 @@ pub(super) struct ActiveRouteEvaluation {
     /// change that should reset accumulated 15-minute exit storm strikes. False on benign
     /// transient self-heals or timeout holds so unrelated routine ticks do not wipe strikes.
     pub clear_storm_strikes_on_hold: bool,
+    /// True strictly when a front-group switch ended in `CHAIN_SELECTION_PENDING` (whose guard
+    /// bumped `route_selection_gen` by +1 before readback timed out): tells the runner not to
+    /// wipe accumulated strikes solely because of that single pending selection bump.
+    pub preserve_strikes_on_pending_front_switch: bool,
 }
 
 impl Gate {
@@ -193,6 +197,20 @@ pub(super) fn evidence_gate(
     decision
 }
 
+fn has_switchable_front_group(
+    summary: &ChainAttributionSummary,
+    topology: &CompiledRoutingTopology,
+) -> bool {
+    summary.relay_group_id.as_deref().is_some_and(|gid| {
+        topology.select_group_ids.contains(gid)
+            && topology
+                .group_members
+                .get(gid)
+                .is_some_and(|members| members.len() >= 2)
+    })
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evidence_gate_with_signals(
     summary: &ChainAttributionSummary,
@@ -203,6 +221,31 @@ pub(super) fn evidence_gate_with_signals(
     l1_stall: bool,
     stale_cloud_already_cleared: bool,
 ) -> Gate {
+    evidence_gate_with_silent_drop_signals(
+        summary,
+        topology,
+        live,
+        pending,
+        storm,
+        l1_stall,
+        stale_cloud_already_cleared,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evidence_gate_with_silent_drop_signals(
+    summary: &ChainAttributionSummary,
+    topology: &CompiledRoutingTopology,
+    live: Option<DualProbeHealth>,
+    pending: bool,
+    storm: bool,
+    l1_stall: bool,
+    stale_cloud_already_cleared: bool,
+    confirmed_silent_drop: bool,
+    chain_front_deadlock_escaped: bool,
+) -> Gate {
     if pending {
         return Gate::Hold;
     }
@@ -210,9 +253,35 @@ pub(super) fn evidence_gate_with_signals(
     let upstream_ok = upstream_healthy_for_single_path(summary, topology, pending);
     let has_live_probe = live.is_some();
     let is_total_failure = matches!(live, Some(DualProbeHealth::TotalFailure));
+    let front_unswitchable_or_escaped =
+        !has_switchable_front_group(summary, topology) || chain_front_deadlock_escaped;
     match summary.outcome {
         Outcome::TransientSelfHealed => {
-            if !has_live_probe || !upstream_ok {
+            if !has_live_probe {
+                return Gate::Hold;
+            }
+            if !upstream_ok {
+                // Fixed single-node chain front (or an already-escalated 2nd-wave switchable front
+                // deadlock) where isolated full-path 204 passed yet standalone front probe flickered
+                // incomplete/unhealthy: when local network and domestic cloud (if any, including
+                // degraded-to-DIRECT cloud scope) are proven healthy AND live traffic hit a
+                // confirmed 2-wave silent drop, allow `RecoverOnly` without blaming the landing node.
+                let cloud_verified_or_absent = (summary.cloud_id.is_none()
+                    && summary.cloud_scope.is_none())
+                    || (summary.cloud_id.is_some()
+                        && summary.cloud_selection_rechecked
+                        && summary.domestic_cloud.status == SegmentStatus::Healthy);
+                let has_front_segment =
+                    summary.from_relay_id.is_some() || summary.relay_group_id.is_some();
+                if !is_total_failure
+                    && confirmed_silent_drop
+                    && has_front_segment
+                    && front_unswitchable_or_escaped
+                    && summary.local_network.status == SegmentStatus::Healthy
+                    && cloud_verified_or_absent
+                {
+                    return Gate::RecoverOnly;
+                }
                 return Gate::Hold;
             }
             // Isolated single-stream 204 succeeded while all verified upstreams are healthy,
@@ -247,6 +316,22 @@ pub(super) fn evidence_gate_with_signals(
             {
                 return Gate::RecoverOnly;
             }
+            // Topologies that `chain_attribution/routes.rs` structurally cannot decompose hop-by-hop
+            // (non-select LB chain groups, multi-hop nested chains, or LB domestic clouds) set
+            // `summary.uncomposable_topology = true` and freshly probe `local_network` via DIRECT.
+            // Timeouts, controller snapshot failures, DB lock misses, and mid-probe drift keep
+            // `uncomposable_topology = false` and stay strictly on `Gate::Hold`.
+            if has_live_probe
+                && confirmed_silent_drop
+                && summary.uncomposable_topology
+                && summary.local_network.status == SegmentStatus::Healthy
+                && !matches!(
+                    summary.domestic_cloud.status,
+                    SegmentStatus::Failed | SegmentStatus::Incomplete
+                )
+            {
+                return Gate::RecoverOnly;
+            }
             Gate::Hold
         }
         _ => {
@@ -254,6 +339,20 @@ pub(super) fn evidence_gate_with_signals(
                 && summary.suggested_action == Action::KeepCurrent
                 && !is_total_failure
             {
+                // Unswitchable chain fronts (fixed `ChainNode`, 1-member `ChainGroup`, non-select
+                // group) OR a switchable `ChainGroup` that already hit a 2nd silent-drop wave on
+                // the same unrecovered path (`chain_front_deadlock_escaped`): unlock
+                // `Gate::RecoverOnly` so the business group can probe an independent healthy peer
+                // without blaming the landing node.
+                let front_deadlock_escape = matches!(
+                    summary.outcome,
+                    Outcome::FrontHop | Outcome::FrontToLanding
+                ) && front_unswitchable_or_escaped
+                    && has_live_probe
+                    && (storm || l1_stall || matches!(live, Some(DualProbeHealth::Degraded { .. })));
+                if front_deadlock_escape {
+                    return Gate::RecoverOnly;
+                }
                 return Gate::Hold;
             }
             decision
@@ -395,6 +494,36 @@ pub(super) async fn evaluate_active(
     l1_stall: bool,
     allow_front_switch: bool,
 ) -> ActiveRouteEvaluation {
+    evaluate_active_with_silent_drop(
+        app,
+        state,
+        node,
+        version,
+        health,
+        urgent,
+        storm,
+        l1_stall,
+        allow_front_switch,
+        false,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn evaluate_active_with_silent_drop(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    node: &str,
+    version: TopologyVersion,
+    health: DualProbeHealth,
+    urgent: bool,
+    storm: bool,
+    l1_stall: bool,
+    allow_front_switch: bool,
+    confirmed_silent_drop: bool,
+    chain_front_deadlock_escaped: bool,
+) -> ActiveRouteEvaluation {
     let (current, topology) = state.routing_snapshot();
     if current != version {
         return ActiveRouteEvaluation {
@@ -403,6 +532,7 @@ pub(super) async fn evaluate_active(
             observed_upstream_selections: Vec::new(),
             upstream_has_cloud: false,
             clear_storm_strikes_on_hold: true,
+            preserve_strikes_on_pending_front_switch: false,
         };
     }
     match topology.bindings.get(node) {
@@ -413,6 +543,7 @@ pub(super) async fn evaluate_active(
                 observed_upstream_selections: Vec::new(),
                 upstream_has_cloud: false,
                 clear_storm_strikes_on_hold: false,
+                preserve_strikes_on_pending_front_switch: false,
             };
         }
         Some(CompiledDialerBinding::Unresolved { .. }) | None => {
@@ -422,6 +553,7 @@ pub(super) async fn evaluate_active(
                 observed_upstream_selections: Vec::new(),
                 upstream_has_cloud: false,
                 clear_storm_strikes_on_hold: true,
+                preserve_strikes_on_pending_front_switch: false,
             };
         }
         _ if matches!(health, DualProbeHealth::FullHealthy(_)) && !urgent => {
@@ -431,6 +563,7 @@ pub(super) async fn evaluate_active(
                 observed_upstream_selections: Vec::new(),
                 upstream_has_cloud: false,
                 clear_storm_strikes_on_hold: false,
+                preserve_strikes_on_pending_front_switch: false,
             };
         }
         _ => {}
@@ -448,6 +581,8 @@ pub(super) async fn evaluate_active(
         l1_stall,
         Some(health),
         assess_started_at,
+        confirmed_silent_drop,
+        chain_front_deadlock_escaped,
     )
     .await
 }
@@ -472,6 +607,8 @@ pub(super) async fn evaluate_front_alert(
         false,
         None,
         assess_started_at,
+        false,
+        false,
     )
     .await;
 }
@@ -516,6 +653,8 @@ async fn apply_evidence(
     l1_stall: bool,
     live: Option<DualProbeHealth>,
     assess_started_at: std::time::Instant,
+    confirmed_silent_drop: bool,
+    chain_front_deadlock_escaped: bool,
 ) -> ActiveRouteEvaluation {
     let (_, topology) = state.routing_snapshot();
     if !state.is_routing_version(version)
@@ -529,6 +668,7 @@ async fn apply_evidence(
             observed_upstream_selections: Vec::new(),
             upstream_has_cloud: false,
             clear_storm_strikes_on_hold: !state.is_routing_version(version),
+            preserve_strikes_on_pending_front_switch: false,
         };
     }
     let affinity = summary.affinity_group_name.is_some();
@@ -553,6 +693,7 @@ async fn apply_evidence(
                 observed_upstream_selections: Vec::new(),
                 upstream_has_cloud: true,
                 clear_storm_strikes_on_hold: true,
+                preserve_strikes_on_pending_front_switch: false,
             };
         }
         let escalation = cloud_incident_escalation(&summary, storm, live, assess_started_at);
@@ -599,7 +740,7 @@ async fn apply_evidence(
     }
     let mut upstream_single_ok =
         upstream_verified_single_path(&summary, &topology, live, awaiting_cloud);
-    let mut decision = evidence_gate_with_signals(
+    let mut decision = evidence_gate_with_silent_drop_signals(
         &summary,
         &topology,
         live,
@@ -607,15 +748,19 @@ async fn apply_evidence(
         storm,
         l1_stall,
         stale_cloud_already_cleared,
+        confirmed_silent_drop,
+        chain_front_deadlock_escaped,
     );
+    // Only clear accumulated storm/silent-drop strikes automatically for confirmed domestic-cloud
+    // or local-network incidents (or pending cloud review). `FrontHop` / `FrontToLanding` only
+    // clears strikes if a front switch actually changed the live selection; otherwise preserving
+    // strikes ensures a 2nd wave can cleanly trigger deadlock escape.
     let mut clear_storm_strikes_on_hold = awaiting_cloud
         || matches!(
             summary.outcome,
-            Outcome::DomesticCloud
-                | Outcome::LocalNetwork
-                | Outcome::FrontHop
-                | Outcome::FrontToLanding
+            Outcome::DomesticCloud | Outcome::LocalNetwork
         );
+    let mut preserve_strikes_on_pending_front_switch = false;
     let mut action = match decision {
         Gate::ConfirmedLanding => "verified_exit_fault",
         Gate::RecoverOnly => "verify_backup",
@@ -697,47 +842,88 @@ async fn apply_evidence(
                     app, state, group, old, new, version, scope,
                 )
                 .await;
-                decision = Gate::Hold;
-                upstream_single_ok = false;
-                clear_storm_strikes_on_hold = true;
-                if switched.is_ok() {
-                    state.record_group_auto_switch(group);
-                    action = "front_switched";
-                    let current = state.routing_snapshot().0;
-                    if same_switch(version, current) {
-                        if let Some(name) = topology.node_names.get(node) {
-                            let runtime = state.snapshot_runtime();
-                            let secret = state.adapter.controller_secret().await;
-                            let host = match runtime.controller_host.trim() {
-                                "" | "0.0.0.0" | "::" => "127.0.0.1".to_owned(),
-                                addr if addr.contains(':') && !addr.starts_with('[') => {
-                                    format!("[{addr}]")
-                                }
-                                addr => addr.to_owned(),
-                            };
-                            if let Ok(client) = reqwest::Client::builder().no_proxy().build() {
-                                let probe = super::probes::probe_compiled_proxy_dual_health(
-                                    &client,
-                                    &host,
-                                    runtime.controller_port,
-                                    &secret,
-                                    name,
-                                    2000,
-                                );
-                                if let Ok(result) =
-                                    tokio::time::timeout(Duration::from_millis(2200), probe).await
-                                {
-                                    if state.is_routing_version(current) {
-                                        recovered =
-                                            Some(matches!(result, DualProbeHealth::FullHealthy(_)));
-                                        record_passive(state, current, node, result);
+                match switched {
+                    Ok(_) => {
+                        decision = Gate::Hold;
+                        upstream_single_ok = false;
+                        clear_storm_strikes_on_hold = true;
+                        state.record_group_auto_switch(group);
+                        action = "front_switched";
+                        let current = state.routing_snapshot().0;
+                        if same_switch(version, current) {
+                            if let Some(name) = topology.node_names.get(node) {
+                                let runtime = state.snapshot_runtime();
+                                let secret = state.adapter.controller_secret().await;
+                                let host = match runtime.controller_host.trim() {
+                                    "" | "0.0.0.0" | "::" => "127.0.0.1".to_owned(),
+                                    addr if addr.contains(':') && !addr.starts_with('[') => {
+                                        format!("[{addr}]")
+                                    }
+                                    addr => addr.to_owned(),
+                                };
+                                if let Ok(client) = reqwest::Client::builder().no_proxy().build() {
+                                    let probe = super::probes::probe_compiled_proxy_dual_health(
+                                        &client,
+                                        &host,
+                                        runtime.controller_port,
+                                        &secret,
+                                        name,
+                                        2000,
+                                    );
+                                    if let Ok(result) =
+                                        tokio::time::timeout(Duration::from_millis(2200), probe)
+                                            .await
+                                    {
+                                        if state.is_routing_version(current) {
+                                            recovered = Some(matches!(
+                                                result,
+                                                DualProbeHealth::FullHealthy(_)
+                                            ));
+                                            record_passive(state, current, node, result);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                } else {
-                    action = "reconcile_selection";
+                    Err(ref err) if err.starts_with("CHAIN_SELECTION_PENDING:") => {
+                        // Post-write unknown state: MUST reconcile front selection before touching
+                        // the business group, but preserve accumulated strikes across the single
+                        // `InvalidateSelectionOnExit` route_selection_gen bump.
+                        decision = Gate::Hold;
+                        upstream_single_ok = false;
+                        clear_storm_strikes_on_hold = false;
+                        preserve_strikes_on_pending_front_switch = true;
+                        action = "reconcile_selection";
+                    }
+                    Err(ref err)
+                        if err.starts_with("ROUTING_VERSION_CHANGED:")
+                            || err.starts_with("ACTIVE_NODE_CHANGED:")
+                            || err.starts_with("CHAIN_SELECTION_RECONCILED:") =>
+                    {
+                        decision = Gate::Hold;
+                        upstream_single_ok = false;
+                        clear_storm_strikes_on_hold = true;
+                        action = "reconcile_selection";
+                    }
+                    Err(_) => {
+                        // Definitive pre-write refusal (e.g., shared front deferred, target invalid,
+                        // freeze failed) where the core selection was NOT modified: because
+                        // `FrontHop`/`FrontToLanding` + `!awaiting_cloud` already verified local
+                        // network and domestic cloud health, let a 2nd-wave deadlock escape proceed
+                        // to `Gate::RecoverOnly` even under `TotalFailure` so the business group can
+                        // evacuate to an independent healthy backup; otherwise Hold WITHOUT wiping
+                        // strikes.
+                        upstream_single_ok = false;
+                        clear_storm_strikes_on_hold = false;
+                        if chain_front_deadlock_escaped && live.is_some() {
+                            decision = Gate::RecoverOnly;
+                            action = "verify_backup";
+                        } else {
+                            decision = Gate::Hold;
+                            action = "front_switch_skipped";
+                        }
+                    }
                 }
             }
         }
@@ -760,6 +946,7 @@ async fn apply_evidence(
         observed_upstream_selections,
         upstream_has_cloud: summary.cloud_id.is_some() || summary.cloud_scope.is_some(),
         clear_storm_strikes_on_hold,
+        preserve_strikes_on_pending_front_switch,
     }
 }
 
@@ -984,6 +1171,7 @@ mod tests {
                 landing_segment: ProbeSample::default(),
                 alternate_cloud_healthy: alt_cloud_healthy,
                 observed_upstream_selections: Vec::new(),
+                uncomposable_topology: false,
             }
         };
 
@@ -1135,6 +1323,7 @@ mod tests {
             landing_segment: ProbeSample::default(),
             alternate_cloud_healthy: false,
             observed_upstream_selections: vec![("⚡ 国内预加速入口".into(), "云-HZ".into())],
+            uncomposable_topology: false,
         };
         let mut topology = CompiledRoutingTopology::default();
         topology.select_group_ids.insert("grp-front-select".into());
@@ -1480,5 +1669,155 @@ mod tests {
         assert!(!runtime2.cloud_review_pending(version, "cloud-hz"));
         assert!(runtime2.observe_cloud_incident(version, "cloud-hz", "exit-2", false, false, None));
         assert!(runtime2.cloud_review_pending(version, "cloud-hz"));
+    }
+
+    #[test]
+    fn fixed_front_single_member_nested_and_escalated_group_deadlock_escape_gates() {
+        use super::super::chain_attribution::ProbeSample;
+        let sample = |status: SegmentStatus, delay_ms: Option<u64>| {
+            let mut s = ProbeSample::default();
+            s.status = status;
+            s.delay_ms = delay_ms;
+            s
+        };
+        let make_summary = |outcome: Outcome,
+                            relay_group_id: Option<&str>,
+                            from_relay_id: Option<&str>| ChainAttributionSummary {
+            outcome,
+            blame_allowed: false,
+            node_id: "tw-hinet-ss".into(),
+            relay_group_id: relay_group_id.map(str::to_owned),
+            from_relay_id: from_relay_id.map(str::to_owned),
+            to_relay_id: None,
+            cloud_id: None,
+            cloud_scope: None,
+            affinity_group_name: None,
+            cloud_selection_rechecked: false,
+            alternate_cloud_id: None,
+            business_group_id: Some("grp-tw".into()),
+            business_backup_id: None,
+            evidence_note: String::new(),
+            suggested_action: Action::KeepCurrent,
+            local_network: sample(SegmentStatus::Healthy, Some(16)),
+            domestic_cloud: ProbeSample::default(),
+            front_path: ProbeSample::default(),
+            control_path: ProbeSample::default(),
+            alternate_path: ProbeSample::default(),
+            business_backup_path: ProbeSample::default(),
+            landing_segment: ProbeSample::default(),
+            alternate_cloud_healthy: false,
+            observed_upstream_selections: Vec::new(),
+            uncomposable_topology: false,
+        };
+
+        let mut topology = CompiledRoutingTopology::default();
+        topology.select_group_ids.insert("grp-front-multi".into());
+        topology.group_members.insert(
+            "grp-front-multi".into(),
+            vec!["hk-1".into(), "hk-2".into()],
+        );
+        topology.select_group_ids.insert("grp-front-single".into());
+        topology
+            .group_members
+            .insert("grp-front-single".into(), vec!["hk-only".into()]);
+        topology
+            .group_members
+            .insert("grp-front-lb".into(), vec!["hk-1".into(), "hk-2".into()]);
+
+        let healthy = Some(DualProbeHealth::FullHealthy(85));
+
+        // 1. Fixed single-node ChainNode (`relay_group_id = None`) unlocks `RecoverOnly`.
+        let fixed = make_summary(Outcome::FrontHop, None, Some("hk-ip4"));
+        assert_eq!(
+            evidence_gate_with_silent_drop_signals(
+                &fixed, &topology, healthy, false, true, false, false, true, false,
+            ),
+            Gate::RecoverOnly
+        );
+
+        // 2. Single-member `ChainGroup` has no alternate front -> also unlocks `RecoverOnly`!
+        let single_grp = make_summary(Outcome::FrontHop, Some("grp-front-single"), Some("hk-only"));
+        assert_eq!(
+            evidence_gate_with_silent_drop_signals(
+                &single_grp, &topology, healthy, false, true, false, false, true, false,
+            ),
+            Gate::RecoverOnly
+        );
+
+        // 3. Multi-member switchable `select` `ChainGroup`:
+        //    - Without deadlock escalation -> `Hold` so front-group switch handles it first.
+        //    - With 2nd-wave deadlock escalation (`chain_front_deadlock_escaped = true`) ->
+        //      `RecoverOnly` so business group can probe independent backup without blaming landing!
+        let multi_grp = make_summary(Outcome::FrontHop, Some("grp-front-multi"), Some("hk-1"));
+        assert_eq!(
+            evidence_gate_with_silent_drop_signals(
+                &multi_grp, &topology, healthy, false, true, false, false, true, false,
+            ),
+            Gate::Hold
+        );
+        assert_eq!(
+            evidence_gate_with_silent_drop_signals(
+                &multi_grp, &topology, healthy, false, true, false, false, true, true,
+            ),
+            Gate::RecoverOnly
+        );
+
+        // 4. Non-select LB / nested chain returning `Inconclusive + KeepCurrent`:
+        //    - Ordinary timeout/snapshot failure (`uncomposable_topology = false`) -> strictly `Hold`!
+        //    - Structural uncomposable topology (`uncomposable_topology = true`) + healthy DIRECT
+        //      local network -> `RecoverOnly` (no blame on landing).
+        //    - If local network is Incomplete/Failed or domestic cloud Failed/Incomplete -> strictly `Hold`.
+        let mut inconclusive = make_summary(Outcome::Inconclusive, Some("grp-front-lb"), None);
+        assert_eq!(
+            evidence_gate_with_silent_drop_signals(
+                &inconclusive, &topology, healthy, false, true, false, false, true, false,
+            ),
+            Gate::Hold,
+            "generic Inconclusive (timeout/snapshot miss) MUST NOT unlock RecoverOnly"
+        );
+        inconclusive.uncomposable_topology = true;
+        assert_eq!(
+            evidence_gate_with_silent_drop_signals(
+                &inconclusive, &topology, healthy, false, true, false, false, true, false,
+            ),
+            Gate::RecoverOnly
+        );
+        inconclusive.local_network = sample(SegmentStatus::Incomplete, None);
+        assert_eq!(
+            evidence_gate_with_silent_drop_signals(
+                &inconclusive, &topology, healthy, false, true, false, false, true, false,
+            ),
+            Gate::Hold,
+            "Incomplete local network MUST Hold even for uncomposable topology"
+        );
+        inconclusive.local_network = sample(SegmentStatus::Healthy, Some(16));
+        inconclusive.domestic_cloud = sample(SegmentStatus::Incomplete, None);
+        assert_eq!(
+            evidence_gate_with_silent_drop_signals(
+                &inconclusive, &topology, healthy, false, true, false, false, true, false,
+            ),
+            Gate::Hold,
+            "Incomplete domestic cloud MUST Hold even for uncomposable topology"
+        );
+
+        // 5. Fixed single-node ChainNode where full-path 204 passed (`TransientSelfHealed`) while
+        //    standalone front probe was incomplete:
+        //    - No cloud scope (`cloud_id=None, cloud_scope=None`) + healthy local -> `RecoverOnly`.
+        //    - Degraded-to-DIRECT cloud (`cloud_scope=Some(Global), cloud_id=None`) -> strictly `Hold`!
+        let mut transient_fixed = make_summary(Outcome::TransientSelfHealed, None, Some("hk-ip4"));
+        assert_eq!(
+            evidence_gate_with_silent_drop_signals(
+                &transient_fixed, &topology, healthy, false, true, false, false, true, false,
+            ),
+            Gate::RecoverOnly
+        );
+        transient_fixed.cloud_scope = Some(super::super::chain_attribution::ChainCloudScope::Global);
+        assert_eq!(
+            evidence_gate_with_silent_drop_signals(
+                &transient_fixed, &topology, healthy, false, true, false, false, true, false,
+            ),
+            Gate::Hold,
+            "degraded-to-DIRECT cloud scope MUST NOT be treated as no-cloud healthy"
+        );
     }
 }

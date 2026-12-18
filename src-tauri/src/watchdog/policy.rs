@@ -780,6 +780,11 @@ pub(super) struct NodeSilentDropPathInfo {
     pub uses_domestic_preaccel: bool,
     pub preaccel_is_multi_member: bool,
     pub chain_front_is_multi_member: bool,
+    /// True ONLY when the explicit chain-front path contains at least one switchable multi-member
+    /// `ChainGroup` (`>= 2` compiled members). Fixed single-node fronts (`ChainNode`) or
+    /// single-member front groups cannot be switched independently, so a mass silent drop through
+    /// them MUST NOT be indefinitely exempted as `SuspectChainFront`.
+    pub chain_front_has_switchable_group: bool,
     /// True when the node uses non-LB domestic pre-acceleration yet neither live runtime guidance
     /// nor configured single-relay state can confirm which concrete relay currently carries it.
     pub preaccel_identity_uncertain: bool,
@@ -864,6 +869,7 @@ pub(super) fn resolve_node_silent_drop_path_info_by_id(
     let mut uses_affinity_preaccel = false;
     let mut preaccel_is_multi_member = false;
     let mut chain_front_is_multi_member = false;
+    let mut chain_front_has_switchable_group = false;
 
     let push_unique = |vec: &mut Vec<String>, val: String| {
         let trimmed = val.trim();
@@ -932,6 +938,14 @@ pub(super) fn resolve_node_silent_drop_path_info_by_id(
             }) => {
                 push_unique(&mut front_tokens, group_name.clone());
                 if let Some(members) = topology.group_members.get(group_id) {
+                    // Only a top-level (`depth == 0`) multi-member `select` ChainGroup can be
+                    // hot-switched independently by `route_guard` / `chain_attribution`. Single-
+                    // member groups, non-select LB/url-test groups, and nested multi-hop fronts
+                    // must NOT be marked switchable so `silent_drop.rs` treats them as fixed
+                    // fronts and avoids deadlocking on `SuspectChainFront`.
+                    if depth == 0 && *is_select_group && members.len() >= 2 {
+                        chain_front_has_switchable_group = true;
+                    }
                     if *is_select_group {
                         let chosen_id = groups
                             .iter()
@@ -1070,6 +1084,7 @@ pub(super) fn resolve_node_silent_drop_path_info_by_id(
         uses_domestic_preaccel: uses_preaccel,
         preaccel_is_multi_member,
         chain_front_is_multi_member,
+        chain_front_has_switchable_group,
         preaccel_identity_uncertain,
         preaccel_inner_tokens: preaccel_tokens,
         chain_front_inner_tokens: front_tokens,
@@ -2685,6 +2700,9 @@ mod tests {
             correlated_new_conn_count: 3,
             strikes_in_window: 2,
             confirmed_for_failover: true,
+            chain_front_dropped_count: 0,
+            chain_front_prev_established: 0,
+            escalated_from_chain_front: false,
         };
         assert!(
             resolve_silent_drop_override_trigger(

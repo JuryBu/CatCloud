@@ -14,6 +14,10 @@ pub(super) struct Reference {
     pub node: ProxyNode,
     pub compiled: String,
     pub group_selections: Vec<(String, String)>,
+    /// True ONLY when `node` is the actual physical `GlobalPreAccel` entry of a currently active
+    /// primary or independent-routing business path (either direct or reached via explicit
+    /// `ChainNode` / single-select `ChainGroup` resolution). False for diagnostic peer fallbacks.
+    pub is_active_route_entry: bool,
 }
 
 pub(super) fn select(
@@ -51,28 +55,86 @@ pub(super) fn select(
     let active_group = cfg
         .active_group_id
         .as_deref()
-        .and_then(|group_id| groups.iter().find(|group| group.id == group_id));
-    let primary_id = match cfg.route_mode {
-        RouteTargetMode::Single => cfg.active_single_node_id.as_deref(),
-        RouteTargetMode::Group => active_group.and_then(|group| group.active_node_id.as_deref()),
-    };
-    let active_ids = primary_id.into_iter().chain(
-        groups
-            .iter()
-            .filter(|group| {
-                group.independent_routing && topology.group_names.contains_key(&group.id)
+        .and_then(|group_id| groups.iter().find(|group| group.id == group_id))
+        .filter(|g| {
+            !topology.chain_only_group_ids.contains(&g.id)
+                && topology.group_names.contains_key(&g.id)
+        })
+        .or_else(|| {
+            groups.iter().find(|g| {
+                !topology.chain_only_group_ids.contains(&g.id)
+                    && topology.group_names.contains_key(&g.id)
             })
-            .filter_map(|group| group.active_node_id.as_deref()),
-    );
-    let active_nodes: Vec<_> = active_ids
-        .filter(|id| requested.is_none_or(|expected| expected == *id))
-        .filter_map(|id| nodes.iter().find(|node| node.enabled && node.id == id))
-        .collect();
-    let direct = |node: &ProxyNode| -> Option<Reference> {
+        });
+
+    // Resolve an active business group's proven single-select member and attach its top-level
+    // `(group_name, compiled_member_name)` selection anchor so `confirms_reference` verifies both
+    // outer business group selection and inner chain-front group selections against the live core.
+    // Ghost `active_node_id` pointers (no longer in `topology.group_members`) are rejected and fall
+    // back to the first compiled member; non-select (LB/url-test) business groups cannot prove a
+    // single active member and are skipped for `is_active_route_entry = true`.
+    let resolve_select_group_active = |group: &MultiGroup| -> Option<(&str, Option<(String, String)>)> {
+        if !topology.select_group_ids.contains(&group.id) {
+            return None;
+        }
+        let group_name = topology.group_names.get(&group.id)?;
+        let members = topology.group_members.get(&group.id)?;
+        let member_id = group
+            .active_node_id
+            .as_deref()
+            .and_then(|aid| members.iter().find(|m| m.as_str() == aid))
+            .or_else(|| members.first())?
+            .as_str();
+        let compiled_member = topology.node_names.get(member_id)?;
+        Some((member_id, Some((group_name.clone(), compiled_member.clone()))))
+    };
+
+    let mut active_entries: Vec<(&ProxyNode, Vec<(String, String)>)> = Vec::new();
+    match cfg.route_mode {
+        RouteTargetMode::Single => {
+            if let Some(id) = cfg
+                .active_single_node_id
+                .as_deref()
+                .filter(|id| requested.is_none_or(|expected| expected == *id))
+                && let Some(node) = nodes.iter().find(|node| node.enabled && node.id == id)
+            {
+                active_entries.push((node, Vec::new()));
+            }
+        }
+        RouteTargetMode::Group => {
+            if let Some(group) = active_group
+                && let Some((member_id, anchor)) = resolve_select_group_active(group)
+                && requested.is_none_or(|expected| expected == member_id)
+                && let Some(node) = nodes
+                    .iter()
+                    .find(|node| node.enabled && node.id == member_id)
+            {
+                active_entries.push((node, anchor.into_iter().collect()));
+            }
+        }
+    }
+    for group in &groups {
+        if group.independent_routing
+            && topology.group_names.contains_key(&group.id)
+            && let Some((member_id, anchor)) = resolve_select_group_active(group)
+            && requested.is_none_or(|expected| expected == member_id)
+            && let Some(node) = nodes
+                .iter()
+                .find(|node| node.enabled && node.id == member_id)
+        {
+            active_entries.push((node, anchor.into_iter().collect()));
+        }
+    }
+
+    let direct = |node: &ProxyNode,
+                  group_selections: Vec<(String, String)>,
+                  is_active_route_entry: bool|
+     -> Option<Reference> {
         Some(Reference {
             node: node.clone(),
             compiled: topology.node_names.get(&node.id)?.clone(),
-            group_selections: Vec::new(),
+            group_selections,
+            is_active_route_entry,
         })
     };
     let best_peer = |members: Option<&[String]>| {
@@ -96,29 +158,36 @@ pub(super) fn select(
                     .then_with(|| left.0.id.cmp(&right.0.id))
             })
     };
-    if let Some(node) = active_nodes.iter().copied().find(|node| eligible(node)) {
-        return direct(node);
+    if let Some((node, anchors)) = active_entries.iter().find(|(node, _)| eligible(node)) {
+        return direct(node, anchors.clone(), true);
+    }
+    // Always resolve active chained routes to their real physical entry BEFORE falling back to an
+    // unrelated non-active peer in the group, so ordinary A/B probes test the live business path
+    // and never misattribute a peer's failure/health to the active exit.
+    for (landing, outer_anchors) in active_entries {
+        if let Some((node, mut chain_selections)) =
+            resolve_entry(landing, &nodes, &groups, &topology)
+            && eligible(node)
+        {
+            let mut selections = outer_anchors;
+            selections.append(&mut chain_selections);
+            return Some(Reference {
+                node: node.clone(),
+                compiled: topology.node_names.get(&node.id)?.clone(),
+                group_selections: selections,
+                is_active_route_entry: true,
+            });
+        }
     }
     if !active_scope_only
         && let Some(node) = active_group.and_then(|group| best_peer(Some(&group.member_node_ids)))
     {
-        return direct(node);
-    }
-    for landing in active_nodes {
-        if let Some((node, group_selections)) = resolve_entry(landing, &nodes, &groups, &topology)
-            && eligible(node)
-        {
-            return Some(Reference {
-                node: node.clone(),
-                compiled: topology.node_names.get(&node.id)?.clone(),
-                group_selections,
-            });
-        }
+        return direct(node, Vec::new(), false);
     }
     if active_scope_only {
         None
     } else {
-        best_peer(None).and_then(direct)
+        best_peer(None).and_then(|node| direct(node, Vec::new(), false))
     }
 }
 
@@ -214,5 +283,166 @@ mod tests {
         );
         compiled.bindings.insert("landing".into(), binding(false));
         assert!(resolve_entry(&landing, &nodes, &[group], &compiled).is_none());
+    }
+
+    #[test]
+    fn select_prefers_active_chained_entry_over_unrelated_peer_and_marks_provenance() {
+        use sha2::{Digest, Sha256};
+
+        let make_node = |id: &str, name: &str, server: &str, port: u16| -> ProxyNode {
+            let mut node = ProxyNode::default();
+            node.id = id.into();
+            node.sub_id = "sub-test".into();
+            node.name = name.into();
+            node.enabled = true;
+            node.protocol = "ss".into();
+            node.server = server.into();
+            node.port = port;
+            node.raw_config = serde_json::json!({
+                "type": "ss",
+                "server": server,
+                "port": port,
+                "cipher": "aes-128-gcm",
+                "password": "test-password",
+            });
+            node
+        };
+        let node_fp = |node: &ProxyNode, compiled_name: &str| -> String {
+            let mut mapping =
+                catcloud_core::core_adapter::config_compiler::build_node_proxy_mapping(
+                    node,
+                    compiled_name,
+                )
+                .expect("build mapping");
+            mapping.shift_remove("dialer-proxy");
+            mapping.shift_remove("name");
+            let bytes = serde_json::to_vec(&mapping).expect("serialize mapping");
+            format!("{:x}", Sha256::digest(&bytes))
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-ref-select-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("init paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+
+        let mut landing = make_node("tw-hinet", "TW HiNet", "tw.example.com", 443);
+        landing.chain_dialer = Some(catcloud_core::models::ChainDialerTarget::Node {
+            node_id: "hk-front".into(),
+        });
+        let hk_front = make_node("hk-front", "HK Front", "hk-front.example.com", 14000);
+        let peer_y = make_node("tw-peer-y", "TW Peer Y", "peer-y.example.com", 22509);
+
+        let sub = catcloud_core::models::SubscriptionRecord {
+            id: "sub-test".into(),
+            name: "Test Sub".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        storage.upsert_subscription(&sub).unwrap();
+        storage.upsert_node(&landing).unwrap();
+        storage.upsert_node(&hk_front).unwrap();
+        storage.upsert_node(&peer_y).unwrap();
+        let mut grp = MultiGroup::default();
+        grp.id = "grp-tw".into();
+        grp.name = "TW".into();
+        grp.active_node_id = Some("tw-hinet".into());
+        grp.member_node_ids = vec!["tw-hinet".into(), "tw-peer-y".into()];
+        storage.upsert_multi_group(&grp).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.route_mode = RouteTargetMode::Group;
+        cfg.active_group_id = Some("grp-tw".into());
+        let job_guard =
+            std::sync::Arc::new(catcloud_core::process_guard::JobGuard::new().expect("job guard"));
+        let state = AppState::new(paths, cfg.clone(), storage, job_guard);
+
+        let mut topology = CompiledRoutingTopology::default();
+        topology.group_names.insert("grp-tw".into(), "TW".into());
+        topology.select_group_ids.insert("grp-tw".into());
+        topology.group_members.insert(
+            "grp-tw".into(),
+            vec!["tw-hinet".into(), "tw-peer-y".into()],
+        );
+        topology
+            .node_names
+            .insert("tw-hinet".into(), "TW HiNet".into());
+        topology
+            .node_names
+            .insert("hk-front".into(), "HK Front".into());
+        topology
+            .node_names
+            .insert("tw-peer-y".into(), "TW Peer Y".into());
+        topology
+            .proxy_fingerprints
+            .insert("TW HiNet".into(), node_fp(&landing, "TW HiNet"));
+        topology
+            .proxy_fingerprints
+            .insert("HK Front".into(), node_fp(&hk_front, "HK Front"));
+        topology
+            .proxy_fingerprints
+            .insert("TW Peer Y".into(), node_fp(&peer_y, "TW Peer Y"));
+        topology.bindings.insert(
+            "tw-hinet".into(),
+            CompiledDialerBinding::ChainNode {
+                node_id: "hk-front".into(),
+                proxy_name: "HK Front".into(),
+            },
+        );
+        topology
+            .bindings
+            .insert("hk-front".into(), CompiledDialerBinding::GlobalPreAccel);
+        topology
+            .bindings
+            .insert("tw-peer-y".into(), CompiledDialerBinding::GlobalPreAccel);
+        state.publish_test_topology(topology.clone());
+
+        // Even with `active_scope_only = false`, must select the active chained entry `hk-front`
+        // (with `is_active_route_entry = true` AND outer business-group anchor `("TW", "TW HiNet")`),
+        // NOT the unrelated direct peer `tw-peer-y`!
+        let picked = select(&state, &cfg, false, false, None).expect("must select reference");
+        assert_eq!(picked.node.id, "hk-front");
+        assert!(picked.is_active_route_entry);
+        assert_eq!(
+            picked.group_selections,
+            vec![("TW".to_string(), "TW HiNet".to_string())]
+        );
+
+        // Ghost `active_node_id`: if `tw-hinet` is removed from `topology.group_members["grp-tw"]`,
+        // must NOT claim `hk-front` as active — falls back to actual compiled member `tw-peer-y`!
+        let mut ghost_topology = topology.clone();
+        ghost_topology
+            .group_members
+            .insert("grp-tw".into(), vec!["tw-peer-y".into()]);
+        state.publish_test_topology(ghost_topology);
+        let ghost_picked = select(&state, &cfg, false, false, None).expect("resolved member");
+        assert_eq!(ghost_picked.node.id, "tw-peer-y");
+        assert!(ghost_picked.is_active_route_entry);
+        assert_eq!(
+            ghost_picked.group_selections,
+            vec![("TW".to_string(), "TW Peer Y".to_string())]
+        );
+
+        // Non-select (LB) business group cannot prove a single active member -> diagnostic only!
+        let mut lb_topology = topology.clone();
+        lb_topology.select_group_ids.remove("grp-tw");
+        state.publish_test_topology(lb_topology);
+        let lb_picked = select(&state, &cfg, false, false, None).expect("lb diagnostic fallback");
+        assert!(!lb_picked.is_active_route_entry);
+
+        // If the active route does NOT use GlobalPreAccel (e.g., `hk-front` is Direct), fallback
+        // peer `tw-peer-y` may still be selected for global diagnostics, but `is_active_route_entry`
+        // MUST be `false` so its failure is never written into the active exit's inhibit table.
+        topology
+            .bindings
+            .insert("hk-front".into(), CompiledDialerBinding::Direct);
+        state.publish_test_topology(topology);
+        let fallback = select(&state, &cfg, false, false, None).expect("fallback diagnostic peer");
+        assert_eq!(fallback.node.id, "tw-peer-y");
+        assert!(!fallback.is_active_route_entry);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

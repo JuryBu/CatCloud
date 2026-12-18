@@ -801,6 +801,8 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
 
             let mut handled_any_urgent_group = false;
             let mut aborted_for_probe = false;
+            let mut deferred_silent_drops: HashMap<String, super::silent_drop::SilentDropHit> =
+                HashMap::new();
 
             for group in failover_groups {
                 if st.shutting_down.load(Ordering::SeqCst)
@@ -1080,22 +1082,29 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             }
                             _ => false,
                         };
+                    let confirmed_silent_drop = silent_drop_matches_active;
+                    let chain_front_deadlock_escaped = silent_drop_hit
+                        .as_ref()
+                        .is_some_and(|h| confirmed_silent_drop && h.escalated_from_chain_front);
                     let route_guard::ActiveRouteEvaluation {
                         gate,
                         upstream_verified_single_path,
                         observed_upstream_selections,
                         upstream_has_cloud,
                         clear_storm_strikes_on_hold,
-                    } = route_guard::evaluate_active(
+                        preserve_strikes_on_pending_front_switch,
+                    } = route_guard::evaluate_active_with_silent_drop(
                         &app_h,
                         &st,
                         &active_node.id,
                         round_version,
                         health,
                         has_urgent_for_group,
-                        storm_alert.is_some() || silent_drop_matches_active,
+                        storm_alert.is_some() || confirmed_silent_drop,
                         l1_stall_matches_active,
                         true,
+                        confirmed_silent_drop,
+                        chain_front_deadlock_escaped,
                     )
                     .await;
                     if !gate.may_recover() || !st.is_routing_version(round_version) {
@@ -1116,7 +1125,10 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                         }
                         consecutive_fail_counts.remove(&group.id);
                         consecutive_degraded_counts.remove(&group.id);
-                        if clear_storm_strikes_on_hold || !st.is_routing_version(round_version) {
+                        let routing_changed_beyond_pending = !st.is_routing_version(round_version)
+                            && !(preserve_strikes_on_pending_front_switch
+                                && route_guard::same_switch(round_version, st.routing_snapshot().0));
+                        if clear_storm_strikes_on_hold || routing_changed_beyond_pending {
                             storm_strikes.remove(&(group.id.clone(), active_node.id.clone()));
                             silent_drop_detector.clear_strikes_for(&group.id, &active_node.id);
                         }
@@ -1389,11 +1401,23 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                             && silent_drop_matches_active
                             && !effective_cooldown_elapsed
                         {
-                            tracing::info!(
-                                group = %group.name,
-                                node = %active_node.name,
-                                "silent-drop failover deferred because group switch cooldown is still active"
-                            );
+                            if let Some(hit) = silent_drop_hit.as_ref().filter(|h| {
+                                st.is_routing_version(h.routing_version)
+                                    && h.sampled_at.elapsed() <= SILENT_DROP_HIT_MAX_AGE
+                            }) {
+                                deferred_silent_drops.insert(group.id.clone(), hit.clone());
+                                tracing::info!(
+                                    group = %group.name,
+                                    node = %active_node.name,
+                                    "silent-drop failover deferred within hit TTL while group switch cooldown is active"
+                                );
+                            } else {
+                                tracing::info!(
+                                    group = %group.name,
+                                    node = %active_node.name,
+                                    "silent-drop hit expired during group switch cooldown; requiring fresh evidence"
+                                );
+                            }
                         }
                         resolved
                     } else {
@@ -2766,9 +2790,17 @@ pub(crate) fn spawn_group_strategy_watchdog(app: &tauri::AppHandle) {
                 requeue_pending_l1_stalls(&st, std::mem::take(&mut pending_l1_stalls));
             }
             // Prevent any unmatched group's silent-drop hit from lingering outside the loop and
-            // bypassing Guard #1 on subsequent ticks (never wipe hits just returned for `probe_running`).
+            // bypassing Guard #1 on subsequent ticks, while preserving explicitly cooldown-deferred
+            // hits that remain within their original TTL and routing version.
             if !aborted_for_probe && !st.probe_running.load(Ordering::SeqCst) {
                 pending_silent_drops.clear();
+            }
+            for (gid, hit) in deferred_silent_drops {
+                if st.is_routing_version(hit.routing_version)
+                    && hit.sampled_at.elapsed() <= SILENT_DROP_HIT_MAX_AGE
+                {
+                    pending_silent_drops.entry(gid).or_insert(hit);
+                }
             }
 
             if high_throughput
@@ -3023,6 +3055,7 @@ async fn run_silent_drop_sample_pass(
             uses_domestic_preaccel: path_info.uses_domestic_preaccel,
             preaccel_is_multi_member: path_info.preaccel_is_multi_member,
             chain_front_is_multi_member: path_info.chain_front_is_multi_member,
+            chain_front_has_switchable_group: path_info.chain_front_has_switchable_group,
             preaccel_identity_uncertain: path_info.preaccel_identity_uncertain,
             preaccel_inner_tokens: path_info.preaccel_inner_tokens,
             chain_front_inner_tokens: path_info.chain_front_inner_tokens,
@@ -3116,7 +3149,7 @@ async fn run_silent_drop_sample_pass(
                     "warning",
                     "自动切优",
                     &format!(
-                        "检测到分组「{gname}」链式落地节点「{nname}」活跃长连接骤降（{prev_app_established} 条跌去 {dropped_app_count} 条），但底层链式前置隧道同秒跌去 {dropped_front_inner_count}/{prev_front_inner_established} 条（路径：{route_key}），暂不归责海外落地并跳过出口处罚"
+                        "检测到分组「{gname}」链式落地节点「{nname}」活跃长连接骤降（{prev_app_established} 条跌去 {dropped_app_count} 条），且底层可切换前置组隧道同秒跌去 {dropped_front_inner_count}/{prev_front_inner_established} 条（路径：{route_key}），15 分钟内第 1 次暂不归责海外落地；若同路径未切换前置再次复发将自动升级切离"
                     ),
                 );
             }
@@ -3134,12 +3167,27 @@ async fn run_silent_drop_sample_pass(
                 } else {
                     format!("{} 个目标域", hit.distinct_hosts)
                 };
+                let front_note = if hit.chain_front_prev_established > 0 {
+                    if hit.escalated_from_chain_front {
+                        format!(
+                            "；可切换前置组同路径再次塌陷（{}/{} 条）且未自愈，防死锁升级触发切优复核",
+                            hit.chain_front_dropped_count, hit.chain_front_prev_established
+                        )
+                    } else {
+                        format!(
+                            "，含绑死链式前置隧道同步跌去 {}/{} 条",
+                            hit.chain_front_dropped_count, hit.chain_front_prev_established
+                        )
+                    }
+                } else {
+                    String::new()
+                };
                 if hit.confirmed_for_failover {
                     st.log_app_event(
                         "warning",
                         "自动切优",
                         &format!(
-                            "分组「{gname}」现役节点「{nname}」15 分钟内第 {} 次出现非计划活跃长连接静默骤降（{} 条跌去 {} 条，波及 {scope}，新建 {} 条 / 相关重连 {} 条），立即触发切优复核",
+                            "分组「{gname}」现役节点「{nname}」15 分钟内第 {} 次出现非计划活跃长连接静默骤降（{} 条跌去 {} 条，波及 {scope}，新建 {} 条 / 相关重连 {} 条{front_note}），立即触发切优复核",
                             hit.strikes_in_window,
                             hit.prev_established,
                             hit.dropped_count,
@@ -3153,7 +3201,7 @@ async fn run_silent_drop_sample_pass(
                         "warning",
                         "自动切优",
                         &format!(
-                            "分组「{gname}」现役节点「{nname}」检测到非计划活跃长连接静默骤降（{} 条跌去 {} 条，波及 {scope}，新建 {} 条 / 相关重连 {} 条；15 分钟内第 {} 次观察，暂保持现役）",
+                            "分组「{gname}」现役节点「{nname}」检测到非计划活跃长连接静默骤降（{} 条跌去 {} 条，波及 {scope}，新建 {} 条 / 相关重连 {} 条{front_note}；15 分钟内第 {} 次观察，暂保持现役）",
                             hit.prev_established,
                             hit.dropped_count,
                             hit.new_conn_count,

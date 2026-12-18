@@ -94,6 +94,14 @@ pub(super) fn filter_candidates(st: &AppState, routes: &mut Routes) {
     routes.references.truncate(MAX_REFERENCES);
 }
 
+pub(super) fn local_only_fast_check() -> Vec<Check> {
+    vec![Check {
+        key: "local".into(),
+        proxy: "DIRECT".into(),
+        urls: DOMESTIC,
+    }]
+}
+
 pub(super) fn fast_checks(routes: &Routes, topology: &CompiledRoutingTopology) -> Vec<Check> {
     let mut plan = vec![Check {
         key: "local".into(),

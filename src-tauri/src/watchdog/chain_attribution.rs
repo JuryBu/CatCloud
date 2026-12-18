@@ -132,6 +132,11 @@ pub(crate) struct ChainAttributionSummary {
     /// to prevent Mihomo `fallback` auto-switch TOCTOU during candidate probing.
     #[serde(skip)]
     pub(crate) observed_upstream_selections: Vec<(String, String)>,
+    /// True strictly when `routes::build` returned a structural non-decomposable topology reason
+    /// (non-select LB chain group, nested multi-hop chain, or LB domestic cloud), NEVER true on
+    /// timeouts, controller snapshot failures, DB lock misses, or mid-probe route drift.
+    #[serde(skip)]
+    pub(crate) uncomposable_topology: bool,
 }
 
 impl ChainAttributionSummary {
@@ -161,8 +166,18 @@ impl ChainAttributionSummary {
             landing_segment: ProbeSample::default(),
             alternate_cloud_healthy: false,
             observed_upstream_selections: Vec::new(),
+            uncomposable_topology: false,
         }
     }
+}
+
+fn is_uncomposable_topology_note(note: &str) -> bool {
+    matches!(
+        note,
+        "负载均衡前置没有唯一实际跳点"
+            | "多级前置或首跳绑定不明，不能做等价路径对照"
+            | "国内云处于负载均衡，不能把单个流量样本绑定到某朵云"
+    )
 }
 
 pub(super) async fn verify_observed_group_selections(
@@ -296,7 +311,20 @@ async fn collect(
     };
     let mut routes = match routes::build(st, &cfg, &topology, &snapshot, node_id) {
         Ok(routes) => routes,
-        Err(note) => return inconclusive(note),
+        Err(note) => {
+            let mut result = inconclusive(note);
+            if is_uncomposable_topology_note(note) && health.is_some() {
+                result.uncomposable_topology = true;
+                let fast_cutoff = (Instant::now() + FAST_PROBE_BUDGET).min(deadline);
+                let fast = controller
+                    .fast_checks(matrix::local_only_fast_check(), fast_cutoff)
+                    .await;
+                if let Some(local) = fast.get("local") {
+                    result.local_network = local.clone();
+                }
+            }
+            return result;
+        }
     };
     if !stable(st, expected, cfg_gen) {
         return inconclusive("取证前路由代次已变化");

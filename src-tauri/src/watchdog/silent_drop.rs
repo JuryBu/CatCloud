@@ -109,6 +109,11 @@ pub(super) struct MonitoredGroupTarget {
     pub preaccel_is_multi_member: bool,
     /// True when explicit chain-front uses a multi-member non-select ChainGroup (e.g. LB/url-test).
     pub chain_front_is_multi_member: bool,
+    /// True ONLY when the explicit chain-front path contains at least one switchable multi-member
+    /// `ChainGroup` (`>= 2` compiled members). Fixed single-node fronts (`ChainNode`) cannot be
+    /// switched independently, so concurrent front-tunnel collapse must be attributable to the
+    /// bound chained member rather than deadlocking in indefinite `SuspectChainFront` exemption.
+    pub chain_front_has_switchable_group: bool,
     /// True when non-LB domestic pre-acceleration active concrete relay cannot be confirmed right now.
     pub preaccel_identity_uncertain: bool,
     /// Exact Mihomo `Inner` chain tokens for THIS target's domestic pre-acceleration path.
@@ -190,6 +195,13 @@ pub(super) struct SilentDropHit {
     pub correlated_new_conn_count: usize,
     pub strikes_in_window: u32,
     pub confirmed_for_failover: bool,
+    /// Non-zero when the active chained node's bound chain-front `Inner` tunnels dropped
+    /// concurrently with application flows (diagnostic metadata for logs).
+    pub chain_front_dropped_count: usize,
+    pub chain_front_prev_established: usize,
+    /// True when this failover trigger escalated from repeated unhealed `SuspectChainFront`
+    /// collapses on an unchanged switchable `ChainGroup` path (anti-deadlock escape).
+    pub escalated_from_chain_front: bool,
 }
 
 #[derive(Debug, Default)]
@@ -200,6 +212,8 @@ pub(super) struct SilentDropDetector {
     direct_tunnels: HashMap<String, TrackedTunnel>,
     strikes: HashMap<StrikeKey, VecDeque<Instant>>,
     last_wave_at: HashMap<StrikeKey, Instant>,
+    chain_front_strikes: HashMap<StrikeKey, VecDeque<Instant>>,
+    last_chain_front_wave_at: HashMap<StrikeKey, Instant>,
 }
 
 impl SilentDropDetector {
@@ -215,6 +229,8 @@ impl SilentDropDetector {
         self.direct_tunnels.clear();
         self.strikes.clear();
         self.last_wave_at.clear();
+        self.chain_front_strikes.clear();
+        self.last_chain_front_wave_at.clear();
     }
 
     /// Reset transient connection baselines while preserving valid in-window strikes (e.g. during
@@ -230,6 +246,10 @@ impl SilentDropDetector {
         self.strikes
             .retain(|(gid, nid, _), _| !(gid == group_id && nid == node_id));
         self.last_wave_at
+            .retain(|(gid, nid, _), _| !(gid == group_id && nid == node_id));
+        self.chain_front_strikes
+            .retain(|(gid, nid, _), _| !(gid == group_id && nid == node_id));
+        self.last_chain_front_wave_at
             .retain(|(gid, nid, _), _| !(gid == group_id && nid == node_id));
     }
 
@@ -489,6 +509,20 @@ impl SilentDropDetector {
             now.saturating_duration_since(*ts) <= SILENT_DROP_STRIKE_WINDOW
                 && valid_keys.contains(&(gid.as_str(), nid.as_str(), fp.as_str()))
         });
+        self.chain_front_strikes.retain(|(gid, nid, fp), deque| {
+            while let Some(&front) = deque.front() {
+                if now.saturating_duration_since(front) > SILENT_DROP_STRIKE_WINDOW {
+                    deque.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !deque.is_empty() && valid_keys.contains(&(gid.as_str(), nid.as_str(), fp.as_str()))
+        });
+        self.last_chain_front_wave_at.retain(|(gid, nid, fp), ts| {
+            now.saturating_duration_since(*ts) <= SILENT_DROP_STRIKE_WINDOW
+                && valid_keys.contains(&(gid.as_str(), nid.as_str(), fp.as_str()))
+        });
 
         // Guard A & B: version change, planned close / failover grace, direct outage, or sleep jump.
         let version_changed = self.last_version != Some(version);
@@ -702,6 +736,8 @@ impl SilentDropDetector {
                                 if relay_inner_mass_dropped || ambiguous_multi_member_preaccel {
                                     self.strikes.remove(&key);
                                     self.last_wave_at.remove(&key);
+                                    self.chain_front_strikes.remove(&key);
+                                    self.last_chain_front_wave_at.remove(&key);
                                     verdicts.push(SilentDropVerdict::SuspectDomesticRelay {
                                         group_id: target.group_id.clone(),
                                         node_id: target.active_node_id.clone(),
@@ -711,21 +747,87 @@ impl SilentDropDetector {
                                         dropped_relay_inner_count: dropped_preaccel_est,
                                         prev_relay_inner_established: prev_preaccel_est,
                                     });
-                                } else if chain_front_mass_dropped
-                                    || ambiguous_multi_member_chain_front
+                                } else if target.chain_front_has_switchable_group
+                                    && (chain_front_mass_dropped
+                                        || ambiguous_multi_member_chain_front)
                                 {
+                                    // Switchable multi-member ChainGroup front: protect the shared
+                                    // overseas landing on the 1st wave (`SuspectChainFront`), but
+                                    // if the SAME unchanged `route_fingerprint` collapses again
+                                    // within 15m (the front group failed to heal or swap fronts),
+                                    // escalate to `ActiveNodeSilentDrop` so the business group is
+                                    // never deadlocked on a repeatedly resetting chain front.
                                     self.strikes.remove(&key);
                                     self.last_wave_at.remove(&key);
-                                    verdicts.push(SilentDropVerdict::SuspectChainFront {
-                                        group_id: target.group_id.clone(),
-                                        node_id: target.active_node_id.clone(),
-                                        route_key: target.route_fingerprint.clone(),
-                                        dropped_app_count: dropped_count,
-                                        prev_app_established: prev_est_len,
-                                        dropped_front_inner_count: dropped_front_est,
-                                        prev_front_inner_established: prev_front_est,
-                                    });
+                                    let in_cf_wave_dedup = self
+                                        .last_chain_front_wave_at
+                                        .get(&key)
+                                        .is_some_and(|last| {
+                                            now.saturating_duration_since(*last)
+                                                < SILENT_DROP_WAVE_DEDUP_COOLDOWN
+                                        });
+                                    if !in_cf_wave_dedup {
+                                        self.last_chain_front_wave_at.insert(key.clone(), now);
+                                        let entry =
+                                            self.chain_front_strikes.entry(key).or_default();
+                                        while let Some(&front) = entry.front() {
+                                            if now.saturating_duration_since(front)
+                                                > SILENT_DROP_STRIKE_WINDOW
+                                            {
+                                                entry.pop_front();
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        if entry.len() >= 16 {
+                                            entry.pop_front();
+                                        }
+                                        entry.push_back(now);
+                                        let cf_strikes = entry.len() as u32;
+                                        if cf_strikes >= SILENT_DROP_STRIKE_THRESHOLD {
+                                            verdicts.push(
+                                                SilentDropVerdict::ActiveNodeSilentDrop(
+                                                    SilentDropHit {
+                                                        group_id: target.group_id.clone(),
+                                                        node_id: target.active_node_id.clone(),
+                                                        route_fingerprint: target
+                                                            .route_fingerprint
+                                                            .clone(),
+                                                        uses_domestic_preaccel: target
+                                                            .uses_domestic_preaccel,
+                                                        routing_version: version,
+                                                        sampled_at: now,
+                                                        dropped_count,
+                                                        prev_established: prev_est_len,
+                                                        distinct_procs: procs.len(),
+                                                        distinct_hosts: hosts.len(),
+                                                        new_conn_count,
+                                                        correlated_new_conn_count,
+                                                        strikes_in_window: cf_strikes,
+                                                        confirmed_for_failover: true,
+                                                        chain_front_dropped_count: dropped_front_est,
+                                                        chain_front_prev_established: prev_front_est,
+                                                        escalated_from_chain_front: true,
+                                                    },
+                                                ),
+                                            );
+                                        } else {
+                                            verdicts.push(SilentDropVerdict::SuspectChainFront {
+                                                group_id: target.group_id.clone(),
+                                                node_id: target.active_node_id.clone(),
+                                                route_key: target.route_fingerprint.clone(),
+                                                dropped_app_count: dropped_count,
+                                                prev_app_established: prev_est_len,
+                                                dropped_front_inner_count: dropped_front_est,
+                                                prev_front_inner_established: prev_front_est,
+                                            });
+                                        }
+                                    }
                                 } else {
+                                    // Direct outbound OR fixed single-node chain front (no
+                                    // switchable front group exists, e.g. `ChainNode` clones):
+                                    // attribute silent drops directly to this bound business
+                                    // member so 1-to-1 SS/VLESS chained clones never deadlock.
                                     let in_wave_dedup =
                                         self.last_wave_at.get(&key).is_some_and(|last| {
                                             now.saturating_duration_since(*last)
@@ -766,6 +868,17 @@ impl SilentDropDetector {
                                                 correlated_new_conn_count,
                                                 strikes_in_window,
                                                 confirmed_for_failover,
+                                                chain_front_dropped_count: if chain_front_mass_dropped {
+                                                    dropped_front_est
+                                                } else {
+                                                    0
+                                                },
+                                                chain_front_prev_established: if chain_front_mass_dropped {
+                                                    prev_front_est
+                                                } else {
+                                                    0
+                                                },
+                                                escalated_from_chain_front: false,
                                             },
                                         ));
                                     }
@@ -823,6 +936,7 @@ mod tests {
             uses_domestic_preaccel: uses_preaccel,
             preaccel_is_multi_member: false,
             chain_front_is_multi_member: false,
+            chain_front_has_switchable_group: false,
             preaccel_identity_uncertain: false,
             preaccel_inner_tokens: if uses_preaccel {
                 vec![
@@ -1113,10 +1227,11 @@ mod tests {
         let utc0 = Utc::now();
         let old_start = utc0 - chrono::Duration::seconds(30);
 
-        // 1. Chain-front Inner tunnel collapse -> SuspectChainFront (NOT overseas exit strike).
+        // 1. Switchable ChainGroup front Inner tunnel collapse -> 1st wave SuspectChainFront (NOT overseas exit strike).
         {
             let mut det = SilentDropDetector::new();
             let mut target = mk_target(true);
+            target.chain_front_has_switchable_group = true;
             target.chain_front_inner_tokens = vec!["HK-Front-01".to_string()];
             target.route_fingerprint = "pa:⚡ 国内预加速入口:lb:0:cf:HK-Front-01".to_string();
             let targets = vec![target];
@@ -1553,6 +1668,7 @@ mod tests {
         let ver = mk_version(1);
         let mut target = mk_target(false);
         target.chain_front_is_multi_member = true;
+        target.chain_front_has_switchable_group = true;
         target.chain_front_inner_tokens = vec![
             "Front-LB-Group".to_string(),
             "Front-A".to_string(),
@@ -1602,5 +1718,160 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn fixed_single_front_chain_node_mass_drop_never_deadlocks_in_suspect_chain_front() {
+        let mut det = SilentDropDetector::new();
+        let ver = mk_version(1);
+        let mut target = mk_target(true);
+        // Fixed `ChainNode` single-front binding (e.g. `SS · HK-iP4` bound to one HK residential
+        // front): `chain_front_has_switchable_group = false`, while domestic preaccel stays intact.
+        target.chain_front_has_switchable_group = false;
+        target.chain_front_inner_tokens = vec!["HK-Residential-iP4".to_string()];
+        target.route_fingerprint = "sess:1:pa:⚡ 国内预加速入口:ri:sh:cf:n:hk4=HK-Residential-iP4".to_string();
+        let targets = vec![target];
+
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+        let old0 = utc0 - chrono::Duration::seconds(40);
+        let mut s0 = mk_baseline_batch("w1", old0, 10, false);
+        for i in 0..4 {
+            s0.push(mk_inner_conn(&format!("pa-{i}"), &["Ali-SH-443", "⚡ 国内预加速入口"], old0));
+        }
+        for i in 0..10 {
+            s0.push(mk_inner_conn(&format!("hk-{i}"), &["HK-Residential-iP4"], old0));
+        }
+        assert!(det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0).is_empty());
+
+        // Wave 1: all 10 app flows AND all 10 bound HK front tunnels drop 100% while domestic
+        // preaccel stays 4/4 intact -> MUST count as ActiveNodeSilentDrop (1st strike, NOT SuspectChainFront).
+        let t1 = t0 + Duration::from_secs(12);
+        let utc1 = utc0 + chrono::Duration::seconds(12);
+        let mut s1 = mk_baseline_batch("w1-re", utc1, 4, false);
+        for i in 0..4 {
+            s1.push(mk_inner_conn(&format!("pa-{i}"), &["Ali-SH-443", "⚡ 国内预加速入口"], old0));
+        }
+        let v1 = det.observe_snapshot(ver, &targets, &s1, false, false, false, t1, utc1);
+        assert!(
+            matches!(
+                v1.first(),
+                Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                    strikes_in_window: 1,
+                    confirmed_for_failover: false,
+                    chain_front_dropped_count: 10,
+                    chain_front_prev_established: 10,
+                    escalated_from_chain_front: false,
+                    ..
+                }))
+            ),
+            "fixed-front chain node wave 1 must yield 1st ActiveNodeSilentDrop strike, got {:?}",
+            v1
+        );
+
+        // Rebuild established flows and hit Wave 2 after > 45s wave dedup -> MUST confirm failover!
+        let t2 = t1 + Duration::from_secs(60);
+        let utc2 = utc1 + chrono::Duration::seconds(60);
+        let old2 = utc2 - chrono::Duration::seconds(30);
+        let mut s2 = mk_baseline_batch("w2", old2, 10, false);
+        for i in 0..4 {
+            s2.push(mk_inner_conn(&format!("pa-{i}"), &["Ali-SH-443", "⚡ 国内预加速入口"], old0));
+        }
+        for i in 0..10 {
+            s2.push(mk_inner_conn(&format!("hk2-{i}"), &["HK-Residential-iP4"], old2));
+        }
+        det.observe_snapshot(ver, &targets, &s2, false, false, false, t2, utc2);
+
+        let t3 = t2 + Duration::from_secs(12);
+        let utc3 = utc2 + chrono::Duration::seconds(12);
+        let mut s3 = mk_baseline_batch("w2-re", utc3, 4, false);
+        for i in 0..4 {
+            s3.push(mk_inner_conn(&format!("pa-{i}"), &["Ali-SH-443", "⚡ 国内预加速入口"], old0));
+        }
+        let v2 = det.observe_snapshot(ver, &targets, &s3, false, false, false, t3, utc3);
+        assert!(
+            matches!(
+                v2.first(),
+                Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                    strikes_in_window: 2,
+                    confirmed_for_failover: true,
+                    chain_front_dropped_count: 10,
+                    chain_front_prev_established: 10,
+                    escalated_from_chain_front: false,
+                    ..
+                }))
+            ),
+            "fixed-front chain node wave 2 must confirm failover, got {:?}",
+            v2
+        );
+    }
+
+    #[test]
+    fn switchable_chain_group_repeated_collapse_escalates_only_when_route_unchanged() {
+        let mut det = SilentDropDetector::new();
+        let ver = mk_version(1);
+        let mut target = mk_target(true);
+        target.chain_front_has_switchable_group = true;
+        target.chain_front_inner_tokens = vec!["Front-Group".to_string(), "HK-Front-A".to_string()];
+        target.route_fingerprint = "sess:1:pa:⚡ 国内预加速入口:ri:sh:cf:gs:fg:a=HK-Front-A".to_string();
+        let targets = vec![target.clone()];
+
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+        let old0 = utc0 - chrono::Duration::seconds(40);
+        let mut s0 = mk_baseline_batch("cg1", old0, 8, false);
+        for i in 0..4 {
+            s0.push(mk_inner_conn(&format!("pa-{i}"), &["Ali-SH-443", "⚡ 国内预加速入口"], old0));
+        }
+        for i in 0..4 {
+            s0.push(mk_inner_conn(&format!("cf-{i}"), &["HK-Front-A", "Front-Group"], old0));
+        }
+        det.observe_snapshot(ver, &targets, &s0, false, false, false, t0, utc0);
+
+        // Wave 1: yields SuspectChainFront to protect shared landing on first collapse.
+        let t1 = t0 + Duration::from_secs(12);
+        let utc1 = utc0 + chrono::Duration::seconds(12);
+        let mut s1 = mk_baseline_batch("cg1-re", utc1, 3, false);
+        for i in 0..4 {
+            s1.push(mk_inner_conn(&format!("pa-{i}"), &["Ali-SH-443", "⚡ 国内预加速入口"], old0));
+        }
+        let v1 = det.observe_snapshot(ver, &targets, &s1, false, false, false, t1, utc1);
+        assert!(matches!(v1.first(), Some(SilentDropVerdict::SuspectChainFront { .. })));
+
+        // Rebuild on SAME unchanged front route -> Wave 2 after 60s MUST escape deadlock!
+        let t2 = t1 + Duration::from_secs(60);
+        let utc2 = utc1 + chrono::Duration::seconds(60);
+        let old2 = utc2 - chrono::Duration::seconds(30);
+        let mut s2 = mk_baseline_batch("cg2", old2, 8, false);
+        for i in 0..4 {
+            s2.push(mk_inner_conn(&format!("pa-{i}"), &["Ali-SH-443", "⚡ 国内预加速入口"], old0));
+        }
+        for i in 0..4 {
+            s2.push(mk_inner_conn(&format!("cf2-{i}"), &["HK-Front-A", "Front-Group"], old2));
+        }
+        det.observe_snapshot(ver, &targets, &s2, false, false, false, t2, utc2);
+
+        let t3 = t2 + Duration::from_secs(12);
+        let utc3 = utc2 + chrono::Duration::seconds(12);
+        let mut s3 = mk_baseline_batch("cg2-re", utc3, 3, false);
+        for i in 0..4 {
+            s3.push(mk_inner_conn(&format!("pa-{i}"), &["Ali-SH-443", "⚡ 国内预加速入口"], old0));
+        }
+        let v2 = det.observe_snapshot(ver, &targets, &s3, false, false, false, t3, utc3);
+        assert!(
+            matches!(
+                v2.first(),
+                Some(SilentDropVerdict::ActiveNodeSilentDrop(SilentDropHit {
+                    strikes_in_window: 2,
+                    confirmed_for_failover: true,
+                    escalated_from_chain_front: true,
+                    chain_front_dropped_count: 4,
+                    chain_front_prev_established: 4,
+                    ..
+                }))
+            ),
+            "unchanged switchable ChainGroup wave 2 must escape deadlock, got {:?}",
+            v2
+        );
     }
 }

@@ -514,6 +514,7 @@ pub async fn upsert_preaccel_relay(
         }
     }
     state.reset_relay_low_down_streak(&relay.id);
+    state.clear_preaccel_exit_relay_inhibit_for_relay_id(&relay.id);
     let cfg = state.snapshot_config();
     if auto_disabled_preaccel {
         if state.global_preaccel.status().running
@@ -729,6 +730,7 @@ pub async fn delete_preaccel_relay(
             }
         }
         state.reset_relay_low_down_streak(&relay_id);
+        state.clear_preaccel_exit_relay_inhibit_for_relay_id(&relay_id);
         let cfg = state.snapshot_config();
         if auto_disabled_preaccel {
             if state.global_preaccel.status().running
@@ -3273,6 +3275,26 @@ pub(crate) fn select_failover_backup_relay_id(
     low_down_debouncing_ids: &HashSet<String>,
     batch_ctx: Option<&RelayBatchFailoverContext>,
 ) -> Option<String> {
+    let empty = HashSet::new();
+    select_failover_backup_relay_id_excluding(
+        enabled_relays,
+        current_primary,
+        low_down_debouncing_ids,
+        &empty,
+        batch_ctx,
+    )
+}
+
+/// Same as `select_failover_backup_relay_id`, but excludes `excluded_relay_ids` ONLY from the
+/// candidate list while keeping the full `enabled_relays` pool intact for relative pool latency /
+/// degradation baselines (`is_relay_high_latency_degraded`, `is_relay_degraded_in_pool`).
+pub(crate) fn select_failover_backup_relay_id_excluding(
+    enabled_relays: &[PreAccelRelay],
+    current_primary: &PreAccelRelay,
+    low_down_debouncing_ids: &HashSet<String>,
+    excluded_relay_ids: &HashSet<String>,
+    batch_ctx: Option<&RelayBatchFailoverContext>,
+) -> Option<String> {
     let require_fresh_batch_healthy = batch_ctx.is_some_and(|ctx| {
         ctx.batch_no_fresh_bidirectional_healthy
             && ctx.moderate_non_collapsed_relay_ids.contains(&current_primary.id)
@@ -3285,6 +3307,7 @@ pub(crate) fn select_failover_backup_relay_id(
             r.enabled
                 && r.id != current_primary.id
                 && !low_down_debouncing_ids.contains(&r.id)
+                && !excluded_relay_ids.contains(&r.id)
                 && !is_relay_degraded_in_pool(r, enabled_relays)
                 && (!require_fresh_batch_healthy
                     || batch_ctx.is_some_and(|ctx| ctx.fresh_healthy_relay_ids.contains(&r.id)))
@@ -3477,12 +3500,66 @@ pub(crate) async fn maybe_auto_failover_degraded_preaccel_relay_with_batch(
         return None;
     }
 
-    let best_id = select_failover_backup_relay_id(
-        &enabled_relays,
-        current_primary,
-        &debouncing_relay_ids,
-        effective_batch_ctx,
-    )?;
+    // Prefer healthy backup relays that are NOT currently under per-exit cross-cloud E2E return
+    // inhibition for the active physical exit entry; fall back to the full pool only if every
+    // healthy backup is inhibited so emergency failover is never blocked.
+    let best_id = {
+        let now_failover = std::time::Instant::now();
+        let inhibited_relay_ids: HashSet<String> =
+            if state.has_any_active_preaccel_exit_relay_inhibit(now_failover) {
+                let db_snap = state.storage.try_lock().ok().and_then(|db| {
+                    let nodes = db.list_nodes().ok()?;
+                    let groups = db.list_multi_groups().ok()?;
+                    Some((nodes, groups))
+                });
+                if let Some((nodes, groups)) = db_snap {
+                    let (_, topology) = state.routing_snapshot();
+                    let entry_keys = crate::commands::resolve_active_preaccel_entry_host_keys(
+                        &prev_cfg,
+                        &nodes,
+                        &groups,
+                        &topology,
+                    );
+                    let inhibited_dks = state
+                        .snapshot_inhibited_relay_dial_keys_for_entries(&entry_keys, now_failover);
+                    enabled_relays
+                        .iter()
+                        .filter(|r| {
+                            let dk = format!(
+                                "{}@{}",
+                                r.id,
+                                crate::commands::preaccel_relay_endpoint_fingerprint(r)
+                            );
+                            inhibited_dks.contains(&dk)
+                        })
+                        .map(|r| r.id.clone())
+                        .collect()
+                } else {
+                    HashSet::new()
+                }
+            } else {
+                HashSet::new()
+            };
+        let preferred_pick = if !inhibited_relay_ids.is_empty() {
+            select_failover_backup_relay_id_excluding(
+                &enabled_relays,
+                current_primary,
+                &debouncing_relay_ids,
+                &inhibited_relay_ids,
+                effective_batch_ctx,
+            )
+        } else {
+            None
+        };
+        preferred_pick.or_else(|| {
+            select_failover_backup_relay_id(
+                &enabled_relays,
+                current_primary,
+                &debouncing_relay_ids,
+                effective_batch_ctx,
+            )
+        })
+    }?;
     if best_id == current_primary.id {
         return None;
     }
@@ -3970,14 +4047,18 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
     let debouncing_relay_ids = state.snapshot_active_low_down_debounce_relay_ids();
     let cooldown_elapsed =
         state.is_preaccel_auto_switch_cooldown_elapsed(PREACCEL_SMOOTH_RETURN_COOLDOWN);
-    let blackholed_relay_names = state
+    let mut blackholed_relay_names = state
         .chain_runtime
         .live_preaccel_relay_guidance(Duration::from_secs(600))
         .map(|g| g.hard_unhealthy_relay_names)
         .unwrap_or_default();
 
-    let mut enabled_relays = match state.storage.lock() {
-        Ok(db) => db.list_preaccel_relays(true).unwrap_or_default(),
+    let (mut enabled_relays, active_nodes_opt, active_groups_opt) = match state.storage.lock() {
+        Ok(db) => (
+            db.list_preaccel_relays(true).unwrap_or_default(),
+            db.list_nodes().ok(),
+            db.list_multi_groups().ok(),
+        ),
         Err(_) => return None,
     };
     if enabled_relays.len() < 2 {
@@ -3985,10 +4066,46 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
     }
     enabled_relays.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
     let pre_await_relay_snapshot = snapshot_enabled_relay_order_and_fps(&enabled_relays);
-    let healthy_streaks = state.snapshot_preaccel_high_priority_healthy_streaks_for_relays(
-        &enabled_relays,
-        std::time::Instant::now(),
-    );
+    let now_smooth = std::time::Instant::now();
+    let healthy_streaks =
+        state.snapshot_preaccel_high_priority_healthy_streaks_for_relays(&enabled_relays, now_smooth);
+    let pre_await_routing_version = state.routing_snapshot().0;
+    // Honor per-exit cross-cloud E2E return inhibition: never smooth-return an active exit entry
+    // onto a relay currently under exponential backoff for that specific physical entry host.
+    if state.has_any_active_preaccel_exit_relay_inhibit(now_smooth) {
+        let id_to_name_inhibit = build_compiled_preaccel_relay_id_to_name(&enabled_relays);
+        if let (Some(nodes), Some(groups)) = (active_nodes_opt.as_ref(), active_groups_opt.as_ref()) {
+            let (snap_ver, topology) = state.routing_snapshot();
+            if snap_ver != pre_await_routing_version || topology.bindings.is_empty() {
+                return None;
+            }
+            let entry_keys = crate::commands::resolve_active_preaccel_entry_host_keys(
+                &prev_cfg,
+                nodes,
+                groups,
+                &topology,
+            );
+            let inhibited_dks =
+                state.snapshot_inhibited_relay_dial_keys_for_entries(&entry_keys, now_smooth);
+            for r in &enabled_relays {
+                let dk = format!(
+                    "{}@{}",
+                    r.id,
+                    crate::commands::preaccel_relay_endpoint_fingerprint(r)
+                );
+                if inhibited_dks.contains(&dk) {
+                    let pname = id_to_name_inhibit
+                        .get(&r.id)
+                        .cloned()
+                        .unwrap_or_else(|| r.name.trim().to_string());
+                    blackholed_relay_names.insert(pname);
+                }
+            }
+        } else {
+            // Fail closed if DB failed to list nodes/groups while active exit-relay inhibitions exist.
+            return None;
+        }
+    }
 
     let explicit_active_id = prev_cfg
         .preaccel
@@ -4057,6 +4174,13 @@ pub(crate) async fn maybe_smooth_return_to_higher_priority_preaccel_relay(
         cooldown_elapsed,
     )?;
     let target_relay = enabled_relays.iter().find(|r| r.id == candidate.relay_id)?;
+    if !state.is_routing_version(pre_await_routing_version) {
+        tracing::info!(
+            trigger_source,
+            "routing topology changed during smooth-return live probe; aborting stale return"
+        );
+        return None;
+    }
 
     // Fail-closed cross-process race guard: re-read latest disk config & SQLite order/endpoints
     // and modify only our owned preaccel fields (never clobbering newer CLI/user writes).

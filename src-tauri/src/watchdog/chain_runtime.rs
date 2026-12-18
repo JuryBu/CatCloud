@@ -223,10 +223,17 @@ impl Incidents {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct PendingSelectorInhibit {
+    pub entry_key: String,
+    pub relay_dial_keys: Vec<String>,
+    pub recorded_at: Instant,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ChainRuntime {
     incidents: Mutex<Incidents>,
-    unconfirmed_selection: Mutex<Option<(u64, String)>>,
+    unconfirmed_selection: Mutex<Option<(u64, String, Option<PendingSelectorInhibit>)>>,
     emergency_pinned_backup: Mutex<Option<(u64, String, String)>>,
     resets: Mutex<HashMap<String, Instant>>,
     pairs: Mutex<HashMap<(String, String), Instant>>,
@@ -373,11 +380,22 @@ impl ChainRuntime {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn mark_selector_write(&self, session: u64, target: &str) {
+        self.mark_selector_write_with_inhibit(session, target, None);
+    }
+
+    pub(super) fn mark_selector_write_with_inhibit(
+        &self,
+        session: u64,
+        target: &str,
+        pending_inhibit: Option<PendingSelectorInhibit>,
+    ) {
         *self
             .unconfirmed_selection
             .lock()
-            .unwrap_or_else(|err| err.into_inner()) = Some((session, target.to_owned()));
+            .unwrap_or_else(|err| err.into_inner()) =
+            Some((session, target.to_owned(), pending_inhibit));
     }
 
     pub(super) fn pending_selector(&self, session: u64) -> Option<String> {
@@ -387,24 +405,29 @@ impl ChainRuntime {
             .unwrap_or_else(|err| err.into_inner());
         if slot
             .as_ref()
-            .is_some_and(|(previous, _)| *previous != session)
+            .is_some_and(|(previous, _, _)| *previous != session)
         {
             *slot = None;
         }
-        slot.as_ref().map(|(_, name)| name.clone())
+        slot.as_ref().map(|(_, name, _)| name.clone())
     }
 
-    pub(super) fn resolve_selector(&self, session: u64, target: &str) {
+    pub(super) fn resolve_selector(
+        &self,
+        session: u64,
+        target: &str,
+    ) -> Option<PendingSelectorInhibit> {
         let mut slot = self
             .unconfirmed_selection
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         if slot
             .as_ref()
-            .is_some_and(|(previous, name)| *previous == session && name == target)
+            .is_some_and(|(previous, name, _)| *previous == session && name == target)
         {
-            *slot = None;
+            return slot.take().and_then(|(_, _, inhibit)| inhibit);
         }
+        None
     }
 
     pub(crate) fn record_emergency_pinned_backup(

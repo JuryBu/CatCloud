@@ -297,6 +297,14 @@ pub struct AppState {
     /// grace record and `preaccel_guard`'s `Hold` ticks preserve healthy draining streams.
     pub preaccel_smooth_return_grace: Mutex<Vec<PreAccelSmoothReturnGrace>>,
     pub preaccel_smooth_return_grace_next_id: AtomicU64,
+    /// Per-`(exit_entry_host:port, relay_id@7-col-fp)` exponential-backoff return inhibition table
+    /// populated when cross-cloud A/B E2E confirms a relay blackholes a specific physical entry
+    /// target while another relay succeeds. Prevents `RestoreAutoFallback` (after 10m TTL) and
+    /// smooth return from repeatedly bouncing an incompatible active exit back onto the same
+    /// rate-limiting relay, while immediately allowing return once the active route switches to a
+    /// different exit entry or the user/CLI manually selects a relay.
+    pub preaccel_exit_relay_inhibit:
+        Mutex<HashMap<(String, String), PreAccelExitRelayInhibitEntry>>,
     /// Ordered happens-before barrier between `preaccel_guard` Hold zombie-close chunks (read lock,
     /// covering at most 8 loopback DELETEs) and smooth-return grace publication (brief write lock
     /// acquired and released strictly BEFORE dispatching L2 reload, never held across L2 `.await`),
@@ -387,6 +395,173 @@ pub struct PreAccelSmoothReturnGrace {
     pub new_relay_name: String,
     pub started_at: Instant,
     pub grace_duration: Duration,
+}
+
+/// Per-`(exit_entry_host:port, relay_id@7-col-fp)` cross-cloud E2E failure backoff entry.
+#[derive(Debug, Clone, Copy)]
+pub struct PreAccelExitRelayInhibitEntry {
+    pub strikes: u32,
+    pub last_hit_at: Instant,
+    pub inhibit_until: Instant,
+}
+
+/// Sliding window for escalating repeated cross-cloud E2E blackholes on the same `(exit, relay)` pair (3h).
+pub const PREACCEL_EXIT_RELAY_INHIBIT_WINDOW: Duration = Duration::from_secs(3 * 3600);
+/// 1st cross-cloud blackhole return inhibition duration for that specific exit entry (20 min).
+pub const PREACCEL_EXIT_RELAY_INHIBIT_STEP1: Duration = Duration::from_secs(20 * 60);
+/// 2nd cross-cloud blackhole within 3h return inhibition duration (60 min).
+pub const PREACCEL_EXIT_RELAY_INHIBIT_STEP2: Duration = Duration::from_secs(60 * 60);
+/// 3rd+ cross-cloud blackhole within 3h return inhibition duration (180 min cap).
+pub const PREACCEL_EXIT_RELAY_INHIBIT_STEP3: Duration = Duration::from_secs(180 * 60);
+/// Maximum number of `(exit_entry, relay_dial_key)` entries retained in memory.
+pub const PREACCEL_EXIT_RELAY_INHIBIT_MAX_ENTRIES: usize = 256;
+
+/// Canonicalize a physical upstream proxy node's dial target (`host:port`, with IPv6 bracketed
+/// and trailing FQDN dots stripped) used as the exit-side key for per-exit cross-cloud relay return
+/// inhibition.
+pub fn preaccel_exit_entry_host_key(node: &catcloud_core::models::ProxyNode) -> Option<String> {
+    let host = catcloud_core::preaccel::normalize_relay_host_key(&node.server);
+    if host.is_empty() || node.port == 0 {
+        return None;
+    }
+    if host.contains(':') {
+        Some(format!("[{host}]:{}", node.port))
+    } else {
+        Some(format!("{host}:{}", node.port))
+    }
+}
+
+/// Resolve the set of currently active physical `GlobalPreAccel` entry `host:port` keys across the
+/// primary active route and all active `independent_routing` multi-groups (following explicit
+/// `ChainNode` and `ChainGroup` bindings down to the bottom physical entry node).
+pub fn resolve_active_preaccel_entry_host_keys(
+    cfg: &AppConfig,
+    nodes: &[catcloud_core::models::ProxyNode],
+    groups: &[catcloud_core::models::MultiGroup],
+    topology: &catcloud_core::core_adapter::config_compiler::CompiledRoutingTopology,
+) -> HashSet<String> {
+    use catcloud_core::core_adapter::config_compiler::CompiledDialerBinding;
+    use catcloud_core::models::{MAX_EXPLICIT_CHAIN_DIALER_HOPS, RouteTargetMode};
+
+    let mut out = HashSet::new();
+    if topology.bindings.is_empty() {
+        return out;
+    }
+    let node_by_id: HashMap<&str, &catcloud_core::models::ProxyNode> =
+        nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let group_by_id: HashMap<&str, &catcloud_core::models::MultiGroup> =
+        groups.iter().map(|g| (g.id.as_str(), g)).collect();
+
+    let effective_group_members = |group: &catcloud_core::models::MultiGroup| -> Vec<&str> {
+        let Some(members) = topology.group_members.get(&group.id) else {
+            return Vec::new();
+        };
+        if members.is_empty() {
+            return Vec::new();
+        }
+        if topology.select_group_ids.contains(&group.id) {
+            group
+                .active_node_id
+                .as_deref()
+                .and_then(|aid| members.iter().find(|m| m.as_str() == aid))
+                .or_else(|| members.first())
+                .map(|m| vec![m.as_str()])
+                .unwrap_or_default()
+        } else {
+            // Non-select (e.g. LB/url-test) groups can route traffic across any compiled member:
+            // include all compiled members on the read side so return inhibition stays protective.
+            members.iter().map(String::as_str).collect()
+        }
+    };
+
+    let active_group = cfg
+        .active_group_id
+        .as_deref()
+        .and_then(|gid| group_by_id.get(gid).copied())
+        .filter(|g| {
+            !topology.chain_only_group_ids.contains(&g.id)
+                && topology.group_names.contains_key(&g.id)
+        })
+        .or_else(|| {
+            groups.iter().find(|g| {
+                !topology.chain_only_group_ids.contains(&g.id)
+                    && topology.group_names.contains_key(&g.id)
+            })
+        });
+
+    let mut frontier: Vec<(&str, usize)> = Vec::new();
+    match cfg.route_mode {
+        RouteTargetMode::Single => {
+            if let Some(pid) = cfg
+                .active_single_node_id
+                .as_deref()
+                .filter(|id| topology.node_names.contains_key(*id))
+            {
+                frontier.push((pid, 0));
+            }
+        }
+        RouteTargetMode::Group => {
+            if let Some(g) = active_group {
+                for mid in effective_group_members(g) {
+                    frontier.push((mid, 0));
+                }
+            }
+        }
+    }
+    for g in groups {
+        if g.independent_routing && topology.group_names.contains_key(&g.id) {
+            for mid in effective_group_members(g) {
+                frontier.push((mid, 0));
+            }
+        }
+    }
+
+    let mut visited: HashSet<&str> = HashSet::new();
+    while let Some((nid, depth)) = frontier.pop() {
+        if !visited.insert(nid) || depth > MAX_EXPLICIT_CHAIN_DIALER_HOPS {
+            continue;
+        }
+        let Some(node) = node_by_id.get(nid).copied() else {
+            continue;
+        };
+        if !node.enabled {
+            continue;
+        }
+        match topology.bindings.get(nid) {
+            Some(CompiledDialerBinding::GlobalPreAccel) => {
+                if let Some(key) = preaccel_exit_entry_host_key(node) {
+                    out.insert(key);
+                }
+            }
+            Some(CompiledDialerBinding::ChainNode { node_id, .. }) => {
+                frontier.push((node_id.as_str(), depth + 1));
+            }
+            Some(CompiledDialerBinding::ChainGroup {
+                group_id,
+                is_select_group,
+                ..
+            }) => {
+                if let Some(members) = topology.group_members.get(group_id) {
+                    if *is_select_group {
+                        let chosen = group_by_id
+                            .get(group_id.as_str())
+                            .and_then(|g| g.active_node_id.as_deref())
+                            .filter(|aid| members.iter().any(|m| m == aid))
+                            .or_else(|| members.first().map(String::as_str));
+                        if let Some(mid) = chosen {
+                            frontier.push((mid, depth + 1));
+                        }
+                    } else {
+                        for mid in members {
+                            frontier.push((mid.as_str(), depth + 1));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Linearized `(epoch, pending_epoch)` coordinator for domestic relay health rechecks.
@@ -724,6 +899,7 @@ impl AppState {
             preaccel_guard_clear_pin_requested: AtomicBool::new(false),
             preaccel_smooth_return_grace: Mutex::new(Vec::new()),
             preaccel_smooth_return_grace_next_id: AtomicU64::new(1),
+            preaccel_exit_relay_inhibit: Mutex::new(HashMap::new()),
             preaccel_hold_drain_barrier: tokio::sync::RwLock::new(()),
             relay_batch_soft_hold: Mutex::new(None),
             fast_relay_recovery_requested: AtomicBool::new(false),
@@ -1244,10 +1420,125 @@ impl AppState {
     }
 
     /// Signal `preaccel_guard` to clear its in-memory single-relay emergency pin and E2E
-    /// blackhole set on its next tick (e.g. after explicit user/CLI relay selection).
+    /// blackhole set on its next tick (e.g. after explicit user/CLI relay selection), and clear
+    /// automatic cross-cloud exit-relay return inhibitions so explicit selections take effect immediately.
     pub fn request_preaccel_guard_clear_pin(&self) {
+        self.clear_all_preaccel_exit_relay_inhibits();
         self.preaccel_guard_clear_pin_requested
             .store(true, Ordering::SeqCst);
+    }
+
+    /// Record a confirmed cross-cloud E2E failure for `(exit_entry_key, relay_dial_key)` with
+    /// exponential backoff (`20m -> 60m -> 180m` within a 3h sliding window). Returns
+    /// `(strikes_in_window, inhibit_duration)`.
+    pub fn record_preaccel_exit_relay_inhibit(
+        &self,
+        exit_entry_key: &str,
+        relay_dial_key: &str,
+        now: Instant,
+    ) -> (u32, Duration) {
+        let mut guard = self
+            .preaccel_exit_relay_inhibit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| {
+            now < entry.inhibit_until
+                || now.saturating_duration_since(entry.last_hit_at)
+                    <= PREACCEL_EXIT_RELAY_INHIBIT_WINDOW
+        });
+        let key = (exit_entry_key.to_string(), relay_dial_key.to_string());
+        let next_strikes = guard
+            .get(&key)
+            .filter(|prev| {
+                now.saturating_duration_since(prev.last_hit_at)
+                    <= PREACCEL_EXIT_RELAY_INHIBIT_WINDOW
+            })
+            .map_or(1, |prev| prev.strikes.saturating_add(1));
+        let duration = match next_strikes {
+            1 => PREACCEL_EXIT_RELAY_INHIBIT_STEP1,
+            2 => PREACCEL_EXIT_RELAY_INHIBIT_STEP2,
+            _ => PREACCEL_EXIT_RELAY_INHIBIT_STEP3,
+        };
+        if !guard.contains_key(&key) && guard.len() >= PREACCEL_EXIT_RELAY_INHIBIT_MAX_ENTRIES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.last_hit_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            key,
+            PreAccelExitRelayInhibitEntry {
+                strikes: next_strikes,
+                last_hit_at: now,
+                inhibit_until: now + duration,
+            },
+        );
+        (next_strikes, duration)
+    }
+
+    /// Snapshot all `relay_dial_key` values currently under cross-cloud return inhibition for any
+    /// physical exit entry in `entry_keys`.
+    pub fn snapshot_inhibited_relay_dial_keys_for_entries(
+        &self,
+        entry_keys: &HashSet<String>,
+        now: Instant,
+    ) -> HashSet<String> {
+        if entry_keys.is_empty() {
+            return HashSet::new();
+        }
+        let mut guard = self
+            .preaccel_exit_relay_inhibit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| {
+            now < entry.inhibit_until
+                || now.saturating_duration_since(entry.last_hit_at)
+                    <= PREACCEL_EXIT_RELAY_INHIBIT_WINDOW
+        });
+        guard
+            .iter()
+            .filter(|((entry_key, _), entry)| {
+                now < entry.inhibit_until && entry_keys.contains(entry_key)
+            })
+            .map(|((_, relay_dial_key), _)| relay_dial_key.clone())
+            .collect()
+    }
+
+    /// Return `true` if any active (unexpired) cross-cloud exit-relay return inhibition exists.
+    pub fn has_any_active_preaccel_exit_relay_inhibit(&self, now: Instant) -> bool {
+        let mut guard = self
+            .preaccel_exit_relay_inhibit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| {
+            now < entry.inhibit_until
+                || now.saturating_duration_since(entry.last_hit_at)
+                    <= PREACCEL_EXIT_RELAY_INHIBIT_WINDOW
+        });
+        guard.values().any(|entry| now < entry.inhibit_until)
+    }
+
+    /// Clear all automatic cross-cloud exit-relay return inhibitions (e.g. explicit user/CLI selection).
+    pub fn clear_all_preaccel_exit_relay_inhibits(&self) {
+        let mut guard = self
+            .preaccel_exit_relay_inhibit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+
+    /// Clear all cross-cloud exit-relay return inhibitions associated with `relay_id` (e.g. after
+    /// the user successfully edits or deletes that relay).
+    pub fn clear_preaccel_exit_relay_inhibit_for_relay_id(&self, relay_id: &str) {
+        let prefix = format!("{relay_id}@");
+        let mut guard = self
+            .preaccel_exit_relay_inhibit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(_, relay_dial_key), _| !relay_dial_key.starts_with(&prefix));
     }
 
     /// Consume the one-shot `preaccel_guard` pin/blackhole clear request.
@@ -4047,6 +4338,92 @@ mod tests {
         // 5. Same-epoch requeue is preserved normally.
         state.requeue_preaccel_health_recheck_for_epoch_silent(next_epoch);
         assert_eq!(state.take_preaccel_health_recheck(), Some(next_epoch));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn preaccel_exit_relay_inhibit_escalates_and_scopes_by_entry_and_dial_key() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "catcloud-exit-inhibit-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = catcloud_core::paths::AppPaths::from_data_dir(tmp_dir.clone(), false)
+            .expect("init paths");
+        let storage = catcloud_core::storage::Storage::open_in_memory().expect("open mem db");
+        let job_guard = Arc::new(catcloud_core::process_guard::JobGuard::new().expect("job guard"));
+        let state = AppState::new(paths, AppConfig::default(), storage, job_guard);
+
+        let t0 = Instant::now();
+        let hk_entry = "hk-ip4.example.com:14000";
+        let tw_entry = "tw-direct.example.com:22509";
+        let sh_relay_v1 = "relay-sh@fp-v1";
+        let sh_relay_v2 = "relay-sh@fp-v2";
+
+        // 1. Escalates 20m -> 60m -> 180m within 3h window for the same (entry, dial_key).
+        let (s1, d1) = state.record_preaccel_exit_relay_inhibit(hk_entry, sh_relay_v1, t0);
+        assert_eq!((s1, d1), (1, PREACCEL_EXIT_RELAY_INHIBIT_STEP1));
+
+        let hk_set: HashSet<String> = [hk_entry.to_string()].into_iter().collect();
+        let tw_set: HashSet<String> = [tw_entry.to_string()].into_iter().collect();
+
+        // Active for hk_entry, completely absent for tw_entry (different exit host!).
+        assert!(state
+            .snapshot_inhibited_relay_dial_keys_for_entries(&hk_set, t0 + Duration::from_secs(60))
+            .contains(sh_relay_v1));
+        assert!(state
+            .snapshot_inhibited_relay_dial_keys_for_entries(&tw_set, t0 + Duration::from_secs(60))
+            .is_empty());
+        // Edited relay with new 7-column dial fingerprint is NOT inhibited.
+        assert!(!state
+            .snapshot_inhibited_relay_dial_keys_for_entries(&hk_set, t0 + Duration::from_secs(60))
+            .contains(sh_relay_v2));
+
+        // 2nd hit at +25m (after 20m expires, still inside 3h window) -> escalates to 60m.
+        let t2 = t0 + Duration::from_secs(25 * 60);
+        assert!(state
+            .snapshot_inhibited_relay_dial_keys_for_entries(&hk_set, t2)
+            .is_empty());
+        let (s2, d2) = state.record_preaccel_exit_relay_inhibit(hk_entry, sh_relay_v1, t2);
+        assert_eq!((s2, d2), (2, PREACCEL_EXIT_RELAY_INHIBIT_STEP2));
+
+        // 3rd hit at +90m -> escalates to 180m cap.
+        let t3 = t2 + Duration::from_secs(65 * 60);
+        let (s3, d3) = state.record_preaccel_exit_relay_inhibit(hk_entry, sh_relay_v1, t3);
+        assert_eq!((s3, d3), (3, PREACCEL_EXIT_RELAY_INHIBIT_STEP3));
+        assert!(state.has_any_active_preaccel_exit_relay_inhibit(t3 + Duration::from_secs(60)));
+
+        // Targeted per-relay clear removes only that relay's entries (preserving others).
+        let _ = state.record_preaccel_exit_relay_inhibit(hk_entry, sh_relay_v1, t3);
+        let _ = state.record_preaccel_exit_relay_inhibit(hk_entry, "relay-hz@fp-v1", t3);
+        state.clear_preaccel_exit_relay_inhibit_for_relay_id("relay-sh");
+        let remaining = state
+            .snapshot_inhibited_relay_dial_keys_for_entries(&hk_set, t3 + Duration::from_secs(10));
+        assert!(!remaining.contains(sh_relay_v1));
+        assert!(remaining.contains("relay-hz@fp-v1"));
+
+        // Explicit user/CLI clear-pin immediately clears all automatic exit-relay inhibitions.
+        state.request_preaccel_guard_clear_pin();
+        assert!(!state.has_any_active_preaccel_exit_relay_inhibit(t3 + Duration::from_secs(60)));
+        assert!(state
+            .snapshot_inhibited_relay_dial_keys_for_entries(&hk_set, t3 + Duration::from_secs(60))
+            .is_empty());
+
+        // IPv6 & trailing-dot canonicalization on `preaccel_exit_entry_host_key`.
+        let mut ipv6_node = catcloud_core::models::ProxyNode::default();
+        ipv6_node.server = "[2001:0DB8::1]".into();
+        ipv6_node.port = 443;
+        assert_eq!(
+            preaccel_exit_entry_host_key(&ipv6_node).as_deref(),
+            Some("[2001:db8::1]:443")
+        );
+        let mut fqdn_node = catcloud_core::models::ProxyNode::default();
+        fqdn_node.server = "HK-IP4.Example.COM.".into();
+        fqdn_node.port = 14000;
+        assert_eq!(
+            preaccel_exit_entry_host_key(&fqdn_node).as_deref(),
+            Some("hk-ip4.example.com:14000")
+        );
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
